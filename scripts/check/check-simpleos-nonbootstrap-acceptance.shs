@@ -291,55 +291,173 @@ validate_case_manifest() {
         fail "case-manifest-row-count"
     [ "$(cut -d '|' -f1,2 "$manifest" | sort -u | wc -l | tr -d ' ')" -eq 102 ] ||
         fail "case-manifest-row-uniqueness"
-    binding_rows | while IFS="$(printf '\t')" read -r req owner; do
-        case "$req" in
-            REQ-001|REQ-020|NFR-001|NFR-007|NFR-012|NFR-014) expected_gate=receipt-snapshot-signing-collection ;;
-            REQ-002|REQ-003|REQ-004|REQ-005|REQ-006|REQ-007|REQ-008|NFR-006|NFR-011) expected_gate=qemu-multiarch-fs ;;
-            REQ-009|REQ-010|REQ-011|NFR-013) expected_gate=guest-toolchain ;;
-            REQ-012|REQ-013|REQ-014|REQ-015|REQ-016|NFR-010) expected_gate=servers-live ;;
-            REQ-017) expected_gate=wm-capture-readback ;;
-            REQ-018|REQ-019|NFR-002|NFR-003|NFR-004|NFR-005|NFR-008|NFR-009) expected_gate=perf-fuzz-soak-evidence-matrix ;;
-            *) fail "case-manifest-unmapped-requirement:$req" ;;
-        esac
-        for evidence_case in happy boundary rejection; do
-            expected_semantics=accepted
-            [ "$evidence_case" = boundary ] && expected_semantics=boundary-observed
-            [ "$evidence_case" = rejection ] && expected_semantics=rejection-observed
-            awk -F '|' -v r="$req" -v c="$evidence_case" -v s="$expected_semantics" -v g="$expected_gate" '
-                $1 == r && $2 == c && $3 == g && $4 == s && $5 == "0" { found++ }
-                END { exit(found == 1 ? 0 : 1) }' "$manifest" ||
-                fail "case-manifest-semantics:$req:$evidence_case"
-        done
-    done || return 1
+    binding_rows | awk -F '\t' -v manifest="$manifest" '
+        BEGIN {
+            while ((getline line < manifest) > 0) {
+                n = split(line, f, "|")
+                if (n == 20 && f[5] == "0") {
+                    key = f[1] SUBSEP f[2] SUBSEP f[3] SUBSEP f[4]
+                    found[key]++
+                }
+            }
+            close(manifest)
+        }
+        {
+            req = $1
+            if (req == "REQ-001" || req == "REQ-020" || req == "NFR-001" || req == "NFR-007" || req == "NFR-012" || req == "NFR-014") g = "receipt-snapshot-signing-collection"
+            else if (req == "REQ-002" || req == "REQ-003" || req == "REQ-004" || req == "REQ-005" || req == "REQ-006" || req == "REQ-007" || req == "REQ-008" || req == "NFR-006" || req == "NFR-011") g = "qemu-multiarch-fs"
+            else if (req == "REQ-009" || req == "REQ-010" || req == "REQ-011" || req == "NFR-013") g = "guest-toolchain"
+            else if (req == "REQ-012" || req == "REQ-013" || req == "REQ-014" || req == "REQ-015" || req == "REQ-016" || req == "NFR-010") g = "servers-live"
+            else if (req == "REQ-017") g = "wm-capture-readback"
+            else if (req == "REQ-018" || req == "REQ-019" || req == "NFR-002" || req == "NFR-003" || req == "NFR-004" || req == "NFR-005" || req == "NFR-008" || req == "NFR-009") g = "perf-fuzz-soak-evidence-matrix"
+            else { print "FAIL: case-manifest-unmapped-requirement:" req > "/dev/stderr"; exit 1 }
+            cases[1] = "happy"; sem[1] = "accepted"
+            cases[2] = "boundary"; sem[2] = "boundary-observed"
+            cases[3] = "rejection"; sem[3] = "rejection-observed"
+            for (i = 1; i <= 3; i++) {
+                k = req SUBSEP cases[i] SUBSEP g SUBSEP sem[i]
+                if (found[k] != 1) {
+                    print "FAIL: case-manifest-semantics:" req ":" cases[i] > "/dev/stderr"
+                    exit 1
+                }
+            }
+        }
+    ' || { reason="case-manifest-semantics"; return 1; }
     cut -d '|' -f6-11 "$manifest" | tr '|' '\n' | while IFS= read -r input; do
         [ -f "$input" ] && [ ! -L "$input" ] || fail "case-manifest-input:$input"
     done || return 1
-    while IFS='|' read -r req evidence_case gate semantics producer_exit descriptor artifact source image binary config exact_argv ledger scenario_owner target target_abi environment filesystem protocol_profile image_selector; do
-        [ -f "$ledger" ] && [ ! -L "$ledger" ] || fail "capture-ledger-input:$req:$evidence_case"
-        field_value() { sed -n "s/^$1=//p" "$descriptor"; }
-        [ "$(field_value requirement_id)" = "$req" ] &&
-        [ "$(field_value evidence_case)" = "$evidence_case" ] &&
-        [ "$(field_value case_semantics)" = "$semantics" ] &&
-        [ "$(field_value producer_gate)" = "$gate" ] &&
-        [ "$(field_value producer_exit_code)" = "$producer_exit" ] &&
-        [ "$(field_value run_id)" = "$RUN_ID" ] &&
-        capture_hash_matches artifact_sha256 "$artifact" &&
-        capture_hash_matches source_sha256 "$source" &&
-        capture_hash_matches image_sha256 "$image" &&
-        capture_hash_matches binary_sha256 "$binary" &&
-        capture_hash_matches config_sha256 "$config" &&
-        capture_hash_matches capture_ledger_sha256 "$ledger" ||
-            fail "runner-capture-binding-mismatch:$req:$evidence_case"
-        registry_row="$(case_registry_rows | awk -F '|' -v r="$req" -v c="$evidence_case" '$1 == r && $2 == c {print}')"
-        [ -n "$registry_row" ] || fail "case-registry-row-absent:$req:$evidence_case"
-        [ "$(printf '%s\n' "$registry_row" | cut -d '|' -f3)" = "$scenario_owner" ] || fail "case-owner-registry-mismatch:$req:$evidence_case"
-        [ "$(printf '%s\n' "$registry_row" | cut -d '|' -f5)" = "$target" ] || fail "case-target-registry-mismatch:$req:$evidence_case"
-        [ "$(printf '%s\n' "$registry_row" | cut -d '|' -f6)" = "$target_abi" ] || fail "case-abi-registry-mismatch:$req:$evidence_case"
-        [ "$(printf '%s\n' "$registry_row" | cut -d '|' -f7)" = "$environment" ] || fail "case-environment-registry-mismatch:$req:$evidence_case"
-        [ "$(printf '%s\n' "$registry_row" | cut -d '|' -f8)" = "$filesystem" ] || fail "case-filesystem-registry-mismatch:$req:$evidence_case"
-        [ "$(printf '%s\n' "$registry_row" | cut -d '|' -f9)" = "$protocol_profile" ] || fail "case-protocol-registry-mismatch:$req:$evidence_case"
-        [ "$(printf '%s\n' "$registry_row" | cut -d '|' -f10)" = "$image_selector" ] || fail "case-image-selector-registry-mismatch:$req:$evidence_case"
-    done <"$manifest" || return 1
+    case_registry_rows >/dev/null
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -I - "$manifest" "$REGISTRY_CACHE" "$RUN_ID" <<'PY' || return 1
+import hashlib
+import os
+import sys
+
+manifest_path, reg_path, run_id = sys.argv[1], sys.argv[2], sys.argv[3]
+# newline="\n" below: a carriage return stays part of the line, as in the shell lane.
+digest_cache = {}
+
+def sha256_file(p):
+    if p in digest_cache:
+        return digest_cache[p]
+    try:
+        h = hashlib.sha256()
+        with open(p, "rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+        d = h.hexdigest()
+    except OSError:
+        return None
+    digest_cache[p] = d
+    return d
+
+def die(msg):
+    sys.stderr.write(f"FAIL: {msg}\n")
+    sys.exit(1)
+
+reg = {}
+with open(reg_path, "r", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+    for raw in f:
+        cols = raw.rstrip("\n").split("|")
+        if len(cols) >= 2:
+            if (cols[0], cols[1]) in reg:
+                die(f"case-registry-key-duplicate:{cols[0]}:{cols[1]}")
+            reg[(cols[0], cols[1])] = cols
+
+with open(manifest_path, "r", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+    for raw in f:
+        cols = raw.rstrip("\n").split("|")
+        if len(cols) != 20:
+            die("case-manifest-row-format")
+        (req, evidence_case, gate, semantics, producer_exit, descriptor,
+         artifact, source, image, binary, config, exact_argv, ledger,
+         scenario_owner, target, target_abi, environment, filesystem,
+         protocol_profile, image_selector) = cols
+        if not os.path.isfile(ledger) or os.path.islink(ledger):
+            die(f"capture-ledger-input:{req}:{evidence_case}")
+        fields = {}
+        try:
+            with open(descriptor, "r", encoding="utf-8", errors="surrogateescape", newline="\n") as df:
+                for line in df:
+                    line = line.rstrip("\n")
+                    eq = line.find("=")
+                    if eq > 0:
+                        k, v = line[:eq], line[eq + 1:]
+                        fields.setdefault(k, []).append(v)
+        except OSError:
+            die(f"runner-capture-binding-mismatch:{req}:{evidence_case}")
+        def fv(k):
+            vals = fields.get(k)
+            return "\n".join(vals) if vals else ""
+        ok = (
+            fv("requirement_id") == req
+            and fv("evidence_case") == evidence_case
+            and fv("case_semantics") == semantics
+            and fv("producer_gate") == gate
+            and fv("producer_exit_code") == producer_exit
+            and fv("run_id") == run_id
+        )
+        if ok:
+            for fk, path in (
+                ("artifact_sha256", artifact),
+                ("source_sha256", source),
+                ("image_sha256", image),
+                ("binary_sha256", binary),
+                ("config_sha256", config),
+                ("capture_ledger_sha256", ledger),
+            ):
+                d = sha256_file(path)
+                if d is None or fv(fk) != d:
+                    ok = False
+                    break
+        if not ok:
+            die(f"runner-capture-binding-mismatch:{req}:{evidence_case}")
+        row = reg.get((req, evidence_case))
+        if not row or len(row) < 10:
+            die(f"case-registry-row-absent:{req}:{evidence_case}")
+        if row[2] != scenario_owner:
+            die(f"case-owner-registry-mismatch:{req}:{evidence_case}")
+        if row[4] != target:
+            die(f"case-target-registry-mismatch:{req}:{evidence_case}")
+        if row[5] != target_abi:
+            die(f"case-abi-registry-mismatch:{req}:{evidence_case}")
+        if row[6] != environment:
+            die(f"case-environment-registry-mismatch:{req}:{evidence_case}")
+        if row[7] != filesystem:
+            die(f"case-filesystem-registry-mismatch:{req}:{evidence_case}")
+        if row[8] != protocol_profile:
+            die(f"case-protocol-registry-mismatch:{req}:{evidence_case}")
+        if row[9] != image_selector:
+            die(f"case-image-selector-registry-mismatch:{req}:{evidence_case}")
+PY
+    else
+        while IFS='|' read -r req evidence_case gate semantics producer_exit descriptor artifact source image binary config exact_argv ledger scenario_owner target target_abi environment filesystem protocol_profile image_selector; do
+            [ -f "$ledger" ] && [ ! -L "$ledger" ] || fail "capture-ledger-input:$req:$evidence_case"
+            field_value() { sed -n "s/^$1=//p" "$descriptor"; }
+            [ "$(field_value requirement_id)" = "$req" ] &&
+            [ "$(field_value evidence_case)" = "$evidence_case" ] &&
+            [ "$(field_value case_semantics)" = "$semantics" ] &&
+            [ "$(field_value producer_gate)" = "$gate" ] &&
+            [ "$(field_value producer_exit_code)" = "$producer_exit" ] &&
+            [ "$(field_value run_id)" = "$RUN_ID" ] &&
+            capture_hash_matches artifact_sha256 "$artifact" &&
+            capture_hash_matches source_sha256 "$source" &&
+            capture_hash_matches image_sha256 "$image" &&
+            capture_hash_matches binary_sha256 "$binary" &&
+            capture_hash_matches config_sha256 "$config" &&
+            capture_hash_matches capture_ledger_sha256 "$ledger" ||
+                fail "runner-capture-binding-mismatch:$req:$evidence_case"
+            registry_row="$(awk -F '|' -v r="$req" -v c="$evidence_case" '$1 == r && $2 == c {print}' "$REGISTRY_CACHE")"
+            [ -n "$registry_row" ] || fail "case-registry-row-absent:$req:$evidence_case"
+            [ "$(printf '%s\n' "$registry_row" | cut -d '|' -f3)" = "$scenario_owner" ] || fail "case-owner-registry-mismatch:$req:$evidence_case"
+            [ "$(printf '%s\n' "$registry_row" | cut -d '|' -f5)" = "$target" ] || fail "case-target-registry-mismatch:$req:$evidence_case"
+            [ "$(printf '%s\n' "$registry_row" | cut -d '|' -f6)" = "$target_abi" ] || fail "case-abi-registry-mismatch:$req:$evidence_case"
+            [ "$(printf '%s\n' "$registry_row" | cut -d '|' -f7)" = "$environment" ] || fail "case-environment-registry-mismatch:$req:$evidence_case"
+            [ "$(printf '%s\n' "$registry_row" | cut -d '|' -f8)" = "$filesystem" ] || fail "case-filesystem-registry-mismatch:$req:$evidence_case"
+            [ "$(printf '%s\n' "$registry_row" | cut -d '|' -f9)" = "$protocol_profile" ] || fail "case-protocol-registry-mismatch:$req:$evidence_case"
+            [ "$(printf '%s\n' "$registry_row" | cut -d '|' -f10)" = "$image_selector" ] || fail "case-image-selector-registry-mismatch:$req:$evidence_case"
+        done <"$manifest" || return 1
+    fi
     # Every row must name distinct case output and descriptor material.  A
     # shared generic producer artifact cannot be relabelled into three cases.
     [ "$(cut -d '|' -f6 "$manifest" | sort -u | wc -l | tr -d ' ')" -eq 102 ] ||
@@ -356,10 +474,64 @@ validate_case_manifest() {
 validate_case_hash_sharing() (
     hash_work=$(mktemp -d) || fail "case-hash-workdir"
     trap 'rm -rf "$hash_work"' EXIT
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -I - "$1" <<'PY' || fail "case-hash-validation"
+import hashlib
+import sys
+
+manifest = sys.argv[1]
+cache = {}
+
+def die(msg):
+    sys.stderr.write(f"FAIL: {msg}\n")
+    sys.exit(1)
+
+with open(manifest, "r", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+    rows = [line.rstrip("\n").split("|") for line in f]
+
+for field in (8, 9, 10, 11, 7):
+    idx = field - 1
+    if len(rows) != 102:
+        if field == 7:
+            die("case-artifact-hash-reuse")
+        die(f"ambiguous-snapshot-byte-share:field-{field}")
+    seen = {}
+    for cols in rows:
+        if idx >= len(cols):
+            die(f"case-hash-input:field-{field}")
+        snapshot = cols[idx]
+        if snapshot not in cache:
+            try:
+                h = hashlib.sha256()
+                with open(snapshot, "rb") as sf:
+                    for chunk in iter(lambda: sf.read(65536), b""):
+                        h.update(chunk)
+                cache[snapshot] = h.hexdigest()
+            except OSError:
+                die(f"case-hash-unavailable:{snapshot}")
+        digest = cache[snapshot]
+        if field == 7:
+            if digest in seen:
+                die("case-artifact-hash-reuse")
+            seen[digest] = snapshot
+        else:
+            prev = seen.get(digest)
+            if prev is None:
+                seen[digest] = snapshot
+            elif prev != snapshot:
+                die(f"ambiguous-snapshot-byte-share:field-{field}")
+PY
+        return 0
+    fi
+    : >"$hash_work/cache" || fail "case-hash-cache"
     for field in 8 9 10 11 7; do
         cut -d '|' -f"$field" "$1" >"$hash_work/paths" || fail "case-hash-input:field-$field"
         while IFS= read -r snapshot; do
-            hash=$(capture_sha256 "$snapshot") || fail "case-hash-unavailable:$snapshot"
+            hash=$(awk -F '|' -v p="$snapshot" '$2 == p { print $1; exit }' "$hash_work/cache")
+            if [ -z "$hash" ]; then
+                hash=$(capture_sha256 "$snapshot") || fail "case-hash-unavailable:$snapshot"
+                printf '%s|%s\n' "$hash" "$snapshot" >>"$hash_work/cache" || fail "case-hash-write"
+            fi
             printf '%s|%s\n' "$hash" "$snapshot" || fail "case-hash-write"
         done <"$hash_work/paths" >"$hash_work/hashes" || fail "case-hash-scan"
         if [ "$field" = 7 ]; then
@@ -537,46 +709,133 @@ self_test() {
     grep -Fq 'source.snapshot' test/helpers/simpleos_complete_os_hardening_steps.spl || fail "selftest-consumer-snapshot-name-drift"
     RUN_ID=selftest-run
     LIVE_CAPTURE_ROOT="$tmp"
+    case_registry_rows >/dev/null
     : >"$tmp/cases.manifest"
-    binding_rows | while IFS="$(printf '\t')" read -r req owner; do
-        case "$req" in
-            REQ-001|REQ-020|NFR-001|NFR-007|NFR-012|NFR-014) test_gate=receipt-snapshot-signing-collection ;;
-            REQ-002|REQ-003|REQ-004|REQ-005|REQ-006|REQ-007|REQ-008|NFR-006|NFR-011) test_gate=qemu-multiarch-fs ;;
-            REQ-009|REQ-010|REQ-011|NFR-013) test_gate=guest-toolchain ;;
-            REQ-012|REQ-013|REQ-014|REQ-015|REQ-016|NFR-010) test_gate=servers-live ;;
-            REQ-017) test_gate=wm-capture-readback ;;
-            *) test_gate=perf-fuzz-soak-evidence-matrix ;;
-        esac
-        for evidence_case in happy boundary rejection; do
-            test_semantics=accepted
-            [ "$evidence_case" = boundary ] && test_semantics=boundary-observed
-            [ "$evidence_case" = rejection ] && test_semantics=rejection-observed
-            base="$tmp/$req-$evidence_case"; mkdir -p "$base"
-            printf 'case-specific-output:%s:%s\n' "$req" "$evidence_case" >"$base/artifact"
-            for kind in source image binary config; do printf '%s:%s:%s\n' "$kind" "$req" "$evidence_case" >"$base/$kind"; done
-            ah=$(capture_sha256 "$base/artifact") || fail "case-hash-unavailable:$base/artifact"
-            shash=$(capture_sha256 "$base/source") || fail "case-hash-unavailable:$base/source"
-            ih=$(capture_sha256 "$base/image") || fail "case-hash-unavailable:$base/image"
-            bh=$(capture_sha256 "$base/binary") || fail "case-hash-unavailable:$base/binary"
-            ch=$(capture_sha256 "$base/config") || fail "case-hash-unavailable:$base/config"
-            printf 'run_id=selftest-run\nrequirement_id=%s\nevidence_case=%s\nartifact_sha256=%s\nproducer_exit_code=0\n' \
-                "$req" "$evidence_case" "$ah" >"$base/ledger"
-            lh=$(capture_sha256 "$base/ledger") || fail "case-hash-unavailable:$base/ledger"
-            now_us="$(date +%s)000000"
-            printf 'requirement_id=%s\nevidence_case=%s\ncase_semantics=%s\nproducer_gate=%s\nproducer_exit_code=0\nrun_id=selftest-run\ncaptured_unix_us=%s\nartifact_sha256=%s\nsource_sha256=%s\nimage_sha256=%s\nbinary_sha256=%s\nconfig_sha256=%s\ncapture_ledger_sha256=%s\n' \
-                "$req" "$evidence_case" "$test_semantics" "$test_gate" "$now_us" "$ah" "$shash" "$ih" "$bh" "$ch" "$lh" >"$base/descriptor"
-            registry_row="$(case_registry_rows | awk -F '|' -v r="$req" -v c="$evidence_case" '$1 == r && $2 == c {print}')"
-            scenario_owner="$(printf '%s\n' "$registry_row" | cut -d '|' -f3)"
-            target="$(printf '%s\n' "$registry_row" | cut -d '|' -f5)"
-            target_abi="$(printf '%s\n' "$registry_row" | cut -d '|' -f6)"
-            environment="$(printf '%s\n' "$registry_row" | cut -d '|' -f7)"
-            filesystem="$(printf '%s\n' "$registry_row" | cut -d '|' -f8)"
-            protocol_profile="$(printf '%s\n' "$registry_row" | cut -d '|' -f9)"
-            image_selector="$(printf '%s\n' "$registry_row" | cut -d '|' -f10)"
-            printf '%s|%s|%s|%s|0|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$req" "$evidence_case" "$test_gate" "$test_semantics" \
-                "$base/descriptor" "$base/artifact" "$base/source" "$base/image" "$base/binary" "$base/config" "case-command-$req-$evidence_case" "$base/ledger" "$scenario_owner" "$target" "$target_abi" "$environment" "$filesystem" "$protocol_profile" "$image_selector" >>"$tmp/cases.manifest"
-        done
-    done
+    binding_rows >"$tmp/bindings.tsv"
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -I - "$tmp" "$REGISTRY_CACHE" "$tmp/bindings.tsv" <<'PY' || fail "selftest-fixture-generation"
+import hashlib
+import os
+import sys
+import time
+
+tmp, reg_path, bind_path = sys.argv[1], sys.argv[2], sys.argv[3]
+now_us = f"{int(time.time())}000000"
+
+reg = {}
+with open(reg_path, "r", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+    for raw in f:
+        cols = raw.rstrip("\n").split("|")
+        if len(cols) >= 10:
+            reg[(cols[0], cols[1])] = cols
+
+def gate_for(req):
+    if req in ("REQ-001", "REQ-020", "NFR-001", "NFR-007", "NFR-012", "NFR-014"):
+        return "receipt-snapshot-signing-collection"
+    if req in ("REQ-002", "REQ-003", "REQ-004", "REQ-005", "REQ-006", "REQ-007", "REQ-008", "NFR-006", "NFR-011"):
+        return "qemu-multiarch-fs"
+    if req in ("REQ-009", "REQ-010", "REQ-011", "NFR-013"):
+        return "guest-toolchain"
+    if req in ("REQ-012", "REQ-013", "REQ-014", "REQ-015", "REQ-016", "NFR-010"):
+        return "servers-live"
+    if req == "REQ-017":
+        return "wm-capture-readback"
+    return "perf-fuzz-soak-evidence-matrix"
+
+def write_and_hash(path, data):
+    b = data.encode("utf-8")
+    with open(path, "wb") as out:
+        out.write(b)
+    return hashlib.sha256(b).hexdigest()
+
+manifest_lines = []
+with open(bind_path, "r", encoding="utf-8", errors="surrogateescape") as bf:
+    for line in bf:
+        parts = line.rstrip("\n").split("\t")
+        req = parts[0]
+        test_gate = gate_for(req)
+        for evidence_case in ("happy", "boundary", "rejection"):
+            test_semantics = "accepted"
+            if evidence_case == "boundary":
+                test_semantics = "boundary-observed"
+            elif evidence_case == "rejection":
+                test_semantics = "rejection-observed"
+            base = os.path.join(tmp, f"{req}-{evidence_case}")
+            os.makedirs(base, exist_ok=True)
+            ah = write_and_hash(os.path.join(base, "artifact"), f"case-specific-output:{req}:{evidence_case}\n")
+            shash = write_and_hash(os.path.join(base, "source"), f"source:{req}:{evidence_case}\n")
+            ih = write_and_hash(os.path.join(base, "image"), f"image:{req}:{evidence_case}\n")
+            bh = write_and_hash(os.path.join(base, "binary"), f"binary:{req}:{evidence_case}\n")
+            ch = write_and_hash(os.path.join(base, "config"), f"config:{req}:{evidence_case}\n")
+            lh = write_and_hash(
+                os.path.join(base, "ledger"),
+                f"run_id=selftest-run\nrequirement_id={req}\nevidence_case={evidence_case}\nartifact_sha256={ah}\nproducer_exit_code=0\n",
+            )
+            with open(os.path.join(base, "descriptor"), "wb") as df:
+                df.write(
+                    (
+                        f"requirement_id={req}\nevidence_case={evidence_case}\ncase_semantics={test_semantics}\n"
+                        f"producer_gate={test_gate}\nproducer_exit_code=0\nrun_id=selftest-run\ncaptured_unix_us={now_us}\n"
+                        f"artifact_sha256={ah}\nsource_sha256={shash}\nimage_sha256={ih}\nbinary_sha256={bh}\n"
+                        f"config_sha256={ch}\ncapture_ledger_sha256={lh}\n"
+                    ).encode("utf-8")
+                )
+            row = reg[(req, evidence_case)]
+            manifest_lines.append(
+                "|".join([
+                    req, evidence_case, test_gate, test_semantics, "0",
+                    os.path.join(base, "descriptor"), os.path.join(base, "artifact"),
+                    os.path.join(base, "source"), os.path.join(base, "image"),
+                    os.path.join(base, "binary"), os.path.join(base, "config"),
+                    f"case-command-{req}-{evidence_case}", os.path.join(base, "ledger"),
+                    row[2], row[4], row[5], row[6], row[7], row[8], row[9],
+                ])
+            )
+
+with open(os.path.join(tmp, "cases.manifest"), "w", encoding="utf-8", errors="surrogateescape") as mf:
+    mf.write("\n".join(manifest_lines) + "\n")
+PY
+    else
+        while IFS="$(printf '\t')" read -r req owner; do
+            case "$req" in
+                REQ-001|REQ-020|NFR-001|NFR-007|NFR-012|NFR-014) test_gate=receipt-snapshot-signing-collection ;;
+                REQ-002|REQ-003|REQ-004|REQ-005|REQ-006|REQ-007|REQ-008|NFR-006|NFR-011) test_gate=qemu-multiarch-fs ;;
+                REQ-009|REQ-010|REQ-011|NFR-013) test_gate=guest-toolchain ;;
+                REQ-012|REQ-013|REQ-014|REQ-015|REQ-016|NFR-010) test_gate=servers-live ;;
+                REQ-017) test_gate=wm-capture-readback ;;
+                *) test_gate=perf-fuzz-soak-evidence-matrix ;;
+            esac
+            for evidence_case in happy boundary rejection; do
+                test_semantics=accepted
+                [ "$evidence_case" = boundary ] && test_semantics=boundary-observed
+                [ "$evidence_case" = rejection ] && test_semantics=rejection-observed
+                base="$tmp/$req-$evidence_case"; mkdir -p "$base"
+                printf 'case-specific-output:%s:%s\n' "$req" "$evidence_case" >"$base/artifact"
+                for kind in source image binary config; do printf '%s:%s:%s\n' "$kind" "$req" "$evidence_case" >"$base/$kind"; done
+                ah=$(capture_sha256 "$base/artifact") || fail "case-hash-unavailable:$base/artifact"
+                shash=$(capture_sha256 "$base/source") || fail "case-hash-unavailable:$base/source"
+                ih=$(capture_sha256 "$base/image") || fail "case-hash-unavailable:$base/image"
+                bh=$(capture_sha256 "$base/binary") || fail "case-hash-unavailable:$base/binary"
+                ch=$(capture_sha256 "$base/config") || fail "case-hash-unavailable:$base/config"
+                printf 'run_id=selftest-run\nrequirement_id=%s\nevidence_case=%s\nartifact_sha256=%s\nproducer_exit_code=0\n' \
+                    "$req" "$evidence_case" "$ah" >"$base/ledger"
+                lh=$(capture_sha256 "$base/ledger") || fail "case-hash-unavailable:$base/ledger"
+                now_us="$(date +%s)000000"
+                printf 'requirement_id=%s\nevidence_case=%s\ncase_semantics=%s\nproducer_gate=%s\nproducer_exit_code=0\nrun_id=selftest-run\ncaptured_unix_us=%s\nartifact_sha256=%s\nsource_sha256=%s\nimage_sha256=%s\nbinary_sha256=%s\nconfig_sha256=%s\ncapture_ledger_sha256=%s\n' \
+                    "$req" "$evidence_case" "$test_semantics" "$test_gate" "$now_us" "$ah" "$shash" "$ih" "$bh" "$ch" "$lh" >"$base/descriptor"
+                registry_row="$(awk -F '|' -v r="$req" -v c="$evidence_case" '$1 == r && $2 == c {print}' "$REGISTRY_CACHE")"
+                scenario_owner="$(printf '%s\n' "$registry_row" | cut -d '|' -f3)"
+                target="$(printf '%s\n' "$registry_row" | cut -d '|' -f5)"
+                target_abi="$(printf '%s\n' "$registry_row" | cut -d '|' -f6)"
+                environment="$(printf '%s\n' "$registry_row" | cut -d '|' -f7)"
+                filesystem="$(printf '%s\n' "$registry_row" | cut -d '|' -f8)"
+                protocol_profile="$(printf '%s\n' "$registry_row" | cut -d '|' -f9)"
+                image_selector="$(printf '%s\n' "$registry_row" | cut -d '|' -f10)"
+                printf '%s|%s|%s|%s|0|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$req" "$evidence_case" "$test_gate" "$test_semantics" \
+                    "$base/descriptor" "$base/artifact" "$base/source" "$base/image" "$base/binary" "$base/config" "case-command-$req-$evidence_case" "$base/ledger" "$scenario_owner" "$target" "$target_abi" "$environment" "$filesystem" "$protocol_profile" "$image_selector" >>"$tmp/cases.manifest"
+            done
+        done <"$tmp/bindings.tsv"
+    fi
     validate_case_manifest "$tmp/cases.manifest" selftest
     cp "$tmp/cases.manifest" "$tmp/bad.manifest"
     first_artifact="$(cut -d '|' -f7 "$tmp/bad.manifest" | sed -n '1p')"
@@ -584,6 +843,23 @@ self_test() {
     if (validate_case_manifest "$tmp/reused.manifest" selftest) >/dev/null 2>&1; then fail "selftest-reused-case-artifact-accepted"; fi
     awk -F '|' -v OFS='|' 'NR == 3 {$4 = "accepted"} {print}' "$tmp/bad.manifest" >"$tmp/relabeled.manifest"
     if (validate_case_manifest "$tmp/relabeled.manifest" selftest) >/dev/null 2>&1; then fail "selftest-relabeled-rejection-accepted"; fi
+    # A carriage return is content, not a line end, and a registry key names one row.
+    awk 'NR == 3 {$0 = $0 "\r"} {print}' "$tmp/bad.manifest" >"$tmp/cr.manifest"
+    if (validate_case_manifest "$tmp/cr.manifest" selftest) >/dev/null 2>&1; then fail "selftest-manifest-carriage-return-accepted"; fi
+    first_descriptor="$(cut -d '|' -f6 "$tmp/bad.manifest" | sed -n '1p')"
+    cp "$first_descriptor" "$tmp/descriptor.good"
+    awk '{print $0 "\r"}' "$tmp/descriptor.good" >"$first_descriptor"
+    if (validate_case_manifest "$tmp/bad.manifest" selftest) >/dev/null 2>&1; then fail "selftest-crlf-descriptor-accepted"; fi
+    tr '\n' '\r' <"$tmp/descriptor.good" >"$first_descriptor"
+    if (validate_case_manifest "$tmp/bad.manifest" selftest) >/dev/null 2>&1; then fail "selftest-carriage-return-descriptor-accepted"; fi
+    cp "$tmp/descriptor.good" "$first_descriptor"
+    cp "$REGISTRY_CACHE" "$tmp/registry.good"
+    { awk -F '|' -v OFS='|' 'NR == 1 {$5 = "other"; print}' "$tmp/registry.good"; cat "$tmp/registry.good"; } >"$REGISTRY_CACHE"
+    if (validate_case_manifest "$tmp/bad.manifest" selftest) >/dev/null 2>&1; then fail "selftest-duplicate-registry-key-accepted"; fi
+    { awk -F '|' -v OFS='|' 'NR == 1 {print $1, $2, "short"}' "$tmp/registry.good"; cat "$tmp/registry.good"; } >"$REGISTRY_CACHE"
+    if (validate_case_manifest "$tmp/bad.manifest" selftest) >/dev/null 2>&1; then fail "selftest-short-duplicate-registry-key-accepted"; fi
+    cp "$tmp/registry.good" "$REGISTRY_CACHE"
+    validate_case_manifest "$tmp/bad.manifest" selftest
     tamper_artifact="$(cut -d '|' -f7 "$tmp/bad.manifest" | sed -n '1p')"
     printf 'tampered\n' >>"$tamper_artifact"
     if (validate_case_manifest "$tmp/bad.manifest" selftest) >/dev/null 2>&1; then fail "selftest-tampered-capture-accepted"; fi

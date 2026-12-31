@@ -34,7 +34,6 @@ const volatile int rt_alloc_observer_memory_owner_v1 = 1;
 extern int8_t rt_transient_raw_owner_register(void* ptr, uint64_t bytes);
 extern int8_t rt_transient_raw_owner_register_state(
     void* ptr, uint64_t bytes, int8_t owned);
-extern int spl_object_entry_forget_v1(void* ptr, int moves);
 extern int8_t rt_transient_raw_owner_query(
     void* ptr, uint64_t* bytes, int8_t* owned);
 extern void rt_transient_raw_owner_unregister(void* ptr);
@@ -60,14 +59,109 @@ static RT_MEMORY_THREAD_LOCAL int rt_transient_raw_active = 0;
 static RT_MEMORY_THREAD_LOCAL int rt_transient_raw_paused = 0;
 
 #define RT_TRANSIENT_RAW_TOMBSTONE ((uintptr_t)1)
-#define RT_TRANSIENT_RAW_OWNED_BIT ((size_t)1 << (sizeof(size_t) * CHAR_BIT - 1))
-#define RT_TRANSIENT_RAW_SIZE_MASK (~RT_TRANSIENT_RAW_OWNED_BIT)
+
+#if !defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+/* A scope table holds only the blocks its scope frees. A block made while the
+ * scope is paused, or promoted, is in the persistent registry alone: a second
+ * entry here would go stale when another thread frees the block.
+ *
+ * The tables of all open scopes, so that a thread can find the scope that owns
+ * a block it did not make itself.
+ *
+ * An entry is the right to free the block. It ends in one of three ways,
+ * each under rt_transient_scopes_lock except the first:
+ *   - the owner thread frees the block and erases the entry;
+ *   - another thread takes the entry (free, resize, or promote: then the block
+ *     is in the persistent registry before);
+ *   - the scope ends: it withdraws its table, and frees what is still owned.
+ * So the end of the scope and another thread never both free a block. A free
+ * that comes after the end is a free of a dead pointer, as in one thread.
+ *
+ * Lock exception (owner: runtime memory): taken at scope begin and end, when a
+ * table grows, and for a block this thread does not know while another scope
+ * is open. Allocation and free in the owner thread do not take it; they store
+ * into the published table with atomics. A lock and not a CAS alone, because
+ * a reader must not meet a table that is freed by growth or by the end.
+ * Order: this lock, then the persistent registry's. */
+typedef struct RtTransientScope {
+    RtTransientRawAlloc* allocs;
+    size_t cap;
+    struct RtTransientScope* next;
+    struct RtTransientScope* prev;
+} RtTransientScope;
+
+static RtTransientScope* rt_transient_scopes = NULL;
+static size_t rt_transient_scopes_open = 0;
+/* Heap block, so that a thread that exits inside a scope leaves a valid list. */
+static RT_MEMORY_THREAD_LOCAL RtTransientScope* rt_transient_scope_mine = NULL;
+static RT_MEMORY_THREAD_LOCAL int rt_transient_scope_published = 0;
+
+#if defined(_WIN32)
+static SRWLOCK rt_transient_scopes_lock = SRWLOCK_INIT;
+#else
+static pthread_mutex_t rt_transient_scopes_lock = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
+static void rt_transient_scopes_lock_acquire(void) {
+#if defined(_WIN32)
+    AcquireSRWLockExclusive(&rt_transient_scopes_lock);
+#else
+    pthread_mutex_lock(&rt_transient_scopes_lock);
+#endif
+}
+
+static void rt_transient_scopes_lock_release(void) {
+#if defined(_WIN32)
+    ReleaseSRWLockExclusive(&rt_transient_scopes_lock);
+#else
+    pthread_mutex_unlock(&rt_transient_scopes_lock);
+#endif
+}
+
+static int rt_transient_scope_publish(void) {
+    RtTransientScope* mine = rt_transient_scope_mine;
+    if (!mine) {
+        mine = (RtTransientScope*)calloc(1, sizeof(*mine));
+        if (!mine) return 0;
+        rt_transient_scope_mine = mine;
+    }
+    mine->allocs = rt_transient_raw_allocs;
+    mine->cap = rt_transient_raw_cap;
+    mine->prev = NULL;
+    rt_transient_scopes_lock_acquire();
+    mine->next = rt_transient_scopes;
+    if (mine->next) mine->next->prev = mine;
+    rt_transient_scopes = mine;
+    __atomic_fetch_add(&rt_transient_scopes_open, 1, __ATOMIC_RELAXED);
+    rt_transient_scopes_lock_release();
+    rt_transient_scope_published = 1;
+    return 1;
+}
+
+/* From here on only this thread can reach the blocks its scope still owns. */
+static void rt_transient_scope_withdraw(void) {
+    RtTransientScope* mine = rt_transient_scope_mine;
+    rt_transient_scopes_lock_acquire();
+    if (mine->next) mine->next->prev = mine->prev;
+    if (mine->prev) mine->prev->next = mine->next;
+    else rt_transient_scopes = mine->next;
+    __atomic_fetch_sub(&rt_transient_scopes_open, 1, __ATOMIC_RELAXED);
+    rt_transient_scopes_lock_release();
+    rt_transient_scope_published = 0;
+}
+
+/* Is a scope of another thread open? One load, for the common "no". */
+static int rt_transient_scopes_elsewhere(void) {
+    return __atomic_load_n(&rt_transient_scopes_open, __ATOMIC_RELAXED) >
+        (size_t)rt_transient_scope_published;
+}
+#endif
 
 void rt_free(uint8_t* ptr);
 void spl_free_batch_v1(uint8_t** ptrs, size_t count);
 static int rt_struct_alloc_lookup_size(void* ptr, size_t* bytes_out);
 static int rt_persistent_raw_register(void* ptr, size_t bytes);
-static void rt_persistent_raw_unregister(void* ptr);
+static int rt_persistent_raw_unregister(void* ptr);
 static int rt_persistent_raw_lookup_size(void* ptr, size_t* bytes_out);
 static int rt_persistent_raw_lookup_stored(void* ptr, size_t* bytes_out);
 
@@ -80,10 +174,11 @@ static int rt_transient_raw_insert(uintptr_t ptr, size_t bytes) {
     size_t index = rt_transient_raw_hash(ptr) & mask;
     size_t first_tomb = SIZE_MAX;
     for (;;) {
-        uintptr_t entry = rt_transient_raw_allocs[index].ptr;
+        uintptr_t entry = __atomic_load_n(&rt_transient_raw_allocs[index].ptr, __ATOMIC_RELAXED);
         if (entry == 0) {
             size_t target = first_tomb == SIZE_MAX ? index : first_tomb;
-            rt_transient_raw_allocs[target] = (RtTransientRawAlloc){ptr, bytes};
+            __atomic_store_n(&rt_transient_raw_allocs[target].bytes, bytes, __ATOMIC_RELAXED);
+            __atomic_store_n(&rt_transient_raw_allocs[target].ptr, ptr, __ATOMIC_RELEASE);
             if (first_tomb != SIZE_MAX) rt_transient_raw_tombs--;
             rt_transient_raw_len++;
             return 1;
@@ -91,7 +186,7 @@ static int rt_transient_raw_insert(uintptr_t ptr, size_t bytes) {
         if (entry == RT_TRANSIENT_RAW_TOMBSTONE) {
             if (first_tomb == SIZE_MAX) first_tomb = index;
         } else if (entry == ptr) {
-            rt_transient_raw_allocs[index].bytes = bytes;
+            __atomic_store_n(&rt_transient_raw_allocs[index].bytes, bytes, __ATOMIC_RELAXED);
             return 1;
         }
         index = (index + 1) & mask;
@@ -110,6 +205,10 @@ static int rt_transient_raw_grow(void) {
     RtTransientRawAlloc* fresh = (RtTransientRawAlloc*)rt_observed_calloc_v1(
         next_cap, sizeof(RtTransientRawAlloc));
     if (!fresh) return 0;
+#if !defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+    /* For the whole copy: another thread may take entries of the old table. */
+    rt_transient_scopes_lock_acquire();
+#endif
     RtTransientRawAlloc* old = rt_transient_raw_allocs;
     size_t old_cap = rt_transient_raw_cap;
     rt_transient_raw_allocs = fresh;
@@ -122,35 +221,78 @@ static int rt_transient_raw_grow(void) {
             rt_transient_raw_insert(ptr, old[i].bytes);
         }
     }
+#if !defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+    rt_transient_scope_mine->allocs = fresh;
+    rt_transient_scope_mine->cap = next_cap;
+    rt_transient_scopes_lock_release();
+#endif
     free(old);
     return 1;
 }
 
-static RtTransientRawAlloc* rt_transient_raw_lookup(uintptr_t ptr) {
-    if (!ptr || rt_transient_raw_cap == 0) return NULL;
-    size_t mask = rt_transient_raw_cap - 1;
+static RtTransientRawAlloc* rt_transient_raw_find(
+        RtTransientRawAlloc* allocs, size_t cap, uintptr_t ptr) {
+    if (!ptr || cap == 0) return NULL;
+    size_t mask = cap - 1;
     size_t index = rt_transient_raw_hash(ptr) & mask;
     for (;;) {
-        uintptr_t entry = rt_transient_raw_allocs[index].ptr;
+        uintptr_t entry = __atomic_load_n(&allocs[index].ptr, __ATOMIC_ACQUIRE);
         if (entry == 0) return NULL;
-        if (entry == ptr) return &rt_transient_raw_allocs[index];
+        if (entry == ptr) return &allocs[index];
         index = (index + 1) & mask;
     }
 }
 
+static RtTransientRawAlloc* rt_transient_raw_lookup(uintptr_t ptr) {
+    return rt_transient_raw_find(rt_transient_raw_allocs, rt_transient_raw_cap, ptr);
+}
+
+#if !defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+typedef enum {
+    RT_SCOPE_LOOK,      /* only its size word */
+    RT_SCOPE_TAKE,      /* the caller frees the block, not the scope */
+    RT_SCOPE_PROMOTE    /* the block becomes persistent */
+} RtScopeRequest;
+
+/* Finds the open scope of another thread that owns `ptr` and does `request`.
+ * 1 = done, 0 = no such scope. The caller holds rt_transient_scopes_lock. */
+static int rt_transient_raw_elsewhere_locked(void* ptr, RtScopeRequest request, size_t* stored_out) {
+    for (RtTransientScope* scope = rt_transient_scopes; scope; scope = scope->next) {
+        if (scope == rt_transient_scope_mine) continue;
+        RtTransientRawAlloc* entry = rt_transient_raw_find(scope->allocs, scope->cap, (uintptr_t)ptr);
+        if (!entry) continue;
+        const size_t stored = __atomic_load_n(&entry->bytes, __ATOMIC_RELAXED);
+        if (stored_out) *stored_out = stored;
+        if (request == RT_SCOPE_LOOK) return 1;
+        if (request == RT_SCOPE_PROMOTE && !rt_persistent_raw_register(ptr, stored)) return 0;
+        /* The owner thread counts this slot as used until it rehashes. */
+        __atomic_store_n(&entry->ptr, RT_TRANSIENT_RAW_TOMBSTONE, __ATOMIC_RELAXED);
+        return 1;
+    }
+    return 0;
+}
+
+static int rt_transient_raw_elsewhere(void* ptr, RtScopeRequest request, size_t* stored_out) {
+    if (!rt_transient_scopes_elsewhere()) return 0;
+    rt_transient_scopes_lock_acquire();
+    const int done = rt_transient_raw_elsewhere_locked(ptr, request, stored_out);
+    rt_transient_scopes_lock_release();
+    return done;
+}
+#endif
+
+/* Blocks its scope does not own are not entered in the hosted table. */
 static int rt_transient_raw_register_state(void* ptr, size_t bytes, int owned) {
 #if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
     return rt_transient_raw_owner_register_state(
         ptr, (uint64_t)bytes, owned ? 1 : 0) != 0;
 #else
-    if (!ptr || !rt_transient_raw_active) return ptr != NULL;
-    if (bytes > RT_TRANSIENT_RAW_SIZE_MASK) return 0;
+    if (!ptr || !rt_transient_raw_active || !owned) return ptr != NULL;
     if ((rt_transient_raw_len + rt_transient_raw_tombs + 1) * 10
             >= rt_transient_raw_cap * 7 && !rt_transient_raw_grow()) {
         return 0;
     }
-    size_t stored = bytes | (owned ? RT_TRANSIENT_RAW_OWNED_BIT : 0);
-    return rt_transient_raw_insert((uintptr_t)ptr, stored);
+    return rt_transient_raw_insert((uintptr_t)ptr, bytes);
 #endif
 }
 
@@ -162,21 +304,27 @@ static int rt_transient_raw_register(void* ptr, size_t bytes) {
 #endif
 }
 
-static void rt_transient_raw_erase(void* ptr) {
+/* 1 = this call removed an entry owned by the scope of this thread (always 0
+ * when runtime_native.c owns the table). */
+static int rt_transient_raw_erase(void* ptr) {
 #if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
     rt_transient_raw_owner_unregister(ptr);
+    return 0;
 #else
     RtTransientRawAlloc* entry = rt_transient_raw_lookup((uintptr_t)ptr);
-    if (!entry) return;
-    entry->ptr = RT_TRANSIENT_RAW_TOMBSTONE;
-    entry->bytes = 0;
+    if (!entry) return 0;
+    __atomic_store_n(&entry->ptr, RT_TRANSIENT_RAW_TOMBSTONE, __ATOMIC_RELAXED);
     rt_transient_raw_len--;
     rt_transient_raw_tombs++;
+    return 1;
 #endif
 }
 
 int32_t rt_transient_raw_scope_begin(void) {
     if (rt_transient_raw_active || rt_transient_raw_len != 0) return 0;
+#if !defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+    if (!rt_transient_scope_publish()) return 0;
+#endif
     rt_transient_raw_active = 1;
     rt_transient_raw_paused = 0;
     return 1;
@@ -204,7 +352,7 @@ static int rt_transient_raw_block_stored(int64_t value, uintptr_t* block, size_t
 #else
     RtTransientRawAlloc* entry = rt_transient_raw_lookup(ptr);
     if (entry) {
-        *stored_out = entry->bytes & RT_TRANSIENT_RAW_SIZE_MASK;
+        *stored_out = entry->bytes;
         return 1;
     }
 #endif
@@ -213,6 +361,10 @@ static int rt_transient_raw_block_stored(int64_t value, uintptr_t* block, size_t
      * the current transient allocation table, yet its fields are roots through
      * which scope-owned arrays, dicts, and strings must be discovered. */
     if (rt_persistent_raw_lookup_stored((void*)ptr, stored_out)) return 1;
+#if !defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+    /* Nor may a value lose what it holds in the open scope of another thread. */
+    if (rt_transient_raw_elsewhere((void*)ptr, RT_SCOPE_LOOK, stored_out)) return 1;
+#endif
     size_t struct_bytes = 0;
     if (!rt_struct_alloc_lookup_size((void*)ptr, &struct_bytes)) return 0;
     *stored_out = struct_bytes;
@@ -346,18 +498,52 @@ int32_t rt_transient_raw_promote(uintptr_t ptr) {
 #else
     RtTransientRawAlloc* entry = rt_transient_raw_lookup(ptr);
     if (entry) {
-        size_t bytes = entry->bytes & RT_TRANSIENT_RAW_SIZE_MASK;
-        if (!rt_persistent_raw_register((void*)ptr, bytes)) return 0;
-        entry->bytes = bytes;
-        return 1;
+        if (!rt_persistent_raw_register((void*)ptr, entry->bytes)) return 0;
+        return rt_transient_raw_erase((void*)ptr);
     }
 #endif
     /* Persistent raw and struct roots are already outside the transient
      * owner's reclaim set.  Promotion is intentionally a validated no-op. */
     size_t raw_bytes = 0;
     if (rt_persistent_raw_lookup_size((void*)ptr, &raw_bytes)) return 1;
+#if !defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+    /* A struct without a raw entry belongs to a scope that is ending: it can
+     * no longer be kept, and the caller must know. */
+    return rt_transient_raw_elsewhere((void*)ptr, RT_SCOPE_PROMOTE, NULL);
+#else
     size_t struct_bytes = 0;
     return rt_struct_alloc_lookup_size((void*)ptr, &struct_bytes) ? 1 : 0;
+#endif
+}
+
+/* rt_transient_raw_promote for a whole graph: 1 = every block is kept, 0 = at
+ * least one cannot be kept, and then none was changed. */
+int32_t spl_transient_raw_promote_all_v1(const uintptr_t* ptrs, int64_t count) {
+    int ok = 1;
+#if !defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+    /* Only a block in another thread's scope can go away between look and
+     * change, so without such a scope the first pass has nothing to find. */
+    if (rt_transient_scopes_elsewhere()) {
+        rt_transient_scopes_lock_acquire();
+        for (int64_t i = 0; ok && i < count; i++) {
+            size_t bytes = 0;
+            void* ptr = (void*)(ptrs[i] & ~(uintptr_t)7);
+            ok = rt_transient_raw_lookup((uintptr_t)ptr) != NULL ||
+                rt_persistent_raw_lookup_size(ptr, &bytes) ||
+                rt_transient_raw_elsewhere_locked(ptr, RT_SCOPE_LOOK, NULL);
+        }
+        for (int64_t i = 0; ok && i < count; i++) {
+            void* ptr = (void*)(ptrs[i] & ~(uintptr_t)7);
+            if (rt_transient_raw_lookup((uintptr_t)ptr)) continue;
+            size_t bytes = 0;
+            if (rt_persistent_raw_lookup_size(ptr, &bytes)) continue;
+            ok = rt_transient_raw_elsewhere_locked(ptr, RT_SCOPE_PROMOTE, NULL);
+        }
+        rt_transient_scopes_lock_release();
+    }
+#endif
+    for (int64_t i = 0; ok && i < count; i++) ok = rt_transient_raw_promote(ptrs[i]);
+    return ok;
 }
 
 /* Entries an emptied table may keep between scopes (16 bytes each, 64 KiB). */
@@ -368,6 +554,10 @@ int32_t rt_transient_raw_promote(uintptr_t ptr) {
 
 #if defined(SIMPLE_RUNTIME_MEMORY_TESTING)
 size_t rt_transient_raw_capacity_for_testing(void) { return rt_transient_raw_cap; }
+#endif
+
+#if !defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+static int rt_mem_harden_enabled(void);
 #endif
 
 int32_t rt_transient_raw_scope_end(void) {
@@ -381,7 +571,21 @@ int32_t rt_transient_raw_scope_end(void) {
      * rt_core_transient_raw_clear: an all-empty table is skipped outright,
      * and a table much larger than this scope's use is released so the next
      * scope regrows it in proportion to its own allocations. */
+    rt_transient_scope_withdraw();
     const size_t used = rt_transient_raw_len + rt_transient_raw_tombs;
+    const int detach_table = used != 0 && !rt_mem_harden_enabled();
+    RtTransientRawAlloc* old_allocs = rt_transient_raw_allocs;
+    size_t old_cap = rt_transient_raw_cap;
+    if (detach_table) {
+        /* Skip redundant per-entry hash lookups and tombstone writes while
+         * tearing down a table that is immediately cleared or freed. When
+         * SIMPLE_MEM_HARDEN=1 is active, keep the table attached so
+         * rt_mem_harden_require_tracked() still validates each entry. */
+        rt_transient_raw_allocs = NULL;
+        rt_transient_raw_cap = 0;
+        rt_transient_raw_len = 0;
+        rt_transient_raw_tombs = 0;
+    }
     if (used != 0) {
         /* Reclaim through spl_free_batch_v1: the same per-pointer rt_free
          * work, but the struct-registry write lock is taken once per batch
@@ -390,29 +594,29 @@ int32_t rt_transient_raw_scope_end(void) {
          * walked; the table never resizes here. */
         uint8_t* batch[RT_TRANSIENT_RAW_RECLAIM_BATCH];
         size_t batched = 0;
-        for (size_t i = 0; i < rt_transient_raw_cap; i++) {
-            RtTransientRawAlloc* entry = &rt_transient_raw_allocs[i];
+        for (size_t i = 0; i < old_cap; i++) {
+            RtTransientRawAlloc* entry = &old_allocs[i];
             if (entry->ptr == 0 || entry->ptr == RT_TRANSIENT_RAW_TOMBSTONE) continue;
-            if (entry->bytes & RT_TRANSIENT_RAW_OWNED_BIT) {
-                batch[batched++] = (uint8_t*)entry->ptr;
-                if (batched == RT_TRANSIENT_RAW_RECLAIM_BATCH) {
-                    spl_free_batch_v1(batch, batched);
-                    batched = 0;
-                }
+            batch[batched++] = (uint8_t*)entry->ptr;
+            if (batched == RT_TRANSIENT_RAW_RECLAIM_BATCH) {
+                spl_free_batch_v1(batch, batched);
+                batched = 0;
             }
         }
         if (batched != 0) spl_free_batch_v1(batch, batched);
     }
     /* Shrink check runs for empty scopes too: an empty successor of one huge
      * scope must release the oversized index without visiting its slots. */
-    if (rt_transient_raw_cap > RT_TRANSIENT_RAW_RETAIN_CAP &&
-            used * 8 < rt_transient_raw_cap) {
-        free(rt_transient_raw_allocs);
+    if (old_cap > RT_TRANSIENT_RAW_RETAIN_CAP &&
+            used * 8 < old_cap) {
+        free(old_allocs);
         rt_transient_raw_allocs = NULL;
         rt_transient_raw_cap = 0;
     } else if (used != 0) {
-        memset(rt_transient_raw_allocs, 0,
-            rt_transient_raw_cap * sizeof(RtTransientRawAlloc));
+        memset(old_allocs, 0,
+            old_cap * sizeof(RtTransientRawAlloc));
+        rt_transient_raw_allocs = old_allocs;
+        rt_transient_raw_cap = old_cap;
     }
     rt_transient_raw_len = 0;
     rt_transient_raw_tombs = 0;
@@ -445,6 +649,11 @@ int32_t rt_transient_raw_scope_end(void) {
  * (todo 698). If malloc has since handed that address back out through
  * rt_alloc, the pointer is live again and its free is indistinguishable from
  * a legitimate one -- that reuse window is inherent to raw pointers.
+ *
+ * Threads, without a lock: a ring slot is one atomic word. Who exchanges a
+ * block out of its slot owns it and is the only one to free it; everybody
+ * else only compares the word and does not read the block. The size stays in
+ * the hidden header, with a bit that the first free of the block sets.
  */
 
 #define RT_MEM_HARDEN_POISON_BYTE 0xDE
@@ -453,50 +662,65 @@ int32_t rt_transient_raw_scope_end(void) {
 /* Distinct from glibc's own double-free abort (SIGABRT, 134). */
 #define RT_MEM_HARDEN_DOUBLE_FREE_EXIT 86
 
-typedef struct RtMemQuarantineSlot {
-    uint8_t* user_ptr;  /* pointer as handed out by rt_alloc / seen by rt_free */
-    uint8_t* base_ptr;  /* real malloc'd base (user_ptr - header); NULL = empty slot */
-    size_t size;        /* user-visible size, for poisoning + tamper scan */
-    size_t seq;         /* rt_mem_quarantine_write value when it was quarantined */
-} RtMemQuarantineSlot;
+#define RT_MEM_HARDEN_FREED_BIT (~(SIZE_MAX >> 1))
+/* Beside it when the end of a memory scope freed the block. */
+#define RT_MEM_HARDEN_SCOPE_BIT (RT_MEM_HARDEN_FREED_BIT >> 1)
+#define RT_MEM_HARDEN_SIZE_MASK (RT_MEM_HARDEN_SCOPE_BIT - 1)
+/* Low bit of a ring slot: rt_mem_harden_check_native reads the block, and
+ * releases it if a newer free takes the slot meanwhile. */
+#define RT_MEM_QUARANTINE_CHECKED ((uintptr_t)1)
 
-static RtMemQuarantineSlot rt_mem_quarantine[RT_MEM_QUARANTINE_SLOTS];
+/* Pointers as seen by rt_free; 0 = empty slot. */
+static uintptr_t rt_mem_quarantine[RT_MEM_QUARANTINE_SLOTS];
 static size_t rt_mem_quarantine_write = 0;
 
 /* Freed-address history for blocks evicted from the quarantine ring. Only
  * written on eviction and only read on an untracked-pointer miss, so HARDEN's
  * hot path is unchanged and the disabled path never touches it. */
 #define RT_MEM_FREED_HISTORY_SLOTS 4096
-static RtMemQuarantineSlot rt_mem_freed_history[RT_MEM_FREED_HISTORY_SLOTS];
+typedef struct RtMemFreedHistory {
+    uintptr_t user_ptr;
+    size_t size;        /* with RT_MEM_HARDEN_SCOPE_BIT */
+    size_t seq;         /* rt_mem_quarantine_write value when it was quarantined */
+} RtMemFreedHistory;
+static RtMemFreedHistory rt_mem_freed_history[RT_MEM_FREED_HISTORY_SLOTS];
 static size_t rt_mem_freed_history_write = 0;
 
 static int rt_mem_harden_enabled(void) {
     static int cached = -1;
-    if (cached < 0) {
-        cached = rt_env_flag_is("SIMPLE_MEM_HARDEN", '1');
+    int enabled = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (enabled < 0) {
+        enabled = rt_env_flag_is("SIMPLE_MEM_HARDEN", '1');
+        __atomic_store_n(&cached, enabled, __ATOMIC_RELAXED);
     }
-    return cached;
+    return enabled;
 }
 
-static RtMemQuarantineSlot* rt_mem_quarantine_find(uint8_t* ptr) {
-    for (size_t i = 0; i < RT_MEM_QUARANTINE_SLOTS; i++) {
-        if (rt_mem_quarantine[i].base_ptr != NULL && rt_mem_quarantine[i].user_ptr == ptr) {
-            return &rt_mem_quarantine[i];
-        }
-    }
-    return NULL;
+static size_t* rt_mem_harden_header(uintptr_t user_ptr) {
+    return (size_t*)(user_ptr - RT_MEM_HARDEN_HEADER_BYTES);
+}
+
+/* The number of the free that filled ring slot `index`, when `write` frees
+ * have been made: the newest one below `write` that maps to the slot. */
+static size_t rt_mem_quarantine_seq(size_t index, size_t write) {
+    return write - 1 - (write - 1 - index) % RT_MEM_QUARANTINE_SLOTS;
+}
+
+/* What a report adds for a block with this header word. */
+static const char* rt_mem_harden_freed_by(size_t header) {
+    return header & RT_MEM_HARDEN_SCOPE_BIT
+        ? "; it was freed by the end of a memory scope; promote it before the end" : "";
 }
 
 /* A second free of a block still in the quarantine ring. Fail loudly: the
  * allocation and first-free sites are not tracked, so the address, size and
  * free distance are what the diagnostic can name. */
-static void rt_mem_harden_double_free(const RtMemQuarantineSlot* slot) {
+static void rt_mem_harden_double_free(uintptr_t user_ptr, size_t header, size_t distance) {
     fprintf(stderr,
             "SIMPLE_MEM_HARDEN: double free of block %p (size %zu bytes); "
             "first freed %zu free(s) ago and still quarantined "
-            "(alloc/free sites not tracked)\n",
-            (void*)slot->user_ptr, slot->size,
-            rt_mem_quarantine_write - slot->seq);
+            "(alloc/free sites not tracked)%s\n",
+            (void*)user_ptr, header & RT_MEM_HARDEN_SIZE_MASK, distance, rt_mem_harden_freed_by(header));
     fflush(stderr);
     _Exit(RT_MEM_HARDEN_DOUBLE_FREE_EXIT);
 }
@@ -519,20 +743,37 @@ static int rt_mem_raw_tracked(void* ptr) {
  * would poison a garbage length and later free() an address malloc never
  * returned. Both exit RT_MEM_HARDEN_DOUBLE_FREE_EXIT. */
 static void rt_mem_harden_require_tracked(uint8_t* ptr, const char* op) {
-    RtMemQuarantineSlot* quarantined = rt_mem_quarantine_find(ptr);
-    if (quarantined != NULL) rt_mem_harden_double_free(quarantined);
+    for (size_t i = 0; i < RT_MEM_QUARANTINE_SLOTS; i++) {
+        uintptr_t held = __atomic_load_n(&rt_mem_quarantine[i], __ATOMIC_RELAXED);
+        while ((held & ~RT_MEM_QUARANTINE_CHECKED) == (uintptr_t)ptr) {
+            uintptr_t mine = (uintptr_t)ptr;
+            if (__atomic_compare_exchange_n(&rt_mem_quarantine[i], &mine, 0, 0,
+                                            __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                size_t write = __atomic_load_n(&rt_mem_quarantine_write, __ATOMIC_RELAXED);
+                rt_mem_harden_double_free(
+                    (uintptr_t)ptr, *rt_mem_harden_header((uintptr_t)ptr),
+                    write - rt_mem_quarantine_seq(i, write));
+            }
+            held = mine; /* being checked: wait for the end of it */
+        }
+    }
     if (rt_mem_raw_tracked(ptr)) return;
     /* Newest-first: the most recent eviction of this address is the one the
      * second free refers to. */
-    for (size_t n = 0; n < RT_MEM_FREED_HISTORY_SLOTS && n < rt_mem_freed_history_write; n++) {
-        const RtMemQuarantineSlot* h = &rt_mem_freed_history[
-            (rt_mem_freed_history_write - 1 - n) % RT_MEM_FREED_HISTORY_SLOTS];
-        if (h->user_ptr != ptr) continue;
+    const size_t evictions = __atomic_load_n(&rt_mem_freed_history_write, __ATOMIC_ACQUIRE);
+    for (size_t n = 0; n < RT_MEM_FREED_HISTORY_SLOTS && n < evictions; n++) {
+        const RtMemFreedHistory* h = &rt_mem_freed_history[
+            (evictions - 1 - n) % RT_MEM_FREED_HISTORY_SLOTS];
+        if (__atomic_load_n(&h->user_ptr, __ATOMIC_ACQUIRE) != (uintptr_t)ptr) continue;
+        const size_t header = __atomic_load_n(&h->size, __ATOMIC_RELAXED);
         fprintf(stderr,
                 "SIMPLE_MEM_HARDEN: double free of block %p (size %zu bytes) in %s; "
                 "first freed %zu free(s) ago and already left the quarantine ring "
-                "(alloc/free sites not tracked)\n",
-                (void*)ptr, h->size, op, rt_mem_quarantine_write - h->seq);
+                "(alloc/free sites not tracked)%s\n",
+                (void*)ptr, header & RT_MEM_HARDEN_SIZE_MASK, op,
+                __atomic_load_n(&rt_mem_quarantine_write, __ATOMIC_RELAXED) -
+                    __atomic_load_n(&h->seq, __ATOMIC_RELAXED),
+                rt_mem_harden_freed_by(header));
         fflush(stderr);
         _Exit(RT_MEM_HARDEN_DOUBLE_FREE_EXIT);
     }
@@ -544,28 +785,34 @@ static void rt_mem_harden_require_tracked(uint8_t* ptr, const char* op) {
     _Exit(RT_MEM_HARDEN_DOUBLE_FREE_EXIT);
 }
 
+/* Really frees a block that the caller took out of the ring. */
+static void rt_mem_quarantine_evict(uintptr_t user_ptr, size_t seq) {
+    size_t* header = rt_mem_harden_header(user_ptr);
+    RtMemFreedHistory* h = &rt_mem_freed_history[
+        __atomic_fetch_add(&rt_mem_freed_history_write, 1, __ATOMIC_ACQ_REL) % RT_MEM_FREED_HISTORY_SLOTS];
+    __atomic_store_n(&h->size, *header, __ATOMIC_RELAXED);
+    __atomic_store_n(&h->seq, seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&h->user_ptr, user_ptr, __ATOMIC_RELEASE);
+    free(header);
+}
+
 /* FIFO by construction: slot index cycles 0..N-1 as writes happen, so the
- * occupant being overwritten at index i is always the one inserted exactly
+ * occupant being replaced at index i is always the one inserted exactly
  * (a multiple of RT_MEM_QUARANTINE_SLOTS) writes ago -- the oldest entry
  * currently mapped to that bucket. */
-static void rt_mem_quarantine_push(uint8_t* user_ptr, uint8_t* base_ptr, size_t size) {
-    size_t idx = rt_mem_quarantine_write % RT_MEM_QUARANTINE_SLOTS;
-    RtMemQuarantineSlot* slot = &rt_mem_quarantine[idx];
-    if (slot->base_ptr != NULL) {
-        rt_mem_freed_history[rt_mem_freed_history_write % RT_MEM_FREED_HISTORY_SLOTS] = *slot;
-        rt_mem_freed_history_write++;
-        free(slot->base_ptr);
+static void rt_mem_quarantine_push(uint8_t* user_ptr) {
+    size_t write = __atomic_fetch_add(&rt_mem_quarantine_write, 1, __ATOMIC_RELAXED);
+    uintptr_t evicted = __atomic_exchange_n(
+        &rt_mem_quarantine[write % RT_MEM_QUARANTINE_SLOTS], (uintptr_t)user_ptr, __ATOMIC_ACQ_REL);
+    if (evicted != 0 && !(evicted & RT_MEM_QUARANTINE_CHECKED)) {
+        rt_mem_quarantine_evict(evicted, write - RT_MEM_QUARANTINE_SLOTS);
     }
-    slot->user_ptr = user_ptr;
-    slot->base_ptr = base_ptr;
-    slot->size = size;
-    slot->seq = rt_mem_quarantine_write;
-    rt_mem_quarantine_write++;
 }
 
 /* Scans the quarantine ring for blocks whose bytes are no longer all
  * 0xDE poison -- i.e. something wrote to memory after it was "freed".
- * Returns the number of tampered blocks (not tampered bytes). */
+ * Returns the number of tampered blocks (not tampered bytes). A block that
+ * another thread checks at the same time is counted there. */
 int64_t rt_mem_guard_stats(void) {
     return rt_mem_guard_stats_native();
 }
@@ -573,13 +820,23 @@ int64_t rt_mem_guard_stats(void) {
 int64_t rt_mem_harden_check_native(void) {
     int64_t tampered = 0;
     for (size_t i = 0; i < RT_MEM_QUARANTINE_SLOTS; i++) {
-        RtMemQuarantineSlot* slot = &rt_mem_quarantine[i];
-        if (slot->base_ptr == NULL) continue;
-        for (size_t j = 0; j < slot->size; j++) {
-            if (slot->user_ptr[j] != (uint8_t)RT_MEM_HARDEN_POISON_BYTE) {
+        uintptr_t held = __atomic_load_n(&rt_mem_quarantine[i], __ATOMIC_RELAXED);
+        uintptr_t checked = held | RT_MEM_QUARANTINE_CHECKED;
+        if (held == 0 || held == checked) continue;
+        if (!__atomic_compare_exchange_n(&rt_mem_quarantine[i], &held, checked, 0,
+                                         __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) continue;
+        const uint8_t* bytes = (const uint8_t*)held;
+        const size_t size = *rt_mem_harden_header(held) & RT_MEM_HARDEN_SIZE_MASK;
+        for (size_t j = 0; j < size; j++) {
+            if (bytes[j] != (uint8_t)RT_MEM_HARDEN_POISON_BYTE) {
                 tampered++;
                 break;
             }
+        }
+        if (!__atomic_compare_exchange_n(&rt_mem_quarantine[i], &checked, held, 0,
+                                         __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            size_t write = __atomic_load_n(&rt_mem_quarantine_write, __ATOMIC_RELAXED);
+            rt_mem_quarantine_evict(held, rt_mem_quarantine_seq(i, write) - RT_MEM_QUARANTINE_SLOTS);
         }
     }
     return tampered;
@@ -680,7 +937,7 @@ int32_t spl_raw_block_scope_owner_v1(uintptr_t ptr) {
     if (rt_transient_raw_owner_query((void*)ptr, NULL, &owned)) return owned ? 1 : 0;
 #else
     RtTransientRawAlloc* entry = rt_transient_raw_lookup(ptr);
-    if (entry) return (entry->bytes & RT_TRANSIENT_RAW_OWNED_BIT) ? 1 : 0;
+    if (entry) return 1;
 #endif
     size_t bytes = 0;
     return rt_persistent_raw_lookup_size((void*)ptr, &bytes) ? 0 : -1;
@@ -697,8 +954,8 @@ int32_t spl_persistent_raw_stored_v1(uintptr_t ptr, uint64_t* stored_out) {
 }
 
 /* Drops a raw block from the persistent registry (rc release claims it under
- * the heap lifecycle lock, before the block is rt_free'd outside it).
- * 0 = this thread may not free owner blocks (rt_free would no-op): the block
+ * the heap lifecycle lock, before spl_free_claimed_raw_v1 frees it outside).
+ * 0 = this thread may not free owner blocks (rt_free no-ops): the block
  * stays registered and the caller must not free it. */
 int32_t spl_persistent_raw_unregister_v1(uintptr_t ptr) {
 #if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
@@ -821,9 +1078,12 @@ void* rt_realloc(void* ptr, int64_t size) {
         if (tracked) {
             transient_tracked = 1;
             transient_bytes = (uint64_t)rt_ptrmap_size(tracked->bytes);
-            transient_owned = (tracked->bytes & RT_TRANSIENT_RAW_OWNED_BIT) != 0 ? 1 : 0;
+            transient_owned = 1;
         }
     }
+    size_t elsewhere_bytes = 0;
+    const int elsewhere = !persistent_tracked && !transient_tracked &&
+        rt_transient_raw_elsewhere(ptr, RT_SCOPE_LOOK, &elsewhere_bytes);
 #endif
 #define RT_PRESERVE_TRANSIENT_REALLOC(next_ptr) \
     do { \
@@ -863,7 +1123,34 @@ void* rt_realloc(void* ptr, int64_t size) {
         return next;
     }
 
+#if !defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+    if (elsewhere) {
+        /* A copy: rt_free takes the old block out of the scope that owns it. */
+        old_size = rt_ptrmap_size(elsewhere_bytes);
+        void* next = rt_alloc(size);
+        memcpy(next, ptr, old_size < (size_t)size ? old_size : (size_t)size);
+        rt_free((uint8_t*)ptr);
+        return next;
+    }
+#endif
+
     if (rt_mem_harden_enabled()) {
+#if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+        if (!persistent_tracked && !transient_tracked) {
+            const int forgotten = spl_object_entry_forget_v1(ptr, 1);
+            if (!forgotten) return NULL;
+            if (forgotten == SPL_OBJECT_ENTRY_REMOVED) {
+                /* No hidden header, and no size: let realloc move the bytes. */
+                void* moved = rt_oom_realloc("reallocation", ptr, (size_t)size);
+                void* next = rt_alloc(size);
+                /* As without the mode: the scope end leaves it alone. */
+                if (!rt_transient_raw_promote((uintptr_t)next)) rt_oom_panic("allocation registry", (uint64_t)size);
+                memcpy(next, moved, (size_t)size);
+                free(moved);
+                return next;
+            }
+        }
+#endif
         rt_mem_harden_require_tracked((uint8_t*)ptr, "rt_realloc");
         uint8_t* base = (uint8_t*)ptr - RT_MEM_HARDEN_HEADER_BYTES;
         old_size = *(size_t*)base;
@@ -886,11 +1173,11 @@ void* rt_realloc(void* ptr, int64_t size) {
 #if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
     if (!persistent_tracked && !spl_object_entry_forget_v1(ptr, 1)) return NULL;
 #endif
+    /* First: once realloc gives the old address back, another thread may get
+     * and register it. (rt_oom_realloc does not return on failure.) */
+    if (persistent_tracked) rt_persistent_raw_unregister(ptr);
     void* next = rt_oom_realloc("reallocation", ptr, (size_t)size);
     if (persistent_tracked) {
-        if ((uintptr_t)next != (uintptr_t)ptr) {
-            rt_persistent_raw_unregister(ptr);
-        }
         if (!rt_persistent_raw_register(next, (size_t)size)) rt_oom_panic("allocation registry", (uint64_t)size);
         if ((size_t)size > persistent_old_size) {
             memset((uint8_t*)next + persistent_old_size, 0,
@@ -901,30 +1188,50 @@ void* rt_realloc(void* ptr, int64_t size) {
     return next;
 }
 
+/* What the caller of rt_free_struct_unregistered already knows. */
+typedef enum {
+    RT_FREE_ANY,        /* nothing */
+    RT_FREE_BATCH,      /* the end of a scope (or of a JIT sandbox run): the blocks are its own to free */
+    RT_FREE_CLAIMED     /* it took the raw-registry entry: a raw block */
+} RtFreeOrigin;
+
 /* rt_free after the struct-registry entry is gone: the caller already passed
  * the owner-thread check and unregistered `ptr`. */
-static void rt_free_struct_unregistered(uint8_t* ptr) {
-    if (rt_mem_guard_is_slot(ptr)) {
-        /* Guard slots are never transient-scope-owned and never enter the
-         * harden quarantine -- guard_free_sampled already PROT_NONEs the
-         * whole mapping, which is the stronger (page-fault) protection. */
+static void rt_free_struct_unregistered(uint8_t* ptr, RtFreeOrigin origin) {
+    const int guard_slot = rt_mem_guard_is_slot(ptr);
+    if (!guard_slot && rt_mem_harden_enabled()) {
+        int proven = origin == RT_FREE_CLAIMED;
+#if !defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+        if (origin == RT_FREE_ANY) proven = rt_transient_raw_elsewhere(ptr, RT_SCOPE_TAKE, NULL);
+#endif
+        if (!proven) rt_mem_harden_require_tracked(ptr, "rt_free");
         rt_persistent_raw_unregister(ptr);
         rt_transient_raw_erase(ptr);
+        size_t size = __atomic_fetch_or(
+            rt_mem_harden_header((uintptr_t)ptr),
+            RT_MEM_HARDEN_FREED_BIT | (origin == RT_FREE_BATCH ? RT_MEM_HARDEN_SCOPE_BIT : 0), __ATOMIC_ACQ_REL);
+        if (size & RT_MEM_HARDEN_FREED_BIT) {
+            rt_mem_harden_double_free((uintptr_t)ptr, size, 0);
+        }
+        memset(ptr, RT_MEM_HARDEN_POISON_BYTE, size);
+        rt_mem_quarantine_push(ptr);
+        return;
+    }
+    const int registered = rt_persistent_raw_unregister(ptr);
+    const int owned = rt_transient_raw_erase(ptr);
+#if !defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+    /* Memory that no scope owns either did not come from rt_alloc: just free. */
+    if (!registered && !owned && origin == RT_FREE_ANY) rt_transient_raw_elsewhere(ptr, RT_SCOPE_TAKE, NULL);
+#else
+    (void)registered;
+    (void)owned;
+#endif
+    if (guard_slot) {
+        /* Guard slots never enter the harden quarantine -- guard_free_sampled already PROT_NONEs the
+         * whole mapping, which is the stronger (page-fault) protection. */
         rt_mem_guard_free_sampled(ptr);
         return;
     }
-    if (rt_mem_harden_enabled()) {
-        rt_mem_harden_require_tracked(ptr, "rt_free");
-        rt_persistent_raw_unregister(ptr);
-        rt_transient_raw_erase(ptr);
-        uint8_t* base = ptr - RT_MEM_HARDEN_HEADER_BYTES;
-        size_t size = *(size_t*)base;
-        memset(ptr, RT_MEM_HARDEN_POISON_BYTE, size);
-        rt_mem_quarantine_push(ptr, base, size);
-        return;
-    }
-    rt_persistent_raw_unregister(ptr);
-    rt_transient_raw_erase(ptr);
     free(ptr);
 }
 
@@ -935,11 +1242,26 @@ void rt_free(uint8_t* ptr) {
      * registry entry and a later double free. */
 #if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
     if (!rt_transient_raw_owner_thread_allows()) return;
-    if (!spl_object_entry_forget_v1(ptr, 0)) return;
+    const int forgotten = spl_object_entry_forget_v1(ptr, 0);
+    if (!forgotten) return;
 #endif
     rt_struct_alloc_unregister(ptr);
     rt_struct_type_unregister_ptr(ptr);
-    rt_free_struct_unregistered(ptr);
+#if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+    /* An object header does not come from rt_alloc, so it has no hidden header. */
+    if (forgotten == SPL_OBJECT_ENTRY_REMOVED && rt_mem_harden_enabled() && !rt_mem_raw_tracked(ptr)) {
+        free(ptr);
+        return;
+    }
+#endif
+    rt_free_struct_unregistered(ptr, RT_FREE_ANY);
+}
+
+/* rt_free of a raw block after spl_persistent_raw_unregister_v1. */
+void spl_free_claimed_raw_v1(void* ptr) {
+    rt_struct_alloc_unregister(ptr);
+    rt_struct_type_unregister_ptr(ptr);
+    rt_free_struct_unregistered((uint8_t*)ptr, RT_FREE_CLAIMED);
 }
 
 /* rt_free of every non-null pointer in `ptrs`, with the struct-registry write
@@ -961,7 +1283,7 @@ void spl_free_batch_v1(uint8_t** ptrs, size_t count) {
     }
     rt_persistent_raw_lock_release();
     for (size_t i = 0; i < count; i++) {
-        if (ptrs[i]) rt_free_struct_unregistered(ptrs[i]);
+        if (ptrs[i]) rt_free_struct_unregistered(ptrs[i], RT_FREE_BATCH);
     }
 }
 

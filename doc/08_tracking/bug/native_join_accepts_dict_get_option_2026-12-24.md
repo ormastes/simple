@@ -1,6 +1,6 @@
 # Native: join accepts d.get(k) as an element
 
-**Status:** open (P3)
+**Status:** verification_pending (P3)
 
 ```simple
 var d: Dict<text, text> = {}

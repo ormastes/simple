@@ -15,6 +15,9 @@
 # Usage:
 #   sh scripts/check/check-platform-wide-rc-contracts.shs [--root <dir>]
 #   sh scripts/check/check-platform-wide-rc-contracts.shs --selftest
+#   sh scripts/check/check-platform-wide-rc-contracts.shs --contracts
+#     (required PR check: own self-test plus the checks of the repository files,
+#      without the self-tests of the release scripts of item 5)
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
@@ -26,9 +29,35 @@ check_repo_contracts() {
   _cr_root=$1
   _rc_yml="$_cr_root/.github/workflows/platform-wide-rc.yml"
   _tools_yml="$_cr_root/.github/workflows/platform-wide-tools-rc.yml"
+  _ladder_yml="$_cr_root/.github/workflows/phase-ladder.yml"
 
   [ -f "$_rc_yml" ] || { echo "FAIL — missing $_rc_yml" >&2; return 1; }
   [ -f "$_tools_yml" ] || { echo "FAIL — missing $_tools_yml" >&2; return 1; }
+  [ -f "$_ladder_yml" ] || { echo "FAIL — missing $_ladder_yml" >&2; return 1; }
+
+  # actions/download-artifact without a name puts a single match straight into
+  # `path`, so a run with one artifact loses its folder. A step that uses it must
+  # hold the plain line `name: <artifact>` directly under a plain `with:` line;
+  # every other spelling is refused. The full sets come through `gh run download -p`.
+  for _set in "$_rc_yml platform-rc-" "$_tools_yml platform-tools-" "$_ladder_yml ladder-" "$_ladder_yml ladder-linux-x86_64-r"; do
+    awk '
+      function flush() { if (uses && !named) { print FILENAME ":" uses > "/dev/stderr"; bad = 1 } uses = 0; named = 0; w = -1 }
+      /^ *(#|$)/ { next }
+      { sub(/\r$/, ""); match($0, /^ */); n = RLENGTH }
+      n < 6 || /^ *- / { flush() }
+      tolower($0) ~ /actions\/download-artifact/ { uses = NR }
+      n <= w { w = -1 }
+      /^ +with:$/ { w = n; next }
+      w >= 0 && n == w + 2 && /^ +name: [A-Za-z0-9][A-Za-z0-9._-]*$/ { named = 1 }
+      END { flush(); exit bad }' "${_set% *}" || {
+      echo "FAIL — the lines above use actions/download-artifact without a plain artifact name: a run with one artifact would count as missing" >&2
+      return 1
+    }
+    grep -Eq "^ *gh run download .* -p '${_set##* }\*' -D " "${_set% *}" || {
+      echo "FAIL — ${_set% *} does not fetch '${_set##* }*' with gh run download -p" >&2
+      return 1
+    }
+  done
 
   for _wf in "$_rc_yml" "$_tools_yml"; do
     if grep -Eq -- '--file-workers[= ]+0([[:space:]]|\\|$)' "$_wf"; then
@@ -62,11 +91,10 @@ check_repo_contracts() {
     return 1
   }
   # inputs are empty on a schedule, so the publish job must name both cases.
-  grep -Fq "(github.event_name == 'schedule' && vars.SCHEDULED_RC_PUBLISH == 'true' || github.event_name != 'schedule' && inputs.publish != false)" "$_rc_yml" || {
+  grep -Fq "(github.event_name == 'schedule' || inputs.publish != false) && (github.event_name != 'schedule' || vars.SCHEDULED_RC_PUBLISH == 'true')" "$_rc_yml" || {
     echo "FAIL — $_rc_yml: a scheduled run must publish only with vars.SCHEDULED_RC_PUBLISH" >&2
     return 1
   }
-  _ladder_yml="$_cr_root/.github/workflows/phase-ladder.yml"
   grep -Fq "(github.event_name != 'workflow_dispatch' && vars.SCHEDULED_RC_PUBLISH == 'true' || inputs.publish && !inputs.retain_handoff && !inputs.recover_rung2_cache_run)" "$_ladder_yml" || {
     echo "FAIL — $_ladder_yml: a push or scheduled run must publish only with vars.SCHEDULED_RC_PUBLISH" >&2
     return 1
@@ -123,6 +151,7 @@ check_repo_contracts() {
     sh "$_cr_root/scripts/release/cross-compile-platform-tools.shs" --selftest
     sh "$_cr_root/scripts/release/platform-wide-rc-manifest.shs" --selftest
     sh "$_cr_root/scripts/release/platform-wide-tools-manifest.shs" --selftest
+    sh "$_cr_root/scripts/release/compiler-native-smoke.shs" --selftest
     if [ -f "$_cr_root/scripts/release/package-libs-rc.shs" ]; then
       sh "$_cr_root/scripts/release/package-libs-rc.shs" --selftest
     fi
@@ -176,12 +205,13 @@ on:
         default: '0'
 jobs:
   build:
-    if: always() && (github.event_name == 'schedule' && vars.SCHEDULED_RC_PUBLISH == 'true' || github.event_name != 'schedule' && inputs.publish != false)
+    if: always() && (github.event_name == 'schedule' || inputs.publish != false) && (github.event_name != 'schedule' || vars.SCHEDULED_RC_PUBLISH == 'true')
     steps:
       - if: (github.event_name == 'schedule' || inputs.build_host_from_commit != false)
         run: |
           if [ "$LIBRARY_UNITS" = "1" ]; then set -- "$@" --library-units; else set -- "$@" --no-library-units; fi
           gh workflow run platform-wide-tools-rc.yml -f "build_threads=2" -f "library_units=0"
+          gh run download "$GITHUB_RUN_ID" -p 'platform-rc-*' -D in
   linux-phase3-build:
     steps:
       - with:
@@ -209,6 +239,7 @@ jobs:
     steps:
       - run: |
           if [ "$LIBRARY_UNITS" = "1" ]; then set -- "$@" --library-units; else set -- "$@" --no-library-units; fi
+          gh run download "$GITHUB_RUN_ID" -p 'platform-tools-*' -D in
 EOF
   for _sf in cross-compile-platform-rc.shs native-platform-rc.shs cross-compile-platform-tools.shs; do
     {
@@ -243,17 +274,24 @@ EOF
   cp "$_st_tmp/good/.github/workflows/platform-wide-tools-rc.yml" "$_st_tmp/badp3host/.github/workflows/platform-wide-tools-rc.yml"
   sed 's#host/host-compiler#host/simple#' "$_st_tmp/good/.github/workflows/platform-wide-rc.yml" > "$_st_tmp/badp3host/.github/workflows/platform-wide-rc.yml"
 
-  printf '%s\n' "    if: always() && (github.event_name != 'workflow_dispatch' && vars.SCHEDULED_RC_PUBLISH == 'true' || inputs.publish && !inputs.retain_handoff && !inputs.recover_rung2_cache_run)" > "$_st_tmp/good/.github/workflows/phase-ladder.yml"
+  printf '%s\n' "    if: always() && (github.event_name != 'workflow_dispatch' && vars.SCHEDULED_RC_PUBLISH == 'true' || inputs.publish && !inputs.retain_handoff && !inputs.recover_rung2_cache_run)" \
+    "          gh run download x -p 'ladder-*' -D in" "          gh run download x -p 'ladder-linux-x86_64-r*' -D in" > "$_st_tmp/good/.github/workflows/phase-ladder.yml"
   for _sd in bad badflag badcdev badcdev_shs badp3backfill badp3host; do
     cp "$_st_tmp/good/.github/workflows/phase-ladder.yml" "$_st_tmp/$_sd/.github/workflows/phase-ladder.yml"
   done
   # A schedule that publishes without the variable, once per workflow.
   for _sf in platform-wide-rc phase-ladder; do
     cp -R "$_st_tmp/good" "$_st_tmp/sched-$_sf"
-    sed "s/ && vars.SCHEDULED_RC_PUBLISH == 'true'//" "$_st_tmp/good/.github/workflows/$_sf.yml" > "$_st_tmp/sched-$_sf/.github/workflows/$_sf.yml"
+    sed -e "s/ && (github.event_name != 'schedule' || vars.SCHEDULED_RC_PUBLISH == 'true')//" -e "s/ && vars.SCHEDULED_RC_PUBLISH == 'true'//" "$_st_tmp/good/.github/workflows/$_sf.yml" > "$_st_tmp/sched-$_sf/.github/workflows/$_sf.yml"
   done
 
   RUN_SELFTESTS=0
+  cp -R "$_st_tmp/good" "$_st_tmp/nohandoff"; sed '/ladder-linux/d' "$_st_tmp/good/.github/workflows/phase-ladder.yml" > "$_st_tmp/nohandoff/.github/workflows/phase-ladder.yml"
+  cp -R "$_st_tmp/good" "$_st_tmp/noladder"; rm "$_st_tmp/noladder/.github/workflows/phase-ladder.yml"
+  for _sf in "nohandoff does not fetch 'ladder-linux-x86_64-r" "noladder FAIL — missing"; do
+    _msg=$(check_repo_contracts "$_st_tmp/${_sf%% *}" 2>&1) && { echo "SELFTEST FAIL: ${_sf%% *} passed" >&2; exit 1; }
+    case "$_msg" in *"${_sf#* }"*) ;; *) echo "SELFTEST FAIL: ${_sf%% *} refused for another reason: $_msg" >&2; exit 1 ;; esac
+  done
   for _sf in platform-wide-rc phase-ladder; do
     _msg=$(check_repo_contracts "$_st_tmp/sched-$_sf" 2>&1) && { echo "SELFTEST FAIL: $_sf.yml may publish on a schedule" >&2; exit 1; }
     case "$_msg" in *"only with vars.SCHEDULED_RC_PUBLISH"*) ;; *) echo "SELFTEST FAIL: $_sf.yml refused for another reason: $_msg" >&2; exit 1 ;; esac
@@ -279,17 +317,54 @@ EOF
     echo "SELFTEST FAIL: badp3backfill fixture missing simple-compiler-backfill build passed unexpectedly" >&2
     exit 1
   fi
+  # One case per spelling of a download that can match several artifacts. The
+  # first line is a control: the same step with a plain name passes.
+  _dl='      - name: Fetch\n        uses: actions/download-artifact@v7\n'
+  _n=0
+  while IFS= read -r _form; do
+    rm -rf "$_st_tmp/dl"; cp -R "$_st_tmp/good" "$_st_tmp/dl"
+    printf "$_dl$_form\n" >> "$_st_tmp/dl/.github/workflows/platform-wide-tools-rc.yml"
+    _rc=0; _msg=$(check_repo_contracts "$_st_tmp/dl" 2>&1) || _rc=1
+    if [ "$_n" -eq 0 ]; then
+      [ "$_rc" -eq 0 ] || { echo "SELFTEST FAIL: a download by plain name was refused: $_msg" >&2; exit 1; }
+    else
+      case "$_rc:$_msg" in 1:*"without a plain artifact name"*) ;; *) echo "SELFTEST FAIL: download form $_n was not refused for its form ($_form): $_msg" >&2; exit 1 ;; esac
+    fi
+    _n=$((_n + 1))
+  done <<'EOF'
+        with:\n          name: platform-tools-x\n          path: x
+        with:\n          pattern: platform-tools-*\n          path: x
+        with:\n          pattern: >-\n            platform-tools-*\n          path: x
+        with: { pattern: platform-tools-*, path: x }
+        with:\n          "pattern": platform-tools-*\n          path: x
+        with:\n          pattern : platform-tools-*\n          path: x
+        with:\n          pattern: "platform-*"\n          path: x
+        with:\n          path: x
+        with:\n          name: ""\n          path: x
+        with:\n          name: ${{ inputs.none }}\n          path: x
+EOF
+  [ "$_n" -eq 10 ] || { echo "SELFTEST FAIL: $_n of 10 download forms were read" >&2; exit 1; }
+  for _sf in platform-wide-rc platform-wide-tools-rc phase-ladder; do
+    rm -rf "$_st_tmp/dl"; cp -R "$_st_tmp/good" "$_st_tmp/dl"
+    grep -v 'gh run download' "$_st_tmp/good/.github/workflows/$_sf.yml" > "$_st_tmp/dl/.github/workflows/$_sf.yml"
+    _msg=$(check_repo_contracts "$_st_tmp/dl" 2>&1) && { echo "SELFTEST FAIL: $_sf.yml without gh run download passed" >&2; exit 1; }
+    case "$_msg" in *"with gh run download -p"*) ;; *) echo "SELFTEST FAIL: $_sf.yml refused for another reason: $_msg" >&2; exit 1 ;; esac
+  done
   if check_repo_contracts "$_st_tmp/badp3host" >/dev/null 2>&1; then
     echo "SELFTEST FAIL: badp3host fixture testing host/simple passed unexpectedly" >&2
     exit 1
   fi
-  echo "PASS — check-platform-wide-rc-contracts selftest (9 fixtures)"
+  echo "PASS — check-platform-wide-rc-contracts selftest (24 fixtures)"
 }
 
 case "${1:-}" in
   --selftest)
     run_self_tests
     exit 0
+    ;;
+  --contracts)
+    ( run_self_tests )
+    RUN_SELFTESTS=0
     ;;
   --root)
     ROOT=${2:?}
@@ -302,7 +377,7 @@ case "${1:-}" in
   "")
     ;;
   *)
-    echo "usage: $0 [--root <dir>] [--selftest]" >&2
+    echo "usage: $0 [--root <dir>] [--selftest|--contracts]" >&2
     exit 2
     ;;
 esac

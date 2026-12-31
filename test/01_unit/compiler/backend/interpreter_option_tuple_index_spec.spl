@@ -1,0 +1,70 @@
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# Regression spec for selfhosted_nested_fn_self_call_unresolved_2026-12-22 residual
+# (persistent_sorted_map_spec.spl:240): a `T?` is opened (`if val`, `unwrap`)
+# before it is indexed; the interpreter does not open it on its own.
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn run_interp(src: text) -> text:
+    val module = parse_full_frontend(src, "opt_index_main.spl", "opt_index_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("opt_index_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(BackendResult.Value(Value.Int(n))): "{n}"
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "self-hosted interpreter: indexing an optional tuple or array":
+    it "refuses an index on an optional nobody opened":
+        for body in ["entry()[0]", "val e = entry()\n    e[0]", "xs()[1]"]:
+            val src = """
+fn entry() -> (i64, text)?:
+    (1, "one")
+
+fn xs() -> [i64]?:
+    [10, 20, 30]
+
+fn main() -> i64:
+    """ + body + "\n"
+            expect(run_interp(src)).to_contain("err:indexing requires an array")
+
+    it "indexes a tuple opened with if val":
+        val src = """
+fn min_entry() -> (i64, text)?:
+    (1, "one")
+
+fn main() -> text:
+    if val entry = min_entry():
+        return "{entry[0]}:{entry[1]}"
+    "none"
+"""
+        expect(run_interp(src)).to_equal("1:one")
+
+    it "indexes an array opened with unwrap":
+        val src = """
+fn maybe_list() -> [i64]?:
+    [10, 20, 30]
+
+fn main() -> i64:
+    val xs = maybe_list()
+    xs.unwrap()[1]
+"""
+        expect(run_interp(src)).to_equal("20")
+
+    it "fails when indexing None":
+        val src = """
+fn empty_entry() -> (i64, text)?:
+    None
+
+fn main() -> i64:
+    val entry = empty_entry()
+    entry[0]
+"""
+        expect(run_interp(src)).to_contain("err:indexing requires an array")

@@ -766,10 +766,31 @@ impl MirLowering:
                         return Some(found)
         None
 
+    me receiver_is_optional_v1(receiver: HirExpr, local: LocalId) -> bool:
+        """True when `receiver` / `local` is an Optional value (`T?`) that has
+        not been unwrapped; prevents `char?` from silently entering unboxed
+        `char` builtin arms."""
+        if self.option_value_locals.contains(local.id):
+            return true
+        if self.local_declared_hir_type_is_optional(local.id):
+            return true
+        if self.option_inner_hir_type_for_local(receiver, local) != None:
+            return true
+        false
+
     me unresolved_receiver_is_text_v1(receiver: HirExpr, local: LocalId, declared_text_receiver: bool) -> bool:
         """Positive text proof for an Unresolved builtin text method: the
-        declared receiver type, the lowered local's text flag, or its
-        retained HIR type. Never guesses from the method name."""
+        declared receiver type, the lowered local's text flag, its retained
+        HIR type, or a declared container/slice text read. Never guesses from
+        the method name, and never classifies an unboxed char or optional
+        char local as text (while preserving narrowed decoded text? locals
+        such as `val x = d.get(k); if x != None: x.char_count()`)."""
+        if self.local_is_char_v1(local):
+            return false
+        if val opt_inner = self.option_inner_hir_type_for_local(receiver, local):
+            match opt_inner.kind:
+                case HirTypeKind.Char: return false
+                case _: ()
         if declared_text_receiver:
             return true
         if self.local_is_str(local):
@@ -777,10 +798,178 @@ impl MirLowering:
         if self.local_hir_type_is_str(local):
             return true
         if val bound_type = self.enum_match_expr_type(receiver):
-            match bound_type.kind:
-                case HirTypeKind.Str: return true
-                case _: ()
+            if bound_type != None and bound_type != 0:
+                match bound_type.kind:
+                    case HirTypeKind.Str: return true
+                    case _: ()
+        if val declared_type = self.method_call_receiver_declared_type_v1(receiver):
+            if declared_type != None and declared_type != 0:
+                match declared_type.kind:
+                    case HirTypeKind.Str: return true
+                    case _: ()
         false
+
+    me lower_char_code_at_v1(char_local: LocalId, idx_expr: HirExpr, span: Span) -> LocalId:
+        """`c.char_code_at(idx)` on a proven unboxed `char` (e.g. `s[0]` under
+        ADR-005): returns the scalar code point at index 0, and 0 for any
+        other index, matching 1-character text `char_code_at` without allocating."""
+        val idx_raw = self.lower_text_index_operand(idx_expr)
+        var b = self.builder
+        val idx_i64 = b.emit_cast(mir_operand_copy(idx_raw), MirType.i64())
+        val zero_cmp = b.emit_const_int(0)
+        val is_zero = b.emit_binop(MirBinOp.Eq, mir_operand_copy(idx_i64), mir_operand_copy(zero_cmp), MirType.bool())
+        val hit_blk = b.new_block(Some("char_code_at_hit"))
+        val oob_blk = b.new_block(Some("char_code_at_oob"))
+        val done_blk = b.new_block(Some("char_code_at_done"))
+        val out_code = b.new_local(None, MirType.i64(), LocalKind.Var)
+        b.terminate_if(mir_operand_copy(is_zero), hit_blk, oob_blk)
+        b.switch_to_block(hit_blk)
+        val cp_wide = b.emit_cast(mir_operand_copy(char_local), MirType.i64())
+        val cp_val = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(cp_wide), mir_operand_copy(b.emit_const_int(2097151)), MirType.i64())
+        b.emit_copy(out_code, cp_val)
+        b.terminate_goto(done_blk)
+        b.switch_to_block(oob_blk)
+        val oob_zero = b.emit_const_int(0)
+        b.emit_copy(out_code, oob_zero)
+        b.terminate_goto(done_blk)
+        b.switch_to_block(done_blk)
+        self.builder = b
+        self.remember_local_hir_type(out_code.id, HirType(kind: HirTypeKind.Int(64, true), span: span), 2, 0)
+        out_code
+
+    me lower_char_len_v1(receiver: HirExpr, char_local: LocalId, method: text) -> LocalId:
+        """`c.len()`, `c.length()` or `c.is_empty()` on a proven unboxed `char`:
+        1 or false. The program's own `is_empty` for a `char` comes first: a method
+        of `impl char` or of a trait, then a function `is_empty(c: char)`."""
+        val char_type = HirType(kind: HirTypeKind.Char, span: receiver.span)
+        val no_place = LocalId(id: -1)
+        if val own = self.try_lower_scalar_trait_method_v1(receiver, method, [], Some(char_type), "", true, char_local, 0, no_place, no_place, -1, char_local):
+            return own
+        if val called = self.try_lower_unresolved_scalar_or_option_ufcs_v1(receiver, char_local, method, [], Some(char_type), 0, no_place, no_place, -1):
+            return called
+        var b = self.builder
+        if method == "is_empty":
+            val not_empty = b.emit_const_bool(false)
+            self.builder = b
+            return not_empty
+        val one = b.emit_const_int(1)
+        self.builder = b
+        self.remember_local_hir_type(one.id, HirType(kind: HirTypeKind.Int(64, true), span: receiver.span), 2, 0)
+        one
+
+    me lower_char_byte_len_v1(char_local: LocalId, span: Span) -> LocalId:
+        """`c.byte_len()` on a proven unboxed `char`: UTF-8 width (1..=4)."""
+        var b = self.builder
+        val cp_wide = b.emit_cast(mir_operand_copy(char_local), MirType.i64())
+        val cp = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(cp_wide), mir_operand_copy(b.emit_const_int(2097151)), MirType.i64())
+        val c1 = b.emit_const_int(1)
+        val c128 = b.emit_const_int(128)
+        val c2048 = b.emit_const_int(2048)
+        val c65536 = b.emit_const_int(65536)
+        val g2 = b.emit_cast(mir_operand_copy(b.emit_binop(MirBinOp.Ge, mir_operand_copy(cp), mir_operand_copy(c128), MirType.bool())), MirType.i64())
+        val g3 = b.emit_cast(mir_operand_copy(b.emit_binop(MirBinOp.Ge, mir_operand_copy(cp), mir_operand_copy(c2048), MirType.bool())), MirType.i64())
+        val g4 = b.emit_cast(mir_operand_copy(b.emit_binop(MirBinOp.Ge, mir_operand_copy(cp), mir_operand_copy(c65536), MirType.bool())), MirType.i64())
+        val w12 = b.emit_binop(MirBinOp.Add, mir_operand_copy(c1), mir_operand_copy(g2), MirType.i64())
+        val w123 = b.emit_binop(MirBinOp.Add, mir_operand_copy(w12), mir_operand_copy(g3), MirType.i64())
+        val width = b.emit_binop(MirBinOp.Add, mir_operand_copy(w123), mir_operand_copy(g4), MirType.i64())
+        self.builder = b
+        self.remember_local_hir_type(width.id, HirType(kind: HirTypeKind.Int(64, true), span: span), 2, 0)
+        width
+
+    me lower_char_byte_at_v1(char_local: LocalId, idx_expr: HirExpr, span: Span) -> LocalId:
+        """`c.byte_at(idx)` on a proven unboxed `char`: UTF-8 octet at `idx`,
+        or 0 for negative / out-of-range indices, without heap allocation."""
+        val idx_raw = self.lower_text_index_operand(idx_expr)
+        var b = self.builder
+        val idx_i64 = b.emit_cast(mir_operand_copy(idx_raw), MirType.i64())
+        val cp_wide = b.emit_cast(mir_operand_copy(char_local), MirType.i64())
+        val cp = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(cp_wide), mir_operand_copy(b.emit_const_int(2097151)), MirType.i64())
+        val packed = b.new_local(None, MirType.i64(), LocalKind.Var)
+        val blen = b.new_local(None, MirType.i64(), LocalKind.Var)
+        val out_byte = b.new_local(None, MirType.i64(), LocalKind.Var)
+
+        val b1_blk = b.new_block(Some("char_ba_len1"))
+        val chk2_blk = b.new_block(Some("char_ba_chk2"))
+        val b2_blk = b.new_block(Some("char_ba_len2"))
+        val chk3_blk = b.new_block(Some("char_ba_chk3"))
+        val b3_blk = b.new_block(Some("char_ba_len3"))
+        val b4_blk = b.new_block(Some("char_ba_len4"))
+        val idx_chk_blk = b.new_block(Some("char_ba_idx_chk"))
+        val in_bounds_blk = b.new_block(Some("char_ba_hit"))
+        val oob_blk = b.new_block(Some("char_ba_oob"))
+        val done_blk = b.new_block(Some("char_ba_done"))
+
+        val lim1 = b.emit_const_int(128)
+        val is_b1 = b.emit_binop(MirBinOp.Lt, mir_operand_copy(cp), mir_operand_copy(lim1), MirType.bool())
+        b.terminate_if(mir_operand_copy(is_b1), b1_blk, chk2_blk)
+
+        b.switch_to_block(b1_blk)
+        b.emit_copy(packed, cp)
+        b.emit_copy(blen, b.emit_const_int(1))
+        b.terminate_goto(idx_chk_blk)
+
+        b.switch_to_block(chk2_blk)
+        val lim2 = b.emit_const_int(2048)
+        val is_b2 = b.emit_binop(MirBinOp.Lt, mir_operand_copy(cp), mir_operand_copy(lim2), MirType.bool())
+        b.terminate_if(mir_operand_copy(is_b2), b2_blk, chk3_blk)
+
+        b.switch_to_block(b2_blk)
+        val b2_0 = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(b.emit_const_int(192)), mir_operand_copy(b.emit_binop(MirBinOp.Shr, mir_operand_copy(cp), mir_operand_copy(b.emit_const_int(6)), MirType.i64())), MirType.i64())
+        val b2_1 = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(b.emit_const_int(128)), mir_operand_copy(b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(cp), mir_operand_copy(b.emit_const_int(63)), MirType.i64())), MirType.i64())
+        val p2 = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(b2_0), mir_operand_copy(b.emit_binop(MirBinOp.Shl, mir_operand_copy(b2_1), mir_operand_copy(b.emit_const_int(8)), MirType.i64())), MirType.i64())
+        b.emit_copy(packed, p2)
+        b.emit_copy(blen, b.emit_const_int(2))
+        b.terminate_goto(idx_chk_blk)
+
+        b.switch_to_block(chk3_blk)
+        val lim3 = b.emit_const_int(65536)
+        val is_b3 = b.emit_binop(MirBinOp.Lt, mir_operand_copy(cp), mir_operand_copy(lim3), MirType.bool())
+        b.terminate_if(mir_operand_copy(is_b3), b3_blk, b4_blk)
+
+        b.switch_to_block(b3_blk)
+        val b3_0 = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(b.emit_const_int(224)), mir_operand_copy(b.emit_binop(MirBinOp.Shr, mir_operand_copy(cp), mir_operand_copy(b.emit_const_int(12)), MirType.i64())), MirType.i64())
+        val b3_1 = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(b.emit_const_int(128)), mir_operand_copy(b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(b.emit_binop(MirBinOp.Shr, mir_operand_copy(cp), mir_operand_copy(b.emit_const_int(6)), MirType.i64())), mir_operand_copy(b.emit_const_int(63)), MirType.i64())), MirType.i64())
+        val b3_2 = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(b.emit_const_int(128)), mir_operand_copy(b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(cp), mir_operand_copy(b.emit_const_int(63)), MirType.i64())), MirType.i64())
+        val p3_01 = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(b3_0), mir_operand_copy(b.emit_binop(MirBinOp.Shl, mir_operand_copy(b3_1), mir_operand_copy(b.emit_const_int(8)), MirType.i64())), MirType.i64())
+        val p3 = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(p3_01), mir_operand_copy(b.emit_binop(MirBinOp.Shl, mir_operand_copy(b3_2), mir_operand_copy(b.emit_const_int(16)), MirType.i64())), MirType.i64())
+        b.emit_copy(packed, p3)
+        b.emit_copy(blen, b.emit_const_int(3))
+        b.terminate_goto(idx_chk_blk)
+
+        b.switch_to_block(b4_blk)
+        val b4_0_hi = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(b.emit_binop(MirBinOp.Shr, mir_operand_copy(cp), mir_operand_copy(b.emit_const_int(18)), MirType.i64())), mir_operand_copy(b.emit_const_int(7)), MirType.i64())
+        val b4_0 = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(b.emit_const_int(240)), mir_operand_copy(b4_0_hi), MirType.i64())
+        val b4_1 = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(b.emit_const_int(128)), mir_operand_copy(b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(b.emit_binop(MirBinOp.Shr, mir_operand_copy(cp), mir_operand_copy(b.emit_const_int(12)), MirType.i64())), mir_operand_copy(b.emit_const_int(63)), MirType.i64())), MirType.i64())
+        val b4_2 = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(b.emit_const_int(128)), mir_operand_copy(b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(b.emit_binop(MirBinOp.Shr, mir_operand_copy(cp), mir_operand_copy(b.emit_const_int(6)), MirType.i64())), mir_operand_copy(b.emit_const_int(63)), MirType.i64())), MirType.i64())
+        val b4_3 = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(b.emit_const_int(128)), mir_operand_copy(b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(cp), mir_operand_copy(b.emit_const_int(63)), MirType.i64())), MirType.i64())
+        val p4_01 = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(b4_0), mir_operand_copy(b.emit_binop(MirBinOp.Shl, mir_operand_copy(b4_1), mir_operand_copy(b.emit_const_int(8)), MirType.i64())), MirType.i64())
+        val p4_23 = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(b.emit_binop(MirBinOp.Shl, mir_operand_copy(b4_2), mir_operand_copy(b.emit_const_int(16)), MirType.i64())), mir_operand_copy(b.emit_binop(MirBinOp.Shl, mir_operand_copy(b4_3), mir_operand_copy(b.emit_const_int(24)), MirType.i64())), MirType.i64())
+        val p4 = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(p4_01), mir_operand_copy(p4_23), MirType.i64())
+        b.emit_copy(packed, p4)
+        b.emit_copy(blen, b.emit_const_int(4))
+        b.terminate_goto(idx_chk_blk)
+
+        b.switch_to_block(idx_chk_blk)
+        val ge0 = b.emit_binop(MirBinOp.Ge, mir_operand_copy(idx_i64), mir_operand_copy(b.emit_const_int(0)), MirType.bool())
+        val lt_len = b.emit_binop(MirBinOp.Lt, mir_operand_copy(idx_i64), mir_operand_copy(blen), MirType.bool())
+        val in_range = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(ge0), mir_operand_copy(lt_len), MirType.bool())
+        b.terminate_if(mir_operand_copy(in_range), in_bounds_blk, oob_blk)
+
+        b.switch_to_block(in_bounds_blk)
+        val shift_bits = b.emit_binop(MirBinOp.Shl, mir_operand_copy(idx_i64), mir_operand_copy(b.emit_const_int(3)), MirType.i64())
+        val shifted = b.emit_binop(MirBinOp.Shr, mir_operand_copy(packed), mir_operand_copy(shift_bits), MirType.i64())
+        val octet = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(shifted), mir_operand_copy(b.emit_const_int(255)), MirType.i64())
+        b.emit_copy(out_byte, octet)
+        b.terminate_goto(done_blk)
+
+        b.switch_to_block(oob_blk)
+        b.emit_copy(out_byte, b.emit_const_int(0))
+        b.terminate_goto(done_blk)
+
+        b.switch_to_block(done_blk)
+        self.builder = b
+        self.remember_local_hir_type(out_byte.id, HirType(kind: HirTypeKind.Int(64, true), span: span), 2, 0)
+        out_byte
 
     # `text.count(needle)`: split out of lower_method_call, which is at its size budget.
     me lower_text_count_v1(count_receiver: LocalId, needle: HirExpr, span: Span) -> LocalId:
@@ -1431,9 +1620,24 @@ impl MirLowering:
         match slot.kind:
             case HirTypeKind.Optional(_) | HirTypeKind.Any: local
             case HirTypeKind.Named(_, _): self.option_record_argument_payload_v1(value, local, slot)
+            case HirTypeKind.Str:
+                if val str_inner = self.option_inner_hir_type_for_local(value, local):
+                    if str_inner.kind == HirTypeKind.Str:
+                        var b_str_unwrap = self.builder
+                        val trap_op = MirOperand(kind: MirOperandKind.Const(
+                            MirConstValue.Str("rt_unwrap_or_trap"),
+                            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                        ), call_origin: MirCallOrigin.Runtime)
+                        val unwrapped = b_str_unwrap.emit_call(trap_op, [mir_operand_copy(local)], MirType.i64())
+                        self.builder = b_str_unwrap
+                        if val word = unwrapped:
+                            val text_local = self.option_text_value(word, self.bootstrap_text_type())
+                            self.remember_local_hir_type(text_local.id, slot, 0, 0)
+                            return text_local
+                self.option_non_scalar_payload_argument_v1(value, local, slot, false)
             case _:
                 if not hir_type_is_plain_scalar(slot):
-                    return self.option_non_scalar_payload_argument_v1(value, local, slot)
+                    return self.option_non_scalar_payload_argument_v1(value, local, slot, false)
                 # `d.get(k)` of a dict without a declared type is the decoded word,
                 # marked as a runtime value: a container took it as tagged already.
                 if self.presence_scalar_word_bit(local) >= 0 and self.find_local_hir_type(local.id).is_none():
@@ -1603,6 +1807,9 @@ impl MirLowering:
                 supported = true
             case HirTypeKind.Unit:
                 supported = true
+            case HirTypeKind.Any:
+                # The payload is the tagged word itself.
+                supported = not is_nil_projection
             case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
                 # The payload is already a runtime array handle. Keep its
                 # word intact; element decoding happens on indexing. An
@@ -1822,6 +2029,8 @@ impl MirLowering:
                 b_err.terminate_goto(merge_block)
             else:
                 match carrier_payload_type.kind:
+                    case HirTypeKind.Any:
+                        fallback = self.box_runtime_value(self.box_value_for_any_v1(fallback, fallback_expr))
                     case HirTypeKind.Int(_, _) | HirTypeKind.Char:
                         # Same declared width on both merge edges as the Ok cast.
                         # Signed i64 keeps its historic plain copy (incl. the
@@ -1878,6 +2087,8 @@ impl MirLowering:
                     if is_text:
                         self.mark_decoded_text_option_local(result_local.id)
                 case _: ()
+        if carrier_payload_type.kind == HirTypeKind.Any and not is_nil_projection:
+            self.mark_any_word_v1(result_local)
         if result_is_optional:
             self.option_value_locals[result_local.id] = true
             self.mark_runtime_value_local(result_local.id)

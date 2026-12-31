@@ -1,0 +1,137 @@
+"""Prevention spec for union types across method signatures, impls, traits, enums, and lambdas.
+
+Bug: method_union_return_type_refused_in_class_body_2026-12-31
+Guards against regressions where union types in method parameter or return
+positions truncate method parsing, drop tuple-binding bodies (as seen in
+module_resolver/resolution.spl), or conflict with pipe closures / match arms.
+@req: REQ-SSPEC-UNIT
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.core.ast.{
+    ast_reset, module_get_decls, decl_get_tag, decl_get_name,
+    decl_get_param_types, decl_get_ret_type, decl_get_body, decl_get_is_trait
+}
+use compiler.core.types.{is_union_tag, union_tag_to_id, union_type_get_members}
+use compiler.frontend.core.frontend.{core_frontend_parse_reset}
+
+val TAG_IMPL = 9
+
+fn _find_method_decl(mangled_name: text) -> i64:
+    val decls = module_get_decls()
+    for d in decls:
+        if decl_get_tag(d) == TAG_IMPL or decl_get_is_trait(d) != 0:
+            val methods = decl_get_body(d)
+            for m in methods:
+                if decl_get_name(m) == mangled_name:
+                    return m
+    -1
+
+fn _union_member_count(type_tag: i64) -> i64:
+    if not is_union_tag(type_tag):
+        return 0
+    union_type_get_members(union_tag_to_id(type_tag)).len()
+
+describe "method union type parsing prevention":
+    it "parses union parameter types alongside union return types on class and impl methods":
+        ast_reset()
+        val src =
+            "class Converter:\n" +
+            "    fn convert(a: i64 | text, b: bool | i64 | text) -> text | i64 | bool:\n" +
+            "        val out = a\n" +
+            "        out\n"
+        expect(core_frontend_parse_reset(src, "method_union_params_prev.spl")).to_equal(true)
+        expect(module_get_decls().len()).to_equal(2)
+
+        val mid = _find_method_decl("Converter__convert")
+        expect(mid >= 0).to_equal(true)
+        expect(_union_member_count(decl_get_ret_type(mid))).to_equal(3)
+        expect(decl_get_body(mid).len()).to_equal(2)
+
+        # Param 0 is synthesized `self`; params 1 and 2 are `a` and `b`.
+        val ptypes = decl_get_param_types(mid)
+        expect(ptypes.len()).to_equal(3)
+        expect(_union_member_count(ptypes[1])).to_equal(2)
+        expect(_union_member_count(ptypes[2])).to_equal(3)
+
+    it "keeps tuple destructuring and subsequent methods inside an impl block with union return types":
+        ast_reset()
+        val src =
+            "struct ResolverLike:\n" +
+            "    root: text\n\n" +
+            "struct ResErr:\n" +
+            "    reason: text\n\n" +
+            "fn split_pair(s: text) -> (text, text):\n" +
+            "    (s, s)\n\n" +
+            "impl ResolverLike:\n" +
+            "    me load(dir_path: text) -> text | ResErr:\n" +
+            "        val init_path = dir_path + \"/__init__.spl\"\n" +
+            "        if init_path == \"\":\n" +
+            "            return ResErr(reason: \"empty\")\n" +
+            "        init_path\n\n" +
+            "    me resolve(name: text) -> Result<text, ResErr> | nil:\n" +
+            "        val (left, right) = split_pair(name)\n" +
+            "        if left == \"\":\n" +
+            "            return nil\n" +
+            "        Ok(self.root + right)\n"
+        expect(core_frontend_parse_reset(src, "resolver_like_union_impl_prev.spl")).to_equal(true)
+        # Expected top-level decls: ResolverLike, ResErr, split_pair, impl ResolverLike (4 total)
+        expect(module_get_decls().len()).to_equal(4)
+
+        val load_id = _find_method_decl("ResolverLike__load")
+        expect(load_id >= 0).to_equal(true)
+        expect(_union_member_count(decl_get_ret_type(load_id))).to_equal(2)
+        expect(decl_get_body(load_id).len()).to_equal(3)
+
+        val resolve_id = _find_method_decl("ResolverLike__resolve")
+        expect(resolve_id >= 0).to_equal(true)
+        expect(_union_member_count(decl_get_ret_type(resolve_id))).to_equal(2)
+        expect(decl_get_body(resolve_id).len()).to_equal(3)
+
+    it "parses union return types on enum methods and preserves match/closure pipes inside bodies":
+        ast_reset()
+        val src =
+            "enum Mode:\n" +
+            "    Fast\n" +
+            "    Slow\n" +
+            "    fn describe(x: i64) -> text | i64:\n" +
+            "        val f = |n| n + 1\n" +
+            "        val g = fn(v: i64 | text) -> text | i64:\n" +
+            "            v\n" +
+            "        match self:\n" +
+            "            Mode.Fast: f(x)\n" +
+            "            Mode.Slow: g(\"slow\")\n"
+        expect(core_frontend_parse_reset(src, "enum_union_ret_pipes_prev.spl")).to_equal(true)
+        # Expected top-level decls: Mode enum + synthetic impl Mode (2 total)
+        expect(module_get_decls().len()).to_equal(2)
+
+        val desc_id = _find_method_decl("Mode__describe")
+        expect(desc_id >= 0).to_equal(true)
+        expect(_union_member_count(decl_get_ret_type(desc_id))).to_equal(2)
+        expect(decl_get_body(desc_id).len()).to_equal(3)
+
+    it "parses multiple signature-only union methods in a trait without merging lines":
+        ast_reset()
+        val src =
+            "trait Codec:\n" +
+            "    fn encode(x: i64 | text) -> text | nil\n" +
+            "    fn decode(raw: text) -> Result<i64, text> | nil\n" +
+            "    fn tag() -> i64 | text | bool:\n" +
+            "        \"v1\"\n"
+        expect(core_frontend_parse_reset(src, "trait_multi_union_prev.spl")).to_equal(true)
+        # Trait stores its methods directly on decl_get_body without synthesizing a separate impl decl
+        expect(module_get_decls().len()).to_equal(1)
+
+        val enc_id = _find_method_decl("Codec__encode")
+        val dec_id = _find_method_decl("Codec__decode")
+        val tag_id = _find_method_decl("Codec__tag")
+        expect(enc_id >= 0).to_equal(true)
+        expect(dec_id >= 0).to_equal(true)
+        expect(tag_id >= 0).to_equal(true)
+
+        expect(_union_member_count(decl_get_ret_type(enc_id))).to_equal(2)
+        expect(decl_get_body(enc_id).len()).to_equal(0)
+        expect(_union_member_count(decl_get_ret_type(dec_id))).to_equal(2)
+        expect(decl_get_body(dec_id).len()).to_equal(0)
+        expect(_union_member_count(decl_get_ret_type(tag_id))).to_equal(3)
+        expect(decl_get_body(tag_id).len()).to_equal(1)

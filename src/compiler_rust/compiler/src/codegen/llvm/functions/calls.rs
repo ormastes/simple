@@ -128,7 +128,9 @@ fn qualified_runtime_arity(method: &str, rt_name: &str) -> Option<usize> {
         | "rt_is_none_variant"
         | "rt_is_some"
         | "rt_is_present"
-        | "rt_enum_payload" => Some(1),
+        | "rt_enum_payload"
+        | "rt_enum_payload_tagged"
+        | "rt_unwrap_or_trap_tagged" => Some(1),
         "rt_string_starts_with"
         | "rt_string_ends_with"
         | "rt_contains"
@@ -2275,10 +2277,10 @@ impl LlvmBackend {
             // dropped `d` entirely. `unwrap_err` keeps the raw reader: there is no
             // exported err-trap twin, and routing it through the Ok-trap helper
             // would abort on the very receiver it exists to read.
-            "unwrap" => Some("rt_unwrap_or_trap"),
+            "unwrap" => Some(if !self.target.is_baremetal() && !self.target.is_wasm() { "rt_unwrap_or_trap_tagged" } else { "rt_unwrap_or_trap" }),
             "unwrap_or" => Some("rt_unwrap_or_value"),
             "unwrap_or_else" => Some("rt_unwrap_or_else"),
-            "unwrap_err" => Some("rt_enum_payload"),
+            "unwrap_err" => Some(if !self.target.is_baremetal() && !self.target.is_wasm() { "rt_enum_payload_tagged" } else { "rt_enum_payload" }),
             _ => None,
         }
         .or(exact_string_bytes_runtime)
@@ -2299,7 +2301,7 @@ impl LlvmBackend {
                     return Err(CompileError::semantic("text.byte_len requires a text receiver"));
                 }
             }
-            let needs_receiver = !matches!(rt_fn_name, "rt_enum_payload" | "rt_enum_check_discriminant");
+            let needs_receiver = !matches!(rt_fn_name, "rt_enum_payload" | "rt_enum_payload_tagged" | "rt_enum_check_discriminant");
             if needs_receiver && args.is_empty() {
                 return Err(crate::error::factory::llvm_build_failed(
                     "rt redirect call",
@@ -2544,10 +2546,10 @@ impl LlvmBackend {
                 // dropped `d` entirely. `unwrap_err` keeps the raw reader: there is no
                 // exported err-trap twin, and routing it through the Ok-trap helper
                 // would abort on the very receiver it exists to read.
-                "unwrap" => Some("rt_unwrap_or_trap"),
+                "unwrap" => Some(if !self.target.is_baremetal() && !self.target.is_wasm() { "rt_unwrap_or_trap_tagged" } else { "rt_unwrap_or_trap" }),
                 "unwrap_or" => Some("rt_unwrap_or_value"),
                 "unwrap_or_else" => Some("rt_unwrap_or_else"),
-                "unwrap_err" => Some("rt_enum_payload"),
+                "unwrap_err" => Some(if !self.target.is_baremetal() && !self.target.is_wasm() { "rt_enum_payload_tagged" } else { "rt_enum_payload" }),
                 "is_none" => Some("rt_is_none"),
                 "is_some" => Some("rt_is_some"),
                 "is_ok" | "is_err" => Some("rt_enum_check_variant"),
@@ -2675,7 +2677,8 @@ impl LlvmBackend {
                 // See the redirect table above: `rt_enum_payload` returns NIL
                 // for a FLAT nullable, so `.unwrap()` must go to
                 // `rt_unwrap_or_trap`. `unwrap_err` keeps the raw reader.
-                let helper = if method_name == "unwrap" { "rt_unwrap_or_trap" } else { "rt_enum_payload" };
+                let tagged_enum = !self.target.is_baremetal() && !self.target.is_wasm();
+                let helper = if method_name == "unwrap" { if tagged_enum { "rt_unwrap_or_trap_tagged" } else { "rt_unwrap_or_trap" } } else if tagged_enum { "rt_enum_payload_tagged" } else { "rt_enum_payload" };
                 let rt_func = module.get_function(helper).unwrap_or_else(|| {
                     let fn_type = i64_type.fn_type(&[i64_type.into()], false);
                     module.add_function(helper, fn_type, None)

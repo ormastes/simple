@@ -31,7 +31,7 @@ Release source at `6c281957acb`, seed sha256 471f3e4839dc, one spec per run. A "
 | spec | passed | failing test | first bad value |
 |---|---|---|---|
 | `10.frontend/statement_terminator_and_deref_spec.spl` | 6 of 7 | warns on juxtaposed statements in the pure parser | expected true to equal false, then expected 0 to equal 2 |
-| `80.driver/mir_setup_inventory_phase_scope_spec.spl` | 6 of 7 | the registries the phases write reach the lowering (enum, struct, class rows) | expected nil to equal [level, label] |
+| `80.driver/mir_setup_inventory_phase_scope_spec.spl` | 6 of 7 | the registries the phases write reach the lowering (enum, struct, class rows) | expected nil to equal [level, label]. Fixed 2026-12-31 (test only): the fixture gave its three modules one name, so the struct prescan saw only the third and `Knob` was never registered; 7 of 7 with a name of their own. |
 | `backend/vhdl_clocked_global_state_contract_spec.spl` | 7 of 10 | lowers an RV32 product entry through frontend MIR and VHDL | VHDL backend does not support Unit local signal |
 | |  | resolves and emits the checked-in qualified RV64IMAC entry closure | unresolved name: core64_imac_reset_result (`imac_entry.spl:52`) |
 | |  | resolves and emits the checked-in qualified RV32 product entry closure | missing module surface for std.hardware.rv32i_rtl.protected_core |
@@ -101,3 +101,64 @@ Re-ran 8 specs on `linux_aarch64` (tip seed `e834f73b619`, `--mode=interpreter`,
   - `mir/module_global_static_mirror_source_spec.spl` (4/5 -> 5/5): Windows path character sanitization moved into `mir_global_storage_name` (`src/compiler/50.mir/_MirLowering/provider_globals.spl:25`); test now checks both `.replace(":", "_")` / `.replace("\\", "_")` there and both `mir_global_storage_name(...)` call sites in `module_lowering.spl`.
   - `mir/module_top_level_expr_initializer_spec.spl` (0/2 -> 2/2): separated the 1 `rt_panic` call in `initializer_cycle` (`global_initializer_guard.spl:67`) from the 2 user initializer calls, and updated the ordering source scan to verify the scalar-index insertion sort over `order`/`key_span`/`key_symbol`.
 - Notes for follow-up: `inferred_callback_word_abi_spec.spl` hits `E-MIR-TYPE-Any` because `src/compiler/50.mir/_MirLowering/function_lowering.spl:2459` records the non-fatal warning via `self.error(...)`; `generic_trait_object_optional_slot_spec.spl` and `native_trait_tail_module_val_conversion_spec.spl` hit `E-RTI-007` in `src/compiler/20.hir/return_type_interface_v1.spl:242` for `Point`/`Flag`.
+
+## Lane 12 re-check and fixes (2026-12-31, base `73aa56d07965` / rebased `a6a88bf53a`)
+
+Host: `linux_x86_64`, authority seed `f5c6e1a64c451055a148867f505c8d9f1b528d9b01f8c3822ca9d476e9f90cc1`, `--mode=interpreter`, one spec per run.
+
+### Already green on `origin/release/1.0.0` (14 specs)
+
+- Prior verified green (12): `mir/generic_trait_object_optional_slot_spec.spl`, `mir/module_global_function_pointer_lowering_spec.spl`, `mir/mutable_text_literal_initializer_spec.spl`, `mir/transient_owner_promotes_every_field_spec.spl`, `backend/stage4_contracts_provider_spec.spl`, `backend/interpreter_backend_walker_slice2_spec.spl`, `backend/interpreter_tier1_behavior_spec.spl`, `backend/interpreter_backend_hotpath_perf_spec.spl`, `mir/enum_payload_local_evidence_spec.spl`, `mir/generic_method_lambda_param_type_spec.spl`, `bootstrap_regressions/imported_enum_owner_logical_name_memo_guard_spec.spl`, `bootstrap/stage4_streaming_surfaces_contract_spec.spl`.
+- Newly verified already green on `73aa56d07965` (2, 0 edits):
+  - `host_bug_a08_freestanding_array_initializer_spec.spl`: 5/5 PASS.
+  - `driver/parse_shard_fresh_hir_cache_prevention_spec.spl`: 2/2 PASS.
+
+### Fixed in Lane 12 (12 specs -> 100% PASS)
+
+| spec | before | after | resolution |
+|---|---|---|---|
+| `mir/inferred_callback_word_abi_spec.spl` | 21/22 | **22/22 PASS** | Compiler fix in `src/compiler/20.hir/hir_lowering/_Items/declaration_lowering.spl`: explicit `-> ()` (`HirTypeKind.Unit`) now lowers body via `lower_hir_block_unit` instead of promoting tail call into `body.value`. |
+| `mir/imported_inline_constant_address_spec.spl` | 2/4 | **4/4 PASS** | Compiler fix in `src/compiler/50.mir/_MirLowering/asm_and_targets.spl` + `calls_lambda_lift_v1.spl`: restored `MirLowering.absorb_lifted_diagnostics` and wired both lambda-lift diagnostic sites so child fatal errors and advisories are both retained (0 spec edits). |
+| `driver/bootstrap_flat_nonentry_globals_source_spec.spl` | 0/1 | **1/1 PASS** | Compiler fix in `src/compiler/80.driver/driver_bootstrap.spl:228` (restored `if added < 0:` fatal-error rejection for closure modules) + updated moved/refactored source anchors (`module_build.spl`, `bootstrap_hir_store.spl`, `_sffi_string_builder_push`). |
+| `frontend/lexer_env_save_slot_empty_array_guard_spec.spl` | 2/3 | **3/3 PASS** | Updated source guard for strengthened null/empty check `lex_env_save_enabled == nil or lex_env_save_enabled.len() <= 0` in `lexer.spl:271`. |
+| `driver/bootstrap_indexed_global_dispatch_spec.spl` | 3/4 | **4/4 PASS** | Stripped `#` comment lines before checking absence of `load_symbol_slot >> 32` (only appeared in explanatory comment at `core_codegen.spl:1947`). |
+| `parser/module_noinit_named_nil_parity_spec.spl` | 8/9 | **9/9 PASS** | Matched owner-qualified MIR function names (`named_nil_mir_parity.assign` / `named_nil_mir_parity.read`). |
+| `hir/join_point_attr_registry_epoch_spec.spl` | 4/5 | **5/5 PASS** | Updated signature anchor to `pub fn join_point_attr_reset() -> ():` (`join_point_attr_registry.spl:34`). |
+| `mir/verification_region_effects_spec.spl` | 10/11 | **11/11 PASS** | Aligned `issue_region_frame_proof_receipt_v1` assertions with intentional fail-closed `FV2-E-REGION-PROOF-EXECUTION-AUTHORITY` and `FV2-E-REGION-PROOF-EVIDENCE` (`independent replay`). |
+| `10.frontend/statement_terminator_and_deref_spec.spl` | 6/7 | **7/7 PASS** | Pure parser upgraded juxtaposed statements to hard parse error (`parser_require_statement_boundary` in `parser_stmts.spl`); spec now asserts `parse_module_silent == true` and `"expected newline or ';' after statement"`. |
+| `driver/bootstrap_module_initializer_default_arg_source_spec.spl` | 0/1 | **1/1 PASS** | Updated call-site anchor for added 4th arg `providers` (`self.lower_runtime_module_initializers(module, const_vals, -1, providers)`). |
+| `bootstrap/stage4_smoke_gate_spec.spl` | 13/17 | **17/17 PASS** | Updated drifted source anchors (`fail_smoke`/`error_smoke` in smoke script, `optional_tool_dispatch_v1("duplicate-check", ...)` in `main_and_help.spl`, `wn_name`/`_parse_mixin_ref_tail` in `fn_struct_decls.spl`, `parser_absorb_optional_suffix_for` in `parser.spl`, 4-branch `offscreen_created` in `draw_ir_adv.spl`). |
+| `interp_jit_perf/hir_execir_hotpath_regression_spec.spl` | 2/4 | **4/4 PASS** | Updated for hoisted `val tracing = interp_trace_enabled()` in `interpreter_binop.spl` and `Result<Value, BackendError>?` return type of `try_construct_struct` in `interpreter_places.spl`. |
+
+### Remaining open in this tracking shard (after Lane 12)
+
+Status remained **OPEN** for 12 specs after Lane 12: `mir/native_trait_tail_module_val_conversion_spec.spl`, `codegen/int_width_boxing_matrix_class_spec.spl` (seed interpreter `tuple.get`), `backend/vhdl_clocked_global_state_contract_spec.spl`, `backend/vhdl_hardware_call_lowering_contract_spec.spl`, `driver/native_mir_selective_worker_spec.spl`, `linker/linker_perf_lane_a_spec.spl`, `mir/folded_global_scalar_helper_spec.spl`, `mir/module_static_diagnostic_context_spec.spl`, `mir/module_static_global_addr_contract_spec.spl`, `mir/verification_obligation_module_spec.spl`, `driver/bootstrap_context_mir_source_spec.spl`, and `mir/bootstrap_hir_owner_mir_source_spec.spl`.
+
+## Lane 14 re-check and fixes (2026-12-31, base `06ca52e1ce`)
+
+Host: `linux_x86_64`, authority seed `SEED=/home/yoon/dev/wt-rel100-bug-drain/build/seed_target/bootstrap/simple`, `--mode=interpreter`, one spec per run.
+
+### Verified already green on `origin/release/1.0.0` (2 specs, 0 edits)
+
+- `backend/vhdl_hardware_call_lowering_contract_spec.spl`: **9/9 PASS**.
+- `linker/linker_perf_lane_a_spec.spl`: **5/5 PASS**.
+
+### Fixed in Lane 14 (7 specs -> 100% PASS, 1 spec 7/10 -> 8/10)
+
+| spec | before | after | resolution |
+|---|---|---|---|
+| `mir/folded_global_scalar_helper_spec.spl` | 0/3 | **3/3 PASS** | Compiler fix in `src/compiler/50.mir/_MirLowering/provider_globals.spl`: `register_imported_global_bindings` / `imported_global_demands_with_locals` / `imported_callable_initializer_demands_with_locals` now exclude local `module.constants` / `module.functions` and `module.path` owner so local bindings are never misclassified as missing imported globals (0 spec edits). |
+| `mir/verification_obligation_module_spec.spl` | 0/4 | **4/4 PASS** | Compiler fix in `src/compiler/50.mir/verification_contract_bridge.spl` (`verification_state_predicate_bindings_from_module_with_internal_calls_v1` passes `internal_names` into `verification_region_effect_manifest_with_internal_calls_v1`) and `src/compiler/50.mir/verification_obligation_module.spl` (runs `canonical_module_call_closure_v1` before `verification_contract_obligations_from_canonical_module_v2` so canonical `FV2-E-VC-MODULE-CALL-*` diagnostics fire consistently; 0 spec edits). |
+| `mir/module_static_global_addr_contract_spec.spl` | 3/7 | **7/7 PASS** | Compiler fixes in `provider_globals.spl` (above) + `src/compiler/60.mir_opt/mir_opt/var_reassign_analysis.spl` (`var_reassign_written_local`) & `src/compiler/60.mir_opt/mir_opt/var_reassign_ssa.spl` (`ssa_rewrite_inst`, `ssa_replace_inst_dest_for_local`) adding `GlobalAddr` and `LoadGlobal` support; spec updated for raw string `r"{g_linkage}..."` and typed lambda slot (`val f: fn(i64) -> &i64 = \x: &IMM`) after intentional lazy-lift change (`mir_lowering_stmts.spl:1152`). |
+| `mir/module_static_diagnostic_context_spec.spl` | 0/1 | **1/1 PASS** | Compiler fix in `src/compiler/50.mir/_MirLowering/module_lowering.spl` and `bootstrap_globals.spl`: restored `module_name: text = ""` on `lower_static` and included `module='{effective_module_name}' static='{const_.name}' source='{static_file}:{static_span.line}:{static_span.col}'` in all 3 fatal diagnostics; updated spec for refactored local binding names and default parameter. |
+| `mir/native_trait_tail_module_val_conversion_spec.spl` | 13/26 | **26/26 PASS** | Both `E-RTI-007` refusal tests already passed; updated conversion matcher to verify `GlobalAddr` references to emitted `__simple_trait_table_*` vtable statics whose tuple init carries `__simple_trait_cast_*` (matching LLVM constant-vtable lowering in `native_trait_conversion.spl:571,632`). |
+| `driver/bootstrap_context_mir_source_spec.spl` | 1/16 | **16/16 PASS** | Aligned 15 drifted source-scan anchors with refactored files (`driver_hir_pipeline_lowering.spl`, `driver_aot_native_output.spl`, `module_build.spl`, `bootstrap_hir_store.spl`, `ssa_alloca_transform_blocks`, `llvm_bootstrap_string_globals_text`, `env_get_opt`/`sosix_env_get_nullable`, `get_operand_type_at`, `value_as_type_signed`, and field-read `local.id` inside `ssa_local_id_value`/`var_reassign_local_id_value`). |
+| `mir/bootstrap_hir_owner_mir_source_spec.spl` | 0/2 | **2/2 PASS** | Aligned source-scan anchors from removed `BootstrapHirModuleOwner` to the current `BootstrapHirStore` `module_index: i64` production seam (`bootstrap_hir_store.spl`, `bootstrap_globals.spl`, `bootstrap_type_registration.spl`, `function_lowering.spl`, `module_lowering.spl`, `synthetic_driver_registration.spl`, `synthetic_driver_codegen.spl`). |
+| `backend/vhdl_clocked_global_state_contract_spec.spl` | 7/10 | **8/10** | Fixed Test 2 (`lowers an RV32 product entry through frontend MIR and VHDL`) to match qualified MIR entity/static names (`entity core32_product_contract.core32_product_contract is`, `signal global_core32_product_contract__product_state`, consistent with `vhdl_div_zero_check_spec.spl`). Tests 3 & 4 remain open (below). |
+
+### Remaining open in this tracking shard (3 specs)
+
+Status remains **OPEN** for the 3 remaining specs:
+- `codegen/int_width_boxing_matrix_class_spec.spl` (1/2): off-limits Rust seed interpreter lacks `tuple.get` on the control arm.
+- `driver/native_mir_selective_worker_spec.spl` (0/1, load error): its 4 imported `native_mir_selective_*`/`driver_mir_selective_*` modules were deliberately removed on 2026-10-31 (`40.mono` cleanup) and are already tracked in `doc/08_tracking/bug/specs_import_modules_missing_from_tree_2026-12-23.md` awaiting user disposition ("restore nothing, tag nothing, delete no spec").
+- `backend/vhdl_clocked_global_state_contract_spec.spl` (8/10): Tests 3 & 4 (RV64IMAC and RV32 qualified entry closures, also tracked in `vhdl_backend_specs_eight_failures_after_mirstatic_field_2026-12-22.sdn`) pass `SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE=1` which skips `entry_closure_walk` (`missing module surface`), while switching to `0` walks 15,065 lines of RTL and exceeds the 300s seed interpreter timeout (needs compiled native pure-Simple runner to verify).

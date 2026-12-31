@@ -41,9 +41,11 @@ use compiler.mir.mir_data.*
 use compiler.mir.mir_instruction_support.{MirBinOp}
 use compiler.mir._MirLowering.native_trait_registration.*
 use compiler.mir._MirLowering.returned_struct_free_v1.*
+use compiler.mir._MirLowering.returned_struct_free_v1.{rsf_rt_operand_v1}
 use compiler.mir._MirLowering.returned_struct_free_structs_v1.*
 use compiler.mir._MirLowering.returned_struct_free_arrays_v1.*
 use compiler.mir._MirLowering.returned_struct_free_objects_v1.*
+use compiler.mir._MirLowering.struct_refill_v2.*
 use compiler.mir._MirLowering.native_trait_conversion.*
 use compiler.mir._MirLowering.global_initializer_guard.*
 use compiler.mir._MirLowering.script_main_v1.*
@@ -228,6 +230,146 @@ impl MirLowering:
                     self.last_literal_object_local = -1
                 self.emit_guarded_struct_free_v1(own)
 
+    me start_struct_refill_v1(sid: i64):
+        """At the `Let` of a planned local: no slot has made a block yet."""
+        for planned in self.struct_refill_plan.get(sid) ?? []:
+            val slot = planned.substring(0, planned.find(":"))
+            var b = self.builder
+            self.struct_refill_own["{sid}.{slot}"] = b.new_local(None, MirType.i64(), LocalKind.Var).id
+            self.struct_refill_own["{sid}.{slot}#scope"] = b.new_local(None, MirType.i64(), LocalKind.Var).id
+            self.builder = b
+            self.forget_own_block_v1("{sid}.{slot}")
+
+    me forget_own_block_v1(key: text):
+        var b = self.builder
+        val zero = b.emit_const_int(0)
+        b.emit_copy(LocalId(id: self.struct_refill_own[key]), zero)
+        b.emit_copy(LocalId(id: self.struct_refill_own[key + "#scope"]), zero)
+        self.builder = b
+
+    me store_struct_into_own_block_v1(sid: i64, slot: text, holder: LocalId, field_index: i64, value: LocalId, value_kind: HirExprKind, span: Span) -> bool:
+        """`f = e` / `h.s = e` for a planned slot and a place `e`: fill the block again that the last such store
+        made, if the slot still holds it, else store a copy and name its block. False: not such a store, the
+        caller stores as before and the slot's previous owned block is freed."""
+        val key = "{sid}.{slot}"
+        if not self.struct_refill_own.contains(key):
+            return false
+        var matched_entry = ""
+        for entry in self.struct_refill_plan.get(sid) ?? []:
+            if rsf_refill_entry_slot_v2(entry) == slot:
+                matched_entry = entry
+                break
+        if matched_entry == "":
+            return false
+        val layout = rsf_refill_entry_layout_v2(matched_entry)
+        val is_deep = rsf_refill_entry_is_deep_v2(matched_entry)
+        val source = assigned_expression_v1(value_kind, span)
+        if self.struct_store_refills_v1(source, value) and self.refill_fits_v1(sid, slot, value):
+            self.emit_store_into_own_block_v2(LocalId(id: self.struct_refill_own[key]), LocalId(id: self.struct_refill_own[key + "#scope"]), slot == "", holder, field_index, value, value_kind, layout, is_deep)
+            return true
+        self.forget_own_block_v2(key, layout, is_deep, Some(value))
+        false
+
+    fn refill_fits_v1(sid: i64, slot: text, value: LocalId) -> bool:
+        """The struct has the layout of the slot: a store of another struct passes the type check, and its
+        fields may not fit into the block."""
+        val record = self.struct_value_syms.get(value.id) ?? ""
+        val decl = self.declared_struct_layout_key(record)
+        for entry in self.struct_refill_plan.get(sid) ?? []:
+            if rsf_refill_entry_slot_v2(entry) == slot:
+                val el = rsf_refill_entry_layout_v2(entry)
+                if el == record or el == decl:
+                    return true
+        false
+
+    fn struct_store_refills_v1(source: HirExpr, value: LocalId) -> bool:
+        """`value` is a struct read from the place `source` that stays in use there."""
+        val record = self.struct_value_syms.get(value.id) ?? ""
+        if self.m6_in_pointer_identity_context_v1() or record == "" or not mir_expr_kind_is_place(source.kind) or self.m6_is_dead_store_site_v1(source):
+            return false
+        if self.option_value_locals.contains(value.id) or self.local_hir_type_isolation_state(value.id) == 1:
+            return false
+        if self.class_type_names.contains(record) or not self.struct_field_order.contains(record):
+            return false
+        if val value_type = self.find_local_hir_type(value.id):
+            if self.native_trait_value_type(value_type):
+                return false
+        true
+
+    me emit_store_into_own_block_v1(own: LocalId, scope: LocalId, is_local: bool, holder: LocalId, field_index: i64, value: LocalId):
+        """`own` is the block the slot made last and `scope` its rt_object_unscoped token. A memory scope that
+        owned the block may have ended since, in any callee: its token no longer answers, and the store makes
+        a new block."""
+        val word = MirType.i64()
+        val record = self.struct_value_syms[value.id]
+        var b = self.builder
+        val held = if is_local: holder else: b.emit_get_field(mir_operand_copy(holder), field_index, self.local_mir_type_of(value) ?? word)
+        val held_word = b.emit_bitcast(mir_operand_copy(held), word)
+        val value_word = b.emit_bitcast(mir_operand_copy(value), word)
+        val zero = b.emit_const_int(0)
+        val made = b.emit_binop(MirBinOp.Ne, mir_operand_copy(own), mir_operand_copy(zero), MirType.bool())
+        val still = b.emit_binop(MirBinOp.Eq, mir_operand_copy(own), mir_operand_copy(held_word), MirType.bool())
+        # A nil or boxed source (an element that is not there) has no fields to read: the copy guards it.
+        val address = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(value_word), mir_operand_copy(b.emit_const_int(-8)), word)
+        val tag = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(value_word), mir_operand_copy(b.emit_const_int(7)), word)
+        val there = b.emit_binop(MirBinOp.Ne, mir_operand_copy(address), mir_operand_copy(zero), MirType.bool())
+        # Cranelift tags a struct address with 1, LLVM does not.
+        val tags_structs = self.target_context.backend.trim().lower() == "cranelift"
+        val struct_tag = if tags_structs: b.emit_const_int(1) else: zero
+        val untagged = b.emit_binop(MirBinOp.Eq, mir_operand_copy(tag), mir_operand_copy(struct_tag), MirType.bool())
+        var refill = made
+        for test in [still, there, untagged]:
+            refill = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(refill), mir_operand_copy(test), MirType.bool())
+        val refill_block = b.new_block(Some("struct_refill_own"))
+        val unscoped_block = b.new_block(Some("struct_refill_unscoped"))
+        val scope_block = b.new_block(Some("struct_refill_scope"))
+        val copy_block = b.new_block(Some("struct_refill_new"))
+        val done_block = b.new_block(Some("struct_refill_done"))
+        if tags_structs:
+            # A boxed option has the same tag: the copy keeps it as it is, a refill would read its header.
+            val probe_block = b.new_block(Some("struct_refill_probe"))
+            b.terminate_if(mir_operand_copy(refill), probe_block, copy_block)
+            b.switch_to_block(probe_block)
+            val enum_id_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_enum_id"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [word], return_type: word, is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            val enum_id = b.emit_call(enum_id_fn, [mir_operand_copy(value_word)], word) ?? zero
+            refill = b.emit_binop(MirBinOp.Lt, mir_operand_copy(enum_id), mir_operand_copy(zero), MirType.bool())
+        val one = b.emit_const_int(1)
+        b.terminate_if(mir_operand_copy(refill), unscoped_block, copy_block)
+        b.switch_to_block(unscoped_block)
+        val unowned = b.emit_binop(MirBinOp.Eq, mir_operand_copy(scope), mir_operand_copy(one), MirType.bool())
+        b.terminate_if(mir_operand_copy(unowned), refill_block, scope_block)
+        b.switch_to_block(scope_block)
+        val live = b.emit_call(rsf_rt_operand_v1("rt_object_release_ok", [word], word), [mir_operand_copy(scope)], word) ?? zero
+        val still_live = b.emit_binop(MirBinOp.Eq, mir_operand_copy(live), mir_operand_copy(one), MirType.bool())
+        b.terminate_if(mir_operand_copy(still_live), refill_block, copy_block)
+        b.switch_to_block(refill_block)
+        self.builder = b
+        # The plan admits only scalar and text fields, so the source needs no copy of its own first.
+        self.refill_struct_v1(held, value, record, HirExprKind.NilLit)
+        var b_copy = self.builder
+        b_copy.terminate_goto(done_block)
+        b_copy.switch_to_block(copy_block)
+        self.builder = b_copy
+        val copied = self.maybe_copy_struct_value(value, Some(record), true, true) ?? value
+        self.last_struct_value_copy_local = -1
+        var b_done = self.builder
+        if is_local: b_done.emit_copy(holder, copied)
+        else: b_done.emit_set_field(mir_operand_copy(holder), field_index, mir_operand_copy(copied))
+        # Without a copy the source keeps the block: the slot made none.
+        if copied.id == value.id:
+            b_done.emit_copy(own, zero)
+        else:
+            val made_word = b_done.emit_bitcast(mir_operand_copy(copied), word)
+            b_done.emit_copy(own, made_word)
+            val tagged = b_done.emit_binop(MirBinOp.BitOr, mir_operand_copy(made_word), mir_operand_copy(one), word)
+            b_done.emit_copy(scope, b_done.emit_call(rsf_rt_operand_v1("rt_object_unscoped", [word], word), [mir_operand_copy(tagged)], word) ?? zero)
+        b_done.terminate_goto(done_block)
+        b_done.switch_to_block(done_block)
+        self.builder = b_done
+
     me lower_assign_var(symbol_id: i64, op: HirAssignOp?, value_local: LocalId, span: Span, value_kind: HirExprKind):
         self.ensure_imported_global_initialized(symbol_id)
         """Emit the write-back for an assignment to a local variable target
@@ -312,7 +454,7 @@ impl MirLowering:
                         self.runtime_elem_value_type[copied_dict.id] = self.runtime_elem_value_type[assigned_value.id]
                     self.copy_local_hir_type_metadata(assigned_value.id, copied_dict.id)
                     assigned_value = copied_dict
-                elif self.m6_value_ownership_enabled_v1():
+                elif self.copies_stored_structs_v1():
                     if self.local_is_runtime_array(assigned_value):
                         assigned_value = self.m6_materialize_stored_array_v1(assigned_rhs_expr, assigned_value, Some(g_type))
                     else:
@@ -359,6 +501,14 @@ impl MirLowering:
                             # `declared` stays false: the runtime operator has
                             # refused nil, a bool and a list; a float sum stops here.
                             result = self.decode_erased_word_v1(result, compound_slot_type)
+                if not local_was_runtime_value and self.local_is_float(result):
+                    if val compound_int_slot = self.local_mir_type_of(local):
+                        match compound_int_slot.kind:
+                            case MirTypeKind.I8 | MirTypeKind.U8 | MirTypeKind.I16 | MirTypeKind.U16 | MirTypeKind.I32 | MirTypeKind.U32 | MirTypeKind.I64 | MirTypeKind.U64:
+                                var b_cf = self.builder
+                                result = b_cf.emit_cast(mir_operand_copy(result), compound_int_slot)
+                                self.builder = b_cf
+                            case _: ()
                 var b = self.builder
                 b.emit_copy(local, result)
                 self.builder = b
@@ -398,6 +548,8 @@ impl MirLowering:
                 self.assign_presence_word_var(local, LocalId(id: self.presence_word_bit(local.id)), value_local)
             else:
                 self.check_result_var_payload_records(value_local, symbol_id, span)
+                if self.store_struct_into_own_block_v1(symbol_id, "", local, -1, value_local, value_kind, span):
+                    return
                 var assigned_value = value_local
                 val assigned_rhs_expr = assigned_expression_v1(value_kind, span)
                 val is_mut_dict_param_assign = self.mut_param_syms.contains(symbol_id) and (match self.find_local_hir_type(local.id):
@@ -420,12 +572,12 @@ impl MirLowering:
                         self.runtime_elem_value_type[copied_dict.id] = self.runtime_elem_value_type[assigned_value.id]
                     self.copy_local_hir_type_metadata(assigned_value.id, copied_dict.id)
                     assigned_value = copied_dict
-                elif self.m6_value_ownership_enabled_v1():
+                elif assigned_value.id != local.id and self.copies_stored_structs_v1():
                     if self.local_is_runtime_array(assigned_value):
                         assigned_value = self.m6_materialize_stored_array_v1(assigned_rhs_expr, assigned_value, self.local_mir_type_of(local))
                     else:
                         assigned_value = self.m6_materialize_stored_record_v1(assigned_rhs_expr, assigned_value)
-                if assigned_value.id == value_local.id and (mir_expr_kind_may_alias_place(assigned_rhs_expr.kind) or self.local_is_symbol_bound(assigned_value)):
+                if assigned_value.id != local.id and assigned_value.id == value_local.id and (mir_expr_kind_may_alias_place(assigned_rhs_expr.kind) or self.local_is_symbol_bound(assigned_value)):
                     if self.m6_owned_local_array_syms.contains(symbol_id):
                         self.m6_owned_local_array_syms = i64_map_without(self.m6_owned_local_array_syms, symbol_id)
                 self.maybe_free_overwritten_array_v1(symbol_id, local, assigned_value, value_kind)
@@ -450,10 +602,18 @@ impl MirLowering:
                             assigned_value = self.coerce_native_trait_assignment_statement(assigned_value, value_kind, declared_type, span)
                             if hir_type_is_plain_scalar(declared_type):
                                 assigned_value = self.option_payload_for_int_sink(assigned_value, declared_type)
+                                assigned_value = self.float_to_int_slot_local_v1(assigned_value, declared_type)
                             match declared_type.kind:
-                                case HirTypeKind.Optional(_):
-                                    if self.m6_value_ownership_enabled_v1() and self.local_is_runtime_array(assigned_value):
-                                        assigned_value = self.m6_materialize_stored_array_v1(assigned_expression_v1(value_kind, span), assigned_value, None)
+                                case HirTypeKind.Optional(opt_inner):
+                                    if assigned_value.id != local.id and self.m6_value_ownership_enabled_v1() and not self.m6_in_pointer_identity_context_v1():
+                                        if self.local_is_runtime_array(assigned_value):
+                                            assigned_value = self.m6_materialize_stored_array_v1(assigned_expression_v1(value_kind, span), assigned_value, None)
+                                        elif (self.option_value_locals.contains(assigned_value.id) or self.local_declared_hir_type_is_optional(assigned_value.id)) and not self.nil_locals.contains(assigned_value.id) and not self.option_none_locals.contains(assigned_value.id):
+                                            val var_opt_inner_layout = self.rsf_value_struct_layout_key_v1(opt_inner)
+                                            val var_opt_rhs = assigned_expression_v1(value_kind, span)
+                                            val var_opt_is_place = mir_expr_kind_may_alias_place(var_opt_rhs.kind) or self.local_is_symbol_bound(assigned_value)
+                                            if var_opt_inner_layout != "" and var_opt_is_place and not self.m6_store_source_is_dead_movable_v1(var_opt_rhs):
+                                                assigned_value = self.copy_optional_struct_handle_v1(assigned_value, declared_type, var_opt_inner_layout)
                                     val assign_int_opt_src_hir = self.find_local_hir_type(assigned_value.id)
                                     val assign_before_opt = assigned_value
                                     assigned_value = self.ensure_option_handle(assigned_value, declared_type)
@@ -476,7 +636,7 @@ impl MirLowering:
                                     # already-tagged/str/array/dict local, and
                                     # it marks its result so the marker
                                     # propagation below re-marks the target.
-                                    assigned_value = self.box_runtime_value(self.box_unit_for_any_v1(assigned_value))
+                                    assigned_value = self.box_runtime_value(self.box_value_for_any_v1(assigned_value, assigned_expression_v1(value_kind, span)))
                                 case HirTypeKind.TypeParam(_, _):
                                     if not self.current_fn_is_class_erased_container_method_v1():
                                         assigned_value = self.box_runtime_value(self.box_unit_for_any_v1(assigned_value))
@@ -484,8 +644,11 @@ impl MirLowering:
                                     assigned_value = self.option_record_receiver_payload_v1(
                                         HirExpr(kind: value_kind, span: span, type_: HirType(kind: HirTypeKind.Unit, span: span), has_type_: false), assigned_value)
                                 case HirTypeKind.Str | HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Tuple(_):
+                                    val declared_integers = if val slot = self.symbols.get_symbol_type_raw(symbol_id):
+                                        self.is_integer_list_type_v1(slot)
+                                    else: false
                                     assigned_value = self.option_non_scalar_payload_argument_v1(
-                                        HirExpr(kind: value_kind, span: span, type_: HirType(kind: HirTypeKind.Unit, span: span), has_type_: false), assigned_value, declared_type)
+                                        HirExpr(kind: value_kind, span: span, type_: HirType(kind: HirTypeKind.Unit, span: span), has_type_: false), assigned_value, declared_type, declared_integers)
                                 case _:
                                     ()
                     case None:
@@ -499,9 +662,11 @@ impl MirLowering:
                 # inferred as one from its literal, was decoded with the full
                 # check above. What gets here has only a carrier type, and an
                 # i64 carrier may hold a handle.
-                if assign_keep_declared_any == None and not local_was_runtime_value and self.local_is_unbound_type_param_word(assigned_value):
+                if assign_keep_declared_any == None and not local_was_runtime_value:
                     if val scalar_slot_type = self.local_mir_type_of(local):
-                        if self.mir_type_is_scalar_numeric(Some(scalar_slot_type)) or self.mir_type_is_bool_or_char_v1(scalar_slot_type):
+                        if self.local_is_unbound_type_param_word(assigned_value) and (self.mir_type_is_scalar_numeric(Some(scalar_slot_type)) or self.mir_type_is_bool_or_char_v1(scalar_slot_type)):
+                            assigned_value = self.decode_erased_word_v1(assigned_value, scalar_slot_type)
+                        elif scalar_slot_type.kind == MirTypeKind.F64 or scalar_slot_type.kind == MirTypeKind.F32:
                             assigned_value = self.decode_erased_word_v1(assigned_value, scalar_slot_type)
                 # If `local` already uses the tagged-text contract (e.g. an i64
                 # slice/renderer var), normalize any untagged text RHS so the
@@ -942,13 +1107,42 @@ impl MirLowering:
                             if not op.?:
                                 self.check_integer_literal_range(value_kind, declared_field_type, target.span)
                                 self.check_result_slot_payload_records(rhs_value, declared_field_type, "Result field", target.span)
+                                self.check_list_at_integer_list_v1(rhs_value, declared_field_type)
                             assigned_field_value = self.coerce_native_trait_assignment_statement(rhs_value, value_kind, declared_field_type, target.span)
                             match declared_field_type.kind:
-                                case HirTypeKind.Optional(_):
+                                case HirTypeKind.Optional(opt_inner):
                                     val field_int_opt_src_hir = self.find_local_hir_type(assigned_field_value.id)
                                     val field_before_opt = assigned_field_value
+                                    # Open 3 (native_struct_assignment_shares_value_2026-12-30): copy
+                                    # value structs (and option-wrapped value structs) BEFORE
+                                    # ensure_option_handle tags the handle in option_value_locals.
+                                    if not op.? and self.m6_value_ownership_enabled_v1() and not self.m6_in_pointer_identity_context_v1():
+                                        val opt_rhs_expr = assigned_expression_v1(value_kind, target.span)
+                                        if self.local_is_runtime_array(assigned_field_value):
+                                            assigned_field_value = self.m6_materialize_stored_array_v1(opt_rhs_expr, assigned_field_value, None)
+                                        elif not self.option_value_locals.contains(assigned_field_value.id) and not self.nil_locals.contains(assigned_field_value.id) and not self.local_declared_hir_type_is_optional(assigned_field_value.id):
+                                            assigned_field_value = self.m6_materialize_stored_record_v1(opt_rhs_expr, assigned_field_value)
+                                        elif not self.nil_locals.contains(assigned_field_value.id) and not self.option_none_locals.contains(assigned_field_value.id):
+                                            val opt_inner_layout = self.rsf_value_struct_layout_key_v1(opt_inner)
+                                            val opt_is_place = mir_expr_kind_may_alias_place(opt_rhs_expr.kind) or self.local_is_symbol_bound(assigned_field_value)
+                                            if opt_inner_layout != "" and opt_is_place and not self.m6_store_source_is_dead_movable_v1(opt_rhs_expr):
+                                                assigned_field_value = self.copy_optional_struct_handle_v1(assigned_field_value, declared_field_type, opt_inner_layout)
+                                    val field_was_erased_opt = self.local_is_erased_type_param_option_v1(assigned_field_value)
                                     assigned_field_value = self.ensure_option_handle(assigned_field_value, declared_field_type)
                                     assigned_field_value = self.coerce_int_option_to_float_option_v1(field_before_opt, assigned_field_value, declared_field_type, field_int_opt_src_hir)
+                                    if not self.is_class_erased_container_owner_v1(owner_name) and self.hir_type_is_bare_type_param(opt_inner) and not field_was_erased_opt:
+                                        var field_enc_inner: HirType? = None
+                                        if val prev_fsrc = field_int_opt_src_hir:
+                                            match prev_fsrc.kind:
+                                                case HirTypeKind.Optional(fi_inner): field_enc_inner = Some(fi_inner)
+                                                case _: field_enc_inner = Some(prev_fsrc)
+                                        if field_enc_inner == None:
+                                            if val sub_field = self.generic_instance_field_substituted(owner_name, receiver, field_index):
+                                                match sub_field.kind:
+                                                    case HirTypeKind.Optional(si_inner): field_enc_inner = Some(si_inner)
+                                                    case _: ()
+                                        if field_enc_inner != None:
+                                            assigned_field_value = self.encode_option_handle_for_erased_param_field_v1(assigned_field_value, field_enc_inner, declared_field_type)
                                 case HirTypeKind.TypeParam(_, _):
                                     assigned_field_value = self.adapt_class_erased_field_store_v1(owner_name, assigned_field_value, base, receiver, declared_field_type)
                                     if not self.is_class_erased_container_owner_v1(owner_name):
@@ -965,7 +1159,7 @@ impl MirLowering:
                                     elif hir_type_is_plain_scalar(declared_field_type):
                                         # `s.f += d[0]` holds the plain word of the field.
                                         assigned_field_value = self.option_payload_for_int_sink(assigned_field_value, declared_field_type)
-                            assigned_field_value = self.f32_slot_local_v1(assigned_field_value, declared_field_type)
+                            assigned_field_value = self.float_to_int_slot_local_v1(self.f32_slot_local_v1(assigned_field_value, declared_field_type), declared_field_type)
                 # Bug iso_transfer_sites_missing_move_return_assign_field
                 # (2026-08-06), CONFLICT-FLAG (mir_lowering_stmts.spl is
                 # fenced, touched per the fence rule's "CONFLICT-FLAG if
@@ -981,6 +1175,8 @@ impl MirLowering:
                 # Scoped to the plain (non-compound, `op` nil) store only --
                 # a compound `obj.f += a` combines through a binop and is
                 # never itself a place-read transfer of `a`.
+                if not op.? and self.store_struct_into_own_block_v1(self.assigned_symbol_v1(base), field, receiver, field_index, assigned_field_value, value_kind, target.span):
+                    return
                 var store_value = assigned_field_value
                 if not op.? and mir_expr_kind_is_place(value_kind) and self.local_hir_type_isolation_state(assigned_field_value.id) == 1:
                     var b_fmove = self.builder
@@ -989,7 +1185,7 @@ impl MirLowering:
                     b_fmove.emit_move(fmove_local, assigned_field_value)
                     self.builder = b_fmove
                     store_value = fmove_local
-                elif not op.? and self.m6_value_ownership_enabled_v1():
+                elif not op.? and self.copies_stored_structs_v1():
                     val field_rhs_expr = assigned_expression_v1(value_kind, target.span)
                     if self.local_is_runtime_array(store_value):
                         store_value = self.m6_materialize_stored_array_v1(field_rhs_expr, store_value, None)
@@ -1036,16 +1232,24 @@ impl MirLowering:
                     val made_key = self.take_tuple_key_v1(dict_key)
                     var dict_value = value_local
                     if not op.?:
+                        var dict_slot_handled = false
                         if val dict_type = self.receiver_declared_or_result_type(base, receiver):
                             match dict_type.kind:
                                 case HirTypeKind.Dict(_, slot):
+                                    dict_slot_handled = true
                                     self.check_result_slot_payload_records(value_local, slot, "Result dict value", target.span)
                                     if slot.kind == HirTypeKind.Char:
                                         dict_value = self.coerce_local_to_char_v1(dict_value, target.span)
-                                    elif slot.kind == HirTypeKind.Any or (self.hir_type_is_bare_type_param(slot) and not self.current_fn_is_class_erased_container_method_v1()):
+                                    elif slot.kind == HirTypeKind.Any:
+                                        dict_value = self.box_value_for_any_v1(dict_value, assigned_expression_v1(value_kind, target.span))
+                                    elif (self.hir_type_is_bare_type_param(slot) and not self.current_fn_is_class_erased_container_method_v1()):
                                         dict_value = self.box_unit_for_any_v1(dict_value)
+                                    elif self.is_scalar_optional_type(slot) or self.is_text_optional_type_v1(slot):
+                                        dict_value = self.scalar_option_word_v1(dict_value, false)
                                     dict_value = self.option_payload_for_slot_v1(assigned_expression_v1(value_kind, target.span), dict_value, slot)
                                 case _: ()
+                        if not dict_slot_handled:
+                            dict_value = self.scalar_option_word_v1(dict_value, false)
                     if op.?:
                         # Bug jit_struct_field_compound_assign_loads_zero: the
                         # read side was missing here too, so `d[k] += v` stored
@@ -1084,7 +1288,7 @@ impl MirLowering:
                         b_dmove.emit_move(dmove_local, dict_value)
                         self.builder = b_dmove
                         dict_value = dmove_local
-                    elif not op.? and self.m6_value_ownership_enabled_v1():
+                    elif not op.? and self.copies_stored_structs_v1():
                         val dict_rhs_expr = assigned_expression_v1(value_kind, target.span)
                         if self.local_is_runtime_array(dict_value):
                             dict_value = self.m6_materialize_stored_array_v1(dict_rhs_expr, dict_value, None)
@@ -1147,7 +1351,9 @@ impl MirLowering:
                             case HirTypeKind.Array(elem_ty, _):
                                 self.check_result_slot_payload_records(value_local, elem_ty, "Result array element", target.span)
                             case _: ()
-                var elem_value = if op.?: value_local else: self.option_record_element_payload_v1(receiver, assigned_expression_v1(value_kind, target.span), value_local)
+                # `var q: [any] = [7]` still has the integer type of its literal here.
+                val any_place = self.place_is_list_v1(base) and not self.local_is_untyped_list_v1(receiver.id)
+                var elem_value = if op.? or any_place: value_local else: self.option_record_element_payload_v1(receiver, assigned_expression_v1(value_kind, target.span), value_local)
                 if op.? and self.array_receiver_is_u64_v1(receiver):
                     # A `[u64]` slot is a raw word; the tagged read below would
                     # shift it. This also needs no box for a wide value.
@@ -1198,7 +1404,7 @@ impl MirLowering:
                     b_amove.emit_move(amove_local, elem_value)
                     self.builder = b_amove
                     elem_value = amove_local
-                elif not op.? and self.m6_value_ownership_enabled_v1():
+                elif not op.? and self.copies_stored_structs_v1():
                     val arr_rhs_expr = assigned_expression_v1(value_kind, target.span)
                     if self.local_is_runtime_array(elem_value):
                         elem_value = self.m6_materialize_stored_array_v1(arr_rhs_expr, elem_value, None)
@@ -1222,7 +1428,7 @@ impl MirLowering:
                         self.remember_local_hir_type(elem_value.id, HirType(kind: HirTypeKind.Any, span: target.span), 0, 0)
                     elif self.place_is_list_v1(base) or self.local_is_untyped_list_v1(receiver.id):
                         self.warn_any_record_local_v1(elem_value, "index store", Some(target.span))
-                        elem_value = self.box_unit_for_any_v1(elem_value)
+                        elem_value = self.box_value_for_any_v1(elem_value, assigned_expression_v1(value_kind, target.span))
                 self.note_container_elem_type(receiver, elem_value)
                 if self.array_receiver_is_f64_v1(receiver) and self.local_is_raw_f64_v1(elem_value):
                     # Packed f64 lane: the provider stores the raw double in a

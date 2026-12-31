@@ -1,0 +1,260 @@
+# Reproducer spec for draw_ir_adv_native_build_needs_over_24gb_2026-12-31
+#
+# Verifies that the lightweight software Draw IR executor
+# (src/lib/gc_async_mut/gpu/engine2d/draw_ir_software.spl):
+# 1. Pulls ZERO GPU backend modules and ZERO browser/web/glass/CSS modules in
+#    its full transitive import closure, and stays far smaller than draw_ir_adv.
+# 2. Executes a real DrawIrComposition containing rectangles, straight lines
+#    (edges), bitmap text, and resolved images on SoftwareBackend with exact
+#    rendered pixel output and clipping.
+
+use std.spec.*
+use std.io_runtime.{file_exists, file_read}
+use std.common.ui.draw_ir.{
+    DRAW_IR_BACKEND_CPU,
+    DRAW_IR_EDGE_STRAIGHT,
+    draw_edge,
+    draw_ir_batch,
+    draw_ir_composition,
+    draw_ir_edge_command,
+    draw_ir_embedding_config,
+    draw_ir_image_command,
+    draw_ir_point,
+    draw_ir_rect,
+    draw_ir_rect_bounds,
+    draw_ir_rect_clipped,
+    draw_ir_style_prop,
+    draw_ir_text_styled
+}
+use std.gc_async_mut.gpu.engine2d.backend_software.{SoftwareBackend}
+use std.gc_async_mut.gpu.engine2d.draw_ir_software.{
+    software_draw_ir_composition_with_images,
+    software_draw_ir_image,
+    software_draw_ir_render_composition_cleared
+}
+
+val BG: u32 = 0xFF102030u32
+val RED: u32 = 0xFFFF0000u32
+val GREEN: u32 = 0xFF00FF00u32
+val BLUE: u32 = 0xFF0000FFu32
+val YELLOW: u32 = 0xFFFFFF00u32
+val CYAN: u32 = 0xFF00FFFFu32
+val WHITE: u32 = 0xFFFFFFFFu32
+
+struct _ClosureStats:
+    files: [text]
+    total_lines: i64
+
+fn _resolve_module_path(mod_path: text) -> text:
+    var p = mod_path
+    if p.starts_with("std."):
+        p = p.substring(4, p.len())
+    val rel = p.replace(".", "/")
+    val roots = [
+        "src/lib",
+        "src/lib/common",
+        "src/lib/gc_async_mut",
+        "src/lib/nogc_sync_mut",
+        "src/lib/nogc_async_mut",
+        "src/lib/nogc_async_immut"
+    ]
+    var i = 0
+    while i < roots.len():
+        val base = roots[i]
+        val c1 = "{base}/{rel}.spl"
+        if file_exists(c1):
+            return c1
+        val c2 = "{base}/{rel}/mod.spl"
+        if file_exists(c2):
+            return c2
+        val c3 = "{base}/{rel}/__init__.spl"
+        if file_exists(c3):
+            return c3
+        i = i + 1
+    ""
+
+fn _extract_use_module(line: text) -> text:
+    val trimmed = line.trim()
+    var rest = ""
+    if trimmed.starts_with("use "):
+        rest = trimmed.substring(4, trimmed.len()).trim()
+    elif trimmed.starts_with("export use "):
+        rest = trimmed.substring(11, trimmed.len()).trim()
+    else:
+        return ""
+    var end_idx = rest.len()
+    var idx = 0
+    while idx < rest.len():
+        val ch = rest.substring(idx, idx + 1)
+        if ch == "{" or ch == "*" or ch == " " or ch == "#" or ch == "(":
+            end_idx = idx
+            break
+        idx = idx + 1
+    var mod_name = rest.substring(0, end_idx).trim()
+    if mod_name.ends_with("."):
+        mod_name = mod_name.substring(0, mod_name.len() - 1)
+    mod_name
+
+fn _list_contains(items: [text], target: text) -> bool:
+    var i = 0
+    while i < items.len():
+        if items[i] == target:
+            return true
+        i = i + 1
+    false
+
+fn _collect_closure(entry_file: text) -> _ClosureStats:
+    var visited: [text] = []
+    var queue: [text] = [entry_file]
+    var total_lines: i64 = 0
+    var head = 0
+    while head < queue.len():
+        val path = queue[head]
+        head = head + 1
+        if _list_contains(visited, path):
+            continue
+        if not file_exists(path):
+            continue
+        visited.push(path)
+        val content = file_read(path)
+        val lines = content.split("\n")
+        total_lines = total_lines + lines.len().to_i64()
+        var li = 0
+        while li < lines.len():
+            val mod_name = _extract_use_module(lines[li])
+            if mod_name != "":
+                val resolved = _resolve_module_path(mod_name)
+                if resolved != "" and not _list_contains(visited, resolved):
+                    queue.push(resolved)
+            li = li + 1
+    _ClosureStats(files: visited, total_lines: total_lines)
+
+fn _is_forbidden_software_dep(path: text) -> bool:
+    (path.contains("vulkan") or
+     path.contains("metal") or
+     path.contains("cuda") or
+     path.contains("directx") or
+     path.contains("opengl") or
+     path.contains("rocm") or
+     path.contains("opencl") or
+     path.contains("webgpu") or
+     path.contains("browser") or
+     path.contains("web_facade") or
+     path.contains("web_render_session") or
+     path.contains("css_opacity_group") or
+     path.contains("glass_draw_log") or
+     path.contains("draw_ir_glass_material") or
+     path.ends_with("/engine.spl"))
+
+describe "Draw IR software executor reproducer":
+
+    it "keeps transitive import closure free of GPU and browser modules and far smaller than draw_ir_adv":
+        val sw = _collect_closure("src/lib/gc_async_mut/gpu/engine2d/draw_ir_software.spl")
+        val adv = _collect_closure("src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl")
+
+        var forbidden_hits: [text] = []
+        var i = 0
+        while i < sw.files.len():
+            if _is_forbidden_software_dep(sw.files[i]):
+                forbidden_hits.push(sw.files[i])
+            i = i + 1
+
+        expect(forbidden_hits.len()).to_equal(0)
+        expect(sw.files.len()).to_be_less_than(150)
+        expect(sw.total_lines).to_be_less_than(45000)
+        expect(adv.files.len()).to_be_greater_than(300)
+        expect(adv.total_lines).to_be_greater_than(150000)
+
+    it "renders rects, clipped rects, straight edges, text, and images on SoftwareBackend":
+        val w = 48
+        val h = 48
+        val rect_cmd = draw_ir_rect("fill-box", 2, 2, 10, 8, RED)
+        val clipped_rect_cmd = draw_ir_rect_clipped(
+            "clipped-box", 14, 2, 10, 8, GREEN, draw_ir_rect_bounds(16, 4, 4, 4)
+        )
+        val line_cmd = draw_ir_edge_command(
+            draw_edge(
+                "horiz-line", "a", "b", DRAW_IR_EDGE_STRAIGHT,
+                [draw_ir_point(2, 14), draw_ir_point(18, 14)],
+                [
+                    draw_ir_style_prop("stroke-color", "4294967040"),
+                    draw_ir_style_prop("stroke-width", "1")
+                ]
+            )
+        )
+        val text_cmd = draw_ir_text_styled(
+            "label", 2, 20, "HI", CYAN, [draw_ir_style_prop("font-size", "12")]
+        )
+        val img_cmd = draw_ir_image_command("icon", 30, 30, 2, 2, "img://quad", [])
+        val img = software_draw_ir_image("img://quad", 2, 2, [RED, GREEN, BLUE, WHITE])
+
+        val batch = draw_ir_batch(
+            "main", DRAW_IR_BACKEND_CPU,
+            draw_ir_embedding_config("root", "canvas", 0, 0, w, h, 0, 1000, false),
+            [rect_cmd, clipped_rect_cmd, line_cmd, text_cmd, img_cmd]
+        )
+        val comp = draw_ir_composition("repro-scene", "scene:repro", DRAW_IR_BACKEND_CPU, [batch])
+
+        val res = software_draw_ir_render_composition_cleared(w, h, BG, comp, [img])
+
+        expect(res.selected_backend).to_equal("software")
+        expect(res.rendered_command_count).to_equal(5)
+        expect(res.skipped_command_count).to_equal(0)
+        expect(res.unsupported_kinds).to_equal("none")
+        expect(res.fallback_required).to_be(false)
+        expect(res.pixels.len()).to_equal(w * h)
+
+        # Untouched background
+        expect(res.pixels[0]).to_equal(BG)
+        expect(res.pixels[1 + 1 * w]).to_equal(BG)
+
+        # Filled rect interior and boundary
+        expect(res.pixels[2 + 2 * w]).to_equal(RED)
+        expect(res.pixels[6 + 5 * w]).to_equal(RED)
+        expect(res.pixels[12 + 5 * w]).to_equal(BG)
+
+        # Clipped rect: inside clip painted, outside clip untouched
+        expect(res.pixels[17 + 5 * w]).to_equal(GREEN)
+        expect(res.pixels[14 + 2 * w]).to_equal(BG)
+        expect(res.pixels[22 + 8 * w]).to_equal(BG)
+
+        # Straight edge endpoints and midpoint
+        expect(res.pixels[2 + 14 * w]).to_equal(YELLOW)
+        expect(res.pixels[10 + 14 * w]).to_equal(YELLOW)
+        expect(res.pixels[18 + 14 * w]).to_equal(YELLOW)
+        expect(res.pixels[10 + 13 * w]).to_equal(BG)
+
+        # Text glyph ink present in expected region
+        var text_ink = 0
+        var ty = 20
+        while ty < 36:
+            var tx = 2
+            while tx < 22:
+                if res.pixels[tx + ty * w] == CYAN:
+                    text_ink = text_ink + 1
+                tx = tx + 1
+            ty = ty + 1
+        expect(text_ink).to_be_greater_than(10)
+
+        # Image pixels at (30, 30) 2x2
+        expect(res.pixels[30 + 30 * w]).to_equal(RED)
+        expect(res.pixels[31 + 30 * w]).to_equal(GREEN)
+        expect(res.pixels[30 + 31 * w]).to_equal(BLUE)
+        expect(res.pixels[31 + 31 * w]).to_equal(WHITE)
+        expect(res.pixels[29 + 30 * w]).to_equal(BG)
+
+    it "writes back rendered pixels to caller-owned SoftwareBackend":
+        var sw = SoftwareBackend.create()
+        expect(sw.init_with_initial_color(16, 16, BG)).to_be(true)
+        val batch = draw_ir_batch(
+            "wb", DRAW_IR_BACKEND_CPU,
+            draw_ir_embedding_config("s", "c", 0, 0, 16, 16, 0, 1000, false),
+            [draw_ir_rect("r", 4, 4, 4, 4, RED)]
+        )
+        val comp = draw_ir_composition("wb-comp", "wb", DRAW_IR_BACKEND_CPU, [batch])
+        val res = software_draw_ir_composition_with_images(sw, comp, [])
+        val direct_px = sw.read_pixels()
+        expect(res.pixels[5 + 5 * 16]).to_equal(RED)
+        expect(direct_px[5 + 5 * 16]).to_equal(RED)
+        expect(direct_px[0]).to_equal(BG)
+        sw.shutdown()

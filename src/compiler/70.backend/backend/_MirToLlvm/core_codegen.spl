@@ -970,6 +970,45 @@ impl MirTextCodegen for MirToLlvm:
                         fn_.span, -1, -1)
                     llvm_emit_trace_record(emit_trace_path, "translate", fn_name, ssa_blocks.len(), llvm_emit_trace_inst_count(ssa_blocks), t0)
 
+        val need_bounds_decl = self.defined_func_names.has("__need_decl:__simple_intrinsic_bounds_check") or self.unknown_func_decls.has("__simple_intrinsic_bounds_check")
+        if need_bounds_decl:
+            self.emit_runtime_declaration(runtime_provider_symbols, "declare i64 @__simple_intrinsic_bounds_check(i64, i64) nounwind")
+            self.defined_func_names["__simple_intrinsic_bounds_check"] = true
+        if self.defined_func_names.has("__need_guard:bounds"):
+            # Keep this branch inside a private function so inlining cannot
+            # change the MIR block labels used to construct LLVM phi nodes.
+            self.builder.emit("define private void @simple.bounds.guard(i64 %index, i64 %len) alwaysinline nounwind {")
+            self.builder.emit("  %nonnegative = icmp sge i64 %index, 0")
+            self.builder.emit("  %below = icmp slt i64 %index, %len")
+            self.builder.emit("  %valid = and i1 %nonnegative, %below")
+            self.builder.emit("  br i1 %valid, label %done, label %failed")
+            self.builder.emit("failed:")
+            self.builder.emit("  call i64 @__simple_intrinsic_bounds_check(i64 %index, i64 %len)")
+            self.builder.emit("  br label %done")
+            self.builder.emit("done:")
+            self.builder.emit("  ret void")
+            self.builder.emit("}")
+        if self.defined_func_names.has("__need_guard:index"):
+            # An index in range costs the same as above; -len..-1 is looked at
+            # only in the branch that leaves the fast path.
+            self.builder.emit("define private void @simple.index.guard(i64 %index, i64 %len) alwaysinline nounwind {")
+            self.builder.emit("  %nonnegative = icmp sge i64 %index, 0")
+            self.builder.emit("  %below = icmp slt i64 %index, %len")
+            self.builder.emit("  %valid = and i1 %nonnegative, %below")
+            self.builder.emit("  br i1 %valid, label %done, label %outside")
+            self.builder.emit("outside:")
+            self.builder.emit("  %from_end = add i64 %index, %len")
+            self.builder.emit("  %reaches = icmp sge i64 %from_end, 0")
+            self.builder.emit("  %negative = icmp slt i64 %index, 0")
+            self.builder.emit("  %named = and i1 %negative, %reaches")
+            self.builder.emit("  br i1 %named, label %done, label %failed")
+            self.builder.emit("failed:")
+            self.builder.emit("  call i64 @__simple_intrinsic_bounds_check(i64 %index, i64 %len)")
+            self.builder.emit("  br label %done")
+            self.builder.emit("done:")
+            self.builder.emit("  ret void")
+            self.builder.emit("}")
+
         if self.unknown_func_decls.keys().len() > 0:
             self.builder.emit("")
             self.builder.emit("; External call declarations")
@@ -1323,12 +1362,10 @@ impl MirTextCodegen for MirToLlvm:
         var inst_count = 0
         var scan_block_i = 0
         while scan_block_i < blocks.len():
-            val block = blocks[scan_block_i]
             var scan_inst_i = 0
-            while scan_inst_i < block.instructions.len():
-                val inst = block.instructions[scan_inst_i]
+            while scan_inst_i < blocks[scan_block_i].instructions.len():
                 inst_count = inst_count + 1
-                match inst.kind:
+                match blocks[scan_block_i].instructions[scan_inst_i].kind:
                     case Store(_, _): has_store = true
                     case StoreGlobal(_, _): has_store = true
                     case SetField(_, _, _): has_store = true
@@ -1363,7 +1400,7 @@ impl MirTextCodegen for MirToLlvm:
             # the loop above never saw them: a function whose only call was a
             # CallTerminator (or an Abort -> @rt_panic) was marked `readonly`
             # (LLVM may then drop the call) and, being small, `alwaysinline`.
-            match block.terminator:
+            match blocks[scan_block_i].terminator:
                 case CallTerminator(_, _, _, _, _, _, _):
                     has_call = true
                 case Abort(_):
@@ -1756,42 +1793,36 @@ impl MirTextCodegen for MirToLlvm:
     me first_unemitted_call_destination_blocks(blocks: [MirBlock]) -> i64:
         """Return the first MIR Call destination without an emitted LLVM SSA
         definition, or -1 when every value-producing Call was emitted."""
-        val call_disc = _sffi_mir_inst_kind_discriminant(MirInstKind.Call(None, mir_operand_const_int(0), []))
         var block_i = 0
         while block_i < blocks.len():
-            val instructions = blocks[block_i].instructions
             var instruction_i = 0
-            while instruction_i < instructions.len():
-                val inst = instructions[instruction_i]
-                if _sffi_mir_inst_kind_discriminant(inst.kind) == call_disc:
-                    # Typed accessor, not raw payload/tuple decoding -- see
-                    # MirInst.bootstrap_call_dest_local_id. -1 covers both a
-                    # void Call and a non-Call, so nothing to account for.
-                    val dest_id = inst.bootstrap_call_dest_local_id()
-                    if dest_id >= 0 and not self.defined_locals.contains_key(dest_id):
-                        return dest_id
+            while instruction_i < blocks[block_i].instructions.len():
+                # Typed accessor, not raw payload/tuple decoding -- see
+                # MirInst.bootstrap_call_dest_local_id. -1 covers both a
+                # void Call and a non-Call, so nothing to account for.
+                val dest_id = blocks[block_i].instructions[instruction_i].bootstrap_call_dest_local_id()
+                if dest_id >= 0 and not self.defined_locals.contains_key(dest_id):
+                    return dest_id
                 instruction_i = instruction_i + 1
             block_i = block_i + 1
         -1
 
     me translate_block_at(blocks: [MirBlock], block_index: i64, return_type_text: text, is_start: bool, return_slot_id: i64, module_index: i64, ir_handle: i64):
         """Translate a MIR basic block."""
-        val block = blocks[block_index]
         val bootstrap_debug = self.bootstrap_debug_enabled()
         if bootstrap_debug:
             print "[mir-to-llvm] block:label-before"
-        val bootstrap_block_id = block.bootstrap_block_id_value()
+        val bootstrap_block_id = blocks[block_index].bootstrap_block_id_value()
         if self.current_fn_simd_has_tag:
             self.current_fn_emitted_block_ids[bootstrap_block_id] = true
         self.builder.emit_label("bb{bootstrap_block_id}")
         if bootstrap_debug:
             print "[mir-to-llvm] block:label-after bb{bootstrap_block_id}"
-        val bootstrap_instructions = block.instructions
         var bootstrap_inst_i = 0
-        while bootstrap_inst_i < bootstrap_instructions.len():
+        while bootstrap_inst_i < blocks[block_index].instructions.len():
             if bootstrap_debug:
                 print "[mir-to-llvm] block:instruction-before bb{bootstrap_block_id} index={bootstrap_inst_i}"
-            self.translate_instruction_at(bootstrap_instructions, bootstrap_inst_i, module_index, ir_handle)
+            self.translate_instruction_at(blocks[block_index].instructions, bootstrap_inst_i, module_index, ir_handle)
             if bootstrap_debug:
                 print "[mir-to-llvm] block:instruction-after bb{bootstrap_block_id} index={bootstrap_inst_i}"
             bootstrap_inst_i = bootstrap_inst_i + 1
@@ -1805,10 +1836,9 @@ impl MirTextCodegen for MirToLlvm:
         val bootstrap_debug = self.bootstrap_debug_enabled()
         if bootstrap_debug:
             print "[mir-to-llvm] instruction:entry index={index}"
-        val inst: MirInst = instructions[index]
-        self.current_inst_span = inst.span
+        self.current_inst_span = instructions[index].span
         _llvm_ensure_inst_discs()
-        val inst_kind = inst.kind
+        val inst_kind = instructions[index].kind
         val inst_disc = _sffi_mir_inst_kind_discriminant(inst_kind)
         if bootstrap_debug:
             print "[mir-to-llvm] instruction:kind index={index}"
@@ -1910,10 +1940,10 @@ impl MirTextCodegen for MirToLlvm:
             # to int`, reported with no callee and no span. A typed match reads
             # the id correctly under BOTH representations, so no shift is
             # needed (or correct) any more.
-            val load_dest_id = inst.bootstrap_load_global_dest_local_id()
+            val load_dest_id = instructions[index].bootstrap_load_global_dest_local_id()
             if bootstrap_debug:
                 print "[mir-to-llvm] load-global:dest-id index={index} dest={load_dest_id}"
-            val load_symbol_id = inst.bootstrap_load_global_symbol_id()
+            val load_symbol_id = instructions[index].bootstrap_load_global_symbol_id()
             if bootstrap_debug:
                 print "[mir-to-llvm] load-global:symbol-decoded index={index} symbol={load_symbol_id}"
             self.translate_load_global_ids(load_dest_id, load_symbol_id, module_index, ir_handle)
@@ -1925,8 +1955,8 @@ impl MirTextCodegen for MirToLlvm:
             # Use the typed accessors on both normal and bootstrap paths.  In
             # the staged interpreter SymbolId remains an object inside the enum
             # payload, so raw tuple/integer decoding is not representation-safe.
-            val addr_dest_id = inst.bootstrap_global_addr_dest_local_id()
-            val addr_symbol_id = inst.bootstrap_global_addr_symbol_id()
+            val addr_dest_id = instructions[index].bootstrap_global_addr_dest_local_id()
+            val addr_symbol_id = instructions[index].bootstrap_global_addr_symbol_id()
             self.translate_global_addr_ids(
                 addr_dest_id, addr_symbol_id, module_index, ir_handle)
             self.mark_instruction_dest_defined_at(instructions, index)
@@ -1950,7 +1980,7 @@ impl MirTextCodegen for MirToLlvm:
             if bootstrap_debug:
                 print "[mir-to-llvm] instruction:call-discriminant index={index}"
             self.translate_call_at(instructions, index, ir_handle)
-            val call_dest_id = inst.bootstrap_call_dest_local_id()
+            val call_dest_id = instructions[index].bootstrap_call_dest_local_id()
             if call_dest_id >= 0 and not self.defined_locals.contains_key(call_dest_id):
                 self.codegen_error("LLVM Call destination %l{call_dest_id} was not emitted")
             return
@@ -2073,63 +2103,63 @@ impl MirTextCodegen for MirToLlvm:
                 # code-generation effect. Recorded `implemented` in the table.
                 ()
             case HostGpuLaneBegin(_, _):
-                self._unsupported_llvm_inst("HostGpuLaneBegin", inst.span)
+                self._unsupported_llvm_inst("HostGpuLaneBegin", instructions[index].span)
             case HostGpuLaneEnd(_):
-                self._unsupported_llvm_inst("HostGpuLaneEnd", inst.span)
+                self._unsupported_llvm_inst("HostGpuLaneEnd", instructions[index].span)
             case MaskFromCmp(_, _, _, _):
-                self._unsupported_llvm_inst("MaskFromCmp", inst.span)
+                self._unsupported_llvm_inst("MaskFromCmp", instructions[index].span)
             case MaskedAdd(_, _, _, _):
-                self._unsupported_llvm_inst("MaskedAdd", inst.span)
+                self._unsupported_llvm_inst("MaskedAdd", instructions[index].span)
             case MaskedFma(_, _, _, _, _):
-                self._unsupported_llvm_inst("MaskedFma", inst.span)
+                self._unsupported_llvm_inst("MaskedFma", instructions[index].span)
             case MaskedMul(_, _, _, _):
-                self._unsupported_llvm_inst("MaskedMul", inst.span)
+                self._unsupported_llvm_inst("MaskedMul", instructions[index].span)
             case MirSimdBinop(_, _, _, _):
-                self._unsupported_llvm_inst("MirSimdBinop", inst.span)
+                self._unsupported_llvm_inst("MirSimdBinop", instructions[index].span)
             case MirSimdCmp(_, _, _, _):
-                self._unsupported_llvm_inst("MirSimdCmp", inst.span)
+                self._unsupported_llvm_inst("MirSimdCmp", instructions[index].span)
             case MirSimdGather(_, _, _, _):
-                self._unsupported_llvm_inst("MirSimdGather", inst.span)
+                self._unsupported_llvm_inst("MirSimdGather", instructions[index].span)
             case MirSimdLoad(_, _, _, _):
-                self._unsupported_llvm_inst("MirSimdLoad", inst.span)
+                self._unsupported_llvm_inst("MirSimdLoad", instructions[index].span)
             case MirSimdMaskOp(_, _, _, _):
-                self._unsupported_llvm_inst("MirSimdMaskOp", inst.span)
+                self._unsupported_llvm_inst("MirSimdMaskOp", instructions[index].span)
             case MirSimdPermute(_, _, _):
-                self._unsupported_llvm_inst("MirSimdPermute", inst.span)
+                self._unsupported_llvm_inst("MirSimdPermute", instructions[index].span)
             case MirSimdReduce(_, _, _):
-                self._unsupported_llvm_inst("MirSimdReduce", inst.span)
+                self._unsupported_llvm_inst("MirSimdReduce", instructions[index].span)
             case MirSimdScalableVsetvl(_, _, _):
-                self._unsupported_llvm_inst("MirSimdScalableVsetvl", inst.span)
+                self._unsupported_llvm_inst("MirSimdScalableVsetvl", instructions[index].span)
             case MirSimdScatter(_, _, _):
-                self._unsupported_llvm_inst("MirSimdScatter", inst.span)
+                self._unsupported_llvm_inst("MirSimdScatter", instructions[index].span)
             case MirSimdSelect(_, _, _, _):
-                self._unsupported_llvm_inst("MirSimdSelect", inst.span)
+                self._unsupported_llvm_inst("MirSimdSelect", instructions[index].span)
             case MirSimdShuffle(_, _, _, _):
-                self._unsupported_llvm_inst("MirSimdShuffle", inst.span)
+                self._unsupported_llvm_inst("MirSimdShuffle", instructions[index].span)
             case MirSimdSplat(_, _, _):
-                self._unsupported_llvm_inst("MirSimdSplat", inst.span)
+                self._unsupported_llvm_inst("MirSimdSplat", instructions[index].span)
             case MirSimdStore(_, _, _):
-                self._unsupported_llvm_inst("MirSimdStore", inst.span)
+                self._unsupported_llvm_inst("MirSimdStore", instructions[index].span)
             case MirSimdTernop(_, _, _, _, _):
-                self._unsupported_llvm_inst("MirSimdTernop", inst.span)
+                self._unsupported_llvm_inst("MirSimdTernop", instructions[index].span)
             case MirSimdUnop(_, _, _):
-                self._unsupported_llvm_inst("MirSimdUnop", inst.span)
+                self._unsupported_llvm_inst("MirSimdUnop", instructions[index].span)
             case MirWarpActivesMask(_):
-                self._unsupported_llvm_inst("MirWarpActivesMask", inst.span)
+                self._unsupported_llvm_inst("MirWarpActivesMask", instructions[index].span)
             case MirWarpBallot(_, _, _):
-                self._unsupported_llvm_inst("MirWarpBallot", inst.span)
+                self._unsupported_llvm_inst("MirWarpBallot", instructions[index].span)
             case MirWarpReduce(_, _, _, _):
-                self._unsupported_llvm_inst("MirWarpReduce", inst.span)
+                self._unsupported_llvm_inst("MirWarpReduce", instructions[index].span)
             case MirWarpShfl(_, _, _, _, _):
-                self._unsupported_llvm_inst("MirWarpShfl", inst.span)
+                self._unsupported_llvm_inst("MirWarpShfl", instructions[index].span)
             case MirWarpSync(_):
-                self._unsupported_llvm_inst("MirWarpSync", inst.span)
+                self._unsupported_llvm_inst("MirWarpSync", instructions[index].span)
             case PredicatedAdd(_, _, _, _, _, _):
-                self._unsupported_llvm_inst("PredicatedAdd", inst.span)
+                self._unsupported_llvm_inst("PredicatedAdd", instructions[index].span)
             case PredicatedFma(_, _, _, _, _, _, _):
-                self._unsupported_llvm_inst("PredicatedFma", inst.span)
+                self._unsupported_llvm_inst("PredicatedFma", instructions[index].span)
             case PredicatedMul(_, _, _, _, _, _):
-                self._unsupported_llvm_inst("PredicatedMul", inst.span)
+                self._unsupported_llvm_inst("PredicatedMul", instructions[index].span)
             case ResultMatchSemantic(_, _, _, _, _, _, _):
                 # Verification WITNESS, not an executable instruction. The whole
                 # Result match -- arm blocks, payload binds, result copies, merge
@@ -2143,14 +2173,14 @@ impl MirTextCodegen for MirToLlvm:
                 # native-unbuildable (E-BACKEND-LLVM-INST-ResultMatchSemantic).
                 ()
             case ScalableVecFence(_):
-                self._unsupported_llvm_inst("ScalableVecFence", inst.span)
+                self._unsupported_llvm_inst("ScalableVecFence", instructions[index].span)
             case _:
                 # Not a variant: every MirInstKind now has an arm above, so this
                 # is reachable only by a NEW upstream variant with no arm here,
                 # or by a mis-decoded enum handle. It used to be a silent `()`.
                 val unknown_llvm_inst_disc = _sffi_mir_inst_kind_discriminant(inst_kind)
-                eprint("[mir-to-llvm] E-BACKEND-LLVM-INST-Unknown disc={unknown_llvm_inst_disc} at={llvm_format_span(inst.span)}")
-                self.emit_unsupported_panic("E-BACKEND-LLVM-INST-Unknown: no LLVM backend arm for MIR instruction kind (discriminant {unknown_llvm_inst_disc}) at {llvm_format_span(inst.span)}")
+                eprint("[mir-to-llvm] E-BACKEND-LLVM-INST-Unknown disc={unknown_llvm_inst_disc} at={llvm_format_span(instructions[index].span)}")
+                self.emit_unsupported_panic("E-BACKEND-LLVM-INST-Unknown: no LLVM backend arm for MIR instruction kind (discriminant {unknown_llvm_inst_disc}) at {llvm_format_span(instructions[index].span)}")
         self.mark_instruction_dest_defined_at(instructions, index)
 
     me _unsupported_llvm_inst(variant: text, span: Span?):
@@ -2192,8 +2222,7 @@ impl MirTextCodegen for MirToLlvm:
         return mir_call_origin_uses_local_symbols_named(origin, callee)
 
     me mark_instruction_dest_defined_at(instructions: [MirInst], index: i64):
-        val inst: MirInst = instructions[index]
-        match inst.kind:
+        match instructions[index].kind:
             case Copy(dest, _) | Move(dest, _) | BinOp(dest, _, _, _) | CheckedBinOp(dest, _, _, _) | UnaryOp(dest, _, _) | Alloc(dest, _) | Load(dest, _) | LoadGlobal(dest, _) | GlobalAddr(dest, _, _) | GetElementPtr(dest, _, _) | Aggregate(dest, _, _) | GetField(dest, _, _) | Cast(dest, _, _) | Bitcast(dest, _, _) | PipeForward(dest, _, _) | Compose(dest, _, _, _) | Parallel(dest, _) | LayerConnect(dest, _, _) | Ref(dest, _, _) | CreatePromise(dest, _, _) | Await(dest, _) | Spawn(dest, _, _) | Receive(dest, _) | GpuGlobalId(dest, _) | GpuLocalId(dest, _) | GpuBlockId(dest, _) | GpuBlockDim(dest, _) | GpuGridDim(dest, _) | GpuSharedAlloc(dest, _, _) | GpuAtomicOp(dest, _, _, _) | GpuAtomicCas(dest, _, _, _) | VhdlResize(dest, _, _, _) | VhdlSlice(dest, _, _, _) | VhdlConcat(dest, _) | SimdAddF32x4(dest, _, _) | SimdSubF32x4(dest, _, _) | SimdMulF32x4(dest, _, _) | SimdDivF32x4(dest, _, _) | SimdFmaF32x4(dest, _, _, _) | SimdAddF32x8(dest, _, _) | SimdSubF32x8(dest, _, _) | SimdMulF32x8(dest, _, _) | SimdDivF32x8(dest, _, _) | SimdFmaF32x8(dest, _, _, _) | SimdAddF64x4(dest, _, _) | SimdSubF64x4(dest, _, _) | SimdMulF64x4(dest, _, _) | SimdDivF64x4(dest, _, _) | SimdFmaF64x4(dest, _, _, _) | SimdAddI32x4(dest, _, _) | SimdSubI32x4(dest, _, _) | SimdMulI32x4(dest, _, _) | SimdXorI32x4(dest, _, _) | SimdAndI32x4(dest, _, _) | SimdOrI32x4(dest, _, _) | SimdShlI32x4(dest, _, _) | SimdShrI32x4(dest, _, _) | SimdAddI32x8(dest, _, _) | SimdSubI32x8(dest, _, _) | SimdMulI32x8(dest, _, _) | SimdXorI32x8(dest, _, _) | SimdAndI32x8(dest, _, _) | SimdOrI32x8(dest, _, _) | SimdShlI32x8(dest, _, _) | SimdShrI32x8(dest, _, _) | SimdHaddF32x4(dest, _) | SimdHmaxF32x4(dest, _) | SimdHminF32x4(dest, _):
                 self.defined_locals[self.local_id_value(dest)] = true
             case Call(dest, _, _) | CallIndirect(dest, _, _, _) | Intrinsic(dest, _, _):
@@ -2602,8 +2631,7 @@ impl MirTextCodegen for MirToLlvm:
         val bootstrap_debug = self.bootstrap_debug_enabled()
         if bootstrap_debug:
             print "[mir-to-llvm] terminator:entry index={block_index}"
-        val block = blocks[block_index]
-        val term = block.terminator
+        val term = blocks[block_index].terminator
         if bootstrap_debug:
             print "[mir-to-llvm] terminator:kind index={block_index}"
         match term:
@@ -3405,11 +3433,10 @@ impl MirTextCodegen for MirToLlvm:
         val bootstrap_debug = self.bootstrap_debug_enabled()
         if bootstrap_debug:
             print "[mir-to-llvm] call:entry index={index}"
-        val inst: MirInst = instructions[index]
         var dest: LocalId? = None
         var func = mir_operand_const_int(0)
         var args: [MirOperand] = []
-        match inst.kind:
+        match instructions[index].kind:
             case Call(found_dest, found_func, found_args):
                 dest = found_dest
                 func = found_func
@@ -4319,9 +4346,8 @@ impl MirTextCodegen for MirToLlvm:
         val bootstrap_debug = self.bootstrap_debug_enabled()
         if bootstrap_debug:
             print "[mir-to-llvm] store-global:entry index={index}"
-        val inst = instructions[index]
-        val symbol_id = inst.bootstrap_store_global_symbol_id()
-        val value_kind = inst.bootstrap_store_global_value_kind()
+        val symbol_id = instructions[index].bootstrap_store_global_symbol_id()
+        val value_kind = instructions[index].bootstrap_store_global_value_kind()
         if bootstrap_debug:
             print "[mir-to-llvm] store-global:scalar index={index} symbol={symbol_id} kind={value_kind}"
         var g_name = "@g_undeclared_{symbol_id}"
@@ -4342,14 +4368,14 @@ impl MirTextCodegen for MirToLlvm:
                     g_ty = recorded_type
         var value_text = "0"
         if value_kind == 1 or value_kind == 2:
-            val local_id = inst.bootstrap_store_global_value_local_id()
+            val local_id = instructions[index].bootstrap_store_global_value_local_id()
             value_text = "%l{local_id}"
             # Match the regular StoreGlobal path using the actual SSA type.
             val source_unsigned = if self.unsigned_locals.contains_key(local_id): self.unsigned_locals[local_id] else: false
             value_text = self.value_as_type_signed(value_text, self.get_local_type(local_id), g_ty, source_unsigned)
         elif value_kind == 3:
-            val const_kind = inst.bootstrap_store_global_const_kind()
-            val const_text = inst.bootstrap_store_global_const_scalar_text()
+            val const_kind = instructions[index].bootstrap_store_global_const_kind()
+            val const_text = instructions[index].bootstrap_store_global_const_scalar_text()
             value_text = const_text
             if const_kind == 4:
                 val global_name = self.add_string_global(const_text)

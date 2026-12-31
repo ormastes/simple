@@ -10,6 +10,9 @@ use compiler.driver.scv.compile_source_inventory.{compile_source_inventory_snaps
     CompileSourceInventoryV1, CompileSourceInventoryEntryV1}
 use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded, file_create_exclusive}
 use std.common.crypto.sha256.{sha256_text}
+use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1, transient_session_heap_live_v1}
+use compiler.driver.scv.compile_blob_witness_v1.{scv_blob_witness_current_v1,
+    scv_blob_hold_v1, scv_blob_held_text_v1, scv_blob_release_v1}
 
 fn _native_entry_closure_selection_in_map_v1(rows: {text: bool},
         selection: NativeEntryClosureSelectionV1) -> bool:
@@ -227,16 +230,46 @@ fn native_entry_closure_authenticated_rows_v1(root: text, snapshot: ScvCompileSn
     if not opened.valid or opened.inventory.is_none() or opened.digest != source_digest or
             opened.inventory!.generation != generation:
         return Err("entry-closure-inventory-generation-invalid")
-    val manifest = file_read_regular_no_follow_bounded(
-        snapshot.snapshot_root + "/SCV_COMPILE_INVENTORY", 256 * 1024 * 1024)
-    if manifest.is_err(): return Err("entry-closure-inventory-unreadable")
-    val content = manifest.unwrap()
-    if sha256_text(content) != snapshot.inventory_digest:
+    val manifest_path = snapshot.snapshot_root + "/SCV_COMPILE_INVENTORY"
+    # Rows of the same, unchanged manifest that this process split before.
+    if _g_authenticated_manifest_digest_v1 == snapshot.inventory_digest and
+            _g_authenticated_manifest_rows_v1.len() == snapshot.inventory_count and
+            snapshot.inventory_count > 0 and
+            scv_blob_witness_current_v1(manifest_path, snapshot.inventory_digest):
+        return Ok(NativeEntryClosureAuthenticatedRowsV1(opened.inventory!, _g_authenticated_manifest_rows_v1))
+    val held = scv_blob_hold_v1(manifest_path)
+    var content = ""
+    var readable = false
+    if val file = held:
+        if val bytes = scv_blob_held_text_v1(file, 256 * 1024 * 1024):
+            content = bytes
+            readable = true
+    else:
+        val manifest = file_read_regular_no_follow_bounded(manifest_path, 256 * 1024 * 1024)
+        if manifest.is_ok():
+            content = manifest.unwrap()
+            readable = true
+    val matches = readable and sha256_text(content) == snapshot.inventory_digest
+    scv_blob_release_v1(held, snapshot.inventory_digest, matches)
+    if not readable: return Err("entry-closure-inventory-unreadable")
+    if not matches:
         return Err("entry-closure-snapshot-inventory-changed")
     val rows = if content == "": [] else: content.split("\n")
     if rows.len() != snapshot.inventory_count:
         return Err("entry-closure-snapshot-count-invalid")
+    if transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1():
+        _g_authenticated_manifest_digest_v1 = snapshot.inventory_digest
+        _g_authenticated_manifest_rows_v1 = rows
     Ok(NativeEntryClosureAuthenticatedRowsV1(opened.inventory!, rows))
+
+# The driver inputs are the last consumer; then the rows are released.
+var _g_authenticated_manifest_digest_v1: text = ""
+var _g_authenticated_manifest_rows_v1: [text] = []
+
+fn native_entry_closure_authenticated_rows_release_v1():
+    if transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1():
+        _g_authenticated_manifest_digest_v1 = ""
+        _g_authenticated_manifest_rows_v1 = []
 
 # The admitted decoder guarantees strictly ordered, unique inventory identities.
 # Canonical snapshots can therefore be checked with one forward cursor.
@@ -354,6 +387,7 @@ pub fn native_entry_closure_request_driver_inputs_v1(request: NativeEntryClosure
     # inventory decode or manifest read between selection and visibility.
     val maps = visibility_manifest_inventory_maps_v1(request.snapshot.snapshot_root,
         authenticated.inventory, authenticated.rows)?
+    native_entry_closure_authenticated_rows_release_v1()
     Ok(NativeEntryClosureDriverInputsV1(selected, maps.0, maps.1))
 
 # Process-local handoff from a CLI worker that already admitted the parent's

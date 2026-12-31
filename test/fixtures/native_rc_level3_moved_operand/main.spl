@@ -1,0 +1,87 @@
+# Values with two or more fields that are moved into another value, then the
+# function returns or loops. Built with SIMPLE_NATIVE_TEXT_RC=3 by
+# test/01_unit/compiler/mir/native_rc_level3_moved_operand_spec.spl.
+enum ReadFail:
+    Io(text)
+    Native(i64, text)
+
+struct Report:
+    step: i64
+    fail: ReadFail
+
+fn fail_text(e: ReadFail) -> text:
+    match e:
+        ReadFail.Io(m): "io {m}"
+        ReadFail.Native(c, m): "native {c} {m}"
+
+# Other text of the same sizes, so a block freed too early is used again.
+fn churn(n: i64) -> i64:
+    var total = 0
+    var i = 0
+    while i < 40:
+        val filler = "filler {n} {i} abcdefgh"
+        total = total + filler.len()
+        i = i + 1
+    total
+
+fn optional_error(n: i64) -> Result<i64, ReadFail>:
+    var failure: ReadFail? = None
+    var i = 0
+    while i < n:
+        if i == 5:
+            failure = ReadFail.Native(i, "read {n}")
+            break
+        i = i + 1
+    if val e = failure:
+        return Err(e)
+    if n == 3:
+        return Err(ReadFail.Io("short {n}"))
+    Ok(i)
+
+fn last_in_loop(n: i64) -> ReadFail:
+    var last: ReadFail? = None
+    var i = 0
+    while i < n:
+        last = ReadFail.Native(i, "round {i}")
+        i = i + 1
+    last ?? ReadFail.Io("none")
+
+fn in_struct(n: i64) -> Report:
+    val fail = ReadFail.Native(n, "struct {n}")
+    if n > 100:
+        return Report(step: 0, fail: fail)
+    Report(step: n, fail: fail)
+
+fn in_list(n: i64) -> [ReadFail]:
+    var out: [ReadFail] = []
+    var i = 0
+    while i < n:
+        out.push(ReadFail.Native(i, "item {i}"))
+        i = i + 1
+    out
+
+fn result_text(r: Result<i64, ReadFail>) -> text:
+    match r:
+        Ok(v): "ok {v}"
+        Err(e): fail_text(e)
+
+fn main() -> i64:
+    var wrong = 0
+    var round = 0
+    while round < 2000:
+        val a = optional_error(9)
+        val b = optional_error(3)
+        val c = optional_error(2)
+        val d = last_in_loop(4)
+        val e = in_struct(7)
+        val f = in_list(3)
+        churn(round)
+        if result_text(a) != "native 5 read 9": wrong = wrong + 1
+        if result_text(b) != "io short 3": wrong = wrong + 1
+        if result_text(c) != "ok 2": wrong = wrong + 1
+        if fail_text(d) != "native 3 round 3": wrong = wrong + 1
+        if fail_text(e.fail) != "native 7 struct 7" or e.step != 7: wrong = wrong + 1
+        if fail_text(f[0]) != "native 0 item 0" or fail_text(f[2]) != "native 2 item 2": wrong = wrong + 1
+        round = round + 1
+    print "wrong={wrong}"
+    0

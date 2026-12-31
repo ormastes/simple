@@ -1,0 +1,99 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/builtin_method_extras.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_structs_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/control_flow_loops_v1.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# loops over zip, enumerate and dict entries see the struct values of the loop start
+
+A loop that only takes the tuple apart and changes no source skips the copy. These loops change a
+source, keep the whole tuple, or change the loop variable, so they must not see a shared struct.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{LoweringErrorKind, hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_definitions.{HirModule}
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use test.helpers.native_program_run.{native_program_output}
+
+fn interp_eval_text(src: text, mod_name: text) -> text:
+    val vpath = "test/{mod_name}.spl"
+    val log = Logger(level: 0)
+    var modules: Dict<text, ParserModule> = {}
+    modules[mod_name] = parse_full_frontend(src, vpath, mod_name, log)
+    if parser_has_errors():
+        return "parse:" + parser_get_errors().join("; ")
+    val sources = [SourceFile(path: vpath, content: src, module_name: mod_name)]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module(vpath, surfaces)
+    val hir = lowering.lower_parser_module_unstub(modules[mod_name], true)
+    for err in lowering.errors:
+        match err.kind:
+            case LoweringErrorKind.Recovered: ()
+            case _: return "hir:" + err.message
+    val none: Dict<text, HirModule> = {}
+    var lowered: Dict<text, HirModule> = {}
+    lowered[mod_name] = hir
+    match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(hir, none, lowered):
+        case Ok(BackendResult.Value(Value.String(v))): v
+        case Ok(BackendResult.Value(v)): v.to_text()
+        case Ok(_): "unit"
+        case Err(e): "err:" + e.message
+
+val BODY = r"""
+struct Rec:
+    n: i64
+fn run_all() -> text:
+    var a = [Rec(n: 1), Rec(n: 2)]
+    var b = [Rec(n: 3), Rec(n: 4)]
+    var out = ""
+    for (i, r) in a.enumerate():
+        a[1].n = 20
+        out = out + "{i}{r.n} "
+    for (r, s) in a.zip(b):
+        a[1].n = 30
+        b[1].n = 40
+        out = out + "{r.n}{s.n} "
+    var saved: [(i64, Rec)] = []
+    for t in a.enumerate(): saved.push(t)
+    a[0].n = 77
+    val s0 = saved[0].1
+    out = out + "{s0.n}|"
+    var kept: [Rec] = []
+    for (i, r) in a.enumerate(): kept.push(r)
+    for (r, s) in a.zip(b):
+        r.n = r.n + 1
+        kept.push(r)
+    a[0].n = 88
+    for k in kept: out = out + "{k.n} "
+    var d: Dict<text, Rec> = {}
+    d["a"] = Rec(n: 1)
+    d["b"] = Rec(n: 2)
+    for (k, v) in d:
+        d["b"].n = 50
+        out = out + "{k}{v.n} "
+    val it = d.items()
+    d["a"].n = 60
+    val x = it[0].1
+    out = out + "{x.n} {d["a"].n}|"
+    val cs = [r for (i, r) in a.enumerate()]
+    a[0].n = 99
+    out + "{cs[0].n}"
+"""
+
+val EXPECTED = "01 12 13 204 1|77 30 78 31 a1 b2 1 60|88"
+
+describe "loops over zip, enumerate and dict entries see the struct values of the loop start":
+    it "interpreter: the tuple keeps the value it was made with":
+        expect(interp_eval_text(BODY + "\nfn main() -> text:\n    run_all()\n", "tuple_slot_copy_prev_i")).to_equal(EXPECTED)
+
+    if host_os() == "linux":
+        it "native: the same text":
+            expect(native_program_output(BODY + "\nfn main() -> i64:\n    print run_all()\n    0\n", "tuple_slot_copy_prev").trim()).to_equal(EXPECTED)

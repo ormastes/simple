@@ -38,7 +38,11 @@ host_gpu_require_symbols "$TMP_DIR/provider.o" \
 # functions. No third provider may silently
 # create first-definition-wins behavior in the hosted supplement.
 for symbol in rt_byte_char rt_rsa_decrypt rt_wire_to_hex rt_hex_to_wire rt_random_i64; do
-    owners=$(rg -l "^[A-Za-z_][A-Za-z0-9_ *]*${symbol}\\(" "$ROOT_DIR/src/runtime"/*.c | sort)
+    if command -v rg >/dev/null 2>&1; then
+        owners=$(rg -l "^[A-Za-z_][A-Za-z0-9_ *]*${symbol}\\(" "$ROOT_DIR/src/runtime"/*.c | sort)
+    else
+        owners=$(grep -El "^[A-Za-z_][A-Za-z0-9_ *]*${symbol}\\(" "$ROOT_DIR/src/runtime"/*.c | sort)
+    fi
     expected=$(printf '%s\n' "$ROOT_DIR/src/runtime/runtime.c" "$PROVIDER" | sort)
     if [ "$symbol" = rt_random_i64 ]; then
         # This third implementation is the separate standalone core-C lane;
@@ -60,7 +64,8 @@ done
 # strong definition wins. The copies of the runtime must be weak there (ELF).
 host=$(host_os)
 if [ "$host" = linux ] || [ "$host" = freebsd ]; then
-    for pair in runtime:rt_rsa_decrypt runtime:rt_rsa_decrypt_with_len \
+    for pair in runtime:rt_byte_char runtime:rt_random_i64 \
+            runtime:rt_rsa_decrypt runtime:rt_rsa_decrypt_with_len \
             runtime_wire_hex:rt_wire_to_hex runtime_wire_hex:rt_hex_to_wire; do
         source=${pair%%:*}; symbol=${pair#*:}
         [ -f "$TMP_DIR/$source.o" ] ||
@@ -80,7 +85,21 @@ if [ "$host" = linux ] || [ "$host" = freebsd ]; then
     linkers=lld
     ! command -v mold >/dev/null 2>&1 || linkers="lld mold"
     for linker in $linkers; do
-        "$HOST_CC" "$@" -fuse-ld="$linker" -Wl,-z,muldefs -Wl,--gc-sections \
+        ld_arg="$linker"
+        if [ "$linker" = mold ]; then
+            ld_arg=$(command -v mold)
+        fi
+        "$HOST_CC" "$@" -fuse-ld="$ld_arg" -Wl,--gc-sections \
+            "$TMP_DIR/runtime.o" "$TMP_DIR/runtime_wire_hex.o" "$TMP_DIR/runtime_memtrack.o" \
+            "$ROOT_DIR/test/01_unit/runtime/runtime_tls_hosted_selfcheck.c" \
+            "$TMP_DIR/provider.o" "$CRYPTO_PROVIDER" -lm -lpthread \
+            -Wl,-rpath,"$(dirname -- "$CRYPTO_PROVIDER")" -o "$TMP_DIR/selfcheck-nomuldefs-$linker" || {
+            echo "FAIL: hosted TLS link without muldefs failed with $linker (strong duplicate symbol)" >&2; exit 1;
+        }
+        "$TMP_DIR/selfcheck-nomuldefs-$linker" 2>/dev/null || {
+            echo "FAIL: with $linker (no muldefs) a copy of the runtime replaces the hosted TLS provider" >&2; exit 1;
+        }
+        "$HOST_CC" "$@" -fuse-ld="$ld_arg" -Wl,-z,muldefs -Wl,--gc-sections \
             "$TMP_DIR/runtime.o" "$TMP_DIR/runtime_wire_hex.o" "$TMP_DIR/runtime_memtrack.o" \
             "$ROOT_DIR/test/01_unit/runtime/runtime_tls_hosted_selfcheck.c" \
             "$TMP_DIR/provider.o" "$CRYPTO_PROVIDER" -lm -lpthread \
@@ -89,6 +108,43 @@ if [ "$host" = linux ] || [ "$host" = freebsd ]; then
         }
         "$TMP_DIR/selfcheck-$linker" 2>/dev/null || {
             echo "FAIL: with $linker a copy of the runtime replaces the hosted TLS provider" >&2; exit 1;
+        }
+    done
+    # Single-owner mode (-DSIMPLE_RUNTIME_TLS_HOSTED_PROVIDER): runtime.o and
+    # runtime_wire_hex.o omit all six hosted TLS symbols so a single combined
+    # archive with runtime objects BEFORE provider.o always resolves the real
+    # provider on both lld and mold without -z muldefs (and without relying on
+    # ELF weak-override semantics).
+    "$HOST_CC" "$@" -DSIMPLE_RUNTIME_TLS_HOSTED_PROVIDER -c -w -I"$ROOT_DIR/src/runtime/platform" \
+        "$ROOT_DIR/src/runtime/runtime.c" -o "$TMP_DIR/runtime_single.o"
+    "$HOST_CC" "$@" -DSIMPLE_RUNTIME_TLS_HOSTED_PROVIDER -c -w -I"$ROOT_DIR/src/runtime/platform" \
+        "$ROOT_DIR/src/runtime/runtime_wire_hex.c" -o "$TMP_DIR/runtime_wire_hex_single.o"
+    for pair in runtime_single:rt_byte_char runtime_single:rt_random_i64 \
+            runtime_single:rt_rsa_decrypt runtime_single:rt_rsa_decrypt_with_len \
+            runtime_wire_hex_single:rt_wire_to_hex runtime_wire_hex_single:rt_hex_to_wire; do
+        obj=${pair%%:*}; symbol=${pair#*:}
+        if "$HOST_NM" --defined-only "$TMP_DIR/$obj.o" 2>/dev/null | grep -q " [TW] $symbol\$"; then
+            echo "FAIL: $symbol still defined in $obj.o under -DSIMPLE_RUNTIME_TLS_HOSTED_PROVIDER" >&2
+            exit 1
+        fi
+    done
+    HOST_AR=${AR:-ar}
+    "$HOST_AR" rcs "$TMP_DIR/libcombined.a" \
+        "$TMP_DIR/runtime_single.o" "$TMP_DIR/runtime_wire_hex_single.o" \
+        "$TMP_DIR/runtime_memtrack.o" "$TMP_DIR/provider.o"
+    for linker in $linkers; do
+        ld_arg="$linker"
+        if [ "$linker" = mold ]; then
+            ld_arg=$(command -v mold)
+        fi
+        "$HOST_CC" "$@" -fuse-ld="$ld_arg" -Wl,--gc-sections \
+            "$ROOT_DIR/test/01_unit/runtime/runtime_tls_hosted_selfcheck.c" \
+            "$TMP_DIR/libcombined.a" "$CRYPTO_PROVIDER" -lm -lpthread \
+            -Wl,-rpath,"$(dirname -- "$CRYPTO_PROVIDER")" -o "$TMP_DIR/selfcheck-archive-$linker" || {
+            echo "FAIL: single-archive hosted TLS link failed with $linker" >&2; exit 1;
+        }
+        "$TMP_DIR/selfcheck-archive-$linker" 2>/dev/null || {
+            echo "FAIL: single-archive link with $linker did not resolve hosted TLS provider" >&2; exit 1;
         }
     done
 fi

@@ -1,0 +1,89 @@
+# @cover src/compiler/50.mir/_MirLoweringStmts/value_copy_resources_v1.spl
+"""
+Building a structure out of value structs that contain their own type must not
+copy what is already built: a chain, a search tree and a tree walk each keep a
+small memory peak. A copy of the whole structure per step took 738 MB for the
+chain of 1,500 nodes and 648 MB for the 3,000 inserts.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{cwd_process, process_run_timeout}
+use test.helpers.native_program_run.{native_program_build}
+
+fn peak_rss_kb(stderr_text: text) -> i64:
+    val marker = "Maximum resident set size (kbytes):"
+    if not stderr_text.contains(marker):
+        return -1
+    stderr_text.split(marker)[1].split("\n")[0].trim().to_int() ?? -1
+
+fn check_cost(name: text, source: text, expected: text, limit_kb: i64):
+    expect(native_program_build(source, name)).to_equal("")
+    val exe = cwd_process() + "/build/test/native_program_run/" + name + "/main.exe"
+    # The time limit only stops a build that is quadratic again; the memory limit is the test.
+    val (out, err, rc) = process_run_timeout("/usr/bin/time", ["-v", exe], 60000)
+    expect(rc).to_equal(0)
+    expect(out.trim()).to_equal(expected)
+    val peak = peak_rss_kb(err)
+    expect(peak).to_be_greater_than(0)
+    expect(peak).to_be_less_than(limit_kb)
+
+val CHAIN = """
+struct Nd:
+    v: i64
+    kids: [Nd]
+fn wrap(t: Nd, i: i64) -> Nd: Nd(v: i, kids: [t])
+fn walk(n: Nd) -> i64:
+    var s = 0
+    if n.kids.len() > 0:
+        val k = n.kids[0]
+        s = walk(k)
+    s + 1
+fn main() -> i64:
+    var t = Nd(v: 0, kids: [])
+    for i in 0..1500: t = wrap(t, i)
+    print walk(t)
+    0
+"""
+
+val LINKS = """
+struct O:
+    v: i64
+    next: O?
+fn main() -> i64:
+    var t = O(v: 0, next: None)
+    for i in 1..20000: t = O(v: i, next: Some(t))
+    print t.v
+    0
+"""
+
+val SEARCH_TREE = """
+struct Rb:
+    key: i64
+    left: Rb?
+    right: Rb?
+class Tm:
+    root: Rb?
+fn ins(n: Rb?, k: i64) -> Rb:
+    if val c = n:
+        if k < c.key: return Rb(key: c.key, left: Some(ins(c.left, k)), right: c.right)
+        return Rb(key: c.key, left: c.left, right: Some(ins(c.right, k)))
+    Rb(key: k, left: None, right: None)
+fn cnt(n: Rb?) -> i64:
+    if val c = n: return 1 + cnt(c.left) + cnt(c.right)
+    0
+fn main() -> i64:
+    val t = Tm(root: None)
+    for i in 0..3000: t.root = Some(ins(t.root, (i * 7919) % 10007))
+    print "{cnt(t.root)}"
+    0
+"""
+
+describe "building with value structs that contain their own type":
+    it "keeps a chain built through a function small":
+        check_cost("struct_recursive_cost_chain", CHAIN, "1501", 20000)
+
+    it "keeps a chain of optional links small":
+        check_cost("struct_recursive_cost_links", LINKS, "19999", 40000)
+
+    it "keeps the inserts into a search tree small":
+        check_cost("struct_recursive_cost_tree", SEARCH_TREE, "3000", 60000)

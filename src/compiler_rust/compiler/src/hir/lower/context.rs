@@ -26,6 +26,16 @@ pub(super) struct FunctionContext {
     pub local_map: HashMap<String, usize>,
     /// Local slots introduced by named generic function declarations.
     pub generic_function_slots: std::collections::HashSet<usize>,
+    /// Defaults of the lambda or nested `fn` an immutable local holds, by slot.
+    /// `lower_call` fills the arguments a direct call leaves out.
+    pub closure_param_defaults: HashMap<usize, Vec<Option<simple_parser::ast::Expr>>>,
+    /// Slots of `closure_param_defaults` that need them, and whether the lambda
+    /// lowered next is the value of a `val` or a nested `fn`. Native code cannot fill a
+    /// default through a function value, so any other use of one is refused.
+    pub default_lambda_slots: std::collections::HashSet<usize>,
+    pub lowering_val_lambda: bool,
+    /// The identifier lowered next is the callee of a direct call.
+    pub lowering_direct_callee: bool,
     pub return_type: TypeId,
     /// Contract context for binding names (None when not in contract lowering)
     pub contract_ctx: Option<ContractLoweringContext>,
@@ -60,6 +70,9 @@ pub(super) struct FunctionContext {
     /// lowering needs this metadata to preserve Result<T, E>.ok / .err.
     /// Slots keep shadowed bindings distinct.
     pub result_projection_types: HashMap<usize, (TypeId, TypeId)>,
+    /// `val`s that hold a top-level function, or a lambda whose captures no two
+    /// threads can share a part of. Any other function value is refused by `spawn`.
+    pub thread_safe_functions: std::collections::HashSet<usize>,
     /// Declared trait identity of the PAYLOAD of an `Option<Trait>` local
     /// (`reducer: Ident?`), keyed by local slot. Never stored on the optional
     /// local itself (`reducer.is_some()` must not qualify as `Ident.is_some`);
@@ -138,6 +151,9 @@ pub(super) struct FunctionContext {
     /// - `Some(None)`: inside a lambda with no contextual `fn(...) -> R` slot.
     /// - `Some(Some(ret))`: inside a lambda whose contextual slot expects `ret`.
     pub lambda_return_expected: Option<Option<TypeId>>,
+    /// The active lambda declares its own result type (`fn(..) -> T: ..`):
+    /// `lambda_return_expected` is that type and its values are converted to it.
+    pub lambda_return_declared: bool,
     /// Immutable locals bound directly to an `x.?` exists-check (`val e = f().?`).
     /// They keep the 2026-11-09 nil-safe `.? == true/false` comparison, which
     /// the Optional-vs-bare E1003 rule exempts.
@@ -178,6 +194,10 @@ impl FunctionContext {
             locals: Vec::new(),
             local_map: HashMap::new(),
             generic_function_slots: Default::default(),
+            closure_param_defaults: Default::default(),
+            default_lambda_slots: Default::default(),
+            lowering_val_lambda: false,
+            lowering_direct_callee: false,
             return_type,
             contract_ctx: None,
             local_capabilities: HashMap::new(),
@@ -188,6 +208,7 @@ impl FunctionContext {
             local_type_names: HashMap::new(),
             local_lambda_unit_sigs: HashMap::new(),
             result_projection_types: HashMap::new(),
+            thread_safe_functions: std::collections::HashSet::new(),
             optional_trait_payloads: HashMap::new(),
             narrowed_option_views: HashMap::new(),
             narrowed_view_payloads: HashMap::new(),
@@ -205,6 +226,7 @@ impl FunctionContext {
             fn_local_param_names: HashMap::new(),
             fn_local_array_proofs: HashMap::new(),
             lambda_return_expected: None,
+            lambda_return_declared: false,
             exists_check_locals: std::collections::HashSet::new(),
             inferred_lambda_sigs: HashMap::new(),
             tested_accessor_lets: HashSet::new(),
@@ -223,6 +245,10 @@ impl FunctionContext {
             locals: Vec::new(),
             local_map: HashMap::new(),
             generic_function_slots: Default::default(),
+            closure_param_defaults: Default::default(),
+            default_lambda_slots: Default::default(),
+            lowering_val_lambda: false,
+            lowering_direct_callee: false,
             return_type,
             contract_ctx: None,
             local_capabilities: HashMap::new(),
@@ -233,6 +259,7 @@ impl FunctionContext {
             local_type_names: HashMap::new(),
             local_lambda_unit_sigs: HashMap::new(),
             result_projection_types: HashMap::new(),
+            thread_safe_functions: std::collections::HashSet::new(),
             optional_trait_payloads: HashMap::new(),
             narrowed_option_views: HashMap::new(),
             narrowed_view_payloads: HashMap::new(),
@@ -250,6 +277,7 @@ impl FunctionContext {
             fn_local_param_names: HashMap::new(),
             fn_local_array_proofs: HashMap::new(),
             lambda_return_expected: None,
+            lambda_return_declared: false,
             exists_check_locals: std::collections::HashSet::new(),
             inferred_lambda_sigs: HashMap::new(),
             tested_accessor_lets: HashSet::new(),

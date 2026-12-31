@@ -6,14 +6,23 @@
 # Prevention: native spec helpers stay wired to driver_mir_release_passes and emit frees
 
 Bug: native_spec_helper_lowers_without_release_passes_2026-12-26
-Verifies both native spec helpers delegate release-pass selection to
-`driver_mir_release_passes(native_program_options())` and that a struct-returning
+Verifies both native spec helpers take their lowering settings, release passes
+included, from `driver_mir_build_settings` and that a struct-returning
 callee lowered through `native_program_output` emits `rt_free` without corrupting
 output under glibc M_PERTURB.
+
+Both helpers get their code from one function, which also runs the driver's
+`prescan_literal_lend_closure_v1` over all modules before it lowers one. It acts only with `SIMPLE_NATIVE_TEXT_RC=3`: a
+record that another module only reads is then freed by its caller.
 """
 use std.spec.{describe, it, expect}
 use std.io_runtime.{file_read, host_os}
-use test.helpers.native_program_run.{native_program_output}
+use std.env.variables.{env_get, env_has, env_set, env_unset}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use test.helpers.native_program_run.{native_program_output, native_program_settings}
+use test.helpers.native_modules_run.{native_modules_output}
 
 val NESTED_RECORD_SRC = """struct Boxed:
     tag: text
@@ -33,14 +42,71 @@ fn main() -> i64:
     0
 """
 
+val LENT_RECORD_LIB = """struct Memo:
+    name: text
+    n: i64
+
+pub fn weight(m: Memo) -> i64:
+    m.n + m.name.len()
+
+pub fn build(i: i64) -> Memo:
+    Memo(name: "m{i}", n: i)
+"""
+
+val LENT_RECORD_MAIN = """use lib_memo.{Memo, weight, build}
+
+fn main() -> i64:
+    var sum = 0
+    for i in 0..5:
+        val m = Memo(name: "x{i}", n: i)
+        sum = sum + weight(m) + weight(Memo(name: "y{i}", n: i))
+        val k = build(i)
+        sum = sum + k.n
+    print "sum={sum}"
+    0
+"""
+
+fn code_of(path: text) -> text:
+    """The file without its comment lines."""
+    var lines: [text] = []
+    for line in file_read(path).split("\n"):
+        if not line.trim().starts_with("#"): lines.push(line)
+    lines.join("\n")
+
+fn modules_output_rc3(names: [text], sources: [text], name: text) -> text:
+    """`native_modules_output`, lowered with SIMPLE_NATIVE_TEXT_RC=3."""
+    val had = env_has("SIMPLE_NATIVE_TEXT_RC")
+    val before = env_get("SIMPLE_NATIVE_TEXT_RC") ?? ""
+    env_set("SIMPLE_NATIVE_TEXT_RC", "3")
+    val out = native_modules_output(names, sources, name)
+    if had:
+        env_set("SIMPLE_NATIVE_TEXT_RC", before)
+    else:
+        env_unset("SIMPLE_NATIVE_TEXT_RC")
+    out
+
 describe "native spec helpers release-pass wiring prevention":
-    it "keeps both native spec helpers wired to driver_mir_release_passes and struct prescan":
-        val single_src = file_read("test/helpers/native_program_run.spl")
-        val multi_src = file_read("test/helpers/native_modules_run.spl")
-        expect(single_src).to_contain("driver_mir_release_passes(native_program_options())")
-        expect(single_src).to_contain("prescan_module_struct_names")
-        expect(multi_src).to_contain("driver_mir_release_passes(native_program_options())")
-        expect(multi_src).to_contain("prescan_module_struct_names")
+    it "gives a lowering the settings of a real build":
+        var lowering = MirLowering.new(SymbolTable.new())
+        lowering.use_build_settings(native_program_settings(true))
+        expect(lowering.free_returned_structs).to_equal(true)
+        expect(lowering.free_param_struct_copies).to_equal(true)
+        expect(lowering.trait_impl_closure_complete).to_equal(true)
+        expect(lowering.allow_ambient_bootstrap_policy).to_equal(false)
+        expect(lowering.mark_field_access).to_equal(false)
+        expect(lowering.advice_follows).to_equal(true)
+
+    it "gives every lane of the driver and both helpers their settings in one call":
+        val driver_src = code_of("src/compiler/80.driver/driver_pipeline_lowering.spl")
+        expect(driver_src.split("lowering.use_build_settings(driver_mir_build_settings(").len() - 1).to_equal(3)
+        val single_src = code_of("test/helpers/native_program_run.spl")
+        val multi_src = code_of("test/helpers/native_modules_run.spl")
+        for bypass in ["lowering.use_release_passes(", "lowering.mark_field_access =", "lowering.advice_follows =", "lowering.trait_impl_closure_complete =", "lowering.use_explicit_semantic_policy("]:
+            expect(driver_src.contains(bypass)).to_equal(false)
+            expect(single_src.contains(bypass)).to_equal(false)
+        # One lowering in the helpers: the generated-code checks below cover both.
+        expect(single_src.split("MirLowering.new").len() - 1).to_equal(1)
+        expect(multi_src.contains("MirLowering")).to_equal(false)
 
     if host_os() == "linux":
         it "emits rt_free and preserves live fields for freshly returned records":
@@ -49,3 +115,9 @@ describe "native spec helpers release-pass wiring prevention":
             val ir = file_read("build/test/native_program_run/release_passes_prevention/main0.ll")
             val free_count = ir.split("call void @rt_free(").len() - 1
             expect(free_count).to_be_greater_than(0)
+
+        it "frees records that a function of another module only reads":
+            val out = modules_output_rc3(["lib_memo", "main"], [LENT_RECORD_LIB, LENT_RECORD_MAIN], "release_passes_lent")
+            expect(out).to_equal("sum=50\n")
+            val ir = file_read("build/test/native_program_run/release_passes_lent/main1.ll")
+            expect(ir.split("call void @rt_free(").len() - 1).to_be_greater_than(0)

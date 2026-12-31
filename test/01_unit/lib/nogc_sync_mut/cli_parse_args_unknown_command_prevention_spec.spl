@@ -1,0 +1,72 @@
+# Prevention spec for cli_parse_args_get_command_nil_as_plain_tuple_2026-12-31:
+# Verifies get_command returns Option/tuple? (Some/None) cleanly in both
+# flags.spl and commands.spl under the self-hosted HIR interpreter for known
+# commands, unknown words, empty command tables, and empty argument lists.
+# @req REQ-SSPEC-LIB
+# @cover src/lib/nogc_sync_mut/cli/flags.spl
+# @cover src/lib/nogc_sync_mut/cli/commands.spl
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+val FLAGS_PREV_MAIN = """
+
+fn substring(s: text, from: i64, to: i64) -> text:
+    s[from:to]
+
+fn main() -> text:
+    val flags = [("verbose", "v", "verbose", "say more", false)]
+    val options = [("out", "o", "out", "output file", "FILE", "", false)]
+    val positionals = [("target", "target file", "", false)]
+    val parser = ("tool", "a tool", flags, options, positionals, [("run", "run it"), ("build", "build it")])
+    val r1 = parse_args(parser, ["build", "--verbose", "app.spl"])
+    val r2 = parse_args(parser, [])
+    val r3 = parse_args(parser, ["--unknown", "extra.spl"])
+    val c_found = if val c = get_command(parser, "run"): c[0] else: "none"
+    val c_miss = if val c = get_command(parser, "missing"): c[0] else: "none"
+    "r1={get_command_name(r1)}:{get_flag(r1, \"verbose\")}:{get_positional(r1, \"target\")} r2={get_command_name(r2)}:{len(r2[5])} r3={get_command_name(r3)}:{len(r3[5])} lookup={c_found}/{c_miss}"
+"""
+
+val COMMANDS_PREV_MAIN = """
+
+fn main() -> text:
+    var parser = create_parser("tool", "1.0")
+    val c_empty = if val c = get_command(parser, "run"): c[0] else: "none"
+    parser = add_subcommand(parser, create_command("run", "run it"))
+    parser = add_subcommand(parser, create_command("test", "test it"))
+    val c_hit = if val c = get_command(parser, "test"): c[0] else: "none"
+    val c_miss = if val c = get_command(parser, "deploy"): c[0] else: "none"
+    "empty={c_empty} hit={c_hit} miss={c_miss}"
+"""
+
+fn run_hir(path: text, main_code: text, filename: text) -> text:
+    val source = file_read(path) + main_code
+    val module = parse_full_frontend(source, filename, filename, Logger(level: 0))
+    var lowering = HirLowering.with_filename(filename)
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "CLI get_command optional tuple prevention (HIR interpreter)":
+    it "handles known commands, empty args, unknown flags, and direct get_command in flags.spl":
+        expect(run_hir(
+            "src/lib/nogc_sync_mut/cli/flags.spl",
+            FLAGS_PREV_MAIN,
+            "cli_flags_prev.spl"
+        )).to_equal("r1=build:true:app.spl r2=:0 r3=:1 lookup=run/none")
+
+    it "returns Some and None cleanly from get_command in commands.spl":
+        expect(run_hir(
+            "src/lib/nogc_sync_mut/cli/commands.spl",
+            COMMANDS_PREV_MAIN,
+            "cli_commands_prev.spl"
+        )).to_equal("empty=none hit=test miss=none")

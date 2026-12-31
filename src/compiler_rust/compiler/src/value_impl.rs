@@ -564,12 +564,40 @@ impl Value {
                 format!("{}({})", crate::interpreter::flatten_owner_source_name(class), parts.join(", "))
             }
             Value::ClassInstance(instance) => {
+                thread_local! {
+                    static INTERP_CLASS_DISPLAY_VISITED: std::cell::RefCell<Vec<usize>> =
+                        const { std::cell::RefCell::new(Vec::new()) };
+                }
+                struct InterpDisplayVisitGuard;
+                impl Drop for InterpDisplayVisitGuard {
+                    fn drop(&mut self) {
+                        INTERP_CLASS_DISPLAY_VISITED.with(|v| {
+                            v.borrow_mut().pop();
+                        });
+                    }
+                }
+                const MAX_CLASS_DISPLAY_DEPTH: usize = 32;
+                let addr = std::sync::Arc::as_ptr(instance) as usize;
+                let class_name = crate::interpreter::flatten_owner_source_name(instance.class());
+                let cycle_or_deep = INTERP_CLASS_DISPLAY_VISITED.with(|cell| {
+                    let mut visited = cell.borrow_mut();
+                    if visited.len() >= MAX_CLASS_DISPLAY_DEPTH || visited.contains(&addr) {
+                        true
+                    } else {
+                        visited.push(addr);
+                        false
+                    }
+                });
+                if cycle_or_deep {
+                    return format!("{class_name}(...)");
+                }
+                let _visit_guard = InterpDisplayVisitGuard;
                 let fields = instance.fields_snapshot();
                 let parts: Vec<String> = fields
                     .iter()
                     .map(|(k, v)| format!("{}: {}", k, Value::dict_entry_value_ref(v).to_display_string()))
                     .collect();
-                format!("{}({})", crate::interpreter::flatten_owner_source_name(instance.class()), parts.join(", "))
+                format!("{class_name}({})", parts.join(", "))
             }
             Value::Enum {
                 enum_name,

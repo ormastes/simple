@@ -1053,18 +1053,26 @@ impl Lowerer {
         for item in items {
             match item {
                 Node::UseStmt(use_stmt) => {
-                    if Self::import_target_intersects(target, &use_stmt.target)
-                        && self.load_imported_types_checked(&use_stmt.path, &use_stmt.target)?
-                    {
-                        imported_count += 1;
+                    if Self::import_target_intersects(target, &use_stmt.target) {
+                        let prev_suppress = self.glob_private_suppress_depth;
+                        self.glob_private_suppress_depth += 1;
+                        let loaded = self.load_imported_types_checked(&use_stmt.path, &use_stmt.target);
+                        self.glob_private_suppress_depth = prev_suppress;
+                        if loaded? {
+                            imported_count += 1;
+                        }
                     }
                 }
                 Node::MultiUse(multi_use) => {
                     for (path, nested_target) in &multi_use.imports {
-                        if Self::import_target_intersects(target, nested_target)
-                            && self.load_imported_types_checked(path, nested_target)?
-                        {
-                            imported_count += 1;
+                        if Self::import_target_intersects(target, nested_target) {
+                            let prev_suppress = self.glob_private_suppress_depth;
+                            self.glob_private_suppress_depth += 1;
+                            let loaded = self.load_imported_types_checked(path, nested_target);
+                            self.glob_private_suppress_depth = prev_suppress;
+                            if loaded? {
+                                imported_count += 1;
+                            }
                         }
                     }
                 }
@@ -1079,11 +1087,18 @@ impl Lowerer {
                             &export_use.target,
                             &mut selection,
                         );
-                        if self.load_imported_types_with_private_externs_checked(
+                        let suppress_glob_private = !Self::import_target_has_glob(target);
+                        let prev_suppress = self.glob_private_suppress_depth;
+                        if suppress_glob_private {
+                            self.glob_private_suppress_depth += 1;
+                        }
+                        let loaded = self.load_imported_types_with_private_externs_checked(
                             &export_use.path,
                             &export_use.target,
                             selection,
-                        )? {
+                        );
+                        self.glob_private_suppress_depth = prev_suppress;
+                        if loaded? {
                             imported_count += 1;
                         }
                     }
@@ -1968,66 +1983,25 @@ impl Lowerer {
                         imported_count += 1;
                     }
                 }
-                Node::Static(static_stmt) => {
-                    if self.should_import_symbol(&static_stmt.name, target) {
-                        let ty = if let Some(ref t) = static_stmt.ty {
-                            self.resolve_type(t).unwrap_or(TypeId::ANY)
-                        } else {
-                            self.resolve_imported_global_init_type(Some(&static_stmt.value), &items[..item_idx])
-                        };
-                        self.globals.insert(static_stmt.name.clone(), ty);
-                        imported_count += 1;
-                    }
-                }
-                Node::Const(const_stmt) => {
-                    if self.should_import_symbol(&const_stmt.name, target) {
-                        let ty = if let Some(ref t) = const_stmt.ty {
-                            self.resolve_type(t).unwrap_or(TypeId::ANY)
-                        } else if matches!(&const_stmt.value, Expr::Integer(_)) {
-                            // Unannotated integer literal const → infer i64 so comparisons
-                            // against imported consts don't fall into the ANY boxing path
-                            // (bug: stage4_imported_const_compare)
-                            TypeId::I64
-                        } else if matches!(&const_stmt.value, Expr::String(_) | Expr::FString { .. }) {
-                            TypeId::STRING
-                        } else {
-                            TypeId::ANY
-                        };
-                        self.globals.insert(const_stmt.name.clone(), ty);
-                        self.immutable_globals.insert(const_stmt.name.clone());
-                        imported_count += 1;
-                    }
-                }
-                Node::Static(static_stmt) => {
-                    if self.should_import_symbol(&static_stmt.name, target) {
-                        let ty = if let Some(ref t) = static_stmt.ty {
-                            self.resolve_type(t).unwrap_or(TypeId::ANY)
-                        } else {
-                            self.resolve_imported_global_init_type(Some(&static_stmt.value), &items[..item_idx])
-                        };
-                        self.globals.insert(static_stmt.name.clone(), ty);
-                        if matches!(static_stmt.mutability, simple_parser::ast::Mutability::Immutable) {
-                            self.immutable_globals.insert(static_stmt.name.clone());
-                        }
-                        imported_count += 1;
-                    }
-                }
-                Node::Let(let_stmt) => {
-                    let name = Self::extract_pattern_name(&let_stmt.pattern);
-                    if let Some(n) = name {
-                        if self.should_import_symbol(&n, target) {
-                            let ty = if let Some(ref t) = let_stmt.ty {
-                                self.resolve_type(t).unwrap_or(TypeId::ANY)
-                            } else if let Some(t) = Self::extract_pattern_type(&let_stmt.pattern) {
-                                self.resolve_type(t).unwrap_or(TypeId::ANY)
+                Node::Static(_) | Node::Const(_) | Node::Let(_) => {
+                    if let Some((name, ty, is_immutable)) =
+                        self.resolve_imported_global_decl(item, &items[..item_idx])
+                    {
+                        if self.should_import_symbol(&name, target) {
+                            if is_immutable {
+                                self.immutable_globals.insert(name.clone());
                             } else {
-                                self.resolve_imported_global_init_type(let_stmt.value.as_ref(), &items[..item_idx])
-                            };
-                            if matches!(let_stmt.mutability, simple_parser::ast::Mutability::Immutable) {
-                                self.immutable_globals.insert(n.clone());
+                                self.immutable_globals.remove(&name);
                             }
-                            self.globals.insert(n, ty);
+                            self.globals.insert(name, ty);
                             imported_count += 1;
+                        } else if self.dependency_import_depth == 0
+                            && self.glob_private_suppress_depth == 0
+                            && Self::import_target_has_glob(target)
+                            && name.starts_with('_')
+                            && name.len() > 1
+                        {
+                            self.record_glob_private_global(name, ty, is_immutable, declaration_file);
                         }
                     }
                 }
@@ -2107,6 +2081,17 @@ impl Lowerer {
                             .iter()
                             .map(|p| self.resolve_type_opt(&p.ty))
                             .collect::<Result<Vec<_>, _>>()?;
+                        let fn_params: Vec<TypeId> = extern_fn
+                            .params
+                            .iter()
+                            .map(|p| self.signature_param_type(p.ty.as_ref()))
+                            .collect();
+                        let fn_ty = self.module.types.register(HirType::Function {
+                            params: fn_params,
+                            ret: ret_ty,
+                        });
+                        self.imported_function_value_types
+                            .insert(extern_fn.name.clone(), fn_ty);
                         self.module.record_extern_system_abi(
                             &extern_fn.name,
                             &extern_fn.attributes,
@@ -2398,7 +2383,11 @@ impl Lowerer {
                 }
             };
 
-            imported_count += self.register_imported_symbols_from_items(&sibling_module.items, target, &sibling_path)?;
+            let prev_suppress = self.glob_private_suppress_depth;
+            self.glob_private_suppress_depth += 1;
+            let sibling_res = self.register_imported_symbols_from_items(&sibling_module.items, target, &sibling_path);
+            self.glob_private_suppress_depth = prev_suppress;
+            imported_count += sibling_res?;
             let declarations = self.trait_declared_owners.get(&crate::interpreter::normalize_path_key(&sibling_path))
                 .cloned().unwrap_or_default();
             for (name, declaration) in declarations {
@@ -2683,6 +2672,10 @@ impl Lowerer {
             }
             if self.dependency_import_depth == 0 {
                 self.reassert_cached_enums(&import_key, target);
+                if self.glob_private_suppress_depth == 0 && Self::import_target_has_glob(target) {
+                    let mut visited = HashSet::new();
+                    self.collect_glob_private_globals_from_cached_module(&resolved.path, target, &mut visited);
+                }
             }
             self.bind_imported_defaults(&unit_key, &caller_key, target);
             self.bind_imported_trait_declarations(&unit_key, &caller_key, target);
@@ -3212,6 +3205,142 @@ impl Lowerer {
         for field in fields {
             field.ty = Self::expand_declared_aliases(&field.ty, aliases, 0);
         }
+    }
+
+    fn resolve_imported_global_decl(&mut self, item: &Node, prior_items: &[Node]) -> Option<(String, TypeId, bool)> {
+        match item {
+            Node::Static(static_stmt) => {
+                let ty = if let Some(ref t) = static_stmt.ty {
+                    self.resolve_type(t).unwrap_or(TypeId::ANY)
+                } else {
+                    self.resolve_imported_global_init_type(Some(&static_stmt.value), prior_items)
+                };
+                let is_immutable = matches!(static_stmt.mutability, simple_parser::ast::Mutability::Immutable);
+                Some((static_stmt.name.clone(), ty, is_immutable))
+            }
+            Node::Const(const_stmt) => {
+                let ty = if let Some(ref t) = const_stmt.ty {
+                    self.resolve_type(t).unwrap_or(TypeId::ANY)
+                } else if matches!(&const_stmt.value, Expr::Integer(_)) {
+                    // Unannotated integer literal const -> infer i64 so comparisons
+                    // against imported consts don't fall into the ANY boxing path
+                    // (bug: stage4_imported_const_compare)
+                    TypeId::I64
+                } else if matches!(&const_stmt.value, Expr::String(_) | Expr::FString { .. }) {
+                    TypeId::STRING
+                } else {
+                    TypeId::ANY
+                };
+                Some((const_stmt.name.clone(), ty, true))
+            }
+            Node::Let(let_stmt) => {
+                let name = Self::extract_pattern_name(&let_stmt.pattern)?;
+                let ty = if let Some(ref t) = let_stmt.ty {
+                    self.resolve_type(t).unwrap_or(TypeId::ANY)
+                } else if let Some(t) = Self::extract_pattern_type(&let_stmt.pattern) {
+                    self.resolve_type(t).unwrap_or(TypeId::ANY)
+                } else {
+                    self.resolve_imported_global_init_type(let_stmt.value.as_ref(), prior_items)
+                };
+                let is_immutable = matches!(let_stmt.mutability, simple_parser::ast::Mutability::Immutable);
+                Some((name, ty, is_immutable))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn record_glob_private_global(
+        &mut self,
+        name: String,
+        ty: TypeId,
+        is_immutable: bool,
+        declaration_file: &std::path::Path,
+    ) {
+        let canonical = crate::interpreter::normalize_path_key(declaration_file);
+        match self.glob_private_globals.entry(name) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(super::lowerer::GlobPrivateGlobal {
+                    ty,
+                    is_immutable,
+                    source_file: canonical,
+                    ambiguous: false,
+                });
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let existing = slot.get_mut();
+                if existing.source_file != canonical {
+                    existing.ambiguous = true;
+                } else if existing.ty == TypeId::ANY && ty != TypeId::ANY {
+                    existing.ty = ty;
+                }
+            }
+        }
+    }
+
+    pub(super) fn promote_glob_private_global(&mut self, name: &str) -> LowerResult<Option<TypeId>> {
+        if let Some(&ty) = self.globals.get(name) {
+            return Ok(Some(ty));
+        }
+        let Some(entry) = self.glob_private_globals.get(name).cloned() else {
+            return Ok(None);
+        };
+        if entry.ambiguous {
+            return Err(LowerError::Unsupported(format!(
+                "ambiguous private global `{name}` must be imported explicitly"
+            )));
+        }
+        self.globals.insert(name.to_string(), entry.ty);
+        if entry.is_immutable {
+            self.immutable_globals.insert(name.to_string());
+        }
+        Ok(Some(entry.ty))
+    }
+
+    fn collect_glob_private_globals_from_cached_module(
+        &mut self,
+        module_file: &std::path::Path,
+        target: &ImportTarget,
+        visited: &mut HashSet<PathBuf>,
+    ) {
+        let unit_key = crate::interpreter::normalize_path_key(module_file);
+        if !visited.insert(unit_key) {
+            return;
+        }
+        let Some(imported_module) = parsed_imported_module(module_file) else {
+            return;
+        };
+        for (item_idx, item) in imported_module.items.iter().enumerate() {
+            if let Some((name, ty, is_immutable)) =
+                self.resolve_imported_global_decl(item, &imported_module.items[..item_idx])
+            {
+                if !self.should_import_symbol(&name, target) && name.starts_with('_') && name.len() > 1 {
+                    self.record_glob_private_global(name, ty, is_immutable, module_file);
+                }
+            }
+        }
+        let previous_file = self.current_file.clone();
+        self.current_file = Some(module_file.to_path_buf());
+        for item in &imported_module.items {
+            if let Node::ExportUseStmt(export_use) = item {
+                if export_use.path.segments.is_empty()
+                    || !Self::import_target_has_glob(&export_use.target)
+                    || !Self::import_target_intersects(target, &export_use.target)
+                {
+                    continue;
+                }
+                let resolved_path = match (&self.module_resolver, &self.current_file) {
+                    (Some(r), Some(f)) => self
+                        .resolve_imported_module_path(r, f, &export_use.path, &export_use.target)
+                        .ok()
+                        .map(|m| m.path),
+                    _ => None,
+                };
+                if let Some(child_path) = resolved_path {
+                    self.collect_glob_private_globals_from_cached_module(&child_path, &export_use.target, visited);
+                }
+            }
+        }
+        self.current_file = previous_file;
     }
 
     fn should_import_symbol(&self, name: &str, target: &ImportTarget) -> bool {
@@ -3867,6 +3996,261 @@ fn available(backend: SelectedBackend) -> bool:
         assert!(lowered.imported_function_names.contains("public_api"));
         assert!(lowered.globals.iter().any(|(name, _)| name == "public_value"));
         assert!(!lowered.globals.iter().any(|(name, _)| name == "_yield_cache"));
+    }
+
+    #[test]
+    fn private_glob_import_promotes_written_global_with_declared_type() {
+        let dir = create_test_project();
+        let src = dir.path().join("src");
+        let owner = src.join("owner");
+        fs::create_dir_all(&owner).unwrap();
+        fs::write(
+            owner.join("state.spl"),
+            "var _tab: Dict<text, i64> = {}\nvar _unused: i64 = 0\npub fn count() -> i64:\n    _tab.len()\n",
+        )
+        .unwrap();
+        let filler_path = src.join("filler.spl");
+        fs::write(
+            &filler_path,
+            "use owner.state.*\npub fn fill():\n    _tab = {}\n    _tab[\"a\"] = 1\n",
+        )
+        .unwrap();
+
+        let source = crate::read_trace::rts(file!(), line!(), &filler_path).unwrap();
+        let ast = Parser::new(&source).parse().expect("parse failed");
+        let resolver = ModuleResolver::new(dir.path().to_path_buf(), src);
+        let lowered = Lowerer::with_module_resolver(resolver, filler_path)
+            .lower_module(&ast)
+            .expect("HIR lowering should succeed");
+
+        let tab_ty = lowered
+            .globals
+            .iter()
+            .find_map(|(name, ty)| (name == "_tab").then_some(*ty))
+            .expect("_tab must be promoted into lowered.globals on write");
+        assert!(
+            matches!(lowered.types.get(tab_ty), Some(HirType::Dict { .. })),
+            "expected Dict type for promoted _tab, got {:?}",
+            lowered.types.get(tab_ty)
+        );
+        assert!(
+            !lowered.globals.iter().any(|(name, _)| name == "_unused"),
+            "unreferenced private global _unused must stay absent from lowered.globals"
+        );
+        let fill_fn = lowered
+            .functions
+            .iter()
+            .find(|f| f.name == "fill")
+            .expect("fill function must exist");
+        let body = format!("{:?}", fill_fn.body);
+        assert!(
+            body.contains("Assign { target: HirExpr { kind: Global(\"_tab\")"),
+            "expected Assign to Global(\"_tab\"), got: {body}"
+        );
+        assert!(
+            !body.contains("Let { local_index:"),
+            "write to glob-imported private global must not mint a local Let: {body}"
+        );
+    }
+
+    #[test]
+    fn private_glob_import_promotes_index_write_without_prior_assign() {
+        let dir = create_test_project();
+        let src = dir.path().join("src");
+        fs::write(src.join("owner.spl"), "var _tab: Dict<text, i64> = {}\n").unwrap();
+        let filler_path = src.join("filler.spl");
+        fs::write(
+            &filler_path,
+            "use owner.*\npub fn put():\n    _tab[\"a\"] = 1\n",
+        )
+        .unwrap();
+
+        let source = crate::read_trace::rts(file!(), line!(), &filler_path).unwrap();
+        let ast = Parser::new(&source).parse().expect("parse failed");
+        let resolver = ModuleResolver::new(dir.path().to_path_buf(), src);
+        let lowered = Lowerer::with_module_resolver(resolver, filler_path)
+            .lower_module(&ast)
+            .expect("HIR lowering should succeed");
+
+        let tab_ty = lowered
+            .globals
+            .iter()
+            .find_map(|(name, ty)| (name == "_tab").then_some(*ty))
+            .expect("_tab must be promoted on index write");
+        assert!(matches!(lowered.types.get(tab_ty), Some(HirType::Dict { .. })));
+    }
+
+    #[test]
+    fn private_glob_import_ambiguous_glob_fails_closed() {
+        let dir = create_test_project();
+        let src = dir.path().join("src");
+        let app = src.join("app");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(app.join("left.spl"), "var _tab: i64 = 1\n").unwrap();
+        fs::write(app.join("right.spl"), "var _tab: i64 = 2\n").unwrap();
+
+        let write_path = src.join("ambig_write.spl");
+        fs::write(
+            &write_path,
+            "use app.left.*\nuse app.right.*\npub fn touch():\n    _tab = 9\n",
+        )
+        .unwrap();
+        let ast = Parser::new(&fs::read_to_string(&write_path).unwrap()).parse().unwrap();
+        let err = Lowerer::with_module_resolver(ModuleResolver::new(dir.path().to_path_buf(), src.clone()), write_path)
+            .lower_module(&ast)
+            .unwrap_err();
+        assert!(err.to_string().contains("ambiguous private global `_tab`"), "{err}");
+
+        let read_path = src.join("ambig_read.spl");
+        fs::write(
+            &read_path,
+            "use app.left.*\nuse app.right.*\npub fn read() -> i64:\n    _tab\n",
+        )
+        .unwrap();
+        let ast = Parser::new(&fs::read_to_string(&read_path).unwrap()).parse().unwrap();
+        let err = Lowerer::with_module_resolver(ModuleResolver::new(dir.path().to_path_buf(), src), read_path)
+            .lower_module(&ast)
+            .unwrap_err();
+        assert!(err.to_string().contains("ambiguous private global `_tab`"), "{err}");
+    }
+
+    #[test]
+    fn private_glob_import_respects_shadowing_immutability_and_export_use() {
+        let dir = create_test_project();
+        let src = dir.path().join("src");
+        fs::write(
+            src.join("inner.spl"),
+            "var _tab: Dict<text, i64> = {}\nval _CONST: i64 = 42\n",
+        )
+        .unwrap();
+        fs::write(src.join("facade.spl"), "export use inner.*\n").unwrap();
+        fs::write(src.join("private_holder.spl"), "use inner.*\npub fn ping() -> i64:\n    0\n").unwrap();
+
+        // 1-hop `export use` facade promotes `_tab` with its real Dict type.
+        let via_facade = src.join("via_facade.spl");
+        fs::write(&via_facade, "use facade.*\npub fn fill():\n    _tab = {}\n").unwrap();
+        let ast = Parser::new(&fs::read_to_string(&via_facade).unwrap()).parse().unwrap();
+        let lowered = Lowerer::with_module_resolver(
+            ModuleResolver::new(dir.path().to_path_buf(), src.clone()),
+            via_facade,
+        )
+        .lower_module(&ast)
+        .expect("export use facade should promote _tab");
+        assert!(lowered.globals.iter().any(|(name, _)| name == "_tab"));
+
+        // Non-exported `use` inside `private_holder` must NOT leak `inner._tab`.
+        let via_private = src.join("via_private.spl");
+        fs::write(&via_private, "use private_holder.*\npub fn local_only():\n    _tab = 7\n").unwrap();
+        let ast = Parser::new(&fs::read_to_string(&via_private).unwrap()).parse().unwrap();
+        let lowered = Lowerer::with_module_resolver(
+            ModuleResolver::new(dir.path().to_path_buf(), src.clone()),
+            via_private,
+        )
+        .lower_module(&ast)
+        .expect("non-exported use must not leak _tab");
+        assert!(!lowered.globals.iter().any(|(name, _)| name == "_tab"));
+
+        // Immutable `val _CONST = 42` rejects writes once promoted.
+        let write_const = src.join("write_const.spl");
+        fs::write(&write_const, "use inner.*\npub fn mutate():\n    _CONST = 99\n").unwrap();
+        let ast = Parser::new(&fs::read_to_string(&write_const).unwrap()).parse().unwrap();
+        let err = Lowerer::with_module_resolver(
+            ModuleResolver::new(dir.path().to_path_buf(), src.clone()),
+            write_const,
+        )
+        .lower_module(&ast)
+        .unwrap_err();
+        assert!(err.to_string().contains("cannot assign to const '_CONST'"), "{err}");
+
+        // Function-local `var _tab` shadows glob-imported `_tab` without promoting it.
+        let local_shadow = src.join("local_shadow.spl");
+        fs::write(
+            &local_shadow,
+            "use inner.*\npub fn f() -> i64:\n    var _tab: i64 = 1\n    _tab = 5\n    _tab\n",
+        )
+        .unwrap();
+        let ast = Parser::new(&fs::read_to_string(&local_shadow).unwrap()).parse().unwrap();
+        let lowered = Lowerer::with_module_resolver(
+            ModuleResolver::new(dir.path().to_path_buf(), src),
+            local_shadow,
+        )
+        .lower_module(&ast)
+        .expect("local shadowing should succeed");
+        assert!(!lowered.globals.iter().any(|(name, _)| name == "_tab"));
+    }
+
+    #[test]
+    fn private_glob_import_selective_facade_does_not_leak_private_globals() {
+        let dir = create_test_project();
+        let src = dir.path().join("src");
+        fs::write(
+            src.join("inner.spl"),
+            "var _tab: i64 = 100\npub fn some_public_fn() -> i64:\n    _tab\n",
+        )
+        .unwrap();
+        fs::write(src.join("facade.spl"), "export use inner.*\n").unwrap();
+        fs::write(
+            src.join("other.spl"),
+            "var _tab: i64 = 200\npub fn other_fn() -> i64:\n    _tab\n",
+        )
+        .unwrap();
+
+        let main_path = src.join("main.spl");
+        fs::write(
+            &main_path,
+            "use facade.{some_public_fn}\nuse other.{other_fn}\npub fn run() -> i64:\n    _tab = 7\n    _tab + some_public_fn() + other_fn()\n",
+        )
+        .unwrap();
+        let ast = Parser::new(&fs::read_to_string(&main_path).unwrap()).parse().unwrap();
+        let lowered = Lowerer::with_module_resolver(ModuleResolver::new(dir.path().to_path_buf(), src), main_path)
+            .lower_module(&ast)
+            .expect("selective import through export use * must not leak private globals");
+
+        assert!(
+            !lowered.globals.iter().any(|(name, _)| name == "_tab"),
+            "_tab must NOT be promoted through selective facade import"
+        );
+        let run_fn = lowered.functions.iter().find(|f| f.name == "run").unwrap();
+        let body = format!("{:?}", run_fn.body);
+        assert!(
+            body.contains("Let { local_index:"),
+            "selective import must keep `_tab = 7` as a fresh local: {body}"
+        );
+    }
+
+    #[test]
+    fn private_glob_import_local_var_shadows_imported_val_and_freestanding_init_allowed() {
+        let dir = create_test_project();
+        let src = dir.path().join("src");
+        fs::write(src.join("mod_a.spl"), "val SHARED_X: i64 = 1\n").unwrap();
+
+        let main_path = src.join("main.spl");
+        fs::write(
+            &main_path,
+            "use mod_a.*\nvar SHARED_X: i64 = 2\npub fn update() -> i64:\n    SHARED_X = 3\n    SHARED_X\n",
+        )
+        .unwrap();
+        let ast = Parser::new(&fs::read_to_string(&main_path).unwrap()).parse().unwrap();
+        let lowered = Lowerer::with_module_resolver(
+            ModuleResolver::new(dir.path().to_path_buf(), src.clone()),
+            main_path,
+        )
+        .lower_module(&ast)
+        .expect("local mutable var shadowing imported val must be assignable");
+        assert!(!lowered.immutable_globals.contains("SHARED_X"));
+
+        // Synthesized freestanding `__module_init_*` function assigning runtime-init `val FIRST`
+        let free_path = src.join("freestanding_init.spl");
+        fs::write(
+            &free_path,
+            "fn make_first() -> i64:\n    41\nval FIRST: i64 = make_first()\nfn __module_init_test_dynamic():\n    FIRST = make_first()\n",
+        )
+        .unwrap();
+        let ast = Parser::new(&fs::read_to_string(&free_path).unwrap()).parse().unwrap();
+        let lowered = Lowerer::with_module_resolver(ModuleResolver::new(dir.path().to_path_buf(), src), free_path)
+            .lower_module(&ast)
+            .expect("synthesized __module_init_* must be allowed to initialize immutable val");
+        assert!(lowered.dynamic_init_globals.contains("FIRST"));
     }
 
     /// An unannotated module `val` must have the SAME global type in an

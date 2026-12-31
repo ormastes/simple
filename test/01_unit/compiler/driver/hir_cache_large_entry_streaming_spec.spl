@@ -1,0 +1,203 @@
+# Focused prevention specification for bug
+# hir_cache_large_entry_example_needs_4gb_on_seed_2026-12-23.
+# Verifies chunked streaming SHA-256 checksums across 64 KiB chunk boundaries
+# (ASCII and 2/3/4-byte UTF-8 with strict no-fallback enforcement), single-pass
+# encode parity, corruption detection in first/middle/final chunks, envelope
+# single-line suffix reuse, and transient-scope neutrality.
+
+use std.spec
+use std.spec.step
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{env_get_opt, env_set, env_remove_process}
+use compiler.common.cache_contract.hir_cache_envelope_reader_v1.{
+    hir_cache_envelope_parse, hir_cache_envelope_splits_v1, hir_cache_envelope_joins_v1
+}
+use compiler.driver.driver_hir_cache.{
+    HIR_CACHE_ENTRY_VERSION, HIR_CACHE_CHECKSUM_PREFIX,
+    hir_cache_body_checksum, hir_cache_entry_encode, hir_cache_entry_encode_body,
+    hir_cache_entry_parse
+}
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_end}
+use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
+
+val STREAM_HEADER: text = HIR_CACHE_ENTRY_VERSION + " spl-hircodec-stream-test scope-stream"
+val STREAM_STRICT_ENV: text = "SIMPLE_HIR_CACHE_STREAM_STRICT"
+
+fn repeat_power_of_two(seed: text, doublings: i64) -> text:
+    var out = seed
+    var i = 0
+    while i < doublings:
+        out = out + out
+        i = i + 1
+    out
+
+fn restore_env(key: text, saved: text?):
+    match saved:
+        case Some(value):
+            val _s = env_set(key, value)
+        case nil:
+            val _r = env_remove_process(key)
+
+fn expect_strict_streaming_match(payload: text):
+    val got = hir_cache_body_checksum(payload)
+    expect(got.byte_len()).to_equal(64)
+    expect(got).to_equal(sha256_text(payload))
+
+describe "HIR cache large-entry streaming checksum and single-pass encode":
+    it "matches sha256_text without fallback across 64 KiB ASCII and short UTF-8 inputs":
+        val saved = env_get_opt(STREAM_STRICT_ENV)
+        expect(env_set(STREAM_STRICT_ENV, "1")).to_equal(true)
+
+        step("Verify empty, short non-ASCII (<= 64 KiB), and exact ASCII chunk boundaries without fallback")
+        expect_strict_streaming_match("")
+        expect_strict_streaming_match("é")
+        expect_strict_streaming_match("한글-abc")
+        expect_strict_streaming_match("😀-emoji-utf8")
+
+        val chunk_64k = repeat_power_of_two("a", 16)
+        expect(chunk_64k.byte_len()).to_equal(65536)
+        val below = chunk_64k.substring(0, 65535)
+        val above = chunk_64k + "z"
+        expect_strict_streaming_match(below)
+        expect_strict_streaming_match(chunk_64k)
+        expect_strict_streaming_match(above)
+
+        step("Verify multi-chunk ASCII body (256 KiB = 4 chunks) without fallback")
+        val ascii_256k = repeat_power_of_two("0123456789abcdef", 14)
+        expect(ascii_256k.byte_len()).to_equal(262144)
+        expect_strict_streaming_match(ascii_256k)
+
+        restore_env(STREAM_STRICT_ENV, saved)
+
+    it "streams 2-byte, 3-byte, and 4-byte UTF-8 scalars straddling 64 KiB chunk boundaries without fallback":
+        val saved = env_get_opt(STREAM_STRICT_ENV)
+        expect(env_set(STREAM_STRICT_ENV, "1")).to_equal(true)
+
+        val base_64k = repeat_power_of_two("a", 16)
+        val p65535 = base_64k.substring(0, 65535)
+        val p65534 = base_64k.substring(0, 65534)
+        val p65533 = base_64k.substring(0, 65533)
+
+        step("2-byte UTF-8 scalar straddling 65536 at byte offset 65535")
+        val utf8_2b = p65535 + "é" + "tail-2b"
+        expect(utf8_2b.byte_len()).to_equal(65535 + 2 + 7)
+        expect_strict_streaming_match(utf8_2b)
+
+        step("3-byte UTF-8 scalar straddling 65536 at byte offsets 65534 and 65535")
+        val utf8_3b_a = p65534 + "한" + "tail-3b-a"
+        val utf8_3b_b = p65535 + "한" + "tail-3b-b"
+        expect(utf8_3b_a.byte_len()).to_equal(65534 + 3 + 9)
+        expect(utf8_3b_b.byte_len()).to_equal(65535 + 3 + 9)
+        expect_strict_streaming_match(utf8_3b_a)
+        expect_strict_streaming_match(utf8_3b_b)
+
+        step("4-byte UTF-8 scalar straddling 65536 at byte offsets 65533, 65534, and 65535")
+        val utf8_4b_a = p65533 + "😀" + "tail-4b-a"
+        val utf8_4b_b = p65534 + "😀" + "tail-4b-b"
+        val utf8_4b_c = p65535 + "😀" + "tail-4b-c"
+        expect(utf8_4b_a.byte_len()).to_equal(65533 + 4 + 9)
+        expect(utf8_4b_b.byte_len()).to_equal(65534 + 4 + 9)
+        expect(utf8_4b_c.byte_len()).to_equal(65535 + 4 + 9)
+        expect_strict_streaming_match(utf8_4b_a)
+        expect_strict_streaming_match(utf8_4b_b)
+        expect_strict_streaming_match(utf8_4b_c)
+
+        step("Multi-chunk UTF-8 body and non-ASCII warnings round-trip through encode and parse without fallback")
+        val utf8_large = repeat_power_of_two("한글-abc-가\n", 13)
+        expect(utf8_large.byte_len() > 120000).to_equal(true)
+        expect_strict_streaming_match(utf8_large)
+
+        val warnings = ["경고\n줄", "é-😀\t2"]
+        val encoded = hir_cache_entry_encode(STREAM_HEADER, warnings, utf8_large)
+        val parsed = hir_cache_entry_parse(encoded, STREAM_HEADER)
+        expect(parsed.reason).to_equal("")
+        expect(parsed.warnings).to_equal(warnings)
+        expect(parsed.blob).to_equal(utf8_large)
+
+        restore_env(STREAM_STRICT_ENV, saved)
+
+    it "keeps encode and encode_body byte-identical and detects flips in first, middle and final chunks":
+        val saved = env_get_opt(STREAM_STRICT_ENV)
+        expect(env_set(STREAM_STRICT_ENV, "1")).to_equal(true)
+
+        val blob = repeat_power_of_two("abcdefgh", 15)
+        expect(blob.byte_len()).to_equal(262144)
+        val warnings = ["warn\tone", "warn\ntwo"]
+
+        val full = hir_cache_entry_encode(STREAM_HEADER, warnings, blob)
+        val from_body = STREAM_HEADER + "\n" + hir_cache_entry_encode_body(warnings, blob)
+        expect(full).to_equal(from_body)
+
+        val parsed = hir_cache_entry_parse(full, STREAM_HEADER)
+        expect(parsed.reason).to_equal("")
+        expect(parsed.warnings).to_equal(warnings)
+        expect(parsed.blob.byte_len()).to_equal(blob.byte_len())
+
+        step("Corrupt one byte in the first, middle, and final chunk and require checksum rejection")
+        val header_end = full.index_of("\nW\n")
+        expect(header_end > 0).to_equal(true)
+        val body_start = header_end + 30
+        val full_bytes = full.byte_len()
+        val positions = [body_start + 10, body_start + 131072, full_bytes - 5]
+        for cut in positions:
+            val flipped = full.substring(0, cut) + "~" + full.substring(cut + 1, full_bytes)
+            expect(hir_cache_entry_parse(flipped, STREAM_HEADER).reason).to_equal("checksum")
+
+        restore_env(STREAM_STRICT_ENV, saved)
+
+    it "round-trips parser-classified multi-chunk entries through encode_body and parse":
+        val saved = env_get_opt(STREAM_STRICT_ENV)
+        expect(env_set(STREAM_STRICT_ENV, "1")).to_equal(true)
+
+        val binding = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        val parser_header = "spl-hircache-v5-parser stream-scope"
+        val blob = repeat_power_of_two("line_payload_0123456789abcdef\n", 12)
+        expect(blob.byte_len() > 120000).to_equal(true)
+        val frame = parser_header + "\n" + hir_cache_entry_encode_body(["kept"], blob, "objectless:" + binding)
+        val admitted = hir_cache_entry_parse(frame, parser_header, binding)
+        expect(admitted.reason).to_equal("")
+        expect(admitted.parser_classification).to_equal("objectless:" + binding)
+        expect(admitted.warnings).to_equal(["kept"])
+        expect(admitted.blob.byte_len()).to_equal(blob.byte_len())
+
+        restore_env(STREAM_STRICT_ENV, saved)
+
+    it "reuses the final split line in hir_cache_envelope_parse without extra splits or joins":
+        val saved = env_get_opt(STREAM_STRICT_ENV)
+        expect(env_set(STREAM_STRICT_ENV, "1")).to_equal(true)
+
+        val single_line_blob = repeat_power_of_two("x", 18)
+        expect(single_line_blob.byte_len()).to_equal(262144)
+        val frame = hir_cache_entry_encode(STREAM_HEADER, [], single_line_blob)
+        val splits0 = hir_cache_envelope_splits_v1()
+        val joins0 = hir_cache_envelope_joins_v1()
+        val env = hir_cache_envelope_parse(frame, STREAM_HEADER)
+        expect(env.reason).to_equal("")
+        expect(env.body.byte_len()).to_equal(262144)
+        expect(env.lines[env.body_line_start].byte_len()).to_equal(262144)
+        expect(env.covered).to_equal("W\n0\n" + single_line_blob)
+        expect(hir_cache_body_checksum(env.covered)).to_equal(env.checksum)
+        expect(hir_cache_envelope_splits_v1() - splits0).to_equal(1)
+        expect(hir_cache_envelope_joins_v1() - joins0).to_equal(1)
+
+        restore_env(STREAM_STRICT_ENV, saved)
+
+    it "preserves caller transient scope state when streaming multi-chunk checksums":
+        val saved = env_get_opt(STREAM_STRICT_ENV)
+        expect(env_set(STREAM_STRICT_ENV, "1")).to_equal(true)
+
+        val blob = repeat_power_of_two("z", 17)
+        expect(blob.byte_len()).to_equal(131072)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+        val outside = hir_cache_body_checksum(blob)
+        expect(outside.byte_len()).to_equal(64)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+        expect(transient_scope_begin()).to_equal(true)
+        val inside = hir_cache_body_checksum(blob)
+        val still_open = transient_array_scope_state_v1() != 0
+        expect(transient_scope_end()).to_equal(true)
+        expect(inside).to_equal(outside)
+        expect(still_open).to_equal(true)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+
+        restore_env(STREAM_STRICT_ENV, saved)

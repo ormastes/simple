@@ -730,10 +730,15 @@ pub fn expr_reset() -> ():
     expr_asm_clobbers = {}
     expr_asm_outputs = {}
     expr_asm_locations = {}
+    # Every new node starts from these two lists. A restore fills them in place, so a damaged blob can leave elements in them.
     if expr_empty_i64 == nil:
         expr_empty_i64 = []
+    else:
+        expr_empty_i64.clear()
     if expr_empty_text == nil:
         expr_empty_text = []
+    else:
+        expr_empty_text.clear()
     if asm_arm_archs == nil:
         asm_arm_archs = []
     else:
@@ -1164,6 +1169,17 @@ pub fn expr_dict_lit(key_exprs: [i64], value_exprs: [i64], span_id: i64) -> i64:
     expr_list_set(idx, "STMTS", value_exprs)
     idx
 
+# A lambda parameter: its name, and in the `extra` child slot the default a call
+# uses when it leaves the argument out (-1 = none). Read with expr_get_extra.
+# reason: flat expression arena indexes, as in expr_lambda
+# @allow(primitive_api)
+pub fn expr_lambda_param(name: text, default_expr: i64) -> i64:
+    val idx = expr_ident(name, 0)
+    if default_expr >= 0:
+        expr_extra_put(idx, default_expr)
+        expr_i64_set(idx, "EXTRA", default_expr)
+    idx
+
 pub fn expr_lambda(param_names: [i64], body_stmts: [i64], span_id: i64) -> i64:
     val idx = expr_alloc(EXPR_LAMBDA, span_id)
     expr_args[idx] = param_names
@@ -1397,6 +1413,84 @@ pub fn flat_expr_pools_dump() -> text:
     parts = parts.push(flat_pool_enc_i64(expr_tag))
     parts.join("")
 
+fn flat_expr_pools_valid_v1() -> bool:
+    if expr_count_slot.len() > 1 or ast_gen_slot.len() > 1 or
+            ast_gen_last_report_slot.len() > 1 or expr_env_mirror_high_slot.len() > 1:
+        return false
+    if expr_empty_i64.len() != 0 or expr_empty_text.len() != 0:
+        return false
+    val n = if expr_count_slot.len() == 0: 0 else: expr_count_slot[0]
+    if n < 0:
+        return false
+    if expr_tag.len() != n or expr_span.len() != n or expr_f_val.len() != n or
+            expr_left.len() != n or expr_right.len() != n or
+            expr_args.len() != n or expr_call_type_args.len() != n or
+            expr_arg_names.len() != n or expr_stmts.len() != n:
+        return false
+    if expr_i_val_dense().len() != n or expr_s_val_dense().len() != n or
+            expr_extra_dense().len() != n:
+        return false
+    val arm_n = asm_arm_archs.len()
+    if asm_arm_abi.len() != arm_n or asm_arm_asm_text.len() != arm_n or
+            asm_arm_backend.len() != arm_n or asm_arm_error_msg.len() != arm_n or
+            asm_arm_is_compile_error.len() != arm_n or asm_arm_is_wildcard.len() != arm_n or
+            asm_arm_os.len() != arm_n or asm_arm_ver_ops.len() != arm_n or
+            asm_arm_ver_vals.len() != arm_n:
+        return false
+    var ai = 0
+    while ai < arm_n:
+        if asm_arm_ver_ops[ai].len() != asm_arm_ver_vals[ai].len():
+            return false
+        ai = ai + 1
+    for k in expr_asm_kinds.keys():
+        if k < 0 or k >= n: return false
+    for k in expr_asm_locations.keys():
+        if k < 0 or k >= n: return false
+    for k in expr_asm_clobbers.keys():
+        if k < 0 or k >= n: return false
+    for k in expr_asm_outputs.keys():
+        if k < 0 or k >= n: return false
+        for out_eid in expr_asm_outputs[k]:
+            if out_eid < -1 or out_eid >= n: return false
+    var i = 0
+    while i < n:
+        val tag = expr_tag[i]
+        if tag <= 0 or tag > EXPR_CUSTOM_BLOCK or tag == 42:
+            return false
+        val l = expr_left[i]
+        if l < -1 or l >= n:
+            return false
+        val ri = expr_right[i]
+        if ri < -1 or ri >= n:
+            return false
+        val ex = expr_extra_get(i)
+        if tag != EXPR_SUFFIXED_LIT and (ex < -1 or ex >= n):
+            return false
+        if tag == EXPR_SLICE and ex < 0:
+            return false
+        if tag == EXPR_ASM_MATCH:
+            for asm_arm_id in expr_args[i]:
+                if asm_arm_id < 0 or asm_arm_id >= arm_n:
+                    return false
+        elif tag != EXPR_MATCH:
+            for arg_eid in expr_args[i]:
+                if arg_eid < 0 or arg_eid >= n:
+                    return false
+        if tag == EXPR_DICT_LIT or tag == EXPR_LAMBDA:
+            for sub_eid in expr_stmts[i]:
+                if sub_eid < 0 or sub_eid >= n:
+                    return false
+        elif tag == EXPR_STRUCT_LIT:
+            for sub_eid in expr_stmts[i]:
+                if sub_eid < -1 or sub_eid >= n:
+                    return false
+        elif (tag != EXPR_FOR and tag != EXPR_WHILE and tag != EXPR_BLOCK and
+                tag != EXPR_DO_BLOCK and tag != EXPR_UNSAFE_BLOCK):
+            if expr_stmts[i].len() != 0:
+                return false
+        i = i + 1
+    true
+
 # Returns false when the blob ran short or was malformed; the caller must
 # treat that as a cache MISS and reparse, never as an empty parse.
 pub fn flat_expr_pools_restore(r: FlatPoolReader) -> bool:
@@ -1435,7 +1529,9 @@ pub fn flat_expr_pools_restore(r: FlatPoolReader) -> bool:
     expr_stmts = flat_pool_dec_i64_list_into(expr_stmts, r)
     expr_tag = flat_pool_dec_i64_into(expr_tag, r)
     expr_i_val_load(expr_i_val)
-    r.ok
+    if not r.ok:
+        return false
+    flat_expr_pools_valid_v1()
 
 # Live line chunks of this family's CLEAR pools, in dump order, for the
 # packed-blob line adapter (flat_pool_packed_v1.spl): process-local values are

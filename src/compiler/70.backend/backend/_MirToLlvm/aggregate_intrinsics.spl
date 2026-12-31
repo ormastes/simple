@@ -129,6 +129,10 @@ val AGGREGATE_SLOT_TYPE: text = "i64"
 # MIR to LLVM IR Translation
 # ============================================================================
 
+# `rt_alloc` returns a new zeroed block, so LLVM may drop a tuple that is only
+# written and read back in place.
+val RT_ALLOC_CALL_ATTRS: text = "nounwind willreturn allockind(\"alloc,zeroed\") allocsize(0) memory(inaccessiblemem: readwrite) \"alloc-family\"=\"rt_alloc\""
+
 impl MirToLlvm:
     me llvm_gep_element_type(base: MirOperand, base_value: text) -> text:
         val declared = self.gep_element_type_for_value(base_value)
@@ -309,7 +313,7 @@ impl MirToLlvm:
                 self.unknown_func_decls["rt_alloc"] = true
                 val tup_word_bytes = natural_alignment(AGGREGATE_SLOT_TYPE)
                 val tup_alloc_bytes = if tup_n > 0: tup_n * tup_word_bytes else: tup_word_bytes
-                self.builder.emit("  {tup_agg} = call ptr @rt_alloc(i64 {tup_alloc_bytes})")
+                self.builder.emit("  {tup_agg} = call noalias ptr @rt_alloc(i64 {tup_alloc_bytes}) {RT_ALLOC_CALL_ATTRS}")
                 val tup_block = self.aggregate_block_ptr(tup_agg)
                 for i in 0..tup_n:
                     val tup_raw = self.translate_operand_at(operands, i)
@@ -401,12 +405,11 @@ impl MirToLlvm:
         else:
             self.string_globals.push(decl)
 
-    me const_array_elem_kind_at(operands: [MirOperand], index: i64) -> i64:
-        """Classify a single operand by index without copying enum payload values."""
-        if index < 0 or index >= operands.len():
-            return CONST_ARRAY_KIND_NONE
-        val operand = operands[index]
-        match operand.kind:
+    me const_array_elem_kind(kind: MirOperandKind) -> i64:
+        """Classify a single operand. It takes the operand's kind, not the list and an
+        index: the interpreter copies a list argument at each call, so a table
+        of n elements cost n * n (20,000 elements: 626 s)."""
+        match kind:
             case Const(const_val, const_ty):
                 val is_func_ptr = match const_ty.kind:
                     case FuncPtr(_): true
@@ -452,22 +455,19 @@ impl MirToLlvm:
         val count = operands.len()
         if count < MIR_LLVM_CONST_ARRAY_LOOP_THRESHOLD:
             return CONST_ARRAY_KIND_NONE
-        val first_kind = self.const_array_elem_kind_at(operands, 0)
+        val first_kind = self.const_array_elem_kind(operands[0].kind)
         if first_kind == CONST_ARRAY_KIND_NONE:
             return CONST_ARRAY_KIND_NONE
         var i = 1
         while i < count:
-            if self.const_array_elem_kind_at(operands, i) != first_kind:
+            if self.const_array_elem_kind(operands[i].kind) != first_kind:
                 return CONST_ARRAY_KIND_NONE
             i = i + 1
         first_kind
 
-    me const_array_scalar_word_at(operands: [MirOperand], index: i64) -> i64:
-        """Encode scalar constant element `index` to the exact i64 word stored by store_field_bits_verbatim."""
-        if index < 0 or index >= operands.len():
-            return 0
-        val operand = operands[index]
-        match operand.kind:
+    me const_array_scalar_word(kind: MirOperandKind) -> i64:
+        """Encode a scalar constant element to the exact i64 word stored by store_field_bits_verbatim."""
+        match kind:
             case Const(const_val, const_ty):
                 val llvm_ty = self.valid_llvm_type(self.llvm_type_text(const_ty))
                 val is_unsigned = self.is_unsigned_mir_kind(const_ty.kind)
@@ -502,12 +502,9 @@ impl MirToLlvm:
             case _:
                 return 0
 
-    me const_array_str_value_at(operands: [MirOperand], index: i64) -> text:
-        """Read string constant payload at `index` without copying operand enums across calls."""
-        if index < 0 or index >= operands.len():
-            return ""
-        val operand = operands[index]
-        match operand.kind:
+    me const_array_str_value(kind: MirOperandKind) -> text:
+        """Read the string constant payload of one element."""
+        match kind:
             case Const(const_val, _):
                 match const_val:
                     case Str(value): value
@@ -523,7 +520,7 @@ impl MirToLlvm:
         while i < count:
             if i > 0:
                 llvm_ir_text_accum_push(accum, ", ")
-            val word = self.const_array_scalar_word_at(operands, i)
+            val word = self.const_array_scalar_word(operands[i].kind)
             llvm_ir_text_accum_push(accum, "i64 {word}")
             i = i + 1
         llvm_ir_text_accum_push(accum, "], align {elem_align}")
@@ -541,7 +538,7 @@ impl MirToLlvm:
             llvm_ir_text_accum_push(lens_accum, "{lens_name} = private unnamed_addr constant [{count} x i64] [")
         var i = 0
         while i < count:
-            val text_val = self.const_array_str_value_at(operands, i)
+            val text_val = self.const_array_str_value(operands[i].kind)
             val str_id = self.string_counter
             self.string_counter = self.string_counter + 1
             val str_global = "@.str.{str_id}"
@@ -1039,8 +1036,9 @@ impl MirToLlvm:
         true
 
     me llvm_intrinsic_impl(dest: LocalId?, name: text, args: [MirOperand]):
-        # Dispatch cipher intrinsics to real LLVM x86 intrinsics.
-        # Falls back to __simple_intrinsic_<name> for unknown names.
+        # Dispatch cipher, bitmanip, advisory hint, and bounds-check intrinsics.
+        # Unknown intrinsic names fail closed with codegen_error instead of
+        # emitting calls to undeclared @__simple_intrinsic_<name> symbols.
         match name:
             case "__simple_ssa_phi":
                 if not self.emit_ssa_phi_intrinsic(dest, args):
@@ -1144,14 +1142,22 @@ impl MirToLlvm:
                         self.builder.emit("  {bm_dest_name} = add {bm_ret_ty} {bm_conv}, 0")
                 self.value_types[bm_dest_name] = bm_ret_ty
                 self.defined_locals[bm_dest_id] = true
+            case "bulk_copy_hint" | "bulk_fill_hint" | "bulk_cmp_hint" | "endian_load_hint" | "endian_store_hint":
+                # Advisory markers from OptimizationPasses/io_passes.spl that
+                # preserve all original GEP/Load/Store instructions; lower as a
+                # no-op comment instead of calling an undeclared runtime symbol.
+                self.builder.emit("  ; advisory intrinsic hint: {name}")
             case _:
-                # Generic fallback: forward to runtime stub. The stub is
-                # declared with i64 params, so COERCE each operand to i64
-                # (sext/zext/trunc) via value_as_type — hardcoding `"i64 " +
-                # value` emitted `i64 %lN` for an i32-typed operand (e.g. an
-                # `i32` loop counter used as a bounds_check index), which llc
-                # rejects ("defined with type 'i32' but expected 'i64'",
-                # native_i32_index_bounds_check 2026-07-23).
+                if name != "bounds_check" and name != "index_check":
+                    self.codegen_error("unknown MIR intrinsic '{name}' has no LLVM backend lowering")
+                    return
+                # Bounds/index check lowering: the runtime helper takes i64
+                # params, so COERCE each operand to i64 (sext/zext/trunc) via
+                # value_as_type — hardcoding `"i64 " + value` emitted `i64 %lN`
+                # for an i32-typed operand (e.g. an `i32` loop counter used as a
+                # bounds_check index), which llc rejects ("defined with type
+                # 'i32' but expected 'i64'", native_i32_index_bounds_check
+                # 2026-07-23).
                 var arg_vals: [text] = []
                 for arg in args:
                     val raw_arg = self.translate_operand(arg)
@@ -1161,20 +1167,25 @@ impl MirToLlvm:
                 val args_str = arg_vals.join(", ")
                 # Decay-safe dest check (seed match Some/nil on LocalId?
                 # exhausts with a bound payload).
-                if dest.is_some():
-                    val dest_id = self.local_id_value(dest ?? LocalId(id: 0))
-                    val dest_name = self.get_local(dest_id)
-                    val ret_ty = self.valid_llvm_type(self.get_local_type(dest_id))
-                    self.builder.emit("  {dest_name} = call {ret_ty} @__simple_intrinsic_{name}({args_str})  ; intrinsic: {name}")
-                elif name == "index_check":
+                if name == "index_check":
+                    if arg_vals.len() < 2:
+                        self.codegen_error("MIR intrinsic 'index_check' requires 2 arguments, got {arg_vals.len()}")
+                        return
                     # The hosted runtimes read element len + i for a negative
                     # index. A freestanding one may not, so it keeps the stop.
                     val hosted = self.target_os == "linux" or self.target_os == "windows" or self.target_os == "macos" or self.target_os == "freebsd"
-                    if not self.debug_info and not self.xray_module_on:
+                    if not dest.is_some() and not self.debug_info and not self.xray_module_on:
+                        if hosted:
+                            self.defined_func_names["__need_guard:index"] = true
+                        else:
+                            self.defined_func_names["__need_guard:bounds"] = true
+                        self.defined_func_names["__need_decl:__simple_intrinsic_bounds_check"] = true
                         self.builder.emit("  call void @simple.{if hosted: "index" else: "bounds"}.guard({args_str})")
                     else:
-                        # Without the helper: check 0 in place of an index that
-                        # names an element from the end.
+                        # Without the helper (debug/XRay or result-producing):
+                        # check 0 in place of an index that names an element
+                        # from the end, and call __simple_intrinsic_bounds_check
+                        # (no __simple_intrinsic_index_check runtime symbol exists).
                         var checked = arg_vals[0]
                         if hosted:
                             val sum = self.builder.fresh_local()
@@ -1188,12 +1199,30 @@ impl MirToLlvm:
                             self.builder.emit("  {named} = and i1 {negative}, {reaches}")
                             self.builder.emit("  {picked} = select i1 {named}, i64 0, {arg_vals[0]}")
                             checked = "i64 " + picked
-                        self.builder.emit("  call void @__simple_intrinsic_bounds_check({checked}, {arg_vals[1]})  ; intrinsic: index_check")
+                        self.defined_func_names["__need_decl:__simple_intrinsic_bounds_check"] = true
+                        if dest.is_some():
+                            val dest_id = self.local_id_value(dest ?? LocalId(id: 0))
+                            val dest_name = self.get_local(dest_id)
+                            val ret_ty = self.valid_llvm_type(self.get_local_type(dest_id))
+                            self.builder.emit("  {dest_name} = call {ret_ty} @__simple_intrinsic_bounds_check({checked}, {arg_vals[1]})  ; intrinsic: index_check")
+                        else:
+                            self.builder.emit("  call void @__simple_intrinsic_bounds_check({checked}, {arg_vals[1]})  ; intrinsic: index_check")
+                elif dest.is_some():
+                    val dest_id = self.local_id_value(dest ?? LocalId(id: 0))
+                    val dest_name = self.get_local(dest_id)
+                    val ret_ty = self.valid_llvm_type(self.get_local_type(dest_id))
+                    if name == "bounds_check":
+                        self.defined_func_names["__need_decl:__simple_intrinsic_bounds_check"] = true
+                    self.builder.emit("  {dest_name} = call {ret_ty} @__simple_intrinsic_{name}({args_str})  ; intrinsic: {name}")
                 elif name == "bounds_check" and args.len() == 2 and not self.debug_info and not self.xray_module_on:
                     # Bare-metal and hosted providers have different return
                     # values. Only a guard with no destination can use this path.
+                    self.defined_func_names["__need_guard:bounds"] = true
+                    self.defined_func_names["__need_decl:__simple_intrinsic_bounds_check"] = true
                     self.builder.emit("  call void @simple.bounds.guard({args_str})")
                 else:
+                    if name == "bounds_check":
+                        self.defined_func_names["__need_decl:__simple_intrinsic_bounds_check"] = true
                     self.builder.emit("  call void @__simple_intrinsic_{name}({args_str})  ; intrinsic: {name}")
 
     me llvm_inline_asm_impl(asm_template: text, is_volatile: bool, inputs: [MirAsmOperand], outputs: [MirAsmOperand], clobbers: [text], clobber_abis: [text], options: [text]):

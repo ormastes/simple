@@ -1,0 +1,66 @@
+# Reproducer spec for seed_native_private_wildcard_global_write_is_local_2026-12-31
+#
+# Verifies that in a seed native build (`SIMPLE_NATIVE_BUILD_RUST=1`), writing to
+# a `_`-prefixed module variable imported via `use owner.*` updates the owning
+# module's global instead of silently minting a function-local variable.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_write, file_delete, file_exists, dir_create_all, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+describe "Seed native wildcard private global write reproducer":
+    it "demand-promotes wildcard-imported private globals in HIR lowering and single-provider native use maps":
+        val loader_rs = file_read("src/compiler_rust/compiler/src/hir/lower/import_loader.rs")
+        val stmt_rs = file_read("src/compiler_rust/compiler/src/hir/lower/stmt_lowering.rs")
+        val expr_rs = file_read("src/compiler_rust/compiler/src/hir/lower/expr/mod.rs")
+        val imports_rs = file_read("src/compiler_rust/compiler/src/pipeline/native_project/imports.rs")
+        expect(loader_rs).to_contain("fn promote_glob_private_global")
+        expect(stmt_rs).to_contain("self.promote_glob_private_global(name)?.is_none()")
+        expect(expr_rs).to_contain("self.promote_glob_private_global(name)?")
+        expect(imports_rs).to_contain("glob_private_data_providers")
+
+    it "builds and runs native-build for `use owner.*` writing `_tab = {}; _tab[\"a\"] = 1` when SIMPLE_SEED_BIN is given":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            dir_create_all("build/_lanez1_wildcard_priv_repro")
+            val owner_path = "build/_lanez1_wildcard_priv_repro/owner.spl"
+            val filler_path = "build/_lanez1_wildcard_priv_repro/filler.spl"
+            val entry_path = "build/_lanez1_wildcard_priv_repro/main.spl"
+            val out_bin = "build/_lanez1_wildcard_priv_repro/prog"
+            val owner_src = "var _tab: Dict<text, i64> = " + "{}\npub fn show_len():\n    print(_tab.len())\n"
+            val filler_src = "use owner.*\npub fn fill():\n    _tab = " + "{}\n    _tab[\"a\"] = 1\n"
+            val entry_src = "use filler." + "{" + "fill" + "}\nuse owner." + "{" + "show_len" + "}\nfn main():\n    fill()\n    show_len()\n"
+            file_write(owner_path, owner_src)
+            file_write(filler_path, filler_src)
+            file_write(entry_path, entry_src)
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_native = env_get("SIMPLE_NATIVE_BUILD_RUST") ?? ""
+            val prev_boot = env_get("SIMPLE_BOOTSTRAP") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            env_set("SIMPLE_NATIVE_BUILD_RUST", "1")
+            env_set("SIMPLE_BOOTSTRAP", "1")
+            val (b_out, b_err, b_code) = process_run_bounded(seed_bin, [
+                "native-build", "--source", "build/_lanez1_wildcard_priv_repro",
+                "--entry-closure", "--entry", entry_path, "--output", out_bin
+            ], 120000, 131072)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_NATIVE_BUILD_RUST", prev_native)
+            env_set("SIMPLE_BOOTSTRAP", prev_boot)
+            if b_code != 0:
+                print b_out
+                print b_err
+            expect(b_code).to_equal(0)
+            val (r_out, r_err, r_code) = process_run_bounded(out_bin, [], 30000, 65536)
+            file_delete(out_bin)
+            file_delete(entry_path)
+            file_delete(filler_path)
+            file_delete(owner_path)
+            if r_code != 0:
+                print r_err
+            expect(r_code).to_equal(0)
+            expect(r_out.trim()).to_equal("1")
+        else:
+            val integ_rs = file_read("src/compiler_rust/compiler/tests/seed_native_private_wildcard_global_write.rs")
+            expect(integ_rs).to_contain("fn wildcard_imported_private_dict_write_updates_owner_module()")

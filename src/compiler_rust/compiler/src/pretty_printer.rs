@@ -1252,6 +1252,10 @@ impl PrettyPrinter {
                         self.write(": ");
                         self.print_type(ty);
                     }
+                    if let Some(ref default) = param.default {
+                        self.write(" = ");
+                        self.print_expr(default);
+                    }
                 }
                 self.write(": ");
                 self.print_expr(body);

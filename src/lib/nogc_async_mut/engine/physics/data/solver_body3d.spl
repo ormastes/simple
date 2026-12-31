@@ -5,6 +5,7 @@
 use std.common.engine.ids.{NodeId}
 use std.nogc_async_mut.engine.physics.config.{Vec3}
 use std.nogc_async_mut.engine.physics.narrowphase.collision3d.{rotation_matrix_3d}
+use std.nogc_async_mut.engine.physics.data.float_array.{float_array}
 
 class SolverBodyStore3D:
     pos_x: [f64]
@@ -54,19 +55,19 @@ class SolverBodyStore3D:
 impl SolverBodyStore3D:
     static fn create() -> SolverBodyStore3D:
         SolverBodyStore3D(
-            pos_x: [], pos_y: [], pos_z: [],
-            prev_pos_x: [], prev_pos_y: [], prev_pos_z: [],
-            vel_x: [], vel_y: [], vel_z: [],
-            ang_vel_x: [], ang_vel_y: [], ang_vel_z: [],
-            rot_w: [], rot_x: [], rot_y: [], rot_z: [],
-            prev_rot_w: [], prev_rot_x: [], prev_rot_y: [], prev_rot_z: [],
-            force_x: [], force_y: [], force_z: [],
-            torque_x: [], torque_y: [], torque_z: [],
-            inv_mass: [],
-            inv_inertia_x: [], inv_inertia_y: [], inv_inertia_z: [],
-            inv_inertia_xy: [], inv_inertia_xz: [], inv_inertia_yz: [],
-            linear_damping: [], angular_damping: [],
-            gravity_scale: [],
+            pos_x: float_array(), pos_y: float_array(), pos_z: float_array(),
+            prev_pos_x: float_array(), prev_pos_y: float_array(), prev_pos_z: float_array(),
+            vel_x: float_array(), vel_y: float_array(), vel_z: float_array(),
+            ang_vel_x: float_array(), ang_vel_y: float_array(), ang_vel_z: float_array(),
+            rot_w: float_array(), rot_x: float_array(), rot_y: float_array(), rot_z: float_array(),
+            prev_rot_w: float_array(), prev_rot_x: float_array(), prev_rot_y: float_array(), prev_rot_z: float_array(),
+            force_x: float_array(), force_y: float_array(), force_z: float_array(),
+            torque_x: float_array(), torque_y: float_array(), torque_z: float_array(),
+            inv_mass: float_array(),
+            inv_inertia_x: float_array(), inv_inertia_y: float_array(), inv_inertia_z: float_array(),
+            inv_inertia_xy: float_array(), inv_inertia_xz: float_array(), inv_inertia_yz: float_array(),
+            linear_damping: float_array(), angular_damping: float_array(),
+            gravity_scale: float_array(),
             body_type: [],
             node_ids: [],
             body_count: 0
@@ -256,10 +257,14 @@ impl SolverBodyStore3D:
                 var ang_damp = 1.0 - self.angular_damping[i] * dt
                 if ang_damp < 0.0: ang_damp = 0.0
                 if ang_damp > 1.0: ang_damp = 1.0
-                val spin = self.world_inv_inertia_mul(i, self.torque_x[i], self.torque_y[i], self.torque_z[i])
-                self.ang_vel_x[i] = (self.ang_vel_x[i] + spin[0] * dt) * ang_damp
-                self.ang_vel_y[i] = (self.ang_vel_y[i] + spin[1] * dt) * ang_damp
-                self.ang_vel_z[i] = (self.ang_vel_z[i] + spin[2] * dt) * ang_damp
+                if self.torque_x[i] != 0.0 or self.torque_y[i] != 0.0 or self.torque_z[i] != 0.0:
+                    val spin = self.world_inv_inertia_mul(i, self.torque_x[i], self.torque_y[i], self.torque_z[i])
+                    self.ang_vel_x[i] = self.ang_vel_x[i] + spin[0] * dt
+                    self.ang_vel_y[i] = self.ang_vel_y[i] + spin[1] * dt
+                    self.ang_vel_z[i] = self.ang_vel_z[i] + spin[2] * dt
+                self.ang_vel_x[i] = self.ang_vel_x[i] * ang_damp
+                self.ang_vel_y[i] = self.ang_vel_y[i] * ang_damp
+                self.ang_vel_z[i] = self.ang_vel_z[i] * ang_damp
                 # Quaternion integration: q' = q + 0.5 * dt * omega * q
                 val wx = self.ang_vel_x[i]
                 val wy = self.ang_vel_y[i]
@@ -303,14 +308,22 @@ impl SolverBodyStore3D:
                     self.rot_x[i] = 0.0
                     self.rot_y[i] = 0.0
                     self.rot_z[i] = 0.0
-                # Clear forces
-                self.force_x[i] = 0.0
-                self.force_y[i] = 0.0
-                self.force_z[i] = 0.0
-                self.torque_x[i] = 0.0
-                self.torque_y[i] = 0.0
-                self.torque_z[i] = 0.0
             i = i + 1
+
+    # Forces and torques act until this call, so that every substep feels them.
+    me clear_forces():
+        var i = 0
+        while i < self.body_count:
+            self.clear_forces_at(i)
+            i = i + 1
+
+    me clear_forces_at(idx: i64):
+        self.force_x[idx] = 0.0
+        self.force_y[idx] = 0.0
+        self.force_z[idx] = 0.0
+        self.torque_x[idx] = 0.0
+        self.torque_y[idx] = 0.0
+        self.torque_z[idx] = 0.0
 
     me get_position(idx: i64) -> Vec3:
         Vec3(x: self.pos_x[idx], y: self.pos_y[idx], z: self.pos_z[idx])
@@ -322,6 +335,11 @@ impl SolverBodyStore3D:
         self.force_x[idx] = self.force_x[idx] + fx
         self.force_y[idx] = self.force_y[idx] + fy
         self.force_z[idx] = self.force_z[idx] + fz
+
+    me apply_torque_at(idx: i64, tx: f64, ty: f64, tz: f64):
+        self.torque_x[idx] = self.torque_x[idx] + tx
+        self.torque_y[idx] = self.torque_y[idx] + ty
+        self.torque_z[idx] = self.torque_z[idx] + tz
 
     me apply_impulse_at(idx: i64, ix: f64, iy: f64, iz: f64):
         self.vel_x[idx] = self.vel_x[idx] + ix * self.inv_mass[idx]

@@ -52,8 +52,8 @@ pub(crate) struct ArrayMoveSites {
     pub replaced_snapshots: HashMap<usize, Vec<super::object_borrow::OwnedField>>,
     /// Sole-owner value-struct holders (`acc`) overwritten by single-scope
     /// snapshot transfer sources (`var nx = ...; acc = nx`) or fresh literals.
-    /// Value: scalar-element array fields + struct TypeId.
-    pub transfer_holders: HashMap<usize, (Vec<super::object_borrow::OwnedField>, TypeId)>,
+    /// Value: scalar-element array fields, struct TypeId, and holder init kind.
+    pub transfer_holders: HashMap<usize, (Vec<super::object_borrow::OwnedField>, TypeId, TransferInitKind)>,
     /// Single-scope value-struct transfer sources (`nx`) whose ownership moves
     /// into a `transfer_holders` local (`acc = nx`). Value: `(acc, fields, ty, init_kind)`.
     pub transfer_sources: HashMap<usize, (usize, Vec<super::object_borrow::OwnedField>, TypeId, TransferInitKind)>,
@@ -64,6 +64,21 @@ pub(crate) struct ArrayMoveSites {
     /// Non-returned `transfer_holders` locals freed at the fallthrough end of
     /// their declaring list.
     pub transfer_holder_final_drop: HashMap<usize, (Vec<super::object_borrow::OwnedField>, TypeId)>,
+    /// Sole-owner scalar-element array holders (`buf`) overwritten by
+    /// single-scope snapshot transfer sources (`var a = buf; ...; buf = a`) or
+    /// fresh arrays. Value: the array's TypeId.
+    pub array_transfer_holders: HashMap<usize, TypeId>,
+    /// Single-scope scalar-element array transfer sources (`a`) whose ownership
+    /// moves into an `array_transfer_holders` local (`buf = a`).
+    /// Value: `(holder_local, array_ty)`.
+    pub array_transfer_sources: HashMap<usize, (usize, TypeId)>,
+    /// Early-exit statements (`break`/`continue`/`return`, by address) that
+    /// leave the declaring list of an active `array_transfer_sources` local (or
+    /// a non-returned `array_transfer_holders` local on `return`).
+    pub array_transfer_exit_locals: HashMap<usize, Vec<(usize, TypeId)>>,
+    /// Non-returned `array_transfer_holders` locals freed at the fallthrough
+    /// end of their declaring list.
+    pub array_transfer_holder_final_drop: HashMap<usize, TypeId>,
     /// S1 block-end release: scalar-element array locals whose declaring
     /// statement list may `rt_array_free` them when it falls through. See
     /// `Analysis::block_release_locals`; lowering additionally requires
@@ -372,10 +387,13 @@ fn place_owner_reachable(
 ) -> bool {
     match &place.kind {
         HirExprKind::FieldAccess { receiver, .. } => {
-            receiver.ty == ty
+            (is_shareable.is_some_and(|s| s(place.ty))
+                && (place.ty == ty || reaches.is_some_and(|r| r(ty, place.ty))))
+                || receiver.ty == ty
                 || reaches.is_some_and(|r| r(ty, receiver.ty))
                 || place_owner_reachable(receiver, ty, reaches, is_shareable)
         }
+        HirExprKind::Index { receiver, .. } => place_owner_reachable(receiver, ty, reaches, is_shareable),
         HirExprKind::Local(_) | HirExprKind::Global(_)
             if is_shareable.is_some_and(|s| s(place.ty)) =>
         {
@@ -396,8 +414,12 @@ fn place_owner_global_reachable(
     };
     match &place.kind {
         HirExprKind::FieldAccess { receiver, .. } => {
-            (is_shareable.map_or(true, |s| s(receiver.ty)) && gr(receiver.ty))
+            (is_shareable.is_some_and(|s| s(place.ty)) && gr(place.ty))
+                || (is_shareable.map_or(true, |s| s(receiver.ty)) && gr(receiver.ty))
                 || place_owner_global_reachable(receiver, global_reaches, is_shareable)
+        }
+        HirExprKind::Index { receiver, .. } => {
+            place_owner_global_reachable(receiver, global_reaches, is_shareable)
         }
         HirExprKind::Local(_) | HirExprKind::Global(_)
             if is_shareable.is_some_and(|s| s(place.ty)) =>
@@ -476,11 +498,16 @@ fn field_chain_touches_type(
 
 /// True when `target` writes a field on `element_ty` (or a nested value-struct
 /// field reachable from `element_ty`) along a chain that passes through a
-/// shareable reference holder (e.g. `other.ps[0].x = 7` when iterating a local
-/// `val ps = h.ps`).
+/// shareable reference holder (e.g. `other.ps[0].x = 7`) or through an `Index`
+/// on another container that may share element struct pointers (e.g. shallow
+/// array copy `alias[0].n = 9` or sibling parameter `l2[0].n = 9`).
+/// Excludes writes rooted at `pattern_local` (`g.pts[0].x = 7`) and direct
+/// writes through the exact iterated place (`arr[0].x = 5`).
 fn field_chain_writes_elem_through_shareable(
     target: &HirExpr,
+    iterable: &HirExpr,
     element_ty: TypeId,
+    pattern_local: Option<usize>,
     reaches: &dyn Fn(TypeId, TypeId) -> bool,
     is_shareable: &dyn Fn(TypeId) -> bool,
 ) -> bool {
@@ -498,7 +525,97 @@ fn field_chain_writes_elem_through_shareable(
             return true;
         }
         match &cur.kind {
-            HirExprKind::FieldAccess { receiver: r, .. } | HirExprKind::Index { receiver: r, .. } => {
+            HirExprKind::FieldAccess { receiver: r, .. } => {
+                cur = r;
+            }
+            HirExprKind::Index { receiver: r, .. } => {
+                let rooted_at_loop_var = pattern_local.is_some()
+                    && place_storage_root(r).and_then(place_root_local) == pattern_local;
+                if !rooted_at_loop_var && !same_place(r, iterable) {
+                    return true;
+                }
+                cur = r;
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// True when `stmts` writes a field on `element_ty` (or a nested value-struct
+/// field reachable from `element_ty`) directly through an `Index` on
+/// `iterable` itself (e.g. `for m in arr: arr[0].n = 9; arr[1].n = 9`).
+/// Used on the JIT snapshot lane (`can_snapshot_for_array`) so `snapshot_struct_elements`
+/// deep-copies each struct element without flipping AOT's per-iteration elision
+/// (`neg_plain_for_collection_mutated`).
+pub(super) fn stmts_write_elem_of_place_index(
+    stmts: &[HirStmt],
+    iterable: &HirExpr,
+    element_ty: TypeId,
+    pattern_local: Option<usize>,
+    reaches: &dyn Fn(TypeId, TypeId) -> bool,
+) -> bool {
+    stmts.iter().any(|stmt| {
+        if let HirStmt::Assign { target, .. } = stmt {
+            if field_chain_writes_elem_of_place_index(target, iterable, element_ty, pattern_local, reaches) {
+                return true;
+            }
+        }
+        child_stmt_lists(stmt).into_iter().any(|list| {
+            stmts_write_elem_of_place_index(list, iterable, element_ty, pattern_local, reaches)
+        }) || stmt_direct_exprs(stmt).into_iter().any(|e| {
+            expr_writes_elem_of_place_index(e, iterable, element_ty, pattern_local, reaches)
+        })
+    })
+}
+
+fn expr_writes_elem_of_place_index(
+    e: &HirExpr,
+    iterable: &HirExpr,
+    element_ty: TypeId,
+    pattern_local: Option<usize>,
+    reaches: &dyn Fn(TypeId, TypeId) -> bool,
+) -> bool {
+    match &e.kind {
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            stmts_write_elem_of_place_index(stmts, iterable, element_ty, pattern_local, reaches)
+        }
+        _ => {
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            children
+                .into_iter()
+                .any(|c| expr_writes_elem_of_place_index(c, iterable, element_ty, pattern_local, reaches))
+        }
+    }
+}
+
+fn field_chain_writes_elem_of_place_index(
+    target: &HirExpr,
+    iterable: &HirExpr,
+    element_ty: TypeId,
+    pattern_local: Option<usize>,
+    reaches: &dyn Fn(TypeId, TypeId) -> bool,
+) -> bool {
+    let HirExprKind::FieldAccess { receiver, .. } = &target.kind else {
+        return false;
+    };
+    let writes_elem = !is_primitive(receiver.ty)
+        && (receiver.ty == TypeId::ANY || receiver.ty == element_ty || reaches(element_ty, receiver.ty));
+    if !writes_elem {
+        return false;
+    }
+    let mut cur = receiver.as_ref();
+    loop {
+        match &cur.kind {
+            HirExprKind::FieldAccess { receiver: r, .. } => {
+                cur = r;
+            }
+            HirExprKind::Index { receiver: r, .. } => {
+                let rooted_at_loop_var = pattern_local.is_some()
+                    && place_storage_root(r).and_then(place_root_local) == pattern_local;
+                if !rooted_at_loop_var && same_place(r, iterable) {
+                    return true;
+                }
                 cur = r;
             }
             _ => return false,
@@ -507,15 +624,17 @@ fn field_chain_writes_elem_through_shareable(
 }
 
 /// True when `stmts` writes to a field along a chain that can alias `element_ty`,
-/// calls a non-read-only method on a receiver that can alias `element_ty`, or
-/// invokes a closure/callee that may mutate `element_ty` through a second holder.
+/// calls a non-read-only method on a receiver/argument that can alias `element_ty`,
+/// or invokes a closure/callee that may mutate `element_ty` through a second holder.
 ///
-/// For field-place iterables (`h.ps`), checks field writes, non-read-only
-/// methods, calls, and global-reaching callees. For local-array iterables
-/// (`val ps = h.ps; for q in ps:`), only checks direct field writes through a
-/// shareable reference holder (`other.ps[0].x = 7`) so direct local-array
-/// elision rules (`neg_plain_for_collection_mutated`,
-/// `pos_plain_for_array_field_index_field_write`, dict-key loops) stay intact.
+/// For field-place or global iterables (`h.ps`, `G_PS`), checks field writes,
+/// non-read-only methods, calls, and global-reaching callees. For local-array
+/// iterables (`val ps = h.ps; for q in ps:` or parameter `l: [S]`), skips
+/// proven-fresh non-escaping array literals (`iterable_is_fresh_unshared`) and
+/// otherwise checks direct field writes through shareable holders as well as
+/// calls/methods/closures that may mutate `element_ty` via an alias while
+/// preserving pure local-lambda and loop-var-only call elision.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn stmts_may_write_struct_via_alias(
     stmts: &[HirStmt],
     iterable: &HirExpr,
@@ -526,15 +645,33 @@ pub(super) fn stmts_may_write_struct_via_alias(
     is_builtin_container: &dyn Fn(TypeId) -> bool,
     global_reaches: Option<&dyn Fn(TypeId) -> bool>,
     is_shareable: Option<&dyn Fn(TypeId) -> bool>,
+    iterable_is_fresh_unshared: bool,
 ) -> bool {
-    let is_field_iterable = matches!(iterable.kind, HirExprKind::FieldAccess { .. });
-    if !is_field_iterable {
+    let is_field_or_global = matches!(iterable.kind, HirExprKind::FieldAccess { .. } | HirExprKind::Global(_));
+    if !is_field_or_global {
         let Some(shareable) = is_shareable else {
             return false;
         };
-        return stmts_write_elem_through_shareable(stmts, element_ty, reaches, shareable);
+        if iterable_is_fresh_unshared {
+            return false;
+        }
+        let global_hits = global_reaches.is_some_and(|gr| gr(element_ty));
+        return stmts_write_elem_through_shareable(
+            stmts,
+            stmts,
+            iterable,
+            element_ty,
+            pattern_local,
+            ro,
+            reaches,
+            is_builtin_container,
+            shareable,
+            global_hits,
+        );
     }
-    let global_hits = place_owner_global_reachable(iterable, global_reaches, is_shareable);
+    let global_hits = matches!(iterable.kind, HirExprKind::Global(_))
+        || global_reaches.is_some_and(|gr| gr(element_ty))
+        || place_owner_global_reachable(iterable, global_reaches, is_shareable);
     stmts.iter().any(|stmt| {
         if let HirStmt::Assign { target, .. } = stmt {
             if matches!(target.kind, HirExprKind::FieldAccess { .. })
@@ -556,6 +693,7 @@ pub(super) fn stmts_may_write_struct_via_alias(
                     is_builtin_container,
                     global_reaches,
                     is_shareable,
+                    iterable_is_fresh_unshared,
                 )
             })
             || stmt_direct_exprs(stmt).into_iter().any(|e| {
@@ -570,48 +708,297 @@ pub(super) fn stmts_may_write_struct_via_alias(
                     global_reaches,
                     is_shareable,
                     global_hits,
+                    iterable_is_fresh_unshared,
                 )
             })
     })
 }
 
-fn stmts_write_elem_through_shareable(
-    stmts: &[HirStmt],
-    element_ty: TypeId,
-    reaches: &dyn Fn(TypeId, TypeId) -> bool,
-    is_shareable: &dyn Fn(TypeId) -> bool,
-) -> bool {
-    stmts.iter().any(|stmt| {
-        if let HirStmt::Assign { target, .. } = stmt {
-            if field_chain_writes_elem_through_shareable(target, element_ty, reaches, is_shareable) {
-                return true;
+/// True when `f_idx` is a single-assignment non-reassigned local declared
+/// inside `root_body` to a `Lambda` whose body contains no calls, methods,
+/// or assignments (preserving `neg_plain_for_captured` while catching calls to
+/// pre-existing or mutating closures).
+fn local_is_pure_body_lambda(root_body: &[HirStmt], f_idx: usize) -> bool {
+    if stmts_assign_local(root_body, f_idx) {
+        return false;
+    }
+    let mut def_count = 0usize;
+    let mut lambda_body: Option<&HirExpr> = None;
+    super::returned_struct_free::visit_lists(root_body, &mut |list| {
+        for stmt in list {
+            if let HirStmt::Let { local_index, value, .. } = stmt {
+                if *local_index == f_idx {
+                    def_count += 1;
+                    lambda_body = value.as_ref().and_then(|v| match &v.kind {
+                        HirExprKind::Lambda { body, .. } => Some(body.as_ref()),
+                        _ => None,
+                    });
+                }
             }
         }
-        child_stmt_lists(stmt)
-            .into_iter()
-            .any(|list| stmts_write_elem_through_shareable(list, element_ty, reaches, is_shareable))
-            || stmt_direct_exprs(stmt)
+    });
+    super::returned_struct_free::visit_exprs(root_body, &mut |e| {
+        if let HirExprKind::LetIn { local_idx, .. } = &e.kind {
+            if *local_idx == f_idx {
+                def_count += 1;
+                lambda_body = None;
+            }
+        }
+    });
+    def_count == 1 && lambda_body.is_some_and(expr_is_pure_no_call_or_write)
+}
+
+fn expr_is_pure_no_call_or_write(e: &HirExpr) -> bool {
+    match &e.kind {
+        HirExprKind::Call { .. }
+        | HirExprKind::MethodCall { .. }
+        | HirExprKind::BuiltinCall { .. }
+        | HirExprKind::GpuIntrinsic { .. }
+        | HirExprKind::TypeParamStaticCall { .. }
+        | HirExprKind::Index { .. }
+        | HirExprKind::Yield(_)
+        | HirExprKind::Await(_) => false,
+        HirExprKind::Binary { left, right, .. } => {
+            (is_primitive(left.ty) || left.ty == TypeId::ANY)
+                && (is_primitive(right.ty) || right.ty == TypeId::ANY)
+                && expr_is_pure_no_call_or_write(left)
+                && expr_is_pure_no_call_or_write(right)
+        }
+        HirExprKind::Unary { operand, .. } => {
+            (is_primitive(operand.ty) || operand.ty == TypeId::ANY) && expr_is_pure_no_call_or_write(operand)
+        }
+        HirExprKind::If { condition, .. } if !is_primitive(condition.ty) => false,
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            stmts_are_pure_no_call_or_write(stmts)
+        }
+        HirExprKind::Lambda { .. }
+        | HirExprKind::GeneratorCreate { .. }
+        | HirExprKind::FutureCreate { .. }
+        | HirExprKind::ActorSpawn { .. } => true,
+        _ => {
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            children.into_iter().all(expr_is_pure_no_call_or_write)
+        }
+    }
+}
+
+fn stmts_are_pure_no_call_or_write(stmts: &[HirStmt]) -> bool {
+    stmts.iter().all(|stmt| match stmt {
+        HirStmt::Assign { .. }
+        | HirStmt::InlineAsm { .. }
+        | HirStmt::Defer { .. }
+        | HirStmt::For { .. } => false,
+        HirStmt::If { condition, .. }
+        | HirStmt::While { condition, .. }
+        | HirStmt::Assert { condition, .. }
+        | HirStmt::Assume { condition, .. }
+        | HirStmt::Admit { condition, .. }
+            if !is_primitive(condition.ty) =>
+        {
+            false
+        }
+        _ => {
+            child_stmt_lists(stmt)
                 .into_iter()
-                .any(|e| expr_writes_elem_through_shareable(e, element_ty, reaches, is_shareable))
+                .all(stmts_are_pure_no_call_or_write)
+                && stmt_direct_exprs(stmt)
+                    .into_iter()
+                    .all(expr_is_pure_no_call_or_write)
+        }
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn stmts_write_elem_through_shareable(
+    stmts: &[HirStmt],
+    root_body: &[HirStmt],
+    iterable: &HirExpr,
+    element_ty: TypeId,
+    pattern_local: Option<usize>,
+    ro: ReadsParamOnly<'_>,
+    reaches: &dyn Fn(TypeId, TypeId) -> bool,
+    is_builtin_container: &dyn Fn(TypeId) -> bool,
+    is_shareable: &dyn Fn(TypeId) -> bool,
+    global_hits: bool,
+) -> bool {
+    stmts.iter().any(|stmt| {
+        if let HirStmt::Assign { target, .. } = stmt {
+            if field_chain_writes_elem_through_shareable(
+                target,
+                iterable,
+                element_ty,
+                pattern_local,
+                reaches,
+                is_shareable,
+            ) {
+                return true;
+            }
+        }
+        child_stmt_lists(stmt).into_iter().any(|list| {
+            stmts_write_elem_through_shareable(
+                list,
+                root_body,
+                iterable,
+                element_ty,
+                pattern_local,
+                ro,
+                reaches,
+                is_builtin_container,
+                is_shareable,
+                global_hits,
+            )
+        }) || stmt_direct_exprs(stmt).into_iter().any(|e| {
+            expr_writes_elem_through_shareable(
+                e,
+                root_body,
+                iterable,
+                element_ty,
+                pattern_local,
+                ro,
+                reaches,
+                is_builtin_container,
+                is_shareable,
+                global_hits,
+            )
+        })
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn expr_writes_elem_through_shareable(
     e: &HirExpr,
+    root_body: &[HirStmt],
+    iterable: &HirExpr,
     element_ty: TypeId,
+    pattern_local: Option<usize>,
+    ro: ReadsParamOnly<'_>,
     reaches: &dyn Fn(TypeId, TypeId) -> bool,
+    is_builtin_container: &dyn Fn(TypeId) -> bool,
     is_shareable: &dyn Fn(TypeId) -> bool,
+    global_hits: bool,
 ) -> bool {
     match &e.kind {
+        HirExprKind::MethodCall {
+            receiver, method, args, ..
+        } => {
+            let builtin_ro = is_builtin_container(receiver.ty)
+                && READ_ONLY_CONTAINER_METHODS.contains(&method.as_str());
+            let builtin_structural = is_builtin_container(receiver.ty)
+                && matches!(method.as_str(), "push" | "append" | "pop" | "clear");
+            if !builtin_ro && !builtin_structural {
+                let recv_is_loop_var =
+                    pattern_local.is_some() && place_root_local(receiver) == pattern_local;
+                if !recv_is_loop_var
+                    && !is_primitive(receiver.ty)
+                    && (types_may_alias_struct(receiver.ty, element_ty, reaches)
+                        || field_chain_touches_type(receiver, element_ty, reaches)
+                        || (global_hits && !is_builtin_container(receiver.ty)))
+                {
+                    return true;
+                }
+                if args.iter().any(|a| {
+                    let is_loop_var =
+                        pattern_local.is_some_and(|p| matches!(a.kind, HirExprKind::Local(l) if l == p));
+                    !is_loop_var
+                        && !is_primitive(a.ty)
+                        && types_may_alias_struct(a.ty, element_ty, reaches)
+                }) {
+                    return true;
+                }
+            }
+            expr_writes_elem_through_shareable(
+                receiver,
+                root_body,
+                iterable,
+                element_ty,
+                pattern_local,
+                ro,
+                reaches,
+                is_builtin_container,
+                is_shareable,
+                global_hits,
+            ) || args.iter().any(|a| {
+                expr_writes_elem_through_shareable(
+                    a,
+                    root_body,
+                    iterable,
+                    element_ty,
+                    pattern_local,
+                    ro,
+                    reaches,
+                    is_builtin_container,
+                    is_shareable,
+                    global_hits,
+                )
+            })
+        }
+        HirExprKind::Call { func, args } => {
+            match &func.kind {
+                HirExprKind::Global(callee) => {
+                    if !matches!(callee.as_str(), "Some" | "Ok" | "Err")
+                        && (global_hits
+                            || args.iter().enumerate().any(|(pos, a)| {
+                                let is_loop_var =
+                                    pattern_local.is_some_and(|p| matches!(a.kind, HirExprKind::Local(l) if l == p));
+                                !is_loop_var
+                                    && !is_primitive(a.ty)
+                                    && !ro(callee, pos, args.len())
+                                    && types_may_alias_struct(a.ty, element_ty, reaches)
+                            }))
+                    {
+                        return true;
+                    }
+                }
+                HirExprKind::Local(f_idx) if local_is_pure_body_lambda(root_body, *f_idx) => {}
+                _ => return true,
+            }
+            args.iter().any(|a| {
+                expr_writes_elem_through_shareable(
+                    a,
+                    root_body,
+                    iterable,
+                    element_ty,
+                    pattern_local,
+                    ro,
+                    reaches,
+                    is_builtin_container,
+                    is_shareable,
+                    global_hits,
+                )
+            })
+        }
         HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
-            stmts_write_elem_through_shareable(stmts, element_ty, reaches, is_shareable)
+            stmts_write_elem_through_shareable(
+                stmts,
+                root_body,
+                iterable,
+                element_ty,
+                pattern_local,
+                ro,
+                reaches,
+                is_builtin_container,
+                is_shareable,
+                global_hits,
+            )
         }
         _ => {
             let mut children = Vec::new();
             expr_children(e, &mut children);
-            children
-                .into_iter()
-                .any(|c| expr_writes_elem_through_shareable(c, element_ty, reaches, is_shareable))
+            children.into_iter().any(|c| {
+                expr_writes_elem_through_shareable(
+                    c,
+                    root_body,
+                    iterable,
+                    element_ty,
+                    pattern_local,
+                    ro,
+                    reaches,
+                    is_builtin_container,
+                    is_shareable,
+                    global_hits,
+                )
+            })
         }
     }
 }
@@ -628,6 +1015,7 @@ fn expr_may_write_struct_via_alias(
     global_reaches: Option<&dyn Fn(TypeId) -> bool>,
     is_shareable: Option<&dyn Fn(TypeId) -> bool>,
     global_hits: bool,
+    iterable_is_fresh_unshared: bool,
 ) -> bool {
     match &e.kind {
         HirExprKind::MethodCall {
@@ -643,6 +1031,17 @@ fn expr_may_write_struct_via_alias(
             {
                 return true;
             }
+            if !builtin_ro
+                && args.iter().any(|a| {
+                    let is_loop_var =
+                        pattern_local.is_some_and(|p| matches!(a.kind, HirExprKind::Local(l) if l == p));
+                    !is_loop_var
+                        && !is_primitive(a.ty)
+                        && types_may_alias_struct(a.ty, element_ty, reaches)
+                })
+            {
+                return true;
+            }
             expr_may_write_struct_via_alias(
                 receiver,
                 iterable,
@@ -654,6 +1053,7 @@ fn expr_may_write_struct_via_alias(
                 global_reaches,
                 is_shareable,
                 global_hits,
+                iterable_is_fresh_unshared,
             ) || args.iter().any(|a| {
                 expr_may_write_struct_via_alias(
                     a,
@@ -666,6 +1066,7 @@ fn expr_may_write_struct_via_alias(
                     global_reaches,
                     is_shareable,
                     global_hits,
+                    iterable_is_fresh_unshared,
                 )
             })
         }
@@ -701,6 +1102,7 @@ fn expr_may_write_struct_via_alias(
                     global_reaches,
                     is_shareable,
                     global_hits,
+                    iterable_is_fresh_unshared,
                 )
             })
         }
@@ -715,6 +1117,7 @@ fn expr_may_write_struct_via_alias(
                 is_builtin_container,
                 global_reaches,
                 is_shareable,
+                iterable_is_fresh_unshared,
             )
         }
         _ => {
@@ -732,6 +1135,7 @@ fn expr_may_write_struct_via_alias(
                     global_reaches,
                     is_shareable,
                     global_hits,
+                    iterable_is_fresh_unshared,
                 )
             })
         }
@@ -840,6 +1244,10 @@ fn expr_may_change_place(
                 && (receiver.ty == TypeId::ANY
                     || place_owner_reachable(place, receiver.ty, reaches, is_shareable)
                     || target_writes_aliased_field_owner(receiver, place, reaches, is_shareable)
+                    || args.iter().any(|a| {
+                        a.ty == TypeId::ANY
+                            || (!is_primitive(a.ty) && place_owner_reachable(place, a.ty, reaches, is_shareable))
+                    })
                     || (is_builtin_container.map_or(false, |f| !f(receiver.ty))
                         && !is_primitive(receiver.ty)
                         && place_owner_global_reachable(place, global_reaches, is_shareable)))
@@ -5221,116 +5629,35 @@ pub(crate) fn compute_array_move_sites(
     }
 }
 
-/// Populate `sites.transfer_*` for sole-owner value-struct accumulator loops
-/// (`var acc = Acc(items: [], n: 0); while ...: var nx = pack(acc.items, j);
-/// nx.items.push(j); if ...: break; acc = nx`) where `stored_array_copy`
-/// copies `acc.items` (or `acc` as a whole) on each iteration so an early exit
-/// preserves value semantics (Fable decision 2026-12-23 #8).
-///
-/// Frees replaced `acc.items` + old `acc` struct block on `acc = nx`, transfers
-/// `nx`'s owner token to `acc`, and frees discarded `nx.items` + `nx` block on
-/// early `break`/`continue`/`return` or fallthrough when `acc = nx` did not run,
-/// keeping peak memory strictly O(N) at 64k+ iterations.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn populate_snapshot_transfer_sites(
-    func: &HirFunction,
-    registry: Option<&TypeRegistry>,
-    type_value_kinds: &HashMap<String, bool>,
-    inject_functions: &HashMap<String, Vec<(TypeId, Option<String>, bool)>>,
-    copies: &HashSet<usize>,
-    struct_copies: &HashMap<usize, Vec<Vec<usize>>>,
-    hir_functions: &HashMap<String, HirFunction>,
-    private_dup_overloads: &HashMap<String, Vec<(Vec<TypeId>, String)>>,
-    borrow: &BorrowSummary,
-    sites: &mut ArrayMoveSites,
-) {
-    let Some(registry) = registry else {
-        return;
-    };
-    fn stmts_have_defer_stmt(stmts: &[HirStmt]) -> bool {
-        fn expr_has_defer_stmt(e: &HirExpr) -> bool {
-            match &e.kind {
-                HirExprKind::Lambda { .. }
-                | HirExprKind::GeneratorCreate { .. }
-                | HirExprKind::FutureCreate { .. }
-                | HirExprKind::ActorSpawn { .. } => false,
-                HirExprKind::Yield(_) | HirExprKind::Await(_) => true,
-                HirExprKind::Block(inner) | HirExprKind::UnsafeBlock { statements: inner, .. } => {
-                    stmts_have_defer_stmt(inner)
-                }
-                _ => {
-                    let mut children = Vec::new();
-                    expr_children(e, &mut children);
-                    children.into_iter().any(expr_has_defer_stmt)
-                }
+fn stmts_have_defer_or_suspend(stmts: &[HirStmt]) -> bool {
+    fn expr_has_defer_or_suspend(e: &HirExpr) -> bool {
+        match &e.kind {
+            HirExprKind::Lambda { .. }
+            | HirExprKind::GeneratorCreate { .. }
+            | HirExprKind::FutureCreate { .. }
+            | HirExprKind::ActorSpawn { .. } => false,
+            HirExprKind::Yield(_) | HirExprKind::Await(_) => true,
+            HirExprKind::Block(inner) | HirExprKind::UnsafeBlock { statements: inner, .. } => {
+                stmts_have_defer_or_suspend(inner)
+            }
+            _ => {
+                let mut children = Vec::new();
+                expr_children(e, &mut children);
+                children.into_iter().any(expr_has_defer_or_suspend)
             }
         }
-        stmts.iter().any(|s| {
-            matches!(s, HirStmt::Defer { .. })
-                || child_stmt_lists(s).into_iter().any(stmts_have_defer_stmt)
-                || stmt_direct_exprs(s).into_iter().any(expr_has_defer_stmt)
-        })
     }
+    stmts.iter().any(|s| {
+        matches!(s, HirStmt::Defer { .. })
+            || child_stmt_lists(s).into_iter().any(stmts_have_defer_or_suspend)
+            || stmt_direct_exprs(s).into_iter().any(expr_has_defer_or_suspend)
+    })
+}
 
-    if func.has_suspension
-        || is_module_init_function(&func.name)
-        || stmts_have_defer_stmt(&func.body)
-        || stmts_have_bdd_example(&func.body)
-        || super::returned_struct_free::has_transient_scope_control(&func.body)
-    {
-        return;
-    }
-
-    let nparams = func.params.len();
-    let local_tys: Vec<TypeId> = func.params.iter().chain(func.locals.iter()).map(|l| l.ty).collect();
-    let local_ty = |idx: usize| local_tys.get(idx).copied().unwrap_or(TypeId::ANY);
-
-    let scalar_fields_of = |ty: TypeId| -> Option<Vec<super::object_borrow::OwnedField>> {
-        let name = registry.get_type_name(ty)?;
-        if type_value_kinds.get(name) != Some(&true) || inject_functions.contains_key(&format!("{name}.new")) {
-            return None;
-        }
-        let HirType::Struct {
-            fields,
-            is_generic_template: false,
-            ..
-        } = registry.get(ty)?
-        else {
-            return None;
-        };
-        let owned: Vec<_> = fields
-            .iter()
-            .enumerate()
-            .filter_map(|(index, (_, fty))| {
-                matches!(registry.get(*fty), Some(HirType::Array { element, .. }) if is_release_scalar(*element)).then_some(
-                    super::object_borrow::OwnedField {
-                        index,
-                        ty: *fty,
-                        kind: super::object_borrow::OwnedKind::Array,
-                    },
-                )
-            })
-            .collect();
-        (!owned.is_empty()).then_some(owned)
-    };
-
-    let fresh_array_arg_ok = |arg: &HirExpr, fty: TypeId| -> bool {
-        if matches!(
-            arg.kind,
-            HirExprKind::Array(_) | HirExprKind::ArrayRepeat { .. } | HirExprKind::VecLiteral(_)
-        ) {
-            return true;
-        }
-        if is_place(&arg.kind) && copies.contains(&(arg as *const HirExpr as usize)) {
-            return true;
-        }
-        fresh_array_call_name(arg)
-            .is_some_and(|name| borrow.returns_fresh(name) == registry.get_array_element(fty))
-    };
-
+fn count_lets_and_mentions(body: &[HirStmt]) -> (HashMap<usize, usize>, HashMap<usize, usize>) {
     let mut let_counts: HashMap<usize, usize> = HashMap::new();
     let mut total_mentions: HashMap<usize, usize> = HashMap::new();
-    for s in &func.body {
+    for s in body {
         let mut uses = Vec::new();
         collect_local_uses_stmt(s, &mut uses);
         for u in uses {
@@ -5365,17 +5692,893 @@ pub(crate) fn populate_snapshot_transfer_sites(
             }
         }
     }
-    count_lets(&func.body, &mut let_counts);
+    count_lets(body, &mut let_counts);
+    (let_counts, total_mentions)
+}
+
+fn stmt_has_any_control_exit(stmt: &HirStmt) -> bool {
+    fn expr_has_control_exit(e: &HirExpr) -> bool {
+        match &e.kind {
+            HirExprKind::Lambda { .. }
+            | HirExprKind::GeneratorCreate { .. }
+            | HirExprKind::FutureCreate { .. }
+            | HirExprKind::ActorSpawn { .. } => false,
+            HirExprKind::Block(inner) | HirExprKind::UnsafeBlock { statements: inner, .. } => {
+                inner.iter().any(stmt_has_any_control_exit)
+            }
+            _ => {
+                let mut children = Vec::new();
+                expr_children(e, &mut children);
+                children.into_iter().any(expr_has_control_exit)
+            }
+        }
+    }
+    fn stmt_has_return_only(s: &HirStmt) -> bool {
+        match s {
+            HirStmt::Return(_) | HirStmt::Defer { .. } => true,
+            _ => {
+                child_stmt_lists(s)
+                    .into_iter()
+                    .any(|list| list.iter().any(stmt_has_return_only))
+                    || stmt_direct_exprs(s).into_iter().any(expr_has_control_exit)
+            }
+        }
+    }
+    match stmt {
+        HirStmt::Break | HirStmt::Continue | HirStmt::Return(_) | HirStmt::Defer { .. } => true,
+        HirStmt::If {
+            condition,
+            then_block,
+            else_block,
+            ..
+        } => {
+            expr_has_control_exit(condition)
+                || then_block.iter().any(stmt_has_any_control_exit)
+                || else_block
+                    .as_deref()
+                    .is_some_and(|eb| eb.iter().any(stmt_has_any_control_exit))
+        }
+        // A nested loop owns its own break/continue, but a return inside it still exits the enclosing list.
+        HirStmt::While { condition, body, .. } => {
+            expr_has_control_exit(condition) || body.iter().any(stmt_has_return_only)
+        }
+        HirStmt::Loop { body, .. } => body.iter().any(stmt_has_return_only),
+        HirStmt::For { iterable, body, .. } => {
+            expr_has_control_exit(iterable) || body.iter().any(stmt_has_return_only)
+        }
+        _ => stmt_direct_exprs(stmt).into_iter().any(expr_has_control_exit),
+    }
+}
+
+fn is_scalar_array_ty(registry: &TypeRegistry, ty: TypeId) -> bool {
+    matches!(registry.get(ty), Some(HirType::Array { element, .. }) if is_release_scalar(*element))
+}
+
+fn array_fresh_expr_ok(e: &HirExpr, fty: TypeId, registry: &TypeRegistry, borrow: &BorrowSummary) -> bool {
+    matches!(
+        e.kind,
+        HirExprKind::Array(_) | HirExprKind::ArrayRepeat { .. } | HirExprKind::VecLiteral(_)
+    ) || fresh_array_call_name(e)
+        .is_some_and(|name| borrow.returns_fresh(name) == registry.get_array_element(fty))
+}
+
+fn array_expr_is_discarded_in_place_mutation(
+    e: &HirExpr,
+    x: usize,
+    copies: &HashSet<usize>,
+    allow_copy_reads: bool,
+    borrow: &BorrowSummary,
+) -> bool {
+    matches!(
+        &e.kind,
+        HirExprKind::MethodCall { receiver, method, args, .. }
+            if matches!(receiver.kind, HirExprKind::Local(r) if r == x)
+                && !borrow.shadows(method)
+                && matches!(
+                    method.as_str(),
+                    "push"
+                        | "pop"
+                        | "clear"
+                        | "reverse"
+                        | "set"
+                        | "insert"
+                        | "remove"
+                        | "remove_at"
+                        | "swap"
+                        | "truncate"
+                        | "resize"
+                        | "fill"
+                        | "sort"
+                )
+                && args
+                    .iter()
+                    .all(|a| expr_uses_array_safely(a, x, copies, allow_copy_reads, borrow))
+    )
+}
+
+fn expr_uses_array_safely(
+    e: &HirExpr,
+    x: usize,
+    copies: &HashSet<usize>,
+    allow_copy_reads: bool,
+    borrow: &BorrowSummary,
+) -> bool {
+    if count_mentions_expr(e, x) == 0 {
+        return true;
+    }
+    if allow_copy_reads && matches!(e.kind, HirExprKind::Local(r) if r == x) && copies.contains(&(e as *const HirExpr as usize)) {
+        return true;
+    }
+    match &e.kind {
+        HirExprKind::Local(r) if *r == x => false,
+        HirExprKind::Index { receiver, index } if matches!(receiver.kind, HirExprKind::Local(r) if r == x) => {
+            is_primitive(e.ty) && expr_uses_array_safely(index, x, copies, allow_copy_reads, borrow)
+        }
+        HirExprKind::MethodCall {
+            receiver, method, args, ..
+        } if matches!(receiver.kind, HirExprKind::Local(r) if r == x)
+            && is_primitive(e.ty)
+            && !borrow.shadows(method)
+            && matches!(method.as_str(), "len" | "is_empty") =>
+        {
+            args.iter()
+                .all(|a| expr_uses_array_safely(a, x, copies, allow_copy_reads, borrow))
+        }
+        HirExprKind::Lambda { .. }
+        | HirExprKind::GeneratorCreate { .. }
+        | HirExprKind::FutureCreate { .. }
+        | HirExprKind::ActorSpawn { .. }
+        | HirExprKind::Block(_)
+        | HirExprKind::UnsafeBlock { .. } => false,
+        _ => {
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            children
+                .into_iter()
+                .all(|c| expr_uses_array_safely(c, x, copies, allow_copy_reads, borrow))
+        }
+    }
+}
+
+fn stmt_uses_array_safely(
+    stmt: &HirStmt,
+    x: usize,
+    copies: &HashSet<usize>,
+    allow_copy_reads: bool,
+    borrow: &BorrowSummary,
+) -> bool {
+    if count_mentions_stmt(stmt, x) == 0 {
+        return true;
+    }
+    match stmt {
+        HirStmt::Assign { target, value } => {
+            let target_ok = match &target.kind {
+                HirExprKind::Index { receiver, index } if matches!(receiver.kind, HirExprKind::Local(r) if r == x) => {
+                    is_primitive(target.ty) && expr_uses_array_safely(index, x, copies, allow_copy_reads, borrow)
+                }
+                _ => expr_uses_array_safely(target, x, copies, allow_copy_reads, borrow),
+            };
+            target_ok && expr_uses_array_safely(value, x, copies, allow_copy_reads, borrow)
+        }
+        HirStmt::If {
+            condition,
+            then_block,
+            else_block,
+            ..
+        } => {
+            expr_uses_array_safely(condition, x, copies, allow_copy_reads, borrow)
+                && then_block
+                    .iter()
+                    .all(|s| stmt_uses_array_safely(s, x, copies, allow_copy_reads, borrow))
+                && else_block
+                    .as_deref()
+                    .map_or(true, |eb| eb.iter().all(|s| stmt_uses_array_safely(s, x, copies, allow_copy_reads, borrow)))
+        }
+        HirStmt::While { condition, body, .. } => {
+            expr_uses_array_safely(condition, x, copies, allow_copy_reads, borrow)
+                && body
+                    .iter()
+                    .all(|s| stmt_uses_array_safely(s, x, copies, allow_copy_reads, borrow))
+        }
+        HirStmt::Loop { body, .. } => body
+            .iter()
+            .all(|s| stmt_uses_array_safely(s, x, copies, allow_copy_reads, borrow)),
+        HirStmt::For { iterable, body, .. } => {
+            expr_uses_array_safely(iterable, x, copies, allow_copy_reads, borrow)
+                && body
+                    .iter()
+                    .all(|s| stmt_uses_array_safely(s, x, copies, allow_copy_reads, borrow))
+        }
+        HirStmt::Expr(e) => {
+            array_expr_is_discarded_in_place_mutation(e, x, copies, allow_copy_reads, borrow)
+                || expr_uses_array_safely(e, x, copies, allow_copy_reads, borrow)
+        }
+        HirStmt::Return(Some(e)) => expr_uses_array_safely(e, x, copies, allow_copy_reads, borrow),
+        HirStmt::Let {
+            local_index,
+            value: Some(v),
+            ..
+        } if *local_index != x => expr_uses_array_safely(v, x, copies, allow_copy_reads, borrow),
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_array_holder_stmts(
+    stmts: &[HirStmt],
+    is_tail: bool,
+    buf: usize,
+    ty: TypeId,
+    source_set: &HashSet<usize>,
+    let_locals: &HashSet<usize>,
+    registry: &TypeRegistry,
+    copies: &HashSet<usize>,
+    borrow: &BorrowSummary,
+    saw_let: &mut bool,
+    buf_returned: &mut bool,
+) -> bool {
+    let last = stmts.len().saturating_sub(1);
+    for (i, s) in stmts.iter().enumerate() {
+        let tail = is_tail && i == last;
+        if count_mentions_stmt(s, buf) == 0 {
+            continue;
+        }
+        match s {
+            HirStmt::Let {
+                local_index,
+                value: Some(init),
+                ..
+            } if *local_index == buf => {
+                if count_mentions_expr(init, buf) > 0 {
+                    return false;
+                }
+                let init_ok = array_fresh_expr_ok(init, ty, registry, borrow)
+                    || (is_place(&init.kind) && !let_locals.contains(&buf));
+                if !init_ok {
+                    return false;
+                }
+                *saw_let = true;
+            }
+            HirStmt::Let {
+                local_index,
+                value: Some(v),
+                ..
+            } if *local_index != buf => {
+                // `var a = buf` or `val snap = buf`: when `local_index` is in
+                // `source_set` it is a validated round-trip source; otherwise
+                // `HirStmt::Let` copies `buf` whenever `!let_locals.contains(local_index)`.
+                if matches!(v.kind, HirExprKind::Local(r) if r == buf) {
+                    if !source_set.contains(local_index) && let_locals.contains(local_index) {
+                        return false;
+                    }
+                } else if !expr_uses_array_safely(v, buf, copies, true, borrow) {
+                    return false;
+                }
+            }
+            HirStmt::Assign { target, value } => match &target.kind {
+                HirExprKind::Local(dst) if *dst == buf => match &value.kind {
+                    HirExprKind::Local(src) if source_set.contains(src) || *src == buf => {}
+                    _ if array_fresh_expr_ok(value, ty, registry, borrow)
+                        && expr_uses_array_safely(value, buf, copies, true, borrow) => {}
+                    _ => return false,
+                },
+                HirExprKind::Index { receiver, index } if matches!(receiver.kind, HirExprKind::Local(r) if r == buf) => {
+                    if !is_primitive(target.ty)
+                        || !expr_uses_array_safely(index, buf, copies, true, borrow)
+                        || !expr_uses_array_safely(value, buf, copies, true, borrow)
+                    {
+                        return false;
+                    }
+                }
+                _ => {
+                    if !expr_uses_array_safely(target, buf, copies, true, borrow)
+                        || !expr_uses_array_safely(value, buf, copies, true, borrow)
+                    {
+                        return false;
+                    }
+                }
+            },
+            HirStmt::Return(Some(e)) => {
+                if matches!(e.kind, HirExprKind::Local(r) if r == buf) {
+                    *buf_returned = true;
+                } else if !expr_uses_array_safely(e, buf, copies, true, borrow) {
+                    return false;
+                }
+            }
+            HirStmt::Expr(e) => {
+                if tail && matches!(e.kind, HirExprKind::Local(r) if r == buf) {
+                    *buf_returned = true;
+                } else if !tail && array_expr_is_discarded_in_place_mutation(e, buf, copies, true, borrow) {
+                    // Non-tail discarded in-place array mutation on `buf`.
+                } else if !expr_uses_array_safely(e, buf, copies, true, borrow) {
+                    return false;
+                }
+            }
+            HirStmt::If {
+                condition,
+                then_block,
+                else_block,
+                ..
+            } => {
+                if !expr_uses_array_safely(condition, buf, copies, true, borrow)
+                    || !validate_array_holder_stmts(
+                        then_block,
+                        tail,
+                        buf,
+                        ty,
+                        source_set,
+                        let_locals,
+                        registry,
+                        copies,
+                        borrow,
+                        saw_let,
+                        buf_returned,
+                    )
+                {
+                    return false;
+                }
+                if let Some(eb) = else_block {
+                    if !validate_array_holder_stmts(
+                        eb,
+                        tail,
+                        buf,
+                        ty,
+                        source_set,
+                        let_locals,
+                        registry,
+                        copies,
+                        borrow,
+                        saw_let,
+                        buf_returned,
+                    ) {
+                        return false;
+                    }
+                }
+            }
+            HirStmt::While { condition, body, .. } => {
+                if !expr_uses_array_safely(condition, buf, copies, true, borrow)
+                    || !validate_array_holder_stmts(
+                        body,
+                        false,
+                        buf,
+                        ty,
+                        source_set,
+                        let_locals,
+                        registry,
+                        copies,
+                        borrow,
+                        saw_let,
+                        buf_returned,
+                    )
+                {
+                    return false;
+                }
+            }
+            HirStmt::Loop { body, .. } => {
+                if !validate_array_holder_stmts(
+                    body,
+                    false,
+                    buf,
+                    ty,
+                    source_set,
+                    let_locals,
+                    registry,
+                    copies,
+                    borrow,
+                    saw_let,
+                    buf_returned,
+                ) {
+                    return false;
+                }
+            }
+            HirStmt::For { iterable, body, .. } => {
+                if !expr_uses_array_safely(iterable, buf, copies, true, borrow)
+                    || !validate_array_holder_stmts(
+                        body,
+                        false,
+                        buf,
+                        ty,
+                        source_set,
+                        let_locals,
+                        registry,
+                        copies,
+                        borrow,
+                        saw_let,
+                        buf_returned,
+                    )
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Elide `rt_array_copy` on `var a = buf; ...; buf = a` round-trips when `buf`
+/// is uniquely owned and every early exit between `var a = buf` and `buf = a`
+/// is hoisted above `var a = buf` by `lower_loop_body` (or no exit exists
+/// between them). Runs on both JIT and native lanes so hoisted scalar-step
+/// array loops stay 0-copy and O(N) time/memory.
+pub(crate) fn populate_hoisted_array_roundtrip_moves(
+    func: &HirFunction,
+    registry: Option<&TypeRegistry>,
+    copies: &HashSet<usize>,
+    hoisted_by_stmt: &HashMap<usize, Vec<usize>>,
+    borrow: &BorrowSummary,
+    sites: &mut ArrayMoveSites,
+) {
+    let Some(registry) = registry else {
+        return;
+    };
+    if func.has_suspension
+        || is_module_init_function(&func.name)
+        || stmts_have_defer_or_suspend(&func.body)
+        || stmts_have_bdd_example(&func.body)
+        || super::returned_struct_free::has_transient_scope_control(&func.body)
+    {
+        return;
+    }
+
+    let nparams = func.params.len();
+    let local_tys: Vec<TypeId> = func.params.iter().chain(func.locals.iter()).map(|l| l.ty).collect();
+    let local_ty = |idx: usize| local_tys.get(idx).copied().unwrap_or(TypeId::ANY);
+    let (let_counts, total_mentions) = count_lets_and_mentions(&func.body);
+
+    let mut holder_to_sources: HashMap<usize, Vec<usize>> = HashMap::new();
+    #[allow(clippy::too_many_arguments)]
+    fn find_hoisted_array_moves(
+        stmts: &[HirStmt],
+        nparams: usize,
+        local_ty: &dyn Fn(usize) -> TypeId,
+        let_counts: &HashMap<usize, usize>,
+        total_mentions: &HashMap<usize, usize>,
+        sites: &ArrayMoveSites,
+        registry: &TypeRegistry,
+        copies: &HashSet<usize>,
+        hoisted_by_stmt: &HashMap<usize, Vec<usize>>,
+        borrow: &BorrowSummary,
+        holder_to_sources: &mut HashMap<usize, Vec<usize>>,
+    ) {
+        for (i, stmt) in stmts.iter().enumerate() {
+            if let HirStmt::Let {
+                local_index: a,
+                value: Some(init),
+                ..
+            } = stmt
+            {
+                let a = *a;
+                if let HirExprKind::Local(buf) = init.kind {
+                    let ty = local_ty(a);
+                    if a >= nparams
+                        && buf >= nparams
+                        && a != buf
+                        && let_counts.get(&a) == Some(&1)
+                        && let_counts.get(&buf) == Some(&1)
+                        && local_ty(buf) == ty
+                        && is_scalar_array_ty(registry, ty)
+                        && !sites.captured_locals.contains(&a)
+                        && !sites.captured_locals.contains(&buf)
+                        && !sites.block_release_locals.contains(&a)
+                        && !sites.block_release_locals.contains(&buf)
+                        && !sites.let_locals.contains(&a)
+                        && !sites.let_locals.contains(&buf)
+                    {
+                        let later: usize = stmts[i + 1..].iter().map(|s| count_mentions_stmt(s, a)).sum();
+                        if total_mentions.get(&a) == Some(&(later + 1)) {
+                            let mut transfer_pos: Option<usize> = None;
+                            for (k, s) in stmts[i + 1..].iter().enumerate() {
+                                if let HirStmt::Assign { target, value } = s {
+                                    if matches!((&target.kind, &value.kind), (HirExprKind::Local(d), HirExprKind::Local(v)) if *d == buf && *v == a)
+                                    {
+                                        transfer_pos = Some(i + 1 + k);
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(t_idx) = transfer_pos {
+                                let dead_after_transfer =
+                                    stmts[t_idx + 1..].iter().all(|s| count_mentions_stmt(s, a) == 0);
+                                let let_addr = stmt as *const HirStmt as usize;
+                                let hoisted = hoisted_by_stmt.get(&let_addr);
+                                let window_ok = stmts[i + 1..t_idx].iter().all(|s| {
+                                    let s_addr = s as *const HirStmt as usize;
+                                    if hoisted.is_some_and(|hs| hs.contains(&s_addr)) {
+                                        true
+                                    } else {
+                                        count_mentions_stmt(s, buf) == 0
+                                            && !stmt_has_any_control_exit(s)
+                                            && stmt_uses_array_safely(s, a, copies, false, borrow)
+                                    }
+                                });
+                                if dead_after_transfer && window_ok {
+                                    holder_to_sources.entry(buf).or_default().push(a);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for child in child_stmt_lists(stmt) {
+                find_hoisted_array_moves(
+                    child,
+                    nparams,
+                    local_ty,
+                    let_counts,
+                    total_mentions,
+                    sites,
+                    registry,
+                    copies,
+                    hoisted_by_stmt,
+                    borrow,
+                    holder_to_sources,
+                );
+            }
+        }
+    }
+    find_hoisted_array_moves(
+        &func.body,
+        nparams,
+        &local_ty,
+        &let_counts,
+        &total_mentions,
+        sites,
+        registry,
+        copies,
+        hoisted_by_stmt,
+        borrow,
+        &mut holder_to_sources,
+    );
+
+    for (buf, sources) in holder_to_sources {
+        let ty = local_ty(buf);
+        let source_set: HashSet<usize> = sources.iter().copied().collect();
+        let mut saw_let = false;
+        let mut buf_returned = false;
+        if validate_array_holder_stmts(
+            &func.body,
+            true,
+            buf,
+            ty,
+            &source_set,
+            &sites.let_locals,
+            registry,
+            copies,
+            borrow,
+            &mut saw_let,
+            &mut buf_returned,
+        ) && saw_let
+        {
+            for a in sources {
+                sites.let_locals.insert(a);
+            }
+        }
+    }
+}
+
+fn collect_scalar_fields(
+    ty: TypeId,
+    registry: &TypeRegistry,
+    type_value_kinds: &HashMap<String, bool>,
+    inject_functions: &HashMap<String, Vec<(TypeId, Option<String>, bool)>>,
+    visiting: &mut HashSet<TypeId>,
+    depth: usize,
+) -> Option<Vec<super::object_borrow::OwnedField>> {
+    if depth > 8 || !visiting.insert(ty) {
+        return None;
+    }
+    let Some(name) = registry.get_type_name(ty) else {
+        visiting.remove(&ty);
+        return None;
+    };
+    if type_value_kinds.get(name) != Some(&true) || inject_functions.contains_key(&format!("{name}.new")) {
+        visiting.remove(&ty);
+        return None;
+    }
+    let Some(HirType::Struct {
+        fields,
+        is_generic_template: false,
+        ..
+    }) = registry.get(ty)
+    else {
+        visiting.remove(&ty);
+        return None;
+    };
+    let mut owned = Vec::new();
+    for (index, (_, fty)) in fields.iter().enumerate() {
+        if is_scalar_array_ty(registry, *fty) {
+            owned.push(super::object_borrow::OwnedField {
+                index,
+                ty: *fty,
+                kind: super::object_borrow::OwnedKind::Array,
+            });
+        } else if let Some(sub) = collect_scalar_fields(
+            *fty,
+            registry,
+            type_value_kinds,
+            inject_functions,
+            visiting,
+            depth + 1,
+        ) {
+            owned.push(super::object_borrow::OwnedField {
+                index,
+                ty: *fty,
+                kind: super::object_borrow::OwnedKind::Inline(sub),
+            });
+        }
+    }
+    visiting.remove(&ty);
+    (!owned.is_empty()).then_some(owned)
+}
+
+fn owned_array_paths(fields: &[super::object_borrow::OwnedField]) -> Vec<Vec<usize>> {
+    fn walk(
+        fields: &[super::object_borrow::OwnedField],
+        prefix: &mut Vec<usize>,
+        out: &mut Vec<Vec<usize>>,
+    ) {
+        for f in fields {
+            prefix.push(f.index);
+            match &f.kind {
+                super::object_borrow::OwnedKind::Array => out.push(prefix.clone()),
+                super::object_borrow::OwnedKind::Inline(sub) => walk(sub, prefix, out),
+                _ => {}
+            }
+            prefix.pop();
+        }
+    }
+    let mut out = Vec::new();
+    walk(fields, &mut Vec::new(), &mut out);
+    out
+}
+
+fn extract_field_chain(e: &HirExpr, root: usize) -> Option<Vec<usize>> {
+    let mut rev = Vec::new();
+    let mut cur = e;
+    loop {
+        match &cur.kind {
+            HirExprKind::Local(r) if *r == root => {
+                rev.reverse();
+                return Some(rev);
+            }
+            HirExprKind::FieldAccess { receiver, field_index } => {
+                rev.push(*field_index);
+                cur = receiver;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn lookup_owned_path<'a>(
+    fields: &'a [super::object_borrow::OwnedField],
+    path: &[usize],
+) -> Option<&'a super::object_borrow::OwnedField> {
+    let (&first, rest) = path.split_first()?;
+    let field = fields.iter().find(|f| f.index == first)?;
+    if rest.is_empty() {
+        Some(field)
+    } else if let super::object_borrow::OwnedKind::Inline(sub) = &field.kind {
+        lookup_owned_path(sub, rest)
+    } else {
+        None
+    }
+}
+
+fn is_owned_array_place(e: &HirExpr, root: usize, fields: &[super::object_borrow::OwnedField]) -> bool {
+    let Some(path) = extract_field_chain(e, root) else {
+        return false;
+    };
+    !path.is_empty()
+        && matches!(
+            lookup_owned_path(fields, &path),
+            Some(super::object_borrow::OwnedField {
+                kind: super::object_borrow::OwnedKind::Array,
+                ..
+            })
+        )
+}
+
+fn is_owned_inline_place<'a>(
+    e: &HirExpr,
+    root: usize,
+    fields: &'a [super::object_borrow::OwnedField],
+) -> Option<&'a [super::object_borrow::OwnedField]> {
+    let path = extract_field_chain(e, root)?;
+    if path.is_empty() {
+        return None;
+    }
+    match lookup_owned_path(fields, &path) {
+        Some(super::object_borrow::OwnedField {
+            kind: super::object_borrow::OwnedKind::Inline(sub),
+            ..
+        }) => Some(sub.as_slice()),
+        _ => None,
+    }
+}
+
+fn is_value_struct_field_chain(
+    e: &HirExpr,
+    root: usize,
+    registry: &TypeRegistry,
+    type_value_kinds: &HashMap<String, bool>,
+) -> bool {
+    let mut cur = e;
+    let mut steps = 0usize;
+    loop {
+        match &cur.kind {
+            HirExprKind::Local(r) if *r == root => return steps > 0,
+            HirExprKind::FieldAccess { receiver, .. } => {
+                let recv_ok = registry
+                    .get_type_name(receiver.ty)
+                    .is_some_and(|name| type_value_kinds.get(name) == Some(&true));
+                if !recv_ok {
+                    return false;
+                }
+                steps += 1;
+                cur = receiver;
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn struct_copy_covers_fields(
+    e: &HirExpr,
+    fields: &[super::object_borrow::OwnedField],
+    struct_copies: &HashMap<usize, Vec<Vec<usize>>>,
+) -> bool {
+    let Some(paths) = struct_copies.get(&(e as *const HirExpr as usize)) else {
+        return false;
+    };
+    let needed = owned_array_paths(fields);
+    !needed.is_empty() && needed.iter().all(|need| paths.iter().any(|p| p == need))
+}
+
+/// Populate `sites.transfer_*` and `sites.array_transfer_*` for sole-owner
+/// value-struct (flat or nested) and scalar-element array accumulator loops
+/// (`var acc = AccV(v: V(data: [], n: 0), n: 0); while ...: var nx = pack_v(acc.v, j);
+/// nx.v.data.push(j); ...; if ...: break; acc = nx`, and
+/// `var buf: [i64] = []; while ...: var a = buf; a.push(j); ...; if ...: break; buf = a`)
+/// where a copy is kept per iteration so an early exit preserves value semantics
+/// (Fable decision 2026-12-23 #8).
+///
+/// Frees replaced buffers (and value-struct blocks) on `acc = nx` / `buf = a`,
+/// transfers `nx`/`a`'s owner token to `acc`/`buf`, and frees discarded copies
+/// on early `break`/`continue`/`return` or fallthrough when the overwrite did
+/// not run, keeping peak memory strictly O(N) at 64k+ iterations.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn populate_snapshot_transfer_sites(
+    func: &HirFunction,
+    registry: Option<&TypeRegistry>,
+    type_value_kinds: &HashMap<String, bool>,
+    inject_functions: &HashMap<String, Vec<(TypeId, Option<String>, bool)>>,
+    copies: &HashSet<usize>,
+    struct_copies: &HashMap<usize, Vec<Vec<usize>>>,
+    hir_functions: &HashMap<String, HirFunction>,
+    private_dup_overloads: &HashMap<String, Vec<(Vec<TypeId>, String)>>,
+    borrow: &BorrowSummary,
+    sites: &mut ArrayMoveSites,
+) {
+    let Some(registry) = registry else {
+        return;
+    };
+    if func.has_suspension
+        || is_module_init_function(&func.name)
+        || stmts_have_defer_or_suspend(&func.body)
+        || stmts_have_bdd_example(&func.body)
+        || super::returned_struct_free::has_transient_scope_control(&func.body)
+    {
+        return;
+    }
+
+    let nparams = func.params.len();
+    let local_tys: Vec<TypeId> = func.params.iter().chain(func.locals.iter()).map(|l| l.ty).collect();
+    let local_ty = |idx: usize| local_tys.get(idx).copied().unwrap_or(TypeId::ANY);
+
+    let scalar_fields_of = |ty: TypeId| -> Option<Vec<super::object_borrow::OwnedField>> {
+        let mut visiting = HashSet::new();
+        collect_scalar_fields(ty, registry, type_value_kinds, inject_functions, &mut visiting, 0)
+    };
+
+    let fresh_array_arg_ok = |arg: &HirExpr, fty: TypeId| -> bool {
+        if array_fresh_expr_ok(arg, fty, registry, borrow) {
+            return true;
+        }
+        is_place(&arg.kind) && copies.contains(&(arg as *const HirExpr as usize))
+    };
+
+    let (let_counts, total_mentions) = count_lets_and_mentions(&func.body);
+
+    #[allow(clippy::too_many_arguments)]
+    fn struct_init_fields_fresh(
+        expr: &HirExpr,
+        ty: TypeId,
+        fields: &[super::object_borrow::OwnedField],
+        registry: &TypeRegistry,
+        copies: &HashSet<usize>,
+        struct_copies: &HashMap<usize, Vec<Vec<usize>>>,
+        hir_functions: &HashMap<String, HirFunction>,
+        private_dup_overloads: &HashMap<String, Vec<(Vec<TypeId>, String)>>,
+        borrow: &BorrowSummary,
+        depth: usize,
+    ) -> bool {
+        if depth > 6 {
+            return false;
+        }
+        let HirExprKind::StructInit {
+            ty: lit_ty,
+            fields: lit_fields,
+        } = &expr.kind
+        else {
+            return false;
+        };
+        if *lit_ty != ty {
+            return false;
+        }
+        fields.iter().all(|f| {
+            let Some(fe) = lit_fields.get(f.index) else {
+                return false;
+            };
+            match &f.kind {
+                super::object_borrow::OwnedKind::Array => {
+                    array_fresh_expr_ok(fe, f.ty, registry, borrow)
+                        || (is_place(&fe.kind) && copies.contains(&(fe as *const HirExpr as usize)))
+                }
+                super::object_borrow::OwnedKind::Inline(sub) => {
+                    struct_init_fields_fresh(
+                        fe,
+                        f.ty,
+                        sub,
+                        registry,
+                        copies,
+                        struct_copies,
+                        hir_functions,
+                        private_dup_overloads,
+                        borrow,
+                        depth + 1,
+                    ) || (fe.ty == f.ty && struct_copy_covers_fields(fe, sub, struct_copies))
+                        || matches!(&fe.kind, HirExprKind::Call { func, args }
+                            if matches!(&func.kind, HirExprKind::Global(name)
+                                if check_fresh_call_init_rec(
+                                    name,
+                                    args,
+                                    f.ty,
+                                    sub,
+                                    registry,
+                                    copies,
+                                    struct_copies,
+                                    hir_functions,
+                                    private_dup_overloads,
+                                    borrow,
+                                    depth + 1,
+                                )))
+                }
+                _ => false,
+            }
+        })
+    }
 
     // Check whether a single-definition free function `callee` constructs a
-    // fresh `StructInit` of type `ty` on every return leaf, placing fresh array
-    // literals or single-use forwarded parameters into every scalar-array field.
-    let check_fresh_call_init = |callee_name: &str,
-                                 args: &[HirExpr],
-                                 ty: TypeId,
-                                 fields: &[super::object_borrow::OwnedField]|
-     -> bool {
-        if private_dup_overloads.contains_key(callee_name) {
+    // fresh `StructInit` of type `ty` on every return leaf, placing fresh
+    // literals or single-use forwarded parameters (scalar array or nested
+    // value-struct) into every owned field.
+    #[allow(clippy::too_many_arguments)]
+    fn check_fresh_call_init_rec(
+        callee_name: &str,
+        args: &[HirExpr],
+        ty: TypeId,
+        fields: &[super::object_borrow::OwnedField],
+        registry: &TypeRegistry,
+        copies: &HashSet<usize>,
+        struct_copies: &HashMap<usize, Vec<Vec<usize>>>,
+        hir_functions: &HashMap<String, HirFunction>,
+        private_dup_overloads: &HashMap<String, Vec<(Vec<TypeId>, String)>>,
+        borrow: &BorrowSummary,
+        depth: usize,
+    ) -> bool {
+        if depth > 4 || private_dup_overloads.contains_key(callee_name) {
             return false;
         }
         let Some(callee) = hir_functions.get(callee_name) else {
@@ -5436,7 +6639,23 @@ pub(crate) fn populate_snapshot_transfer_sites(
                 *callee_mentions.entry(idx).or_insert(0) += 1;
             }
         }
-        leaves.iter().all(|leaf| {
+        #[allow(clippy::too_many_arguments)]
+        fn callee_leaf_fresh(
+            leaf: &HirExpr,
+            ty: TypeId,
+            fields: &[super::object_borrow::OwnedField],
+            single_leaf: bool,
+            nparams: usize,
+            args: &[HirExpr],
+            callee_mentions: &HashMap<usize, usize>,
+            registry: &TypeRegistry,
+            copies: &HashSet<usize>,
+            struct_copies: &HashMap<usize, Vec<Vec<usize>>>,
+            hir_functions: &HashMap<String, HirFunction>,
+            private_dup_overloads: &HashMap<String, Vec<(Vec<TypeId>, String)>>,
+            borrow: &BorrowSummary,
+            depth: usize,
+        ) -> bool {
             let HirExprKind::StructInit {
                 ty: lit_ty,
                 fields: lit_fields,
@@ -5451,56 +6670,133 @@ pub(crate) fn populate_snapshot_transfer_sites(
                 let Some(fexpr) = lit_fields.get(f.index) else {
                     return false;
                 };
-                if matches!(
-                    fexpr.kind,
-                    HirExprKind::Array(_) | HirExprKind::ArrayRepeat { .. } | HirExprKind::VecLiteral(_)
-                ) {
-                    return true;
-                }
-                if let HirExprKind::Local(p) = fexpr.kind {
-                    // Single-leaf or leaf-only forwarded parameter whose call
-                    // argument gets a private buffer.
-                    if p < callee.params.len()
-                        && p < args.len()
-                        && leaves.len() == 1
-                        && callee_mentions.get(&p) == Some(&1)
-                        && fresh_array_arg_ok(&args[p], f.ty)
-                    {
-                        return true;
+                match &f.kind {
+                    super::object_borrow::OwnedKind::Array => {
+                        if matches!(
+                            fexpr.kind,
+                            HirExprKind::Array(_) | HirExprKind::ArrayRepeat { .. } | HirExprKind::VecLiteral(_)
+                        ) {
+                            return true;
+                        }
+                        if let HirExprKind::Local(p) = fexpr.kind {
+                            if p < nparams
+                                && p < args.len()
+                                && single_leaf
+                                && callee_mentions.get(&p) == Some(&1)
+                                && (array_fresh_expr_ok(&args[p], f.ty, registry, borrow)
+                                    || (is_place(&args[p].kind)
+                                        && copies.contains(&(&args[p] as *const HirExpr as usize))))
+                            {
+                                return true;
+                            }
+                        }
+                        false
                     }
+                    super::object_borrow::OwnedKind::Inline(sub) => {
+                        if let HirExprKind::Local(p) = fexpr.kind {
+                            if p < nparams
+                                && p < args.len()
+                                && single_leaf
+                                && callee_mentions.get(&p) == Some(&1)
+                                && ((args[p].ty == f.ty && struct_copy_covers_fields(&args[p], sub, struct_copies))
+                                    || struct_init_fields_fresh(
+                                        &args[p],
+                                        f.ty,
+                                        sub,
+                                        registry,
+                                        copies,
+                                        struct_copies,
+                                        hir_functions,
+                                        private_dup_overloads,
+                                        borrow,
+                                        depth + 1,
+                                    ))
+                            {
+                                return true;
+                            }
+                        }
+                        callee_leaf_fresh(
+                            fexpr,
+                            f.ty,
+                            sub,
+                            single_leaf,
+                            nparams,
+                            args,
+                            callee_mentions,
+                            registry,
+                            copies,
+                            struct_copies,
+                            hir_functions,
+                            private_dup_overloads,
+                            borrow,
+                            depth + 1,
+                        )
+                    }
+                    _ => false,
                 }
-                false
             })
+        }
+        let single_leaf = leaves.len() == 1;
+        leaves.iter().all(|leaf| {
+            callee_leaf_fresh(
+                leaf,
+                ty,
+                fields,
+                single_leaf,
+                callee.params.len(),
+                args,
+                &callee_mentions,
+                registry,
+                copies,
+                struct_copies,
+                hir_functions,
+                private_dup_overloads,
+                borrow,
+                depth,
+            )
         })
-    };
+    }
 
+    let _ = fresh_array_arg_ok;
     let classify_source_init =
         |init: &HirExpr, ty: TypeId, fields: &[super::object_borrow::OwnedField]| -> Option<TransferInitKind> {
             match &init.kind {
-                HirExprKind::StructInit {
-                    ty: lit_ty,
-                    fields: lit_fields,
-                } if *lit_ty == ty => {
-                    let all_ok = fields
-                        .iter()
-                        .all(|f| lit_fields.get(f.index).is_some_and(|fe| fresh_array_arg_ok(fe, f.ty)));
-                    all_ok.then_some(TransferInitKind::StructLit)
-                }
+                HirExprKind::StructInit { .. } => struct_init_fields_fresh(
+                    init,
+                    ty,
+                    fields,
+                    registry,
+                    copies,
+                    struct_copies,
+                    hir_functions,
+                    private_dup_overloads,
+                    borrow,
+                    0,
+                )
+                .then_some(TransferInitKind::StructLit),
                 HirExprKind::Call { func, args } => {
                     if let HirExprKind::Global(name) = &func.kind {
-                        if check_fresh_call_init(name, args, ty, fields) {
+                        if check_fresh_call_init_rec(
+                            name,
+                            args,
+                            ty,
+                            fields,
+                            registry,
+                            copies,
+                            struct_copies,
+                            hir_functions,
+                            private_dup_overloads,
+                            borrow,
+                            0,
+                        ) {
                             return Some(TransferInitKind::FreshCall(name.clone()));
                         }
                     }
                     None
                 }
                 _ => {
-                    if init.ty == ty {
-                        if let Some(paths) = struct_copies.get(&(init as *const HirExpr as usize)) {
-                            if fields.iter().all(|f| paths.iter().any(|p| p.as_slice() == [f.index])) {
-                                return Some(TransferInitKind::WholeStructCopy);
-                            }
-                        }
+                    if init.ty == ty && struct_copy_covers_fields(init, fields, struct_copies) {
+                        return Some(TransferInitKind::WholeStructCopy);
                     }
                     None
                 }
@@ -5508,34 +6804,28 @@ pub(crate) fn populate_snapshot_transfer_sites(
         };
 
     // Allowed non-escaping use of a value-struct local `x` (either `nx` or `acc`)
-    // whose scalar-element array fields are owned:
-    // - scalar field reads/writes (`x.n`, `x.n = v`)
-    // - scalar-array methods (`x.items.push(v)`, `x.items.len()`, ...)
-    // - scalar index read/write (`x.items[k]`, `x.items[k] = v`)
+    // whose scalar-element array fields (direct or nested) are owned:
+    // - scalar field reads/writes (`x.n`, `x.v.n = v`)
+    // - scalar-array methods (`x.items.push(v)`, `x.v.data.len()`, ...)
+    // - scalar index read/write (`x.v.data[k]`, `x.v.data[k] = v`)
     // - plus, when `allow_snapshot_reads` is true (for `acc`), planned copy
-    //   sites (`x.items` in `copies`, or `x` in `struct_copies` covering `fields`).
+    //   sites (`x.v.data` in `copies`, or `x` / `x.v` in `struct_copies`).
+    #[allow(clippy::too_many_arguments)]
     fn expr_is_discarded_in_place_mutation(
         e: &HirExpr,
         x: usize,
         fields: &[super::object_borrow::OwnedField],
         registry: &TypeRegistry,
+        type_value_kinds: &HashMap<String, bool>,
         copies: &HashSet<usize>,
         struct_copies: &HashMap<usize, Vec<Vec<usize>>>,
         allow_snapshot_reads: bool,
         borrow: &BorrowSummary,
     ) -> bool {
-        let is_owned_arr_field = |fe: &HirExpr| -> bool {
-            matches!(
-                &fe.kind,
-                HirExprKind::FieldAccess { receiver, field_index }
-                    if matches!(receiver.kind, HirExprKind::Local(r) if r == x)
-                        && fields.iter().any(|f| f.index == *field_index)
-            )
-        };
         matches!(
             &e.kind,
             HirExprKind::MethodCall { receiver, method, args, .. }
-                if is_owned_arr_field(receiver)
+                if is_owned_array_place(receiver, x, fields)
                     && !borrow.shadows(method)
                     && matches!(
                         method.as_str(),
@@ -5559,6 +6849,7 @@ pub(crate) fn populate_snapshot_transfer_sites(
                             x,
                             fields,
                             registry,
+                            type_value_kinds,
                             copies,
                             struct_copies,
                             allow_snapshot_reads,
@@ -5568,11 +6859,13 @@ pub(crate) fn populate_snapshot_transfer_sites(
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn expr_uses_struct_safely(
         e: &HirExpr,
         x: usize,
         fields: &[super::object_borrow::OwnedField],
         registry: &TypeRegistry,
+        type_value_kinds: &HashMap<String, bool>,
         copies: &HashSet<usize>,
         struct_copies: &HashMap<usize, Vec<Vec<usize>>>,
         allow_snapshot_reads: bool,
@@ -5581,38 +6874,33 @@ pub(crate) fn populate_snapshot_transfer_sites(
         if count_mentions_expr(e, x) == 0 {
             return true;
         }
-        let is_owned_arr_field = |fe: &HirExpr| -> bool {
-            matches!(
-                &fe.kind,
-                HirExprKind::FieldAccess { receiver, field_index }
-                    if matches!(receiver.kind, HirExprKind::Local(r) if r == x)
-                        && fields.iter().any(|f| f.index == *field_index)
-            )
-        };
         if allow_snapshot_reads {
-            if is_owned_arr_field(e) && copies.contains(&(e as *const HirExpr as usize)) {
+            if is_owned_array_place(e, x, fields) && copies.contains(&(e as *const HirExpr as usize)) {
                 return true;
             }
-            if matches!(e.kind, HirExprKind::Local(r) if r == x) {
-                if let Some(paths) = struct_copies.get(&(e as *const HirExpr as usize)) {
-                    if fields.iter().all(|f| paths.iter().any(|p| p.as_slice() == [f.index])) {
-                        return true;
-                    }
+            if let Some(sub) = is_owned_inline_place(e, x, fields) {
+                if struct_copy_covers_fields(e, sub, struct_copies) {
+                    return true;
                 }
+            }
+            if matches!(e.kind, HirExprKind::Local(r) if r == x) && struct_copy_covers_fields(e, fields, struct_copies)
+            {
+                return true;
             }
         }
         match &e.kind {
             HirExprKind::Local(r) if *r == x => false,
-            HirExprKind::FieldAccess { receiver, .. } if matches!(receiver.kind, HirExprKind::Local(r) if r == x) => {
+            HirExprKind::FieldAccess { .. } if is_value_struct_field_chain(e, x, registry, type_value_kinds) => {
                 is_primitive(e.ty)
             }
-            HirExprKind::Index { receiver, index } if is_owned_arr_field(receiver) => {
+            HirExprKind::Index { receiver, index } if is_owned_array_place(receiver, x, fields) => {
                 is_primitive(e.ty)
                     && expr_uses_struct_safely(
                         index,
                         x,
                         fields,
                         registry,
+                        type_value_kinds,
                         copies,
                         struct_copies,
                         allow_snapshot_reads,
@@ -5621,13 +6909,23 @@ pub(crate) fn populate_snapshot_transfer_sites(
             }
             HirExprKind::MethodCall {
                 receiver, method, args, ..
-            } if is_owned_arr_field(receiver)
+            } if is_owned_array_place(receiver, x, fields)
                 && is_primitive(e.ty)
                 && !borrow.shadows(method)
                 && matches!(method.as_str(), "len" | "is_empty") =>
             {
                 args.iter().all(|a| {
-                    expr_uses_struct_safely(a, x, fields, registry, copies, struct_copies, allow_snapshot_reads, borrow)
+                    expr_uses_struct_safely(
+                        a,
+                        x,
+                        fields,
+                        registry,
+                        type_value_kinds,
+                        copies,
+                        struct_copies,
+                        allow_snapshot_reads,
+                        borrow,
+                    )
                 })
             }
             HirExprKind::Lambda { .. }
@@ -5640,17 +6938,29 @@ pub(crate) fn populate_snapshot_transfer_sites(
                 let mut children = Vec::new();
                 expr_children(e, &mut children);
                 children.into_iter().all(|c| {
-                    expr_uses_struct_safely(c, x, fields, registry, copies, struct_copies, allow_snapshot_reads, borrow)
+                    expr_uses_struct_safely(
+                        c,
+                        x,
+                        fields,
+                        registry,
+                        type_value_kinds,
+                        copies,
+                        struct_copies,
+                        allow_snapshot_reads,
+                        borrow,
+                    )
                 })
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stmt_uses_nx_safely(
         stmt: &HirStmt,
         nx: usize,
         fields: &[super::object_borrow::OwnedField],
         registry: &TypeRegistry,
+        type_value_kinds: &HashMap<String, bool>,
         copies: &HashSet<usize>,
         struct_copies: &HashMap<usize, Vec<Vec<usize>>>,
         borrow: &BorrowSummary,
@@ -5661,25 +6971,49 @@ pub(crate) fn populate_snapshot_transfer_sites(
         match stmt {
             HirStmt::Assign { target, value } => {
                 let target_ok = match &target.kind {
-                    HirExprKind::FieldAccess { receiver, .. }
-                        if matches!(receiver.kind, HirExprKind::Local(r) if r == nx) =>
+                    HirExprKind::FieldAccess { .. }
+                        if is_value_struct_field_chain(target, nx, registry, type_value_kinds) =>
                     {
                         is_primitive(target.ty)
                     }
-                    HirExprKind::Index { receiver, index }
-                        if matches!(
-                            &receiver.kind,
-                            HirExprKind::FieldAccess { receiver: inner, field_index }
-                                if matches!(inner.kind, HirExprKind::Local(r) if r == nx)
-                                    && fields.iter().any(|f| f.index == *field_index)
-                        ) =>
-                    {
+                    HirExprKind::Index { receiver, index } if is_owned_array_place(receiver, nx, fields) => {
                         is_primitive(target.ty)
-                            && expr_uses_struct_safely(index, nx, fields, registry, copies, struct_copies, false, borrow)
+                            && expr_uses_struct_safely(
+                                index,
+                                nx,
+                                fields,
+                                registry,
+                                type_value_kinds,
+                                copies,
+                                struct_copies,
+                                false,
+                                borrow,
+                            )
                     }
-                    _ => expr_uses_struct_safely(target, nx, fields, registry, copies, struct_copies, false, borrow),
+                    _ => expr_uses_struct_safely(
+                        target,
+                        nx,
+                        fields,
+                        registry,
+                        type_value_kinds,
+                        copies,
+                        struct_copies,
+                        false,
+                        borrow,
+                    ),
                 };
-                target_ok && expr_uses_struct_safely(value, nx, fields, registry, copies, struct_copies, false, borrow)
+                target_ok
+                    && expr_uses_struct_safely(
+                        value,
+                        nx,
+                        fields,
+                        registry,
+                        type_value_kinds,
+                        copies,
+                        struct_copies,
+                        false,
+                        borrow,
+                    )
             }
             HirStmt::If {
                 condition,
@@ -5687,49 +7021,156 @@ pub(crate) fn populate_snapshot_transfer_sites(
                 else_block,
                 ..
             } => {
-                expr_uses_struct_safely(condition, nx, fields, registry, copies, struct_copies, false, borrow)
-                    && then_block
-                        .iter()
-                        .all(|s| stmt_uses_nx_safely(s, nx, fields, registry, copies, struct_copies, borrow))
-                    && else_block.as_deref().map_or(true, |eb| {
-                        eb.iter()
-                            .all(|s| stmt_uses_nx_safely(s, nx, fields, registry, copies, struct_copies, borrow))
+                expr_uses_struct_safely(
+                    condition,
+                    nx,
+                    fields,
+                    registry,
+                    type_value_kinds,
+                    copies,
+                    struct_copies,
+                    false,
+                    borrow,
+                ) && then_block.iter().all(|s| {
+                    stmt_uses_nx_safely(
+                        s,
+                        nx,
+                        fields,
+                        registry,
+                        type_value_kinds,
+                        copies,
+                        struct_copies,
+                        borrow,
+                    )
+                }) && else_block.as_deref().map_or(true, |eb| {
+                    eb.iter().all(|s| {
+                        stmt_uses_nx_safely(
+                            s,
+                            nx,
+                            fields,
+                            registry,
+                            type_value_kinds,
+                            copies,
+                            struct_copies,
+                            borrow,
+                        )
                     })
+                })
             }
             HirStmt::While { condition, body, .. } => {
-                expr_uses_struct_safely(condition, nx, fields, registry, copies, struct_copies, false, borrow)
-                    && body
-                        .iter()
-                        .all(|s| stmt_uses_nx_safely(s, nx, fields, registry, copies, struct_copies, borrow))
+                expr_uses_struct_safely(
+                    condition,
+                    nx,
+                    fields,
+                    registry,
+                    type_value_kinds,
+                    copies,
+                    struct_copies,
+                    false,
+                    borrow,
+                ) && body.iter().all(|s| {
+                    stmt_uses_nx_safely(
+                        s,
+                        nx,
+                        fields,
+                        registry,
+                        type_value_kinds,
+                        copies,
+                        struct_copies,
+                        borrow,
+                    )
+                })
             }
-            HirStmt::Loop { body, .. } => body
-                .iter()
-                .all(|s| stmt_uses_nx_safely(s, nx, fields, registry, copies, struct_copies, borrow)),
+            HirStmt::Loop { body, .. } => body.iter().all(|s| {
+                stmt_uses_nx_safely(
+                    s,
+                    nx,
+                    fields,
+                    registry,
+                    type_value_kinds,
+                    copies,
+                    struct_copies,
+                    borrow,
+                )
+            }),
             HirStmt::For { iterable, body, .. } => {
-                expr_uses_struct_safely(iterable, nx, fields, registry, copies, struct_copies, false, borrow)
-                    && body
-                        .iter()
-                        .all(|s| stmt_uses_nx_safely(s, nx, fields, registry, copies, struct_copies, borrow))
+                expr_uses_struct_safely(
+                    iterable,
+                    nx,
+                    fields,
+                    registry,
+                    type_value_kinds,
+                    copies,
+                    struct_copies,
+                    false,
+                    borrow,
+                ) && body.iter().all(|s| {
+                    stmt_uses_nx_safely(
+                        s,
+                        nx,
+                        fields,
+                        registry,
+                        type_value_kinds,
+                        copies,
+                        struct_copies,
+                        borrow,
+                    )
+                })
             }
             HirStmt::Expr(e) => {
-                expr_is_discarded_in_place_mutation(e, nx, fields, registry, copies, struct_copies, false, borrow)
-                    || expr_uses_struct_safely(e, nx, fields, registry, copies, struct_copies, false, borrow)
+                expr_is_discarded_in_place_mutation(
+                    e,
+                    nx,
+                    fields,
+                    registry,
+                    type_value_kinds,
+                    copies,
+                    struct_copies,
+                    false,
+                    borrow,
+                ) || expr_uses_struct_safely(
+                    e,
+                    nx,
+                    fields,
+                    registry,
+                    type_value_kinds,
+                    copies,
+                    struct_copies,
+                    false,
+                    borrow,
+                )
             }
-            HirStmt::Return(Some(e)) => {
-                expr_uses_struct_safely(e, nx, fields, registry, copies, struct_copies, false, borrow)
-            }
+            HirStmt::Return(Some(e)) => expr_uses_struct_safely(
+                e,
+                nx,
+                fields,
+                registry,
+                type_value_kinds,
+                copies,
+                struct_copies,
+                false,
+                borrow,
+            ),
             HirStmt::Let {
                 local_index,
                 value: Some(v),
                 ..
-            } if *local_index != nx => {
-                expr_uses_struct_safely(v, nx, fields, registry, copies, struct_copies, false, borrow)
-            }
+            } if *local_index != nx => expr_uses_struct_safely(
+                v,
+                nx,
+                fields,
+                registry,
+                type_value_kinds,
+                copies,
+                struct_copies,
+                false,
+                borrow,
+            ),
             _ => false,
         }
     }
 
-    // Step 1: discover candidate transfer sources `nx -> (acc, fields, ty, init_kind)`.
+    // Step 1: discover candidate value-struct transfer sources `nx -> (acc, fields, ty, init_kind)`.
     let mut cand_sources: HashMap<usize, (usize, Vec<super::object_borrow::OwnedField>, TypeId, TransferInitKind)> =
         HashMap::new();
     let mut holder_to_sources: HashMap<usize, Vec<usize>> = HashMap::new();
@@ -5742,6 +7183,7 @@ pub(crate) fn populate_snapshot_transfer_sites(
         total_mentions: &HashMap<usize, usize>,
         sites: &ArrayMoveSites,
         registry: &TypeRegistry,
+        type_value_kinds: &HashMap<String, bool>,
         copies: &HashSet<usize>,
         struct_copies: &HashMap<usize, Vec<Vec<usize>>>,
         borrow: &BorrowSummary,
@@ -5788,7 +7230,16 @@ pub(crate) fn populate_snapshot_transfer_sites(
                                         .iter()
                                         .all(|s| count_mentions_stmt(s, nx) == 0);
                                     let safe_before_transfer = stmts[i + 1..t_idx].iter().all(|s| {
-                                        stmt_uses_nx_safely(s, nx, &fields, registry, copies, struct_copies, borrow)
+                                        stmt_uses_nx_safely(
+                                            s,
+                                            nx,
+                                            &fields,
+                                            registry,
+                                            type_value_kinds,
+                                            copies,
+                                            struct_copies,
+                                            borrow,
+                                        )
                                     });
                                     if dead_after_transfer && safe_before_transfer {
                                         cand_sources.insert(nx, (acc, fields, ty, init_kind));
@@ -5809,6 +7260,7 @@ pub(crate) fn populate_snapshot_transfer_sites(
                     total_mentions,
                     sites,
                     registry,
+                    type_value_kinds,
                     copies,
                     struct_copies,
                     borrow,
@@ -5828,6 +7280,7 @@ pub(crate) fn populate_snapshot_transfer_sites(
         &total_mentions,
         sites,
         registry,
+        type_value_kinds,
         copies,
         struct_copies,
         borrow,
@@ -5837,13 +7290,9 @@ pub(crate) fn populate_snapshot_transfer_sites(
         &mut holder_to_sources,
     );
 
-    if holder_to_sources.is_empty() {
-        return;
-    }
-
-    // Step 2: verify each candidate holder `acc` is uniquely owned across the
-    // entire function and only initialized/overwritten by fresh literals or
-    // its admitted transfer sources.
+    // Step 2a: verify each candidate value-struct holder `acc` is uniquely owned
+    // across the entire function and only initialized/overwritten by fresh
+    // literals, fresh calls, whole-struct copies, or its admitted transfer sources.
     for (acc, sources) in holder_to_sources {
         let ty = local_ty(acc);
         if acc < nparams
@@ -5859,7 +7308,7 @@ pub(crate) fn populate_snapshot_transfer_sites(
             continue;
         };
         let source_set: HashSet<usize> = sources.iter().copied().collect();
-        let mut saw_let = false;
+        let mut holder_init: Option<TransferInitKind> = None;
         let mut acc_returned = false;
         #[allow(clippy::too_many_arguments)]
         fn validate_holder_stmts(
@@ -5870,11 +7319,14 @@ pub(crate) fn populate_snapshot_transfer_sites(
             fields: &[super::object_borrow::OwnedField],
             source_set: &HashSet<usize>,
             registry: &TypeRegistry,
+            type_value_kinds: &HashMap<String, bool>,
             copies: &HashSet<usize>,
             struct_copies: &HashMap<usize, Vec<Vec<usize>>>,
+            hir_functions: &HashMap<String, HirFunction>,
+            private_dup_overloads: &HashMap<String, Vec<(Vec<TypeId>, String)>>,
             borrow: &BorrowSummary,
-            fresh_array_arg_ok: &dyn Fn(&HirExpr, TypeId) -> bool,
-            saw_let: &mut bool,
+            classify_source_init: &dyn Fn(&HirExpr, TypeId, &[super::object_borrow::OwnedField]) -> Option<TransferInitKind>,
+            holder_init: &mut Option<TransferInitKind>,
             acc_returned: &mut bool,
         ) -> bool {
             let last = stmts.len().saturating_sub(1);
@@ -5889,49 +7341,54 @@ pub(crate) fn populate_snapshot_transfer_sites(
                         value: Some(init),
                         ..
                     } if *local_index == acc => {
-                        let HirExprKind::StructInit {
-                            ty: lit_ty,
-                            fields: lit_fields,
-                        } = &init.kind
-                        else {
-                            return false;
-                        };
-                        if *lit_ty != ty
-                            || count_mentions_expr(init, acc) > 0
-                            || !fields
-                                .iter()
-                                .all(|f| lit_fields.get(f.index).is_some_and(|fe| fresh_array_arg_ok(fe, f.ty)))
-                        {
+                        if count_mentions_expr(init, acc) > 0 {
                             return false;
                         }
-                        *saw_let = true;
+                        let Some(kind) = classify_source_init(init, ty, fields) else {
+                            return false;
+                        };
+                        *holder_init = Some(kind);
                     }
                     HirStmt::Let {
                         local_index,
                         value: Some(v),
                         ..
                     } if *local_index != acc => {
-                        if !expr_uses_struct_safely(v, acc, fields, registry, copies, struct_copies, true, borrow) {
+                        if !expr_uses_struct_safely(
+                            v,
+                            acc,
+                            fields,
+                            registry,
+                            type_value_kinds,
+                            copies,
+                            struct_copies,
+                            true,
+                            borrow,
+                        ) {
                             return false;
                         }
                     }
                     HirStmt::Assign { target, value } => match &target.kind {
                         HirExprKind::Local(dst) if *dst == acc => match &value.kind {
-                            HirExprKind::Local(src) if source_set.contains(src) => {}
-                            HirExprKind::StructInit {
-                                ty: lit_ty,
-                                fields: lit_fields,
-                            } if *lit_ty == ty => {
-                                if !fields.iter().all(|f| {
-                                    lit_fields.get(f.index).is_some_and(|fe| fresh_array_arg_ok(fe, f.ty))
-                                }) {
-                                    return false;
-                                }
-                                if !expr_uses_struct_safely(
+                            HirExprKind::Local(src) if source_set.contains(src) || *src == acc => {}
+                            HirExprKind::StructInit { .. } => {
+                                if !struct_init_fields_fresh(
+                                    value,
+                                    ty,
+                                    fields,
+                                    registry,
+                                    copies,
+                                    struct_copies,
+                                    hir_functions,
+                                    private_dup_overloads,
+                                    borrow,
+                                    0,
+                                ) || !expr_uses_struct_safely(
                                     value,
                                     acc,
                                     fields,
                                     registry,
+                                    type_value_kinds,
                                     copies,
                                     struct_copies,
                                     true,
@@ -5942,8 +7399,8 @@ pub(crate) fn populate_snapshot_transfer_sites(
                             }
                             _ => return false,
                         },
-                        HirExprKind::FieldAccess { receiver, .. }
-                            if matches!(receiver.kind, HirExprKind::Local(r) if r == acc) =>
+                        HirExprKind::FieldAccess { .. }
+                            if is_value_struct_field_chain(target, acc, registry, type_value_kinds) =>
                         {
                             if !is_primitive(target.ty)
                                 || !expr_uses_struct_safely(
@@ -5951,6 +7408,7 @@ pub(crate) fn populate_snapshot_transfer_sites(
                                     acc,
                                     fields,
                                     registry,
+                                    type_value_kinds,
                                     copies,
                                     struct_copies,
                                     true,
@@ -5960,20 +7418,14 @@ pub(crate) fn populate_snapshot_transfer_sites(
                                 return false;
                             }
                         }
-                        HirExprKind::Index { receiver, index }
-                            if matches!(
-                                &receiver.kind,
-                                HirExprKind::FieldAccess { receiver: inner, field_index }
-                                    if matches!(inner.kind, HirExprKind::Local(r) if r == acc)
-                                        && fields.iter().any(|f| f.index == *field_index)
-                            ) =>
-                        {
+                        HirExprKind::Index { receiver, index } if is_owned_array_place(receiver, acc, fields) => {
                             if !is_primitive(target.ty)
                                 || !expr_uses_struct_safely(
                                     index,
                                     acc,
                                     fields,
                                     registry,
+                                    type_value_kinds,
                                     copies,
                                     struct_copies,
                                     true,
@@ -5984,6 +7436,7 @@ pub(crate) fn populate_snapshot_transfer_sites(
                                     acc,
                                     fields,
                                     registry,
+                                    type_value_kinds,
                                     copies,
                                     struct_copies,
                                     true,
@@ -5999,6 +7452,7 @@ pub(crate) fn populate_snapshot_transfer_sites(
                                 acc,
                                 fields,
                                 registry,
+                                type_value_kinds,
                                 copies,
                                 struct_copies,
                                 true,
@@ -6008,6 +7462,7 @@ pub(crate) fn populate_snapshot_transfer_sites(
                                 acc,
                                 fields,
                                 registry,
+                                type_value_kinds,
                                 copies,
                                 struct_copies,
                                 true,
@@ -6025,6 +7480,7 @@ pub(crate) fn populate_snapshot_transfer_sites(
                             acc,
                             fields,
                             registry,
+                            type_value_kinds,
                             copies,
                             struct_copies,
                             true,
@@ -6042,18 +7498,20 @@ pub(crate) fn populate_snapshot_transfer_sites(
                                 acc,
                                 fields,
                                 registry,
+                                type_value_kinds,
                                 copies,
                                 struct_copies,
                                 true,
                                 borrow,
                             )
                         {
-                            // Non-tail discarded in-place array mutation on `acc.items`.
+                            // Non-tail discarded in-place array mutation on `acc`'s owned array field.
                         } else if !expr_uses_struct_safely(
                             e,
                             acc,
                             fields,
                             registry,
+                            type_value_kinds,
                             copies,
                             struct_copies,
                             true,
@@ -6073,6 +7531,7 @@ pub(crate) fn populate_snapshot_transfer_sites(
                             acc,
                             fields,
                             registry,
+                            type_value_kinds,
                             copies,
                             struct_copies,
                             true,
@@ -6085,11 +7544,14 @@ pub(crate) fn populate_snapshot_transfer_sites(
                             fields,
                             source_set,
                             registry,
+                            type_value_kinds,
                             copies,
                             struct_copies,
+                            hir_functions,
+                            private_dup_overloads,
                             borrow,
-                            fresh_array_arg_ok,
-                            saw_let,
+                            classify_source_init,
+                            holder_init,
                             acc_returned,
                         ) {
                             return false;
@@ -6103,11 +7565,14 @@ pub(crate) fn populate_snapshot_transfer_sites(
                                 fields,
                                 source_set,
                                 registry,
+                                type_value_kinds,
                                 copies,
                                 struct_copies,
+                                hir_functions,
+                                private_dup_overloads,
                                 borrow,
-                                fresh_array_arg_ok,
-                                saw_let,
+                                classify_source_init,
+                                holder_init,
                                 acc_returned,
                             ) {
                                 return false;
@@ -6120,6 +7585,7 @@ pub(crate) fn populate_snapshot_transfer_sites(
                             acc,
                             fields,
                             registry,
+                            type_value_kinds,
                             copies,
                             struct_copies,
                             true,
@@ -6132,11 +7598,14 @@ pub(crate) fn populate_snapshot_transfer_sites(
                             fields,
                             source_set,
                             registry,
+                            type_value_kinds,
                             copies,
                             struct_copies,
+                            hir_functions,
+                            private_dup_overloads,
                             borrow,
-                            fresh_array_arg_ok,
-                            saw_let,
+                            classify_source_init,
+                            holder_init,
                             acc_returned,
                         ) {
                             return false;
@@ -6151,11 +7620,14 @@ pub(crate) fn populate_snapshot_transfer_sites(
                             fields,
                             source_set,
                             registry,
+                            type_value_kinds,
                             copies,
                             struct_copies,
+                            hir_functions,
+                            private_dup_overloads,
                             borrow,
-                            fresh_array_arg_ok,
-                            saw_let,
+                            classify_source_init,
+                            holder_init,
                             acc_returned,
                         ) {
                             return false;
@@ -6167,6 +7639,7 @@ pub(crate) fn populate_snapshot_transfer_sites(
                             acc,
                             fields,
                             registry,
+                            type_value_kinds,
                             copies,
                             struct_copies,
                             true,
@@ -6179,11 +7652,14 @@ pub(crate) fn populate_snapshot_transfer_sites(
                             fields,
                             source_set,
                             registry,
+                            type_value_kinds,
                             copies,
                             struct_copies,
+                            hir_functions,
+                            private_dup_overloads,
                             borrow,
-                            fresh_array_arg_ok,
-                            saw_let,
+                            classify_source_init,
+                            holder_init,
                             acc_returned,
                         ) {
                             return false;
@@ -6203,17 +7679,22 @@ pub(crate) fn populate_snapshot_transfer_sites(
             &fields,
             &source_set,
             registry,
+            type_value_kinds,
             copies,
             struct_copies,
+            hir_functions,
+            private_dup_overloads,
             borrow,
-            &fresh_array_arg_ok,
-            &mut saw_let,
+            &classify_source_init,
+            &mut holder_init,
             &mut acc_returned,
-        ) || !saw_let
-        {
+        ) {
             continue;
         }
-        sites.transfer_holders.insert(acc, (fields.clone(), ty));
+        let Some(init_kind) = holder_init else {
+            continue;
+        };
+        sites.transfer_holders.insert(acc, (fields.clone(), ty, init_kind));
         if !acc_returned {
             sites.transfer_holder_final_drop.insert(acc, (fields.clone(), ty));
         }
@@ -6224,22 +7705,161 @@ pub(crate) fn populate_snapshot_transfer_sites(
         }
     }
 
-    if sites.transfer_sources.is_empty() {
+    // Step 2b: discover and validate plain scalar-element array transfers
+    // (`var buf: [i64] = []; while ...: var a = buf; a.push(j); ...; buf = a`)
+    // where `var a = buf` kept its `rt_array_copy` (not elided in `let_locals`).
+    let mut array_cand_sources: HashMap<usize, (usize, TypeId)> = HashMap::new();
+    let mut array_holder_to_sources: HashMap<usize, Vec<usize>> = HashMap::new();
+    #[allow(clippy::too_many_arguments)]
+    fn find_array_transfer_sources(
+        stmts: &[HirStmt],
+        nparams: usize,
+        local_ty: &dyn Fn(usize) -> TypeId,
+        let_counts: &HashMap<usize, usize>,
+        total_mentions: &HashMap<usize, usize>,
+        sites: &ArrayMoveSites,
+        registry: &TypeRegistry,
+        copies: &HashSet<usize>,
+        borrow: &BorrowSummary,
+        cand_sources: &mut HashMap<usize, (usize, TypeId)>,
+        holder_to_sources: &mut HashMap<usize, Vec<usize>>,
+    ) {
+        for (i, stmt) in stmts.iter().enumerate() {
+            if let HirStmt::Let {
+                local_index: a,
+                value: Some(init),
+                ..
+            } = stmt
+            {
+                let a = *a;
+                let ty = local_ty(a);
+                let init_fresh = array_fresh_expr_ok(init, ty, registry, borrow) || is_place(&init.kind);
+                if a >= nparams
+                    && let_counts.get(&a) == Some(&1)
+                    && is_scalar_array_ty(registry, ty)
+                    && !sites.captured_locals.contains(&a)
+                    && !sites.block_release_locals.contains(&a)
+                    && !sites.let_locals.contains(&a)
+                    && init_fresh
+                {
+                    let later: usize = stmts[i + 1..].iter().map(|s| count_mentions_stmt(s, a)).sum();
+                    if total_mentions.get(&a) == Some(&(later + 1)) {
+                        let mut transfer_pos: Option<(usize, usize)> = None;
+                        for (k, s) in stmts[i + 1..].iter().enumerate() {
+                            if let HirStmt::Assign { target, value } = s {
+                                if let (HirExprKind::Local(buf), HirExprKind::Local(v)) = (&target.kind, &value.kind) {
+                                    if *v == a && *buf >= nparams && *buf != a && local_ty(*buf) == ty {
+                                        transfer_pos = Some((i + 1 + k, *buf));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some((t_idx, buf)) = transfer_pos {
+                            let dead_after_transfer =
+                                stmts[t_idx + 1..].iter().all(|s| count_mentions_stmt(s, a) == 0);
+                            let safe_before_transfer = stmts[i + 1..t_idx]
+                                .iter()
+                                .all(|s| stmt_uses_array_safely(s, a, copies, false, borrow));
+                            if dead_after_transfer && safe_before_transfer {
+                                cand_sources.insert(a, (buf, ty));
+                                holder_to_sources.entry(buf).or_default().push(a);
+                            }
+                        }
+                    }
+                }
+            }
+            for child in child_stmt_lists(stmt) {
+                find_array_transfer_sources(
+                    child,
+                    nparams,
+                    local_ty,
+                    let_counts,
+                    total_mentions,
+                    sites,
+                    registry,
+                    copies,
+                    borrow,
+                    cand_sources,
+                    holder_to_sources,
+                );
+            }
+        }
+    }
+    find_array_transfer_sources(
+        &func.body,
+        nparams,
+        &local_ty,
+        &let_counts,
+        &total_mentions,
+        sites,
+        registry,
+        copies,
+        borrow,
+        &mut array_cand_sources,
+        &mut array_holder_to_sources,
+    );
+
+    for (buf, sources) in array_holder_to_sources {
+        let ty = local_ty(buf);
+        if buf < nparams
+            || let_counts.get(&buf) != Some(&1)
+            || !is_scalar_array_ty(registry, ty)
+            || sites.captured_locals.contains(&buf)
+            || sites.block_release_locals.contains(&buf)
+            || sites.let_locals.contains(&buf)
+        {
+            continue;
+        }
+        let source_set: HashSet<usize> = sources.iter().copied().collect();
+        let mut saw_let = false;
+        let mut buf_returned = false;
+        if !validate_array_holder_stmts(
+            &func.body,
+            true,
+            buf,
+            ty,
+            &source_set,
+            &sites.let_locals,
+            registry,
+            copies,
+            borrow,
+            &mut saw_let,
+            &mut buf_returned,
+        ) || !saw_let
+        {
+            continue;
+        }
+        sites.array_transfer_holders.insert(buf, ty);
+        if !buf_returned {
+            sites.array_transfer_holder_final_drop.insert(buf, ty);
+        }
+        for a in sources {
+            if let Some(entry) = array_cand_sources.remove(&a) {
+                sites.array_transfer_sources.insert(a, entry);
+            }
+        }
+    }
+
+    if sites.transfer_sources.is_empty() && sites.array_transfer_sources.is_empty() {
         return;
     }
 
     // Step 3: record early exits (`break`/`continue`/`return`) that leave the
-    // declaring list of an active `transfer_sources` local (or non-returned
-    // `transfer_holder_final_drop` local on `return` / loop exit).
+    // declaring list of an active `transfer_sources` / `array_transfer_sources`
+    // local (or non-returned `*_holder_final_drop` local on `return` / loop exit).
     struct TransferExitWalk<'a> {
         sites: &'a mut ArrayMoveSites,
         // `(local_index, loop_depth, fields, ty)`
         active: Vec<(usize, usize, Vec<super::object_borrow::OwnedField>, TypeId)>,
+        // `(local_index, loop_depth, ty)`
+        active_arrays: Vec<(usize, usize, TypeId)>,
         loop_depth: usize,
     }
     impl TransferExitWalk<'_> {
         fn walk(&mut self, stmts: &[HirStmt]) {
             let mark = self.active.len();
+            let array_mark = self.active_arrays.len();
             for stmt in stmts {
                 match stmt {
                     HirStmt::Let {
@@ -6259,12 +7879,20 @@ pub(crate) fn populate_snapshot_transfer_sites(
                             {
                                 self.active.push((*local_index, self.loop_depth, fields, ty));
                             }
+                            if let Some((_, ty)) = self.sites.array_transfer_sources.get(local_index).copied() {
+                                self.active_arrays.push((*local_index, self.loop_depth, ty));
+                            } else if let Some(ty) =
+                                self.sites.array_transfer_holder_final_drop.get(local_index).copied()
+                            {
+                                self.active_arrays.push((*local_index, self.loop_depth, ty));
+                            }
                         }
                     }
                     HirStmt::Return(expr) => {
                         if let Some(e) = expr {
                             self.walk_expr(e);
                         }
+                        let key = stmt as *const HirStmt as usize;
                         let leaving: Vec<_> = self
                             .active
                             .iter()
@@ -6272,13 +7900,16 @@ pub(crate) fn populate_snapshot_transfer_sites(
                             .map(|(l, _, f, t)| (*l, f.clone(), *t))
                             .collect();
                         if !leaving.is_empty() {
-                            self.sites
-                                .transfer_exit_locals
-                                .insert(stmt as *const HirStmt as usize, leaving);
+                            self.sites.transfer_exit_locals.insert(key, leaving);
+                        }
+                        let leaving_arrays: Vec<_> = self.active_arrays.iter().rev().map(|(l, _, t)| (*l, *t)).collect();
+                        if !leaving_arrays.is_empty() {
+                            self.sites.array_transfer_exit_locals.insert(key, leaving_arrays);
                         }
                     }
                     HirStmt::Break | HirStmt::Continue => {
                         let depth = self.loop_depth;
+                        let key = stmt as *const HirStmt as usize;
                         let leaving: Vec<_> = self
                             .active
                             .iter()
@@ -6287,9 +7918,17 @@ pub(crate) fn populate_snapshot_transfer_sites(
                             .map(|(l, _, f, t)| (*l, f.clone(), *t))
                             .collect();
                         if !leaving.is_empty() {
-                            self.sites
-                                .transfer_exit_locals
-                                .insert(stmt as *const HirStmt as usize, leaving);
+                            self.sites.transfer_exit_locals.insert(key, leaving);
+                        }
+                        let leaving_arrays: Vec<_> = self
+                            .active_arrays
+                            .iter()
+                            .rev()
+                            .filter(|(_, d, _)| *d == depth)
+                            .map(|(l, _, t)| (*l, *t))
+                            .collect();
+                        if !leaving_arrays.is_empty() {
+                            self.sites.array_transfer_exit_locals.insert(key, leaving_arrays);
                         }
                     }
                     HirStmt::If {
@@ -6335,6 +7974,7 @@ pub(crate) fn populate_snapshot_transfer_sites(
                 }
             }
             self.active.truncate(mark);
+            self.active_arrays.truncate(array_mark);
         }
 
         fn walk_expr(&mut self, expr: &HirExpr) {
@@ -6359,6 +7999,7 @@ pub(crate) fn populate_snapshot_transfer_sites(
     let mut walk = TransferExitWalk {
         sites,
         active: Vec::new(),
+        active_arrays: Vec::new(),
         loop_depth: 0,
     };
     walk.walk(&func.body);
@@ -9653,7 +11294,7 @@ fn expr_param_escapes(e: &HirExpr, p: usize, ex: &EscapeExempt) -> bool {
 /// rebinding also keeps the copy.
 /// Bug: doc/08_tracking/bug/for_loop_struct_copy_per_iteration_alloc_2026-11-05.md
 pub(super) fn local_never_mutated_or_escaping(body: &[HirStmt], p: usize, ex: &EscapeExempt) -> bool {
-    if stmts_have_defer(body) || local_escapes_except(body, p, ex) {
+    if super::returned_struct_free::has_defer(body) || local_escapes_except(body, p, ex) {
         return false;
     }
     !stmts_assign_local(body, p)

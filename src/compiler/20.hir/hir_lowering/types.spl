@@ -377,6 +377,9 @@ class HirLowering:
     # call that names arguments is put into parameter order in HIR
     # (nested_fn_named_call_v1), since neither lane sees names of a local.
     nested_fn_param_names: {i64: [text]}
+    # Parameters of each `val` lambda or nested `fn` that declares a default, by
+    # the symbol of its binding (fill_closure_defaults_v1).
+    closure_default_params: {i64: [LambdaParam]}
     # Locals bound to a placeholder callback (`val f = _1 + 1`): not a value
     # for a place whose type is not a function (is_placeholder_callback).
     placeholder_callback_symbols: {i64: bool}
@@ -415,6 +418,8 @@ class HirLowering:
     # by a constructor call settles to the record type only for these; a
     # generic or imported record stays Infer so MIR fails closed.
     nongeneric_record_owners: {i64: bool}
+    # Untyped module values whose type comes from a cast, a suffix or `not`.
+    cast_typed_consts: {i64: bool}
     # Private records synthesized by this module's collection projections.
     projection_records: Dict<text, HirStruct>
     # Non-owning imported struct rows (HirModule.imported_layouts): identity
@@ -936,6 +941,9 @@ class HirLowering:
     # What an unannotated local holds when its symbol has no type (`[1]`,
     # `P(x: 1)`): only the captured-write check reads it, codegen does not.
     written_value_types: Dict<i64, HirType> = {}
+    # What an unannotated local bound to arithmetic or to a tuple holds: only
+    # the kernel-launch check reads it (computed_value_type).
+    computed_local_types: Dict<i64, HirType> = {}
     # Declared non-receiver parameter types for methods of generic impl blocks
     # (kept HIR-only so MIR generic-template symbol types stay unchanged).
     generic_impl_method_params_v1: Dict<i64, [HirType]> = {}
@@ -1100,12 +1108,14 @@ fn hirlowering_new_with_diagnostics(errors: [LoweringError], diagnostic_messages
         class_method_return_types_by_name: empty_class_method_return_types,
         local_tuple_types: empty_local_tuple_types,
         nested_fn_param_names: {},
+        closure_default_params: {},
         placeholder_callback_symbols: {},
         lambda_value_symbols: {},
         enum_variant_names: empty_enum_variant_names,
         enum_unit_pattern_names: empty_enum_unit_pattern_names,
         generic_enum_constructor_owners: {},
         nongeneric_record_owners: {},
+        cast_typed_consts: {},
         imported_layouts: {},
         imported_required_init: {},
         field_handle_capabilities: {},
@@ -2257,6 +2267,8 @@ impl HirLowering:
                 HirType(kind: self.lower_named_kind(elem_name, [], lt.span), span: lt.span)
             else:
                 self.lower_type(elem)
+            # A declared array length is not used until values entering the slot
+            # are length-checked: `[T; n]` and `[T]` are one type from here on.
             kind = HirTypeKind.Array(lowered_elem, None)
         elif kind_disc_v == d_func:
             var fparams: [Type] = []

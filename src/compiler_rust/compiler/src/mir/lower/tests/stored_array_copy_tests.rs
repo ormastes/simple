@@ -1859,19 +1859,39 @@ fn exit_before_overwrite_keeps_base_cost() {
     let whole_dead = lp("var nx = acc", "nx.items.push(j)", "return 0", "acc = nx");
     assert_eq!(copies_in(&whole_dead, "f"), 0, "{whole_dead}");
 
-    // Non-hoisted exits where `acc` is still live/read after the exit MUST copy
-    // so value semantics win (interpreter == JIT).
+    // `j = j + 1` before a pure exit: the exit is tested before the holder is
+    // made, so it sees the old `acc` without a copy (values are checked by
+    // `exit_after_a_scalar_step_sees_the_old_value_without_a_copy`).
     for exit in ["break", "continue", "return acc.items.len() + buf.len()"] {
         let pack = lp("var nx = pack(acc.items, j)", "nx.items.push(j)", exit, "acc = nx");
-        assert!(copies_in(&pack, "f") >= 1, "{pack}");
+        assert_eq!(copies_in(&pack, "f"), 0, "{pack}");
         let whole = lp("var nx = acc", "nx.items.push(j)", exit, "acc = nx");
-        assert!(copies_in(&whole, "f") >= 1, "{whole}");
+        assert_eq!(copies_in(&whole, "f"), 0, "{whole}");
     }
     for exit in ["break", "continue", "return 0", "return acc.items.len() + buf.len()"] {
         let array = lp("var a = buf", "a.push(j)", exit, "buf = a");
-        assert!(copies_in(&array, "f") >= 1, "{array}");
+        assert_eq!(copies_in(&array, "f"), 0, "{array}");
+        // The same as `pack`, written as a literal.
         let slot = lp("var nx = Acc(items: acc.items, n: j)", "nx.items.push(j)", exit, "acc = nx");
-        assert!(copies_in(&slot, "f") >= 1, "{slot}");
+        assert_eq!(copies_in(&slot, "f"), 0, "{slot}");
+    }
+
+    // The exit stays where it is, and the copy with it, when the step before it
+    // calls, stores or can stop the program, or the test concerns `nx`.
+    for exit in ["break", "continue", "return acc.items.len()"] {
+        for (step, test) in [
+            ("j = next_j(j)", "j == 2"),
+            ("j = j + 1\n        log[j] = 7", "j == 2"),
+            ("j = j + d / d", "j == 2"),
+            ("j = j + log[j]", "j == 2"),
+            ("j = j + 1", "nx.items.len() == 2"),
+            ("j = j + 1", "grows(nx)"),
+        ] {
+            let kept = format!(
+                "{ACC}fn next_j(j: i64) -> i64:\n    j + 1\n\nfn grows(mut a: Acc) -> bool:\n    a.items.push(1)\n    a.items.len() >= 4\n\nfn f(n: i64, d: i64) -> i64:\n    var acc = Acc(items: [], n: 0)\n    var log = [1, 1, 1, 1, 1, 1, 1, 1]\n    var j = 0\n    while j < n:\n        var nx = pack(acc.items, j)\n        nx.items.push(j)\n        {step}\n        if {test}:\n            {exit}\n        acc = nx\n    acc.items.len() + log[2]\n"
+            );
+            assert!(copies_in(&kept, "f") >= 1, "{kept}");
+        }
     }
 
     // Hoisted pure non-`nx` exit directly after `nx.items.push(j)` stays 0-copy.

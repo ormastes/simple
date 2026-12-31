@@ -1024,6 +1024,7 @@ impl Lowerer {
                 let ret_ty = self.resolve_type_opt(&e.return_type)?;
                 self.globals.insert(e.name.clone(), ret_ty);
                 let owner = Self::flatten_owner_of(e.attributes.iter().map(|a| a.name.as_str()));
+                let has_owner = owner.is_some();
                 self.flatten_extern_owner_returns
                     .entry(e.name.clone())
                     .or_default()
@@ -1045,6 +1046,25 @@ impl Lowerer {
                     .iter()
                     .map(|p| self.resolve_type_opt(&p.ty))
                     .collect::<Result<Vec<_>, _>>()?;
+                // Preserve the extern's function value type (`fn(params) -> ret`)
+                // so `val f = some_extern; f(x)` types `f` as a function instead
+                // of falling back to `self.globals` (which stores `ret_ty`).
+                let fn_params: Vec<TypeId> = e
+                    .params
+                    .iter()
+                    .map(|p| self.signature_param_type(p.ty.as_ref()))
+                    .collect();
+                let fn_ty = self.module.types.register(HirType::Function {
+                    params: fn_params,
+                    ret: ret_ty,
+                });
+                if !has_owner {
+                    self.declared_function_value_types.insert(e.name.clone(), fn_ty);
+                } else {
+                    self.declared_function_value_types
+                        .entry(e.name.clone())
+                        .or_insert(fn_ty);
+                }
                 self.module
                     .record_extern_system_abi(&e.name, &e.attributes, &param_types, ret_ty);
                 self.module.extern_param_types.insert(e.name.clone(), param_types);
@@ -1112,6 +1132,8 @@ impl Lowerer {
                 self.local_globals.insert(s.name.clone());
                 if matches!(s.mutability, ast::Mutability::Immutable) {
                     self.immutable_globals.insert(s.name.clone());
+                } else {
+                    self.immutable_globals.remove(&s.name);
                 }
                 // Extract compile-time constant value from initializer.
                 // Float-typed globals first: `val x: f64 = 3` must store f64
@@ -1306,6 +1328,8 @@ impl Lowerer {
                     self.local_globals.insert(n.clone());
                     if matches!(l.mutability, ast::Mutability::Immutable) {
                         self.immutable_globals.insert(n.clone());
+                    } else {
+                        self.immutable_globals.remove(&n);
                     }
                     // Extract compile-time constant value from initializer.
                     // Float-typed globals first (see Static branch): store raw
@@ -1930,15 +1954,23 @@ impl Lowerer {
             let callbacks = user_params
                 .iter()
                 .map(|p| match &p.ty {
-                    Some(Type::Function { params, .. }) => Some(
-                        params
+                    Some(Type::Function { params, ret }) => {
+                        let param_tys = params
                             .iter()
                             .map(|ty| match ty {
                                 Type::Simple(name) if erased(name) => None,
                                 other => Some(other.clone()),
                             })
-                            .collect(),
-                    ),
+                            .collect();
+                        let ret_ty = ret.as_ref().and_then(|r| match r.as_ref() {
+                            Type::Simple(name) if erased(name) => None,
+                            Type::Optional(inner) if matches!(inner.as_ref(), Type::Simple(name) if erased(name)) => {
+                                Some(Type::Optional(Box::new(Type::Simple("any".to_string()))))
+                            }
+                            other => Some(other.clone()),
+                        });
+                        Some((param_tys, ret_ty))
+                    }
                     _ => None,
                 })
                 .collect();
@@ -2071,6 +2103,28 @@ impl Lowerer {
             _ => array_row,
         };
         self.method_param_array_elems.insert(key.clone(), array_row);
+        let opt_array_row: Vec<Option<simple_parser::ast::Type>> = if is_variadic {
+            Vec::new()
+        } else {
+            user_params
+                .iter()
+                .map(|p| match p.ty.as_ref() {
+                    Some(ty @ simple_parser::ast::Type::Array { element, .. })
+                        if Self::is_optional_param_type(Some(element.as_ref())) =>
+                    {
+                        Some(ty.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        if opt_array_row.iter().any(Option::is_some) || self.method_param_optional_array_types.contains_key(&key) {
+            let merged = match self.method_param_optional_array_types.get(&key) {
+                Some(existing) if *existing != opt_array_row => Vec::new(),
+                _ => opt_array_row,
+            };
+            self.method_param_optional_array_types.insert(key.clone(), merged);
+        }
         let type_seen = self.method_param_type_names.contains_key(&key);
         let opt_seen = self.method_param_optional_slots.contains_key(&key);
         let collision = matches!(self.method_param_type_names.get(&key), Some(existing) if *existing != row)
@@ -3640,6 +3694,11 @@ impl Lowerer {
             return Err(first_type_error);
         }
 
+        // Module-init dynamic pass (chunked; see lower_dynamic_module_init).
+        // Runs before copying `self.globals` so any glob-imported private global
+        // promoted during top-level dynamic init is included in `self.module.globals`.
+        self.lower_dynamic_module_init(ast_module)?;
+
         // Copy global variables from HashMap to module's globals Vec.
         // Sort by name for deterministic output regardless of HashMap iteration order.
         let mut sorted_globals: Vec<_> = self.globals.iter().collect();
@@ -3668,9 +3727,6 @@ impl Lowerer {
             .filter(|(_, row)| row.iter().any(|&b| b))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-
-        // Module-init dynamic pass (chunked; see lower_dynamic_module_init).
-        self.lower_dynamic_module_init(ast_module)?;
 
         // Third pass: lower AOP constructs (#1000-1050)
         self.lower_aop_constructs(ast_module)?;

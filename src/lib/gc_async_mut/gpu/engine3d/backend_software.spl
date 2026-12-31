@@ -99,13 +99,15 @@ fn _max_i32_sw(a: i32, b: i32) -> i32:
 class SoftwareBackend3D:
     """Tile-based software 3D renderer with flat color and depth buffers.
 
-    Uses flat [u32] color and [f32] depth buffers on the host side.
+    Uses flat [u32] color and [i64] depth buffers on the host side.
     Stencil masks are stored host-side. Production builds will use
     tile-based rendering optimizations for cache efficiency.
     """
 
     buf: [u32]
-    depth: [f32]
+    # Depth in steps of 1 / DEPTH_STEPS_SW. Native code keeps a new box for every
+    # float written to an array, which was 32 bytes a pixel for each clear_depth.
+    depth: [i64]
     w: i32
     h: i32
     view_mat: [f32]
@@ -253,6 +255,9 @@ fn _shade_vertex_sw(
 # ============================================================================
 # Scanline Triangle Rasterizer
 # ============================================================================
+
+# The depth of the far plane, 2^30: finer than an f32 is near 1.
+val DEPTH_STEPS_SW: i64 = 1073741824
 
 fn _rasterize_triangle_sw(
     backend: SoftwareBackend3D,
@@ -405,11 +410,12 @@ fn _rasterize_triangle_sw(
                 while x <= x_end:
                     val t: f32 = if span > 0.5: ((x as f32) - ax) / span else: 0.0
                     val z = az + (bz - az) * t
+                    val steps = ((z as f64) * (DEPTH_STEPS_SW as f64)) as i64
                     val idx = y * backend.w + x
 
                     var do_write = true
                     if backend.depth_test_on:
-                        if z >= backend.depth[idx]:
+                        if steps >= backend.depth[idx]:
                             do_write = false
                     if do_write and _mask_blocks_sw(backend, x, y):
                         do_write = false
@@ -420,7 +426,7 @@ fn _rasterize_triangle_sw(
                         val pb = _clamp_i32_sw(((ab + (bb - ab) * t) as i32), 0, 255)
 
                         backend.buf[idx] = color3d_pack(pr, pg, pb, 255)
-                        backend.depth[idx] = z
+                        backend.depth[idx] = steps
                     x = x + 1
         y = y + 1
 
@@ -441,7 +447,7 @@ impl RenderBackend3D for SoftwareBackend3D:
         self.h = height
         val total = width * height
         self.buf = [0u32; total]
-        self.depth = [1.0; total]
+        self.depth = [DEPTH_STEPS_SW; total]
         self.view_mat = mat4_identity()
         self.proj_mat = mat4_identity()
         self.lights = []
@@ -493,7 +499,7 @@ impl RenderBackend3D for SoftwareBackend3D:
         val total = self.w * self.h
         var i = 0
         while i < total:
-            self.depth[i] = 1.0
+            self.depth[i] = DEPTH_STEPS_SW
             i = i + 1
 
     me submit_triangle(v0: Vertex3D, v1: Vertex3D, v2: Vertex3D, material: Material3DParams, model: [f32]):
@@ -644,7 +650,7 @@ impl RenderBackend3D for SoftwareBackend3D:
         if pixels.len().to_i64() < total:
             return
         self.buf = pixels
-        self.depth = [1.0; total]
+        self.depth = [DEPTH_STEPS_SW; total]
         self.w = w
         self.h = h
 
@@ -655,7 +661,7 @@ impl RenderBackend3D for SoftwareBackend3D:
             return
         val total = self.w * self.h
         self.buf = [0u32; total]
-        self.depth = [1.0; total]
+        self.depth = [DEPTH_STEPS_SW; total]
 
     me draw_image(x: i32, y: i32, w: i32, h: i32, pixels: [u32]):
         if w <= 0 or h <= 0 or self.w <= 0 or self.h <= 0:
@@ -686,7 +692,7 @@ impl RenderBackend3D for SoftwareBackend3D:
         var copy: [f32] = [1.0; self.w * self.h]
         var i = 0
         while i < self.w * self.h:
-            copy[i] = self.depth[i]
+            copy[i] = ((self.depth[i] as f64) / (DEPTH_STEPS_SW as f64)) as f32
             i = i + 1
         copy
 

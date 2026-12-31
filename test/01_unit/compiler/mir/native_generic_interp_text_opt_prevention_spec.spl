@@ -1,0 +1,70 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_equality_and_boxing_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_string_interp_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: generic bare `{x}` vs debug `{x:?}`, containers, empty text, Result, and plain Option
+
+Prevention spec for `native_generic_interpolation_shows_text_optional_box_2026-12-31`:
+Verifies that unwrapping Option handles for bare `{x}` on `Any` / `TypeParam`
+preserves:
+- debug `{x:?}` printing `Option::Some(t)` / `Option::None` both inside generic
+  functions (`text?`, `[i64]?`) and outside (`text?`, `i64?`);
+- bare `{x}` inside generic functions for `text?` (present, empty `Some("")`,
+  `None`), `[i64]?`, nested `text??`, and plain non-Option values (`Result`,
+  `text`, `i64`, `[i64]`, `nil`);
+- roundtrip `id<T>(x: T) -> T` on `text?` (`??`, `if val`, `{r}`, `{r:?}`).
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val PREVENTION_SRC = r"""fn p<T>(x: T) -> text:
+    "{x}"
+
+fn pd<T>(x: T) -> text:
+    "{x:?}"
+
+fn id<T>(x: T) -> T:
+    x
+
+fn ot(k: i64) -> text?:
+    if k == 1: Some("t")
+    elif k == 2: Some("")
+    else: None
+
+fn oa(k: i64) -> [i64]?:
+    if k == 1: Some([1, 2]) else: None
+
+fn main():
+    val t1 = ot(1)
+    val te = ot(2)
+    val tn = ot(3)
+    val a1 = oa(1)
+    val an = oa(2)
+    val r_ok: Result<text, text> = Ok("ok")
+    val r_err: Result<text, text> = Err("bad")
+    val nested_some: text?? = Some(Some("deep"))
+    val nested_none: text?? = Some(None)
+    print "bare:{p(t1)}|[{p(te)}]|{p(tn)}|{p(a1)}|{p(an)}|{p(nested_some)}|{p(nested_none)}"
+    print "dbg_gen:{pd(t1)}|{pd(tn)}|{pd(a1)}|{pd(an)}"
+    print "dbg_plain:{t1:?}|{tn:?}|{a1:?}|{an:?}"
+    print "res:{p(r_ok)}|{p(r_err)}|{p(42)}|{p("hi")}|{p([3, 4])}"
+    val rt1 = id(t1)
+    val rtn = id(tn)
+    print "rt:{rt1 ?? "x"}|{rtn ?? "x"}|{rt1}|{rtn}|{rt1:?}|{rtn:?}"
+"""
+
+describe "Generic bare vs debug interpolation of optionals and Results (prevention, native)":
+    if host_os() != "linux":
+        skip("renders bare optionals while keeping debug format, Result, and id roundtrips intact", "the link line uses Linux linker flags")
+    else:
+        it "renders bare optionals while keeping debug format, Result, and id roundtrips intact":
+            step("Compile and execute bare, debug, nested optional, Result, and id roundtrip cases natively")
+            val expected = "bare:t|[]|nil|[1, 2]|nil|deep|nil\n" +
+                "dbg_gen:Option::Some(t)|Option::None|Option::Some([1, 2])|Option::None\n" +
+                "dbg_plain:Option::Some(t)|Option::None|Option::Some([1, 2])|Option::None\n" +
+                "res:Result::Ok(ok)|Result::Err(bad)|42|hi|[3, 4]\n" +
+                "rt:t|x|t|nil|Option::Some(t)|Option::None\n"
+            expect(native_program_output(PREVENTION_SRC, "generic_interp_text_opt_prev")).to_equal(expected)

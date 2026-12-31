@@ -131,6 +131,19 @@ fn refused_fn_on_every_lane(tag: text, rel: text, src: text, fname: text) -> boo
             ok = false
     ok
 
+# A module is no dictionary: `m.get("f")`, `m.values()`, ... name a function
+# the module does not have, in product code and in a test alike.
+# Bug: seed_module_call_runs_dictionary_method_2026-12-31.
+fn no_function_on_every_lane(tag: text, rel: text, src: text, method: text) -> bool:
+    val root = fixture_root(tag)
+    var ok = root_is_not_test_path(root)
+    for lane in lanes():
+        val (out, err, rc) = run_lane(root, rel, src, lane)
+        if rc == 0 or out.contains("42") or not err.contains("has no function `{method}`"):
+            print "[{tag}/{lane}] expected no function {method}: rc={rc} out={out.trim()} err={err.trim()}"
+            ok = false
+    ok
+
 # Same as refused_on_every_lane, for a fixture whose refusal surfaces inside
 # a BDD example: the spec runner prints the example failure on stdout.
 fn refused_in_example_on_every_lane(tag: text, rel: text, src: text) -> bool:
@@ -363,12 +376,13 @@ describe "a dict-indexed module namespace follows the call rule":
     it "product code calling or binding m[name] is refused":
         expect(refused_on_every_lane("dictcall", "src/app/main_di.spl", "use app.other.di.{{di}}\nprint di()\n")).to_equal(true)
         expect(refused_on_every_lane("dictval", "src/app/main_di2.spl", "use app.other.di.{{di_val}}\nprint di_val()\n")).to_equal(true)
-        expect(refused_on_every_lane("dictget", "src/app/main_di3.spl", "use app.other.di.{{di_get}}\nprint di_get()\n")).to_equal(true)
+        expect(no_function_on_every_lane("dictget", "src/app/main_di3.spl", "use app.other.di.{{di_get}}\nprint di_get()\n", "get")).to_equal(true)
         expect(refused_on_every_lane("dictalias", "src/app/main_di4.spl", "use app.other.di.{{di_alias}}\nprint di_alias()\n")).to_equal(true)
 
     it "a test indexing the namespace, and a dict a module hands out, are allowed":
         expect(allowed_on_every_lane("dicttest", "test/unit/di_spec.spl", "use app.sub.lib_mod\nprint lib_mod[\"secret_helper\"]()\n")).to_equal(true)
-        expect(allowed_on_every_lane("dictgettest", "test/unit/dg_spec.spl", "use app.sub.lib_mod\nval ns = lib_mod\nprint ns.get(\"secret_helper\")()\nprint ns[\"secret_helper\"]()\n")).to_equal(true)
+        expect(allowed_on_every_lane("dictgettest", "test/unit/dg_spec.spl", "use app.sub.lib_mod\nval ns = lib_mod\nprint ns[\"secret_helper\"]()\n")).to_equal(true)
+        expect(no_function_on_every_lane("dictgetmiss", "test/unit/dgm_spec.spl", "use app.sub.lib_mod\nval ns = lib_mod\nprint ns.get(\"secret_helper\")()\n", "get")).to_equal(true)
         expect(allowed_on_every_lane("handeddict", "src/app/main_hd.spl", "use app.other.hv.{{hd}}\nprint hd()\n")).to_equal(true)
 
 # Leftovers of private_call_gate_skips_import_bound_and_entry_calls_2026-11-14:
@@ -378,24 +392,27 @@ fn ns_row(fname: text) -> text:
 
 describe "a module namespace handed out whole follows the call rule":
     it "product code reading values, entries or iterating it is refused":
-        expect(refused_on_every_lane("nsvalues", "src/app/main_nsv1.spl", ns_row("ns_values"))).to_equal(true)
+        expect(no_function_on_every_lane("nsvalues", "src/app/main_nsv1.spl", ns_row("ns_values"), "keys")).to_equal(true)
         expect(refused_on_every_lane("nsiter", "src/app/main_nsv2.spl", ns_row("ns_iter"))).to_equal(true)
-        expect(refused_on_every_lane("nsentries", "src/app/main_nsv3.spl", ns_row("ns_entries"))).to_equal(true)
+        expect(no_function_on_every_lane("nsentries", "src/app/main_nsv3.spl", ns_row("ns_entries"), "entries")).to_equal(true)
         expect(refused_on_every_lane("nscomp", "src/app/main_nsv4.spl", ns_row("ns_comp"))).to_equal(true)
 
     it "product code reaching it by get_or, map_values or a mutated or merged copy is refused":
-        expect(refused_on_every_lane("nsgetor", "src/app/main_nsv5.spl", ns_row("ns_getor"))).to_equal(true)
-        expect(refused_on_every_lane("nsmapv", "src/app/main_nsv6.spl", ns_row("ns_mapv"))).to_equal(true)
-        expect(refused_on_every_lane("nsremove", "src/app/main_nsv7.spl", ns_row("ns_remove"))).to_equal(true)
+        expect(no_function_on_every_lane("nsgetor", "src/app/main_nsv5.spl", ns_row("ns_getor"), "get_or")).to_equal(true)
+        expect(no_function_on_every_lane("nsmapv", "src/app/main_nsv6.spl", ns_row("ns_mapv"), "map_values")).to_equal(true)
+        expect(no_function_on_every_lane("nsremove", "src/app/main_nsv7.spl", ns_row("ns_remove"), "remove")).to_equal(true)
         expect(refused_on_every_lane("nsbracket", "src/app/main_nsv8.spl", ns_row("ns_bracket"))).to_equal(true)
         expect(refused_on_every_lane("nsmerge", "src/app/main_nsv9.spl", ns_row("ns_merge"))).to_equal(true)
 
-    it "a test or same-directory caller iterating it, its keys, and a dict a module hands out are allowed":
-        val it_src = "use app.sub.lib_mod\nfor (k, f) in lib_mod:\n    if k == \"secret_helper\": print f()\nval vs = lib_mod.values()\nprint lib_mod.keys().len()\n"
+    it "a test or same-directory caller iterating it, and a dict a module hands out are allowed":
+        val it_src = "use app.sub.lib_mod\nfor (k, f) in lib_mod:\n    if k == \"secret_helper\": print f()\n"
         expect(allowed_on_every_lane("nsitertest", "test/unit/nsi_spec.spl", it_src)).to_equal(true)
         expect(allowed_on_every_lane("nsitersame", "src/app/sub/nsi_same.spl", it_src)).to_equal(true)
-        expect(allowed_on_every_lane("nskeys", "src/app/main_nsk.spl", ns_row("ns_keys"))).to_equal(true)
         expect(allowed_on_every_lane("nshanded", "src/app/main_nsh.spl", ns_row("handed_values"))).to_equal(true)
+
+    it "a dictionary method of a module is no function, for product code and a test":
+        expect(no_function_on_every_lane("nskeys", "src/app/main_nsk.spl", ns_row("ns_keys"), "keys")).to_equal(true)
+        expect(no_function_on_every_lane("nsvaluestest", "test/unit/nsv_spec.spl", "use app.sub.lib_mod\nval vs = lib_mod.values()\nprint 42\n", "values")).to_equal(true)
 
 describe "same-named private helpers in two directories":
     it "a module reaches its own helper by UFCS, pipeline and as a value":

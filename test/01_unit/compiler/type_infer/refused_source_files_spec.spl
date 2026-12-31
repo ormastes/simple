@@ -1,0 +1,48 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/00.common/predicate.spl
+# @cover src/lib/common/sdn/lossless_patch_v1.spl
+# @cover src/lib/nogc_sync_mut/src/testing/deployment.spl
+"""
+Source files that the type check refused, so that `simple check` failed on every program
+that imports them (declared_type_faults_in_predicate_and_lossless_patch_2026-12-31):
+`validate_selector` was declared `-> text` and returned `Ok(true)` or `Err(..)`, and one
+construction of `SdnSpanLineV1` left out `trailing_comment`. The smoke test runner took its clock
+from `import time`, which binds no name (smoke_test_runner_clock_import_unresolved_2026-12-31).
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.tools.lint.semantic_check.{simple_semantic_check_source}
+use compiler.common.predicate.{Selector, PredicateContext, validate_selector}
+
+fn refusals(path: text, rule: text) -> text:
+    var found: [text] = []
+    for line in simple_semantic_check_source(file_read(path), path).diagnostics:
+        if line.contains(rule): found.push(line)
+    found.join("\n")
+
+fn verdict(selector: Selector, context: PredicateContext) -> text:
+    match validate_selector(selector, context):
+        case Ok(_): "ok"
+        case Err(reason): reason
+
+describe "source files the type check refused":
+    it "reports the fault in a small program, so the empty results below mean something":
+        val wrong = "fn f(n: i64) -> text:\n    if n > 0: Ok(true) else: Err(\"no\")\n"
+        val lines = simple_semantic_check_source(wrong, "wrong.spl").diagnostics.join("\n")
+        expect(lines).to_contain("E-RETURN-TYPE")
+
+    it "accepts the return type of validate_selector":
+        expect(refusals("src/compiler/00.common/predicate.spl", "E-RETURN-TYPE")).to_equal("")
+
+    it "sets every field of an indexed SDN line":
+        expect(refusals("src/lib/common/sdn/lossless_patch_v1.spl", "E_ATTR_REQUIRED_UNINIT")).to_equal("")
+
+    it "finds the clock of the smoke test runner":
+        for family in ["nogc_sync_mut", "nogc_async_mut", "gc_async_mut"]:
+            expect(refusals("src/lib/{family}/src/testing/deployment.spl", "unresolved name: time")).to_equal("")
+
+    it "tells which selector a context allows":
+        expect(verdict(Selector.Within("a.*"), PredicateContext.Mock)).to_equal("ok")
+        expect(verdict(Selector.Type("T"), PredicateContext.DependencyInjection)).to_equal("ok")
+        expect(verdict(Selector.Type("T"), PredicateContext.Weaving)).to_equal("type() selector not valid in weaving context")

@@ -460,6 +460,7 @@ impl<'a> Parser<'a> {
                 let param = LambdaParam {
                     name: "__p0".to_string(),
                     ty: None,
+                    default: None,
                 };
                 let body = Expr::MethodCall {
                     receiver: Box::new(Expr::Identifier("__p0".to_string())),
@@ -472,6 +473,7 @@ impl<'a> Parser<'a> {
                     body: Box::new(body),
                     move_mode: enums::MoveMode::Copy,
                     capture_all: false,
+                    return_type: None,
                 })
             }
             _ => Err(ParseError::unexpected_token(

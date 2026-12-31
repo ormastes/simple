@@ -24,6 +24,8 @@
 #   simple_dev_server : local HTTP dev server & static file preview CLI
 #   ide_libs      : libsimple_editor, libsimple_gui, libsimple_skia,
 #                   libsimple_tooling_kernel, libsimple_smux
+#   simple_trace_runner : trace worker for SIMPLE_TRACE_WORKER; holds the compiler,
+#                   so it is in no set and must be named
 #   macos_sandbox : macos_sandbox_worker, macos_sandbox_host
 #   all           : real in-tree SDK/core/MCP/extended/ide_libs
 #                   (simple_mcp_server, simple_lsp_mcp_server, simple-lsp,
@@ -69,6 +71,7 @@ Options:
   --out <dir>                Output directory for bin/, logs/, receipt.sdn
   --source-root <dir>        Repository root (default: script repo root)
   --tools <spec>             all (default) | core | mcp | caret | devhub | caret_devhub | caret_suite | caret_suite_full | ide_libs | macos_sandbox | comma-separated tool names (e.g. simple_browser,simple_dev_server)
+                             simple_trace_runner is in no set (it holds the compiler): name it
   --composition <spec>       auto (default -> core-host-slim if present) | core-host-slim | default
   --variant <mode>           release (default) | debug
   --link-mode <mode>         Link mode: one-binary (default) | dynlib | static
@@ -286,6 +289,17 @@ resolve_tool() {
       ;;
     simple_test_runner)
       TOOL_ENTRY="src/app/test_runner_new/main.spl"
+      TOOL_KIND="cli"
+      if [ "$COMPOSITION" = "core-host-slim" ]; then
+        TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/core_host_slim"
+      else
+        TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/backends_host_only src/os"
+      fi
+      ;;
+    simple_trace_runner)
+      # Trace worker and qualification parent (SIMPLE_TRACE_WORKER). It holds
+      # the compiler, so it is large and in no default list: ask for it by name.
+      TOOL_ENTRY="src/app/test_runner_new/trace_runner_main.spl"
       TOOL_KIND="cli"
       if [ "$COMPOSITION" = "core-host-slim" ]; then
         TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/core_host_slim"
@@ -698,6 +712,26 @@ verify_lib_artifact() {
   return 0
 }
 
+# simple_test_runner holds no compiler. Named as SIMPLE_TRACE_WORKER it must
+# refuse both trace roles and name the program that can do them.
+smoke_test_runner_trace_refusal() {
+  _tr_rc=0
+  _tr_out=$($_timeout_cmd "$1" --qualify-trace-parent 2>&1) || _tr_rc=$?
+  case "$_tr_rc:$_tr_out" in
+    2:*simple_trace_runner*) ;;
+    *) echo "smoke FAIL [cli] simple_test_runner: qualification was not refused (exit $_tr_rc): $_tr_out" >&2; return 1 ;;
+  esac
+  _tr_rc=0
+  _tr_sha=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+  _tr_out=$(SIMPLE_TRACE_CASE_EVENTS=1 SIMPLE_TEST_SDN_WORKER_AUTH=1 SIMPLE_TEST_DEPTH=1 \
+    $_timeout_cmd "$1" test --test-sdn-worker --test-sdn-result=/nonexistent/result.sdn \
+    "--test-sdn-trace-sha256=$_tr_sha" --mode=interpreter x_spec.spl 2>&1) || _tr_rc=$?
+  case "$_tr_rc:$_tr_out" in
+    3:*simple_trace_runner*) echo "smoke PASS [cli] simple_test_runner refuses trace work" ;;
+    *) echo "smoke FAIL [cli] simple_test_runner: trace worker was not refused (exit $_tr_rc): $_tr_out" >&2; return 1 ;;
+  esac
+}
+
 smoke_tool_on_host() {
   _tname=$1
   _tkind=$2
@@ -729,6 +763,9 @@ smoke_tool_on_host() {
           return 0
         fi
         echo "smoke FAIL [cli] $_tname (--help did not contain devhub)" >&2
+        return 1
+      fi
+      if [ "$_tname" = "simple_test_runner" ] && ! smoke_test_runner_trace_refusal "$_art"; then
         return 1
       fi
       if $_timeout_cmd "$_art" --help >/dev/null 2>&1 || $_timeout_cmd "$_art" --version >/dev/null 2>&1; then
@@ -807,6 +844,13 @@ run_selftest() {
   printf '%s\n' "$_dry_lib" | grep -Fq 'LIBRARY_UNITS=1' || { echo "SELFTEST FAIL: --library-units did not set LIBRARY_UNITS=1" >&2; exit 1; }
   _dry_tb=$(SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=12582912 sh "$0" --platform linux-x86_64 --compiler /bin/true --out "$_st_tmp/lin-tb" --tools core --dry-run)
   printf '%s\n' "$_dry_tb" | grep -Fq 'TREE_MEMORY_BUDGET_KIB=12582912' || { echo "SELFTEST FAIL: SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB was not preserved" >&2; exit 1; }
+  _dry_b4=$(SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=10485760 sh "$0" --platform linux-x86_64 --compiler /bin/true --out "$_st_tmp/lin-b4" --tools simple_build_runner,spm --threads 1 --dry-run)
+  printf '%s\n' "$_dry_b4" | grep -Fqx 'MALLOC_ARENA_MAX=2' || { echo "SELFTEST FAIL: missing MALLOC_ARENA_MAX=2 default" >&2; exit 1; }
+  printf '%s\n' "$_dry_b4" | grep -Fqx 'MALLOC_TRIM_THRESHOLD_=0' || { echo "SELFTEST FAIL: missing MALLOC_TRIM_THRESHOLD_=0 default" >&2; exit 1; }
+  printf '%s\n' "$_dry_b4" | grep -Fqx 'TOOL_DEFAULT_BATCH=simple_build_runner:4' || { echo "SELFTEST FAIL: compiler-closure tool at threads=1/10GiB must default batch=4" >&2; exit 1; }
+  printf '%s\n' "$_dry_b4" | grep -Fqx 'TOOL_DEFAULT_BATCH=spm:8' || { echo "SELFTEST FAIL: non-closure tool at 10GiB must default batch=8" >&2; exit 1; }
+  _dry_bexp=$(SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=10485760 SIMPLE_FILE_WORKER_BATCH=16 sh "$0" --platform linux-x86_64 --compiler /bin/true --out "$_st_tmp/lin-bexp" --tools simple_build_runner --threads 1 --dry-run)
+  printf '%s\n' "$_dry_bexp" | grep -Fqx 'TOOL_DEFAULT_BATCH=simple_build_runner:16' || { echo "SELFTEST FAIL: explicit SIMPLE_FILE_WORKER_BATCH must be preserved" >&2; exit 1; }
   _dry_mac=$(sh "$0" --platform darwin-arm64 --compiler /bin/true --out "$_st_tmp/mac" --tools all --dry-run)
   printf '%s\n' "$_dry_mac" | grep -Fq 'TARGET_TRIPLE=aarch64-apple-darwin' || { echo "SELFTEST FAIL: missing darwin-arm64 triple" >&2; exit 1; }
   for _in_tree_art in \
@@ -961,8 +1005,15 @@ EOF
   [ "$_mac_prefix_rc" -eq 0 ] || { echo "SELFTEST FAIL: darwin LLVM_PREFIX mock compiler failed rc=$_mac_prefix_rc" >&2; exit 1; }
   _mac_prefix_env="$_st_tmp/mac-prefix/bin/macos_sandbox_worker.env"
   grep -Fqx "SIMPLE_LLVM_BIN=$_mock_llvm_abs/bin" "$_mac_prefix_env" || { echo "SELFTEST FAIL: missing SIMPLE_LLVM_BIN from LLVM_PREFIX" >&2; exit 1; }
-  grep -Fqx "CC=$_mock_llvm_abs/bin/clang" "$_mac_prefix_env" || { echo "SELFTEST FAIL: missing CC from LLVM_PREFIX" >&2; exit 1; }
-  grep -Fqx "SIMPLE_CC=$_mock_llvm_abs/bin/clang" "$_mac_prefix_env" || { echo "SELFTEST FAIL: missing SIMPLE_CC from LLVM_PREFIX" >&2; exit 1; }
+  # On an x86_64 host this is a cross build, and CC is a wrapper around that clang.
+  _mac_prefix_cc="$_mock_llvm_abs/bin/clang"
+  _mac_prefix_wrap="$_st_tmp/mac-prefix/toolchain/darwin-clang"
+  if [ -f "$_mac_prefix_wrap" ]; then
+    grep -Fq "$_mac_prefix_cc" "$_mac_prefix_wrap" || { echo "SELFTEST FAIL: darwin wrapper does not call clang from LLVM_PREFIX" >&2; exit 1; }
+    _mac_prefix_cc="$_mac_prefix_wrap"
+  fi
+  grep -Fqx "CC=$_mac_prefix_cc" "$_mac_prefix_env" || { echo "SELFTEST FAIL: missing CC from LLVM_PREFIX" >&2; exit 1; }
+  grep -Fqx "SIMPLE_CC=$_mac_prefix_cc" "$_mac_prefix_env" || { echo "SELFTEST FAIL: missing SIMPLE_CC from LLVM_PREFIX" >&2; exit 1; }
   grep -Fqx "SIMPLE_BOOTSTRAP_SESSION_ID=__UNSET__" "$_mac_prefix_env" || { echo "SELFTEST FAIL: unexpected SIMPLE_BOOTSTRAP_SESSION_ID when unset" >&2; exit 1; }
   grep -Fqx "SIMPLE_BOOTSTRAP_SESSION_EXEC=__UNSET__" "$_mac_prefix_env" || { echo "SELFTEST FAIL: unexpected SIMPLE_BOOTSTRAP_SESSION_EXEC when unset" >&2; exit 1; }
   grep -Fqx "SIMPLE_BOOTSTRAP_RSS_CAP_MODE=__UNSET__" "$_mac_prefix_env" || { echo "SELFTEST FAIL: unexpected SIMPLE_BOOTSTRAP_RSS_CAP_MODE when unset" >&2; exit 1; }
@@ -1238,6 +1289,28 @@ case "$LIBRARY_UNITS" in
   0|false) LIBRARY_UNITS="0"; LIBRARY_UNITS_FLAG="" ;;
   *) echo "cross-compile-platform-tools: invalid library-units '$LIBRARY_UNITS' (expected 0 or 1)" >&2; exit 2 ;;
 esac
+is_compiler_closure_tool() {
+  case "$1" in
+    simple_build_runner|simple_lint|simple_interpreter|simple_trace_runner) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+resolve_default_file_worker_batch() {
+  _rdb_tool=$1
+  _rdb_budget=$2
+  _rdb_threads=$3
+  if [ -n "${SIMPLE_FILE_WORKER_BATCH:-}" ]; then
+    printf '%s\n' "$SIMPLE_FILE_WORKER_BATCH"
+  elif [ -n "$_rdb_budget" ] && [ "$_rdb_budget" -le 12582912 ] 2>/dev/null; then
+    if is_compiler_closure_tool "$_rdb_tool" && [ "$_rdb_threads" -le 1 ] 2>/dev/null; then
+      printf '4\n'
+    else
+      printf '8\n'
+    fi
+  fi
+}
+
 TOOLS_CSV=$(resolve_tools_csv "$TOOLS_SPEC")
 
 for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
@@ -1255,6 +1328,8 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "FILE_WORKERS=$FILE_WORKERS"
   echo "LIBRARY_UNITS=$LIBRARY_UNITS"
   echo "TREE_MEMORY_BUDGET_KIB=${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB:-unset}"
+  echo "MALLOC_ARENA_MAX=${MALLOC_ARENA_MAX:-2}"
+  echo "MALLOC_TRIM_THRESHOLD_=${MALLOC_TRIM_THRESHOLD_:-0}"
   echo "CACHE_SCOPE=tools-$T_PLATFORM-$VARIANT"
   echo "TOOLS=$TOOLS_CSV"
   for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
@@ -1265,6 +1340,8 @@ if [ "$DRY_RUN" -eq 1 ]; then
       echo "TOOL_ARTIFACT=${TOOL_NAME}${T_EXE}"
     fi
     echo "TOOL_EXTRA_SOURCES=${TOOL_NAME}:${TOOL_EXTRA_SOURCES}"
+    _dry_batch=$(resolve_default_file_worker_batch "$TOOL_NAME" "${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB:-}" "$THREADS")
+    [ -n "$_dry_batch" ] && echo "TOOL_DEFAULT_BATCH=${TOOL_NAME}:${_dry_batch}"
   done
   exit 0
 fi
@@ -1330,10 +1407,9 @@ run_tool_build() {
     _tree_budget_kib=$(resolve_release_tree_memory_budget_kib)
   fi
   _msvc_mode_env="SIMPLE_FILE_WORKERS=1"
-  if [ -n "${SIMPLE_FILE_WORKER_BATCH:-}" ]; then
-    _msvc_mode_env="$_msvc_mode_env SIMPLE_FILE_WORKER_BATCH=$SIMPLE_FILE_WORKER_BATCH"
-  elif [ -n "$_tree_budget_kib" ] && [ "$_tree_budget_kib" -le 12582912 ] 2>/dev/null; then
-    _msvc_mode_env="$_msvc_mode_env SIMPLE_FILE_WORKER_BATCH=8"
+  _default_batch=$(resolve_default_file_worker_batch "$_tlabel" "$_tree_budget_kib" "$THREADS")
+  if [ -n "$_default_batch" ]; then
+    _msvc_mode_env="$_msvc_mode_env SIMPLE_FILE_WORKER_BATCH=$_default_batch"
   fi
   if [ "${SIMPLE_HIR_SHARDING:-}" = "0" ]; then
     _msvc_mode_env="$_msvc_mode_env SIMPLE_HIR_SHARDING=0"
@@ -1532,6 +1608,8 @@ run_tool_build() {
           SIMPLE_CC="$CC_WRAPPER" \
           SIMPLE_LIB="$SOURCE_ROOT/src" \
           SIMPLE_CACHE_SCOPE="tools-$T_PLATFORM-$VARIANT" \
+          MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}" \
+          MALLOC_TRIM_THRESHOLD_="${MALLOC_TRIM_THRESHOLD_:-0}" \
           ${SIMPLE_LINK_THREADS:+"SIMPLE_LINK_THREADS=$SIMPLE_LINK_THREADS"} \
           ${SIMPLE_LINK_LOCK_FILE:+"SIMPLE_LINK_LOCK_FILE=$SIMPLE_LINK_LOCK_FILE"} \
           ${SIMPLE_NATIVE_TEXT_RC:+SIMPLE_NATIVE_TEXT_RC=$SIMPLE_NATIVE_TEXT_RC} \

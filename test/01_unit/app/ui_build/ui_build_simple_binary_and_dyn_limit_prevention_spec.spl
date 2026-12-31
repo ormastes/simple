@@ -1,0 +1,37 @@
+# Prevention spec for ui_build_dyn_page_part_smf_never_below_4096_bytes_2026-12-30:
+# verifies that:
+# 1. src/app/ui_build/main.spl resolves the compiler binary via SIMPLE_BINARY
+#    before falling back to bin/simple (so worktrees without bin/simple work).
+# 2. `ui_build build --form=dyn` emits a part SMF strictly under the 4096-byte
+#    per-part budget, guarding against unused-import symbol-table bloat.
+
+use std.spec.*
+use std.io_runtime.{env_get, file_exists, file_read, file_size, shell_output}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+
+fn simple_bin() -> text:
+    val configured = env_get("SIMPLE_BINARY") ?? ""
+    if configured != "":
+        return configured
+    "bin/simple"
+
+describe "ui_build dyn part SMF budget and SIMPLE_BINARY resolution (prevention)":
+    it "honors SIMPLE_BINARY in src/app/ui_build/main.spl before falling back to bin/simple":
+        val src = file_read("src/app/ui_build/main.spl")
+        expect(src).to_contain('env_get("SIMPLE_BINARY")')
+        expect(src).to_contain("_simple_compiler_bin()")
+
+    it "keeps dyn part SMF artifacts strictly below the 4096-byte limit":
+        val dir = "{TMP_ROOT}/ui_build_dyn_limit_prev"
+        shell_output("rm -rf " + dir + " && mkdir -p " + dir + "/out")
+        shell_output("printf '<button id=\"ok\">OK</button>\\n' > " + dir + "/page.html")
+        val out = shell_output(simple_bin() + " run src/app/ui_build/main.spl -- build " + dir + "/page.html -o " + dir + "/out --form=dyn 2>&1")
+        expect(out.contains("ERROR")).to_equal(false)
+        val smf = dir + "/out/page.smf"
+        expect(file_exists(smf)).to_equal(true)
+        val sz = file_size(smf)
+        expect(sz).to_be_greater_than(178)
+        expect(sz).to_be_less_than(4096)
+        shell_output("rm -rf " + dir)

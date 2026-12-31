@@ -26,7 +26,7 @@ use compiler.types.type_infer.traits.*
 use compiler.types.type_infer.trait_collection.*
 use compiler.types.type_infer.generic_calls.*
 use compiler.types.type_infer_types.{HmInferContext}
-use compiler.hir.hir_types.{HirModule}  # explicit: a glob is not an import-origin for surface projection
+use compiler.hir.hir_types.{HirModule, SymbolTable}  # explicit: a glob is not an import-origin for surface projection
 use std.nogc_async_mut.io.env_ops.{env_get}
 use compiler.semantics.narrowing.{definitely_terminates, local_symbol_id_v1}
 use compiler.hir.exhaustiveness.match_literal_kind.{hir_match_literal_kind_error_v1, hir_match_literal_type_label_v1}
@@ -38,9 +38,19 @@ fn option_pattern_shown(variant: text) -> text:
         return "None"
     "{variant}(_)"
 
+fn result_pattern_mode_from_env_v1(raw_env: text) -> i64:
+    val raw = raw_env.trim().lower()
+    if raw == "0" or raw == "off":
+        return 0
+    if raw == "1" or raw == "warn":
+        return 1
+    2
+
+fn result_pattern_mode_current_v1() -> i64:
+    result_pattern_mode_from_env_v1(env_get("SIMPLE_DIAG_OPTION_PATTERN_SHAPE") ?? "")
+
 fn result_pattern_strict_enabled() -> bool:
-    val raw = (env_get("SIMPLE_DIAG_OPTION_PATTERN_SHAPE") ?? "").trim().lower()
-    raw == "error" or raw == "2"
+    result_pattern_mode_current_v1() == 2
 
 fn hm_canonical_owner_text(raw: text) -> text:
     if raw == "":
@@ -61,15 +71,15 @@ fn hm_symbol_explicit_owner(sym: HirSymbol) -> text:
             return hm_canonical_owner_text(dm)
     ""
 
-fn hm_module_symbol_owner(module: HirModule, sym_id: i64, fallback_owner: text) -> text:
-    if val sym = module.symbols.get_symbol_raw(sym_id):
+fn hm_module_symbol_owner(symbols: SymbolTable, sym_id: i64, fallback_owner: text) -> text:
+    if val sym = symbols.get_symbol_raw(sym_id):
         val explicit_owner = hm_symbol_explicit_owner(sym)
         if explicit_owner != "":
             return explicit_owner
     fallback_owner
 
-fn hm_module_symbol_name(module: HirModule, sym_id: i64) -> text:
-    if val sym = module.symbols.get_symbol_raw(sym_id):
+fn hm_module_symbol_name(symbols: SymbolTable, sym_id: i64) -> text:
+    if val sym = symbols.get_symbol_raw(sym_id):
         return sym.name
     ""
 
@@ -110,7 +120,7 @@ fn hm_project_trait_entries_v1(pm: HirModule) -> [HmProjectTraitEntryV1]:
     val pm_path_owner = hm_canonical_owner_text(pm.path)
     for hir_trait in pm.traits.values():
         val t_names = hm_trait_method_names(hir_trait)
-        val t_owner = hm_module_symbol_owner(pm, hir_trait.symbol.id, pm_owner)
+        val t_owner = hm_module_symbol_owner(pm.symbols, hir_trait.symbol.id, pm_owner)
         out.push(HmProjectTraitEntryV1(key: "{t_owner}::{hir_trait.name}", names: t_names))
         if pm_path_owner != "" and pm_path_owner != t_owner:
             var explicit_owner = ""
@@ -803,7 +813,8 @@ impl HmInferContext:
                     init_sym_id >= 0 and
                     not (self.mutable_symbols.contains_key(init_sym_id) and self.mutable_symbols[init_sym_id]) and
                     self.narrowing.lookup(init_sym_id).is_some())
-                val init_result = if has_annotation and not narrowed_unannotated_opt:
+                val init_mark = self.errors.len()
+                var init_result = if has_annotation and not narrowed_unannotated_opt:
                     val expected: HirType = type_
                     # Use Check mode for ALL initializers (not just lambdas)
                     # This enables type propagation for lambdas, arrays, etc.
@@ -815,6 +826,19 @@ impl HmInferContext:
                     # No written type annotation (or HIR attached unnarrowed T?
                     # to an unannotated copy of a narrowed local): synthesize.
                     self.synthesize_expr(init)
+
+                if unannotated_provenance and let_local_name == "_":
+                    match init_result:
+                        case Err(e):
+                            if self.drops_unit_mix_v1(init, e):
+                                # Read it again as a statement would be.
+                                while self.errors.len() > init_mark:
+                                    val _ = self.errors.pop()
+                                    if self.error_fn_names.len() > self.errors.len():
+                                        val _ = self.error_fn_names.pop()
+                                self.value_unused = true
+                                init_result = self.synthesize_expr(init)
+                        case _: pass
 
                 match init_result:
                     case Ok(init_ty):
@@ -839,6 +863,12 @@ impl HmInferContext:
                         Ok(HirType(kind: HirTypeKind.Unit, span: stmt.span))
                     case Err(e):
                         self.exit_level()
+                        # The rest of the function, where the wrong value would
+                        # be found, is not read after this.
+                        if unannotated_provenance:
+                            match e:
+                                case TypeInferError.Mismatch(wanted, found, _): self.note_unit_branch_v1(init, wanted, found, false)
+                                case _: pass
                         # The places after this one still know its type.
                         if not self.option_census: ()
                         elif has_annotation: self.bind_mono(symbol.id.to_text(), type_)
@@ -1277,9 +1307,9 @@ impl HmInferContext:
                     case Err(e): Err(e)
                     case _:
                         self.infer_optional_pattern_payload(variant, payload, inner, span)
-            # Pattern matching auto-dereferences references (for example,
-            # `match &enum_value`), so retain the same behavior for &Option<T>.
-            case Ref(inner, _):
+            # Pattern matching auto-dereferences references, pointers, and capability wrappers
+            # (for example, `match &enum_value` or `r: *Option<T>`), so retain the same behavior.
+            case Ref(inner, _) | Ptr(inner, _) | Isolated(inner) | Unique(inner) | Shared(inner) | Weak(inner):
                 self.infer_option_pattern_with_owner(explicit_option_owner, variant, payload, inner, span)
             # Named scrutinees may be user enums whose variants happen to be
             # named Some or None. Structs/classes, Result, explicit Option.*
@@ -1315,9 +1345,19 @@ impl HmInferContext:
                             ))
                 self.bind_pattern_payload_fresh(payload)
                 Ok(())
-            case Any | Error:
+            case Any | Error | Never | TypeParam(_, _) | Projection(_, _):
                 self.bind_pattern_payload_fresh(payload)
                 Ok(())
+            case Union(members):
+                if self.union_allows_option_pattern_v1(explicit_option_owner, variant, members):
+                    self.bind_pattern_payload_fresh(payload)
+                    return Ok(())
+                val shown_pat = if explicit_option_owner: "Option." + option_pattern_shown(variant) else: option_pattern_shown(variant)
+                val shown_resolved = self.nil_compare_type_name(resolved)
+                Err(TypeInferError.Other(
+                    "error[SPL-PAT-001]: pattern `{shown_pat}` expects Option<T>, found '{shown_resolved}' (Option pattern '{variant}' requires an optional scrutinee)\n  fix: the value is never nil -- bind it directly (`val j = x`) or remove the pattern; if absence is intended, make the subject `T?` and use `if val j = x:`",
+                    span
+                ))
             case _:
                 val shown_pat = if explicit_option_owner: "Option." + option_pattern_shown(variant) else: option_pattern_shown(variant)
                 val shown_resolved = self.nil_compare_type_name(resolved)
@@ -1337,10 +1377,29 @@ impl HmInferContext:
         else:
             Ok(())
 
+    me resolve_result_pattern_mode_v1() -> i64:
+        if self.result_pattern_mode_v1 < 0:
+            self.result_pattern_mode_v1 = result_pattern_mode_current_v1()
+        self.result_pattern_mode_v1
+
+    me report_non_result_pattern_v1(mode: i64, detail: text, payload: HirPatternPayload?, span: Span) -> Result<(), TypeInferError>:
+        if mode <= 0:
+            self.bind_pattern_payload_fresh(payload)
+            return Ok(())
+        if mode == 1:
+            self.error(TypeInferError.Other("warning[SPL-PAT-001]: " + detail, span))
+            self.bind_pattern_payload_fresh(payload)
+            return Ok(())
+        Err(TypeInferError.Other("error[SPL-PAT-001]: " + detail, span))
+
     me infer_result_pattern(explicit_result_owner: bool, variant: text, payload: HirPatternPayload?, expected: HirType, span: Span) -> Result<(), TypeInferError>:
-        self.infer_result_pattern_strict(explicit_result_owner, variant, payload, expected, span, result_pattern_strict_enabled())
+        self.infer_result_pattern_with_mode_v1(explicit_result_owner, variant, payload, expected, span, self.resolve_result_pattern_mode_v1())
 
     me infer_result_pattern_strict(explicit_result_owner: bool, variant: text, payload: HirPatternPayload?, expected: HirType, span: Span, enforce_non_result: bool) -> Result<(), TypeInferError>:
+        val mode = if enforce_non_result: 2 else: 0
+        self.infer_result_pattern_with_mode_v1(explicit_result_owner, variant, payload, expected, span, mode)
+
+    me infer_result_pattern_with_mode_v1(explicit_result_owner: bool, variant: text, payload: HirPatternPayload?, expected: HirType, span: Span, mode: i64) -> Result<(), TypeInferError>:
         val resolved = self.resolve(expected)
         match resolved.kind:
             case Result(ok_ty, err_ty):
@@ -1353,8 +1412,8 @@ impl HmInferContext:
                     case Err(e): Err(e)
                     case _:
                         self.infer_result_pattern_payload(variant, payload, ok_ty, err_ty, span)
-            case Ref(inner, _):
-                self.infer_result_pattern_strict(explicit_result_owner, variant, payload, inner, span, enforce_non_result)
+            case Ref(inner, _) | Ptr(inner, _) | Isolated(inner) | Unique(inner) | Shared(inner) | Weak(inner):
+                self.infer_result_pattern_with_mode_v1(explicit_result_owner, variant, payload, inner, span, mode)
             case Named(sym, type_args):
                 val sym_name = if self.symbol_names.contains_key(sym.id): self.symbol_names[sym.id] else: ""
                 if sym_name == "Result":
@@ -1362,50 +1421,146 @@ impl HmInferContext:
                         return self.infer_result_pattern_payload(variant, payload, type_args[0], type_args[1], span)
                     self.bind_pattern_payload_fresh(payload)
                     return Ok(())
-                if not enforce_non_result:
+                if mode <= 0:
                     self.bind_pattern_payload_fresh(payload)
                     return Ok(())
                 val shown_pat = if explicit_result_owner: "Result." + option_pattern_shown(variant) else: option_pattern_shown(variant)
                 if sym_name == "Option":
-                    return Err(TypeInferError.Other(
-                        "error[SPL-PAT-001]: pattern `{shown_pat}` expects Result<T, E>, found 'Option' (Result pattern '{variant}' requires a Result scrutinee)",
+                    return self.report_non_result_pattern_v1(
+                        mode,
+                        "pattern `{shown_pat}` expects Result<T, E>, found 'Option' (Result pattern '{variant}' requires a Result scrutinee)",
+                        payload,
                         span
-                    ))
+                    )
                 if self.symbol_kinds.contains_key(sym.id):
                     val sym_kind = self.symbol_kinds[sym.id]
                     val shown_name = if sym_name != "": sym_name else: self.nil_compare_type_name(resolved)
                     if sym_kind == "struct" or sym_kind == "class":
-                        return Err(TypeInferError.Other(
-                            "error[SPL-PAT-001]: pattern `{shown_pat}` expects Result<T, E>, found '{shown_name}' (Result pattern '{variant}' requires a Result scrutinee)",
+                        return self.report_non_result_pattern_v1(
+                            mode,
+                            "pattern `{shown_pat}` expects Result<T, E>, found '{shown_name}' (Result pattern '{variant}' requires a Result scrutinee)",
+                            payload,
                             span
-                        ))
+                        )
                     if sym_kind == "enum":
                         if explicit_result_owner:
-                            return Err(TypeInferError.Other(
-                                "error[SPL-PAT-001]: pattern `{shown_pat}` expects Result<T, E>, found enum '{shown_name}' (Result pattern '{variant}' requires a Result scrutinee)",
+                            return self.report_non_result_pattern_v1(
+                                mode,
+                                "pattern `{shown_pat}` expects Result<T, E>, found enum '{shown_name}' (Result pattern '{variant}' requires a Result scrutinee)",
+                                payload,
                                 span
-                            ))
+                            )
                         val sym_owner = if self.symbol_owners.contains_key(sym.id): self.symbol_owners[sym.id] else: ""
                         if self.has_known_enum_variants(sym.id, sym_owner, sym_name) and not self.enum_has_variant(sym.id, sym_owner, sym_name, variant):
-                            return Err(TypeInferError.Other(
-                                "error[SPL-PAT-001]: pattern `{shown_pat}` expects Result<T, E>, found enum '{shown_name}' (Result pattern '{variant}' requires a Result scrutinee)",
+                            return self.report_non_result_pattern_v1(
+                                mode,
+                                "pattern `{shown_pat}` expects Result<T, E>, found enum '{shown_name}' (Result pattern '{variant}' requires a Result scrutinee)",
+                                payload,
                                 span
-                            ))
+                            )
                 self.bind_pattern_payload_fresh(payload)
                 Ok(())
-            case Any | Error:
+            case Any | Error | Never | TypeParam(_, _) | Projection(_, _):
                 self.bind_pattern_payload_fresh(payload)
                 Ok(())
-            case _:
-                if not enforce_non_result:
+            case Optional(inner) if self.union_allows_result_pattern_v1(explicit_result_owner, variant, [inner]):
+                # `Ok(v)` also matches the present value of an optional. Its type is
+                # a Result, or unknown here (`d.get(k)` of an untyped Dict).
+                self.bind_pattern_payload_fresh(payload)
+                Ok(())
+            case Union(members):
+                if mode <= 0 or self.union_allows_result_pattern_v1(explicit_result_owner, variant, members):
                     self.bind_pattern_payload_fresh(payload)
                     return Ok(())
                 val shown_pat = if explicit_result_owner: "Result." + option_pattern_shown(variant) else: option_pattern_shown(variant)
                 val shown_resolved = self.nil_compare_type_name(resolved)
-                Err(TypeInferError.Other(
-                    "error[SPL-PAT-001]: pattern `{shown_pat}` expects Result<T, E>, found '{shown_resolved}' (Result pattern '{variant}' requires a Result scrutinee)",
+                self.report_non_result_pattern_v1(
+                    mode,
+                    "pattern `{shown_pat}` expects Result<T, E>, found '{shown_resolved}' (Result pattern '{variant}' requires a Result scrutinee)",
+                    payload,
                     span
-                ))
+                )
+            case _:
+                if mode <= 0:
+                    self.bind_pattern_payload_fresh(payload)
+                    return Ok(())
+                val shown_pat = if explicit_result_owner: "Result." + option_pattern_shown(variant) else: option_pattern_shown(variant)
+                val shown_resolved = self.nil_compare_type_name(resolved)
+                self.report_non_result_pattern_v1(
+                    mode,
+                    "pattern `{shown_pat}` expects Result<T, E>, found '{shown_resolved}' (Result pattern '{variant}' requires a Result scrutinee)",
+                    payload,
+                    span
+                )
+
+    fn union_allows_option_pattern_v1(explicit_option_owner: bool, variant: text, members: [HirType]) -> bool:
+        if members.len() == 0:
+            return true
+        for raw_m in members:
+            val m = self.resolve(raw_m)
+            match m.kind:
+                case Optional(_) | Infer(_, _) | Any | Error | Never | TypeParam(_, _) | Projection(_, _):
+                    return true
+                case Ref(inner, _) | Ptr(inner, _) | Isolated(inner) | Unique(inner) | Shared(inner) | Weak(inner):
+                    if self.union_allows_option_pattern_v1(explicit_option_owner, variant, [inner]):
+                        return true
+                case Union(sub_members):
+                    if self.union_allows_option_pattern_v1(explicit_option_owner, variant, sub_members):
+                        return true
+                case Named(sym, _):
+                    val sym_name = if self.symbol_names.contains_key(sym.id): self.symbol_names[sym.id] else: ""
+                    if sym_name == "Option":
+                        return true
+                    if not self.symbol_kinds.contains_key(sym.id):
+                        return true
+                    val sym_kind = self.symbol_kinds[sym.id]
+                    if sym_kind == "struct" or sym_kind == "class" or (sym_kind == "enum" and sym_name == "Result"):
+                        ()
+                    elif sym_kind == "enum":
+                        if not explicit_option_owner:
+                            val sym_owner = if self.symbol_owners.contains_key(sym.id): self.symbol_owners[sym.id] else: ""
+                            if not self.has_known_enum_variants(sym.id, sym_owner, sym_name) or self.enum_has_variant(sym.id, sym_owner, sym_name, variant):
+                                return true
+                    else:
+                        return true
+                case _: ()
+        false
+
+    fn union_allows_result_pattern_v1(explicit_result_owner: bool, variant: text, members: [HirType]) -> bool:
+        if members.len() == 0:
+            return true
+        for raw_m in members:
+            val m = self.resolve(raw_m)
+            match m.kind:
+                case Result(_, _) | Infer(_, _) | Any | Error | Never | TypeParam(_, _) | Projection(_, _):
+                    return true
+                case Optional(inner) | Ref(inner, _) | Ptr(inner, _) | Isolated(inner) | Unique(inner) | Shared(inner) | Weak(inner):
+                    if self.union_allows_result_pattern_v1(explicit_result_owner, variant, [inner]):
+                        return true
+                case Union(sub_members):
+                    if self.union_allows_result_pattern_v1(explicit_result_owner, variant, sub_members):
+                        return true
+                case Named(sym, _):
+                    val sym_name = if self.symbol_names.contains_key(sym.id): self.symbol_names[sym.id] else: ""
+                    if sym_name == "Result":
+                        return true
+                    if sym_name == "Option":
+                        ()
+                    elif not self.symbol_kinds.contains_key(sym.id):
+                        return true
+                    else:
+                        val sym_kind = self.symbol_kinds[sym.id]
+                        if sym_kind == "struct" or sym_kind == "class":
+                            ()
+                        elif sym_kind == "enum":
+                            if not explicit_result_owner:
+                                val sym_owner = if self.symbol_owners.contains_key(sym.id): self.symbol_owners[sym.id] else: ""
+                                if not self.has_known_enum_variants(sym.id, sym_owner, sym_name) or self.enum_has_variant(sym.id, sym_owner, sym_name, variant):
+                                    return true
+                        else:
+                            return true
+                case _: ()
+        false
 
     me bind_pattern_payload_fresh(payload: HirPatternPayload?):
         """Bind every payload leaf in a fallback Option/Result pattern to a
@@ -1877,6 +2032,7 @@ impl HmInferContext:
         """Infer types for all functions in a module."""
         # Register symbol mutability from module symbol table for narrowing
         self.option_census = (env_get("SIMPLE_OPTION_CENSUS") ?? "") == "1"
+        self.result_pattern_mode_v1 = result_pattern_mode_current_v1()
         val previous_errors = self.errors.len()
         self.collect_function_bounds_from_module(module)
         if self.errors.len() != previous_errors: return
@@ -1905,7 +2061,7 @@ impl HmInferContext:
                     # ANY-transport hazard sweep round 3: annotated rebind.
                     val p: HirParam = raw_p
                     param_types = param_types.push(p.type_)
-                val body_return = rti_bootstrap_optional_body_return_v1(module, fn_)
+                val body_return = rti_bootstrap_optional_body_return_v1(module.name, module.symbols, fn_)
                 val declared_ret = if body_return.kind != HirTypeKind.Infer(0, 0):
                     body_return
                 else:
@@ -1934,7 +2090,7 @@ impl HmInferContext:
         self.erased_result_spans = {}
         for key in fn_keys:
             val fn_: HirFunction = module.functions[key]
-            val written = rti_declared_return_v1(module, fn_)
+            val written = rti_declared_return_v1(module.name, module.symbols, fn_)
             written_returns.push(written)
             if written.kind != fn_.return_type.kind or written.kind == HirTypeKind.Error:
                 self.erased_result_spans[fn_.span.start * 0x40000000 + fn_.span.end] = true
@@ -1945,7 +2101,7 @@ impl HmInferContext:
             val symbol = module.symbols.get_symbol(fn_.symbol)
             if symbol.?:
                 self.written_return_type = Some(written_returns[infer_idx])
-                self.infer_function_with_declared_return(fn_, rti_bootstrap_optional_body_return_v1(module, fn_))
+                self.infer_function_with_declared_return(fn_, rti_bootstrap_optional_body_return_v1(module.name, module.symbols, fn_))
                 self.written_return_type = None
                 # Top-level function schemes rebound by `generalize_all` add no
                 # new free variables beyond `module_env_vars`; keep the trail
@@ -2123,7 +2279,7 @@ impl HmInferContext:
 
     me _register_owner_method_aliases(module: HirModule, sym_id: i64, type_name: text, method_name: text, method_sym_id: i64, include_local_sym_ids: bool = true):
         val mod_owner = hm_module_owner_name(module)
-        val owner = hm_module_symbol_owner(module, sym_id, mod_owner)
+        val owner = hm_module_symbol_owner(module.symbols, sym_id, mod_owner)
         self.register_type_method_owner(owner, type_name, method_name)
         if include_local_sym_ids and method_sym_id >= 0:
             self.declared_type_method_symbols["{sym_id}::{method_name}"] = method_sym_id
@@ -2171,7 +2327,7 @@ impl HmInferContext:
 
     me _register_owner_enum_variants(module: HirModule, hir_enum: HirEnum, include_local_sym_ids: bool = true):
         val mod_owner = hm_module_owner_name(module)
-        val owner = hm_module_symbol_owner(module, hir_enum.symbol.id, mod_owner)
+        val owner = hm_module_symbol_owner(module.symbols, hir_enum.symbol.id, mod_owner)
         val enum_name = hir_enum.name
         var variant_names: [text] = []
         if include_local_sym_ids:
@@ -2229,7 +2385,7 @@ impl HmInferContext:
                 self._record_foreign_field_type_syms_v1(module, mod_owner, owner, by_path, base)
             case HirTypeKind.DynTrait(trait_sym):
                 if val sym = module.symbols.get_symbol_raw(trait_sym.id):
-                    val sym_owner = hm_module_symbol_owner(module, trait_sym.id, mod_owner)
+                    val sym_owner = hm_module_symbol_owner(module.symbols, trait_sym.id, mod_owner)
                     self.declared_type_field_sym_names["{owner}::{trait_sym.id}"] = sym.name
                     self.declared_type_field_sym_owners["{owner}::{trait_sym.id}"] = sym_owner
                     if by_path != "" and by_path != owner:
@@ -2237,7 +2393,7 @@ impl HmInferContext:
                         self.declared_type_field_sym_owners["{by_path}::{trait_sym.id}"] = sym_owner
             case HirTypeKind.Named(ref_sym, args):
                 if val sym = module.symbols.get_symbol_raw(ref_sym.id):
-                    val sym_owner = hm_module_symbol_owner(module, ref_sym.id, mod_owner)
+                    val sym_owner = hm_module_symbol_owner(module.symbols, ref_sym.id, mod_owner)
                     self.declared_type_field_sym_names["{owner}::{ref_sym.id}"] = sym.name
                     self.declared_type_field_sym_owners["{owner}::{ref_sym.id}"] = sym_owner
                     if by_path != "" and by_path != owner:
@@ -2256,7 +2412,7 @@ impl HmInferContext:
         if include_local_sym_ids:
             self.declared_type_fields["{sym_id}::{field_name}"] = field_ty
         val mod_owner = hm_module_owner_name(module)
-        val owner = hm_module_symbol_owner(module, sym_id, mod_owner)
+        val owner = hm_module_symbol_owner(module.symbols, sym_id, mod_owner)
         val owner_key = "{owner}::{type_name}::{field_name}"
         self.declared_type_fields[owner_key] = field_ty
         self.declared_type_field_foreign[owner_key] = not include_local_sym_ids
@@ -2295,7 +2451,7 @@ impl HmInferContext:
         var local_trait_methods: Dict<text, [text]> = {}
         for hir_trait in module.traits.values():
             val t_names = hm_trait_method_names(hir_trait)
-            val t_owner = hm_module_symbol_owner(module, hir_trait.symbol.id, mod_owner)
+            val t_owner = hm_module_symbol_owner(module.symbols, hir_trait.symbol.id, mod_owner)
             local_trait_methods["{t_owner}::{hir_trait.name}"] = t_names
             if by_path != "" and by_path != t_owner:
                 var t_explicit = ""
@@ -2321,7 +2477,7 @@ impl HmInferContext:
         for hir_impl in module.impls:
             match hir_impl.type_.kind:
                 case Named(sym_id, impl_type_args):
-                    var target_name = hm_module_symbol_name(module, sym_id.id)
+                    var target_name = hm_module_symbol_name(module.symbols, sym_id.id)
                     if target_name == "" and include_local_sym_ids and self.symbol_names.contains_key(sym_id.id):
                         target_name = self.symbol_names[sym_id.id]
                     if target_name != "":
@@ -2331,8 +2487,8 @@ impl HmInferContext:
                         if hir_impl.has_trait_:
                             match hir_impl.trait_.kind:
                                 case Named(trait_sym_id, _):
-                                    val trait_name = hm_module_symbol_name(module, trait_sym_id.id)
-                                    val trait_owner = hm_module_symbol_owner(module, trait_sym_id.id, mod_owner)
+                                    val trait_name = hm_module_symbol_name(module.symbols, trait_sym_id.id)
+                                    val trait_owner = hm_module_symbol_owner(module.symbols, trait_sym_id.id, mod_owner)
                                     val trait_key = "{trait_owner}::{trait_name}"
                                     if local_trait_methods.contains_key(trait_key):
                                         for tm_name in local_trait_methods[trait_key]:
@@ -2341,7 +2497,7 @@ impl HmInferContext:
                                         for tm_name in project_trait_methods[trait_key]:
                                             self._register_owner_method_aliases(module, sym_id.id, target_name, tm_name, -1, include_local_sym_ids)
                                     else:
-                                        val impl_owner = hm_module_symbol_owner(module, sym_id.id, mod_owner)
+                                        val impl_owner = hm_module_symbol_owner(module.symbols, sym_id.id, mod_owner)
                                         pending.push(HmPendingTraitImplV1(trait_key: trait_key, owner: impl_owner,
                                             alias: hm_owner_method_alias_path_v1(module, sym_id.id, impl_owner),
                                             type_name: target_name))

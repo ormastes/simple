@@ -744,3 +744,6 @@ Traps:
   promotes it after pause. A paused scope cannot be resumed.
 - A freed key is not just a miss: a new copy of the same text can get its address, and the lookup then succeeds.
 - Record: `doc/08_tracking/bug/db/span_intern_path_freed_with_transient_scope_2026-12-24.sdn`.
+
+## Admission checks run once per process (2026-12-31)
+A per-file worker verifies the compiler image, the inventory generation and the snapshot manifest in full once; later checks in that process compare the kernel identity (`scv/compile_blob_witness_v1.spl`, `driver_build/running_image_digest_v1.spl`). Inventory and manifest are verified through one descriptor (two opens of a path can reach two files) and remembered only on ext2/3/4 and only without a writer (`held_file_changes_show_v1`): a writable mapping can change bytes without a new ctime. No trust crosses processes and shared chunks are never covered. Never use `pri` on a struct field in compiler code with a positional constructor: the Rust seed counts it as a field (`doc/08_tracking/bug/seed_pri_field_is_an_extra_struct_slot_2026-12-31.md`). Check admission changes with a seed build of `test/01_unit/lib/scv/native/admission_once_main.spl` (16 s) before a compiler build.

@@ -1,0 +1,642 @@
+# Prevention spec for flat-pool index bounds, parallel-length, slice-overflow,
+# type-tag, and cycle validation across every flat-pool family.
+use std.spec.*
+use compiler.frontend.core.flat_pool_codec.{
+    FLAT_POOL_CODEC_VERSION, FlatPoolReader,
+    flat_pool_enc_i64, flat_pool_enc_text, flat_pool_enc_i64_list,
+    flat_pool_enc_text_list, flat_pool_enc_scalar_i64,
+    flat_pool_dec_i64, flat_pool_dec_bool, flat_pool_dec_text,
+    flat_pool_dec_i64_list, flat_pool_dec_text_list, flat_pool_dec_text_list_list,
+    flat_pool_dec_scalar_i64, flat_pool_dec_scalar_bool, flat_pool_dec_scalar_text}
+use compiler.frontend.flat_ast_bridge.{
+    parse_and_build_module_scoped, flat_pool_capture_arm, flat_pool_capture_take,
+    flat_pool_capture_take_trace, build_module_from_flat_pool_blob, flat_pools_restore_all}
+use compiler.frontend.core._Ast.decl_nodes.{flat_decl_pools_dump, decl_count}
+use compiler.frontend.core._AstExpr.nodes.{flat_expr_pools_dump, expr_count}
+use compiler.frontend.core.ast_stmt.{flat_stmt_pools_dump, stmt_count}
+use compiler.frontend.core.types.{flat_type_pools_dump}
+use compiler.frontend.core.parser.{flat_parser_state_dump}
+use compiler.frontend.core._ParserDecls.extend_decls.{flat_extend_pools_dump}
+use compiler.frontend.core._ParserDecls.enum_module_body.{flat_pending_pools_dump}
+use compiler.frontend.core.static_lock_level_metadata.{flat_lock_level_pools_dump}
+
+val RICH_SOURCE = "use std.spec\n\nstruct Point:\n    x: i64\n    y: text\n\nenum Shape:\n    Empty\n    Circle(r: i64)\n    Pair(i64, text)\n\nimpl Point:\n    fn sum(k: i64) -> i64:\n        self.x + k\n\nextend Shape:\n    complete:\n        geom.Box(i64)\n\nfn work(a: i64, opt: Option<Point>, tbl: Dict<text, i64>, cb: fn(i64) -> i64) -> i64:\n    var total = 0\n    if a > 10:\n        total = a + 1\n    elif a > 5:\n        total = a + 2\n    else:\n        total = a + 3\n    for i in 0..a:\n        total = total + i\n    val picked = match a:\n        case 1: 10\n        case _: total\n    match a:\n        case 0: return picked\n        case _: return cb(picked)\n"
+val RICH_PATH = "src/rich_bounds_fixture.spl"
+
+struct PoolSlice:
+    start: i64
+    end: i64
+
+fn capture_rich() -> (text, [i64]):
+    flat_pool_capture_arm()
+    val _m = parse_and_build_module_scoped(RICH_SOURCE, RICH_PATH, false)
+    val blob = flat_pool_capture_take()
+    val trace = flat_pool_capture_take_trace()
+    (blob, trace)
+
+# Walk a canonical blob using its shape trace and return the exact [start, end)
+# line span of every pool chunk (after line 0 = version header).
+fn locate_pool_slices(blob: text, trace: [i64]) -> [PoolSlice]:
+    val r = FlatPoolReader.new_canonical(blob)
+    val _ver = r.next()
+    var slices: [PoolSlice] = []
+    var i = 0
+    while i < trace.len():
+        val start = r.pos
+        val shape = trace[i] % 16
+        if shape == 1:
+            val _v = flat_pool_dec_i64(r)
+        elif shape == 2:
+            val _v = flat_pool_dec_bool(r)
+        elif shape == 3:
+            val _v = flat_pool_dec_text(r)
+        elif shape == 4:
+            val _v = flat_pool_dec_i64_list(r)
+        elif shape == 5:
+            val _v = flat_pool_dec_text_list(r)
+        elif shape == 6:
+            val _v = flat_pool_dec_text_list_list(r)
+        elif shape == 7:
+            val _v = flat_pool_dec_scalar_i64(r)
+        elif shape == 8:
+            val _v = flat_pool_dec_scalar_bool(r)
+        elif shape == 9:
+            val _v = flat_pool_dec_scalar_text(r)
+        slices.push(PoolSlice(start: start, end: r.pos))
+        i = i + 1
+    expect(r.finish_canonical_frame()).to_be(true)
+    slices
+
+fn pool_lines(blob: text, slices: [PoolSlice], pool_idx: i64) -> [text]:
+    val lines = blob.split("\n")
+    val s = slices[pool_idx]
+    var out: [text] = []
+    var j = s.start
+    while j < s.end:
+        out.push(lines[j])
+        j = j + 1
+    out
+
+fn replace_pool_chunk(blob: text, slices: [PoolSlice], pool_idx: i64, replacement: text) -> text:
+    val lines = blob.split("\n")
+    val s = slices[pool_idx]
+    var parts: [text] = []
+    var j = 0
+    while j < s.start:
+        parts.push(lines[j] + "\n")
+        j = j + 1
+    parts.push(replacement)
+    j = s.end
+    val last = lines.len() - 1
+    while j < last:
+        parts.push(lines[j] + "\n")
+        j = j + 1
+    parts.join("")
+
+fn replace_two_pool_chunks(
+    blob: text, slices: [PoolSlice],
+    idx_a: i64, rep_a: text,
+    idx_b: i64, rep_b: text
+) -> text:
+    val lines = blob.split("\n")
+    val first_i = if idx_a < idx_b: idx_a else: idx_b
+    val second_i = if idx_a < idx_b: idx_b else: idx_a
+    val first_rep = if idx_a < idx_b: rep_a else: rep_b
+    val second_rep = if idx_a < idx_b: rep_b else: rep_a
+    val sa = slices[first_i]
+    val sb = slices[second_i]
+    var parts: [text] = []
+    var j = 0
+    while j < sa.start:
+        parts.push(lines[j] + "\n")
+        j = j + 1
+    parts.push(first_rep)
+    j = sa.end
+    while j < sb.start:
+        parts.push(lines[j] + "\n")
+        j = j + 1
+    parts.push(second_rep)
+    j = sb.end
+    val last = lines.len() - 1
+    while j < last:
+        parts.push(lines[j] + "\n")
+        j = j + 1
+    parts.join("")
+
+fn assert_refused_and_recoverable(damaged: text, valid_blob: text):
+    expect(flat_pools_restore_all(damaged)).to_be(false)
+    val refused = build_module_from_flat_pool_blob(damaged, RICH_SOURCE, RICH_PATH)
+    expect(refused.is_none()).to_be(true)
+    val recovered = build_module_from_flat_pool_blob(valid_blob, RICH_SOURCE, RICH_PATH)
+    expect(recovered.is_some()).to_be(true)
+    val mod = recovered.unwrap()
+    expect(mod.functions.contains("work")).to_be(true)
+    expect(mod.structs.contains("Point")).to_be(true)
+    expect(mod.enums.contains("Shape")).to_be(true)
+    expect(mod.extend_enums.len()).to_equal(1)
+
+fn family_start_index(trace: [i64], family: i64) -> i64:
+    var i = 0
+    while i < trace.len():
+        val f = (trace[i] % 1024) / 16
+        if f == family:
+            return i
+        i = i + 1
+    -1
+
+describe "flat pool index bounds prevention":
+    it "round-trips the rich fixture identically before and after validation":
+        val (valid_blob, trace) = capture_rich()
+        val slices = locate_pool_slices(valid_blob, trace)
+        expect(slices.len()).to_equal(trace.len())
+        expect(flat_pools_restore_all(valid_blob)).to_be(true)
+        val rebuilt = build_module_from_flat_pool_blob(valid_blob, RICH_SOURCE, RICH_PATH)
+        expect(rebuilt.is_some()).to_be(true)
+        val mod = rebuilt.unwrap()
+        expect(mod.functions.len()).to_equal(1)
+        expect(mod.structs.len()).to_equal(1)
+        expect(mod.enums.len()).to_equal(1)
+        expect(mod.impls.len()).to_equal(1)
+        expect(mod.extend_enums.len()).to_equal(1)
+
+    it "rejects corrupted decl, arm, elif, and module_decl_slots indices and mismatched lengths":
+        val (valid_blob, trace) = capture_rich()
+        val slices = locate_pool_slices(valid_blob, trace)
+        val decl_base = family_start_index(trace, 1)
+        expect(decl_base).to_equal(0)
+
+        # Decl pool order in flat_decl_pools_dump:
+        # 0: arm_binding, 1: arm_body, 2: arm_body_flat, 3: arm_guard, 4: arm_pattern, 5: arm_rationale
+        # 6: ast_decl_count_slot, 11: decl_body_stmts, 12: decl_body_stmts_flat, 15: decl_field_bits
+        # 37: decl_ret_type, 38: decl_span, 39: decl_tag, 46: elif_body, 47: elif_cond, 48: elif_else
+        # 51: module_decl_slots
+
+        # 1) OOB arm_pattern expr index (huge positive and negative -2)
+        val arm_pat_r = FlatPoolReader.new_canonical(pool_lines(valid_blob, slices, decl_base + 4).join("\n") + "\n")
+        var bad_arm_pat = flat_pool_dec_i64(arm_pat_r)
+        expect(bad_arm_pat.len()).to_be_greater_than(0)
+        bad_arm_pat[0] = 99999
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, decl_base + 4, flat_pool_enc_i64(bad_arm_pat)),
+            valid_blob)
+        bad_arm_pat[0] = -2
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, decl_base + 4, flat_pool_enc_i64(bad_arm_pat)),
+            valid_blob)
+
+        # 2) Mismatched arm_body vs arm_body_flat and OOB arm_body stmt index
+        val arm_body_r = FlatPoolReader.new_canonical(pool_lines(valid_blob, slices, decl_base + 1).join("\n") + "\n")
+        var bad_arm_body = flat_pool_dec_i64_list(arm_body_r)
+        bad_arm_body[0] = [9999]
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, decl_base + 1, flat_pool_enc_i64_list(bad_arm_body)),
+            valid_blob)
+        val arm_flat_r = FlatPoolReader.new_canonical(pool_lines(valid_blob, slices, decl_base + 2).join("\n") + "\n")
+        var bad_arm_flat = flat_pool_dec_text(arm_flat_r)
+        bad_arm_flat[0] = "9999"
+        assert_refused_and_recoverable(
+            replace_two_pool_chunks(
+                valid_blob, slices,
+                decl_base + 1, flat_pool_enc_i64_list(bad_arm_body),
+                decl_base + 2, flat_pool_enc_text(bad_arm_flat)),
+            valid_blob)
+
+        # 3) Mismatched elif parallel lengths and OOB elif_cond
+        val elif_cond_r = FlatPoolReader.new_canonical(pool_lines(valid_blob, slices, decl_base + 47).join("\n") + "\n")
+        var bad_elif_cond = flat_pool_dec_i64(elif_cond_r)
+        expect(bad_elif_cond.len()).to_be_greater_than(0)
+        bad_elif_cond[0] = 88888
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, decl_base + 47, flat_pool_enc_i64(bad_elif_cond)),
+            valid_blob)
+        bad_elif_cond.push(0)
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, decl_base + 47, flat_pool_enc_i64(bad_elif_cond)),
+            valid_blob)
+
+        # 4) OOB module_decl_slots and decl_span and decl_ret_type (named + wrapper tags)
+        val mod_slots_r = FlatPoolReader.new_canonical(pool_lines(valid_blob, slices, decl_base + 51).join("\n") + "\n")
+        var bad_mod_slots = flat_pool_dec_i64(mod_slots_r)
+        bad_mod_slots[0] = 55555
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, decl_base + 51, flat_pool_enc_i64(bad_mod_slots)),
+            valid_blob)
+
+        val decl_span_r = FlatPoolReader.new_canonical(pool_lines(valid_blob, slices, decl_base + 38).join("\n") + "\n")
+        var bad_decl_span = flat_pool_dec_i64(decl_span_r)
+        bad_decl_span[0] = 999999
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, decl_base + 38, flat_pool_enc_i64(bad_decl_span)),
+            valid_blob)
+
+        val decl_ret_r = FlatPoolReader.new_canonical(pool_lines(valid_blob, slices, decl_base + 37).join("\n") + "\n")
+        var bad_decl_ret = flat_pool_dec_i64(decl_ret_r)
+        # OOB named type tag (TYPE_NAMED_BASE + 999)
+        bad_decl_ret[0] = 10999
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, decl_base + 37, flat_pool_enc_i64(bad_decl_ret)),
+            valid_blob)
+        # OOB function wrapper tag (TYPE_FUNCTION_BASE + 99)
+        bad_decl_ret[0] = 9849
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, decl_base + 37, flat_pool_enc_i64(bad_decl_ret)),
+            valid_blob)
+        # OOB dict wrapper tag (TYPE_DICT_BASE + 99)
+        bad_decl_ret[0] = 1099
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, decl_base + 37, flat_pool_enc_i64(bad_decl_ret)),
+            valid_blob)
+
+        # 5) Mismatched decl_tag length vs ast_decl_count_slot, and DECL_IMPL self-cycle + DECL_ENUM bad counts
+        val decl_tag_r = FlatPoolReader.new_canonical(pool_lines(valid_blob, slices, decl_base + 39).join("\n") + "\n")
+        val orig_decl_tags = flat_pool_dec_i64(decl_tag_r)
+        var bad_decl_tag = orig_decl_tags
+        bad_decl_tag.push(1)
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, decl_base + 39, flat_pool_enc_i64(bad_decl_tag)),
+            valid_blob)
+
+        var impl_di = -1
+        var enum_di = -1
+        var di = 0
+        while di < orig_decl_tags.len():
+            if orig_decl_tags[di] == 9 and impl_di < 0: impl_di = di
+            if orig_decl_tags[di] == 8 and enum_di < 0: enum_di = di
+            di = di + 1
+        expect(impl_di).to_be_greater_than(-1)
+        expect(enum_di).to_be_greater_than(-1)
+
+        val dbody_r = FlatPoolReader.new_canonical(pool_lines(valid_blob, slices, decl_base + 11).join("\n") + "\n")
+        var bad_dbody = flat_pool_dec_i64_list(dbody_r)
+        val dflat_r = FlatPoolReader.new_canonical(pool_lines(valid_blob, slices, decl_base + 12).join("\n") + "\n")
+        var bad_dflat = flat_pool_dec_text(dflat_r)
+        bad_dbody[impl_di] = [impl_di]
+        bad_dflat[impl_di] = "{impl_di}"
+        assert_refused_and_recoverable(
+            replace_two_pool_chunks(
+                valid_blob, slices,
+                decl_base + 11, flat_pool_enc_i64_list(bad_dbody),
+                decl_base + 12, flat_pool_enc_text(bad_dflat)),
+            valid_blob)
+
+        val fbits_r = FlatPoolReader.new_canonical(pool_lines(valid_blob, slices, decl_base + 15).join("\n") + "\n")
+        var bad_fbits = flat_pool_dec_i64_list(fbits_r)
+        bad_fbits[enum_di] = [999, 0, 0]
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, decl_base + 15, flat_pool_enc_i64_list(bad_fbits)),
+            valid_blob)
+
+    it "rejects corrupted expr indices, self-cycles, mismatched lengths, and non-empty sentinels":
+        val (valid_blob, trace) = capture_rich()
+        val slices = locate_pool_slices(valid_blob, trace)
+        val expr_base = family_start_index(trace, 2)
+        expect(expr_base).to_be_greater_than(0)
+
+        # Expr pool order in flat_expr_pools_dump:
+        # 13: expr_args, 14: expr_call_type_args, 19: expr_count_slot, 20: expr_empty_i64,
+        # 21: expr_empty_text, 23: expr_extra, 26: expr_left, 27: expr_right, 29: expr_span,
+        # 30: expr_stmts, 31: expr_tag
+
+        # 1) OOB expr_left, negative expr_left (-2), and self-cycle (expr 0 -> left = 0)
+        val left_r = FlatPoolReader.new_canonical(pool_lines(valid_blob, slices, expr_base + 26).join("\n") + "\n")
+        var bad_left = flat_pool_dec_i64(left_r)
+        expect(bad_left.len()).to_be_greater_than(2)
+        bad_left[0] = 77777
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, expr_base + 26, flat_pool_enc_i64(bad_left)),
+            valid_blob)
+        bad_left[0] = -2
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, expr_base + 26, flat_pool_enc_i64(bad_left)),
+            valid_blob)
+        bad_left[0] = 0
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, expr_base + 26, flat_pool_enc_i64(bad_left)),
+            valid_blob)
+
+        # 2) Two-node expr cycle (0 -> 1 -> 0)
+        val left_r2 = FlatPoolReader.new_canonical(pool_lines(valid_blob, slices, expr_base + 26).join("\n") + "\n")
+        var cyc_left = flat_pool_dec_i64(left_r2)
+        cyc_left[0] = 1
+        cyc_left[1] = 0
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, expr_base + 26, flat_pool_enc_i64(cyc_left)),
+            valid_blob)
+
+        # 3) OOB expr_args on EXPR_MATCH (tag 15) and EXPR_CALL (tag 9)
+        val tag_r = FlatPoolReader.new_canonical(pool_lines(valid_blob, slices, expr_base + 31).join("\n") + "\n")
+        val expr_tags = flat_pool_dec_i64(tag_r)
+        val args_r = FlatPoolReader.new_canonical(pool_lines(valid_blob, slices, expr_base + 13).join("\n") + "\n")
+        val orig_args = flat_pool_dec_i64_list(args_r)
+        var match_expr_i = -1
+        var call_expr_i = -1
+        var ei = 0
+        while ei < expr_tags.len():
+            if expr_tags[ei] == 15 and match_expr_i < 0: match_expr_i = ei
+            if expr_tags[ei] == 9 and call_expr_i < 0: call_expr_i = ei
+            ei = ei + 1
+        expect(match_expr_i).to_be_greater_than(-1)
+        expect(call_expr_i).to_be_greater_than(-1)
+
+        var bad_match_args = orig_args
+        bad_match_args[match_expr_i] = [999]
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, expr_base + 13, flat_pool_enc_i64_list(bad_match_args)),
+            valid_blob)
+
+        val args_r2 = FlatPoolReader.new_canonical(pool_lines(valid_blob, slices, expr_base + 13).join("\n") + "\n")
+        var bad_call_args = flat_pool_dec_i64_list(args_r2)
+        bad_call_args[call_expr_i] = [99999]
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, expr_base + 13, flat_pool_enc_i64_list(bad_call_args)),
+            valid_blob)
+
+        # 4) Non-empty expr_empty_i64 / expr_empty_text sentinel
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, expr_base + 20, flat_pool_enc_i64([1])),
+            valid_blob)
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, expr_base + 21, flat_pool_enc_text(["poison"])),
+            valid_blob)
+
+        # 5) Mismatched expr_tag length vs expr_count_slot
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, expr_base + 19, flat_pool_enc_i64([expr_tags.len() + 1])),
+            valid_blob)
+
+    it "rejects corrupted stmt offsets, counts, overflow, tag-typed bodies, and stmt cycles":
+        val (valid_blob, trace) = capture_rich()
+        val slices = locate_pool_slices(valid_blob, trace)
+        val stmt_base = family_start_index(trace, 3)
+        expect(stmt_base).to_be_greater_than(0)
+
+        # Stmt pool order in flat_stmt_pools_dump:
+        # 0: stmt_body, 1: stmt_body_counts, 2: stmt_body_flat, 3: stmt_body_offsets,
+        # 4: stmt_count_slot, 5: stmt_empty_i64, 7: stmt_expr, 10: stmt_if_single_else,
+        # 13: stmt_span, 14: stmt_tag, 15: stmt_type_tag
+
+        # 1) Negative offset, huge count, and i64-overflow (offset + count)
+        val off_r = FlatPoolReader.new_canonical(pool_lines(valid_blob, slices, stmt_base + 3).join("\n") + "\n")
+        var bad_offs = flat_pool_dec_i64(off_r)
+        val cnt_r = FlatPoolReader.new_canonical(pool_lines(valid_blob, slices, stmt_base + 1).join("\n") + "\n")
+        var bad_cnts = flat_pool_dec_i64(cnt_r)
+        expect(bad_offs.len()).to_be_greater_than(2)
+
+        bad_offs[0] = -1
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, stmt_base + 3, flat_pool_enc_i64(bad_offs)),
+            valid_blob)
+
+        bad_offs[0] = 9223372036854775800
+        bad_cnts[0] = 100
+        assert_refused_and_recoverable(
+            replace_two_pool_chunks(
+                valid_blob, slices,
+                stmt_base + 1, flat_pool_enc_i64(bad_cnts),
+                stmt_base + 3, flat_pool_enc_i64(bad_offs)),
+            valid_blob)
+
+        # 2) OOB stmt_expr, OOB STMT_IF elif_idx, self-cyclic stmt_if_single_else
+        val sexpr_r = FlatPoolReader.new_canonical(pool_lines(valid_blob, slices, stmt_base + 7).join("\n") + "\n")
+        var bad_sexpr = flat_pool_dec_i64(sexpr_r)
+        bad_sexpr[0] = 99999
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, stmt_base + 7, flat_pool_enc_i64(bad_sexpr)),
+            valid_blob)
+
+        val stag_r = FlatPoolReader.new_canonical(pool_lines(valid_blob, slices, stmt_base + 14).join("\n") + "\n")
+        val stags = flat_pool_dec_i64(stag_r)
+        var if_stmt_i = -1
+        var si = 0
+        while si < stags.len():
+            if stags[si] == 6 and if_stmt_i < 0: if_stmt_i = si
+            si = si + 1
+        expect(if_stmt_i).to_be_greater_than(-1)
+
+        val stype_r = FlatPoolReader.new_canonical(pool_lines(valid_blob, slices, stmt_base + 15).join("\n") + "\n")
+        var bad_stype = flat_pool_dec_i64(stype_r)
+        bad_stype[if_stmt_i] = 999
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, stmt_base + 15, flat_pool_enc_i64(bad_stype)),
+            valid_blob)
+
+        val selse_r = FlatPoolReader.new_canonical(pool_lines(valid_blob, slices, stmt_base + 10).join("\n") + "\n")
+        var bad_selse = flat_pool_dec_i64(selse_r)
+        bad_selse[if_stmt_i] = if_stmt_i
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, stmt_base + 10, flat_pool_enc_i64(bad_selse)),
+            valid_blob)
+
+        # 3) Non-empty stmt_empty_i64 and mismatched stmt_count_slot
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, stmt_base + 5, flat_pool_enc_i64([42])),
+            valid_blob)
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, stmt_base + 4, flat_pool_enc_i64([stags.len() + 3])),
+            valid_blob)
+
+    it "rejects corrupted type, span, wrapper-cycle, extend, pending, and parser pools":
+        val (valid_blob, trace) = capture_rich()
+        val slices = locate_pool_slices(valid_blob, trace)
+        val type_base = family_start_index(trace, 4)
+        val par_base = family_start_index(trace, 5)
+        val ext_base = family_start_index(trace, 6)
+        val pend_base = family_start_index(trace, 7)
+        expect(type_base).to_be_greater_than(0)
+        expect(par_base).to_be_greater_than(type_base)
+        expect(ext_base).to_be_greater_than(par_base)
+        expect(pend_base).to_be_greater_than(ext_base)
+
+        # Type pool order in flat_type_pools_dump (v22 with array_generic_sizes at 1):
+        # 6: dict_type_keys, 14: function_param_tags, 15: function_ret_tags,
+        # 32: option_generic_inner_tags, 43: span_pool_end
+        # 1) Self-cyclic Option<Option<...>> wrapper (option_generic_inner_tags[0] = 300)
+        val opt_r = FlatPoolReader.new_canonical(pool_lines(valid_blob, slices, type_base + 32).join("\n") + "\n")
+        var bad_opt = flat_pool_dec_i64(opt_r)
+        expect(bad_opt.len()).to_be_greater_than(0)
+        bad_opt[0] = 300
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, type_base + 32, flat_pool_enc_i64(bad_opt)),
+            valid_blob)
+
+        # 2) Self-cyclic fn type wrapper (function_ret_tags[0] = 9750)
+        val fn_ret_r = FlatPoolReader.new_canonical(pool_lines(valid_blob, slices, type_base + 15).join("\n") + "\n")
+        var bad_fn_ret = flat_pool_dec_i64(fn_ret_r)
+        expect(bad_fn_ret.len()).to_be_greater_than(0)
+        bad_fn_ret[0] = 9750
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, type_base + 15, flat_pool_enc_i64(bad_fn_ret)),
+            valid_blob)
+
+        # 3) Mismatched dict_type_keys vs dict_type_values and mismatched span_pool_end
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, type_base + 6, flat_pool_enc_i64([])),
+            valid_blob)
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, type_base + 43, flat_pool_enc_i64([0])),
+            valid_blob)
+
+        # 4) Extend pool order: 0: EXTEND_CLOSURES, 1: EXTEND_CTOR_COUNTS, 5: EXTEND_CTOR_TYPE_IDS
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, ext_base + 1, flat_pool_enc_i64([99])),
+            valid_blob)
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, ext_base + 1, flat_pool_enc_i64([-1])),
+            valid_blob)
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, ext_base + 5, flat_pool_enc_i64([10999])),
+            valid_blob)
+
+        # 5) Pending pool order: 8: PENDING_SFFI_KEYS, 9: PENDING_SFFI_VALUES
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, pend_base + 8, flat_pool_enc_text(["orphan_key"])),
+            valid_blob)
+
+        # 6) Parser pool order: 14: par_warnings_file_start (scalar i64)
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, par_base + 14, flat_pool_enc_scalar_i64(999)),
+            valid_blob)
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, par_base + 14, flat_pool_enc_scalar_i64(-1)),
+            valid_blob)
+
+    it "rejects injected expr_args/expr_stmts on literal tags and out-of-range expr tags":
+        val (valid_blob, trace) = capture_rich()
+        val slices = locate_pool_slices(valid_blob, trace)
+        val expr_base = family_start_index(trace, 2)
+        val tag_r = FlatPoolReader.new_canonical(pool_lines(valid_blob, slices, expr_base + 31).join("\n") + "\n")
+        val expr_tags = flat_pool_dec_i64(tag_r)
+        var int_lit_i = -1
+        var ei = 0
+        while ei < expr_tags.len():
+            if expr_tags[ei] == 1 and int_lit_i < 0: int_lit_i = ei
+            ei = ei + 1
+        expect(int_lit_i).to_be_greater_than(-1)
+
+        # P1-1: OOB expr_args on EXPR_INT_LIT must be refused without crashing DFS color[nxt]
+        val args_r = FlatPoolReader.new_canonical(pool_lines(valid_blob, slices, expr_base + 13).join("\n") + "\n")
+        var bad_args = flat_pool_dec_i64_list(args_r)
+        bad_args[int_lit_i] = [99999]
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, expr_base + 13, flat_pool_enc_i64_list(bad_args)),
+            valid_blob)
+
+        # Non-empty expr_stmts on EXPR_INT_LIT must be refused
+        val stmts_r = FlatPoolReader.new_canonical(pool_lines(valid_blob, slices, expr_base + 30).join("\n") + "\n")
+        var bad_stmts = flat_pool_dec_i64_list(stmts_r)
+        bad_stmts[int_lit_i] = [0]
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, expr_base + 30, flat_pool_enc_i64_list(bad_stmts)),
+            valid_blob)
+
+        # Out-of-range expr_tag (99 and unused tag 42) must be refused
+        var bad_tags = expr_tags
+        bad_tags[int_lit_i] = 99
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, expr_base + 31, flat_pool_enc_i64(bad_tags)),
+            valid_blob)
+        bad_tags[int_lit_i] = 42
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, expr_base + 31, flat_pool_enc_i64(bad_tags)),
+            valid_blob)
+
+    it "rejects arm_pattern mutated to EXPR_MATCH or EXPR_ASM_MATCH without crashing capture_write_check":
+        val (valid_blob, trace) = capture_rich()
+        val slices = locate_pool_slices(valid_blob, trace)
+        val decl_base = family_start_index(trace, 1)
+        val expr_base = family_start_index(trace, 2)
+
+        # Locate an EXPR_MATCH (tag 15) node in RICH_SOURCE
+        val tag_r = FlatPoolReader.new_canonical(pool_lines(valid_blob, slices, expr_base + 31).join("\n") + "\n")
+        val expr_tags = flat_pool_dec_i64(tag_r)
+        var match_expr_i = -1
+        var ei = 0
+        while ei < expr_tags.len():
+            if expr_tags[ei] == 15 and match_expr_i < 0: match_expr_i = ei
+            ei = ei + 1
+        expect(match_expr_i).to_be_greater_than(-1)
+
+        # Mutate arm_pattern[0] -> EXPR_MATCH node
+        val arm_pat_r = FlatPoolReader.new_canonical(pool_lines(valid_blob, slices, decl_base + 4).join("\n") + "\n")
+        var bad_arm_pat = flat_pool_dec_i64(arm_pat_r)
+        bad_arm_pat[0] = match_expr_i
+        assert_refused_and_recoverable(
+            replace_pool_chunk(valid_blob, slices, decl_base + 4, flat_pool_enc_i64(bad_arm_pat)),
+            valid_blob)
+
+        # Also test EXPR_ASM_MATCH (tag 48) in arm_pattern[0]
+        val asm_src = "fn pick(a: i64) -> i64:\n    asm match:\n        case [x86_64]:\n            \"nop\"\n        case _:\n            \"nop\"\n    match a:\n        case 1: return 2\n        case _: return 3\n"
+        val asm_path = "src/asm_match_pat_fixture.spl"
+        flat_pool_capture_arm()
+        val _am = parse_and_build_module_scoped(asm_src, asm_path, false)
+        val asm_blob = flat_pool_capture_take()
+        val asm_trace = flat_pool_capture_take_trace()
+        val asm_slices = locate_pool_slices(asm_blob, asm_trace)
+        val asm_decl_base = family_start_index(asm_trace, 1)
+        val asm_expr_base = family_start_index(asm_trace, 2)
+        val asm_tag_r = FlatPoolReader.new_canonical(pool_lines(asm_blob, asm_slices, asm_expr_base + 31).join("\n") + "\n")
+        val asm_tags = flat_pool_dec_i64(asm_tag_r)
+        var asm_match_i = -1
+        var ai = 0
+        while ai < asm_tags.len():
+            if asm_tags[ai] == 48 and asm_match_i < 0: asm_match_i = ai
+            ai = ai + 1
+        expect(asm_match_i).to_be_greater_than(-1)
+        val asm_pat_r = FlatPoolReader.new_canonical(pool_lines(asm_blob, asm_slices, asm_decl_base + 4).join("\n") + "\n")
+        var bad_asm_pat = flat_pool_dec_i64(asm_pat_r)
+        bad_asm_pat[0] = asm_match_i
+        val damaged_asm = replace_pool_chunk(asm_blob, asm_slices, asm_decl_base + 4, flat_pool_enc_i64(bad_asm_pat))
+        expect(flat_pools_restore_all(damaged_asm)).to_be(false)
+        expect(build_module_from_flat_pool_blob(damaged_asm, asm_src, asm_path).is_none()).to_be(true)
+        expect(build_module_from_flat_pool_blob(asm_blob, asm_src, asm_path).is_some()).to_be(true)
+
+    it "round-trips a valid user struct named named_0 without false rejection":
+        val named0_src = "struct named_0:\n    x: i64\n\nfn make_named_0(v: named_0) -> named_0:\n    v\n"
+        val named0_path = "src/named_0_fixture.spl"
+        flat_pool_capture_arm()
+        val _m0 = parse_and_build_module_scoped(named0_src, named0_path, false)
+        val named0_blob = flat_pool_capture_take()
+        expect(flat_pools_restore_all(named0_blob)).to_be(true)
+        val rebuilt = build_module_from_flat_pool_blob(named0_blob, named0_src, named0_path)
+        expect(rebuilt.is_some()).to_be(true)
+        val mod = rebuilt.unwrap()
+        expect(mod.structs.contains("named_0")).to_be(true)
+        expect(mod.functions.contains("make_named_0")).to_be(true)
+
+    it "resets pools on bad codec version and rejects negative EXPR_SLICE extra":
+        val (valid_blob, _trace) = capture_rich()
+        expect(flat_pools_restore_all(valid_blob)).to_be(true)
+        expect(decl_count()).to_be_greater_than(0)
+        expect(expr_count()).to_be_greater_than(0)
+        expect(stmt_count()).to_be_greater_than(0)
+
+        # P2-2a: bad codec version must reset live pools rather than leaving stale nodes
+        expect(flat_pools_restore_all("spl-flatpool-v0-foreign\n0\n")).to_be(false)
+        expect(decl_count()).to_equal(0)
+        expect(expr_count()).to_equal(0)
+        expect(stmt_count()).to_equal(0)
+
+        # P2-2b: EXPR_SLICE (tag 29) with extra < 0 must be refused
+        val slice_src = "fn cut(s: text) -> text:\n    s[1:3]\n"
+        val slice_path = "src/slice_fixture.spl"
+        flat_pool_capture_arm()
+        val _sm = parse_and_build_module_scoped(slice_src, slice_path, false)
+        val slice_blob = flat_pool_capture_take()
+        val slice_trace = flat_pool_capture_take_trace()
+        val slice_slices = locate_pool_slices(slice_blob, slice_trace)
+        val slice_expr_base = family_start_index(slice_trace, 2)
+        val stag_r = FlatPoolReader.new_canonical(pool_lines(slice_blob, slice_slices, slice_expr_base + 31).join("\n") + "\n")
+        val stags = flat_pool_dec_i64(stag_r)
+        var slice_i = -1
+        var si = 0
+        while si < stags.len():
+            if stags[si] == 29 and slice_i < 0: slice_i = si
+            si = si + 1
+        expect(slice_i).to_be_greater_than(-1)
+        val extra_r = FlatPoolReader.new_canonical(pool_lines(slice_blob, slice_slices, slice_expr_base + 23).join("\n") + "\n")
+        var bad_extra = flat_pool_dec_i64(extra_r)
+        bad_extra[slice_i] = -1
+        val damaged_slice = replace_pool_chunk(slice_blob, slice_slices, slice_expr_base + 23, flat_pool_enc_i64(bad_extra))
+        expect(flat_pools_restore_all(damaged_slice)).to_be(false)
+        expect(build_module_from_flat_pool_blob(damaged_slice, slice_src, slice_path).is_none()).to_be(true)
+        expect(build_module_from_flat_pool_blob(slice_blob, slice_src, slice_path).is_some()).to_be(true)

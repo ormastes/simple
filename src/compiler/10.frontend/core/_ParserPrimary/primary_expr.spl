@@ -15,8 +15,8 @@ use compiler.core.tokens.{tok_kind_name, keyword_lookup}
 use compiler.frontend.core.parser_identifiers.{declaration_identifier_text}
 use compiler.frontend.trace_policy.{frontend_compiler_trace_enabled}
 use compiler.core.tokens.{TOK_INT_LIT, TOK_FLOAT_LIT, TOK_STRING_LIT}
-use compiler.core.tokens.{TOK_BOOL_LIT, TOK_NIL_LIT, TOK_IDENT}
-use compiler.core.tokens.{TOK_KW_IF, TOK_KW_MATCH, TOK_KW_CASE}
+use compiler.core.tokens.{TOK_BOOL_LIT, TOK_NIL_LIT, TOK_IDENT, TOK_ASSIGN}
+use compiler.core.tokens.{TOK_KW_IF, TOK_KW_ELIF, TOK_KW_ELSE, TOK_KW_MATCH, TOK_KW_CASE}
 use compiler.core.tokens.{TOK_KW_RETURN, TOK_KW_BREAK, TOK_KW_CONTINUE}
 use compiler.core.tokens.{TOK_KW_NOT}
 use compiler.core.tokens.{TOK_KW_PASS, TOK_KW_PASS_TODO, TOK_KW_PASS_DO_NOTHING, TOK_KW_PASS_DN}
@@ -42,7 +42,7 @@ use compiler.core.tokens.{TOK_IDENT, TOK_UNDERSCORE}
 use compiler.core.ast.{expr_int_lit, expr_float_lit, expr_raw_string_lit}
 use compiler.core.ast.{expr_bool_lit, expr_nil_lit, expr_custom_block}
 use compiler.frontend.core._AstExpr.nodes.{expr_ident, expr_string_lit, expr_call_named, expr_owner_str_set, expr_set_call_type_args}
-use compiler.core.ast.{expr_unary, expr_call, expr_array_lit, expr_array_repeat, expr_method_call, expr_lambda}
+use compiler.core.ast.{expr_unary, expr_call, expr_array_lit, expr_array_repeat, expr_method_call, expr_lambda, expr_lambda_param}
 use compiler.core.ast.{expr_block, expr_tuple}
 use compiler.core.ast.{expr_return_expr, expr_break_expr, expr_continue_expr}
 use compiler.core.ast.{expr_unit, expr_pass, expr_pass_with_msg, expr_pass_todo, expr_pass_todo_call, expr_pass_do_nothing, expr_pass_dn}
@@ -72,12 +72,12 @@ use compiler.core.parser.{parser_guarded_int_text}
 use compiler.frontend.core._ParserPrimary.unsigned_integer_literals.{parser_unsigned_integer_suffix, parse_unsigned_int_literal_text}
 use compiler.core.parser.{parser_has_errors}
 use compiler.core.parser.{parser_new_paren_sigil_kind}
-use compiler.core.parser.{parser_parse_type}
+use compiler.core.parser.{parser_parse_type, parser_parse_type_with_union}
 
 # Forward declarations for mutual recursion
 use compiler.frontend.core.parser_stmts.{parse_block, parse_statement, parse_if_expr, parse_unsafe_block_expr_if_present}
 use compiler.frontend.core.parser_stmts.{parse_match_stmt_tail, parse_match_expr_tail, g33_kw_ident_follow}
-use compiler.frontend.core.parser_expr.{parse_expr, parse_not, parse_unary, parser_in_pattern_context, parser_paren_expr_mark, brace_struct_suppress_set}
+use compiler.frontend.core.parser_expr.{parse_expr, parse_bit_xor, parse_not, parse_unary, parser_in_pattern_context, parser_paren_expr_mark, brace_struct_suppress_set}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 
 fn parser_primary_trace_enabled() -> bool:
@@ -246,6 +246,15 @@ fn _parse_lambda_expr_body(remedy: text) -> i64:
             parser_tok_restore(end_nums, end_text)
     body
 
+# Optional `= expr` after a lambda parameter (seed twin:
+# parse_lambda_param_default). In the pipe form a top-level `|` closes the
+# parameter list, so the default stops below bitwise-or there.
+fn _parse_lambda_param(name: text, in_pipes: bool) -> i64:
+    if par_kind_get() != TOK_ASSIGN:
+        return expr_ident(name, 0)
+    parser_advance()
+    expr_lambda_param(name, if in_pipes: parse_bit_xor() else: parse_expr())
+
 pub fn parse_fn_lambda_after_kw_typed() -> (i64, i64):
     val representation_owner = representation_declaration_begin_v1("nested_callable")
     parser_lexical_scope_enter()
@@ -258,14 +267,14 @@ pub fn parse_fn_lambda_after_kw_typed() -> (i64, i64):
         val fn_p0 = par_text_get()
         if par_kind_get() == 6 or par_kind_get() == 169:
             parser_advance()
-            fn_param_names.push(expr_ident(fn_p0, 0))
             var fn_p0_ty = 0
             if par_kind_get() == 161:
                 parser_advance()
-                fn_p0_ty = parser_parse_type()
+                fn_p0_ty = parser_parse_type_with_union()
                 if fn_p0_ty > 0:
                     fn_has_param_types = true
             fn_param_types.push(fn_p0_ty)
+            fn_param_names.push(_parse_lambda_param(fn_p0, false))
             while true:
                 if par_kind_get() != 160:
                     break
@@ -276,22 +285,22 @@ pub fn parse_fn_lambda_after_kw_typed() -> (i64, i64):
                 var fn_pn_added = false
                 if par_kind_get() == 6 or par_kind_get() == 169:
                     parser_advance()
-                    fn_param_names.push(expr_ident(fn_pn, 0))
                     fn_pn_added = true
                 var fn_pn_ty = 0
                 if par_kind_get() == 161:
                     parser_advance()
-                    fn_pn_ty = parser_parse_type()
+                    fn_pn_ty = parser_parse_type_with_union()
                     if fn_pn_ty > 0:
                         fn_has_param_types = true
                 if fn_pn_added:
                     fn_param_types.push(fn_pn_ty)
+                    fn_param_names.push(_parse_lambda_param(fn_pn, false))
     parser_expect(141)
     # Optional return type: -> Type
     var fn_ret_type = 0
     if par_kind_get() == 167:
         parser_advance()
-        fn_ret_type = parser_parse_type()
+        fn_ret_type = parser_parse_type_with_union()
     # Anonymous `fn(...)` block lambdas can appear inside a call's parens.
     # Match the backslash-lambda path below: enable forced indentation before
     # consuming `:` so the following newline/body indentation is not suppressed
@@ -1112,12 +1121,13 @@ pub fn parse_primary_expr() -> i64:
 
     if par_kind_get() == 49:
         parser_advance()
-        val is_nl = par_kind_get() == 180
-        val is_ded = par_kind_get() == 182
-        val is_eof = par_kind_get() == 190
-        val no_value = is_nl or is_ded
-        val no_val2 = no_value or is_eof
-        if no_val2:
+        val next_kind = par_kind_get()
+        val no_value = (next_kind == TOK_NEWLINE or next_kind == TOK_DEDENT or
+            next_kind == TOK_EOF or next_kind == TOK_SEMICOLON or
+            next_kind == TOK_KW_ELSE or next_kind == TOK_KW_ELIF or
+            next_kind == TOK_RBRACE or next_kind == TOK_RPAREN or
+            next_kind == TOK_RBRACKET or next_kind == TOK_COMMA)
+        if no_value:
             return expr_return_expr(-1, 0)
         val ret_val = parse_expr()
         return expr_return_expr(ret_val, 0)
@@ -1219,13 +1229,13 @@ pub fn parse_primary_expr() -> i64:
                     break
                 val pipe_pn = par_text_get()
                 parser_advance()
-                pipe_params.push(expr_ident(pipe_pn, 0))
                 # Optional per-param type. Use parser_parse_type (single type),
                 # NOT parser_parse_type_with_union: the union form continues
                 # through `|` and would swallow this lambda's own closing pipe.
                 if par_kind_get() == 161:
                     parser_advance()
                     parser_parse_type()
+                pipe_params.push(_parse_lambda_param(pipe_pn, true))
                 if par_kind_get() != 160:
                     break
                 parser_advance()
@@ -1243,6 +1253,7 @@ pub fn parse_primary_expr() -> i64:
     #         \(x): expr      — single param (parenthesized)
     #         \x, y: expr     — multiple params (comma-separated idents before :)
     #         \(x, y): expr   — multiple params (parenthesized)
+    #         \x = 1: expr    — default for an omitted argument (every form)
     #         \: (newline+indent block) — block body
     if par_kind_get() == 220:
         parser_lexical_scope_enter()
@@ -1259,7 +1270,7 @@ pub fn parse_primary_expr() -> i64:
                 else:
                     val p0 = par_text_get()
                     parser_advance()
-                    lam_params.push(expr_ident(p0, 0))
+                    lam_params.push(_parse_lambda_param(p0, false))
                     while true:
                         if par_kind_get() != 160:
                             break
@@ -1269,12 +1280,12 @@ pub fn parse_primary_expr() -> i64:
                             break
                         val pn = par_text_get()
                         parser_advance()
-                        lam_params.push(expr_ident(pn, 0))
+                        lam_params.push(_parse_lambda_param(pn, false))
                 parser_expect(141)
         elif par_kind_get() == 6 or par_kind_get() == 169:
             val p0 = par_text_get()
             parser_advance()
-            lam_params.push(expr_ident(p0, 0))
+            lam_params.push(_parse_lambda_param(p0, false))
             while true:
                 if par_kind_get() != 160:
                     break
@@ -1284,7 +1295,7 @@ pub fn parse_primary_expr() -> i64:
                     break
                 val pn = par_text_get()
                 parser_advance()
-                lam_params.push(expr_ident(pn, 0))
+                lam_params.push(_parse_lambda_param(pn, false))
         # Enable forced indentation BEFORE consuming ':' so the lexer keeps
         # emitting real NEWLINE/INDENT/DEDENT for this lambda's own body even
         # though we may be inside a call's parens (paren_depth > 0), where

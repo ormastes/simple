@@ -1,0 +1,546 @@
+# Contact points of boxes and spheres, worked out in objects that the caller keeps.
+#
+# PhysicsWorld3D owns one BoxManifold3D and one TouchPoint3D and reuses them for every
+# pair, so the narrow phase takes no memory. collision3d.spl has the same tests as
+# plain functions for single calls.
+
+use std.common.math.{math_sqrt, math_abs}
+use std.nogc_async_mut.engine.physics.data.float_array.{float_array}
+
+# A later axis replaces the current best only when its overlap is clearly
+# smaller. This keeps the feature ids from alternating between axes that are
+# equal up to rounding (stacked boxes, nearly parallel edges).
+val SAT_AXIS_BIAS: f64 = 0.999
+
+fn _zeros(count: i64) -> [f64]:
+    var numbers = float_array()
+    while numbers.len() < count:
+        numbers.push(0.0)
+    numbers
+
+fn _sign(v: f64) -> f64:
+    if v < 0.0: -1.0 else: 1.0
+
+fn _clamp(v: f64, limit: f64) -> f64:
+    if v > limit: limit else: (if v < 0.0 - limit: 0.0 - limit else: v)
+
+# A box in world space. `r` is its row-major rotation matrix; the columns are the box
+# axes. A quaternion of any non-zero length works, the zero one gives the identity.
+class OrientedBox3D:
+    x: f64
+    y: f64
+    z: f64
+    half: [f64]
+    r: [f64]
+
+    static fn create() -> OrientedBox3D:
+        OrientedBox3D(x: 0.0, y: 0.0, z: 0.0, half: _zeros(3), r: _zeros(9))
+
+    me place(x: f64, y: f64, z: f64, hx: f64, hy: f64, hz: f64, qw: f64, qx: f64, qy: f64, qz: f64):
+        self.x = x
+        self.y = y
+        self.z = z
+        self.half[0] = hx
+        self.half[1] = hy
+        self.half[2] = hz
+        val len_sq = qw * qw + qx * qx + qy * qy + qz * qz
+        val s = if len_sq > 0.0: 2.0 / len_sq else: 0.0
+        self.r[0] = 1.0 - s * (qy * qy + qz * qz)
+        self.r[1] = s * (qx * qy - qw * qz)
+        self.r[2] = s * (qx * qz + qw * qy)
+        self.r[3] = s * (qx * qy + qw * qz)
+        self.r[4] = 1.0 - s * (qx * qx + qz * qz)
+        self.r[5] = s * (qy * qz - qw * qx)
+        self.r[6] = s * (qx * qz - qw * qy)
+        self.r[7] = s * (qy * qz + qw * qx)
+        self.r[8] = 1.0 - s * (qx * qx + qy * qy)
+
+    # Component of (x, y, z) along box axis k.
+    fn along(k: i64, x: f64, y: f64, z: f64) -> f64:
+        self.r[k] * x + self.r[3 + k] * y + self.r[6 + k] * z
+
+    # Half length of the shadow on world axis `row`.
+    fn reach(row: i64) -> f64:
+        math_abs(self.r[3 * row]) * self.half[0] + math_abs(self.r[3 * row + 1]) * self.half[1] + math_abs(self.r[3 * row + 2]) * self.half[2]
+
+# A convex outline. Ids 0..3 are the corners of the incident face; the clip plane p
+# adds 4 + 2p where the outline leaves it and 5 + 2p where the outline returns, so ids
+# are distinct within one face.
+class Outline3D:
+    x: [f64]
+    y: [f64]
+    z: [f64]
+    id: [i64]
+    count: i64
+
+    # Four corners cut by four planes have at most eight.
+    static fn create() -> Outline3D:
+        Outline3D(x: _zeros(8), y: _zeros(8), z: _zeros(8), id: [0, 0, 0, 0, 0, 0, 0, 0], count: 0)
+
+    me add(x: f64, y: f64, z: f64, id: i64):
+        val i = self.count
+        self.x[i] = x
+        self.y[i] = y
+        self.z[i] = z
+        self.id[i] = id
+        self.count = i + 1
+
+class BoxManifold3D:
+    a: OrientedBox3D
+    b: OrientedBox3D
+    # Axis of least overlap: a faces 0..2, b faces 3..5, edge pairs 6..14. The unit
+    # normal n points from a to b.
+    axis: i64
+    depth: f64
+    nx: f64
+    ny: f64
+    nz: f64
+    # Cosines between the axes of a (rows) and b (columns), and their magnitudes
+    c: [f64]
+    size: [f64]
+    face: Outline3D
+    spare: Outline3D
+    # The contact points in world space
+    count: i64
+    px: [f64]
+    py: [f64]
+    pz: [f64]
+    deep: [f64]
+    feature_a: i64
+    feature_b: [i64]
+
+    static fn create() -> BoxManifold3D:
+        BoxManifold3D(
+            a: OrientedBox3D.create(), b: OrientedBox3D.create(),
+            axis: -1, depth: 0.0, nx: 0.0, ny: 1.0, nz: 0.0, c: _zeros(9), size: _zeros(9),
+            face: Outline3D.create(), spare: Outline3D.create(),
+            count: 0, px: _zeros(8), py: _zeros(8), pz: _zeros(8), deep: _zeros(8),
+            feature_a: 0, feature_b: [0, 0, 0, 0, 0, 0, 0, 0]
+        )
+
+    # Finds the contact points of a and b: none when the boxes are apart, one for crossed
+    # edges, up to four corners of the clipped incident face otherwise. Every point has
+    # the depth of its own corner. The order follows the outline of the incident face.
+    # Feature ids: a face k -> 2k+1 / 2k+2, b face k -> 11+2k / 12+2k, edge pair
+    # (i, j) -> 20+i / 30+j, with 100 * corner id added to those of b, so that each
+    # point can be recognised in the next step.
+    me collide():
+        self.count = 0
+        if not self.find_axis(): return
+        val k = self.axis
+        if k < 3:
+            self.feature_a = 2 * k + 1
+            self.cut_face(self.a, self.b, k, self.nx, self.ny, self.nz)
+            self.keep_corners(self.a, k, self.nx, self.ny, self.nz, 2 * k + 2)
+        elif k < 6:
+            self.feature_a = 2 * k + 5
+            self.cut_face(self.b, self.a, k - 3, 0.0 - self.nx, 0.0 - self.ny, 0.0 - self.nz)
+            self.keep_corners(self.b, k - 3, 0.0 - self.nx, 0.0 - self.ny, 0.0 - self.nz, 2 * k + 6)
+        # Crossed edges, or a face that only grazes the reference outline.
+        if self.count == 0: self.touch_once()
+
+    # Separating axis test (Gottschalk et al.) in the order a faces, b faces, edge pairs.
+    # False when an axis separates the boxes or they only touch.
+    me find_axis() -> bool:
+        val a = self.a
+        val b = self.b
+        val dx = b.x - a.x
+        val dy = b.y - a.y
+        val dz = b.z - a.z
+        var i = 0
+        while i < 3:
+            var j = 0
+            while j < 3:
+                val cosine = a.r[i] * b.r[j] + a.r[3 + i] * b.r[3 + j] + a.r[6 + i] * b.r[6 + j]
+                self.c[3 * i + j] = cosine
+                self.size[3 * i + j] = math_abs(cosine)
+                j = j + 1
+            i = i + 1
+        self.axis = -1
+        self.depth = 0.0
+        var turned = 1.0
+        i = 0
+        while i < 3:
+            val dist = a.along(i, dx, dy, dz)
+            val overlap = a.half[i] + (self.size[3 * i] * b.half[0] + self.size[3 * i + 1] * b.half[1] + self.size[3 * i + 2] * b.half[2]) - math_abs(dist)
+            if not (overlap > 0.0): return false
+            if i == 0 or overlap < self.depth:
+                self.axis = i
+                self.depth = overlap
+                turned = _sign(dist)
+            i = i + 1
+        i = 0
+        while i < 3:
+            val dist = b.along(i, dx, dy, dz)
+            val overlap = b.half[i] + (self.size[i] * a.half[0] + self.size[3 + i] * a.half[1] + self.size[6 + i] * a.half[2]) - math_abs(dist)
+            if not (overlap > 0.0): return false
+            if overlap < self.depth * SAT_AXIS_BIAS:
+                self.axis = 3 + i
+                self.depth = overlap
+                turned = _sign(dist)
+            i = i + 1
+        val along_0 = a.along(0, dx, dy, dz)
+        val along_1 = a.along(1, dx, dy, dz)
+        val along_2 = a.along(2, dx, dy, dz)
+        i = 0
+        while i < 3:
+            val i1 = (i + 1) % 3
+            val i2 = (i + 2) % 3
+            val along_i1 = if i == 0: along_1 else: (if i == 1: along_2 else: along_0)
+            val along_i2 = if i == 0: along_2 else: (if i == 1: along_0 else: along_1)
+            var j = 0
+            while j < 3:
+                val j1 = (j + 1) % 3
+                val j2 = (j + 2) % 3
+                val len_sq = 1.0 - self.c[3 * i + j] * self.c[3 * i + j]
+                # Parallel edges: a face axis already covers this direction.
+                if len_sq >= 0.000001:
+                    val dist = self.c[3 * i1 + j] * along_i2 - self.c[3 * i2 + j] * along_i1
+                    val room = a.half[i1] * self.size[3 * i2 + j] + a.half[i2] * self.size[3 * i1 + j] +
+                        b.half[j1] * self.size[3 * i + j2] + b.half[j2] * self.size[3 * i + j1] - math_abs(dist)
+                    if not (room > 0.0): return false
+                    val overlap = room / math_sqrt(len_sq)
+                    if overlap < self.depth * SAT_AXIS_BIAS:
+                        self.axis = 6 + 3 * i + j
+                        self.depth = overlap
+                        turned = _sign(dist)
+                j = j + 1
+            i = i + 1
+        self.aim_normal(turned)
+        true
+
+    me aim_normal(turned: f64):
+        val k = self.axis
+        val a = self.a
+        val b = self.b
+        if k < 3:
+            self.nx = a.r[k] * turned
+            self.ny = a.r[3 + k] * turned
+            self.nz = a.r[6 + k] * turned
+            return
+        if k < 6:
+            self.nx = b.r[k - 3] * turned
+            self.ny = b.r[k] * turned
+            self.nz = b.r[3 + k] * turned
+            return
+        val i = (k - 6) / 3
+        val j = (k - 6) % 3
+        val x = a.r[3 + i] * b.r[6 + j] - a.r[6 + i] * b.r[3 + j]
+        val y = a.r[6 + i] * b.r[j] - a.r[i] * b.r[6 + j]
+        val z = a.r[i] * b.r[3 + j] - a.r[3 + i] * b.r[j]
+        val scale = turned / math_sqrt(x * x + y * y + z * z)
+        self.nx = x * scale
+        self.ny = y * scale
+        self.nz = z * scale
+
+    # Puts the face of `box` that opposes n into `face`, relative to the centre of the
+    # reference box `base`. n points from base to box.
+    me take_face(base: OrientedBox3D, box: OrientedBox3D, nx: f64, ny: f64, nz: f64):
+        var side = 0
+        var facing = 0.0
+        var k = 0
+        while k < 3:
+            val d = box.along(k, nx, ny, nz)
+            if math_abs(d) > math_abs(facing):
+                facing = d
+                side = k
+            k = k + 1
+        val u = (side + 1) % 3
+        val v = (side + 2) % 3
+        val f = 0.0 - _sign(facing) * box.half[side]
+        val fx = box.x - base.x + box.r[side] * f
+        val fy = box.y - base.y + box.r[3 + side] * f
+        val fz = box.z - base.z + box.r[6 + side] * f
+        val ux = box.r[u] * box.half[u]
+        val uy = box.r[3 + u] * box.half[u]
+        val uz = box.r[6 + u] * box.half[u]
+        val vx = box.r[v] * box.half[v]
+        val vy = box.r[3 + v] * box.half[v]
+        val vz = box.r[6 + v] * box.half[v]
+        self.face.count = 0
+        self.face.add(fx + ux + vx, fy + uy + vy, fz + uz + vz, 0)
+        self.face.add(fx - ux + vx, fy - uy + vy, fz - uz + vz, 1)
+        self.face.add(fx - ux - vx, fy - uy - vy, fz - uz - vz, 2)
+        self.face.add(fx + ux - vx, fy + uy - vy, fz + uz - vz, 3)
+
+    # The incident face of `box`, clipped to the outline of face k of `base`.
+    me cut_face(base: OrientedBox3D, box: OrientedBox3D, k: i64, nx: f64, ny: f64, nz: f64):
+        self.take_face(base, box, nx, ny, nz)
+        var side = 1
+        while side < 3:
+            val s = (k + side) % 3
+            val x = base.r[s]
+            val y = base.r[3 + s]
+            val z = base.r[6 + s]
+            self.clip(x, y, z, base.half[s], 2 * side - 2)
+            self.clip(0.0 - x, 0.0 - y, 0.0 - z, base.half[s], 2 * side - 1)
+            side = side + 1
+
+    # Keeps the part of the outline where dot(n, p) <= limit.
+    me clip(nx: f64, ny: f64, nz: f64, limit: f64, plane: i64):
+        val from = self.face
+        val kept = self.spare
+        kept.count = 0
+        val count = from.count
+        if count > 0:
+            val first_over = from.x[0] * nx + from.y[0] * ny + from.z[0] * nz - limit
+            var over = first_over
+            var i = 0
+            while i < count:
+                val next = if i + 1 < count: i + 1 else: 0
+                val next_over = if next == 0: first_over else: from.x[next] * nx + from.y[next] * ny + from.z[next] * nz - limit
+                if over <= 0.0: kept.add(from.x[i], from.y[i], from.z[i], from.id[i])
+                if (over < 0.0 and next_over > 0.0) or (over > 0.0 and next_over < 0.0):
+                    val t = over / (over - next_over)
+                    val id = if over < 0.0: 4 + 2 * plane else: 5 + 2 * plane
+                    kept.add(from.x[i] + (from.x[next] - from.x[i]) * t, from.y[i] + (from.y[next] - from.y[i]) * t, from.z[i] + (from.z[next] - from.z[i]) * t, id)
+                over = next_over
+                i = i + 1
+        self.face = kept
+        self.spare = from
+
+    # Makes contacts of the corners below face k of `base`, reduced to four: the deepest
+    # one, the one farthest from it, and the outermost one on each side of the line
+    # between them. Near ties go to the earlier corner.
+    me keep_corners(base: OrientedBox3D, k: i64, nx: f64, ny: f64, nz: f64, feature: i64):
+        val face = self.face
+        val below = self.spare
+        below.count = 0
+        var first = 0
+        var deepest = 0.0
+        var i = 0
+        while i < face.count:
+            val depth = base.half[k] - (face.x[i] * nx + face.y[i] * ny + face.z[i] * nz)
+            if depth > 0.0:
+                if depth * SAT_AXIS_BIAS > deepest:
+                    deepest = depth
+                    first = below.count
+                self.deep[below.count] = depth
+                below.add(face.x[i], face.y[i], face.z[i], face.id[i])
+            i = i + 1
+        val total = below.count
+        var second = first
+        var left = first
+        var right = first
+        if total > 4:
+            var farthest = 0.0
+            i = 0
+            while i < total:
+                val ex = below.x[i] - below.x[first]
+                val ey = below.y[i] - below.y[first]
+                val ez = below.z[i] - below.z[first]
+                val dist_sq = ex * ex + ey * ey + ez * ez
+                if dist_sq * SAT_AXIS_BIAS > farthest:
+                    farthest = dist_sq
+                    second = i
+                i = i + 1
+            val ux = below.x[second] - below.x[first]
+            val uy = below.y[second] - below.y[first]
+            val uz = below.z[second] - below.z[first]
+            var left_area = 0.0
+            var right_area = 0.0
+            i = 0
+            while i < total:
+                val wx = below.x[i] - below.x[first]
+                val wy = below.y[i] - below.y[first]
+                val wz = below.z[i] - below.z[first]
+                val area = nx * (uy * wz - uz * wy) + ny * (uz * wx - ux * wz) + nz * (ux * wy - uy * wx)
+                if area * SAT_AXIS_BIAS > left_area:
+                    left_area = area
+                    left = i
+                if 0.0 - area * SAT_AXIS_BIAS > right_area:
+                    right_area = 0.0 - area
+                    right = i
+                i = i + 1
+        i = 0
+        while i < total:
+            if total <= 4 or i == first or i == second or i == left or i == right:
+                val slot = self.count
+                self.px[slot] = base.x + below.x[i]
+                self.py[slot] = base.y + below.y[i]
+                self.pz[slot] = base.z + below.z[i]
+                self.deep[slot] = self.deep[i]
+                self.feature_b[slot] = feature + 100 * below.id[i]
+                self.count = slot + 1
+            i = i + 1
+
+    # Replaces the points by one contact for the whole overlap. Call find_axis before.
+    me touch_once():
+        val k = self.axis
+        self.count = 1
+        self.deep[0] = self.depth
+        if k < 3:
+            self.feature_a = 2 * k + 1
+            self.feature_b[0] = 2 * k + 2
+            self.face_center(self.a, self.b, k, self.nx, self.ny, self.nz)
+        elif k < 6:
+            self.feature_a = 2 * k + 5
+            self.feature_b[0] = 2 * k + 6
+            self.face_center(self.b, self.a, k - 3, 0.0 - self.nx, 0.0 - self.ny, 0.0 - self.nz)
+        else:
+            self.feature_a = 20 + (k - 6) / 3
+            self.feature_b[0] = 30 + (k - 6) % 3
+            self.edge_point((k - 6) / 3, (k - 6) % 3)
+
+    # The corners of the clipped incident face, averaged with their depth as weight. A
+    # flat contact gives the centre of the shared area, a tilted one moves to the deep
+    # side.
+    me face_center(base: OrientedBox3D, box: OrientedBox3D, k: i64, nx: f64, ny: f64, nz: f64):
+        self.cut_face(base, box, k, nx, ny, nz)
+        if not self.average_face(base, k, nx, ny, nz):
+            # The clipped area only grazes the face plane: use the whole incident face,
+            # which always has a corner below it when the boxes overlap.
+            self.take_face(base, box, nx, ny, nz)
+            if not self.average_face(base, k, nx, ny, nz):
+                self.px[0] = base.x
+                self.py[0] = base.y
+                self.pz[0] = base.z
+
+    me average_face(base: OrientedBox3D, k: i64, nx: f64, ny: f64, nz: f64) -> bool:
+        val face = self.face
+        var total = 0.0
+        var x = 0.0
+        var y = 0.0
+        var z = 0.0
+        var i = 0
+        while i < face.count:
+            val depth = base.half[k] - (face.x[i] * nx + face.y[i] * ny + face.z[i] * nz)
+            if depth > 0.0:
+                total = total + depth
+                x = x + face.x[i] * depth
+                y = y + face.y[i] * depth
+                z = z + face.z[i] * depth
+            i = i + 1
+        if total <= 0.0: return false
+        self.px[0] = base.x + x / total
+        self.py[0] = base.y + y / total
+        self.pz[0] = base.z + z / total
+        true
+
+    # Midpoint of the closest points of edge i of a and edge j of b. The axis of least
+    # overlap is only chosen within SAT_AXIS_BIAS, so nearly parallel edges can cross
+    # beyond their ends; both points are kept on their edges.
+    me edge_point(i: i64, j: i64):
+        val a = self.a
+        val b = self.b
+        var pax = 0.0
+        var pay = 0.0
+        var paz = 0.0
+        var pbx = b.x - a.x
+        var pby = b.y - a.y
+        var pbz = b.z - a.z
+        var k = 0
+        while k < 3:
+            if k != i:
+                val s = _sign(a.along(k, self.nx, self.ny, self.nz)) * a.half[k]
+                pax = pax + a.r[k] * s
+                pay = pay + a.r[3 + k] * s
+                paz = paz + a.r[6 + k] * s
+            if k != j:
+                val s = _sign(b.along(k, self.nx, self.ny, self.nz)) * b.half[k]
+                pbx = pbx - b.r[k] * s
+                pby = pby - b.r[3 + k] * s
+                pbz = pbz - b.r[6 + k] * s
+            k = k + 1
+        val along_a = a.along(i, pax - pbx, pay - pby, paz - pbz)
+        val along_b = b.along(j, pax - pbx, pay - pby, paz - pbz)
+        val cosine = self.c[3 * i + j]
+        val den = 1.0 - cosine * cosine
+        # Each clamp moves the closest point on the other edge, so t and s follow in turn.
+        val free = if math_abs(den) > 0.0000001: _clamp((cosine * along_b - along_a) / den, a.half[i]) else: 0.0
+        val t = _clamp(cosine * free + along_b, b.half[j])
+        val s = _clamp(cosine * t - along_a, a.half[i])
+        self.px[0] = a.x + (pax + a.r[i] * s + pbx + b.r[j] * t) * 0.5
+        self.py[0] = a.y + (pay + a.r[3 + i] * s + pby + b.r[3 + j] * t) * 0.5
+        self.pz[0] = a.z + (paz + a.r[6 + i] * s + pbz + b.r[6 + j] * t) * 0.5
+
+# The contact of a sphere with another sphere or a box.
+class TouchPoint3D:
+    x: f64
+    y: f64
+    z: f64
+    nx: f64
+    ny: f64
+    nz: f64
+    depth: f64
+    feature_a: i64
+    feature_b: i64
+
+    static fn create() -> TouchPoint3D:
+        TouchPoint3D(x: 0.0, y: 0.0, z: 0.0, nx: 0.0, ny: 1.0, nz: 0.0, depth: 0.0, feature_a: 0, feature_b: 0)
+
+    me write(x: f64, y: f64, z: f64, nx: f64, ny: f64, nz: f64, depth: f64, feature_b: i64) -> bool:
+        self.x = x
+        self.y = y
+        self.z = z
+        self.nx = nx
+        self.ny = ny
+        self.nz = nz
+        self.depth = depth
+        self.feature_a = 0
+        self.feature_b = feature_b
+        true
+
+    # The normal points a -> b. False when the spheres are apart.
+    me spheres(ax: f64, ay: f64, az: f64, ar: f64, bx: f64, by: f64, bz: f64, br: f64) -> bool:
+        if ar < 0.0 or br < 0.0: return false
+        val dx = bx - ax
+        val dy = by - ay
+        val dz = bz - az
+        val dist_sq = dx * dx + dy * dy + dz * dz
+        val sum_r = ar + br
+        if dist_sq >= sum_r * sum_r: return false
+        val dist = math_sqrt(dist_sq)
+        if dist < 0.0001: return self.write(ax, ay, az, 0.0, 1.0, 0.0, sum_r, 0)
+        val nx = dx / dist
+        val ny = dy / dist
+        val nz = dz / dist
+        self.write(ax + nx * ar, ay + ny * ar, az + nz * ar, nx, ny, nz, sum_r - dist, 0)
+
+    # A sphere at (dx, dy, dz) in the axes of a box at the origin. The normal points
+    # box -> sphere. False when they are apart.
+    me sphere_in_box_axes(dx: f64, dy: f64, dz: f64, radius: f64, hx: f64, hy: f64, hz: f64) -> bool:
+        if radius < 0.0 or hx < 0.0 or hy < 0.0 or hz < 0.0: return false
+        val diff_x = dx - _clamp(dx, hx)
+        val diff_y = dy - _clamp(dy, hy)
+        val diff_z = dz - _clamp(dz, hz)
+        val dist_sq = diff_x * diff_x + diff_y * diff_y + diff_z * diff_z
+        if dist_sq >= radius * radius: return false
+        val dist = math_sqrt(dist_sq)
+        if dist < 0.0001:
+            # The centre is inside: leave through the nearest face.
+            val out_x = hx - math_abs(dx)
+            val out_y = hy - math_abs(dy)
+            val out_z = hz - math_abs(dz)
+            if out_x <= out_y and out_x <= out_z:
+                return self.write(_sign(dx) * hx, dy, dz, _sign(dx), 0.0, 0.0, out_x + radius, 1)
+            if out_y <= out_x and out_y <= out_z:
+                return self.write(dx, _sign(dy) * hy, dz, 0.0, _sign(dy), 0.0, out_y + radius, 3)
+            return self.write(dx, dy, _sign(dz) * hz, 0.0, 0.0, _sign(dz), out_z + radius, 5)
+        val nx = diff_x / dist
+        val ny = diff_y / dist
+        val nz = diff_z / dist
+        self.write(dx - nx * radius, dy - ny * radius, dz - nz * radius, nx, ny, nz, radius - dist, 7)
+
+    # The same for a box anywhere, in world space.
+    me sphere_on_box(x: f64, y: f64, z: f64, radius: f64, box: OrientedBox3D) -> bool:
+        val dx = x - box.x
+        val dy = y - box.y
+        val dz = z - box.z
+        if not self.sphere_in_box_axes(box.along(0, dx, dy, dz), box.along(1, dx, dy, dz), box.along(2, dx, dy, dz), radius, box.half[0], box.half[1], box.half[2]):
+            return false
+        val lx = self.x
+        val ly = self.y
+        val lz = self.z
+        self.x = box.x + box.r[0] * lx + box.r[1] * ly + box.r[2] * lz
+        self.y = box.y + box.r[3] * lx + box.r[4] * ly + box.r[5] * lz
+        self.z = box.z + box.r[6] * lx + box.r[7] * ly + box.r[8] * lz
+        val mx = self.nx
+        val my = self.ny
+        val mz = self.nz
+        self.nx = box.r[0] * mx + box.r[1] * my + box.r[2] * mz
+        self.ny = box.r[3] * mx + box.r[4] * my + box.r[5] * mz
+        self.nz = box.r[6] * mx + box.r[7] * my + box.r[8] * mz
+        true
+
+export BoxManifold3D, OrientedBox3D, TouchPoint3D

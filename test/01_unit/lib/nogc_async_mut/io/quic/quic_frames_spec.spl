@@ -1,0 +1,108 @@
+# QUIC frames on the wire (RFC 9000 section 19), with bytes written out by hand.
+
+use std.spec.{describe, it, expect}
+use std.io.quic.quic_frames.{QUIC_MAX_ACK_RANGES, quic_ack_frame, quic_frame_asks_for_ack, quic_frame_is_for_handshake, quic_wire_frame}
+
+fn packed(numbers: [i64]) -> [u8]:
+    numbers.map(\n: n as u8)
+
+fn listed(data: [u8]) -> text:
+    data.map(\b: "{b.to_i64()}").join(" ")
+
+# kind, id, offset, data, fin and acknowledged ranges of each frame, or where it fails.
+fn read(numbers: [i64]) -> text:
+    val data = packed(numbers)
+    var out: [text] = []
+    var pos: i64 = 0
+    while pos < data.len():
+        val frame = quic_wire_frame(data, pos)
+        if frame.next < 0:
+            out.push("malformed at {pos}")
+            break
+        val ranges = frame.acked.map(\r: "{r.0}-{r.1}").join(",")
+        out.push("{frame.kind} id={frame.id} at={frame.offset} [{listed(frame.data)}] fin={frame.fin} acked={ranges}")
+        pos = frame.next
+    out.join("; ")
+
+describe "QUIC frames":
+    it "reads each frame type and goes on with the frame after it":
+        val ping = "1 id=0 at=0 [] fin=false acked="
+        val cases = [
+            ([0, 0, 0], "0 id=0 at=0 [] fin=false acked="),
+            ([4, 8, 9, 64, 64], "4 id=8 at=64 [] fin=false acked="),
+            ([5, 8, 9], "5 id=8 at=0 [] fin=false acked="),
+            ([6, 3, 2, 170, 187], "6 id=0 at=3 [170 187] fin=false acked="),
+            ([7, 1, 9], "7 id=0 at=0 [9] fin=false acked="),
+            ([10, 4, 2, 5, 6], "10 id=4 at=0 [5 6] fin=false acked="),
+            ([15, 4, 7, 1, 5], "15 id=4 at=7 [5] fin=true acked="),
+            ([16, 64, 200], "16 id=0 at=200 [] fin=false acked="),
+            ([17, 4, 9], "17 id=4 at=9 [] fin=false acked="),
+            ([18, 9], "18 id=0 at=9 [] fin=false acked="),
+            ([19, 9], "19 id=0 at=9 [] fin=false acked="),
+            ([20, 9], "20 id=0 at=9 [] fin=false acked="),
+            ([21, 4, 9], "21 id=4 at=9 [] fin=false acked="),
+            ([22, 9], "22 id=0 at=9 [] fin=false acked="),
+            ([23, 9], "23 id=0 at=9 [] fin=false acked="),
+            ([24, 2, 1, 1, 7, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+                "24 id=2 at=1 [7 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16] fin=false acked="),
+            ([25, 1], "25 id=1 at=0 [] fin=false acked="),
+            ([26, 1, 2, 3, 4, 5, 6, 7, 8], "26 id=0 at=0 [1 2 3 4 5 6 7 8] fin=false acked="),
+            ([27, 1, 2, 3, 4, 5, 6, 7, 8], "27 id=0 at=0 [1 2 3 4 5 6 7 8] fin=false acked="),
+            ([28, 10, 6, 1, 65], "28 id=10 at=0 [65] fin=false acked="),
+            ([29, 0, 1, 65], "29 id=0 at=0 [65] fin=false acked="),
+            ([30], "30 id=0 at=0 [] fin=false acked=")
+        ]
+        for one in cases:
+            expect(read(one.0 + [1])).to_equal("{one.1}; {ping}")
+
+    it "gives a stream frame without a length the rest of the packet":
+        expect(read([8, 4, 1, 1, 1])).to_equal("8 id=4 at=0 [1 1 1] fin=false acked=")
+        expect(read([13, 4, 2])).to_equal("13 id=4 at=2 [] fin=true acked=")
+
+    it "reads the ranges of an ACK, with and without ECN counts":
+        # Largest 10, delay 5, 0 or 2 further ranges, first range of 3 packets.
+        expect(read([2, 10, 5, 0, 2])).to_equal("2 id=0 at=0 [] fin=false acked=8-10")
+        expect(read([2, 10, 5, 2, 2, 0, 1, 1, 0, 1])).to_equal(
+            "2 id=0 at=0 [] fin=false acked=8-10,5-6,2-2; 1 id=0 at=0 [] fin=false acked=")
+        expect(read([3, 10, 5, 0, 2, 7, 8, 9, 1])).to_equal(
+            "3 id=0 at=0 [] fin=false acked=8-10; 1 id=0 at=0 [] fin=false acked=")
+
+    it "refuses an ACK with ranges below packet 0 or more ranges than bytes":
+        for bad in [[2, 1, 0, 0, 2], [2, 10, 0, 1, 2, 7, 0], [2, 10, 0, 1, 2, 5, 2], [2, 10, 0, 2, 2, 0, 0],
+            [2, 10, 0, 191, 255, 255, 255, 0], [2, 10, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0],
+            [3, 10, 5, 0, 2, 7, 8], [2, 10, 5, 0], [2]]:
+            expect("{bad}: {read(bad)}").to_equal("{bad}: malformed at 0")
+
+    it "keeps the newest 64 ranges and still finds the end of the frame":
+        # 100 further ranges of one packet, two apart, from packet 16383 down.
+        var numbers = [2, 127, 255, 0, 64, 100, 0]
+        for _ in 0..100: numbers = numbers + [0, 0]
+        val frame = quic_wire_frame(packed(numbers + [1]), 0)
+        expect(frame.next).to_equal(207)
+        expect(frame.acked.len()).to_equal(QUIC_MAX_ACK_RANGES)
+        expect("{frame.acked[63].0}-{frame.acked[63].1}").to_equal("16257-16257")
+
+    it "refuses frames that end early, states no such type or a bad connection id":
+        for bad in [[4, 8, 9], [5, 8], [6, 0, 3, 1, 2], [6, 0], [7, 0], [10, 4, 2, 5], [14, 4], [16], [17, 4], [18], [24, 0, 0, 0],
+            [24, 0, 0, 21], [24, 0, 1, 1, 7, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16], [25], [26, 1, 2],
+            [28, 1, 6, 2, 65], [29, 1, 2, 65], [31], [64, 49], [127], [14, 4, 255, 255, 255, 255, 255, 255, 255, 255, 1, 5]]:
+            expect("{bad}: {read(bad)}").to_equal("{bad}: malformed at 0")
+
+    it "writes an ACK of the packets that were received":
+        for one in [(0, 1, "2 0 0 0 0"), (2, 7, "2 2 0 0 2"), (70, 1, "2 64 70 0 0 0"),
+            # 9 and 8, not 7, 6, not 5 and 4, 3.
+            (9, 75, "2 9 0 2 1 0 0 1 0"), (5, 0, "")]:
+            expect(listed(quic_ack_frame(one.0, one.1))).to_equal(one.2)
+        # Every second packet of the 62 that are remembered.
+        val frame = quic_wire_frame(quic_ack_frame(100, 1537228672809129301), 0)
+        expect(frame.acked.len()).to_equal(31)
+        expect("{frame.acked[30].0}-{frame.acked[30].1}").to_equal("40-40")
+
+    it "knows which frames ask for an ACK and which a handshake packet may carry":
+        var asking: [i64] = []
+        var early: [i64] = []
+        for kind in 0..31:
+            if quic_frame_asks_for_ack(kind): asking.push(kind)
+            if quic_frame_is_for_handshake(kind): early.push(kind)
+        expect("{asking}").to_equal("[1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 30]")
+        expect("{early}").to_equal("[0, 1, 2, 3, 6, 28]")

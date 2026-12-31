@@ -17,6 +17,8 @@ use std.nogc_sync_mut.io.stderr_ops.{stderr_write}
 use std.nogc_async_mut.io.time_ops.{time_now_unix_micros}
 use std.io_runtime.{process_is_running}
 use std.nogc_async_mut.file_system.event_watch.{FsWatchEvent}
+use compiler.driver.scv.compile_blob_witness_v1.{ScvBlobHoldV1, scv_blob_witness_current_v1,
+    scv_blob_hold_v1, scv_blob_held_text_v1, scv_blob_release_v1}
 use compiler.driver.scv.compile_cost_v1.{
     ScvAdmissionTelemetryV1,
     scv_admission_telemetry_reset_v1, scv_admission_telemetry_snapshot_v1, scv_admission_telemetry_delta_v1,
@@ -139,15 +141,20 @@ fn compile_source_inventory_publication_readback_owned_v1(
 
 # The raw immutable blob and SHA scratch never escape this scalar predicate.
 # A refused nested begin leaves the caller's active/paused scope untouched.
+# A blob this process already hashed is not read again while the kernel shows
+# the same unchanged file (compile_blob_witness_v1.spl).
 fn compile_source_inventory_publication_bytes_match_v1(root: text, digest: text) -> bool:
+    val blob_path = "{root}/generations/{digest}.inventory"
+    if scv_blob_witness_current_v1(blob_path, digest):
+        return true
+    val held = scv_blob_hold_v1(blob_path)
     val owns_scratch = transient_scope_begin()
-    val content = compile_source_inventory_read_text_v1(
-        "{root}/generations/{digest}.inventory") ?? ""
+    val content = _compile_source_inventory_read_held_v1(blob_path, held) ?? ""
     scv_admission_telemetry_record_hash_v1(1)
     val matches = content != "" and sha256_text(content) == digest
-    if owns_scratch and not transient_scope_end():
-        return false
-    matches
+    val ended = not owns_scratch or transient_scope_end()
+    scv_blob_release_v1(held, digest, matches and ended)
+    matches and ended
 
 # Consumers that already decoded this pinned digest can recheck the file
 # without reconstructing its canonical row graph.
@@ -503,6 +510,13 @@ fn compile_source_inventory_read_text_v1(path: text) -> text?:
     unsafe(capabilities: [ffi]):
         rt_file_read_regular_no_follow_bounded(path, size)
 
+# The bytes of a held file when there is one, else of the file at `path`.
+fn _compile_source_inventory_read_held_v1(path: text, held: ScvBlobHoldV1?) -> text?:
+    if val file = held:
+        scv_admission_telemetry_record_read_v1(1)
+        return scv_blob_held_text_v1(file, COMPILE_SOURCE_INVENTORY_MAX_BYTES_V1)
+    compile_source_inventory_read_text_v1(path)
+
 # Strict canonical unsigned wire decimal parser (`0|[1-9][0-9]*`, bounded by
 # INT64_MAX). Returns boxed `Option<i64>` (`Some(n)` / `None`), keeping every
 # nonnegative `i64` (including `0` and reserved tag `3`) distinct from `None`.
@@ -621,7 +635,7 @@ fn compile_source_inventory_prefix_probe_count_v1() -> i64:
     _compile_source_inventory_prefix_probes_v1
 
 fn _compile_source_inventory_normalize_prefixes_v1(
-    prefixes: [text], members: Dict<text, bool>
+    prefixes: [text], mut members: Dict<text, bool>
 ) -> (bool, [text]):
     # Returns (match_all, normalized prefixes: first-seen order, no duplicates)
     # and records each normalized prefix in the caller-owned `members` set.
@@ -649,7 +663,7 @@ fn _compile_source_inventory_normalize_prefixes_v1(
 # identity that is not itself a prefix, and on the blob-decode path one
 # identity string per row.
 fn _compile_source_inventory_identity_selected_v1(
-    identity: text, members: Dict<text, bool>, dir_verdicts: Dict<text, bool>
+    identity: text, members: Dict<text, bool>, mut dir_verdicts: Dict<text, bool>
 ) -> bool:
     _compile_source_inventory_prefix_probes_v1 = _compile_source_inventory_prefix_probes_v1 + 1
     if members.has(identity):
@@ -663,7 +677,7 @@ fn _compile_source_inventory_identity_selected_v1(
     _compile_source_inventory_dir_selected_v1(parent, members, dir_verdicts)
 
 fn _compile_source_inventory_dir_selected_v1(
-    dir: text, members: Dict<text, bool>, dir_verdicts: Dict<text, bool>
+    dir: text, members: Dict<text, bool>, mut dir_verdicts: Dict<text, bool>
 ) -> bool:
     # Walk towards the root until a prefix or an already answered directory,
     # then record that answer for every directory passed on the way.
@@ -1327,14 +1341,19 @@ fn compile_source_inventory_read_at_pointer_v1(
     if memo_hit.0:
         return memo_hit.1
     val promotable = transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1()
-    val read = _compile_source_inventory_read_at_pointer_owned_v1(cache_root, pointer_content)
-    if promotable and read.valid and read.digest == _compile_source_inventory_pointer_digest_v1(pointer_content):
+    val pointer_digest = _compile_source_inventory_pointer_digest_v1(pointer_content)
+    val blob_path = "{compile_source_inventory_storage_v1(cache_root)}/generations/{pointer_digest}.inventory"
+    val held = if promotable and pointer_digest != "": scv_blob_hold_v1(blob_path) else: None
+    val read = _compile_source_inventory_read_at_pointer_owned_v1(cache_root, pointer_content, held)
+    scv_blob_release_v1(held, pointer_digest, read.valid and read.digest == pointer_digest)
+    if promotable and read.valid and read.digest == pointer_digest:
         if val _ = read.inventory:
             _admitted_generation_memo_root_v1 = cache_root
             _admitted_generation_memo_v1 = read
     read
 
-# (hit, result). A hit always re-verifies the blob bytes against the digest.
+# (hit, result). A hit always re-verifies the blob: by its kernel identity when
+# this process hashed these bytes before, else by a full read and hash.
 fn _compile_source_inventory_memo_hit_v1(
     cache_root: text, pointer_content: text
 ) -> (bool, CompileSourceInventoryReadV1):
@@ -1350,15 +1369,15 @@ fn _compile_source_inventory_memo_hit_v1(
     (true, _admitted_generation_memo_v1)
 
 fn _compile_source_inventory_read_at_pointer_owned_v1(
-    cache_root: text, pointer_content: text
+    cache_root: text, pointer_content: text, held: ScvBlobHoldV1?
 ) -> CompileSourceInventoryReadV1:
     # Active and paused scopes belong to the caller. Refused begin preserves
     # the original reader, including when a foreign owner holds the C scope.
     if transient_array_scope_state_v1() != 0:
-        return compile_source_inventory_read_at_pointer_unscoped_v1(cache_root, pointer_content)
+        return compile_source_inventory_read_at_pointer_unscoped_v1(cache_root, pointer_content, held)
     if not transient_scope_begin():
-        return compile_source_inventory_read_at_pointer_unscoped_v1(cache_root, pointer_content)
-    val result = compile_source_inventory_read_at_pointer_unscoped_v1(cache_root, pointer_content)
+        return compile_source_inventory_read_at_pointer_unscoped_v1(cache_root, pointer_content, held)
+    val result = compile_source_inventory_read_at_pointer_unscoped_v1(cache_root, pointer_content, held)
     # Entry validation ends only scopes it opened. No per-file scratch owner
     # or mutable caller trace/cost object is inside this reader boundary.
     val scope_state = transient_array_scope_state_v1()
@@ -1566,7 +1585,7 @@ fn compile_source_inventory_seed_admitted_digest_v1(cache_root: text, digest: te
     seeded.valid and seeded.digest == digest
 
 fn compile_source_inventory_read_at_pointer_unscoped_v1(
-    cache_root: text, pointer_content: text
+    cache_root: text, pointer_content: text, held: ScvBlobHoldV1? = None
 ) -> CompileSourceInventoryReadV1:
     """Original immutable-generation admission, with scratch owned by its caller."""
     if not compile_source_inventory_cache_root_valid_v1(cache_root):
@@ -1585,8 +1604,8 @@ fn compile_source_inventory_read_at_pointer_unscoped_v1(
     if not compile_source_inventory_digest_valid_v1(pointer):
         return CompileSourceInventoryReadV1(false, "inventory-pointer-invalid", "", nil)
     _compile_source_inventory_full_reads_v1 = _compile_source_inventory_full_reads_v1 + 1
-    val content = compile_source_inventory_read_text_v1(
-        "{root}/generations/{pointer}.inventory") ?? ""
+    val content = _compile_source_inventory_read_held_v1(
+        "{root}/generations/{pointer}.inventory", held) ?? ""
     scv_admission_telemetry_record_hash_v1(1)
     if content == "" or sha256_text(content) != pointer:
         return CompileSourceInventoryReadV1(false, "inventory-generation-invalid", "", nil)
@@ -1702,7 +1721,7 @@ fn compile_source_inventory_handle_normalize_path_v1(checkout_root: text, raw_pa
     path
 
 fn _compile_source_inventory_record_ancestor_dirs_v1(
-    known_dirs: Dict<text, bool>, identity: text
+    mut known_dirs: Dict<text, bool>, identity: text
 ):
     var slash = identity.last_index_of("/")
     while slash > 0:

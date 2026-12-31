@@ -181,8 +181,17 @@ pub fn erased_callback_hir_binding_lookup_v1(name: text) -> HirType?:
 # ("visibility-preserving accessor support"); pub lifts them so the importer
 # can bind the provider's accessor (same remedy class as
 # export_list_static_visibility_not_lifted_2026-11-06).
+# scope-safe: set for the body of one lambda and set back right after it
 pub var _erased_lambda_opt_ret_inner_v1: HirType? = None
 pub var _erased_lambda_opt_ret_auto_v1: bool = false
+
+# The seed's native build makes a local of a `_` variable that another module
+# imports with `.*` and assigns.
+# @allow(primitive_api) reason: internal compiler flag
+@allow(primitive_api)
+pub fn erased_lambda_opt_ret_set_v1(inner: HirType?, auto_detect: bool):
+    _erased_lambda_opt_ret_inner_v1 = inner
+    _erased_lambda_opt_ret_auto_v1 = auto_detect
 
 fn hir_type_is_erased_opt_scalar_v1(ty: HirType) -> bool:
     if ty == None: return false
@@ -1945,30 +1954,71 @@ impl MirLowering:
                     print_arg = mir_operand_copy(agg_local)
                     self.mark_runtime_value_local(agg_local.id)
         elif arg_is_numeric or arg_is_bool or arg_is_float:
-            val raw_render_fn = if arg_is_bool: "rt_raw_bool_to_string" elif arg_is_f32: "rt_raw_f32_to_string" elif arg_is_float: "rt_raw_f64_to_string" else: "rt_raw_i64_to_string"
-            val num_op = MirOperand(kind: MirOperandKind.Const(
-                MirConstValue.Str(raw_render_fn),
-                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
-            ), call_origin: MirCallOrigin.Runtime)
-            # rt_raw_f64_to_string (and its shortest-f32 twin rt_raw_f32_to_string,
-            # TODO 889) takes a real `double` (see runtime_native.c
-            # comment on it) -- an F32 operand must be widened to F64 first
-            # (emit_cast -> LLVM fpext), NOT passed raw: the call site's LLVM
-            # arg type is taken from the operand's own MIR type, so a bare F32
-            # arg would pass a 32-bit float in the ABI slot rt_raw_f64_to_string
-            # reads as a full 64-bit double, corrupting the value.
-            var render_src = mir_operand_copy(arg_local)
-            if arg_is_f32:
-                var b_widen = self.builder
-                val widened = b_widen.emit_cast(mir_operand_copy(arg_local), MirType.f64())
-                self.builder = b_widen
-                render_src = mir_operand_copy(widened)
-            var b_num = self.builder
-            val num_res = b_num.emit_call(num_op, [render_src], MirType.i64())
-            self.builder = b_num
             var num_src = mir_operand_copy(arg_local)
-            if val num_local = num_res:
-                num_src = mir_operand_copy(num_local)
+            val arg_untyped_i64 = arg_is_numeric and not arg_is_bool and not arg_is_float and not self.static_scalar_locals.contains(arg_local.id) and self.find_local_hir_type(arg_local.id) == None and (self.local_mir_type_of(arg_local) ?? MirType.unit()).kind == MirTypeKind.I64
+            if arg_untyped_i64:
+                var b_pf = self.builder
+                val pf_mask = b_pf.emit_const_int(7)
+                val pf_tag = b_pf.emit_binop(MirBinOp.BitAnd, mir_operand_copy(arg_local), mir_operand_copy(pf_mask), MirType.i64())
+                val pf_heap = b_pf.emit_const_int(1)
+                val pf_is_heap = b_pf.emit_binop(MirBinOp.Eq, mir_operand_copy(pf_tag), mir_operand_copy(pf_heap), MirType.bool())
+                val pf_chk_blk = b_pf.new_block(Some("print_untyped_f64_chk"))
+                val pf_flt_blk = b_pf.new_block(Some("print_untyped_f64_flt"))
+                val pf_int_blk = b_pf.new_block(Some("print_untyped_f64_int"))
+                val pf_mrg_blk = b_pf.new_block(Some("print_untyped_f64_mrg"))
+                val pf_out = b_pf.new_temp(MirType.i64())
+                b_pf.terminate_if(mir_operand_copy(pf_is_heap), pf_chk_blk, pf_int_blk)
+                b_pf.switch_to_block(pf_chk_blk)
+                self.builder = b_pf
+                val pf_is_f = self.emit_rt_value_tag_pred_cond("rt_value_is_float", arg_local)
+                var b_pf2 = self.builder
+                b_pf2.terminate_if(mir_operand_copy(pf_is_f), pf_flt_blk, pf_int_blk)
+                b_pf2.switch_to_block(pf_flt_blk)
+                self.builder = b_pf2
+                val pf_val = self.emit_rt_value_as_float(arg_local)
+                var b_pf3 = self.builder
+                val pf_fop = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_raw_f64_to_string"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.f64()], return_type: MirType.i64(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                val pf_fstr = b_pf3.emit_call(pf_fop, [mir_operand_copy(pf_val)], MirType.i64()) ?? pf_out
+                b_pf3.emit_copy(pf_out, pf_fstr)
+                b_pf3.terminate_goto(pf_mrg_blk)
+                b_pf3.switch_to_block(pf_int_blk)
+                val pf_iop = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_raw_i64_to_string"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                val pf_istr = b_pf3.emit_call(pf_iop, [mir_operand_copy(arg_local)], MirType.i64()) ?? pf_out
+                b_pf3.emit_copy(pf_out, pf_istr)
+                b_pf3.terminate_goto(pf_mrg_blk)
+                b_pf3.switch_to_block(pf_mrg_blk)
+                self.builder = b_pf3
+                num_src = mir_operand_copy(pf_out)
+            else:
+                val raw_render_fn = if arg_is_bool: "rt_raw_bool_to_string" elif arg_is_f32: "rt_raw_f32_to_string" elif arg_is_float: "rt_raw_f64_to_string" else: "rt_raw_i64_to_string"
+                val num_op = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str(raw_render_fn),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                # rt_raw_f64_to_string (and its shortest-f32 twin rt_raw_f32_to_string,
+                # TODO 889) takes a real `double` (see runtime_native.c
+                # comment on it) -- an F32 operand must be widened to F64 first
+                # (emit_cast -> LLVM fpext), NOT passed raw: the call site's LLVM
+                # arg type is taken from the operand's own MIR type, so a bare F32
+                # arg would pass a 32-bit float in the ABI slot rt_raw_f64_to_string
+                # reads as a full 64-bit double, corrupting the value.
+                var render_src = mir_operand_copy(arg_local)
+                if arg_is_f32:
+                    var b_widen = self.builder
+                    val widened = b_widen.emit_cast(mir_operand_copy(arg_local), MirType.f64())
+                    self.builder = b_widen
+                    render_src = mir_operand_copy(widened)
+                var b_num = self.builder
+                val num_res = b_num.emit_call(num_op, [render_src], MirType.i64())
+                self.builder = b_num
+                if val num_local = num_res:
+                    num_src = mir_operand_copy(num_local)
             val cstr_op = MirOperand(kind: MirOperandKind.Const(
                 MirConstValue.Str("rt_interp_cstr"),
                 MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType(kind: MirTypeKind.Opaque("str")), is_variadic: false)))

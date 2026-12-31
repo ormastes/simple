@@ -1,0 +1,88 @@
+# @cover src/compiler/20.hir/hir_lowering/module_surface_declarations.spl
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_callable_types.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_resolution_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_call_return_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Native: importer takes value of void method without `->` (reproducer)
+
+Reproducer for `native_importer_takes_value_of_function_without_result_2026-12-31`:
+In `m1.spl`, `pub class Buf: n: i64; me plain(x: i64): self.n = x` has no `->`
+and returns nothing (Unit). Previously, in an importer `main.spl`:
+  `val k = b.plain(4); print("{k}")`
+printed `0` with no `W-UNIT-VALUE-USED` warning because the importer assumed
+`i64` instead of `Unit`. Now it prints `()` and emits `W-UNIT-VALUE-USED`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use test.helpers.native_modules_run.{native_modules_output}
+
+val M1_SRC =
+    "pub class Buf:\n" +
+    "    n: i64\n" +
+    "    me plain(x: i64):\n" +
+    "        self.n = x\n"
+
+val MAIN_SRC =
+    "use void_meth_m1.\{Buf\}\n\n" +
+    "fn main() -> i64:\n" +
+    "    var b = Buf(n: 3)\n" +
+    "    val k = b.plain(4)\n" +
+    "    print \"\{k\} \{b.n\}\"\n" +
+    "    0\n"
+
+fn collect_importer_unit_warnings(mod_name: text, lib_src: text, main_src: text) -> [text]:
+    val names = [mod_name, mod_name + "_main"]
+    val sources = [lib_src, main_src]
+    var modules: Dict<text, ParserModule> = {}
+    var files: [SourceFile] = []
+    for i in 0..2:
+        modules[names[i]] = parse_full_frontend(sources[i], names[i] + ".spl", names[i], Logger(level: 0))
+        files.push(SourceFile(path: names[i] + ".spl", content: sources[i], module_name: names[i]))
+    val surfaces = module_surfaces_from_modules(modules, files).unwrap()
+    var hirs: [HirModule] = []
+    var prescan: Dict<text, HirModule> = {}
+    for name in names:
+        var lowering = hirlowering_for_module(name, surfaces)
+        val hir = lowering.lower_module(modules[name])
+        for err in lowering.errors:
+            if not err.message.starts_with("[W-"): return ["error: hir {name}: {err.message}"]
+        hirs.push(hir)
+        prescan[name] = hir
+    var mir_lowering = MirLowering.new(hirs[1].symbols)
+    for name in names: mir_lowering.prescan_module_struct_names(prescan, name)
+    val _mir = mir_lowering.lower_module(hirs[1], hirs, true)
+    for err in mir_lowering.errors:
+        if err.fatal: return ["error: mir: " + err.message]
+    var found: [text] = []
+    for adv in mir_lowering.mir_advisories:
+        if adv.message.starts_with("W-UNIT-VALUE-USED"):
+            found.push(adv.message)
+    found
+
+describe "Importer takes value of void method without -> (repro)":
+    it "emits W-UNIT-VALUE-USED when importer binds value of Buf.plain":
+        step("Lower void_meth_m1 + void_meth_m1_main to MIR and inspect advisories")
+        val warnings = collect_importer_unit_warnings("void_meth_m1", M1_SRC, MAIN_SRC)
+        expect(warnings.len()).to_equal(1)
+        expect(warnings[0]).to_contain("W-UNIT-VALUE-USED")
+        expect(warnings[0]).to_contain("`k`")
+        expect(warnings[0]).to_contain("`plain`")
+
+    if host_os() != "linux":
+        skip("prints () and preserves mutation natively", "the link line uses Linux linker flags")
+    else:
+        it "prints () instead of 0 and preserves mutation b.n == 4 natively":
+            step("Compile and run void_meth_m1 + void_meth_m1_main natively")
+            expect(native_modules_output(["void_meth_m1", "void_meth_main"], [M1_SRC, MAIN_SRC], "importer_void_method_repro")).to_equal("() 4\n")

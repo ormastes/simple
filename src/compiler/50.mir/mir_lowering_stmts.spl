@@ -383,6 +383,8 @@ fn mir_stmts_hir_types_agree(a: HirType, b: HirType, symbols: SymbolTable) -> bo
             mir_stmts_hir_types_agree(oa, ob, symbols) and mir_stmts_hir_types_agree(ea, eb, symbols)
         case (HirTypeKind.Tuple(aa), HirTypeKind.Tuple(ab)):
             mir_stmts_hir_type_lists_agree(aa, ab, symbols)
+        case (HirTypeKind.Function(pa, ra, _), HirTypeKind.Function(pb, rb, _)):
+            mir_stmts_hir_type_lists_agree(pa, pb, symbols) and mir_stmts_hir_types_agree(ra, rb, symbols)
         case _:
             false
 
@@ -1288,6 +1290,10 @@ impl MirLowering:
                                         if val init_hir = self.find_local_hir_type(init_local.id):
                                             if self.local_needs_erased_decode(init_local.id, init_hir):
                                                 init_local = self.decode_runtime_value(init_local, self.lower_type(declared_type))
+                                        match declared_type.kind:
+                                            case HirTypeKind.Float(_):
+                                                init_local = self.decode_erased_word_v1(init_local, self.lower_type(declared_type), true)
+                                            case _: ()
                                     match declared_type.kind:
                                         case HirTypeKind.Optional(_):
                                             val keeps_exists_int = self.kept_exists_int_locals.contains(init_local.id)
@@ -1318,7 +1324,7 @@ impl MirLowering:
                                             # this is safe to call unconditionally
                                             # here.
                                             if not self.exists_scalar_word_locals.contains(init_local.id) and not self.exists_collection_locals.contains(init_local.id) and not self.presence_word_locals.contains(init_local.id):
-                                                init_local = self.box_runtime_value(self.box_unit_for_any_v1(init_local))
+                                                init_local = self.box_runtime_value(self.box_value_for_any_v1(init_local, let_init))
                                         case HirTypeKind.TypeParam(_, _):
                                             # Non-Dict class-erased generic methods
                                             # keep bare T as raw/bitcast words;
@@ -1344,6 +1350,7 @@ impl MirLowering:
                                                 self.struct_value_syms[init_local.id] = declared_unit_l
                                                 self.remember_local_hir_type(init_local.id, declared_type, 0, 0)
                                             else:
+                                                self.adopt_declared_instance_args_v1(init_local, declared_type)
                                                 if enum_payload_nominal_kind(declared_owner, self.symbols) == 3 and not self.exists_collection_locals.contains(init_local.id) and not self.presence_word_locals.contains(init_local.id):
                                                     init_local = self.option_record_receiver_payload_v1(let_init, init_local)
                                                 if not self.struct_value_syms.contains(init_local.id) and not self.hir_type_mentions_type_param(declared_type, self.symbols):
@@ -1361,8 +1368,14 @@ impl MirLowering:
                                             # word (3 on miss) until lower_if's decode_present_collection
                                             # decodes them ONLY on the present edge; unwrapping here
                                             # turns 3 into NULL/garbage and drops presence metadata.
-                                            if not self.exists_collection_locals.contains(init_local.id) and not self.presence_word_locals.contains(init_local.id):
+                                            val tuple_view: LocalId? = if let_init.implicit_option_binding: None else: self.tuple_view_of_any_v1(symbol_value_id, init_local, declared_type)
+                                            if val viewed = tuple_view:
+                                                init_local = viewed
+                                            elif not self.exists_collection_locals.contains(init_local.id) and not self.presence_word_locals.contains(init_local.id):
                                                 init_local = self.option_non_scalar_payload_argument_v1(let_init, init_local, declared_type)
+                                            elif not let_init.implicit_option_binding:
+                                                # `val p: (A, B) = w` with the `w` of `if val w = v`.
+                                                init_local = self.tuple_of_any_v1(init_local, declared_type)
                                         case _:
                                             ()
                         # Bug (any?/any receiver-type erasure, 2026-09-01):
@@ -1470,6 +1483,7 @@ impl MirLowering:
                         # Otherwise MIR reports a wide binding while LLVM Copy
                         # preserves i8/i16/i32, truncating later comparison peers.
                         var annotated_unsigned_word = false
+                        var annotated_float_to_int = false
                         if let_type != None:
                             match mir_type.kind:
                                 case MirTypeKind.I64 | MirTypeKind.U64:
@@ -1482,9 +1496,17 @@ impl MirLowering:
                                             case MirTypeKind.I64:
                                                 if mir_type.kind == MirTypeKind.U64 and not self.is_runtime_value_local(init_local.id):
                                                     annotated_unsigned_word = true
+                                            # `val direct: i64 = f` / `val u: u64 = f`:
+                                            # an explicitly annotated integer binding must
+                                            # truncate a float initializer via fptosi/fptoui
+                                            # rather than retyping the binding to f64.
+                                            # Bug: native_float_into_declared_integer_keeps_fraction_2026_12_31
+                                            case MirTypeKind.F32 | MirTypeKind.F64:
+                                                if self.local_has_explicit_annotation_v1(symbol_value_id, let_type_is_unannotated):
+                                                    annotated_float_to_int = true
                                             case _: ()
                                 case _: ()
-                        if let_type != None and (annotated_narrow_int or annotated_float or annotated_unsigned_word) and not exists_raw_scalar_word:
+                        if let_type != None and (annotated_narrow_int or annotated_float or annotated_unsigned_word or annotated_float_to_int) and not exists_raw_scalar_word:
                             # `if val v = o` with `o: i32?`: the binder's `!= nil` reads
                             # the presence bit of the word, so the cast keeps it.
                             val cast_presence_bit = self.presence_word_bit(init_local.id)
@@ -1493,6 +1515,15 @@ impl MirLowering:
                             self.builder = cast_builder
                             if cast_presence_bit >= 0:
                                 self.presence_word_locals[init_local.id] = cast_presence_bit
+                        if mir_stmt_local_id_value(init_local) >= 0 and self.symbol_is_reassignable(symbol_value_id) and not self.any_word_is_fresh_v1(let_init.kind) and not self.function_only_reads_lists_v1():
+                            val own_any = self.own_list_behind_any_v1(init_local)
+                            if own_any.id != init_local.id:
+                                init_local = own_any
+                                # Lowering goes in text order, a loop does not: a variable that
+                                # gets another list anywhere in the body is copied at a return.
+                                if val body = self.any_list_body:
+                                    if not hir_block_assigns_symbol(body, symbol_value_id):
+                                        self.m6_owned_local_array_syms[symbol_value_id] = true
                         val init_local_id = mir_stmt_local_id_value(init_local)
                         if init_local_id < 0:
                             self.error_fatal("let initializer produced no local", Some(span))
@@ -1689,7 +1720,7 @@ impl MirLowering:
                         # whose tail is `a`) must be copied, never aliased.
                         val elide_for_destr_copy = self.for_destructure_elided_syms.get(symbol_value_id) ?? false
                         val alias_reads_existing_record = struct_sym != None and not elide_for_destr_copy and (mir_expr_kind_may_alias_place(let_init.kind) or self.local_is_symbol_bound(init_local))
-                        val allow_var_container_record_copy = self.m6_value_ownership_enabled_v1() and self.symbol_is_reassignable(symbol_value_id) and not self.optional_record_type_v1(init_local)
+                        val allow_var_container_record_copy = self.copies_stored_structs_v1() and self.symbol_is_reassignable(symbol_value_id) and not self.optional_record_type_v1(init_local)
                         val struct_copy = if struct_is_place_iso or initializer_is_short:
                             None
                         else:
@@ -1812,6 +1843,8 @@ impl MirLowering:
                                     self.option_value_locals[local.id] = true
                                 if self.native_trait_concrete_option_locals.contains(init_local.id):
                                     self.native_trait_concrete_option_locals[local.id] = true
+                                if self.any_tuple_views.contains(init_local.id):
+                                    self.any_tuple_views[local.id] = true
                                 if self.erased_flat_opt_tuple_slots.contains(init_local.id):
                                     self.erased_flat_opt_tuple_slots[local.id] = self.erased_flat_opt_tuple_slots[init_local.id]
                                 if self.nil_locals.contains(init_local.id):
@@ -2155,6 +2188,13 @@ impl MirLowering:
                         # raw GEP. (This arm is dead for Let today -- disc==1
                         # handles it above -- but kept in sync so the two paths
                         # cannot silently diverge.)
+                        if has_init and type_ != None and self.local_is_float(init_local) and self.local_has_explicit_annotation_v1(symbol_id, var_type_is_unannotated):
+                            match mir_type.kind:
+                                case MirTypeKind.I8 | MirTypeKind.U8 | MirTypeKind.I16 | MirTypeKind.U16 | MirTypeKind.I32 | MirTypeKind.U32 | MirTypeKind.I64 | MirTypeKind.U64:
+                                    var var_cast_builder = self.builder
+                                    init_local = var_cast_builder.emit_cast(mir_operand_copy(init_local), mir_type)
+                                    self.builder = var_cast_builder
+                                case _: ()
                         val annotated_is_dict_var = match mir_type.kind:
                             case MirTypeKind.Dict(_, _): true
                             case _: false
@@ -2187,7 +2227,7 @@ impl MirLowering:
                         # early-Let path above -- kept in sync (this arm is dead
                         # today, see the comment above effective_type).
                         val alias2_reads_existing_record = struct_sym != None and (init_is_place or (has_init and self.local_is_symbol_bound(init_local)))
-                        val allow_var_container_record_copy2 = has_init and self.m6_value_ownership_enabled_v1() and self.symbol_is_reassignable(symbol_id) and not self.optional_record_type_v1(init_local)
+                        val allow_var_container_record_copy2 = has_init and self.copies_stored_structs_v1() and self.symbol_is_reassignable(symbol_id) and not self.optional_record_type_v1(init_local)
                         val struct_copy2 = self.maybe_copy_struct_value(init_local, struct_sym, alias2_reads_existing_record, allow_var_container_record_copy2)
                         if val copy_local2 = struct_copy2:
                             self.bind_local(symbol_id, copy_local2)
@@ -2241,6 +2281,8 @@ impl MirLowering:
                                     self.mark_tagged_text_local(local.id)
                                 if has_init and self.is_decoded_text_option_local(init_local.id):
                                     self.mark_decoded_text_option_local(local.id)
+                                if has_init and self.option_value_locals.contains(init_local.id):
+                                    self.option_value_locals[local.id] = true
                                 if has_init and self.nil_locals.contains(init_local.id):
                                     self.nil_locals[local.id] = true
                                 if has_init and self.extern_result_locals.contains(init_local.id):
@@ -2403,8 +2445,10 @@ impl MirLowering:
                         if not op.? and declared_list.is_none():
                             packed_literal = self.lower_assigned_u64_array_lit_v1(target, stored)
                         val list_slot = if declared_list.is_some(): Some(HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Any, span: stored.span), None), span: stored.span)) else: None
+                        val assign_value_open = self.unit_value_expect_assign_v1(target, stored)
                         val typed_lambda = if op.?: None else: self.lower_assigned_lambda_v1(target, stored) ?? self.lower_assigned_function_field_v1(target, stored)
                         val lowered_value: LocalId = packed_literal ?? typed_lambda ?? self.lower_assigned_value_v1(target, op.?, stored)
+                        self.unit_value_done_v1(assign_value_open)
                         if self.builder.current_block_has_explicit_terminator() or self.builder.current_block_is_dead():
                             if not self.builder.current_block_has_explicit_terminator():
                                 self.builder.terminate_abort("unreachable after diverging assignment value")

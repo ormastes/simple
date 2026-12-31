@@ -13,8 +13,10 @@ use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.mir._MirLowering.provider_metadata.{mir_class_identity_raw}
 use compiler.mir._MirLowering.module_lowering.{mir_lower_env_get}
 use compiler.mir._MirLowering.returned_struct_free_v1.*
+use compiler.mir._MirLowering.transient_owner_sffi.{promote_and_release_transient_owner_roots}
 use compiler.mir._MirLowering.returned_struct_free_structs_v1.*
 use compiler.mir._MirLowering.returned_struct_free_objects_v1.*
+use compiler.mir._MirLowering.returned_struct_owner_token_v1.*
 
 fn rsf_fresh_fold_body_ok_v1(body: HirExpr, acc_sym: i64, depth: i64) -> bool:
     """True when a 2-param `fold` lambda body has no statements/early exits and
@@ -73,6 +75,31 @@ var _rsf_rc3_struct_overwrite_owned_slot_v1: Dict<i64, i64> = {}
 var _rsf_rc3_dead_moved_into_overwrite_v1: Dict<i64, bool> = {}
 var _rsf_rc3_borrowed_into_overwrite_v1: Dict<i64, bool> = {}
 var _rsf_owned_struct_array_fields_v1: Dict<text, text> = {}
+# A scan replaced one of the two results since the last promotion.
+var _rsf_scan_results_dirty_v1: bool = false
+
+# Other modules change these variables through a function: the seed's native build
+# makes a local of a `_` variable that is imported with `.*` and assigned.
+pub fn rsf_owned_struct_array_fields_reset_v1():
+    _rsf_owned_struct_array_fields_v1 = {}
+    _rsf_scan_results_dirty_v1 = true
+
+# @allow(primitive_api) reason: internal compiler flag
+@allow(primitive_api)
+pub fn rsf_rc3_last_let_copied_set_v1(copied: bool):
+    _rsf_rc3_last_let_copied_v1 = copied
+
+@allow(primitive_api)  # reason: transient-owner promotion returns bool provider status
+pub fn rsf_scan_results_promote_v1() -> bool:
+    """Call in each paused transient scope: later functions and modules read both scan results.
+    A promotion walks every entry, so it runs only after a scan."""
+    if not _rsf_scan_results_dirty_v1:
+        return true
+    val kept = promote_and_release_transient_owner_roots([_rsf_fresh_scalar_prim_array_returns_v1]) and
+        promote_and_release_transient_owner_roots([_rsf_owned_struct_array_fields_v1])
+    if kept:
+        _rsf_scan_results_dirty_v1 = false
+    kept
 
 fn rsf_array_literal_dup_place_v1(elements: [HirExpr], index: i64) -> bool:
     """Element `index` is a pure place that ANOTHER element of the same literal repeats (`[x, x]`,
@@ -307,6 +334,18 @@ impl MirLowering:
                 self.rsf_value_struct_layout_key_v1(element)
             case _: ""
 
+    fn rsf_let_type_holds_list_v1(t: HirType, layout: text) -> bool:
+        """The declared type of a local is left out, or is a list with elements of `layout` ("" = settled at
+        lowering). `[S]?` and `any` hold another word than the list; `[Shape]` holds trait objects."""
+        match t.kind:
+            case HirTypeKind.Infer(_, _) | HirTypeKind.Error: true
+            case HirTypeKind.Array(_, _):
+                val declared = self.rsf_array_value_elem_layout_v1(t)
+                if self.rsf_array_elem_trait_v1(t): layout == RSF_TRAIT_LAYOUT_V1
+                elif declared != "": layout == "" or layout == declared
+                else: layout == "" or rsf_buffer_only_layout_v1(layout)
+            case _: false
+
     fn rsf_array_elem_trait_v1(t: HirType) -> bool:
         """The array's element type is a native trait object (not Optional)."""
         match t.kind:
@@ -483,9 +522,15 @@ impl MirLowering:
                 case _: ()
             for child in hir_children_of(node):
                 work.push(child)
+        var leaf_mentions: i64 = 0
+        if self.m6_release_drops_enabled and rsf_buffer_only_layout_v1(layout) and not fn_def.func_attr.is_no_alloc and not fn_def.func_attr.is_boot and not fn_def.func_attr.is_naked and not fn_def.func_attr.is_interrupt and not rsf_m6_fn_is_pointer_identity_helper_v1(fn_def.name):
+            val leaves = rsf_collect_return_leaves_v1(fn_def.body) ?? []
+            for leaf in leaves:
+                if rsf_bare_symbol_v1(leaf) == psid:
+                    leaf_mentions = leaf_mentions + 1
         val bare = rsf_escape_scan_v1(fn_def.body, psid, -1)
         val reads = self.rsf_array_read_exempt_count_v1(fn_def.body, psid, layout)
-        bare >= 0 and bare == init_mentions + reads
+        bare >= 0 and bare == init_mentions + reads + leaf_mentions
 
     me rsf_pushed_leaf_local_ok_v1(fn_def: HirFunction, sid: i64, layout: text) -> bool:
         """A returned local `r` of a fresh-array callee: one `var r: [T] = []` (or `var r = param` for primitive
@@ -695,6 +740,8 @@ impl MirLowering:
             match leaf.kind:
                 case HirExprKind.ArrayLit(elems, _):
                     if elems.len() == 0:
+                        if rsf_buffer_only_layout_v1(layout):
+                            continue
                         if (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3" and layout != "" and not rsf_buffer_only_layout_v1(layout):
                             continue
                         return false
@@ -947,6 +994,7 @@ impl MirLowering:
         self.fresh_array_returns = {}
         self.fresh_array_safe_overwrite_params = {}
         _rsf_fresh_scalar_prim_array_returns_v1 = {}
+        _rsf_scan_results_dirty_v1 = true
         val fn_values: [HirFunction] = module.functions.values()
         var bad_names: Dict<text, bool> = {}
         var bad_links: Dict<text, bool> = {}
@@ -1163,6 +1211,8 @@ impl MirLowering:
         var top: [i64] = self.returned_struct_release_frames[top_idx]
         top = top.push(sym_id)
         self.returned_struct_release_frames[top_idx] = top
+        # Box and list are made together: a payload of these functions is a literal.
+        self.rsf_record_object_unscoped_v1(sym_id, bound_local)
 
     me maybe_free_discarded_wrapped_array_call_v1(expr: HirExpr, result_local: LocalId) -> bool:
         """A discarded call statement / loop-body value of a fresh wrapped-array function. True when released."""
@@ -1924,6 +1974,8 @@ impl MirLowering:
                 mode = 6
             case _:
                 return
+        if rsf_let_type_present_v1(stmt.kind) and not self.rsf_let_type_holds_list_v1(rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1()), elem_layout):
+            return
         if self.array_move_let_symbols.contains(sid):
             return
         var typed_prim = false
@@ -1961,6 +2013,8 @@ impl MirLowering:
         if overwrites > 0:
             self.array_overwrite_syms[sid] = true
         self.array_release_syms[sid] = mode
+        if mode == 5 and self.rsf_scope_quiet_v1(fn_, ix, sid):
+            self.scope_quiet_links["#{sid}"] = true
         if elem_layout != "" and not rsf_buffer_only_layout_v1(elem_layout) and elem_layout != RSF_TRAIT_LAYOUT_V1:
             _rsf_array_release_elem_layout_v1[sid] = elem_layout
         if is_push_copy_candidate:
@@ -2039,6 +2093,10 @@ impl MirLowering:
         var top: [i64] = self.returned_struct_release_frames[top_idx]
         top = top.push(sym_id)
         self.returned_struct_release_frames[top_idx] = top
+        self.rsf_record_object_unscoped_v1(sym_id, bound_local)
+        # The other element-owning lists are made together with their elements.
+        if mode == 5 and not self.scope_quiet_links.has("#{sym_id}"):
+            self.rsf_start_parts_of_owner_v1(sym_id)
 
     me emit_fresh_array_release_v1(array: LocalId, elements: bool, inner: [i64] = [], elem_layout: text = ""):
         """Free the fresh array held in `array` when it dies: with `elements`, first each element's outer block
@@ -2173,6 +2231,8 @@ impl MirLowering:
     me maybe_free_overwritten_array_v1(symbol_id: i64, local: LocalId, value_local: LocalId, value_kind: HirExprKind):
         """`x = [..]` / `x = fresh(..)` into a released primitive-array local (seed #14446 `release_old_array`,
         todo 878), or at native RC stage 3 into an admitted overwritten value-struct local."""
+        if local.id == value_local.id:
+            return
         if self.free_returned_structs and _rsf_rc3_struct_overwrite_layout_v1.has(symbol_id):
             if _rsf_rc3_struct_overwrite_revoked_v1.has(symbol_id) or self.object_release_revoked_syms.has(symbol_id) or self.param_copy_lend_bad.has(symbol_id):
                 return
@@ -2244,7 +2304,8 @@ impl MirLowering:
             return
         self.object_release_emitted_syms[symbol_id] = true
         if local.id != value_local.id:
-            self.emit_fresh_array_release_v1(local, false)
+            self.emit_object_release_for_sym_v1(symbol_id)
+            self.rsf_record_object_unscoped_v1(symbol_id, value_local)
 
     fn rsf_array_field_buffer_only_type_v1(ty: HirType) -> bool:
         """True when a struct/class field holds a buffer-only array (`[i64]`,
@@ -2842,9 +2903,10 @@ impl MirLowering:
         """A value struct place (local, global, field, index) in an array literal is snapshotted so
         `[q]` and `[x, x]` hold independent blocks instead of aliasing the source (ADR-009,
         syntax_quick_reference.md; seed `lower_array_expr` + `copy_if_value_type`, #14249).
-        Single-mention places (`is_dup` false) stay aliased when value ownership is disabled
-        (JIT/baremetal/wasm, `@no_alloc`, `@gpu_kernel`, `@no_gc(strict)`) or inside a
-        pointer-identity context (`m6_in_pointer_identity_context_v1()`, e.g.
+        Single-mention places (`is_dup` false) stay aliased when value-struct
+        copy is disabled (baremetal/wasm, `@no_alloc`, `@gpu_kernel`,
+        `@no_gc(strict)`) or inside a pointer-identity context
+        (`m6_in_pointer_identity_context_v1()`, e.g.
         `promote_and_release_transient_owner_roots([x])` / `rt_transient_heap_promote([x])`),
         avoiding the 2026-12-05 transient-promote SEGV
         (`stage2_segv_array_literal_snapshot_transient_promote_2026-12-05.md`; all sites in
@@ -2857,14 +2919,15 @@ impl MirLowering:
             case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _) | HirExprKind.Field(_, _, _) | HirExprKind.Index(_, _):
                 if moves_entry:
                     return local
-                if not is_dup and (not self.m6_value_ownership_enabled_v1() or self.m6_in_pointer_identity_context_v1()):
+                val struct_copy_enabled = self.copies_stored_structs_v1()
+                if not is_dup and (not struct_copy_enabled or self.m6_in_pointer_identity_context_v1()):
                     return local
                 var struct_name = self.struct_value_syms.get(local.id) ?? ""
                 if struct_name == "" and elem.has_type_:
                     struct_name = self.rsf_value_struct_layout_key_v1(elem.type_)
                 if struct_name == "":
                     return local
-                val allow_container_copy = (not is_dup) and self.m6_value_ownership_enabled_v1() and not self.m6_in_pointer_identity_context_v1()
+                val allow_container_copy = is_dup or (struct_copy_enabled and not self.m6_in_pointer_identity_context_v1())
                 if val copied = self.maybe_copy_struct_value(local, Some(struct_name), true, allow_container_copy):
                     return copied
                 local

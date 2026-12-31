@@ -49,7 +49,7 @@ use compiler.core.types.{is_dict_tag, dict_tag_to_id, dict_type_get_key, dict_ty
 use compiler.core.types.{is_result_tag, result_tag_to_id, result_type_get_ok, result_type_get_err}
 use compiler.core.types.{is_tuple_type_tag, tuple_type_tag_to_id, tuple_type_get_elems}
 use compiler.core.types.{is_union_tag, union_tag_to_id, union_type_get_members}
-use compiler.core.types.{is_array_generic_tag, array_generic_tag_to_id, array_generic_type_get_elem}
+use compiler.core.types.{is_array_generic_tag, array_generic_tag_to_id, array_generic_type_get_elem, array_generic_type_get_size}
 use compiler.core.types.{named_generic_instance_index, named_generic_instance_base, named_generic_instance_arg_tags}
 use compiler.core.types.{is_option_generic_tag, option_generic_tag_to_id, option_generic_type_get_inner}
 use compiler.core.types.{is_isolated_tag, isolated_tag_to_id, isolated_type_get_inner}
@@ -567,7 +567,9 @@ pub fn convert_flat_type(type_expr_idx: i64) -> Type:
     if is_array_generic_tag(type_expr_idx):
         val arr_generic_id = array_generic_tag_to_id(type_expr_idx)
         val arr_elem_tag = array_generic_type_get_elem(arr_generic_id)
-        return Type(kind: TypeKind.Array(convert_flat_type(arr_elem_tag), None), span: make_span())
+        val arr_size = array_generic_type_get_size(arr_generic_id)
+        val arr_size_expr: Expr? = if arr_size >= 0: Some(Expr(kind: ExprKind.IntLit(arr_size), span: make_span())) else: None
+        return Type(kind: TypeKind.Array(convert_flat_type(arr_elem_tag), arr_size_expr), span: make_span())
     # Isolated capability-prefixed type `iso T` (LANE ISO2, doc/08_tracking/
     # bug/iso_mut_capability_prefix_not_parsed_2026-07-29.md): the parser
     # registers the inner type tag (core.types.isolated_type_register,
@@ -1439,10 +1441,13 @@ pub fn convert_flat_expr(idx: i64) -> Expr:
             val lp_type_tag = if lpi < lp_types.len(): lp_types[lpi] else: 0
             val lp_has_type = lp_type_tag > 0
             val lp_type = if lp_has_type: convert_flat_type(lp_type_tag) else: Type(kind: TypeKind.Infer, span: span)
+            val lp_default = expr_get_extra(lp_idx)
             lambda_params.push(LambdaParam(
                 name: expr_get_str(lp_idx),
                 has_type_: lp_has_type,
                 type_: lp_type,
+                has_default: lp_default >= 0,
+                default: if lp_default >= 0: convert_flat_expr(lp_default) else: Expr(kind: ExprKind.NilLit, span: span),
                 span: span
             ))
             lpi = lpi + 1
@@ -1501,16 +1506,15 @@ pub fn convert_flat_expr(idx: i64) -> Expr:
         # canonical parser. Nil has its own literal and payload semantics.
         var unit_elements: [Expr] = []
         return Expr(kind: ExprKind.TupleLit(unit_elements), span: span)
-    if tag == EXPR_PASS_TODO:
-        # Lower todo(...) to the empty tuple rather than NilLit so catch-all
-        # match arms (`case _: todo(...)`) do not unify the match result to
-        # Optional(?a) and trigger mandatory Advisory optional-return errors.
-        # Matches EXPR_UNIT above; emits Zero with no rt_alloc.
+    if tag == EXPR_PASS_TODO or tag == EXPR_PASS or tag == EXPR_PASS_DO_NOTHING or tag == EXPR_PASS_DN:
+        # A placeholder gives nothing, so it is the empty tuple as EXPR_UNIT
+        # above, never nil: nil has an optional type, which a `()` function
+        # refuses and which makes a match with `case _: todo(...)` optional.
+        # Emits Zero with no rt_alloc.
         # Follow-up: introduce HirTypeKind.Never for true diverging arms.
-        var todo_unit_elements: [Expr] = []
-        return Expr(kind: ExprKind.TupleLit(todo_unit_elements), span: span)
-    if tag == EXPR_PASS or tag == EXPR_PASS_DO_NOTHING or tag == EXPR_PASS_DN:
-        return Expr(kind: ExprKind.NilLit, span: span)
+        var placeholder_elements: [Expr] = []
+        # `arrow_update` on an empty tuple marks a `todo(..)` or `pass_todo`.
+        return Expr(kind: ExprKind.TupleLit(placeholder_elements), span: span, arrow_update: tag == EXPR_PASS_TODO)
     if tag == EXPR_EXISTS_CHECK:
         val inner = convert_flat_expr(expr_get_left(idx))
         return Expr(kind: ExprKind.ExistsCheck(inner), span: span)

@@ -2116,6 +2116,14 @@ static only, with no refcount and no struct header:
 
 - **Filter/reduce `[f64]` & mixed literals (`_MirLoweringExpr/builtin_method_extras.spl`, `method_calls_literals.spl`, `expr_dispatch.spl`, `switch_operators_calls.spl`):** Contextual float lookup and typed `[f64]` filter/reduce predicates preserve native `f64` slots without redundant loop-body boxing (`array_filter_f64_callback_spec.spl`, `hosted_simple_core_packed_f64`, `hosted_simple_core_scalar_reducer`).
 - **Fresh text loop accum & returned-struct wrapper release (`array_move/text_accum_release_v1.spl`, `_MirLowering/returned_struct_free_v1.spl`):** Creation-time ownership tokens guard transient-scope struct/text releases before `mir_lowering_stmts.spl` cleanup.
+- **List release asks for the owner token (`returned_struct_free_objects_v1.spl`, `returned_struct_free_arrays_v1.spl`):** the release of a local list, also of a list in a `Result` and of the old list on `xs = <new list>`, goes through `emit_object_release_for_sym_v1` and frees only when `rt_object_release_ok` accepts the token taken at the store. Row: `native_list_release_owner_token_spec.spl`. Checked memory (`SIMPLE_MEM_HARDEN=1`) is not given to a new owner, so run such programs without it as well.
+- The parts an owner frees with itself (pushed structs of a `var xs: [S] = []`, the struct in an `Ok`) can have another
+  owner token than the owner: `rsf_note_part_of_owner_v1` compares the tokens when a part is stored, and a list with a
+  foreign part frees only its buffer, a result nothing. Functions that run only constructors and number
+  operators skip the question (`rsf_scope_quiet_v1`; an operator or "{x}" of a user type is a call too); asked at each push it cost 25 % of a loop that only pushes.
+- A field access is quiet only for a stored field (a method can be called without parentheses), and nothing is quiet in
+  a program with advice (`advice_follows`: advice is woven after the lowering). The token functions are in
+  `returned_struct_owner_token_v1.spl`.
 
 ## Narrow integer results (2026-12-22)
 
@@ -2366,3 +2374,35 @@ it at every `char`-typed sink via `mir_single_scalar_code_point` / `lower_expr_f
 - **Overlap:** `work/rel100-native-list-print-20261225` rewrites `HirTypeKind.Char` to `Str` in
   `render_enum_payload_array_elements_v1`; after this fix `[char?]` stores `RT_CHAR` and must keep `Char`.
 - Row: `native_char_value_is_text_handle_2026-12-23` (kept open pending Stage 2/3 rebuild and Cranelift native run).
+
+## A struct store refills the block its own slot made (2026-12-30)
+
+`f = e` and `h.s = e` in a loop: `plan_struct_refill_v1` picks, per body, the slots whose block nothing else can hold;
+`emit_store_into_own_block_v1` keeps a hidden word with the block that the last such store made, and writes only into that block.
+- One whole read of the slot (`g = f`, a call, a capture, `h.s = f`) takes the slot out of the plan; a field read or `return f` does not.
+- Cranelift marks a struct address with tag 1, LLVM does not. A test on tag 0 is always false in the JIT: values are right and memory
+  grows. Check memory on both backends, not values only. A boxed option also has tag 1: ask `rt_enum_id`.
+- Growth in steps of exactly 256 or 512 MB is the allocation table doubling. Compare allocation and release calls in the IR first.
+- A probe that writes `h.s = f` measures the unplanned path for `f`.
+- Row: `native_struct_store_leaks_old_block_2026-12-30` (nested structs, per-call blocks and dead-source writes are open).
+
+### Struct slots of builtin-made tuples (2026-12-31)
+
+- A builtin that builds a tuple from list or dict slots (`zip`, `enumerate`, `items`, `entries`) must pass each slot through
+  `tuple_slot_struct_copy_v1`; the raw word is the pointer of the source's struct. Fresh extern tuples need no copy.
+- `for_tuple_slot_copy_elidable_v1` skips the copy only when the loop takes the tuple apart first and changes no source.
+- Tuple lists are never freed, also not those of a literal, so each stored copy stays allocated.
+- Row: `native_zip_enumerate_struct_shared_2026-12-31` (a list as element is still shared).
+
+## A declared array length is not used (2026-12-31)
+
+`[T; n]` and `[T]` are one type from HIR on. The parser and the flat pool know n, HIR drops it: kept, it split `T` in a
+generic call with one of each (a wrong f64) and refused `push` on a copy. It can come back when values entering the slot
+(arguments, assignments, fields, returned values) are length-checked. `native_declared_array_length_spec`.
+
+## Is a by-value struct parameter only read (2026-12-31)
+
+`rsf_param_is_container_read_only_v1` (`_MirLowering/struct_param_read_only_v1.spl`, moved out of
+`returned_struct_free_v1.spl`) decides whether the entry copy of its lists and dictionaries is made. Pushed call results,
+recursion and method calls still copy: `struct_param_still_copied_in_common_readers_2026-12-31`. A program with advice
+always copies (`advice_follows`), because advice is woven in after lowering.

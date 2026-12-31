@@ -20,7 +20,9 @@ use std.common.text_bytes.{utf8_bytes_valid}
 use std.nogc_sync_mut.io.external_text_io.{io_legacy_utf8}
 use std.nogc_async_mut.sffi.transient.{transient_scope_begin,
     transient_scope_pause, transient_scope_end, transient_promote}
-use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1}
+use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1, transient_session_heap_live_v1}
+use compiler.driver.scv.compile_blob_witness_v1.{ScvBlobHoldV1, scv_blob_witness_current_v1,
+    scv_blob_hold_v1, scv_blob_held_text_v1, scv_blob_release_v1}
 use std.nogc_sync_mut.io.file_ops.{file_write_bytes,
     file_read_regular_no_follow_bounded_bytes,
     secure_temp_dir_raw, file_publish_noreplace_raw, file_hardlink, file_seal_readonly}
@@ -270,11 +272,32 @@ fn scv_compile_snapshot_open_expected_v1(
     # array. Initialize it while allocations are persistent, before owning
     # scratch, so no global can retain an array retired with this read.
     val _platform_is_windows = host_is_windows_host()
+    val manifest_path = path_absolute(snapshot_root).replace("\\", "/") + "/SCV_COMPILE_INVENTORY"
+    # A caller that compares bytes instead of the digest holds nothing.
+    val held = if (expected_inventory.is_none() and
+            not _scv_compile_snapshot_manifest_checked_v1(manifest_path, inventory_digest)):
+        scv_blob_hold_v1(manifest_path)
+    else:
+        None
+    val opened = _scv_compile_snapshot_open_scoped_v1(
+        root, snapshot_root, revision_id, commit_id, tree_id, inventory_digest, expected_inventory, held)
+    # A valid open hashed the held manifest to `inventory_digest` and checked
+    # each of its rows.
+    scv_blob_release_v1(held, inventory_digest, opened.valid)
+    if opened.valid and held.is_some() and not transient_session_heap_live_v1():
+        _checked_manifest_digest_v1 = inventory_digest
+        _checked_manifest_count_v1 = opened.inventory_count
+    opened
+
+fn _scv_compile_snapshot_open_scoped_v1(
+    root: text, snapshot_root: text, revision_id: text, commit_id: text,
+    tree_id: text, inventory_digest: text, expected_inventory: (text, i64)?, held: ScvBlobHoldV1?
+) -> ScvCompileSnapshotV1:
     if not transient_scope_begin():
         return scv_compile_snapshot_open_unscoped_v1(
-            root, snapshot_root, revision_id, commit_id, tree_id, inventory_digest, expected_inventory)
+            root, snapshot_root, revision_id, commit_id, tree_id, inventory_digest, expected_inventory, held)
     val opened = scv_compile_snapshot_open_unscoped_v1(
-        root, snapshot_root, revision_id, commit_id, tree_id, inventory_digest, expected_inventory)
+        root, snapshot_root, revision_id, commit_id, tree_id, inventory_digest, expected_inventory, held)
     val state = transient_array_scope_state_v1()
     if state != 1:
         if state == 2:
@@ -291,6 +314,17 @@ fn scv_compile_snapshot_open_expected_v1(
     if not ended:
         return scv_compile_snapshot_invalid_v1("snapshot-open-scratch-end-failed")
     opened
+
+# The last manifest whose rows this process checked. The answer depends on the
+# bytes only, so it holds for every file with this digest.
+var _checked_manifest_digest_v1: text = ""
+var _checked_manifest_count_v1: i64 = -1
+
+# The manifest was hashed and its rows were checked in this process, and the
+# file did not change since.
+fn _scv_compile_snapshot_manifest_checked_v1(manifest_path: text, inventory_digest: text) -> bool:
+    (inventory_digest != "" and _checked_manifest_digest_v1 == inventory_digest and
+        scv_blob_witness_current_v1(manifest_path, inventory_digest))
 
 struct ScvCompileSnapshotOpenedRowsV1:
     snapshot: ScvCompileSnapshotV1
@@ -309,16 +343,16 @@ fn scv_compile_snapshot_inventory_rows_error_v1(rows: [text]) -> text:
 
 fn scv_compile_snapshot_open_unscoped_v1(
     root: text, snapshot_root: text, revision_id: text, commit_id: text,
-    tree_id: text, inventory_digest: text, expected_inventory: (text, i64)?
+    tree_id: text, inventory_digest: text, expected_inventory: (text, i64)?, held: ScvBlobHoldV1? = None
 ) -> ScvCompileSnapshotV1:
     scv_compile_snapshot_open_unscoped_with_rows_v1(
         root, snapshot_root, revision_id, commit_id, tree_id, inventory_digest,
-        expected_inventory, false).snapshot
+        expected_inventory, false, held).snapshot
 
 fn scv_compile_snapshot_open_unscoped_with_rows_v1(
     root: text, snapshot_root: text, revision_id: text, commit_id: text,
     tree_id: text, inventory_digest: text, expected_inventory: (text, i64)?,
-    collect_rows: bool
+    collect_rows: bool, held: ScvBlobHoldV1? = None
 ) -> ScvCompileSnapshotOpenedRowsV1:
     val canonical_root = path_absolute(root).replace("\\", "/")
     val canonical_snapshot = path_absolute(snapshot_root).replace("\\", "/")
@@ -344,10 +378,20 @@ fn scv_compile_snapshot_open_unscoped_with_rows_v1(
         provenance == expected_provenance
     if inventory_count < 0 or not provenance_matches:
         return ScvCompileSnapshotOpenedRowsV1(scv_compile_snapshot_invalid_v1("snapshot-open-provenance-mismatch"), [])
-    val inventory = scv_compile_snapshot_read_text_v1(
-        canonical_snapshot + "/SCV_COMPILE_INVENTORY")
     var rows: [text] = []
-    if val expected = expected_inventory:
+    # Only the small records are read again for a manifest this process checked.
+    val manifest_path = canonical_snapshot + "/SCV_COMPILE_INVENTORY"
+    val manifest_checked = (held.is_none() and not collect_rows and expected_inventory.is_none() and
+        _scv_compile_snapshot_manifest_checked_v1(manifest_path, inventory_digest))
+    var inventory = ""
+    if val file = held:
+        inventory = scv_blob_held_text_v1(file, 256 * 1024 * 1024) ?? ""
+    elif not manifest_checked:
+        inventory = scv_compile_snapshot_read_text_v1(manifest_path)
+    if manifest_checked:
+        if _checked_manifest_count_v1 != inventory_count:
+            return ScvCompileSnapshotOpenedRowsV1(scv_compile_snapshot_invalid_v1("snapshot-open-count-mismatch"), [])
+    elif val expected = expected_inventory:
         if inventory != expected.0:
             return ScvCompileSnapshotOpenedRowsV1(scv_compile_snapshot_invalid_v1("snapshot-open-inventory-mismatch"), [])
         if inventory_count != expected.1:
@@ -476,7 +520,9 @@ fn scv_compile_snapshot_write_chunk_v1(
     if file_exists(final_path):
         if scv_compile_snapshot_bytes_match_v1(final_path, content):
             return true
-        return scv_compile_snapshot_repair_chunk_v1(cache_root, staging, digest, content, final_path)
+        # A chunk that disappeared was swept, not corrupt: publish it again.
+        if file_exists(final_path):
+            return scv_compile_snapshot_repair_chunk_v1(cache_root, staging, digest, content, final_path)
     # One secure directory belongs to the whole snapshot invocation, not each
     # file. A failed exclusive write is cleaned by its enclosing stage owner;
     # it must never expose a final path or delete an unowned collision.
@@ -1071,13 +1117,16 @@ fn scv_compile_snapshot_acquire_layout_cost_v1(
     if not admitted.valid:
         return admitted
     scv_compile_snapshot_touch_v1(owned_cache_root, revision_id)
-    if layout == 2:
+    val evicted = if layout == 2:
         # A new-format constructor must not evict immutable legacy history.
         scv_compile_snapshot_retain_newest_v2(owned_cache_root, revision_id,
             scv_compile_snapshot_max_keep_v1(), scv_compile_snapshot_min_age_v1())
     else:
         scv_compile_snapshot_retain_newest_v1(owned_cache_root, revision_id,
             scv_compile_snapshot_max_keep_v1(), scv_compile_snapshot_min_age_v1())
+    if evicted > 0:
+        val _swept = scv_compile_snapshot_sweep_chunks_v1(
+            owned_cache_root, scv_compile_snapshot_min_age_v1())
     ScvCompileSnapshotV1(
         valid: true, reason: if source_drifted: "ok-source-drifted" else: "ok",
         revision_id: admitted.revision_id, commit_id: admitted.commit_id,
@@ -1144,6 +1193,7 @@ export scv_compile_snapshot_recover_v1
 export scv_compile_snapshot_gc_v1
 export scv_compile_snapshot_gc_authorized_v1
 export scv_compile_snapshot_retain_newest_v1
+export scv_compile_snapshot_sweep_chunks_v1
 export scv_compile_snapshot_lease_acquire_v1, scv_compile_snapshot_lease_release_v1
 export scv_compile_snapshot_lease_pin_v1, scv_compile_snapshot_lease_unpin_v1
 export scv_compile_snapshot_pin_warning_v1, scv_compile_snapshot_pin_max_v1

@@ -4,14 +4,17 @@
 use std.common.env_access.model.*
 use std.common.env_access.executor.{EnvAccessCapability, env_access_execute}
 use std.common.env_access.plan_sdn.{
-    ENV_ACCESS_PLAN_SDN_MAX_BYTES, env_access_legacy_path_plan
+    ENV_ACCESS_PLAN_SDN_MAX_BYTES, env_access_legacy_path_plan,
+    env_access_plan_parse_sdn_v1
 }
 use app.io.env_ops.{env_get, host_arch, host_os}
 use app.io.file_ops.{file_hash_sha256, file_is_regular_no_follow, file_read_text_at, file_size_raw, path_absolute}
 use app.io.process_ops.{process_run_bounded, process_bounded_timed_out}
 use app.io.sysinfo_ops.{hostname}
 use app.io.time_ops.{current_time_ms}
-use app.io.rt_hal_isolated_host.{rt_hal_install_isolated_exact_host_from_plan}
+use app.io.rt_hal_isolated_host.{
+    rt_hal_install_isolated_exact_host_from_plan, rt_hal_compiler_stage_isolated_exact_host
+}
 
 class HostEnvAccessCapability:
     tools: [EnvToolIdentity]
@@ -220,29 +223,61 @@ fn canonical_plan_path(path: text) -> text?:
     if resolved != path: return None
     return Some(resolved)
 
-# Compiler-injected cold-main entrypoint. Loading is bounded and canonical;
-# parsing/parent validation completes before any adapter or process is installed.
-pub fn rt_hal_install_isolated_exact_host_from_plan_path(path: text) -> text:
+# Bounded canonical plan load, shared by both path installers.
+fn plan_source(path: text) -> Result<text, text>:
     match canonical_plan_path(path):
-        case None: return "ENV-E-PLAN-PATH"
+        case None: return Err("ENV-E-PLAN-PATH")
         case Some(canonical):
             val size = file_size_raw(canonical)
-            if size <= 0 or size > ENV_ACCESS_PLAN_SDN_MAX_BYTES: return "ENV-E-PLAN-SIZE"
+            if size <= 0 or size > ENV_ACCESS_PLAN_SDN_MAX_BYTES: return Err("ENV-E-PLAN-SIZE")
             match file_read_text_at(canonical, 0, ENV_ACCESS_PLAN_SDN_MAX_BYTES + 1):
-                case Err(_): return "ENV-E-PLAN-READ"
+                case Err(_): return Err("ENV-E-PLAN-READ")
                 case Ok(source):
-                    if source.byte_len() != size or source.byte_len() > ENV_ACCESS_PLAN_SDN_MAX_BYTES:
-                        return "ENV-E-PLAN-SIZE"
-                    match env_access_legacy_path_plan(source):
-                        case Err(problem): return problem
-                        case Ok(loaded):
-                            return rt_hal_install_isolated_exact_host_from_plan(
-                                loaded.plan, loaded.compare_c, loaded.compare_rust,
-                                loaded.c_tool_id, loaded.rust_tool_id,
-                                loaded.worker_count, loaded.queue_capacity,
-                                loaded.timeout_ticks, loaded.max_output_bytes
-                            )
+                    if source.byte_len() != size: return Err("ENV-E-PLAN-SIZE")
+                    return Ok(source)
+
+# Path-only install of a rank-less plan: it has no compiler identity and no
+# operation map. Compiled programs use the staged entry below.
+pub fn rt_hal_install_isolated_exact_host_from_plan_path(path: text) -> text:
+    match plan_source(path):
+        case Err(problem): return problem
+        case Ok(source):
+            match env_access_legacy_path_plan(source):
+                case Err(problem): return problem
+                case Ok(loaded):
+                    return rt_hal_install_isolated_exact_host_from_plan(
+                        loaded.plan, loaded.compare_c, loaded.compare_rust,
+                        loaded.c_tool_id, loaded.rust_tool_id,
+                        loaded.worker_count, loaded.queue_capacity,
+                        loaded.timeout_ticks, loaded.max_output_bytes
+                    )
 
 pub fn rt_hal_install_isolated_exact_host_from_plan_path_or_fail(path: text):
     val problem = rt_hal_install_isolated_exact_host_from_plan_path(path)
+    if problem != "": panic("RTHAL-E-INSTALL: {problem}")
+
+# Compiler-injected cold-main entrypoint. The rank and identity are literals of
+# the compilation; the plan file must still match both before anything is
+# installed.
+# @allow(primitive_api) Injected literals: 0..4 rank and the plan's hex identity.
+pub(package) fn rt_hal_compiler_stage_isolated_exact_host_from_plan_path(
+    path: text, required_assurance_rank: i64, expected_plan_identity: text
+) -> text:
+    if required_assurance_rank < 0 or required_assurance_rank > 4: return "RTHAL-E-ASSURANCE"
+    match plan_source(path):
+        case Err(problem): return problem
+        case Ok(source):
+            match env_access_plan_parse_sdn_v1(source):
+                case Err(problem): return problem
+                case Ok(loaded):
+                    if loaded.required_assurance_rank != required_assurance_rank:
+                        return "RTHAL-E-ASSURANCE-PROVENANCE"
+                    return rt_hal_compiler_stage_isolated_exact_host(loaded, expected_plan_identity)
+
+# @allow(primitive_api) Same injected literals as above.
+pub(package) fn rt_hal_compiler_stage_isolated_exact_host_from_plan_path_or_fail(
+    path: text, required_assurance_rank: i64, expected_plan_identity: text
+):
+    val problem = rt_hal_compiler_stage_isolated_exact_host_from_plan_path(
+        path, required_assurance_rank, expected_plan_identity)
     if problem != "": panic("RTHAL-E-INSTALL: {problem}")

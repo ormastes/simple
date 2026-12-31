@@ -3760,8 +3760,12 @@ class _Engine2dDrawIrLoopState:
                 square, command_weight, offset_x, offset_y, images, blend_images,
                 metal_device_glass_required, active_clip, lcd_enabled)
             return
+        # Off-clip plain rect/image counts as rendered, matching off-surface
+        # text below: it executed with zero pixel contribution inside the exact
+        # clip, without perturbing occlusion proof counters or causing strict
+        # Draw IR consumers to reject a valid frame.
         if _engine2d_draw_ir_outside_exact_clip(command, x, y, active_clip):
-            self.skipped = self.skipped + 1
+            self.rendered = self.rendered + command_weight
             return
         # Off-surface text counts as rendered, like an off-surface rect the
         # framebuffer clips: it executed with no pixel contribution. Counting
@@ -5776,6 +5780,14 @@ fn _engine2d_draw_ir_adv_composition_run(slot: _Engine2dDrawIrEngineSlot, engine
     # framebuffer bounds regardless of clip_enabled -- see that file for the
     # fix that made this safe.
     var eng = engine
+    val orig_backend_name = eng.selected_backend_name
+    val cpu_recompose_inactive_metal = (
+        composition.backend_target == "cpu" and
+        orig_backend_name == "metal" and
+        eng.metal_backend.is_none()
+    )
+    if cpu_recompose_inactive_metal:
+        eng.selected_backend_name = "cpu"
     var rendered = 0
     var skipped = 0
     var occluded = 0
@@ -5963,6 +5975,8 @@ fn _engine2d_draw_ir_adv_composition_run(slot: _Engine2dDrawIrEngineSlot, engine
         readback.device_identity > 0): 1 else: 0
     result.device_submit_count = device_receipt_count
     result.device_fence_count = device_receipt_count
+    if cpu_recompose_inactive_metal:
+        eng.selected_backend_name = orig_backend_name
     slot.engine = eng
     result
 

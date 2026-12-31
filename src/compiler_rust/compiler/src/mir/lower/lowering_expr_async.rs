@@ -1,6 +1,6 @@
 //! Async/closure expression lowering: Lambda, Yield, GeneratorCreate, FutureCreate, Await, ActorSpawn.
 
-use super::lowering_core::{CaptureCleanup, MirLowerResult, MirLowerer};
+use super::lowering_core::{CaptureCleanup, MirLowerError, MirLowerResult, MirLowerer};
 use crate::hir::{HirExpr, HirExprKind, TypeId};
 use crate::mir::instructions::{LambdaParamBinding, MirInst, VReg};
 
@@ -12,6 +12,8 @@ impl<'a> MirLowerer<'a> {
         body: &HirExpr,
         captures: &[usize],
     ) -> MirLowerResult<VReg> {
+        // A spawned closure owns what it captures; lambdas inside it do not.
+        let owned_captures = std::mem::take(&mut self.owned_captures);
         // A captured array contributes just one scalar to `\: a.len()`.
         // Capture that length once when the by-value capture would otherwise
         // copy the entire buffer. Both size-changing and element writes in
@@ -318,12 +320,23 @@ impl<'a> MirLowerer<'a> {
         // (`capture_copy::CapturePlan`).
         let mut capture_regs = Vec::new();
         for &local_idx in captures.iter() {
-            let copy_at_create = self.capture_plan.copy_at_creation(body, local_idx);
-            let copy_ty = if copy_at_create {
+            let copy_at_create = owned_captures || self.capture_plan.copy_at_creation(body, local_idx);
+            let mut copy_fn = "rt_array_copy";
+            let mut copy_ty = if copy_at_create {
                 self.local_array_ty(local_idx)?
             } else {
                 None
             };
+            if owned_captures && copy_ty.is_none() {
+                let ty = self.capture_local_ty(local_idx)?;
+                if matches!(
+                    self.type_registry.and_then(|tr| tr.get(ty)),
+                    Some(crate::hir::HirType::Dict { .. })
+                ) {
+                    copy_fn = "rt_dict_copy";
+                    copy_ty = Some(ty);
+                }
+            }
             // Inlined closures forward this load directly to the body.
             // Preserve nominal receiver identity so a user method cannot
             // turn into an integer or text builtin. The closure slot still
@@ -357,12 +370,12 @@ impl<'a> MirLowerer<'a> {
                 let block = func.block_mut(current_block).unwrap();
                 block.instructions.push(MirInst::Call {
                     dest: Some(copy_reg),
-                    target: crate::mir::effects::CallTarget::from_name("rt_array_copy"),
+                    target: crate::mir::effects::CallTarget::from_name(copy_fn),
                     args: vec![val_reg],
                 });
                 copy_reg
             })?;
-            let reg = if copy_at_create && copy_ty.is_none() && self.snapshot_captured_arrays {
+            let reg = if copy_at_create && copy_ty.is_none() && (self.snapshot_captured_arrays || owned_captures) {
                 self.copy_if_value_type(reg, local_ty)?
             } else {
                 reg
@@ -371,6 +384,7 @@ impl<'a> MirLowerer<'a> {
             // `out = f()` keeps the snapshot past the list end.
             if copy_ty.is_some()
                 && self.capture_snapshot_release
+                && !owned_captures
                 && self.capture_plan.scoped(body)
                 && super::capture_copy::copy_stays_private(body, local_idx)
             {
@@ -650,18 +664,93 @@ impl<'a> MirLowerer<'a> {
         })
     }
 
+    /// `spawn`: HIR lowering made the body a closure without parameters. Its
+    /// captures are the thread's own from here on, so each one is copied now
+    /// (`owned_captures`), also where the caller never writes it again: the
+    /// caller goes on, and may return, while the thread still reads.
+    /// `rt_actor_spawn(0, closure)` runs the closure on the new thread.
     pub(super) fn lower_actor_spawn_expr(&mut self, body: &HirExpr) -> MirLowerResult<VReg> {
-        // Lower the body expression first
-        let _body_reg = self.lower_expr(body)?;
-
-        // Create a new block for the actor body
-        let body_block = self.with_func(|func, _| func.new_block())?;
-
+        let HirExprKind::Lambda {
+            params,
+            param_local_indices,
+            body: lambda_body,
+            captures,
+        } = &body.kind
+        else {
+            return Err(MirLowerError::Unsupported(
+                "spawn of a body that is not a closure".to_string(),
+            ));
+        };
+        for &capture in captures {
+            self.own_spawn_argument_list(capture)?;
+        }
+        self.owned_captures = true;
+        let closure = self.lower_lambda_expr(params, param_local_indices, lambda_body, captures);
+        self.owned_captures = false;
+        let closure = closure?;
         self.with_func(|func, current_block| {
+            let no_function = func.new_vreg();
             let dest = func.new_vreg();
             let block = func.block_mut(current_block).unwrap();
-            block.instructions.push(MirInst::ActorSpawn { dest, body_block });
+            block.instructions.push(MirInst::ConstInt {
+                dest: no_function,
+                value: 0,
+            });
+            block.instructions.push(MirInst::Call {
+                dest: Some(dest),
+                target: crate::mir::effects::CallTarget::Io("rt_actor_spawn".to_string()),
+                args: vec![no_function, closure],
+            });
             dest
+        })
+    }
+
+    /// An argument that is a list of structs: `rt_array_copy` copies the list
+    /// only, so replace the list in the argument's own local by one whose
+    /// structs are copies too.
+    fn own_spawn_argument_list(&mut self, local_index: usize) -> MirLowerResult<()> {
+        let is_argument = self.with_func(|func, _| {
+            func.params
+                .iter()
+                .chain(func.locals.iter())
+                .nth(local_index)
+                .is_some_and(|l| l.name.starts_with(crate::hir::SPAWN_LOCAL_PREFIX))
+        })?;
+        let Some(ty) = self.local_array_ty(local_index)?.filter(|_| is_argument) else {
+            return Ok(());
+        };
+        let Some(element) = self.type_registry.and_then(|tr| tr.get_array_element(ty)) else {
+            return Ok(());
+        };
+        if !self.copies_as_value_struct(element) {
+            return Ok(());
+        }
+        let copy = self.with_func(|func, current_block| {
+            let addr = func.new_vreg();
+            let list = func.new_vreg();
+            let copy = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: addr,
+                local_index,
+            });
+            block.instructions.push(MirInst::Load { dest: list, addr, ty });
+            block.instructions.push(MirInst::Call {
+                dest: Some(copy),
+                target: crate::mir::effects::CallTarget::from_name("rt_array_copy"),
+                args: vec![list],
+            });
+            copy
+        })?;
+        self.emit_snapshot_struct_elements(copy, element, false)?;
+        self.with_func(|func, current_block| {
+            let addr = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: addr,
+                local_index,
+            });
+            block.instructions.push(MirInst::Store { addr, value: copy, ty });
         })
     }
 }

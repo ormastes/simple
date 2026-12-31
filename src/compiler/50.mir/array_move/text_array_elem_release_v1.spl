@@ -178,15 +178,28 @@ fn taer_term_reads(term: MirTerminator) -> [i64]?:
             Some([])
         case _: None
 
-fn taer_record_use(uses: Dict<i64, [TaerUse]>, lid: i64, u: TaerUse) -> Dict<i64, [TaerUse]>:
-    if lid < 0:
-        return uses
-    var out = uses
-    var list: [TaerUse] = []
-    for old_u in out.get(lid) ?? []:
-        list.push(old_u)
-    list.push(u)
-    out[lid] = list
+pub fn taer_group_uses_v1(ids: [i64], items: [TaerUse]) -> Dict<i64, [TaerUse]>:
+    """Group `items` by the local in `ids`, in scan order; negative ids are no local.
+    Built once per function: a Dict passed through a recording helper is copied on every call."""
+    var bucket_of: Dict<i64, i64> = {}
+    var keys: [i64] = []
+    var buckets: [[TaerUse]] = []
+    var i = 0
+    while i < ids.len():
+        val lid = ids[i]
+        if lid >= 0:
+            if not bucket_of.contains(lid):
+                bucket_of[lid] = buckets.len()
+                keys.push(lid)
+                buckets.push([])
+            val bucket = bucket_of[lid]
+            buckets[bucket].push(items[i])
+        i = i + 1
+    var out: Dict<i64, [TaerUse]> = {}
+    var k = 0
+    while k < keys.len():
+        out[keys[k]] = buckets[k]
+        k = k + 1
     out
 
 fn taer_compute_dominators(entry_id: i64, block_ids: [i64], succ_of: Dict<i64, [i64]>) -> (Dict<i64, bool>, Dict<i64, Dict<i64, bool>>):
@@ -446,7 +459,8 @@ pub fn text_array_elem_release_v1(func: MirFunction) -> MirFunction:
     var use_count: Dict<i64, i64> = {}
     var def_block: Dict<i64, i64> = {}
     var def_index: Dict<i64, i64> = {}
-    var uses: Dict<i64, [TaerUse]> = {}
+    var use_ids: [i64] = []
+    var use_log: [TaerUse] = []
     var copy_edges: [(i64, i64)] = []
     var freed_seeds: [i64] = []
 
@@ -498,7 +512,8 @@ pub fn text_array_elem_release_v1(func: MirFunction) -> MirFunction:
                     def_index[dest.id] = idx
                     use_count[src.id] = (use_count.get(src.id) ?? 0) + 1
                     copy_edges.push((dest.id, src.id))
-                    uses = taer_record_use(uses, src.id, TaerUse(
+                    use_ids.push(src.id)
+                    use_log.push(TaerUse(
                         block_id: bid, index: idx, def_id: dest.id, callee: "",
                         is_runtime: false, is_copy: true, is_cast: false,
                         is_bounds_check: false, arg_pos: 0, arg_count: 1,
@@ -511,7 +526,8 @@ pub fn text_array_elem_release_v1(func: MirFunction) -> MirFunction:
                     if sid >= 0:
                         use_count[sid] = (use_count.get(sid) ?? 0) + 1
                         copy_edges.push((dest.id, sid))
-                        uses = taer_record_use(uses, sid, TaerUse(
+                        use_ids.push(sid)
+                        use_log.push(TaerUse(
                             block_id: bid, index: idx, def_id: dest.id, callee: "",
                             is_runtime: false, is_copy: false, is_cast: true,
                             is_bounds_check: false, arg_pos: 0, arg_count: 1,
@@ -527,7 +543,8 @@ pub fn text_array_elem_release_v1(func: MirFunction) -> MirFunction:
                     val rid = taer_op_local(r)
                     if lid >= 0:
                         use_count[lid] = (use_count.get(lid) ?? 0) + 1
-                        uses = taer_record_use(uses, lid, TaerUse(
+                        use_ids.push(lid)
+                        use_log.push(TaerUse(
                             block_id: bid, index: idx, def_id: dest.id,
                             callee: if is_bitand: "__bitand_lhs__" else: "",
                             is_runtime: false, is_copy: false, is_cast: false,
@@ -535,7 +552,8 @@ pub fn text_array_elem_release_v1(func: MirFunction) -> MirFunction:
                             arg_repeated: false, is_term: false))
                     if rid >= 0:
                         use_count[rid] = (use_count.get(rid) ?? 0) + 1
-                        uses = taer_record_use(uses, rid, TaerUse(
+                        use_ids.push(rid)
+                        use_log.push(TaerUse(
                             block_id: bid, index: idx, def_id: dest.id, callee: "",
                             is_runtime: false, is_copy: false, is_cast: false,
                             is_bounds_check: false, arg_pos: 1, arg_count: 2,
@@ -548,7 +566,8 @@ pub fn text_array_elem_release_v1(func: MirFunction) -> MirFunction:
                         val oid = taer_op_local(op)
                         if oid >= 0:
                             use_count[oid] = (use_count.get(oid) ?? 0) + 1
-                            uses = taer_record_use(uses, oid, TaerUse(
+                            use_ids.push(oid)
+                            use_log.push(TaerUse(
                                 block_id: bid, index: idx, def_id: dest.id, callee: "",
                                 is_runtime: false, is_copy: false, is_cast: false,
                                 is_bounds_check: false, arg_pos: 0, arg_count: 2,
@@ -560,7 +579,8 @@ pub fn text_array_elem_release_v1(func: MirFunction) -> MirFunction:
                     val oid = taer_op_local(op)
                     if oid >= 0:
                         use_count[oid] = (use_count.get(oid) ?? 0) + 1
-                        uses = taer_record_use(uses, oid, TaerUse(
+                        use_ids.push(oid)
+                        use_log.push(TaerUse(
                             block_id: bid, index: idx, def_id: dest.id, callee: "",
                             is_runtime: false, is_copy: false, is_cast: false,
                             is_bounds_check: false, arg_pos: 0, arg_count: 1,
@@ -576,7 +596,8 @@ pub fn text_array_elem_release_v1(func: MirFunction) -> MirFunction:
                     val pid = taer_op_local(ptr)
                     if pid >= 0:
                         use_count[pid] = (use_count.get(pid) ?? 0) + 1
-                        uses = taer_record_use(uses, pid, TaerUse(
+                        use_ids.push(pid)
+                        use_log.push(TaerUse(
                             block_id: bid, index: idx, def_id: dest.id, callee: "",
                             is_runtime: false, is_copy: false, is_cast: false,
                             is_bounds_check: false, arg_pos: 0, arg_count: 1,
@@ -586,7 +607,8 @@ pub fn text_array_elem_release_v1(func: MirFunction) -> MirFunction:
                         val oid = taer_op_local(op)
                         if oid >= 0:
                             use_count[oid] = (use_count.get(oid) ?? 0) + 1
-                            uses = taer_record_use(uses, oid, TaerUse(
+                            use_ids.push(oid)
+                            use_log.push(TaerUse(
                                 block_id: bid, index: idx, def_id: -1, callee: "",
                                 is_runtime: false, is_copy: false, is_cast: false,
                                 is_bounds_check: false, arg_pos: 0, arg_count: 2,
@@ -595,7 +617,8 @@ pub fn text_array_elem_release_v1(func: MirFunction) -> MirFunction:
                     val vid = taer_op_local(v)
                     if vid >= 0:
                         use_count[vid] = (use_count.get(vid) ?? 0) + 1
-                        uses = taer_record_use(uses, vid, TaerUse(
+                        use_ids.push(vid)
+                        use_log.push(TaerUse(
                             block_id: bid, index: idx, def_id: -1, callee: "",
                             is_runtime: false, is_copy: false, is_cast: false,
                             is_bounds_check: false, arg_pos: 0, arg_count: 1,
@@ -607,7 +630,8 @@ pub fn text_array_elem_release_v1(func: MirFunction) -> MirFunction:
                     val b_id = taer_op_local(base)
                     if b_id >= 0:
                         use_count[b_id] = (use_count.get(b_id) ?? 0) + 1
-                        uses = taer_record_use(uses, b_id, TaerUse(
+                        use_ids.push(b_id)
+                        use_log.push(TaerUse(
                             block_id: bid, index: idx, def_id: dest.id, callee: "",
                             is_runtime: false, is_copy: false, is_cast: false,
                             is_bounds_check: false, arg_pos: 0, arg_count: 1,
@@ -617,7 +641,8 @@ pub fn text_array_elem_release_v1(func: MirFunction) -> MirFunction:
                         val oid = taer_op_local(op)
                         if oid >= 0:
                             use_count[oid] = (use_count.get(oid) ?? 0) + 1
-                            uses = taer_record_use(uses, oid, TaerUse(
+                            use_ids.push(oid)
+                            use_log.push(TaerUse(
                                 block_id: bid, index: idx, def_id: -1, callee: "",
                                 is_runtime: false, is_copy: false, is_cast: false,
                                 is_bounds_check: false, arg_pos: 0, arg_count: 2,
@@ -633,7 +658,8 @@ pub fn text_array_elem_release_v1(func: MirFunction) -> MirFunction:
                         val oid = taer_op_local(op)
                         if oid >= 0:
                             use_count[oid] = (use_count.get(oid) ?? 0) + 1
-                            uses = taer_record_use(uses, oid, TaerUse(
+                            use_ids.push(oid)
+                            use_log.push(TaerUse(
                                 block_id: bid, index: idx, def_id: dest.id, callee: "",
                                 is_runtime: false, is_copy: false, is_cast: false,
                                 is_bounds_check: false, arg_pos: 0, arg_count: all_gep.len(),
@@ -655,7 +681,8 @@ pub fn text_array_elem_release_v1(func: MirFunction) -> MirFunction:
                         val oid = taer_op_local(ops[oi])
                         if oid >= 0:
                             use_count[oid] = (use_count.get(oid) ?? 0) + 1
-                            uses = taer_record_use(uses, oid, TaerUse(
+                            use_ids.push(oid)
+                            use_log.push(TaerUse(
                                 block_id: bid, index: idx, def_id: dest.id, callee: "",
                                 is_runtime: false, is_copy: false, is_cast: false,
                                 is_bounds_check: false, arg_pos: oi, arg_count: ops.len(),
@@ -673,7 +700,8 @@ pub fn text_array_elem_release_v1(func: MirFunction) -> MirFunction:
                         val aid = taer_op_local(args[ai])
                         if aid >= 0:
                             use_count[aid] = (use_count.get(aid) ?? 0) + 1
-                            uses = taer_record_use(uses, aid, TaerUse(
+                            use_ids.push(aid)
+                            use_log.push(TaerUse(
                                 block_id: bid, index: idx, def_id: did, callee: intr_name,
                                 is_runtime: false, is_copy: false, is_cast: false,
                                 is_bounds_check: is_bc, arg_pos: ai, arg_count: args.len(),
@@ -688,7 +716,8 @@ pub fn text_array_elem_release_v1(func: MirFunction) -> MirFunction:
                     val pid = taer_op_local(ptr_op)
                     if pid >= 0:
                         use_count[pid] = (use_count.get(pid) ?? 0) + 1
-                        uses = taer_record_use(uses, pid, TaerUse(
+                        use_ids.push(pid)
+                        use_log.push(TaerUse(
                             block_id: bid, index: idx, def_id: did, callee: "",
                             is_runtime: false, is_copy: false, is_cast: false,
                             is_bounds_check: false, arg_pos: -1, arg_count: args.len(),
@@ -698,7 +727,8 @@ pub fn text_array_elem_release_v1(func: MirFunction) -> MirFunction:
                         val aid = taer_op_local(args[ai])
                         if aid >= 0:
                             use_count[aid] = (use_count.get(aid) ?? 0) + 1
-                            uses = taer_record_use(uses, aid, TaerUse(
+                            use_ids.push(aid)
+                            use_log.push(TaerUse(
                                 block_id: bid, index: idx, def_id: did, callee: "",
                                 is_runtime: false, is_copy: false, is_cast: false,
                                 is_bounds_check: false, arg_pos: ai, arg_count: args.len(),
@@ -753,7 +783,8 @@ pub fn text_array_elem_release_v1(func: MirFunction) -> MirFunction:
                     val cid_loc = taer_op_local(callee_op)
                     if cid_loc >= 0:
                         use_count[cid_loc] = (use_count.get(cid_loc) ?? 0) + 1
-                        uses = taer_record_use(uses, cid_loc, TaerUse(
+                        use_ids.push(cid_loc)
+                        use_log.push(TaerUse(
                             block_id: bid, index: idx, def_id: did, callee: cname,
                             is_runtime: false, is_copy: false, is_cast: false,
                             is_bounds_check: false, arg_pos: -1, arg_count: args.len(),
@@ -769,7 +800,8 @@ pub fn text_array_elem_release_v1(func: MirFunction) -> MirFunction:
                                     rep = true
                                 aj = aj + 1
                             use_count[aid] = (use_count.get(aid) ?? 0) + 1
-                            uses = taer_record_use(uses, aid, TaerUse(
+                            use_ids.push(aid)
+                            use_log.push(TaerUse(
                                 block_id: bid, index: idx, def_id: did, callee: cname,
                                 is_runtime: is_rt, is_copy: false, is_cast: false,
                                 is_bounds_check: false, arg_pos: ai, arg_count: args.len(),
@@ -780,7 +812,8 @@ pub fn text_array_elem_release_v1(func: MirFunction) -> MirFunction:
                 case Drop(l):
                     freed_seeds.push(l.id)
                     use_count[l.id] = (use_count.get(l.id) ?? 0) + 1
-                    uses = taer_record_use(uses, l.id, TaerUse(
+                    use_ids.push(l.id)
+                    use_log.push(TaerUse(
                         block_id: bid, index: idx, def_id: -1, callee: "drop",
                         is_runtime: false, is_copy: false, is_cast: false,
                         is_bounds_check: false, arg_pos: 0, arg_count: 1,
@@ -788,7 +821,8 @@ pub fn text_array_elem_release_v1(func: MirFunction) -> MirFunction:
                 case ResultMatchSemantic(scrut, dest_r, _, _, _, ok_p, err_p):
                     for xid in [scrut.id, dest_r.id, ok_p.id, err_p.id]:
                         use_count[xid] = (use_count.get(xid) ?? 0) + 1
-                        uses = taer_record_use(uses, xid, TaerUse(
+                        use_ids.push(xid)
+                        use_log.push(TaerUse(
                             block_id: bid, index: idx, def_id: -1, callee: "",
                             is_runtime: false, is_copy: false, is_cast: false,
                             is_bounds_check: false, arg_pos: 0, arg_count: 4,
@@ -800,7 +834,8 @@ pub fn text_array_elem_release_v1(func: MirFunction) -> MirFunction:
             case Some(treads):
                 for tr in treads:
                     use_count[tr] = (use_count.get(tr) ?? 0) + 1
-                    uses = taer_record_use(uses, tr, TaerUse(
+                    use_ids.push(tr)
+                    use_log.push(TaerUse(
                         block_id: bid, index: idx, def_id: -1, callee: "",
                         is_runtime: false, is_copy: false, is_cast: false,
                         is_bounds_check: false, arg_pos: 0, arg_count: 1,
@@ -811,6 +846,7 @@ pub fn text_array_elem_release_v1(func: MirFunction) -> MirFunction:
 
     if cand_order.len() == 0:
         return func
+    val uses = taer_group_uses_v1(use_ids, use_log)
 
     var alias_src_of: Dict<i64, i64> = {}
     for edge in copy_edges:

@@ -307,6 +307,17 @@ pub(super) struct LambdaFrame {
     pub(super) defer_depth: usize,
 }
 
+/// One active `for`-loop entry snapshot (`rt_array_copy` of the iterated array)
+/// and, when `emit_snapshot_struct_elements` also copied each value-struct
+/// element and the loop variable stays non-escaping, the `(element_ty,
+/// token_local)` needed to free those copied struct elements once on exit.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ForEntrySnapshot {
+    pub(super) snapshot: VReg,
+    pub(super) lambda_depth: usize,
+    pub(super) struct_elements_free: Option<(TypeId, usize)>,
+}
+
 /// One inlined BDD example (`it`/`test`/... lowered by the HIR to
 /// `rt_bdd_it_start_rv`, body, `rt_bdd_it_end` in the ENCLOSING function).
 #[derive(Debug, Clone, Copy)]
@@ -406,6 +417,8 @@ pub struct MirLowerer<'a> {
     /// A hosted backend whose runtime supports private array captures and
     /// their allocation-owner checks. Independent of ordinary local releases.
     pub(super) snapshot_captured_arrays: bool,
+    /// The next lambda is the body of a `spawn`: copy all its captures.
+    pub(super) owned_captures: bool,
     pub(super) builtin_capture_length: bool,
     /// S1 block-end array release (`array_move.rs`): enabled only on the
     /// in-process JIT lane (`lower_to_mir_jit`); other lanes keep the leak.
@@ -561,6 +574,17 @@ pub struct MirLowerer<'a> {
     /// scalar field chains, never mutated or handed out, and its source
     /// storage root is not mutated after the `Let`.
     pub(super) struct_copy_elided_lets: HashSet<usize>,
+    /// Single-assignment non-reassigned locals resolved through `Local` chains
+    /// to their storage-place origin (`FieldAccess` / `Global`, peeling outer
+    /// `Index` wrappers). Recomputed per function.
+    pub(super) local_place_origins: HashMap<usize, HirExpr>,
+    /// Single-assignment non-reassigned local arrays bound to a fresh array
+    /// literal of fresh value literals that never escape (only used in their
+    /// `Let` and as `For` iterables). Recomputed per function.
+    pub(super) fresh_non_escaping_array_locals: HashSet<usize>,
+    /// Expression statements (by address) whose value nothing reads: they are
+    /// not converted to the function's return type.
+    pub(super) dead_value_stmts: HashSet<usize>,
     /// Unmutated pure-scalar value-struct `Index` arguments (`HirExpr` address)
     /// passed to `.push()`/`.append()` whose copy is elided so key identity holds.
     pub(super) struct_push_elided_args: HashSet<usize>,
@@ -788,9 +812,10 @@ pub struct MirLowerer<'a> {
     pub(super) lambda_param_copy_frees: Vec<(usize, ParamCopyFree)>,
     /// Entry snapshots of the `for` loops being lowered, innermost last: the
     /// private `rt_array_copy` a loop walks when its body may change the array
-    /// it iterates, with `lambda_frames.len()` at the loop. A `return` in the
-    /// same frame releases them; the loop exit releases its own.
-    pub(super) for_entry_snapshots: Vec<(VReg, usize)>,
+    /// it iterates, with `lambda_frames.len()` at the loop and optional
+    /// copied-struct-element cleanup metadata. A `return` in the same frame
+    /// releases them; the loop exit releases its own.
+    pub(super) for_entry_snapshots: Vec<ForEntrySnapshot>,
     /// Todo 878: the text loops being lowered whose iteration string is freed
     /// at the latch (`text_loop_var_only_read`), innermost last, as
     /// `(characters array, index local, lambda_frames.len(), loop depth)`. A
@@ -803,6 +828,12 @@ pub struct MirLowerer<'a> {
     pub(super) example_scopes: Vec<ExampleScope>,
     /// HIR functions indexed by name for generic/const-generic specialization.
     pub(super) hir_functions_by_name: HashMap<String, HirFunction>,
+    /// Generic HIR functions whose unspecialized bodies contain an unresolved
+    /// `TypeParamStaticCall` (e.g., `C.from_iter(self)` in a trait default).
+    /// They stay in `hir_functions_by_name` for `$__spec_*` specialization,
+    /// but their unspecialized bodies are omitted from MIR and vtable slots so
+    /// unused/specialized templates do not leak unresolved external symbols.
+    pub(super) unspecialized_template_fns: HashSet<String>,
     /// Queue of specialized HIR functions discovered while lowering call sites.
     pub(super) pending_specializations: Vec<PendingSpecialization>,
     /// Cache of specialization key -> emitted specialized MIR function name.
@@ -864,6 +895,19 @@ struct MutArrayParamWriteback {
     is_dict: bool,
 }
 
+/// `x` of `rt_unwrap_or_self(x)` / `rt_enum_payload(x)`: the wrapper whose
+/// payload block the expression yields.
+fn payload_extraction_arg(e: &HirExpr) -> Option<&HirExpr> {
+    match &e.kind {
+        HirExprKind::BuiltinCall { name, args }
+            if matches!(name.as_str(), "rt_unwrap_or_self" | "rt_enum_payload") && args.len() == 1 =>
+        {
+            Some(&args[0])
+        }
+        _ => None,
+    }
+}
+
 impl<'a> MirLowerer<'a> {
     pub fn new() -> Self {
         Self {
@@ -882,6 +926,7 @@ impl<'a> MirLowerer<'a> {
             capture_snapshot_frees: HashMap::new(),
             capture_copy_frees: Vec::new(),
             snapshot_captured_arrays: false,
+            owned_captures: false,
             builtin_capture_length: false,
             block_array_release: false,
             struct_releases: true,
@@ -929,6 +974,9 @@ impl<'a> MirLowerer<'a> {
             param_copy_binds_ok: HashSet::new(),
             aliased_struct_params: HashSet::new(),
             struct_copy_elided_lets: HashSet::new(),
+            local_place_origins: HashMap::new(),
+            fresh_non_escaping_array_locals: HashSet::new(),
+            dead_value_stmts: HashSet::new(),
             struct_push_elided_args: HashSet::new(),
             single_place_array_struct_copies: HashSet::new(),
             return_value_exprs: HashSet::new(),
@@ -1012,6 +1060,7 @@ impl<'a> MirLowerer<'a> {
             text_loop_char_drops: Vec::new(),
             example_scopes: Vec::new(),
             hir_functions_by_name: HashMap::new(),
+            unspecialized_template_fns: HashSet::new(),
             pending_specializations: Vec::new(),
             specialization_cache: HashMap::new(),
             specialization_targets: HashMap::new(),
@@ -1043,6 +1092,7 @@ impl<'a> MirLowerer<'a> {
             capture_snapshot_frees: HashMap::new(),
             capture_copy_frees: Vec::new(),
             snapshot_captured_arrays: false,
+            owned_captures: false,
             builtin_capture_length: false,
             block_array_release: false,
             struct_releases: true,
@@ -1090,6 +1140,9 @@ impl<'a> MirLowerer<'a> {
             param_copy_binds_ok: HashSet::new(),
             aliased_struct_params: HashSet::new(),
             struct_copy_elided_lets: HashSet::new(),
+            local_place_origins: HashMap::new(),
+            fresh_non_escaping_array_locals: HashSet::new(),
+            dead_value_stmts: HashSet::new(),
             struct_push_elided_args: HashSet::new(),
             single_place_array_struct_copies: HashSet::new(),
             return_value_exprs: HashSet::new(),
@@ -1173,6 +1226,7 @@ impl<'a> MirLowerer<'a> {
             block_expr_tail: None,
             current_decision_span: None,
             hir_functions_by_name: HashMap::new(),
+            unspecialized_template_fns: HashSet::new(),
             pending_specializations: Vec::new(),
             specialization_cache: HashMap::new(),
             specialization_targets: HashMap::new(),
@@ -2648,10 +2702,39 @@ impl<'a> MirLowerer<'a> {
                 break;
             }
             let inner: Vec<TypeId> = match registry.get(t) {
-                Some(crate::hir::HirType::Struct { fields, .. })
-                | Some(crate::hir::HirType::Mixin { fields, .. }) => fields.iter().map(|(_, f)| *f).collect(),
-                Some(crate::hir::HirType::Enum { variants, .. }) => {
-                    variants.iter().flat_map(|(_, v)| v.iter().flatten().copied()).collect()
+                Some(crate::hir::HirType::Struct {
+                    name,
+                    fields,
+                    is_generic_template,
+                    type_bindings,
+                    ..
+                }) => {
+                    if *is_generic_template
+                        || self.trait_infos.is_some_and(|ti| ti.contains_key(name.as_str()))
+                    {
+                        hit = true;
+                        break;
+                    }
+                    let mut out: Vec<TypeId> = fields.iter().map(|(_, f)| *f).collect();
+                    out.extend(type_bindings.values().copied());
+                    out
+                }
+                Some(crate::hir::HirType::Enum {
+                    variants,
+                    is_generic_template,
+                    type_bindings,
+                    ..
+                }) => {
+                    if *is_generic_template {
+                        hit = true;
+                        break;
+                    }
+                    let mut out: Vec<TypeId> = variants
+                        .iter()
+                        .flat_map(|(_, v)| v.iter().flatten().copied())
+                        .collect();
+                    out.extend(type_bindings.values().copied());
+                    out
                 }
                 Some(crate::hir::HirType::Array { element, .. }) => vec![*element],
                 Some(crate::hir::HirType::Dict { key, value }) => vec![*key, *value],
@@ -2661,7 +2744,14 @@ impl<'a> MirLowerer<'a> {
                 Some(crate::hir::HirType::LabeledTuple(items)) => items.iter().map(|(_, t)| *t).collect(),
                 Some(crate::hir::HirType::Pointer { inner, .. })
                 | Some(crate::hir::HirType::Promise { inner }) => vec![*inner],
-                Some(crate::hir::HirType::Any | crate::hir::HirType::Unknown) | None => {
+                Some(
+                    crate::hir::HirType::Function { .. }
+                    | crate::hir::HirType::Mixin { .. }
+                    | crate::hir::HirType::ExternClass { .. }
+                    | crate::hir::HirType::Any
+                    | crate::hir::HirType::Unknown,
+                )
+                | None => {
                     hit = true;
                     break;
                 }
@@ -5300,16 +5390,181 @@ impl<'a> MirLowerer<'a> {
         admitted
     }
 
+    /// True when `e` is an array literal whose elements are all fresh literals
+    /// (scalars, strings, fresh struct/array/tuple literals, or scalar locals),
+    /// so no external alias can share any value-struct element stored inside.
+    pub(super) fn is_fresh_struct_array_literal(e: &HirExpr) -> bool {
+        match &e.kind {
+            HirExprKind::Array(elems) => elems.iter().all(Self::is_fresh_value_literal),
+            _ => false,
+        }
+    }
+
+    fn is_fresh_value_literal(e: &HirExpr) -> bool {
+        match &e.kind {
+            HirExprKind::Integer(_)
+            | HirExprKind::Float(_)
+            | HirExprKind::String(_)
+            | HirExprKind::Bool(_)
+            | HirExprKind::Nil => true,
+            HirExprKind::Local(_) => Self::is_pure_primitive_scalar(e.ty) || e.ty == TypeId::STRING,
+            HirExprKind::StructInit { fields, .. } => fields.iter().all(Self::is_fresh_value_literal),
+            HirExprKind::Array(elems) | HirExprKind::Tuple(elems) => {
+                elems.iter().all(Self::is_fresh_value_literal)
+            }
+            _ => false,
+        }
+    }
+
+    /// Resolve single-assignment, non-reassigned locals through `Local` chains
+    /// to their underlying shared storage place (`FieldAccess` / `Global`,
+    /// peeling outer `Index` wrappers), and identify single-assignment local
+    /// arrays bound to fresh struct-array literals that never escape.
+    fn compute_local_place_origins_and_fresh_arrays(
+        &self,
+        params: usize,
+        body: &[HirStmt],
+    ) -> (HashMap<usize, HirExpr>, HashSet<usize>) {
+        let mut def_count: HashMap<usize, usize> = HashMap::new();
+        let mut bound_exprs: HashMap<usize, Option<&HirExpr>> = HashMap::new();
+        let mut for_iterable_local_uses: HashMap<usize, usize> = HashMap::new();
+
+        super::returned_struct_free::visit_lists(body, &mut |list| {
+            for stmt in list {
+                match stmt {
+                    HirStmt::Let { local_index, value, .. } => {
+                        *def_count.entry(*local_index).or_insert(0) += 1;
+                        bound_exprs.insert(*local_index, value.as_ref());
+                    }
+                    HirStmt::For {
+                        pattern_local,
+                        iterable,
+                        ..
+                    } => {
+                        if let Some(p) = pattern_local {
+                            *def_count.entry(*p).or_insert(0) += 1;
+                            bound_exprs.insert(*p, None);
+                        }
+                        if let HirExprKind::Local(l) = &iterable.kind {
+                            *for_iterable_local_uses.entry(*l).or_insert(0) += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        super::returned_struct_free::visit_exprs(body, &mut |e| {
+            if let HirExprKind::LetIn { local_idx, value, .. } = &e.kind {
+                *def_count.entry(*local_idx).or_insert(0) += 1;
+                bound_exprs.insert(*local_idx, Some(value.as_ref()));
+            }
+        });
+
+        let mut total_uses: HashMap<usize, usize> = HashMap::new();
+        let mut uses_buf = Vec::new();
+        for stmt in body {
+            uses_buf.clear();
+            super::array_move::collect_local_uses_stmt(stmt, &mut uses_buf);
+            for l in &uses_buf {
+                *total_uses.entry(*l).or_insert(0) += 1;
+            }
+        }
+
+        let mut origins = HashMap::new();
+        let mut fresh_arrays = HashSet::new();
+
+        for (&l, &count) in &def_count {
+            if l < params || count != 1 || super::array_move::stmts_assign_local(body, l) {
+                continue;
+            }
+            let Some(Some(val)) = bound_exprs.get(&l) else {
+                continue;
+            };
+            if !self.array_move_sites.captured_locals.contains(&l)
+                && Self::is_fresh_struct_array_literal(val)
+            {
+                let uses = total_uses.get(&l).copied().unwrap_or(0);
+                let iter_uses = for_iterable_local_uses.get(&l).copied().unwrap_or(0);
+                if uses == 1 + iter_uses {
+                    fresh_arrays.insert(l);
+                }
+            }
+            let mut cur: &HirExpr = val;
+            let mut seen = HashSet::new();
+            seen.insert(l);
+            loop {
+                match &cur.kind {
+                    HirExprKind::Local(next) => {
+                        if *next >= params
+                            && def_count.get(next) == Some(&1)
+                            && !super::array_move::stmts_assign_local(body, *next)
+                            && seen.insert(*next)
+                        {
+                            if let Some(Some(next_val)) = bound_exprs.get(next) {
+                                cur = next_val;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    HirExprKind::Index { receiver, .. } => {
+                        cur = receiver;
+                    }
+                    HirExprKind::FieldAccess { .. } | HirExprKind::Global(_) => {
+                        origins.insert(l, cur.clone());
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+
+        (origins, fresh_arrays)
+    }
+
+    fn place_contains_index(e: &HirExpr) -> bool {
+        match &e.kind {
+            HirExprKind::Index { .. } => true,
+            HirExprKind::FieldAccess { receiver, .. } => Self::place_contains_index(receiver),
+            _ => false,
+        }
+    }
+
+    /// Nearest shareable `FieldAccess` ancestor of a field-read place `e`
+    /// (e.g. `wrap.h` for `val m = wrap.h.s` where `wrap` is a value struct
+    /// holding a shareable class ref `h: H`). Returns `None` when the only
+    /// shareable ancestor is the `Local`/`Global` root (already checked via
+    /// `place_storage_root`) or when no shareable ancestor exists.
+    fn shareable_field_owner<'e>(&self, e: &'e HirExpr) -> Option<&'e HirExpr> {
+        let mut cur = match &e.kind {
+            HirExprKind::FieldAccess { receiver, .. } => receiver.as_ref(),
+            _ => return None,
+        };
+        loop {
+            match &cur.kind {
+                HirExprKind::FieldAccess { receiver, .. } => {
+                    if self.is_shareable_ref_type(cur.ty) {
+                        return Some(cur);
+                    }
+                    cur = receiver;
+                }
+                _ => return None,
+            }
+        }
+    }
+
     /// Site-G copy elision for `val v = <computed struct place>` (`val v = arr[i]`,
     /// `val v = s.f`, tuple/dict destructuring in a loop): when `v` is only
     /// read through scalar field chains, is never mutated or handed out
     /// anywhere in the function, and the source place's storage root is not
     /// mutated after the `Let`, reading `v.x` observes the same word with or
-    /// without the private `AggregateCopy` (`rt_alloc`). A bare local binding
-    /// (`val b = a`) keeps its copy so two struct locals never alias
+    /// without the private `AggregateCopy` (`rt_alloc`). The payload of an
+    /// `Option` / `Result` place (`if val v = opt`, the name `opt.is_some()`
+    /// narrows, a match arm) follows the same rule, see
+    /// [`Self::payload_place_steady`]. A bare local binding (`val b = a`) keeps its copy so two struct locals never alias
     /// (`class_identity_kind_propagation.rs`).
     /// Bug: doc/08_tracking/bug/for_loop_struct_copy_per_iteration_alloc_2026-11-05.md
-    fn plan_struct_copy_elided_lets(&self, body: &[HirStmt]) -> HashSet<usize> {
+    fn plan_struct_copy_elided_lets(&self, params: usize, body: &[HirStmt]) -> HashSet<usize> {
         let mut out = HashSet::new();
         let summary = &self.borrow_summary;
         let ro = |callee: &str, pos: usize, nargs: usize| summary.reads_param_only(callee, pos, nargs);
@@ -5326,10 +5581,22 @@ impl<'a> MirLowerer<'a> {
                 else {
                     continue;
                 };
-                if !self.copies_as_value_struct(*ty)
-                    || !matches!(val.kind, HirExprKind::Index { .. } | HirExprKind::FieldAccess { .. })
-                    || !super::returned_struct_free::mentions_are_scalar_field_reads(body, *local_index)
+                // The type test is cheap, the scans below read the whole body.
+                if !self.copies_as_value_struct(*ty) {
+                    continue;
+                }
+                let payload_of = payload_extraction_arg(val).filter(|arg| self.holds_struct_payload(arg.ty, *ty));
+                if payload_of.is_none()
+                    && !matches!(val.kind, HirExprKind::Index { .. } | HirExprKind::FieldAccess { .. })
                 {
+                    continue;
+                }
+                let only_leaf_reads = if payload_of.is_some() {
+                    super::returned_struct_free::mentions_are_scalar_or_text_field_reads(body, *local_index)
+                } else {
+                    super::returned_struct_free::mentions_are_scalar_field_reads(body, *local_index)
+                };
+                if !only_leaf_reads {
                     continue;
                 }
                 let ex = super::array_move::EscapeExempt {
@@ -5339,8 +5606,18 @@ impl<'a> MirLowerer<'a> {
                 if !super::array_move::local_never_mutated_or_escaping(body, *local_index, &ex) {
                     continue;
                 }
+                if let Some(place) = payload_of {
+                    if self.payload_place_steady(params, body, &list[i + 1..], place, *local_index, *ty) {
+                        out.insert(stmt as *const HirStmt as usize);
+                    }
+                    continue;
+                }
                 let Some(root) = super::array_move::place_storage_root(val) else {
                     continue;
+                };
+                let origin = match &root.kind {
+                    HirExprKind::Local(l) => self.local_place_origins.get(l),
+                    _ => None,
                 };
                 let root_captured = super::array_move::place_root_local_pub(root)
                     .is_some_and(|r| self.array_move_sites.captured_locals.contains(&r));
@@ -5348,6 +5625,51 @@ impl<'a> MirLowerer<'a> {
                 let is_builtin_container = |ty: TypeId| self.is_builtin_container(ty);
                 let global_reaches = |target: TypeId| self.global_may_reach_type(target);
                 let is_shareable = |ty: TypeId| self.is_shareable_ref_type(ty);
+                let origin_changed = origin.is_some_and(|orig| {
+                    let orig_captured = super::array_move::place_root_local_pub(orig)
+                        .is_some_and(|r| self.array_move_sites.captured_locals.contains(&r));
+                    super::array_move::stmts_may_change_place_with_reaches(
+                        &list[i + 1..],
+                        orig,
+                        &ro,
+                        orig_captured,
+                        Some(&reaches),
+                        Some(&is_builtin_container),
+                        Some(&global_reaches),
+                        Some(&is_shareable),
+                    )
+                });
+                let shareable_owner_changed = self.shareable_field_owner(val).is_some_and(|owner| {
+                    let owner_captured = super::array_move::place_root_local_pub(owner)
+                        .is_some_and(|r| self.array_move_sites.captured_locals.contains(&r));
+                    super::array_move::stmts_may_change_place_with_reaches(
+                        &list[i + 1..],
+                        owner,
+                        &ro,
+                        owner_captured,
+                        Some(&reaches),
+                        Some(&is_builtin_container),
+                        Some(&global_reaches),
+                        Some(&is_shareable),
+                    )
+                });
+                let index_elem_aliased_write = Self::place_contains_index(val) && {
+                    let root_is_fresh = origin.is_none()
+                        && (Self::is_fresh_struct_array_literal(root)
+                            || matches!(root.kind, HirExprKind::Local(l) if self.fresh_non_escaping_array_locals.contains(&l)));
+                    super::array_move::stmts_may_write_struct_via_alias(
+                        &list[i + 1..],
+                        origin.unwrap_or(root),
+                        *ty,
+                        None,
+                        &ro,
+                        &reaches,
+                        &is_builtin_container,
+                        Some(&global_reaches),
+                        Some(&is_shareable),
+                        root_is_fresh,
+                    )
+                };
                 if super::array_move::stmts_may_change_place_with_reaches(
                     &list[i + 1..],
                     root,
@@ -5357,13 +5679,391 @@ impl<'a> MirLowerer<'a> {
                     Some(&is_builtin_container),
                     Some(&global_reaches),
                     Some(&is_shareable),
-                ) {
+                ) || origin_changed
+                    || shareable_owner_changed
+                    || index_elem_aliased_write
+                    || self.stmts_run_hidden_code(&list[i + 1..])
+                {
                     continue;
                 }
                 out.insert(stmt as *const HirStmt as usize);
             }
         });
         out
+    }
+
+    /// True when `ty` is `Option<payload>`, `Result<payload, E>` or `payload?`
+    /// (a `?` on a struct is a shared pointer type here).
+    fn holds_struct_payload(&self, ty: TypeId, payload: TypeId) -> bool {
+        if self.variant_tests_shadowed || self.option_payload_helpers_shadowed {
+            return false;
+        }
+        match self.type_registry.and_then(|registry| registry.get(ty)) {
+            Some(crate::hir::HirType::Pointer { inner, .. }) => *inner == payload,
+            _ => self.wrapped_value_struct(ty).is_some_and(|shape| shape.payload == payload),
+        }
+    }
+
+    /// True when the struct inside the `Option` / `Result` held in `place` stays
+    /// the same block with the same words for as long as `bound` is read in
+    /// `rest`, the statements after its `Let`. Up to the last mention of
+    /// `bound`, no statement may
+    ///
+    /// * change `place` or a place it was read from (`if val v = opt` binds a
+    ///   hidden subject to `opt` first): assigning `opt` can free the payload;
+    /// * store into a `payload_ty` block, or into a list or dict slot that may
+    ///   hold one, by any road: `s.f = 9` after `opt = Some(s)`, a method, a
+    ///   closure, a call that gets or can reach such a block;
+    /// * call code this function cannot see, unless `place` comes from a local
+    ///   the release plan proved private (`wrapped_locals`: only fresh values
+    ///   go in, nothing hands it out).
+    ///
+    /// An origin that is none of these known shapes keeps the copy.
+    fn payload_place_steady(
+        &self,
+        params: usize,
+        body: &[HirStmt],
+        rest: &[HirStmt],
+        place: &HirExpr,
+        bound: usize,
+        payload_ty: TypeId,
+    ) -> bool {
+        let live = rest
+            .iter()
+            .rposition(|s| super::array_move::count_mentions_stmt(s, bound) > 0)
+            .map_or(0, |last| last + 1);
+        let rest = &rest[..live];
+        let summary = &self.borrow_summary;
+        let ro = |callee: &str, pos: usize, nargs: usize| summary.reads_param_only(callee, pos, nargs);
+        let reaches = |ty: TypeId, target: TypeId| self.type_reaches(ty, target);
+        let is_builtin_container = |ty: TypeId| self.is_builtin_container(ty);
+        let global_reaches = |target: TypeId| self.global_may_reach_type(target);
+        let is_shareable = |ty: TypeId| self.is_shareable_ref_type(ty);
+
+        let mut seen = HashSet::new();
+        let mut from = place;
+        let private = loop {
+            if let Some(arg) = payload_extraction_arg(from) {
+                from = arg;
+                continue;
+            }
+            let Some(root) = super::array_move::place_storage_root(from) else {
+                return false;
+            };
+            let root_local = super::array_move::place_root_local_pub(root);
+            let captured = root_local.is_some_and(|r| self.array_move_sites.captured_locals.contains(&r));
+            if super::array_move::stmts_may_change_place_with_reaches(
+                rest,
+                root,
+                &ro,
+                captured,
+                Some(&reaches),
+                Some(&is_builtin_container),
+                Some(&global_reaches),
+                Some(&is_shareable),
+            ) {
+                return false;
+            }
+            let Some(l) = root_local else {
+                break false;
+            };
+            if !seen.insert(l) {
+                return false;
+            }
+            let owned = self.struct_return_releases.wrapped_locals.contains(&l);
+            if l < params || owned || super::array_move::stmts_assign_local(body, l) {
+                break owned;
+            }
+            let Some(value) = super::returned_struct_free::find_bound_value(body, l) else {
+                return false;
+            };
+            if payload_extraction_arg(value).is_some() || super::array_move::place_storage_root(value).is_some() {
+                from = value;
+            } else if matches!(value.kind, HirExprKind::Call { .. } | HirExprKind::If { .. } | HirExprKind::Nil) {
+                break false;
+            } else {
+                return false;
+            }
+        };
+        if !private && !self.stmts_call_nothing_unknown(rest) {
+            return false;
+        }
+
+        let mut slot_store = false;
+        super::returned_struct_free::visit_lists(rest, &mut |list| {
+            slot_store |= list.iter().any(|s| {
+                matches!(s, HirStmt::Assign { target, .. }
+                    if matches!(target.kind, HirExprKind::Index { .. })
+                        && (target.ty == payload_ty || reaches(target.ty, payload_ty)))
+            });
+        });
+        // The payload seen as a field of its box: what may write a loop
+        // element of `h.items` may write this block.
+        let slot = HirExpr {
+            kind: HirExprKind::FieldAccess {
+                receiver: Box::new(HirExpr {
+                    kind: place.kind.clone(),
+                    ty: payload_ty,
+                }),
+                field_index: 0,
+            },
+            ty: payload_ty,
+        };
+        !slot_store
+            && !super::array_move::stmts_may_write_struct_via_alias(
+                rest,
+                &slot,
+                payload_ty,
+                None,
+                &ro,
+                &reaches,
+                &is_builtin_container,
+                Some(&global_reaches),
+                None,
+                false,
+            )
+    }
+
+    /// True when `stmts` runs no code from outside this function: only runtime
+    /// builtins, `Some` / `Ok` / `Err`, and methods of scalars, text and builtin
+    /// containers that get no closure. Any other expression shape counts as a
+    /// call.
+    fn stmts_call_nothing_unknown(&self, stmts: &[HirStmt]) -> bool {
+        let mut known = !self.stmts_run_hidden_code(stmts);
+        super::returned_struct_free::visit_lists(stmts, &mut |list| {
+            for stmt in list {
+                known &= match stmt {
+                    HirStmt::For { iterable, .. } => {
+                        self.is_builtin_container(iterable.ty)
+                            || matches!(iterable.kind, HirExprKind::BuiltinCall { .. })
+                    }
+                    HirStmt::InlineAsm { .. } => false,
+                    _ => true,
+                };
+                for e in super::array_move::stmt_direct_exprs(stmt) {
+                    known = known && self.expr_calls_nothing_unknown(e);
+                }
+            }
+        });
+        known
+    }
+
+    fn expr_calls_nothing_unknown(&self, e: &HirExpr) -> bool {
+        let plain = |ty: TypeId| Self::is_pure_primitive_scalar(ty) || self.is_builtin_container(ty);
+        let known = match &e.kind {
+            HirExprKind::Integer(_)
+            | HirExprKind::Float(_)
+            | HirExprKind::String(_)
+            | HirExprKind::Bool(_)
+            | HirExprKind::Nil
+            | HirExprKind::Local(_)
+            | HirExprKind::Global(_)
+            | HirExprKind::FieldAccess { .. }
+            | HirExprKind::BuiltinCall { .. }
+            | HirExprKind::Tuple(_)
+            | HirExprKind::Array(_)
+            | HirExprKind::Cast { .. }
+            | HirExprKind::LetIn { .. }
+            | HirExprKind::If { .. } => true,
+            // Its statements are visited as a list of their own.
+            HirExprKind::Block(_) => return true,
+            // `stmts_run_hidden_code` judged the operands.
+            HirExprKind::Binary { .. } | HirExprKind::Unary { .. } | HirExprKind::Index { .. } => true,
+            HirExprKind::MethodCall { receiver, .. } => plain(receiver.ty),
+            HirExprKind::Call { .. } => super::returned_struct_free::wrapper_ctor(e).is_some(),
+            _ => false,
+        };
+        let mut children = Vec::new();
+        super::array_move::expr_children(e, &mut children);
+        known && children.into_iter().all(|c| self.expr_calls_nothing_unknown(c))
+    }
+
+    /// True when `stmts` may run code of the program without a call of it in
+    /// the text: a builtin that gets a function (`xs.map(bump)`), an operator
+    /// (`k == j` runs `K.__eq__`), `print` or interpolation of a struct, an
+    /// iterator, an index. Such code can write anything a global, a parameter
+    /// or a closure reaches. Decided by type: only operands that hold nothing
+    /// but scalars and text run no code, and a type this module does not know
+    /// counts as one that does.
+    /// Bug: doc/08_tracking/bug/db/seed_struct_read_in_place_across_hidden_call_2026-12-31.sdn
+    pub(super) fn stmts_run_hidden_code(&self, stmts: &[HirStmt]) -> bool {
+        let mut hidden = false;
+        super::returned_struct_free::visit_lists(stmts, &mut |list| {
+            for stmt in list {
+                hidden |= match stmt {
+                    HirStmt::For { iterable, .. } => {
+                        !self.is_builtin_container(iterable.ty)
+                            && !matches!(iterable.kind, HirExprKind::BuiltinCall { .. })
+                    }
+                    HirStmt::If { condition, .. }
+                    | HirStmt::While { condition, .. }
+                    | HirStmt::Assert { condition, .. }
+                    | HirStmt::Assume { condition, .. }
+                    | HirStmt::Admit { condition, .. } => !self.holds_only_plain_data(condition.ty),
+                    HirStmt::InlineAsm { .. } => true,
+                    _ => false,
+                };
+                for e in super::array_move::stmt_direct_exprs(stmt) {
+                    hidden = hidden || self.expr_runs_hidden_code(e);
+                }
+            }
+        });
+        hidden
+    }
+
+    fn expr_runs_hidden_code(&self, e: &HirExpr) -> bool {
+        let plain = |e: &HirExpr| self.holds_only_plain_data(e.ty);
+        let hidden = match &e.kind {
+            HirExprKind::Integer(_)
+            | HirExprKind::Float(_)
+            | HirExprKind::String(_)
+            | HirExprKind::Bool(_)
+            | HirExprKind::Nil
+            | HirExprKind::Local(_)
+            | HirExprKind::Global(_)
+            | HirExprKind::FieldAccess { .. }
+            | HirExprKind::Tuple(_)
+            | HirExprKind::Array(_)
+            | HirExprKind::ArrayRepeat { .. }
+            | HirExprKind::Dict(_)
+            | HirExprKind::StructInit { .. }
+            | HirExprKind::LetIn { .. }
+            // The alias analysis sees a call and judges it itself.
+            | HirExprKind::Call { .. } => false,
+            // Its statements are visited as a list of their own.
+            HirExprKind::Block(_) => return false,
+            // Constructing a closure runs no code; passing it to a builtin
+            // (`xs.map(\q: ...)`) is caught by `MethodCall`, and invoking it
+            // is judged as a `Call` by the alias analysis.
+            HirExprKind::Lambda { .. } => return false,
+            HirExprKind::If { condition, .. } => !plain(condition),
+            HirExprKind::Binary { op, left, right } => {
+                let nil = |e: &HirExpr| matches!(e.kind, HirExprKind::Nil);
+                let equality = matches!(op, crate::hir::BinOp::Eq | crate::hir::BinOp::NotEq);
+                let scalar_arith = matches!(
+                    op,
+                    crate::hir::BinOp::Add
+                        | crate::hir::BinOp::Sub
+                        | crate::hir::BinOp::Mul
+                        | crate::hir::BinOp::Div
+                        | crate::hir::BinOp::Mod
+                        | crate::hir::BinOp::BitAnd
+                        | crate::hir::BinOp::BitOr
+                        | crate::hir::BinOp::BitXor
+                        | crate::hir::BinOp::ShiftLeft
+                        | crate::hir::BinOp::ShiftRight
+                        | crate::hir::BinOp::Lt
+                        | crate::hir::BinOp::Gt
+                        | crate::hir::BinOp::LtEq
+                        | crate::hir::BinOp::GtEq
+                ) && ((Self::is_pure_primitive_scalar(left.ty)
+                    && (plain(right) || right.ty == TypeId::ANY))
+                    || (Self::is_pure_primitive_scalar(right.ty)
+                        && (plain(left) || left.ty == TypeId::ANY)));
+                let data = |e: &HirExpr| plain(e) || (equality && self.equality_runs_no_code(e.ty));
+                !(scalar_arith || data(left) && data(right) || nil(left) || nil(right))
+            }
+            HirExprKind::Unary { operand, .. } => !plain(operand),
+            HirExprKind::Cast { expr, target } => expr.ty != *target && !plain(expr),
+            // A dict compares its keys.
+            HirExprKind::Index { receiver, index } => {
+                !self.is_builtin_container(receiver.ty) || !(plain(index) || self.equality_runs_no_code(index.ty))
+            }
+            HirExprKind::MethodCall {
+                receiver, method, args, ..
+            } => {
+                // A method of a user type is a visible call. The first builtin
+                // ones only move elements, the second compare them.
+                let moves = matches!(method.as_str(), "len" | "is_empty" | "push" | "append" | "pop" | "clear");
+                let compares = matches!(method.as_str(), "contains" | "contains_key" | "index_of" | "get");
+                let compared = |ty: TypeId| self.holds_only_plain_data(ty) || self.equality_runs_no_code(ty);
+                let data = |e: &HirExpr| {
+                    plain(e) || (moves && self.is_struct_value(e.ty)) || (compares && compared(e.ty))
+                };
+                let elements = || match self.type_registry.and_then(|r| r.get(receiver.ty)) {
+                    Some(crate::hir::HirType::Array { element, .. }) => compared(*element),
+                    Some(crate::hir::HirType::Dict { key, .. }) => compared(*key),
+                    _ => false,
+                };
+                !self.is_user_type(receiver.ty)
+                    && (!args.iter().all(data) || !(plain(receiver) || moves || (compares && elements())))
+            }
+            HirExprKind::BuiltinCall { name, args } => {
+                // Tag tests and payload reads of an Option, Result or enum.
+                let tag_or_payload = matches!(
+                    name.as_str(),
+                    "rt_is_some"
+                        | "rt_is_none"
+                        | "rt_is_none_variant"
+                        | "rt_is_present"
+                        | "rt_enum_id"
+                        | "rt_enum_discriminant"
+                        | "rt_enum_check_variant"
+                        | "rt_enum_payload"
+                        | "rt_unwrap_or_self"
+                        | "rt_unwrap_or_trap"
+                        | "rt_value_is_nil"
+                );
+                !tag_or_payload && !args.iter().all(plain)
+            }
+            _ => true,
+        };
+        let mut children = Vec::new();
+        super::array_move::expr_children(e, &mut children);
+        hidden || children.into_iter().any(|c| self.expr_runs_hidden_code(c))
+    }
+
+    /// `==` on an enum without payloads, or on a struct without an `__eq__` or
+    /// `__ne__` of its own.
+    fn equality_runs_no_code(&self, ty: TypeId) -> bool {
+        match self.type_registry.and_then(|r| r.get(ty)) {
+            Some(crate::hir::HirType::Enum { variants, .. }) => variants.iter().all(|(_, fields)| fields.is_none()),
+            Some(crate::hir::HirType::Struct { .. }) => !self.has_user_eq_method(ty),
+            _ => false,
+        }
+    }
+
+    fn is_struct_value(&self, ty: TypeId) -> bool {
+        matches!(
+            self.type_registry.and_then(|r| r.get(ty)),
+            Some(crate::hir::HirType::Struct { .. })
+        )
+    }
+
+    /// A struct, class or user enum, whose methods are calls in the text.
+    fn is_user_type(&self, ty: TypeId) -> bool {
+        match self.type_registry.and_then(|r| r.get(ty)) {
+            Some(crate::hir::HirType::Struct { .. }) => true,
+            Some(crate::hir::HirType::Pointer { inner, .. }) => self.is_struct_value(*inner),
+            Some(crate::hir::HirType::Enum { name, .. }) => !matches!(name.as_str(), "Option" | "Result"),
+            _ => false,
+        }
+    }
+
+    /// Scalars, text, and arrays, dicts, tuples, `Option` and `Result` of them.
+    /// Not a function, `any`, an unknown type or anything with methods of its
+    /// own.
+    fn holds_only_plain_data(&self, ty: TypeId) -> bool {
+        use crate::hir::HirType;
+        if ty == TypeId::ANY || !ty.is_known() {
+            return false;
+        }
+        if Self::is_pure_primitive_scalar(ty) || ty == TypeId::STRING || ty == TypeId::NIL {
+            return true;
+        }
+        let plain = |ty: &TypeId| self.holds_only_plain_data(*ty);
+        match self.type_registry.and_then(|r| r.get(ty)) {
+            Some(HirType::String) => true,
+            Some(HirType::Array { element, .. }) => plain(element),
+            Some(HirType::Dict { key, value }) => plain(key) && plain(value),
+            Some(HirType::Tuple(items)) => items.iter().all(plain),
+            Some(HirType::Pointer { inner, .. }) => plain(inner),
+            Some(HirType::Enum { name, variants, .. }) => {
+                matches!(name.as_str(), "Option" | "Result")
+                    && variants.iter().all(|(_, fields)| fields.iter().flatten().all(plain))
+            }
+            _ => false,
+        }
     }
 
     fn scan_push_elided_expr(&self, e: &HirExpr, body: &[HirStmt], out: &mut HashSet<usize>) {
@@ -5395,15 +6095,46 @@ impl<'a> MirLowerer<'a> {
                                 && !self.array_move_sites.captured_locals.contains(&recv_local)
                             {
                                 let may_be_value_struct = |ty: TypeId| self.may_copy_as_value_struct(ty);
-                                if !super::array_move::stmts_mutate_struct_elem_of_local(
+                                let src_origin = match &src_arr.kind {
+                                    HirExprKind::Local(l) => self.local_place_origins.get(l),
+                                    _ => None,
+                                };
+                                let effective_src = src_origin.unwrap_or(src_arr);
+                                let src_is_fresh = src_origin.is_none()
+                                    && (Self::is_fresh_struct_array_literal(src_arr)
+                                        || matches!(src_arr.kind, HirExprKind::Local(l) if self.fresh_non_escaping_array_locals.contains(&l)));
+                                let summary = &self.borrow_summary;
+                                let ro = |callee: &str, pos: usize, nargs: usize| {
+                                    summary.reads_param_only(callee, pos, nargs)
+                                };
+                                let reaches = |ty: TypeId, target: TypeId| self.type_reaches(ty, target);
+                                let is_builtin_container = |ty: TypeId| self.is_builtin_container(ty);
+                                let global_reaches = |target: TypeId| self.global_may_reach_type(target);
+                                let is_shareable = |ty: TypeId| self.is_shareable_ref_type(ty);
+                                let alias_or_hidden_write = super::array_move::stmts_may_write_struct_via_alias(
                                     body,
-                                    src_local,
-                                    &may_be_value_struct,
-                                ) && !super::array_move::stmts_mutate_struct_elem_of_local(
-                                    body,
-                                    recv_local,
-                                    &may_be_value_struct,
-                                ) {
+                                    effective_src,
+                                    copy_ty,
+                                    None,
+                                    &ro,
+                                    &reaches,
+                                    &is_builtin_container,
+                                    Some(&global_reaches),
+                                    Some(&is_shareable),
+                                    src_is_fresh,
+                                ) || (!src_is_fresh && self.stmts_run_hidden_code(body));
+                                if !alias_or_hidden_write
+                                    && !super::array_move::stmts_mutate_struct_elem_of_local(
+                                        body,
+                                        src_local,
+                                        &may_be_value_struct,
+                                    )
+                                    && !super::array_move::stmts_mutate_struct_elem_of_local(
+                                        body,
+                                        recv_local,
+                                        &may_be_value_struct,
+                                    )
+                                {
                                     out.insert(arg as *const HirExpr as usize);
                                 }
                             }
@@ -5859,6 +6590,7 @@ impl<'a> MirLowerer<'a> {
         trait_infos: &'a std::collections::HashMap<String, crate::hir::HirTraitInfo>,
     ) -> Self {
         self.trait_infos = Some(trait_infos);
+        self.stored_array_reach_memo.borrow_mut().clear();
         self
     }
 
@@ -7150,6 +7882,7 @@ impl<'a> MirLowerer<'a> {
         // Store reference to trait_infos for vtable slot resolution and vtable_impls construction
         if !hir.trait_infos.is_empty() {
             self.trait_infos = Some(&hir.trait_infos);
+            self.stored_array_reach_memo.borrow_mut().clear();
         }
         self.inject_functions.clear();
         self.available_functions.clear();
@@ -7158,6 +7891,7 @@ impl<'a> MirLowerer<'a> {
         self.imported_readonly_params = hir.imported_readonly_params.clone();
         self.extern_link_names = hir.extern_link_names.keys().cloned().collect();
         self.hir_functions_by_name.clear();
+        self.unspecialized_template_fns.clear();
         self.pending_specializations.clear();
         self.specialization_cache.clear();
         self.specialization_targets.clear();
@@ -7793,8 +8527,18 @@ impl<'a> MirLowerer<'a> {
 
         self.param_struct_escapes = self.compute_param_struct_escapes();
 
+        self.unspecialized_template_fns = hir
+            .functions
+            .iter()
+            .filter(|func| hir_func_has_unresolved_type_param_static_call(func, &self.available_functions))
+            .map(|func| func.name.clone())
+            .collect();
+
         let mut dup_def_counters: HashMap<&str, usize> = HashMap::new();
         for func in &hir.functions {
+            if self.unspecialized_template_fns.contains(func.name.as_str()) {
+                continue;
+            }
             let mut mir_func = self.lower_function(func)?;
             if self.snapshot_captured_arrays && self.struct_releases && hir.aop_advices.is_empty()
                 && self.capture_snapshot_release && !func.inject && func.contract.is_none()
@@ -7960,6 +8704,7 @@ impl<'a> MirLowerer<'a> {
                                 hir_impl
                                     .methods
                                     .get(method_name)
+                                    .filter(|fn_name| !self.unspecialized_template_fns.contains(fn_name.as_str()))
                                     .map(|fn_name| (sig.vtable_slot, fn_name.clone()))
                             })
                             .collect();
@@ -8150,12 +8895,14 @@ impl<'a> MirLowerer<'a> {
         self.len_local_sources.clear();
         self.array_capacity_local_sources.clear();
         self.zero_int_locals.clear();
+        let hoisted_by_stmt = self.collect_hoisted_exit_windows(&func.body);
         (self.stored_array_copies, self.struct_array_copies) = self.plan_stored_array_copies(
             &func.body,
             &func.params.iter().map(|p| p.is_mutable()).collect::<Vec<_>>(),
             &func.params.iter().map(|p| p.ty).collect::<Vec<_>>(),
             &func.locals.iter().map(|l| l.ty).collect::<Vec<_>>(),
             func.contract.is_some() || func.has_suspension,
+            &hoisted_by_stmt,
         );
         if self.block_array_release {
             self.augment_direct_return_param_copies(&func.body);
@@ -8170,6 +8917,14 @@ impl<'a> MirLowerer<'a> {
                 self.block_array_release.then_some(&self.stored_array_copies),
                 self.block_array_release.then_some(&self.borrow_summary),
             );
+        super::array_move::populate_hoisted_array_roundtrip_moves(
+            func,
+            self.type_registry,
+            &self.stored_array_copies,
+            &hoisted_by_stmt,
+            &self.borrow_summary,
+            &mut self.array_move_sites,
+        );
         if self.block_array_release {
             super::array_move::populate_snapshot_transfer_sites(
                 func,
@@ -8396,7 +9151,16 @@ impl<'a> MirLowerer<'a> {
             .filter(|(_, p)| p.is_mutable() && self.copies_as_value_struct(p.ty))
             .map(|(i, _)| i)
             .collect();
-        self.struct_copy_elided_lets = self.plan_struct_copy_elided_lets(&func.body);
+        self.dead_value_stmts.clear();
+        super::returned_struct_free::collect_discarded_calls(
+            &func.body,
+            func.return_type == TypeId::VOID,
+            &|_| true,
+            &mut self.dead_value_stmts,
+        );
+        (self.local_place_origins, self.fresh_non_escaping_array_locals) =
+            self.compute_local_place_origins_and_fresh_arrays(func.params.len(), &func.body);
+        self.struct_copy_elided_lets = self.plan_struct_copy_elided_lets(func.params.len(), &func.body);
         self.struct_push_elided_args = self.plan_struct_push_elided_args(&func.body);
         self.single_place_array_struct_copies = self.plan_single_place_array_struct_copies(func);
         for (i, param) in func.params.iter().enumerate() {
@@ -9107,7 +9871,8 @@ impl<'a> MirLowerer<'a> {
             || !const_values.is_empty()
             || !local_overrides.is_empty()
             || (!type_targets.is_empty()
-                && (base_func.name.ends_with(".new")
+                && (self.unspecialized_template_fns.contains(base_name)
+                    || base_func.name.ends_with(".new")
                     || base_func.name.ends_with(".from_iter")
                     || base_func.name.ends_with(".default")));
 
@@ -9335,4 +10100,183 @@ fn compute_single_assignment_class_types(
         }
     }
     out
+}
+
+/// Returns true when a generic HIR function's unspecialized body contains a
+/// `TypeParamStaticCall` (such as `C.from_iter(self)`) whose receiver is one
+/// of `func.generic_params` and whose unspecialized fallback callee does not
+/// exist in `available_functions`.
+///
+/// Such bodies are specialization-only templates: lowering them unspecialized
+/// emits a dangling external call (e.g., `array.from_iter` ->
+/// `array_dot_from_iter`), and rooting them in a trait vtable defeats
+/// reachability pruning even when `main` never calls the method or only calls
+/// monomorphized `$__spec_*` instances.
+fn hir_func_has_unresolved_type_param_static_call(func: &HirFunction, available: &HashSet<String>) -> bool {
+    if func.generic_params.is_empty() {
+        return false;
+    }
+    stmts_have_unresolved_type_param_static_call(&func.body, &func.generic_params, available)
+}
+
+fn stmts_have_unresolved_type_param_static_call(
+    stmts: &[HirStmt],
+    generic_params: &[String],
+    available: &HashSet<String>,
+) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        HirStmt::Let { value, .. } => value
+            .as_ref()
+            .is_some_and(|e| expr_has_unresolved_type_param_static_call(e, generic_params, available)),
+        HirStmt::Assign { target, value } => {
+            expr_has_unresolved_type_param_static_call(target, generic_params, available)
+                || expr_has_unresolved_type_param_static_call(value, generic_params, available)
+        }
+        HirStmt::Return(value) => value
+            .as_ref()
+            .is_some_and(|e| expr_has_unresolved_type_param_static_call(e, generic_params, available)),
+        HirStmt::Expr(expr)
+        | HirStmt::Assert { condition: expr, .. }
+        | HirStmt::Assume { condition: expr, .. }
+        | HirStmt::Admit { condition: expr, .. } => {
+            expr_has_unresolved_type_param_static_call(expr, generic_params, available)
+        }
+        HirStmt::If {
+            condition,
+            then_block,
+            else_block,
+            ..
+        } => {
+            expr_has_unresolved_type_param_static_call(condition, generic_params, available)
+                || stmts_have_unresolved_type_param_static_call(then_block, generic_params, available)
+                || else_block
+                    .as_ref()
+                    .is_some_and(|b| stmts_have_unresolved_type_param_static_call(b, generic_params, available))
+        }
+        HirStmt::While { condition, body, .. } => {
+            expr_has_unresolved_type_param_static_call(condition, generic_params, available)
+                || stmts_have_unresolved_type_param_static_call(body, generic_params, available)
+        }
+        HirStmt::For { iterable, body, .. } => {
+            expr_has_unresolved_type_param_static_call(iterable, generic_params, available)
+                || stmts_have_unresolved_type_param_static_call(body, generic_params, available)
+        }
+        HirStmt::Loop { body, .. } | HirStmt::Defer { body } => {
+            stmts_have_unresolved_type_param_static_call(body, generic_params, available)
+        }
+        HirStmt::InlineAsm { operands, .. } => operands
+            .iter()
+            .any(|op| expr_has_unresolved_type_param_static_call(&op.expr, generic_params, available)),
+        HirStmt::Calc { steps } => steps
+            .iter()
+            .any(|s| expr_has_unresolved_type_param_static_call(&s.expr, generic_params, available)),
+        HirStmt::Break | HirStmt::Continue | HirStmt::ProofHint { .. } => false,
+    })
+}
+
+fn expr_has_unresolved_type_param_static_call(
+    expr: &HirExpr,
+    generic_params: &[String],
+    available: &HashSet<String>,
+) -> bool {
+    match &expr.kind {
+        HirExprKind::TypeParamStaticCall {
+            type_param,
+            method,
+            args,
+            ..
+        } => {
+            if method != "default" && generic_params.iter().any(|gp| gp == type_param) {
+                let fallback = if method == "from_iter" {
+                    "array.from_iter"
+                } else {
+                    method.as_str()
+                };
+                if !available.contains(fallback) {
+                    return true;
+                }
+            }
+            args.iter()
+                .any(|arg| expr_has_unresolved_type_param_static_call(arg, generic_params, available))
+        }
+        HirExprKind::Binary { left, right, .. } => {
+            expr_has_unresolved_type_param_static_call(left, generic_params, available)
+                || expr_has_unresolved_type_param_static_call(right, generic_params, available)
+        }
+        HirExprKind::Unary { operand, .. }
+        | HirExprKind::FieldAccess { receiver: operand, .. }
+        | HirExprKind::Ref(operand)
+        | HirExprKind::Deref(operand)
+        | HirExprKind::PointerNew { value: operand, .. }
+        | HirExprKind::Cast { expr: operand, .. }
+        | HirExprKind::Lambda { body: operand, .. }
+        | HirExprKind::Yield(operand)
+        | HirExprKind::GeneratorCreate { body: operand }
+        | HirExprKind::FutureCreate { body: operand }
+        | HirExprKind::Await(operand)
+        | HirExprKind::ActorSpawn { body: operand }
+        | HirExprKind::ContractOld(operand)
+        | HirExprKind::NeighborAccess { array: operand, .. } => {
+            expr_has_unresolved_type_param_static_call(operand, generic_params, available)
+        }
+        HirExprKind::Call { func, args } => {
+            expr_has_unresolved_type_param_static_call(func, generic_params, available)
+                || args
+                    .iter()
+                    .any(|arg| expr_has_unresolved_type_param_static_call(arg, generic_params, available))
+        }
+        HirExprKind::MethodCall { receiver, args, .. } => {
+            expr_has_unresolved_type_param_static_call(receiver, generic_params, available)
+                || args
+                    .iter()
+                    .any(|arg| expr_has_unresolved_type_param_static_call(arg, generic_params, available))
+        }
+        HirExprKind::Index { receiver, index } => {
+            expr_has_unresolved_type_param_static_call(receiver, generic_params, available)
+                || expr_has_unresolved_type_param_static_call(index, generic_params, available)
+        }
+        HirExprKind::Tuple(items)
+        | HirExprKind::Array(items)
+        | HirExprKind::VecLiteral(items)
+        | HirExprKind::StructInit { fields: items, .. }
+        | HirExprKind::BuiltinCall { args: items, .. }
+        | HirExprKind::GpuIntrinsic { args: items, .. } => items
+            .iter()
+            .any(|item| expr_has_unresolved_type_param_static_call(item, generic_params, available)),
+        HirExprKind::ArrayRepeat { value, count } => {
+            expr_has_unresolved_type_param_static_call(value, generic_params, available)
+                || expr_has_unresolved_type_param_static_call(count, generic_params, available)
+        }
+        HirExprKind::Dict(pairs) => pairs.iter().any(|(k, v)| {
+            expr_has_unresolved_type_param_static_call(k, generic_params, available)
+                || expr_has_unresolved_type_param_static_call(v, generic_params, available)
+        }),
+        HirExprKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            expr_has_unresolved_type_param_static_call(condition, generic_params, available)
+                || expr_has_unresolved_type_param_static_call(then_branch, generic_params, available)
+                || else_branch
+                    .as_ref()
+                    .is_some_and(|e| expr_has_unresolved_type_param_static_call(e, generic_params, available))
+        }
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            stmts_have_unresolved_type_param_static_call(stmts, generic_params, available)
+        }
+        HirExprKind::LetIn { value, body, .. } => {
+            expr_has_unresolved_type_param_static_call(value, generic_params, available)
+                || expr_has_unresolved_type_param_static_call(body, generic_params, available)
+        }
+        HirExprKind::Integer(_)
+        | HirExprKind::Float(_)
+        | HirExprKind::String(_)
+        | HirExprKind::Bool(_)
+        | HirExprKind::Nil
+        | HirExprKind::Local(_)
+        | HirExprKind::Global(_)
+        | HirExprKind::ConstGeneric(_)
+        | HirExprKind::ContractResult => false,
+    }
 }

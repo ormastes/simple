@@ -1,6 +1,6 @@
 # Web render vs Chrome 159, coverage round 4: tables, grid, abspos, flex, cascade, structural selectors, paint order (2026-11-15)
 
-Status: OPEN. Severity: medium for Simple web rendering. Each row is a
+Status: Partially Fixed (selectors, flex_basis_pct/flex_min_w, SIMD blend/opacity_box, widget Draw IR, box-shadow knockout/falloff, backdrop-filter/Backdrop Root glass, button centering, and ::before/::after landed 2026-11-16..20; table/grid/abs_percent layout, border_box_height_floor, casc_calc, spread_shadow, z_neg, and Skia corner AA remain open). Severity: medium for Simple web rendering. Each row is a
 common authoring pattern; the worst move boxes by tens of pixels or paint
 the wrong box on top.
 

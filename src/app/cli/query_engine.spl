@@ -20,6 +20,12 @@ use app.lsp.nogc_sync_mut.lsp_bounded_search.{lsp_bounded_search_budget_default_
     lsp_bounded_search_word_v1, lsp_bounded_search_decl_v1,
     lsp_bounded_search_truncation_note_v1}
 use app.cli.query_helpers.{_query_ident_byte, _extract_params_from, _extract_ident_from, _extract_return_from, _count_indent}
+use app.cli.query_cursor_binding.{
+    QueryLocalBindingV1,
+    query_mask_non_code_lines_v1, query_mask_single_line_v1,
+    query_find_word_byte_offsets_v1, query_cursor_word_byte_v1,
+    query_collect_local_bindings_v1, query_resolve_binding_id_v1,
+    query_find_binding_by_id_v1}
 use app.cli.query_outline.{OutlineSymbol, OutlineImport, OutlineSnapshot,
     OutlineOptions, parse_outline_file, parse_outline_snapshot,
     parse_outline_import_lines}
@@ -79,13 +85,49 @@ fn _collect_imported_symbols(imports: [OutlineImport]) -> [_ImportedSym]:
     imported
 
 # ============================================================================
+# Public Domain Types (cursor coordinates and exit status)
+# ============================================================================
+
+pub struct QueryLineV1:
+    value: i64
+
+pub struct QueryColumnV1:
+    value: i64
+
+pub struct QueryExitCodeV1:
+    value: i64
+
+# ============================================================================
 # Public Engine Functions
 # ============================================================================
 
 # Find definition of symbol — scope-aware, cross-file via imports
 fn engine_find_definition_lines(file: text, symbol: text) -> ([text], i64):
+    engine_find_definition_at_lines(file, QueryLineV1(value: 0), QueryColumnV1(value: 0), symbol)
+
+pub fn engine_find_definition_at_lines(file: text, line_num: QueryLineV1, col: QueryColumnV1, symbol: text) -> ([text], i64):
     var out: [text] = []
+    val line_no = line_num.value
+    val col_no = col.value
     val snapshot = _parse_snapshot(file)
+
+    if line_no > 0 and line_no <= snapshot.lines.len():
+        val code_lines = query_mask_non_code_lines_v1(snapshot.lines)
+        val cursor_byte = query_cursor_word_byte_v1(
+            snapshot.lines[line_no - 1], code_lines[line_no - 1], col_no, symbol)
+        if cursor_byte < 0:
+            out.push("No definition found for: {symbol}")
+            return (out, 1)
+        val cursor_is_dotted = cursor_byte > 0 and (code_lines[line_no - 1].byte_at(cursor_byte - 1) as i64) == 46
+        if not cursor_is_dotted:
+            val bindings = query_collect_local_bindings_v1(snapshot.lines, code_lines, symbol)
+            val target_id = query_resolve_binding_id_v1(bindings, line_no, cursor_byte)
+            if target_id > 0:
+                val binding = query_find_binding_by_id_v1(bindings, target_id)
+                if binding.id > 0:
+                    out.push("{file}:{binding.decl_line}: [{binding.kind}] {binding.signature}")
+                    return (out, 0)
+
     val symbols = snapshot.symbols
     var found = false
 
@@ -134,22 +176,89 @@ fn engine_find_definition(file: text, symbol: text) -> i64:
     _print_lines(lines)
     code
 
+pub fn engine_find_definition_at(file: text, line_num: QueryLineV1, col: QueryColumnV1, symbol: text) -> QueryExitCodeV1:
+    val (lines, code) = engine_find_definition_at_lines(file, line_num, col, symbol)
+    _print_lines(lines)
+    QueryExitCodeV1(value: code)
+
+fn _cross_file_hit_source(hit_line: text) -> text:
+    val n = hit_line.byte_len()
+    var i = 0
+    if n >= 3 and (hit_line.byte_at(1) as i64) == 58:
+        i = 2
+    while i < n:
+        if (hit_line.byte_at(i) as i64) == 58:
+            var j = i + 1
+            while j < n and (hit_line.byte_at(j) as i64) >= 48 and (hit_line.byte_at(j) as i64) <= 57:
+                j = j + 1
+            if j > i + 1 and j < n and (hit_line.byte_at(j) as i64) == 58:
+                return hit_line.substring(j + 1, n)
+        i = i + 1
+    hit_line
+
 # Find references to symbol — same-file outline + bounded cross-file walk
 fn engine_find_references_lines(file: text, symbol: text) -> ([text], i64):
+    engine_find_references_at_lines(file, QueryLineV1(value: 0), QueryColumnV1(value: 0), symbol)
+
+pub fn engine_find_references_at_lines(file: text, line_num: QueryLineV1, col: QueryColumnV1, symbol: text) -> ([text], i64):
     var out: [text] = []
+    val line_no = line_num.value
+    val col_no = col.value
     val content = query_file_read_rich(file) ?? ""
     var found_count = 0
+    var is_local_target = false
 
-    # Same-file: scan all lines for word boundary matches
+    # Same-file: scan code-masked lines for lexical occurrences matching target binding
     if content != "":
         val lines = content.split("\n")
+        val code_lines = query_mask_non_code_lines_v1(lines)
+        val has_cursor = line_no > 0 and line_no <= lines.len()
+        var target_id: i64 = 0
+        var bindings: [QueryLocalBindingV1] = []
+        if has_cursor:
+            val cursor_byte = query_cursor_word_byte_v1(
+                lines[line_no - 1], code_lines[line_no - 1], col_no, symbol)
+            if cursor_byte < 0:
+                out.push("No references found for: {symbol}")
+                return (out, 1)
+            bindings = query_collect_local_bindings_v1(lines, code_lines, symbol)
+            val cursor_is_dotted = cursor_byte > 0 and (code_lines[line_no - 1].byte_at(cursor_byte - 1) as i64) == 46
+            if not cursor_is_dotted:
+                target_id = query_resolve_binding_id_v1(bindings, line_no, cursor_byte)
+                if target_id > 0:
+                    is_local_target = true
+
         var li = 0
         while li < lines.len():
             val line = lines[li]
+            val code_line = code_lines[li]
             li = li + 1
-            if _contains_word(line, symbol):
+            val offsets = query_find_word_byte_offsets_v1(code_line, symbol)
+            if offsets.len() == 0:
+                continue
+            var matched = false
+            if not has_cursor:
+                matched = true
+            else:
+                for off in offsets:
+                    val is_dotted = off > 0 and (code_line.byte_at(off - 1) as i64) == 46
+                    if target_id > 0:
+                        if not is_dotted and query_resolve_binding_id_v1(bindings, li, off) == target_id:
+                            matched = true
+                            break
+                    else:
+                        if is_dotted or query_resolve_binding_id_v1(bindings, li, off) == 0:
+                            matched = true
+                            break
+            if matched:
                 out.push("{file}:{li}: {line.trim()}")
                 found_count = found_count + 1
+
+    if is_local_target:
+        if found_count == 0:
+            out.push("No references found for: {symbol}")
+            return (out, 1)
+        return (out, 0)
 
     # Cross-file references via the bounded walk
     val (hits, note) = _bounded_word_search(symbol)
@@ -158,9 +267,11 @@ fn engine_find_references_lines(file: text, symbol: text) -> ([text], i64):
         for rline in hits:
             val rt = rline.trim()
             if rt != "" and not rt.starts_with(file + ":") and count < 50:
-                out.push(rt)
-                count = count + 1
-                found_count = found_count + 1
+                val src_part = _cross_file_hit_source(rt)
+                if _contains_word(query_mask_single_line_v1(src_part), symbol):
+                    out.push(rt)
+                    count = count + 1
+                    found_count = found_count + 1
 
     if found_count == 0:
         out.push("No references found for: {symbol}")
@@ -175,6 +286,11 @@ fn engine_find_references(file: text, symbol: text) -> i64:
     val (lines, code) = engine_find_references_lines(file, symbol)
     _print_lines(lines)
     code
+
+pub fn engine_find_references_at(file: text, line_num: QueryLineV1, col: QueryColumnV1, symbol: text) -> QueryExitCodeV1:
+    val (lines, code) = engine_find_references_at_lines(file, line_num, col, symbol)
+    _print_lines(lines)
+    QueryExitCodeV1(value: code)
 
 # Hover info — type signature + doc comment + kind from outline
 fn engine_hover_lines(file: text, line_num: i64, symbol: text) -> ([text], i64):

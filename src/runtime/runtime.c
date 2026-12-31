@@ -1455,6 +1455,13 @@ int64_t rt_enum_new_none(int32_t enum_id, int32_t discriminant, int64_t payload)
     return rt_enum_new(enum_id, discriminant, payload);
 }
 
+/* This legacy lane has no object header to stamp: raw f64 payloads store the
+ * payload word directly just like rt_enum_new. */
+SPL_WEAK
+int64_t rt_enum_new_raw_f64(int32_t enum_id, int32_t discriminant, int64_t payload) {
+    return rt_enum_new(enum_id, discriminant, payload);
+}
+
 SPL_WEAK
 int64_t rt_enum_id(int64_t value) {
     SplRuntimeEnum* enum_value = spl_enum_from_handle(value);
@@ -1471,6 +1478,11 @@ SPL_WEAK
 int64_t rt_enum_payload(int64_t value) {
     SplRuntimeEnum* enum_value = spl_enum_from_handle(value);
     return enum_value ? enum_value->payload : 0;
+}
+
+SPL_WEAK
+int64_t rt_enum_payload_tagged(int64_t value) {
+    return rt_enum_payload(value);
 }
 
 /* Keep every legacy enum operation weak: mixed bundles use the registered
@@ -3021,8 +3033,12 @@ int64_t rt_atexit_check(void) {
  * Byte / Encoding / Crypto / Network Externs
  * ================================================================ */
 
-/* ---- rt_byte_char: integer 0-255 -> 1-byte string ---- */
-const char* rt_byte_char(int64_t v) {
+/* ---- rt_byte_char: integer 0-255 -> 1-byte string ----
+ * Weak on ELF/Mach-O so runtime_tls_hosted.o can link without muldefs.
+ * Omitted when SIMPLE_RUNTIME_TLS_HOSTED_PROVIDER is defined so a single
+ * archive or COFF/Mach-O link has exactly one owner (runtime_tls_hosted.o). */
+#ifndef SIMPLE_RUNTIME_TLS_HOSTED_PROVIDER
+SPL_RUNTIME_OWNER_TWIN const char* rt_byte_char(int64_t v) {
     /* Returns a malloc'd 2-byte buffer: [byte_value, '\0'].
      * Note: rt_byte_char(0) returns a string whose first byte is NUL,
      * so strlen() will report 0. This is intentional for binary wire use. */
@@ -3031,6 +3047,7 @@ const char* rt_byte_char(int64_t v) {
     buf[1] = '\0';
     return SIMPLE_RT_NONNULL("rt_byte_char", buf);
 }
+#endif
 
 /* ---- rt_time_now_seconds: Unix timestamp in seconds ---- */
 int64_t rt_time_now_seconds(void) {
@@ -3038,12 +3055,16 @@ int64_t rt_time_now_seconds(void) {
 }
 
 /* ---- rt_random_i64: cryptographically random i64 ----
- * Aborts when the source fails, see runtime_core_exports.c. */
-int64_t rt_random_i64(void) {
+ * Aborts when the source fails, see runtime_core_exports.c.
+ * Weak on ELF/Mach-O so runtime_tls_hosted.o can link without muldefs.
+ * Omitted when SIMPLE_RUNTIME_TLS_HOSTED_PROVIDER is defined (single owner). */
+#ifndef SIMPLE_RUNTIME_TLS_HOSTED_PROVIDER
+SPL_RUNTIME_OWNER_TWIN int64_t rt_random_i64(void) {
     int64_t val = 0;
     if (!rt_os_random_fill(&val, sizeof(val))) abort();
     return val;
 }
+#endif
 
 static int b64url_decode_char(char c) {
     if (c >= 'A' && c <= 'Z') return c - 'A';
@@ -3187,6 +3208,7 @@ const char* rt_sha1(const char* data) {
 #include <openssl/bio.h>
 
 /* ---- rt_rsa_decrypt_with_len: binary-safe RSA PKCS#1 v1.5 (OpenSSL) ---- */
+#ifndef SIMPLE_RUNTIME_TLS_HOSTED_PROVIDER
 const char* rt_rsa_decrypt_with_len(const char* ciphertext, int64_t ct_len,
                                      const char* private_key_pem, int64_t pk_len,
                                      int64_t* out_len) {
@@ -3254,6 +3276,7 @@ const char* rt_rsa_decrypt(const char* ciphertext, const char* private_key_pem) 
                                     private_key_pem, (int64_t)strlen(private_key_pem),
                                     NULL);
 }
+#endif
 
 /* ---- rt_aes_gcm_encrypt_with_len: binary-safe AES-128-GCM encrypt (OpenSSL) ---- */
 const char* rt_aes_gcm_encrypt_with_len(const char* key, int64_t key_len,
@@ -3676,7 +3699,9 @@ static int aes_gcm_decrypt_impl(const uint8_t* key, size_t key_len,
 
 /* ---- rt_rsa_decrypt: stub without OpenSSL ----
  * Weak, because this object comes before runtime_tls_hosted.o on the link line
- * of the web server and the stub must not win over the real function. */
+ * of the web server and the stub must not win over the real function.
+ * Omitted when SIMPLE_RUNTIME_TLS_HOSTED_PROVIDER is defined (single owner). */
+#ifndef SIMPLE_RUNTIME_TLS_HOSTED_PROVIDER
 SPL_RUNTIME_OWNER_TWIN const char* rt_rsa_decrypt_with_len(const char* ciphertext, int64_t ct_len,
                                      const char* private_key_pem, int64_t pk_len,
                                      int64_t* out_len) {
@@ -3692,6 +3717,7 @@ SPL_RUNTIME_OWNER_TWIN const char* rt_rsa_decrypt(const char* ciphertext, const 
     fprintf(stderr, "rt_rsa_decrypt: OpenSSL not available, RSA decryption unsupported\n");
     return SPL_STRDUP("", "str");
 }
+#endif
 
 /* ---- rt_aes_gcm_encrypt_with_len: binary-safe (from-scratch fallback) ---- */
 const char* rt_aes_gcm_encrypt_with_len(const char* key, int64_t key_len,

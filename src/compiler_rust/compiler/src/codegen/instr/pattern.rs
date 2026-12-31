@@ -202,8 +202,18 @@ pub(crate) fn compile_enum_with<M: Module>(
         i64::from(crate::codegen::shared::enum_runtime_type_id(enum_name)),
     );
     let payload_val = ctx.vreg_values[&payload];
+    let val_ty = builder.func.dfg.value_type(payload_val);
+    let raw_f64 = matches!(val_ty, types::F64 | types::F32)
+        || matches!(
+            ctx.vreg_types.get(&payload).copied(),
+            Some(crate::hir::TypeId::F64 | crate::hir::TypeId::F32)
+        );
     emit_enum_name_registration(ctx, builder, enum_name, disc, enum_id, disc_val);
-    let ctor = crate::codegen::shared::enum_constructor_symbol(enum_name, variant_name);
+    let ctor = crate::codegen::shared::enum_constructor_symbol_with_raw_f64(
+        enum_name,
+        variant_name,
+        !ctx.baremetal && raw_f64,
+    );
     let result = call_runtime_3(ctx, builder, ctor, enum_id, disc_val, payload_val);
     ctx.vreg_values.insert(dest, result);
 }

@@ -617,7 +617,11 @@ pub(crate) fn call_method_on_value_with_args(
                                 captured,
                                 params,
                                 std::slice::from_ref(item),
-                            );
+                                _functions,
+                                _classes,
+                                _enums,
+                                _impl_methods,
+                            )?;
                             let val = super::lambda_body::eval_lambda_body(
                                 body,
                                 &mut local_env,
@@ -667,7 +671,11 @@ pub(crate) fn call_method_on_value_with_args(
                                 captured,
                                 params,
                                 std::slice::from_ref(item),
-                            );
+                                _functions,
+                                _classes,
+                                _enums,
+                                _impl_methods,
+                            )?;
                             let val = super::lambda_body::eval_lambda_body(
                                 body,
                                 &mut local_env,
@@ -721,7 +729,11 @@ pub(crate) fn call_method_on_value_with_args(
                                 captured,
                                 params,
                                 std::slice::from_ref(item),
-                            );
+                                _functions,
+                                _classes,
+                                _enums,
+                                _impl_methods,
+                            )?;
                             let val = super::lambda_body::eval_lambda_body(
                                 body,
                                 &mut local_env,
@@ -801,7 +813,11 @@ pub(crate) fn call_method_on_value_with_args(
                                 captured,
                                 params,
                                 std::slice::from_ref(item),
-                            );
+                                _functions,
+                                _classes,
+                                _enums,
+                                _impl_methods,
+                            )?;
                             let val = super::lambda_body::eval_lambda_body(
                                 body,
                                 &mut local_env,
@@ -851,7 +867,11 @@ pub(crate) fn call_method_on_value_with_args(
                                 captured,
                                 params,
                                 std::slice::from_ref(item),
-                            );
+                                _functions,
+                                _classes,
+                                _enums,
+                                _impl_methods,
+                            )?;
                             let val = super::lambda_body::eval_lambda_body(
                                 body,
                                 &mut local_env,
@@ -1160,6 +1180,11 @@ pub(crate) fn call_method_on_value_with_args(
         // already-evaluated arguments; anything else falls through to the
         // trait/UFCS/error path below.
         // Bug: seed_nested_call_dict_methods_missing_2026-11-28.
+        Value::Dict(map) if crate::interpreter::is_module_namespace_dict(map) => {
+            if !crate::interpreter::module_dict_contains(map, method) {
+                return Err(crate::interpreter::interpreter_call::missing_module_function(None, map, method));
+            }
+        }
         Value::Dict(map) | Value::FrozenDict(map) => {
             if let Some(result) = crate::interpreter::dict_read_method_on_values(map, method, _args)? {
                 return Ok(result);
@@ -1344,7 +1369,15 @@ pub(crate) fn call_method_on_value_with_args(
                 {
                     let _closure_origin =
                         crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(captured);
-                    let mut local_env = super::lambda_body::bind_lambda_params(captured, params, &[]);
+                    let mut local_env = super::lambda_body::bind_lambda_params(
+                        captured,
+                        params,
+                        &[],
+                        _functions,
+                        _classes,
+                        _enums,
+                        _impl_methods,
+                    )?;
                     return super::lambda_body::eval_lambda_body(
                         body,
                         &mut local_env,

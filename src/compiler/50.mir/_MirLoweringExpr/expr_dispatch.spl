@@ -386,9 +386,9 @@ impl MirLowering:
     # case). A mutable `var` gets a real `LoadGlobal` off the backend's
     # `@g_name` storage; an immutable `val` has no storage at all (see
     # `lower_static`'s `is_mutable` gate) so its read is inlined as an
-    # ordinary `Const`, mirroring the existing OUTPUT_LIMIT hardcoded-name
-    # special case below but general (driven by the registry, not a literal
-    # name match).
+    # ordinary `Const`, driven by the registry and never by the name (a special
+    # case for one name gave a wrong value:
+    # native_name_output_limit_reads_12000_2026-12-30).
 
     me lower_expr(expr: HirExpr) -> LocalId:
         """Lower HIR expression to MIR, return result local.
@@ -863,7 +863,10 @@ impl MirLowering:
                                     field_type = sub_type
                                     generic_field_nested_name = sub_nested
                             if not generic_field_resolved:
-                                val stamped = self.instance_field_stamp(expr_value)
+                                # In the erased body of `fn f<T>` the field is `T` or
+                                # `[T]` still; a stamp that names a type there (`[i64]`)
+                                # is another construct site's.
+                                val stamped: HirType? = if self.generic_instance_field_is_open_v1(generic_owner, base_local, field_idx): None else: self.instance_field_stamp(expr_value)
                                 if stamped != None:
                                     val stamped_t: HirType = stamped
                                     val (st_type, st_nested) = self.instance_field_mir_type(stamped_t)
@@ -891,15 +894,31 @@ impl MirLowering:
                             read_field_type = MirType.i64()
                         else:
                             var instance_is_bare = false
+                            var instance_is_handle = false
+                            var instance_is_scalar_opt = false
                             if val instance_hir = generic_field_hir:
-                                instance_is_bare = self.hir_type_is_bare_type_param(instance_hir)
-                            # A struct value is its pointer in either form.
+                                # An `any` is the tagged word itself.
+                                instance_is_bare = instance_hir.kind == HirTypeKind.Any or self.hir_type_is_bare_type_param(instance_hir)
+                                match instance_hir.kind:
+                                    case HirTypeKind.Optional(inst_o_inner):
+                                        instance_is_handle = true
+                                        match inst_o_inner.kind:
+                                            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
+                                                instance_is_scalar_opt = true
+                                            case _: ()
+                                    case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Tuple(_) | HirTypeKind.Function(_, _, _) | HirTypeKind.Any:
+                                        instance_is_handle = true
+                                    case _: ()
+                            # A struct value (and Option/Array/Dict/Tuple/Function/Any handle)
+                            # is stored as its handle word, never a tagged scalar integer.
                             val instance_scalar = match field_type.kind:
                                 case MirTypeKind.Struct(_) | MirTypeKind.Ptr(_, _) | MirTypeKind.Ref(_, _): false
-                                case _: true
+                                case _: not instance_is_handle
                             if not instance_is_bare and instance_scalar:
                                 read_field_type = MirType.i64()
                                 tagged_field_decode = true
+                            elif instance_is_scalar_opt:
+                                read_field_type = MirType.i64()
                     var field_builder = self.builder
                     val field_result = field_builder.emit_get_field(mir_operand_copy(base_local), field_idx, read_field_type)
                     self.builder = field_builder
@@ -925,8 +944,43 @@ impl MirLowering:
                             val gf_hir_t: HirType = present_gf_hir
                             if bare_param != "" and self.is_class_erased_container_owner_v1(generic_owner):
                                 final_field_result = self.decode_class_erased_raw_value_v1(field_result, gf_hir_t)
-                            elif bare_param != "" and self.hir_type_is_bare_type_param(gf_hir_t):
+                            elif bare_param != "" and (gf_hir_t.kind == HirTypeKind.Any or self.hir_type_is_bare_type_param(gf_hir_t)):
                                 self.mark_runtime_value_local(final_field_result.id)
+                            elif bare_param != "" and not self.is_class_erased_container_owner_v1(generic_owner):
+                                # A bare `T` field instantiated to a scalar Optional (`W<f64?>`,
+                                # `W<i64?>`) can hold either a canonical Option handle (direct
+                                # construct `W(v: opt)`) or a flat tagged RuntimeValue word
+                                # (`mk(opt)` where `scalar_option_word_v1` flattened the arg).
+                                # Normalize to a canonical Option handle at runtime.
+                                # Bug: native_generic_optional_field_from_param_word_2026-12-31
+                                match gf_hir_t.kind:
+                                    case HirTypeKind.Optional(bare_opt_inner):
+                                        match bare_opt_inner.kind:
+                                            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
+                                                final_field_result = self.normalize_flat_rv_optional_handle(final_field_result, gf_hir_t)
+                                            case _: ()
+                                    case _: ()
+                            elif bare_param == "" and not self.is_class_erased_container_owner_v1(generic_owner):
+                                # An `Optional(TypeParam)` field (`top: T?`) on a non-class-erased
+                                # generic struct/class holds `Option<tagged_word>` (matching
+                                # `Some(v)` inside generic code). When read through a concrete
+                                # instance (`St<f64>`, `BoxOpt<i64>`), decode the Option payload
+                                # into the concrete scalar/text Option handle.
+                                # Bug: native_generic_optional_field_from_param_word_2026-12-31
+                                var decl_is_opt_bare_tp = false
+                                if self.struct_field_hir_type.contains(generic_owner):
+                                    val g_fields = self.struct_field_hir_type[generic_owner]
+                                    if field_idx >= 0 and field_idx < g_fields.len():
+                                        match g_fields[field_idx].kind:
+                                            case HirTypeKind.Optional(decl_opt_inner):
+                                                decl_is_opt_bare_tp = self.hir_type_is_bare_type_param(decl_opt_inner)
+                                            case _: ()
+                                if decl_is_opt_bare_tp:
+                                    match gf_hir_t.kind:
+                                        case HirTypeKind.Optional(inst_opt_inner):
+                                            if not self.hir_type_is_bare_type_param(inst_opt_inner) and not self.hir_type_mentions_type_param(inst_opt_inner, self.symbols):
+                                                final_field_result = self.decode_erased_option_handle_for_target_v1(final_field_result, gf_hir_t)
+                                        case _: ()
                             if generic_field_nested_name != "" and final_field_result.id != field_result.id:
                                 self.struct_value_syms[final_field_result.id] = generic_field_nested_name
                             self.remember_local_hir_type(final_field_result.id, gf_hir_t, 0, 0)
@@ -1121,11 +1175,6 @@ impl MirLowering:
                 val bad_named_var = b_bad_named_var.emit_const_int(0)
                 self.builder = b_bad_named_var
                 return bad_named_var
-            if named_var_name == "OUTPUT_LIMIT":
-                var b_named_limit = self.builder
-                val named_limit = b_named_limit.emit_const_int(12000)
-                self.builder = b_named_limit
-                return named_limit
             val named_var_symbol_id = mir_expr_symbol_id_value(named_var_symbol)
             if val typed_lambda2 = self.untyped_lambda_read_v1(expr_value, named_var_symbol_id):
                 return typed_lambda2
@@ -1200,13 +1249,18 @@ impl MirLowering:
             # (bug module_global_fn_pointer_lowered_as_direct_call_2026-08-21).
             if self.is_known_top_level_function(named_var_name, named_var_symbol):
                 val fn_value_name = self.provider_callable_symbol_name(named_var_symbol, named_var_name)
-                val fn_value_type = MirType(kind: MirTypeKind.FuncPtr(MirSignature(
-                    params: [], return_type: MirType.i64(), is_variadic: false
-                )))
+                val declared_fn_type = self.function_value_type_v1(named_var_symbol, fn_value_name)
+                var fn_value_origin = self.provider_callable_call_origin_v1(named_var_symbol)
+                if fn_value_origin == MirCallOrigin.Unknown:
+                    fn_value_origin = MirCallOrigin.Source
+                val fn_value_operand = MirOperand(
+                    kind: MirOperandKind.Const(MirConstValue.Str(fn_value_name), declared_fn_type),
+                    call_origin: fn_value_origin)
                 var b_fn_value = self.builder
-                val fn_value_local = b_fn_value.new_temp(fn_value_type)
-                b_fn_value.emit_const(fn_value_local, MirConstValue.Str(fn_value_name), fn_value_type)
+                val fn_value_local = b_fn_value.emit_cast(fn_value_operand, declared_fn_type)
                 self.builder = b_fn_value
+                if val fn_hir_ty = self.function_value_hir_type_v1(named_var_symbol, expr_value.span):
+                    self.remember_local_hir_type(fn_value_local.id, fn_hir_ty, 0, 0)
                 return fn_value_local
             self.error_fatal("undefined variable " + named_var_name, Some(expr_value.span))
             var b_missing_named_var = self.builder
@@ -1400,31 +1454,25 @@ impl MirLowering:
                 # falling through to the `case _:` catch-all silently
                 # returned nil for any local variable reference.
                 #
-                if name == "OUTPUT_LIMIT":
-                    var b_const = self.builder
-                    val const_tmp = b_const.emit_const_int(12000)
-                    self.builder = b_const
-                    const_tmp
+                val symbol_id = mir_expr_symbol_id_value(symbol)
+                if symbol_id < 0:
+                    self.error_fatal("undefined variable: {name}", Some(expr_value.span))
+                    var b_err3 = self.builder
+                    val err_tmp3 = b_err3.emit_const_int(0)
+                    self.builder = b_err3
+                    err_tmp3
+                elif self.find_local(symbol_id).id >= 0:
+                    self.find_local(symbol_id)
+                elif val global_local2 = self.try_lower_global_read(symbol_id):
+                    global_local2
+                elif val fn_local2 = self.try_lower_function_value(symbol_id, expr_value.span):
+                    fn_local2
                 else:
-                    val symbol_id = mir_expr_symbol_id_value(symbol)
-                    if symbol_id < 0:
-                        self.error_fatal("undefined variable: {name}", Some(expr_value.span))
-                        var b_err3 = self.builder
-                        val err_tmp3 = b_err3.emit_const_int(0)
-                        self.builder = b_err3
-                        err_tmp3
-                    elif self.find_local(symbol_id).id >= 0:
-                        self.find_local(symbol_id)
-                    elif val global_local2 = self.try_lower_global_read(symbol_id):
-                        global_local2
-                    elif val fn_local2 = self.try_lower_function_value(symbol_id, expr_value.span):
-                        fn_local2
-                    else:
-                        self.error_fatal("undefined variable: {name}", Some(expr_value.span))
-                        var b_err2 = self.builder
-                        val err_tmp2 = b_err2.emit_const_int(0)
-                        self.builder = b_err2
-                        err_tmp2
+                    self.error_fatal("undefined variable: {name}", Some(expr_value.span))
+                    var b_err2 = self.builder
+                    val err_tmp2 = b_err2.emit_const_int(0)
+                    self.builder = b_err2
+                    err_tmp2
 
             case Binary(op, left, right):
                 self.lower_binary_expr(expr_value, op, left, right)
@@ -1508,10 +1556,30 @@ impl MirLowering:
                         unary_result = b.emit_ref(MirPlace.local_place(operand_local), MirBorrowKind.Shared, operand_type)
                     elif is_ref_mut:
                         unary_result = b.emit_ref(MirPlace.local_place(operand_local), MirBorrowKind.Mutable, operand_type)
+                    elif is_logical_not:
+                        # Logical `not x` always produces a `bool` (MirType.bool()), never the
+                        # operand's integer/float type, so `"{not n}"` formats `"true"`/`"false"`
+                        # instead of `"1"`/`"0"` and numeric operands compare `== 0` safely across
+                        # LLVM and Cranelift (truth_of_empty_and_absent_values_differs_per_lane_2026-12-31).
+                        match operand_type.kind:
+                            case MirTypeKind.Bool:
+                                unary_result = b.emit_unary(MirUnaryOp.Not, mir_operand_copy(operand_local), MirType.bool())
+                            case MirTypeKind.I8 | MirTypeKind.I16 | MirTypeKind.I32 | MirTypeKind.I64 | MirTypeKind.U8 | MirTypeKind.U16 | MirTypeKind.U32 | MirTypeKind.U64:
+                                val zero_int = b.new_temp(operand_type)
+                                b.emit_const(zero_int, MirConstValue.Int(0), operand_type)
+                                unary_result = b.emit_binop(MirBinOp.Eq, mir_operand_copy(operand_local), mir_operand_copy(zero_int), MirType.bool())
+                            case MirTypeKind.F32 | MirTypeKind.F64:
+                                val zero_flt = b.new_temp(operand_type)
+                                b.emit_const(zero_flt, MirConstValue.Float(0.0), operand_type)
+                                unary_result = b.emit_binop(MirBinOp.Eq, mir_operand_copy(operand_local), mir_operand_copy(zero_flt), MirType.bool())
+                            case _:
+                                unary_result = b.emit_unary(MirUnaryOp.Not, mir_operand_copy(operand_local), MirType.bool())
                     else:
                         val mir_op = self.lower_unaryop(op)
                         unary_result = b.emit_unary(mir_op, mir_operand_copy(operand_local), operand_type)
                     self.builder = b
+                    if is_logical_not:
+                        self.remember_local_hir_type(unary_result.id, HirType(kind: HirTypeKind.Bool, span: expr_value.span), 0, 0)
                     unary_result
 
             case If(cond, then_, else_):

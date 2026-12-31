@@ -915,6 +915,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     // =========================================================================
     RuntimeFuncSpec::new("rt_enum_new", &[I32, I32, I64], &[I64]),
     RuntimeFuncSpec::new("rt_enum_new_none", &[I32, I32, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_enum_new_raw_f64", &[I32, I32, I64], &[I64]),
     RuntimeFuncSpec::new("rt_enum_register_name", &[I32, I32, I64, I64, I64], &[]),
     RuntimeFuncSpec::new("rt_enum_register_raw_f64_payload", &[I32, I32], &[]),
     RuntimeFuncSpec::new("rt_enum_register_renderer", &[I32, I64], &[]),
@@ -924,6 +925,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_enum_id", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_enum_discriminant", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_enum_payload", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_enum_payload_tagged", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_enum_box_free", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_option_release_local", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_enum_release_fresh", &[I64], &[I64]),
@@ -941,6 +943,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_box_flat_f64_option_for_any", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_box_tagged_option_for_any", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_unwrap_or_trap", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_unwrap_or_trap_tagged", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_expect_or_trap", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_unwrap_or_value", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_unwrap_or_else", &[I64, I64], &[I64]),

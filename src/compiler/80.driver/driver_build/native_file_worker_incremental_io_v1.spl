@@ -6,8 +6,9 @@ use std.common.crypto.sha256.{sha256_text}
 use std.common.source_change.contracts_v1.{SourceChangeLimitsV1}
 use std.common.source_change.reconcile_v1.{source_reconcile_v1}
 use std.io_runtime.{file_exists, file_read, file_delete,
-    dir_create_all, dir_list_or_empty, dir_remove_all, getpid, file_size_raw, file_move_cross_device, process_is_running}
-use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+    dir_create_all, dir_list_optional, dir_list_or_empty, dir_remove_all, dir_remove, dir_exists, file_rename, getpid, file_size_raw, file_move_cross_device, process_is_running, time_now_unix_micros, host_os}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_modified_time}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
 use std.io_runtime.{file_copy, file_hash_sha256_or_empty}
 use compiler.driver.cache.incremental_rebuild_plan_v1.{incremental_link_decision_v1}
 use compiler.driver.driver_aot_native_output.{driver_native_source_interface_text}
@@ -181,12 +182,302 @@ fn _publish_object_v1(source: text, dir: text, module_key: text, digest: text) -
 fn _claim_path_v1(dir: text) -> text:
     "{dir}/build.{getpid()}"
 
+fn _ensure_claim_v1(dir: text) -> bool:
+    if dir == "" or not dir_exists(dir):
+        return false
+    _publish_v1(_claim_path_v1(dir), "build\n")
+
+# Default retention window for unclaimed sibling `<producer>/<output>` folders
+# under `<user cache>/v1/projects/<id>/file-worker-incremental/`: 72 hours.
+fn _inc_stale_age_secs_v1() -> i64:
+    259200
+
+# Minimum wall-clock interval between cross-folder sweeps per project root so
+# incremental builds do not re-walk sibling folders on every run: 1 hour.
+fn _inc_sweep_interval_secs_v1() -> i64:
+    3600
+
+fn _inc_now_secs_v1() -> i64:
+    time_now_unix_micros() / 1000000
+
+fn _inc_file_mtime_v1(path: text) -> i64:
+    if path == "":
+        return 0
+    file_modified_time(path)
+
+fn _inc_dir_is_real_no_follow_v1(path: text) -> bool:
+    if path == "":
+        return false
+    dir_is_real_no_follow(path)
+
+fn _inc_is_hex64_v1(name: text) -> bool:
+    if name.byte_len() != 64:
+        return false
+    var idx: i64 = 0
+    while idx < 64:
+        val b = name.byte_at(idx)
+        val is_digit = b >= 48 and b <= 57
+        val is_lower_hex = b >= 97 and b <= 102
+        if not is_digit and not is_lower_hex:
+            return false
+        idx = idx + 1
+    true
+
+fn _inc_last_sep_v1(path: text, allow_backslash: bool) -> i64:
+    var idx = path.byte_len() - 1
+    while idx >= 0:
+        val b = path.byte_at(idx)
+        if b == 47 or (allow_backslash and b == 92):
+            return idx
+        idx = idx - 1
+    -1
+
+# Strict containment parser for `<cache_root>/file-worker-incremental/<producer>/<output>`.
+# Returns (inc_root, producer_name, output_name) only when both leaf segments are
+# lowercase 64-hex digests directly beneath a directory named `file-worker-incremental`.
+fn _inc_parse_layout_v1(dir: text) -> (text, text, text):
+    if dir == "":
+        return ("", "", "")
+    val allow_bs = host_os() == "windows"
+    var clean = dir
+    while clean.byte_len() > 1:
+        val last_b = clean.byte_at(clean.byte_len() - 1)
+        if last_b == 47 or (allow_bs and last_b == 92):
+            clean = clean.substring(0, clean.byte_len() - 1)
+        else:
+            break
+    val sep_out = _inc_last_sep_v1(clean, allow_bs)
+    if sep_out <= 0:
+        return ("", "", "")
+    val output_name = clean.substring(sep_out + 1)
+    if not _inc_is_hex64_v1(output_name):
+        return ("", "", "")
+    val producer_dir = clean.substring(0, sep_out)
+    val sep_prod = _inc_last_sep_v1(producer_dir, allow_bs)
+    if sep_prod <= 0:
+        return ("", "", "")
+    val producer_name = producer_dir.substring(sep_prod + 1)
+    if not _inc_is_hex64_v1(producer_name):
+        return ("", "", "")
+    val inc_root = producer_dir.substring(0, sep_prod)
+    val sep_root = _inc_last_sep_v1(inc_root, allow_bs)
+    val inc_root_name = if sep_root >= 0: inc_root.substring(sep_root + 1) else: inc_root
+    if inc_root_name != "file-worker-incremental":
+        return ("", "", "")
+    for seg in inc_root.replace("\\", "/").split("/"):
+        if seg == "..":
+            return ("", "", "")
+    (inc_root, producer_name, output_name)
+
+fn _inc_parse_positive_pid_v1(raw: text) -> i64:
+    if raw == "":
+        return 0
+    var idx: i64 = 0
+    val n = raw.byte_len()
+    while idx < n:
+        val b = raw.byte_at(idx)
+        if b < 48 or b > 57:
+            return 0
+        idx = idx + 1
+    val parsed = raw.to_int() ?? 0
+    if parsed > 0: parsed else: 0
+
+fn _inc_entry_has_live_pid_v1(name: text) -> bool:
+    if name.starts_with("build."):
+        val rest = name.substring(6)
+        val pid = _inc_parse_positive_pid_v1(rest)
+        if pid > 0 and process_is_running(pid):
+            return true
+        val tmp_at = rest.index_of(".tmp")
+        if tmp_at > 0:
+            val tmp_pid = _inc_parse_positive_pid_v1(rest.substring(0, tmp_at))
+            if tmp_pid > 0 and process_is_running(tmp_pid):
+                return true
+        return false
+    if name.starts_with("pending."):
+        val parts = name.split(".")
+        if parts.len() >= 3:
+            val pid = _inc_parse_positive_pid_v1(parts[1])
+            if pid > 0 and process_is_running(pid):
+                return true
+        return false
+    if name.starts_with("reuse."):
+        val rest = name.substring(6)
+        val pid = _inc_parse_positive_pid_v1(rest)
+        if pid > 0 and process_is_running(pid):
+            return true
+        val tmp_at = rest.index_of(".tmp")
+        if tmp_at > 0:
+            val tmp_pid = _inc_parse_positive_pid_v1(rest.substring(0, tmp_at))
+            if tmp_pid > 0 and process_is_running(tmp_pid):
+                return true
+        return false
+    false
+
+# Pure staleness predicate for one `<producer>/<output>` cache folder.
+# Fail-closed on live claims, unreadable timestamps, invalid TTLs, and clock skew.
+fn _inc_dir_is_stale_v1(newest_mtime: i64, now_secs: i64, max_age_secs: i64, has_live_claim: bool) -> bool:
+    if has_live_claim:
+        return false
+    if newest_mtime <= 0 or now_secs <= 0 or max_age_secs < 0:
+        return false
+    if now_secs < newest_mtime:
+        return false
+    now_secs - newest_mtime >= max_age_secs
+
+# Returns (has_live_claim, newest_mtime_secs) for one `<producer>/<output>` dir.
+# Checks the folder itself and every direct child (manifest, output, obj/, build.<pid>,
+# pending.*, reuse.*) without walking every `.o` file inside `obj/`.
+fn _inc_inspect_output_dir_v1(o_dir: text) -> (bool, i64):
+    var newest = _inc_file_mtime_v1(o_dir)
+    if newest <= 0:
+        return (false, 0)
+    # A folder that cannot be listed may hold a claim: treat it as in use.
+    val listed = dir_list_optional(o_dir)
+    if listed.is_none():
+        return (true, newest)
+    for name in listed.unwrap():
+        if name == "" or name == "." or name == "..":
+            continue
+        if _inc_entry_has_live_pid_v1(name):
+            return (true, newest)
+        val child_mtime = _inc_file_mtime_v1("{o_dir}/{name}")
+        if child_mtime > newest:
+            newest = child_mtime
+    (false, newest)
+
+# Puts a renamed folder back. A build that was using it may have made `o_dir`
+# anew: then every file that is missing there goes back, the claims first. A
+# file that is there stays: objects are named by content, and a record is
+# checked against the objects by its reader; an older record that goes back can
+# only cost a cache miss. True when nothing was left behind.
+fn _inc_give_back_v1(moved: text, o_dir: text) -> bool:
+    # Another sweep may have removed the empty producer folder.
+    val parts = o_dir.split("/")
+    val _parent = dir_create_all(parts[0:parts.len() - 1].join("/"))
+    if file_rename(moved, o_dir):
+        return true
+    var all_back = true
+    for folder in ["", "/obj", "/aop_matches"]:
+        # The subfolder went back as a whole, is not there, or is a link.
+        if not dir_is_real_no_follow(moved + folder):
+            continue
+        val names = dir_list_optional(moved + folder)
+        if names.is_none():
+            all_back = false
+            continue
+        for name in names.unwrap():
+            val target = "{o_dir}{folder}/{name}"
+            if not file_exists(target) and not dir_exists(target) and
+                    not file_rename("{moved}{folder}/{name}", target):
+                all_back = false
+    all_back
+
+# Renames the folder before deleting it, so that a build finds all of it or
+# nothing, and reads the claims again after that. What cannot go back to a
+# claimed folder stays under `moved` until this process has ended.
+fn _inc_remove_output_dir_v1(o_dir: text, moved: text) -> bool:
+    if not file_rename(o_dir, moved):
+        return false
+    # A link put there since the last check: only the link was renamed.
+    if not dir_is_real_no_follow(moved):
+        val _back = file_rename(moved, o_dir)
+        return false
+    if _inc_inspect_output_dir_v1(moved).0:
+        if _inc_give_back_v1(moved, o_dir):
+            val _rest = dir_remove_all(moved)
+        return false
+    dir_remove_all(moved) or not dir_exists(moved)
+
+# Sweep unclaimed sibling `<producer>/<output>` folders under `file-worker-incremental/`
+# that have not been touched for `max_age_secs`, then prune now-empty `<producer>`
+# parent directories with non-recursive `dir_remove(..., false)`. Never touches
+# `own_dir`, symlinked directories, non-64-hex entries, or folders with live claims.
+fn _sweep_stale_inc_dirs_at_v1(own_dir: text, now_secs: i64, max_age_secs: i64,
+        min_interval_secs: i64) -> i64:
+    val layout = _inc_parse_layout_v1(own_dir)
+    val inc_root = layout.0
+    val own_producer = layout.1
+    val own_output = layout.2
+    if inc_root == "" or now_secs <= 0 or max_age_secs < 0:
+        return 0
+    if not _inc_dir_is_real_no_follow_v1(inc_root):
+        return 0
+    if min_interval_secs > 0:
+        val stamp_path = "{inc_root}/.last-sweep"
+        val last_sweep = _inc_file_mtime_v1(stamp_path)
+        if last_sweep > 0 and now_secs >= last_sweep and now_secs - last_sweep < min_interval_secs:
+            return 0
+        val _stamped = _publish_v1(stamp_path, "{now_secs}\n")
+    var removed: i64 = 0
+    for p_entry in dir_list_or_empty(inc_root) ?? []:
+        if p_entry.starts_with(".evict."):
+            # Left by a sweep that was killed.
+            if dir_is_real_no_follow("{inc_root}/{p_entry}") and
+                    not process_is_running(_inc_parse_positive_pid_v1(p_entry.split(".")[2])):
+                val _left = dir_remove_all("{inc_root}/{p_entry}")
+            continue
+        if not _inc_is_hex64_v1(p_entry):
+            continue
+        val p_dir = "{inc_root}/{p_entry}"
+        if not _inc_dir_is_real_no_follow_v1(p_dir):
+            continue
+        var saw_kept_child = false
+        var removed_in_p: i64 = 0
+        for o_entry in dir_list_or_empty(p_dir) ?? []:
+            if o_entry == "" or o_entry == "." or o_entry == "..":
+                continue
+            if not _inc_is_hex64_v1(o_entry):
+                saw_kept_child = true
+                continue
+            if p_entry == own_producer and o_entry == own_output:
+                saw_kept_child = true
+                continue
+            val o_dir = "{p_dir}/{o_entry}"
+            if not _inc_dir_is_real_no_follow_v1(o_dir):
+                saw_kept_child = true
+                continue
+            val inspected = _inc_inspect_output_dir_v1(o_dir)
+            if not _inc_dir_is_stale_v1(inspected.1, now_secs, max_age_secs, inspected.0):
+                saw_kept_child = true
+                continue
+            # Re-verify immediately before removal to close the inspection window
+            # if a concurrent build just wrote its `build.<pid>` claim into `o_dir`.
+            if not _inc_dir_is_real_no_follow_v1(o_dir):
+                saw_kept_child = true
+                continue
+            val recheck = _inc_inspect_output_dir_v1(o_dir)
+            if not _inc_dir_is_stale_v1(recheck.1, now_secs, max_age_secs, recheck.0):
+                saw_kept_child = true
+                continue
+            if _inc_remove_output_dir_v1(o_dir, "{inc_root}/.evict.{getpid()}.{o_entry}"):
+                removed = removed + 1
+                removed_in_p = removed_in_p + 1
+            else:
+                saw_kept_child = true
+        if not saw_kept_child and p_entry != own_producer:
+            val can_prune_parent = removed_in_p > 0 or
+                _inc_dir_is_stale_v1(_inc_file_mtime_v1(p_dir), now_secs, max_age_secs, false)
+            if can_prune_parent and (dir_list_or_empty(p_dir) ?? []).len() == 0:
+                val _pruned_parent = dir_remove(p_dir, false)
+    removed
+
+# Claim-before-read and claim-before-sweep entry point: writes `build.<pid>` into
+# `dir` before sweeping stale sibling folders or reading any manifest/object.
+fn _inc_claim_and_sweep_at_v1(dir: text, now_secs: i64, max_age_secs: i64,
+        min_interval_secs: i64) -> (bool, i64):
+    if dir == "" or not dir_create_all(dir) or not _publish_v1(_claim_path_v1(dir), "build\n"):
+        return (false, 0)
+    val swept = _sweep_stale_inc_dirs_at_v1(dir, now_secs, max_age_secs, min_interval_secs)
+    (true, swept)
+
 fn _sweep_objects_v1(dir: text, own_pending: text, records: [[FileWorkerIncRowV1]]):
     if _other_pending_v1(dir, own_pending).len() > 0: return
     for name in dir_list_or_empty(dir) ?? []:
         if name.starts_with("build.") and "{dir}/{name}" != _claim_path_v1(dir):
-            if process_is_running(name.substring(6).to_int() ?? 0): return
-            val _ended = file_delete("{dir}/{name}")
+            if _inc_entry_has_live_pid_v1(name): return
+            if not name.contains(".tmp"):
+                val _ended = file_delete("{dir}/{name}")
     var kept: Dict<text, bool> = {}
     for rows in records:
         for r in rows:
@@ -229,9 +520,11 @@ fn _link_ledger_text_v1(producer: text, scope_digest: text, inventory_digest: te
 @allow(primitive_api)
 pub fn file_worker_inc_seed_link_ledger_v1(dir: text, producer: text, scope_digest: text,
         inventory_digest: text, reuse_path: text, mir_queue: text, hir_queue: text) -> bool:
+    if dir == "" or producer == "" or reuse_path == "" or mir_queue == "" or hir_queue == "":
+        return false
+    val _claimed = _ensure_claim_v1(dir)
     val record_path = file_worker_inc_link_ledger_path_v1(dir)
-    if dir == "" or producer == "" or reuse_path == "" or mir_queue == "" or hir_queue == "" or
-            not file_exists(record_path):
+    if not file_exists(record_path):
         return false
     val content = file_read(record_path)
     val lines = content.split("\n")
@@ -280,8 +573,11 @@ pub fn file_worker_inc_prepare_with_snapshot_v1(dir: text, producer: text, selec
     var counters = FileWorkerIncReadCountersV1()
     if dir == "" or selected_scope_digest == "" or selected_inventory_digest == "":
         return FileWorkerIncPrepareResultV1(reuse_path: "", reused: 0, counters: counters)
-    # Before the first read. Without a claim another build may delete what is read here.
-    if not dir_create_all(dir) or not _publish_v1(_claim_path_v1(dir), "build\n"):
+    # Before the first read and before sweeping sibling folders. Without a
+    # claim another build may delete this folder while we read it.
+    val claimed = _inc_claim_and_sweep_at_v1(dir, _inc_now_secs_v1(),
+        _inc_stale_age_secs_v1(), _inc_sweep_interval_secs_v1())
+    if not claimed.0:
         return FileWorkerIncPrepareResultV1(reuse_path: "", reused: 0, counters: counters)
     val committed = _record_of_v1(_manifest_path_v1(dir), producer, selected_scope_digest, selected_inventory_digest)
     var previous_text = committed.0
@@ -447,6 +743,7 @@ pub fn file_worker_inc_record_cache_hit_receipts_v1(
         reused_paths: [text]) -> [FileWorkerUnitReuseReceiptV1]:
     if dir == "" or producer == "":
         return []
+    val _claimed = _ensure_claim_v1(dir)
     val manifest_p = _manifest_path_v1(dir)
     if not file_exists(manifest_p):
         return []
@@ -474,6 +771,8 @@ pub fn file_worker_inc_finish_with_snapshot_v1(dir: text, producer: text, mir_qu
     var counters = FileWorkerIncReadCountersV1()
     val fallback = FileWorkerIncFinishV1(rebuilt: 0, reused: reused, relink: true)
     if dir == "" or selected_inventory_digest == "" or not dir_create_all("{dir}/obj"):
+        return FileWorkerIncFinishWithCountersV1(finish: fallback, counters: counters)
+    if not _publish_v1(_claim_path_v1(dir), "build\n"):
         return FileWorkerIncFinishWithCountersV1(finish: fallback, counters: counters)
     val pending_path = _pending_path_v1(dir, selected_inventory_digest)
     if file_exists(pending_path) and not file_delete(pending_path):
@@ -671,6 +970,7 @@ pub fn file_worker_inc_commit_v1(dir: text, producer: text, output: text, relink
         inventory_digest: text, link_identity: text) -> bool:
     if dir == "" or inventory_digest == "":
         return false
+    val _claimed = _ensure_claim_v1(dir)
     val pending = _pending_path_v1(dir, inventory_digest)
     if not file_exists(pending): return false
     if file_size_raw(pending) > FILE_WORKER_INC_MANIFEST_MAX_BYTES_V2: return false
@@ -712,6 +1012,7 @@ pub struct FileWorkerIncUnifiedPrepareV1:
 pub fn file_worker_inc_fast_restore_with_digest_v1(dir: text, output: text, out_digest: text) -> bool:
     if dir == "" or output == "" or out_digest == "":
         return false
+    val _claimed = _ensure_claim_v1(dir)
     val cached_out = "{dir}/output"
     if not file_exists(cached_out):
         return false
@@ -737,6 +1038,7 @@ pub fn file_worker_inc_fast_restore_with_digest_v1(dir: text, output: text, out_
 pub fn file_worker_inc_fast_restore_output_v1(dir: text, producer: text, output: text) -> bool:
     if dir == "" or producer == "" or output == "":
         return false
+    val _claimed = _ensure_claim_v1(dir)
     val manifest_p = _manifest_path_v1(dir)
     if not file_exists(manifest_p):
         return false

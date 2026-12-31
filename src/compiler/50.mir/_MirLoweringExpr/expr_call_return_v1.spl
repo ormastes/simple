@@ -79,6 +79,7 @@ use compiler.mir.array_move.text_accum_release_v1.{text_read_handle_v1}
 use compiler.frontend.resource_registry.{resource_is_declared, resource_method_symbol}
 use std.common.crypto.sha256.{sha256_text}
 use compiler.mir.mir_target_hir_symbol_writes.{mir_symbol_write_record}
+use compiler.mir._MirLowering.transient_owner_sffi.{promote_and_release_transient_owner_root}
 use compiler.mir._MirLoweringExpr.expr_dispatch.*
 use compiler.mir._MirLoweringExpr.expr_field_provenance_v1.*
 use compiler.mir._MirLoweringExpr.expr_optional_coalesce_v1.*
@@ -101,6 +102,23 @@ var _mir_last_call_symbol_id_v1: i64 = -1
 # field layout.
 var _mir_value_call_keys_v1: [text] = []
 var _mir_value_call_places_v1: [text] = []
+var _mir_value_call_lists_promoted_v1: bool = false
+
+pub fn mir_value_call_lists_discard_unpromoted_v1() -> ():
+    # Called only after an aborted transient scope has ended: if lazy module
+    # init allocated the list headers inside the doomed scope before their
+    # first promotion, replace them on the persistent heap; otherwise drain in place.
+    if not _mir_value_call_lists_promoted_v1:
+        _mir_value_call_keys_v1 = []
+        _mir_value_call_places_v1 = []
+        _mir_value_call_lists_promoted_v1 = true
+    else:
+        while _mir_value_call_keys_v1.len() > 0:
+            val _ = _mir_value_call_keys_v1.pop()
+        while _mir_value_call_places_v1.len() > 0:
+            val _ = _mir_value_call_places_v1.pop()
+    _mir_last_call_result_local_v1 = -1
+    _mir_last_call_symbol_id_v1 = -1
 
 fn _mir_value_call_key_v1(expr: HirExpr) -> text:
     match expr.kind:
@@ -230,6 +248,44 @@ impl MirLowering:
         while _mir_value_call_places_v1.len() > target:
             val _ = _mir_value_call_places_v1.pop()
 
+    me unit_value_reset_v1():
+        """Drain any residual per-function unit-value tracking entries in place
+        so transient text elements never survive across a function or scope end."""
+        self.unit_value_done_v1(0)
+        _mir_last_call_result_local_v1 = -1
+        _mir_last_call_symbol_id_v1 = -1
+
+    me unit_value_promote_v1() -> bool:
+        """Drain per-function entries and promote the unit-value tracking list
+        headers once across a paused transient scope so lazy module init inside
+        an active scope can never leave a freed header in the module globals."""
+        self.unit_value_reset_v1()
+        if _mir_value_call_lists_promoted_v1:
+            return true
+        var ok = promote_and_release_transient_owner_root(_mir_value_call_keys_v1)
+        ok = promote_and_release_transient_owner_root(_mir_value_call_places_v1) and ok
+        if ok:
+            _mir_value_call_lists_promoted_v1 = true
+        ok
+
+    me unit_value_expect_assign_v1(target: HirExpr, value: HirExpr) -> i64:
+        """An assignment needs a value unless the target discards it (`_`) or holds Unit."""
+        if _mir_value_call_key_v1(value) == "":
+            return _mir_value_call_keys_v1.len()
+        match target.kind:
+            case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                if val sym_info = self.symbols.get_symbol_raw(sym.id):
+                    if sym_info.name.starts_with("_"):
+                        return _mir_value_call_keys_v1.len()
+                    if val sym_ty = sym_info.type_:
+                        match sym_ty.kind:
+                            case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
+                            case _:
+                                if hir_type_can_hold_unit_v1(sym_ty):
+                                    return _mir_value_call_keys_v1.len()
+            case _: ()
+        self.unit_value_expect_v1(value, "an assignment")
+
     me unit_value_expect_parts_v1(expr: HirExpr) -> i64:
         """The arguments and elements of `expr` need a value."""
         val open = _mir_value_call_keys_v1.len()
@@ -243,6 +299,21 @@ impl MirLowering:
                 for field in fields: val _ = self.unit_value_expect_v1(field.1, "an argument")
             case HirExprKind.ArrayLit(elements, _):
                 for element in elements: val _ = self.unit_value_expect_v1(element, "a list element")
+            case HirExprKind.Binary(op, left, right):
+                val is_eq = match op:
+                    case HirBinOp.Eq | HirBinOp.NotEq: true
+                    case _: false
+                val left_is_unit = match left.kind:
+                    case HirExprKind.UnitLit: true
+                    case _: false
+                val right_is_unit = match right.kind:
+                    case HirExprKind.UnitLit: true
+                    case _: false
+                if not (is_eq and (left_is_unit or right_is_unit)):
+                    val _ = self.unit_value_expect_v1(left, "an operand")
+                    val _ = self.unit_value_expect_v1(right, "an operand")
+            case HirExprKind.Unary(_, operand):
+                val _ = self.unit_value_expect_v1(operand, "an operand")
             case _: ()
         open
 
@@ -326,7 +397,10 @@ impl MirLowering:
             case _: ""
         # `panic` and `exit` do not return, so their value is never read.
         if name == "" or name == "panic" or name == "exit": return
-        val gave_nothing = if val got = self.local_mir_type_of(result): got.kind == MirTypeKind.Unit else: false
+        var gave_nothing = if val got = self.local_mir_type_of(result): got.kind == MirTypeKind.Unit else: false
+        if not gave_nothing:
+            if val got_hir = self.find_local_hir_type(result.id):
+                gave_nothing = got_hir.kind == HirTypeKind.Unit
         if not gave_nothing and not (is_method and (self.method_call_gave_nothing_v1(result) or self.emitted_method_gives_nothing_v1(name))): return
         self.advisory("W-UNIT-VALUE-USED", "{place} uses the value of `{name}`, but `{name}` returns nothing; write its return type (`fn {name}(..) -> T`) or do not use the value", Some(expr.span))
 
@@ -665,6 +739,40 @@ impl MirLowering:
         if unit_boxed.id != value.id:
             return unit_boxed
         self.box_runtime_value(value)
+
+    fn param_word_field_type_v1() -> MirType:
+        """Recorded for a bare `T` field that took a word whose own type is not
+        known here (a `T` value inside a generic body, an undecoded generic
+        result). Its `i64` slot type says nothing about the instance: a read
+        that took it for the type decoded an f64, bool, text or list as an
+        integer. Bug: native_generic_struct_built_from_param_word_2026-12-31"""
+        MirType(kind: MirTypeKind.Opaque("__param_word__"))
+
+    fn is_param_word_field_type_v1(field_type: MirType) -> bool:
+        match field_type.kind:
+            case MirTypeKind.Opaque(name): name == "__param_word__"
+            case _: false
+
+    fn spread_type_arg_v1(has_base: bool, base: LocalId, position: i64) -> HirType?:
+        """Type argument `position` of the base of a struct update (`Two(..t, b: 2)`)."""
+        if not has_base:
+            return None
+        if val base_hir = self.find_local_hir_type(base.id):
+            match base_hir.kind:
+                case HirTypeKind.Named(_, args):
+                    if position < args.len():
+                        return Some(args[position])
+                case _: ()
+        None
+
+    me spread_instance_field_type_v1(owner: text, base: LocalId, field_index: i64, slot_type: MirType, slot_name: text) -> (MirType, text):
+        """Instance type and struct name of a field copied from the base of a
+        struct update: a bare `T` field copies the word, so both are the base's
+        own. Without the name `m.b.a` read the inner field undecoded."""
+        if self.is_class_erased_container_owner_v1(owner) or self.generic_field_param_name(owner, field_index) == "":
+            return (slot_type, slot_name)
+        val (known, known_type, known_name) = self.generic_instance_field_type(owner, base, field_index)
+        if known: (known_type, known_name) else: (self.param_word_field_type_v1(), slot_name)
 
     me tag_any_field_value_v1(value: LocalId) -> LocalId:
         """The word a field declared `any` holds: a number, a bool, a text or a
@@ -1262,7 +1370,7 @@ impl MirLowering:
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
         ), call_origin: MirCallOrigin.Runtime)
         val ctor_op = MirOperand(kind: MirOperandKind.Const(
-            MirConstValue.Str("rt_enum_new"),
+            MirConstValue.Str(if is_float: "rt_enum_new_raw_f64" else: "rt_enum_new"),
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType(kind: MirTypeKind.I32), MirType(kind: MirTypeKind.I32), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
         ), call_origin: MirCallOrigin.Runtime)
         var b = self.builder
@@ -1325,9 +1433,29 @@ impl MirLowering:
             # Generic classes with bare `T` fields use the tagged-word ABI
             # (matching generic structs), so any `T` inside `T?`,
             # `Result<T, E>`, `Poll<T>`, etc. is a tagged RuntimeValue word
-            # that the concrete caller must decode.
+            # that the concrete caller must decode. Likewise a non-class-erased
+            # generic class/struct returning `T?` (e.g. `Stack<T>.peek() -> T?`
+            # over `top: T?` and `items: [T]`) stores tagged RuntimeValue
+            # payloads in `top: T?` and decodes once here.
+            # Bug: native_generic_optional_field_from_param_word_2026-12-31
+            var non_erased_opt_owner = false
             if not self.method_owner_has_bare_type_param_field_v1(method_id):
-                return local
+                match raw_return.kind:
+                    case HirTypeKind.Optional(opt_ret_inner):
+                        if self.hir_type_is_bare_type_param(opt_ret_inner) and not self.is_class_erased_container_fn_v1(true, method_id):
+                            var recv_class_erased = false
+                            if val rt_opt = receiver_type:
+                                match rt_opt.kind:
+                                    case HirTypeKind.Named(recv_sym, _):
+                                        val (rq, rn) = self.owner_names_for_symbol_v1(recv_sym)
+                                        if (rq != "" and self.is_class_erased_container_owner_v1(rq)) or (rn != "" and self.is_class_erased_container_owner_v1(rn)):
+                                            recv_class_erased = true
+                                    case _: ()
+                            if not recv_class_erased:
+                                non_erased_opt_owner = true
+                    case _: ()
+                if not non_erased_opt_owner:
+                    return local
         match raw_return.kind:
             case HirTypeKind.Optional(raw_inner):
                 if self.hir_type_is_bare_type_param(raw_inner):
@@ -1541,7 +1669,13 @@ impl MirLowering:
             case _: ()
         self.remember_local_hir_type(result.id, concrete_ret, 0, 0)
         match sem_ret.kind:
-            case HirTypeKind.Optional(_):
+            case HirTypeKind.Optional(sem_opt_inner):
+                if self.hir_type_is_bare_type_param(sem_opt_inner) and not self.is_class_erased_container_owner_v1(owner_qual) and not self.is_class_erased_container_owner_v1(owner_name):
+                    val decoded_fb = self.decode_erased_tagged_opt_result_v1(result, concrete_ret)
+                    self.remember_local_hir_type(decoded_fb.id, concrete_ret, 0, 0)
+                    self.option_value_locals[decoded_fb.id] = true
+                    self.native_trait_concrete_option_locals[decoded_fb.id] = true
+                    return decoded_fb
                 self.option_value_locals[result.id] = true
                 self.native_trait_concrete_option_locals[result.id] = true
                 return result

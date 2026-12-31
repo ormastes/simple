@@ -93,15 +93,23 @@ fn flat_span_new(start: i64, end_pos: i64, line: i64, col: i64) -> i64:
     idx
 
 fn span_start(span_id: i64) -> i64:
+    if span_id < 0 or span_id >= span_pool_start.len():
+        return 0
     span_pool_start[span_id]
 
 fn span_end(span_id: i64) -> i64:
+    if span_id < 0 or span_id >= span_pool_end.len():
+        return 0
     span_pool_end[span_id]
 
 fn span_line(span_id: i64) -> i64:
+    if span_id < 0 or span_id >= span_pool_line.len():
+        return 0
     span_pool_line[span_id]
 
 pub fn span_col(span_id: i64) -> i64:
+    if span_id < 0 or span_id >= span_pool_col.len():
+        return 0
     span_pool_col[span_id]
 
 fn span_is_valid(span_id: i64) -> bool:
@@ -555,6 +563,8 @@ fn is_union_base_or_above(tag: i64) -> bool:
 pub fn type_tag_name(tag: i64) -> text:
     if tag >= TYPE_NAMED_BASE:
         val nid = tag - TYPE_NAMED_BASE
+        if nid >= named_type_names.len():
+            return "#oob_named_" + int_to_str(nid)
         val nm = named_type_name(nid)
         if nm != "":
             return nm
@@ -595,7 +605,7 @@ pub fn type_tag_name(tag: i64) -> text:
         return "dict"
     if tag == TYPE_STRUCT:
         return "struct"
-    if tag == TYPE_FN or is_function_tag(tag):
+    if tag == TYPE_FN:
         return "fn"
     if tag == TYPE_ANY:
         return "any"
@@ -627,30 +637,91 @@ pub fn type_tag_name(tag: i64) -> text:
         return "Intersection"
     if tag == TYPE_REFINEMENT:
         return "Refinement"
-    # Encoded union/intersection/refinement ranges
+    # Encoded wrapper ranges: return "unknown" when out of registry bounds so
+    # flat-pool validation can refuse dangling wrapper tags without new APIs.
+    if is_option_generic_tag(tag):
+        val oid = option_generic_tag_to_id(tag)
+        if oid >= option_generic_inner_tags.len():
+            return "unknown"
+        return "Option<" + type_tag_name(option_generic_inner_tags[oid]) + ">"
     if is_union_tag(tag):
         val uid = union_tag_to_id(tag)
+        if uid >= union_type_members.len():
+            return "unknown"
         val members = union_type_get_members(uid)
         var parts: [text] = []
         for m in members:
             parts.push(type_tag_name(m))
-        return parts.join(" | ")
+        val joined = parts.join(" | ")
+        return if joined != "": joined else: "Union"
     if is_intersection_tag(tag):
         val iid = intersection_tag_to_id(tag)
+        if iid >= intersection_type_members.len():
+            return "unknown"
         return "Intersection_" + int_to_str(iid)
     if is_refinement_tag(tag):
         val rid = refinement_tag_to_id(tag)
+        if rid >= refinement_base_types.len():
+            return "unknown"
         return "Refinement_" + int_to_str(rid)
     if is_dict_tag(tag):
         val did = dict_tag_to_id(tag)
+        if did >= dict_type_keys.len():
+            return "unknown"
         val key_name = type_tag_name(dict_type_get_key(did))
         val value_name = type_tag_name(dict_type_get_value(did))
         return "Dict<" + key_name + "," + value_name + ">"
     if is_result_tag(tag):
         val rid = result_tag_to_id(tag)
+        if rid >= result_type_ok.len():
+            return "unknown"
         return "Result<" + type_tag_name(result_type_get_ok(rid)) + "," + type_tag_name(result_type_get_err(rid)) + ">"
+    if is_tuple_type_tag(tag):
+        val tid = tuple_type_tag_to_id(tag)
+        if tid >= tuple_type_elem_tags.len():
+            return "unknown"
+        return "tuple"
+    if is_array_generic_tag(tag):
+        val aid = array_generic_tag_to_id(tag)
+        if aid >= array_generic_elem_tags.len():
+            return "unknown"
+        if aid < array_generic_sizes.len() and array_generic_sizes[aid] >= 0:
+            return "[" + type_tag_name(array_generic_elem_tags[aid]) + "; " + int_to_str(array_generic_sizes[aid]) + "]"
+        return "[" + type_tag_name(array_generic_elem_tags[aid]) + "]"
+    if is_isolated_tag(tag):
+        val iid = isolated_tag_to_id(tag)
+        if iid >= isolated_inner_tags.len():
+            return "unknown"
+        return "iso " + type_tag_name(isolated_inner_tags[iid])
+    if is_exclusive_tag(tag):
+        val eid = exclusive_tag_to_id(tag)
+        if eid >= exclusive_inner_tags.len():
+            return "unknown"
+        return "mut " + type_tag_name(exclusive_inner_tags[eid])
+    if is_reference_tag(tag):
+        val rid = reference_tag_to_id(tag)
+        if rid >= reference_inner_tags.len():
+            return "unknown"
+        return "&" + type_tag_name(reference_inner_tags[rid])
+    if is_pointer_tag(tag):
+        val pid = pointer_tag_to_id(tag)
+        if pid >= pointer_inner_tags.len():
+            return "unknown"
+        return "*" + type_tag_name(pointer_inner_tags[pid])
+    if is_atomic_tag(tag):
+        val aid = atomic_tag_to_id(tag)
+        if aid >= atomic_inner_tags.len():
+            return "unknown"
+        return "@" + type_tag_name(atomic_inner_tags[aid])
+    if is_weak_tag(tag):
+        val wid = weak_tag_to_id(tag)
+        if wid >= weak_inner_tags.len():
+            return "unknown"
+        return "-" + type_tag_name(weak_inner_tags[wid])
     if is_function_tag(tag):
-        return "fn"
+        if function_type_known(function_tag_to_id(tag)):
+            return "fn"
+        return "unknown"
     "unknown"
 
 pub fn type_tag_to_c(tag: i64) -> text:
@@ -850,13 +921,25 @@ pub fn named_type_find(name: text) -> i64:
     first
 
 pub fn named_type_name(type_id: i64) -> text:
+    if type_id < 0 or type_id >= named_type_names.len():
+        return ""
     named_type_names[type_id]
 
 pub fn named_type_fields(type_id: i64) -> [text]:
-    named_type_field_names[named_type_layout_owners[type_id]]
+    if type_id < 0 or type_id >= named_type_layout_owners.len():
+        return []
+    val owner = named_type_layout_owners[type_id]
+    if owner < 0 or owner >= named_type_field_names.len():
+        return []
+    named_type_field_names[owner]
 
 fn named_type_field_type_tags(type_id: i64) -> [i64]:
-    named_type_field_types[named_type_layout_owners[type_id]]
+    if type_id < 0 or type_id >= named_type_layout_owners.len():
+        return []
+    val owner = named_type_layout_owners[type_id]
+    if owner < 0 or owner >= named_type_field_types.len():
+        return []
+    named_type_field_types[owner]
 
 fn primitive_bit_width_from_name(type_name: text) -> i64:
     if type_name == "bool":
@@ -1568,6 +1651,7 @@ fn result_type_get_err(result_id: i64) -> i64:
 # array-class-param-sigsegv) -- see TYPE_ARRAY_GENERIC_BASE.
 
 var array_generic_elem_tags: [i64] = []
+var array_generic_sizes: [i64] = []
 
 # ===== Option Inner-Type Specialization Registry =====
 # Tracks Option<T> inner types with no dedicated flat tag (bug:
@@ -1594,21 +1678,31 @@ fn option_generic_type_get_inner(option_id: i64) -> i64:
     TYPE_ANY
 
 fn array_generic_type_register(elem_tag: i64) -> i64:
+    array_generic_type_register_sized(elem_tag, -1)
+
+fn array_generic_type_register_sized(elem_tag: i64, size: i64) -> i64:
     var existing = 0
     while existing < array_generic_elem_tags.len():
-        if array_generic_elem_tags[existing] == elem_tag:
+        val existing_size = if existing < array_generic_sizes.len(): array_generic_sizes[existing] else: -1
+        if array_generic_elem_tags[existing] == elem_tag and existing_size == size:
             return TYPE_ARRAY_GENERIC_BASE + existing
         existing = existing + 1
     val idx = array_generic_elem_tags.len()
     if idx >= TYPE_ARRAY_GENERIC_LIMIT - TYPE_ARRAY_GENERIC_BASE:
         return -1
     array_generic_elem_tags.push(elem_tag)
+    array_generic_sizes.push(size)
     TYPE_ARRAY_GENERIC_BASE + idx
 
 fn array_generic_type_get_elem(arr_id: i64) -> i64:
     if arr_id >= 0 and arr_id < array_generic_elem_tags.len():
         return array_generic_elem_tags[arr_id]
     TYPE_ANY
+
+fn array_generic_type_get_size(arr_id: i64) -> i64:
+    if arr_id >= 0 and arr_id < array_generic_sizes.len():
+        return array_generic_sizes[arr_id]
+    -1
 
 # ===== Imported Generic Instance Registry =====
 # `b: Box<i64>` where `Box` is IMPORTED is absent from this file's named-type
@@ -1913,6 +2007,7 @@ pub fn type_pools_promote_hir_owners() -> bool:
     # type tags index these registries.
     promoted = _type_pool_promote_root_i64(option_generic_inner_tags) and promoted
     promoted = _type_pool_promote_root_i64(array_generic_elem_tags) and promoted
+    promoted = _type_pool_promote_root_i64(array_generic_sizes) and promoted
     if unit_decl_initialized:
         promoted = _type_pool_promote_root_text(unit_decl_names) and promoted
         promoted = _type_pool_promote_root_text(unit_decl_roles) and promoted
@@ -1981,6 +2076,7 @@ pub fn reset_all_pools() -> ():
     result_type_ok = []
     result_type_err = []
     array_generic_elem_tags = []
+    array_generic_sizes = []
     option_generic_inner_tags = []
     isolated_inner_tags = []
     named_generic_instance_ids = []
@@ -2010,7 +2106,7 @@ export dict_type_register, dict_type_get_key, dict_type_get_value
 export TYPE_RESULT_BASE, is_result_tag, result_tag_to_id
 export result_type_register, result_type_get_ok, result_type_get_err
 export TYPE_ARRAY_GENERIC_BASE, is_array_generic_tag, array_generic_tag_to_id
-export array_generic_type_register, array_generic_type_get_elem
+export array_generic_type_register, array_generic_type_register_sized, array_generic_type_get_elem, array_generic_type_get_size
 export named_generic_instance_register, named_generic_instance_index
 export named_generic_instance_base, named_generic_instance_arg_tags
 export TYPE_OPTION_GENERIC_BASE, is_option_generic_tag, option_generic_tag_to_id
@@ -2063,6 +2159,7 @@ pub fn flat_type_pools_dump() -> text:
     # doc/08_tracking/bug/frontend_shard_and_cache_hit_cost_2026-08-21.md
     var parts: [text] = []
     parts = parts.push(flat_pool_enc_i64(array_generic_elem_tags))
+    parts = parts.push(flat_pool_enc_i64(array_generic_sizes))
     parts = parts.push(flat_pool_enc_i64(atomic_inner_tags))
     parts = parts.push(flat_pool_enc_text(custom_primitive_names))
     # HIR SymbolIds bound after the parse (custom_primitive_bind_symbol): always
@@ -2228,10 +2325,313 @@ fn named_type_argument_graph_valid(
             depths.push(depth + 1)
     true
 
+fn flat_type_tag_in_bounds_v1(tag: i64) -> bool:
+    if tag < -1:
+        return false
+    if tag >= TYPE_NAMED_BASE:
+        return (tag - TYPE_NAMED_BASE) < named_type_names.len()
+    if is_option_generic_tag(tag):
+        return option_generic_tag_to_id(tag) < option_generic_inner_tags.len()
+    if is_union_tag(tag):
+        return union_tag_to_id(tag) < union_type_members.len()
+    if is_intersection_tag(tag):
+        return intersection_tag_to_id(tag) < intersection_type_members.len()
+    if is_refinement_tag(tag):
+        return refinement_tag_to_id(tag) < refinement_base_types.len()
+    if is_dict_tag(tag):
+        return dict_tag_to_id(tag) < dict_type_keys.len()
+    if is_result_tag(tag):
+        return result_tag_to_id(tag) < result_type_ok.len()
+    if is_tuple_type_tag(tag):
+        return tuple_type_tag_to_id(tag) < tuple_type_elem_tags.len()
+    if is_array_generic_tag(tag):
+        return array_generic_tag_to_id(tag) < array_generic_elem_tags.len()
+    if is_isolated_tag(tag):
+        return isolated_tag_to_id(tag) < isolated_inner_tags.len()
+    if is_exclusive_tag(tag):
+        return exclusive_tag_to_id(tag) < exclusive_inner_tags.len()
+    if is_reference_tag(tag):
+        return reference_tag_to_id(tag) < reference_inner_tags.len()
+    if is_pointer_tag(tag):
+        return pointer_tag_to_id(tag) < pointer_inner_tags.len()
+    if is_atomic_tag(tag):
+        return atomic_tag_to_id(tag) < atomic_inner_tags.len()
+    if is_weak_tag(tag):
+        return weak_tag_to_id(tag) < weak_inner_tags.len()
+    if is_function_tag(tag):
+        return function_type_known(function_tag_to_id(tag))
+    true
+
+fn flat_type_tag_to_graph_node_v1(
+    tag: i64, off_uni: i64, off_int: i64, off_refn: i64, off_dict: i64,
+    off_res: i64, off_tup: i64, off_arr: i64, off_iso: i64, off_exc: i64,
+    off_ref: i64, off_ptr: i64, off_atm: i64, off_wk: i64, off_fn: i64,
+    off_named: i64
+) -> i64:
+    if tag < TYPE_OPTION_GENERIC_BASE:
+        return -1
+    if is_option_generic_tag(tag):
+        return option_generic_tag_to_id(tag)
+    if is_union_tag(tag):
+        return off_uni + union_tag_to_id(tag)
+    if is_intersection_tag(tag):
+        return off_int + intersection_tag_to_id(tag)
+    if is_refinement_tag(tag):
+        return off_refn + refinement_tag_to_id(tag)
+    if is_dict_tag(tag):
+        return off_dict + dict_tag_to_id(tag)
+    if is_result_tag(tag):
+        return off_res + result_tag_to_id(tag)
+    if is_tuple_type_tag(tag):
+        return off_tup + tuple_type_tag_to_id(tag)
+    if is_array_generic_tag(tag):
+        return off_arr + array_generic_tag_to_id(tag)
+    if is_isolated_tag(tag):
+        return off_iso + isolated_tag_to_id(tag)
+    if is_exclusive_tag(tag):
+        return off_exc + exclusive_tag_to_id(tag)
+    if is_reference_tag(tag):
+        return off_ref + reference_tag_to_id(tag)
+    if is_pointer_tag(tag):
+        return off_ptr + pointer_tag_to_id(tag)
+    if is_atomic_tag(tag):
+        return off_atm + atomic_tag_to_id(tag)
+    if is_weak_tag(tag):
+        return off_wk + weak_tag_to_id(tag)
+    if is_function_tag(tag):
+        return off_fn + function_tag_to_id(tag)
+    if tag >= TYPE_NAMED_BASE:
+        return off_named + (tag - TYPE_NAMED_BASE)
+    -1
+
+fn flat_type_wrapper_graph_acyclic_v1(imported_index_by_type: [i64]) -> bool:
+    val n_opt = option_generic_inner_tags.len()
+    val n_uni = union_type_members.len()
+    val n_int = intersection_type_members.len()
+    val n_refn = refinement_base_types.len()
+    val n_dict = dict_type_keys.len()
+    val n_res = result_type_ok.len()
+    val n_tup = tuple_type_elem_tags.len()
+    val n_arr = array_generic_elem_tags.len()
+    val n_iso = isolated_inner_tags.len()
+    val n_exc = exclusive_inner_tags.len()
+    val n_ref = reference_inner_tags.len()
+    val n_ptr = pointer_inner_tags.len()
+    val n_atm = atomic_inner_tags.len()
+    val n_wk = weak_inner_tags.len()
+    val n_fn = function_param_tags.len()
+    val n_named = named_type_names.len()
+    val off_uni = n_opt
+    val off_int = off_uni + n_uni
+    val off_refn = off_int + n_int
+    val off_dict = off_refn + n_refn
+    val off_res = off_dict + n_dict
+    val off_tup = off_res + n_res
+    val off_arr = off_tup + n_tup
+    val off_iso = off_arr + n_arr
+    val off_exc = off_iso + n_iso
+    val off_ref = off_exc + n_exc
+    val off_ptr = off_ref + n_ref
+    val off_atm = off_ptr + n_ptr
+    val off_wk = off_atm + n_atm
+    val off_fn = off_wk + n_wk
+    val off_named = off_fn + n_fn
+    val total = off_named + n_named
+    if total == 0:
+        return true
+    var state: [i64] = []
+    var init_i = 0
+    while init_i < total:
+        state.push(0)
+        init_i = init_i + 1
+    var stack_node: [i64] = []
+    var stack_phase: [i64] = []
+    var stack_depth: [i64] = []
+    var root = 0
+    while root < total:
+        if state[root] == 0:
+            stack_node.push(root)
+            stack_phase.push(0)
+            stack_depth.push(1)
+            while stack_node.len() > 0:
+                val top = stack_node.len() - 1
+                val cur = stack_node[top]
+                val phase = stack_phase[top]
+                val depth = stack_depth[top]
+                stack_node.pop()
+                stack_phase.pop()
+                stack_depth.pop()
+                if phase == 1:
+                    state[cur] = 2
+                    continue
+                if state[cur] == 2:
+                    continue
+                if state[cur] == 1 or depth > 128:
+                    return false
+                state[cur] = 1
+                stack_node.push(cur)
+                stack_phase.push(1)
+                stack_depth.push(depth)
+                var children: [i64] = []
+                if cur < off_uni:
+                    children = [option_generic_inner_tags[cur]]
+                elif cur < off_int:
+                    children = union_type_members[cur - off_uni]
+                elif cur < off_refn:
+                    children = intersection_type_members[cur - off_int]
+                elif cur < off_dict:
+                    children = [refinement_base_types[cur - off_refn]]
+                elif cur < off_res:
+                    val di = cur - off_dict
+                    children = [dict_type_keys[di], dict_type_values[di]]
+                elif cur < off_tup:
+                    val ri = cur - off_res
+                    children = [result_type_ok[ri], result_type_err[ri]]
+                elif cur < off_arr:
+                    children = tuple_type_elem_tags[cur - off_tup]
+                elif cur < off_iso:
+                    children = [array_generic_elem_tags[cur - off_arr]]
+                elif cur < off_exc:
+                    children = [isolated_inner_tags[cur - off_iso]]
+                elif cur < off_ref:
+                    children = [exclusive_inner_tags[cur - off_exc]]
+                elif cur < off_ptr:
+                    children = [reference_inner_tags[cur - off_ref]]
+                elif cur < off_atm:
+                    children = [pointer_inner_tags[cur - off_ptr]]
+                elif cur < off_wk:
+                    children = [atomic_inner_tags[cur - off_atm]]
+                elif cur < off_fn:
+                    children = [weak_inner_tags[cur - off_wk]]
+                elif cur < off_named:
+                    val fi = cur - off_fn
+                    for ptag in function_param_tags[fi]:
+                        children.push(ptag)
+                    children.push(function_ret_tags[fi])
+                else:
+                    val ni = cur - off_named
+                    val inst_i = imported_index_by_type[ni]
+                    if inst_i >= 0:
+                        children = named_generic_instance_args[inst_i]
+                    else:
+                        children = named_type_arguments[ni]
+                var ci = 0
+                while ci < children.len():
+                    val child_tag = children[ci]
+                    if not flat_type_tag_in_bounds_v1(child_tag):
+                        return false
+                    val child_node = flat_type_tag_to_graph_node_v1(
+                        child_tag, off_uni, off_int, off_refn, off_dict,
+                        off_res, off_tup, off_arr, off_iso, off_exc,
+                        off_ref, off_ptr, off_atm, off_wk, off_fn, off_named)
+                    if child_node >= 0:
+                        if state[child_node] == 1:
+                            return false
+                        if state[child_node] == 0:
+                            stack_node.push(child_node)
+                            stack_phase.push(0)
+                            stack_depth.push(depth + 1)
+                    ci = ci + 1
+        root = root + 1
+    true
+
+fn flat_type_pools_consistent_v1(imported_index_by_type: [i64]) -> bool:
+    val span_n = span_pool_start.len()
+    if span_pool_end.len() != span_n or span_pool_line.len() != span_n or span_pool_col.len() != span_n:
+        return false
+    val tok_n = tok_pool_kind.len()
+    if tok_pool_span.len() != tok_n or tok_pool_text.len() != tok_n:
+        return false
+    var ti = 0
+    while ti < tok_n:
+        val ts = tok_pool_span[ti]
+        if ts < -1 or (ts > 0 and ts >= span_n):
+            return false
+        ti = ti + 1
+    val sym_n = sym_names.len()
+    if sym_types.len() != sym_n or sym_depths.len() != sym_n or
+            sym_decl_ids.len() != sym_n or sym_mutable.len() != sym_n:
+        return false
+    if current_scope_depth < 0:
+        return false
+    for sc_start in scope_starts:
+        if sc_start < 0 or sc_start > sym_n:
+            return false
+    val named_n = named_type_names.len()
+    if named_type_field_names.len() != named_n or named_type_field_types.len() != named_n:
+        return false
+    val newunit_n = newunit_names.len()
+    if newunit_suffixes.len() != newunit_n or newunit_underlying_type_tags.len() != newunit_n:
+        return false
+    val unit_n = unit_decl_names.len()
+    if unit_decl_roles.len() != unit_n or unit_decl_short_symbols.len() != unit_n or
+            unit_decl_underlying_type_tags.len() != unit_n or
+            unit_decl_alias_ofs.len() != unit_n or unit_decl_legacy_origins.len() != unit_n:
+        return false
+    val fnsig_n = fn_sig_names.len()
+    if fn_sig_param_names.len() != fnsig_n or fn_sig_param_types.len() != fnsig_n or
+            fn_sig_ret_types.len() != fnsig_n or fn_sig_is_extern.len() != fnsig_n:
+        return false
+    val gp_n = generic_param_names.len()
+    if generic_param_contexts.len() != gp_n or generic_param_ids.len() != gp_n:
+        return false
+    if dict_type_keys.len() != dict_type_values.len(): return false
+    if result_type_ok.len() != result_type_err.len(): return false
+    if refinement_base_types.len() != refinement_predicates.len(): return false
+    if reference_inner_tags.len() != reference_mutable_flags.len(): return false
+    if pointer_inner_tags.len() != pointer_mutable_flags.len(): return false
+    if option_generic_inner_tags.len() > TYPE_OPTION_GENERIC_LIMIT - TYPE_OPTION_GENERIC_BASE: return false
+    if union_type_members.len() > TYPE_INTERSECTION_BASE - TYPE_UNION_BASE: return false
+    if intersection_type_members.len() > TYPE_REFINEMENT_BASE - TYPE_INTERSECTION_BASE: return false
+    if refinement_base_types.len() > TYPE_DICT_BASE - TYPE_REFINEMENT_BASE: return false
+    if dict_type_keys.len() > TYPE_RESULT_BASE - TYPE_DICT_BASE: return false
+    if result_type_ok.len() > TYPE_RESULT_LIMIT - TYPE_RESULT_BASE: return false
+    if tuple_type_elem_tags.len() > TYPE_TUPLE_LIMIT - TYPE_TUPLE_BASE: return false
+    if array_generic_elem_tags.len() > TYPE_ARRAY_GENERIC_LIMIT - TYPE_ARRAY_GENERIC_BASE: return false
+    if array_generic_sizes.len() != array_generic_elem_tags.len(): return false
+    if isolated_inner_tags.len() > TYPE_ISOLATED_LIMIT - TYPE_ISOLATED_BASE: return false
+    if exclusive_inner_tags.len() > TYPE_EXCLUSIVE_LIMIT - TYPE_EXCLUSIVE_BASE: return false
+    if reference_inner_tags.len() > TYPE_REFERENCE_LIMIT - TYPE_REFERENCE_BASE: return false
+    if pointer_inner_tags.len() > TYPE_POINTER_LIMIT - TYPE_POINTER_BASE: return false
+    if atomic_inner_tags.len() > TYPE_ATOMIC_LIMIT - TYPE_ATOMIC_BASE: return false
+    if weak_inner_tags.len() > TYPE_WEAK_LIMIT - TYPE_WEAK_BASE: return false
+    if function_param_tags.len() > TYPE_FUNCTION_LIMIT - TYPE_FUNCTION_BASE: return false
+    if not flat_type_wrapper_graph_acyclic_v1(imported_index_by_type):
+        return false
+    var ni = 0
+    while ni < named_n:
+        if named_type_names[ni] == "" or named_type_names[ni].starts_with("#oob_named_"):
+            return false
+        if named_type_field_names[ni].len() != named_type_field_types[ni].len():
+            return false
+        for ftag in named_type_field_types[ni]:
+            if not flat_type_tag_in_bounds_v1(ftag):
+                return false
+        ni = ni + 1
+    for ctag in custom_primitive_underlying_type_tags:
+        if not flat_type_tag_in_bounds_v1(ctag): return false
+    for ntag in newunit_underlying_type_tags:
+        if not flat_type_tag_in_bounds_v1(ntag): return false
+    for utag in unit_decl_underlying_type_tags:
+        if not flat_type_tag_in_bounds_v1(utag): return false
+    var fsi = 0
+    while fsi < fnsig_n:
+        if fn_sig_param_names[fsi].len() != fn_sig_param_types[fsi].len():
+            return false
+        for ptag in fn_sig_param_types[fsi]:
+            if not flat_type_tag_in_bounds_v1(ptag): return false
+        if not flat_type_tag_in_bounds_v1(fn_sig_ret_types[fsi]):
+            return false
+        fsi = fsi + 1
+    for stag in sym_types:
+        if not flat_type_tag_in_bounds_v1(stag): return false
+    true
+
 # Returns false when the blob ran short or was malformed; the caller must
 # treat that as a cache MISS and reparse, never as an empty parse.
 pub fn flat_type_pools_restore(r: FlatPoolReader) -> bool:
     array_generic_elem_tags = flat_pool_dec_i64(r)
+    array_generic_sizes = flat_pool_dec_i64(r)
     atomic_inner_tags = flat_pool_dec_i64(r)
     custom_primitive_names = flat_pool_dec_text(r)
     custom_primitive_symbol_ids = flat_pool_dec_i64(r)
@@ -2337,6 +2737,8 @@ pub fn flat_type_pools_restore(r: FlatPoolReader) -> bool:
         for argument in named_generic_instance_args[i]:
             if not named_type_argument_graph_valid(argument, owner_tag, imported_index_by_type):
                 return false
+    if not flat_type_pools_consistent_v1(imported_index_by_type):
+        return false
     # Blobs represent a single module; rebuild per-row declaring-module
     # ownership after layout-owner validation using `named_type_current_module`
     # for owner rows (`owner == i`) and "" for `named_type_apply` instance rows,
@@ -2430,6 +2832,7 @@ pub struct FlatPoolState:
     result_type_ok: [i64]
     result_type_err: [i64]
     array_generic_elem_tags: [i64]
+    array_generic_sizes: [i64]
     option_generic_inner_tags: [i64]
     named_generic_instance_ids: [i64]
     named_generic_instance_bases: [text]
@@ -2500,6 +2903,7 @@ pub fn flat_pool_state_take() -> FlatPoolState:
         result_type_ok: result_type_ok,
         result_type_err: result_type_err,
         array_generic_elem_tags: array_generic_elem_tags,
+        array_generic_sizes: array_generic_sizes,
         option_generic_inner_tags: option_generic_inner_tags,
         named_generic_instance_ids: named_generic_instance_ids,
         named_generic_instance_bases: named_generic_instance_bases,
@@ -2572,6 +2976,7 @@ pub fn flat_pool_state_install(s: FlatPoolState) -> ():
     result_type_ok = s.result_type_ok
     result_type_err = s.result_type_err
     array_generic_elem_tags = s.array_generic_elem_tags
+    array_generic_sizes = s.array_generic_sizes
     option_generic_inner_tags = s.option_generic_inner_tags
     named_generic_instance_ids = s.named_generic_instance_ids
     named_generic_instance_bases = s.named_generic_instance_bases

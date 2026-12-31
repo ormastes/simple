@@ -1,6 +1,6 @@
 # Enum discriminant adapter: product code mutates an immutable array and a nil 'variants' access (2026-11-12)
 
-Status: open
+Status: FIXED (2026-11-13: declaration_check.spl mutable previous array, FlatAstBridge lexeme-preserving float discriminant conversion, and spec Dict values() indexing; enum_discriminant_adapter_spec.spl 15/15 PASS)
 Area: src/compiler (enum discriminant folding adapter)
 
 ## Symptom

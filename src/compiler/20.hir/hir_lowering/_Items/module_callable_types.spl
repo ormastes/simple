@@ -980,7 +980,7 @@ impl HirLowering:
                 return self.tuple_ident_hir_type_v1(name, stmts, bound_before, params, depth)
             case ExprKind.Cast(_, target):
                 val target_type: Type = target
-                return tuple_known_hir_type_v1(self.lower_type(target_type))
+                return tuple_member_hir_type_v1(self.lower_type(target_type))
             case ExprKind.StructLit(sname, _):
                 if not tuple_name_is_locally_shadowed_v1(sname, stmts, bound_before, params):
                     return self.tuple_own_nongeneric_record_type_v1(sname, e.span)
@@ -997,7 +997,7 @@ impl HirLowering:
                                 if self.class_method_return_types_by_name.has(fn_ret_key):
                                     val local_ret: HirType = self.class_method_return_types_by_name[fn_ret_key]
                                     if self.hir_collect_type_param_names(local_ret, []).len() == 0:
-                                        return tuple_known_hir_type_v1(local_ret)
+                                        return tuple_member_hir_type_v1(local_ret)
                         case _: ()
                 return None
             case _: ()
@@ -1075,7 +1075,7 @@ impl HirLowering:
                 if param.name == name and param.has_type_:
                     found_type = Some(self.lower_type(param.type_))
         if val ident_type = found_type:
-            return tuple_known_hir_type_v1(ident_type)
+            return tuple_member_hir_type_v1(ident_type)
         None
 
     @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in tail_optional_branch_return_type_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
@@ -1173,7 +1173,9 @@ impl HirLowering:
                                         eff_ty = known_inner
                                     else:
                                         return None
-                                case _: ()
+                                case _:
+                                    if tuple_known_hir_type_v1(eff_ty).is_none():
+                                        return None
                             if self.hir_collect_type_param_names(eff_ty, []).len() > 0:
                                 return None
                             if not has_payload:
@@ -1375,7 +1377,7 @@ impl HirLowering:
                 if self.errors.len() != errors_before:
                     self.written_any_unsafe_depth = saved_written_any_depth
                     return None
-                val known_opt = tuple_known_hir_type_v1(lowered)
+                val known_opt = tuple_member_hir_type_v1(lowered)
                 if val known_elem = known_opt:
                     if self.hir_collect_type_param_names(known_elem, []).len() > 0:
                         self.written_any_unsafe_depth = saved_written_any_depth
@@ -1390,16 +1392,28 @@ impl HirLowering:
             return Some(HirType(kind: HirTypeKind.Any, span: callable.span))
         None
 
+    me inferred_imported_surface_return_v1(callable: ModuleSurfaceCallable, imported_module_name: text) -> HirType?:
+        """Return type provably inferred on an untyped non-generic surface callable."""
+        if val tuple_ret = self.inferred_imported_surface_tuple_return_v1(callable, imported_module_name):
+            return Some(tuple_ret)
+        if self.ambient_bootstrap_enabled() or callable.type_params.len() > 0:
+            return None
+        if callable.inferred_unit_return_v1:
+            return Some(HirType(kind: HirTypeKind.Unit, span: callable.span))
+        if callable.inferred_simple_return_name_v1 != "" and hir_simple_type_name_is_known(callable.inferred_simple_return_name_v1):
+            return Some(HirType(kind: hir_type_kind_from_simple_name(callable.inferred_simple_return_name_v1), span: callable.span))
+        None
+
     me declared_surface_callable_type(callable: ModuleSurfaceCallable, owner_symbol: SymbolId?) -> HirType?:
         if callable.type_params.len() > 0:
             return None
         # A bodyless extern with no arrow has a complete Unit return contract;
         # retaining its callable type is required for imported alias authority.
         # Ordinary untyped functions keep the existing inference path unless
-        # the surface carries an inferred tuple return.
+        # the surface carries an inferred tuple, Unit, or simple scalar return.
         var inferred_return_opt: HirType? = None
         if not callable.has_return_type and not callable.is_extern:
-            inferred_return_opt = self.inferred_imported_surface_tuple_return_v1(callable, "")
+            inferred_return_opt = self.inferred_imported_surface_return_v1(callable, "")
             if inferred_return_opt.is_none():
                 return None
         if self.registering_import_symbols:
@@ -1847,6 +1861,19 @@ impl HirLowering:
         self.written_any_unsafe_depth = self.written_any_unsafe_depth - any_grant
         callable_type
 
+    me imported_default_param_type_v1(callable: ModuleSurfaceCallable, param: ModuleSurfaceParam, imported_module_name: text) -> HirType?:
+        """Type of an untyped parameter from its default, a list, tuple, dict or
+        record included; None when a name in it is not known here."""
+        if val plain = imported_default_param_hir_type_v1(callable, param):
+            return Some(plain)
+        if callable.is_extern or callable.calls_unannotated_param_v1 or param.default_type.is_none():
+            return None
+        val default_type: Type = param.default_type.unwrap()
+        for dependency in parser_type_named_dependencies(default_type):
+            if not hir_dependency_is_builtin_type(dependency) and not hir_dependency_is_builtin_container(dependency) and self.symbols.lookup_qualified_type_raw(imported_module_name, dependency) < 0:
+                return None
+        Some(self.imported_surface_type(default_type, imported_module_name))
+
     me declared_imported_param_types_v1(callable: ModuleSurfaceCallable, imported_module_name: text, owner_symbol: SymbolId?) -> [HirType]?:
         # Parameters are declaration evidence, independently of inferred return.
         # Uninstantiated generic signatures remain unknown, not erased guesses.
@@ -1873,7 +1900,7 @@ impl HirLowering:
                     param.type_, param.type_name, param.array_element_name, imported_module_name))
             elif imported_untyped_param_is_any_v1(callable, param):
                 params.push(HirType(kind: HirTypeKind.Any, span: param.span))
-            elif val default_ty = imported_default_param_hir_type_v1(callable, param):
+            elif val default_ty = self.imported_default_param_type_v1(callable, param, imported_module_name):
                 params.push(default_ty)
             else:
                 self.written_any_unsafe_depth = saved_written_any_depth
@@ -1889,7 +1916,7 @@ impl HirLowering:
         # retaining its callable type is required for imported alias authority.
         var inferred_return_opt: HirType? = None
         if not callable.has_return_type and not callable.is_extern:
-            inferred_return_opt = self.inferred_imported_surface_tuple_return_v1(callable, imported_module_name)
+            inferred_return_opt = self.inferred_imported_surface_return_v1(callable, imported_module_name)
             if inferred_return_opt.is_none():
                 return None
         var param_types: [HirType] = []
@@ -1908,7 +1935,7 @@ impl HirLowering:
                 if imported_untyped_param_is_any_v1(callable, param):
                     param_types = param_types.push(HirType(kind: HirTypeKind.Any, span: param.span))
                     continue
-                if val default_ty = imported_default_param_hir_type_v1(callable, param):
+                if val default_ty = self.imported_default_param_type_v1(callable, param, imported_module_name):
                     param_types = param_types.push(default_ty)
                     continue
                 return None
@@ -2456,6 +2483,15 @@ fn imported_default_param_hir_type_v1(callable: ModuleSurfaceCallable, param: Mo
         case "text": Some(HirType(kind: HirTypeKind.Str, span: param.span))
         case "bool": Some(HirType(kind: HirTypeKind.Bool, span: param.span))
         case "char": Some(HirType(kind: HirTypeKind.Char, span: param.span))
+        case "i8": Some(HirType(kind: HirTypeKind.Int(8, true), span: param.span))
+        case "i16": Some(HirType(kind: HirTypeKind.Int(16, true), span: param.span))
+        case "i32": Some(HirType(kind: HirTypeKind.Int(32, true), span: param.span))
+        case "u8": Some(HirType(kind: HirTypeKind.Int(8, false), span: param.span))
+        case "u16": Some(HirType(kind: HirTypeKind.Int(16, false), span: param.span))
+        case "u32": Some(HirType(kind: HirTypeKind.Int(32, false), span: param.span))
+        case "u64": Some(HirType(kind: HirTypeKind.Int(64, false), span: param.span))
+        case "f32": Some(HirType(kind: HirTypeKind.Float(32), span: param.span))
+        case "any": Some(HirType(kind: HirTypeKind.Any, span: param.span))
         case _: None
 
 
@@ -2468,6 +2504,22 @@ pub fn hir_imported_bound_erases_builtin_v1(name: text, arg_count: i64, owner_de
     match name:
         case "Clone" | "Copy" | "Debug" | "Default" | "Drop" | "Eq" | "Ord": true
         case _: false
+
+fn tuple_member_hir_type_v1(t: HirType) -> HirType?:
+    """`t` when it names a known tuple member type, including explicit `any`
+    (whose runtime slot is a tagged 64-bit `RuntimeValue`), else nil.
+    Bug: native_imported_undeclared_tuple_return_any_2026-12-31"""
+    match t.kind:
+        case HirTypeKind.Unit | HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Never | HirTypeKind.Nil | HirTypeKind.TypeParam(_, _):
+            return None
+        case HirTypeKind.Tuple(elements):
+            val members: [HirType] = elements
+            for raw_member in members:
+                val member: HirType = raw_member
+                if tuple_member_hir_type_v1(member).is_none():
+                    return None
+        case _: ()
+    Some(t)
 
 fn tuple_known_hir_type_v1(t: HirType) -> HirType?:
     """`t` when it names a type a tuple member can be read with, else nil."""

@@ -64,6 +64,7 @@ int32_t rt_sysctlbyname_i32(int64_t name);
 int32_t rt_riscv_read_vlenb(void);
 int32_t rt_sve_read_vl_bytes(void);
 bool rt_riscv_has_v_ext(void);
+int64_t rt_riscv_hwprobe(int64_t key);
 int32_t rt_cuda_sm_version(int32_t device);
 
 bool rt_is_debug_mode_enabled(void);
@@ -1094,9 +1095,11 @@ int64_t  rt_gui_get_glyph_8x16(int32_t codepoint);
 int64_t  rt_jit_cleanup(int64_t handle);
 int64_t  rt_enum_new(int32_t enum_id, int32_t discriminant, int64_t payload);
 int64_t  rt_enum_new_none(int32_t enum_id, int32_t discriminant, int64_t payload);
+int64_t  rt_enum_new_raw_f64(int32_t enum_id, int32_t discriminant, int64_t payload);
 int64_t  rt_enum_id(int64_t value);
 int64_t  rt_enum_discriminant(int64_t value);
 int64_t  rt_enum_payload(int64_t value);
+int64_t  rt_enum_payload_tagged(int64_t value);
 /* Register enum `enum_id`'s compiler-generated render function
  * (`__enum_to_text_*`: enum handle -> text); first registration wins. */
 void     rt_enum_register_renderer(int32_t enum_id, int64_t (*render)(int64_t));
@@ -1226,6 +1229,7 @@ int64_t  rt_box_tagged_option_for_any(int64_t v);
 int64_t  rt_unwrap_or_value(int64_t value, int64_t default_val);
 int64_t  rt_unwrap_or_else(int64_t value, int64_t closure_value);
 int64_t  rt_unwrap_or_trap(int64_t value);
+int64_t  rt_unwrap_or_trap_tagged(int64_t value);
 
 /* Codegen-emitted entry points recovered 2026-08-21 -- see
  * doc/08_tracking/bug/c_runtime_missing_83_codegen_runtime_symbols_2026-08-21.md
