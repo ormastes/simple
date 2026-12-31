@@ -1,0 +1,445 @@
+# Temporary, only on branch work/r5-caret-ide-trial-20261231, never merged.
+# Builds and runs the specs of simple-caret-suite (#102) and simple-ide (#55) with the
+# compiler and library of release commit 3bc027ac5fe, third round: memory, swap and
+# time as in their own CI, 240 minutes for a build, at most 4 jobs at once: two of Caret,
+# one of the IDE, one that measures. With fixes: caret-fixes.patch (commits d0ec756,
+# bbf735d and 8685e20 of Caret) and sj.patch (dba4c32b82d of ormastes/simple).
+name: tmp r5 caret ide trial
+
+on:
+  push:
+    branches: [work/r5-caret-ide-trial-20261231]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: tmp-r5-caret-ide-trial-2
+  cancel-in-progress: false
+
+env:
+  COMPILER_SHA256: c78c65cd4b1f59d8768e1a94f8dcd04caf2b14e652d9c722b113816544141264
+
+jobs:
+  caret:
+    name: Caret ${{ matrix.group }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      # Other sessions need runners for their required checks.
+      max-parallel: 2
+      matrix:
+        group:
+          - devhub-1
+          - devhub-2
+          - with_devhub-1
+          - devhub-3
+          - other-1
+          - compiler-1
+          - llm_caret-1
+          - large_g-1
+          - large_c-1
+          - llm_caret-2
+          - graphics-1
+          - large_e-1
+          - llm_caret-3
+          - large_a-1
+          - llm_caret-4
+          - provider_cli-1
+          - llm_caret-5
+          - large_b-1
+          - large_d-1
+          - orchestrator-1
+          - scv-1
+          - large_f-1
+          - scv_merge-1
+          - with_scv-1
+          - scv-2
+          - scv-3
+          - browser-1
+          - llm_caret-6
+          - orchestrator-2
+    steps:
+      - &caret
+        name: simple-caret-suite, head of 102
+        uses: actions/checkout@v5
+        with:
+          repository: ormastes/simple-caret-suite
+          ref: b558c081084894b55595f329c6cdd902c5e902ca
+          persist-credentials: false
+      - &caret_library
+        name: Library of 3bc027ac5fe, the folders the CI of Caret takes
+        uses: actions/checkout@v5
+        with:
+          ref: 3bc027ac5fe3b33894403dc2005bae5ccbf29af0
+          path: _simple_stdlib
+          persist-credentials: false
+          sparse-checkout: |
+            src/lib
+            src/compiler
+            src/app/bootstrap_builder
+            src/app/browser
+            src/app/build
+            src/app/buildrunner
+            src/app/cli
+            src/app/compiler_entrypoint
+            src/app/editor
+            src/app/hosted_apps
+            src/app/io
+            src/app/mail_server
+            src/app/mcp
+            src/app/office
+            src/app/optimize
+            src/app/release
+            src/app/sj
+            src/app/slop
+            src/app/spipe
+            src/app/spipe_knowledge_provider
+            src/app/startup
+            src/app/test_runner
+            src/app/traceability
+            src/app/ui
+            src/app/ui.electron
+            src/app/ui.render
+            src/os/smf
+            src/plugins
+            src/runtime/simple_core
+            config
+            scripts/check
+            scripts/lib
+            test/helpers
+            test/support
+            test/fixtures/container
+            test/fixtures/daemon_sdk
+            test/fixtures/database/sqlcipher4
+            test/fixtures/orchestration
+            test/fixtures/orchestrator
+            test/fixtures/orchestrator_acceptance
+            test/fixtures/scv
+            test/fixtures/system_support
+      - &smux
+        name: smux
+        uses: actions/checkout@v5
+        with:
+          repository: ormastes/simple-os
+          ref: 9aa6704e1dc0a4b72fad5765e0439cbd09478bbc
+          path: _simple_os
+          persist-credentials: false
+          sparse-checkout: apps/smux
+      - &sdk
+        name: Runtime sources beside the compiler, as in a release
+        uses: actions/checkout@v5
+        with:
+          ref: 3bc027ac5fe3b33894403dc2005bae5ccbf29af0
+          path: sdk
+          persist-credentials: false
+          sparse-checkout: |
+            src/app
+            src/compiler
+            src/lib
+            src/os
+            src/plugins
+            src/runtime
+            tools/counterpart
+            config
+            scripts/check
+            scripts/lib
+      - &compiler
+        name: Compiler built from 3bc027ac5fe
+        uses: actions/download-artifact@v7
+        with:
+          name: ladder-linux-x86_64-r1
+          run-id: 52905499637
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/package
+      - &prepare
+        name: Verify the compiler, write the capped runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Outside the tree that is built, or its sources could be taken for modules.
+          mv sdk "$RUNNER_TEMP/sdk"; sdk=$RUNNER_TEMP/sdk; mkdir -p "$sdk/bin"
+          echo "SIMPLE_BIN=$sdk/bin/simple" >> "$GITHUB_ENV"
+          found=
+          while read -r f; do
+            if echo "$COMPILER_SHA256  $f" | sha256sum -c --status; then found=$f; fi
+          done < <(find "$RUNNER_TEMP/package" -type f -name simple)
+          [ -n "$found" ] || { find "$RUNNER_TEMP/package" -type f | head -n 40; echo "::error::the expected compiler is not in the artifact"; exit 1; }
+          cp "$found" "$sdk/bin/simple"; chmod +x "$sdk/bin/simple"
+          # The switch of Caret to the next candidate: no patches to the library, and
+          # the specs run that wait for that candidate.
+          if [ -f scripts/ci/complete_library.shs ]; then
+            sed -i '/complete_library/d' scripts/ci/run_specs.shs
+            sed -i '/ | waits for the next release candidate/d' test/specs_not_in_ci.txt
+          fi
+          # Name, then a command, with $LIMITS for it and its children. The compiler is
+          # killed, this script is not.
+          cat > "$RUNNER_TEMP/inside.sh" <<'E'
+          name=$1; shift; s=$(date +%s); rc=0
+          /usr/bin/time -o "$RUNNER_TEMP/rss" -f %M timeout -k 30 18000 "$@" || rc=$?
+          g=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
+          modules=$(cat build/*.log 2>/dev/null | tr -d '\0' | grep -aoE '(done|current)=[0-9]+ total=[0-9]+' | tail -n 1)
+          units=$(cat build/*.log 2>/dev/null | tr -d '\0' | grep -aoE 'unit-dispatch total=[0-9]+' | tail -n 1)
+          echo "TRIAL $name: exit=$rc minutes=$((($(date +%s) - s) / 60)) largest_process_mb=$(($(tail -n 1 "$RUNNER_TEMP/rss") / 1024)) group_peak_mb=$(($(cat "$g/memory.peak") / 1048576)) swap_peak_mb=$(($(cat "$g/memory.swap.peak") / 1048576)) killed=$(sed -n 's/^oom_kill //p' "$g/memory.events") last_progress=[$modules] [$units]" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit $rc
+          E
+          cat > "$RUNNER_TEMP/capped.sh" <<'E'
+          exec sudo -E systemd-run --scope -q --uid="$(id -u)" --gid="$(id -g)" $LIMITS -p OOMPolicy=continue \
+            env PATH="$PATH" HOME="$HOME" bash "$RUNNER_TEMP/inside.sh" "$@"
+          E
+          # As the CI of both repositories does.
+          swap=/swap.specs
+          if mountpoint -q /mnt && [ "$(df --output=avail -k /mnt | tail -1)" -gt 27000000 ]; then swap=/mnt/swap.specs; fi
+          sudo fallocate -l 24G "$swap"; sudo chmod 600 "$swap"; sudo mkswap "$swap"; sudo swapon "$swap"
+          free -m; df -h . | tail -n 1
+          "$sdk/bin/simple" --version 2>&1 | head -n 3 || true
+      - &patches
+        name: The patches of this trial
+        uses: actions/checkout@v5
+        with:
+          path: _trial
+          persist-credentials: false
+          sparse-checkout: .github/trial
+      - name: Build and run, with fixes
+        shell: bash
+        env:
+          GROUP: ${{ matrix.group }}
+        run: |
+          set -euo pipefail
+          mv _trial "$RUNNER_TEMP/trial"; p=$RUNNER_TEMP/trial/.github/trial
+          git apply "$p/caret-fixes.patch"
+          (cd _simple_stdlib && git apply "$p/sj.patch")
+          git diff --stat | tail -n 1
+          export BUILD_SECONDS=14400 LIMITS="-p MemoryMax=13G -p MemorySwapMax=20G"
+          bash "$RUNNER_TEMP/capped.sh" "$GROUP" sh scripts/ci/run_specs.shs "$GROUP"
+      - &logs
+        name: Keep the build logs
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: caret-ide-trial-${{ github.job }}-${{ strategy.job-index }}
+          path: |
+            build/*.log
+            build/*.out
+          if-no-files-found: ignore
+          retention-days: 7
+
+  ide:
+    name: IDE group ${{ matrix.group }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        group: [office, parts, ide, gui, desktop]
+    steps:
+      - name: simple-ide, head of 55
+        uses: actions/checkout@v5
+        with:
+          repository: ormastes/simple-ide
+          ref: 761ed37e3a9dd52a726280308379f2ec66b1aad0
+          persist-credentials: false
+      - name: Library of 3bc027ac5fe, the folders the CI of the IDE takes
+        uses: actions/checkout@v5
+        with:
+          ref: 3bc027ac5fe3b33894403dc2005bae5ccbf29af0
+          path: _simple_stdlib
+          persist-credentials: false
+          sparse-checkout: |
+            src/lib
+            src/app/ui
+            src/app/ui.render
+            src/app/ui.tauri
+            src/app/ui.ipc
+            src/app/ui.web
+            src/app/ui.test_api
+            src/app/plugin
+            src/app/common
+            src/app/io
+            src/app/llm_caret
+            src/app/doc
+            src/app/editor
+            src/app/game
+            src/app/spm
+            src/app/traceability
+            tools/electron-shell
+      - *sdk
+      - *compiler
+      - *prepare
+      - name: Place the library as the CI of the IDE does
+        shell: bash
+        run: |
+          set -eu
+          mkdir -p src/lib src/app
+          for dir in src/*/; do
+            name=$(basename "$dir")
+            case "$name" in app|lib) ;; *) cp -R "src/$name" src/app/ ;; esac
+          done
+          find _simple_stdlib/src -xtype l -print -delete
+          sh scripts/pack_spirv_tables.shs _simple_stdlib
+          cp -RL --update=none _simple_stdlib/src/lib/. src/lib/
+          cp -RL --update=none _simple_stdlib/src/app/. src/app/
+          mkdir -p tools/electron-shell
+          cp -RL --update=none _simple_stdlib/tools/electron-shell/. tools/electron-shell/
+          sed -i 's/timeout 18000/timeout 14400/' scripts/ci_specs.shs
+          [ "$(grep -c 'timeout 14400' scripts/ci_specs.shs)" = 2 ]
+      - name: Build and run
+        shell: bash
+        env:
+          GROUP: ${{ matrix.group }}
+        run: |
+          export SIMPLE_HOME="$PWD/_simple_stdlib" SIMPLE_LIB="$PWD/_simple_stdlib/src" SIMPLE_BINARY="$SIMPLE_BIN"
+          export LIMITS="-p MemoryHigh=13G -p MemoryMax=33G -p MemorySwapMax=20G"
+          bash "$RUNNER_TEMP/capped.sh" "ide-$GROUP" sh scripts/ci_specs.shs run "$GROUP"
+      - *logs
+
+  # sj review as a native program, before and after its fix.
+  sj:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - *caret
+      - *caret_library
+      - *smux
+      - *sdk
+      - *compiler
+      - *prepare
+      - *patches
+      - name: Place the library as the CI of Caret does
+        run: |
+          set -eu
+          mv _trial "$RUNNER_TEMP/trial"
+          for from in _simple_stdlib/src/lib _simple_stdlib/src/app/* _simple_stdlib/src/compiler _simple_stdlib/src/plugins _simple_stdlib/src/os/smf _simple_os/apps/smux; do
+            case $from in _simple_os/*) to=src/os/apps/smux ;; *) to=${from#_simple_stdlib/} ;; esac
+            [ -d "$from" ] && [ ! -e "$to" ] || continue
+            mkdir -p "$(dirname "$to")"; cp -RL "$from" "$to"
+          done
+          mkdir -p build out; mv _simple_stdlib/src/runtime build/library-runtime
+          (cd _simple_stdlib && find test scripts config -type f) | while IFS= read -r file; do
+            [ -e "$file" ] || { mkdir -p "$(dirname "$file")"; cp -p "_simple_stdlib/$file" "$file"; }
+          done
+          { echo SIMPLE_NATIVE_RUNTIME_BUNDLE=core-c-bootstrap; echo "SIMPLE_HOME=$PWD/_simple_stdlib"; echo "SIMPLE_LIB=$PWD/_simple_stdlib/src"; } >> "$GITHUB_ENV"
+      - name: Before and after
+        run: |
+          t=$RUNNER_TEMP/trial/.github/trial; export SIMPLE_BINARY=$SIMPLE_BIN
+          mkdir -p test/01_unit/app/sj; cp "$t"/sj_*_spec.spl test/01_unit/app/sj/
+          sh scripts/native_specs.shs test/helpers/ns_sj test/01_unit/app/sj/sj_integrate_and_review_spec.spl test/01_unit/app/sj/sj_hardening_spec.spl
+          for v in before after; do
+            [ $v = before ] || { git apply "$t/sj.patch"; (cd _simple_stdlib && git apply "$t/sj.patch"); }
+            grep -c 'record.unwrap()' src/app/sj/review_main.spl _simple_stdlib/src/app/sj/review_main.spl || true
+            rc=0; timeout 2400 "$SIMPLE_BIN" compile test/helpers/ns_sj/main.spl --format=native -o "$PWD/out/$v" > out/sj-$v.log 2>&1 || rc=$?
+            echo "SJ $v: build exit=$rc"; grep -aE '^error' out/sj-$v.log | sort -u | cut -c1-260 | head -n 6
+          done
+          [ ! -e out/before ] || echo "SJ unexpected: built before the fix"
+          for i in 1 2; do rc=0; NATIVE_SPEC=$i timeout 120 out/after || rc=$?; echo "SJ spec $i: exit=$rc"; done
+
+  # The same program built by rc.87 and by 3bc027ac5fe on one machine, both sampled.
+  growth:
+    needs: sj
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - *caret
+      - *caret_library
+      - *smux
+      - *sdk
+      - *compiler
+      - *prepare
+      - *patches
+      - name: Place the library as the CI of Caret does
+        run: |
+          set -eu
+          mv _trial "$RUNNER_TEMP/trial"
+          for from in _simple_stdlib/src/lib _simple_stdlib/src/app/* _simple_stdlib/src/compiler _simple_stdlib/src/plugins _simple_stdlib/src/os/smf _simple_os/apps/smux; do
+            case $from in _simple_os/*) to=src/os/apps/smux ;; *) to=${from#_simple_stdlib/} ;; esac
+            [ -d "$from" ] && [ ! -e "$to" ] || continue
+            mkdir -p "$(dirname "$to")"; cp -RL "$from" "$to"
+          done
+          mkdir -p build out; mv _simple_stdlib/src/runtime build/library-runtime
+          (cd _simple_stdlib && find test scripts config -type f) | while IFS= read -r file; do
+            [ -e "$file" ] || { mkdir -p "$(dirname "$file")"; cp -p "_simple_stdlib/$file" "$file"; }
+          done
+          { echo SIMPLE_NATIVE_RUNTIME_BUNDLE=core-c-bootstrap; echo "SIMPLE_HOME=$PWD/_simple_stdlib"; echo "SIMPLE_LIB=$PWD/_simple_stdlib/src"; } >> "$GITHUB_ENV"
+      - name: Place both compilers
+        run: |
+          set -eu
+          T=$RUNNER_TEMP; mkdir -p "$T/r87"
+          gh release download rc-1.0.0-rc.87 -R "$GITHUB_REPOSITORY" -p simple-bootstrap-1.0.0-rc.87-linux-x86_64.spk -O "$T/r87.spk"
+          echo "081498a4f4fd6daa4c945f5c933a6969653ec55eb86abc00de298ba019cb14e9  $T/r87.spk" | sha256sum -c
+          tar -xzf "$T/r87.spk" -C "$T/r87" --strip-components=1
+          t=$T/trial/.github/trial; cp -r "$t/ns_memo" "$t/hf" test/helpers/; cp "$t/new.spl" "$t/old.spl" out/
+          for v in "87 $T/r87/bin/simple-runtime" "3b $T/sdk/bin/simple"; do
+            set -- $v; nm "$2" | awk 'NF==3 && $2 ~ /[tTwW]/' | sort > "$T/$1.srt"; wc -l < "$T/$1.srt"
+          done
+      - name: The digit parsers with rc.87
+        run: |
+          for v in new old; do
+            "$RUNNER_TEMP/r87/bin/simple" compile out/$v.spl --format=native -o "$PWD/out/$v.bin" > out/digit-$v.log 2>&1 || tail -n 5 out/digit-$v.log
+            echo "DIGIT $v"; timeout 20 out/$v.bin || echo "exit $?"
+          done
+      - name: Sampled builds
+        run: |
+          T=$RUNNER_TEMP
+          for v in 87 3b; do
+            if [ $v = 87 ]; then b=$T/r87/bin/simple-runtime; export SIMPLE_BINARY=$T/r87/bin/simple SIMPLE_ASSET_ROOT=$T/r87; else b=$T/sdk/bin/simple; export SIMPLE_BINARY=$b; unset SIMPLE_ASSET_ROOT; fi
+            mkdir -p "$T/home$v"; s=$(date +%s)
+            rc=0; sudo -E env HOME="$T/home$v" XDG_CACHE_HOME="$T/home$v/.cache" timeout 4500 python3 -I "$T/trial/.github/trial/prof.py" "$T/$v.srt" "$b" "$PWD/out/prof$v.json" -- "$b" compile test/helpers/ns_memo/main.spl --format=native -o "$PWD/out/memo$v" > out/memo$v.log 2>&1 || rc=$?
+            echo "GROWTH $v exit=$rc seconds=$(($(date +%s) - s))"; tail -n 2 out/memo$v.log | cut -c1-300; grep -aE '^error|error in' out/memo$v.log | head -n 5 | cut -c1-300
+          done
+      - name: Which step of the container fixture fails
+        run: |
+          T=$RUNNER_TEMP; export SIMPLE_BINARY=$T/sdk/bin/simple
+          timeout 3000 "$SIMPLE_BINARY" compile test/helpers/hf/main.spl --format=native -o "$PWD/out/hf" > out/hf.log 2>&1 && echo "HF built" || echo "HF build exit=$?"
+          grep -aE '^error|error in' out/hf.log | head -n 5 | cut -c1-300; timeout 120 out/hf && echo "HF run ok" || echo "HF run exit=$?"
+      - name: Keep the samples
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: growth
+          path: |
+            out/*.json
+            out/*.log
+          retention-days: 7
+
+  cost:
+    needs: growth
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/trial
+          path: here
+      - uses: actions/checkout@v5
+        with:
+          ref: a06e0787acb8e4ac1488c6336d91e64b6d54caf5
+          persist-credentials: false
+          sparse-checkout: src/runtime
+          path: rc87
+      - uses: actions/checkout@v5
+        with:
+          ref: 3bc027ac5fe3b33894403dc2005bae5ccbf29af0
+          persist-credentials: false
+          sparse-checkout: src/runtime
+          path: old
+      - uses: actions/checkout@v5
+        with:
+          ref: 5a2ab749f3928761bf39a15363cc311c675225b0
+          persist-credentials: false
+          sparse-checkout: src/runtime
+          path: now
+      - name: Count
+        run: |
+          sudo apt-get update -q > /dev/null; sudo apt-get install -y -q valgrind > /dev/null
+          for v in "rc87 0" "old 1" "now 1"; do
+            set -- $v
+            sh here/.github/trial/run.shs "$1" "$PWD/$1/src/runtime" "$2" || true
+          done

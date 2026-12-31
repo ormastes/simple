@@ -70,6 +70,28 @@ index aefd4c2..b54a488 100644
  use app.devhub.adapter_outlook.{
      OutlookClient,
      outlook_client_acquire,
+diff --git a/src/app/devhub/cmd_lifecycle.spl b/src/app/devhub/cmd_lifecycle.spl
+index c949948..b0f751a 100644
+--- a/src/app/devhub/cmd_lifecycle.spl
++++ b/src/app/devhub/cmd_lifecycle.spl
+@@ -94,7 +94,7 @@ fn lifecycle_inspect_root_json(root: text, domain: text, entity_id: text, idempo
+         return ('{"output_version":"devhub/v1","status":"rejected","code":"LIFECYCLE_STORE_INTEGRITY","message":"' + _lifecycle_json(stored.error) + '"}', 1)
+     val detail = if explain: ',"explain":"inspection is local and read-only; remote projection requires an explicit binding"' else: ""
+     val status = if stored.status == "found": "found" else: "unbound"
+-    val digest = if stored.status == "found": ',"record_digest":"' + stored.record.?.digest + '"' else: ""
++    val digest = if stored.status == "found": ',"record_digest":"' + stored.record.unwrap().digest + '"' else: ""
+     ('{"output_version":"devhub/v1","status":"' + status + '","domain":"' + _lifecycle_json(domain) + '","entity_id":"' + _lifecycle_json(entity_id) + '","idempotency_key":"' + _lifecycle_json(idempotency_key) + '","mutation":"none"' + digest + detail + '}', 0)
+ 
+ fn lifecycle_inspect_json(domain: text, entity_id: text, idempotency_key: text, explain: bool) -> (text, i64):
+@@ -261,7 +261,7 @@ fn lifecycle_review_projection_json(root: text, action: text, review_id: text, r
+             return ('{"output_version":"devhub/v1","status":"rejected","code":"LIFECYCLE_STORE_INTEGRITY","message":"' + _lifecycle_json(probe.error) + '"}', 1)
+         if probe.status != "found":
+             return ('{"output_version":"devhub/v1","status":"rejected","code":"REVIEW_RECORD_ABSENT","review_id":"' + _lifecycle_json(review_id) + '"}', 1)
+-        val session_opt = review_session_from_record(probe.record.?)
++        val session_opt = review_session_from_record(probe.record.unwrap())
+         if session_opt.is_none():
+             return ('{"output_version":"devhub/v1","status":"rejected","code":"REVIEW_RECORD_INVALID"}', 1)
+         val s = session_opt.unwrap()
 diff --git a/src/app/llm_caret/claude_full/commands/help/index.spl b/src/app/llm_caret/claude_full/commands/help/index.spl
 index 3869c07..4c3ca99 100644
 --- a/src/app/llm_caret/claude_full/commands/help/index.spl
@@ -162,3 +184,94 @@ index ed77d56..156fe89 100644
  
  describe "devhub gh facade refusals":
      it "should refuse a noun the bitbucket backend does not support":
+diff --git a/test/01_unit/app/devhub/lifecycle_record_store_spec.spl b/test/01_unit/app/devhub/lifecycle_record_store_spec.spl
+index 71c1d46..f3d6a06 100644
+--- a/test/01_unit/app/devhub/lifecycle_record_store_spec.spl
++++ b/test/01_unit/app/devhub/lifecycle_record_store_spec.spl
+@@ -51,12 +51,12 @@ describe "DevHub lifecycle local record producer":
+         step("Read back through the store and project the typed value object")
+         val decoded = lifecycle_store_read(STORE_ROOT, "change", ORACLE_CHANGE_ID)
+         expect(decoded.ok).to_be(true)
+-        val change = change_from_record(decoded.record.?)
+-        expect(change != nil).to_be(true)
+-        expect(change.?.change_id).to_equal(ORACLE_CHANGE_ID)
+-        expect(change.?.title).to_equal("Wire the lifecycle store")
+-        expect(change.?.owner).to_equal("lane-b")
+-        expect(change.?.intent_digest).to_equal(ORACLE_INTENT_DIGEST)
++        val change = change_from_record(decoded.record.unwrap())
++        expect(change.is_some()).to_be(true)
++        expect(change.unwrap().change_id).to_equal(ORACLE_CHANGE_ID)
++        expect(change.unwrap().title).to_equal("Wire the lifecycle store")
++        expect(change.unwrap().owner).to_equal("lane-b")
++        expect(change.unwrap().intent_digest).to_equal(ORACLE_INTENT_DIGEST)
+ 
+     it "inspects the produced record as found rather than unbound":
+         # @req REQ-SSPEC-APP
+diff --git a/test/02_integration/app/devhub/messenger/sqlcipher_rekey_roundtrip_spec.spl b/test/02_integration/app/devhub/messenger/sqlcipher_rekey_roundtrip_spec.spl
+index 40011de..b238893 100644
+--- a/test/02_integration/app/devhub/messenger/sqlcipher_rekey_roundtrip_spec.spl
++++ b/test/02_integration/app/devhub/messenger/sqlcipher_rekey_roundtrip_spec.spl
+@@ -79,17 +79,17 @@ val new_salt: [u8] = derived_bytes("salt", SQLCIPHER4_PAGE1_SALT_BYTES)
+ fn decode_all(file: [u8]) -> [[u8]]:
+     val _pub = dense_set_secret(public_secret)
+     val session = dense_session(file)
+-    if session == nil:
++    if session.is_none():
+         return []
+     var bodies: [[u8]] = []
+     var n = 1
+     while n <= source_pages:
+-        val body = decode_body(n, page_slice(file, n), session.?)
++        val body = decode_body(n, page_slice(file, n), session.unwrap())
+         if body.len() == 0:
+             return []
+         bodies.push(body)
+         n = n + 1
+-    val _closed = sqlcipher4_page_close(session.?)
++    val _closed = sqlcipher4_page_close(session.unwrap())
+     bodies
+ 
+ # Page-1 body with the new salt in [0,16); other pages unchanged.
+diff --git a/test/02_integration/app/devhub/messenger/sqlcipher_salt_binding_spec.spl b/test/02_integration/app/devhub/messenger/sqlcipher_salt_binding_spec.spl
+index 175ff87..f23e410 100644
+--- a/test/02_integration/app/devhub/messenger/sqlcipher_salt_binding_spec.spl
++++ b/test/02_integration/app/devhub/messenger/sqlcipher_salt_binding_spec.spl
+@@ -70,18 +70,18 @@ fn derived_bytes(label: text, n: i64) -> [u8]:
+ fn decode_all(file: [u8], secret: text) -> [[u8]]:
+     val _set = dense_set_secret(secret)
+     val session = dense_session(file)
+-    if session == nil:
++    if session.is_none():
+         return []
+     val pages = file.len() / PAGE
+     var bodies: [[u8]] = []
+     var n = 1
+     while n <= pages:
+-        val body = decode_body(n, page_slice(file, n), session.?)
++        val body = decode_body(n, page_slice(file, n), session.unwrap())
+         if body.len() == 0:
+             return []
+         bodies.push(body)
+         n = n + 1
+-    val _closed = sqlcipher4_page_close(session.?)
++    val _closed = sqlcipher4_page_close(session.unwrap())
+     bodies
+ 
+ fn with_salt(body: [u8], salt: [u8]) -> [u8]:
+@@ -154,13 +154,13 @@ fn pages_differing(a: [u8], b: [u8]) -> i64:
+ fn open_rows(path: text, secret: text, table: text) -> [DbRow]:
+     val _set = dense_set_secret(secret)
+     val view: StorageReadView? = dense_open_view(path)
+-    if view == nil:
++    if view.is_none():
+         return []
+     val port: DatabaseStoragePortV1 = database_storage_port_v1()
+-    val rows = match port.read_table(view.?, table):
++    val rows = match port.read_table(view.unwrap(), table):
+         case Ok(r): r
+         case Err(_): []
+-    val _closed = port.close_view(view.?)
++    val _closed = port.close_view(view.unwrap())
+     rows
+ 
+ val _dir = dir_create_all(scratch_dir())
