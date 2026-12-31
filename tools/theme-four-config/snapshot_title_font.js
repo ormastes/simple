@@ -59,12 +59,19 @@ for (const id of THEMES) {
   const file = `src/lib/common/ui/generated/${id}_theme_snapshot.spl`;
   let gen = rd(file);
   const theme = rd(`config/themes/${id}/theme.sdn`); const fam = rd(`config/themes/families/${sdn(theme, "family")}/theme.sdn`);
+  const shape = rd(sdn(fam, "shape_css"));
   const base = rd(sdn(theme, "base_css"));
-  const css = [rd(sdn(fam, "shape_css")), rd(sdn(fam, "widget_css_dir") + "/defaults.css"), base].join("\n");
+  const css = [shape, rd(sdn(fam, "widget_css_dir") + "/defaults.css"), base].join("\n");
+  const resolveVar = val => {
+    if (!val) return null;
+    const m = /^var\(\s*(--[\w-]+)\s*(?:,\s*([^)]+))?\)$/.exec(val.trim());
+    if (!m) return val.trim();
+    return tok(base, m[1]) || tok(shape, m[1]) || (m[2] ? m[2].trim() : null);
+  };
+  const plain = (v, re) => { const r = resolveVar(v); return (r && re.test(r) ? r : null); };
   const want = {
-    // Like the generator, only a plain number or pixel length counts; a var() in the title rule keeps the base token.
-    font_weight: parseInt((v => (v && /^\d+$/.test(v) ? v : null))(titleDecl(css, "font-weight")) || tok(base, "--font-weight-normal") || "400", 10),
-    font_size_px: parseInt((v => (v && /^\d+px$/.test(v) ? v : null))(titleDecl(css, "font-size")) || tok(base, "--font-size-base") || "14", 10),
+    font_weight: parseInt(plain(titleDecl(css, "font-weight"), /^\d+$/) || tok(base, "--font-weight-normal") || "400", 10),
+    font_size_px: parseInt(plain(titleDecl(css, "font-size"), /^\d+px$/) || tok(base, "--font-size-base") || "14", 10),
   };
   const p = parse(gen);
   const have = { font_weight: Number(p.num("font_weight")), font_size_px: Number(p.num("font_size_px")) };

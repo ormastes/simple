@@ -1,6 +1,6 @@
 # SPKC P3 authority-publication atomic journal is non-admitted
 
-Status: VERIFICATION_PENDING (2026-12-24, vpclean-l2). The four faults are repaired and the 28 Node tests pass; missing: a decision on the scope stage3, which Node code cannot meet; see blk_vpl2_spkc_close_form.
+Status: FIXED (2026-12-31, lane6-tooling-wave2, commit 699c2e6b6505). Repaired remaining readNoSymlinkFile TOCTOU ENOENT in authority_publication_journal.js, verified 28/28 Node tests twice + SSpec wrappers (spipe_authority_publication_journal_repro_spec.spl 1/1, spipe_authority_publication_journal_prevention_spec.spl 2/2).
 
 ## Defect
 

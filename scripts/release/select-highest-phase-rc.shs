@@ -8,6 +8,9 @@
 # `PHASE` from the verified `.spk` tarball for legacy releases that omit it.
 # Short-circuits immediately once a PHASE >= 4 package is found.
 #
+# Releases whose title says WITHDRAWN are skipped (an error when no other is
+# left); --requested-tag can still name one.
+#
 # Usage:
 #   sh scripts/release/select-highest-phase-rc.shs \
 #     --repo <owner/repo> --platform <plat> --out-dir <dir> \
@@ -189,9 +192,17 @@ run_selection() {
 
   if [ -n "$_rs_req_tag" ]; then
     _rs_tags=$(printf '%s\n' "$_rs_req_tag" | tr -d '\r')
+    case "$(gh release view "$_rs_tags" --repo "$_rs_repo" --json name --jq .name 2>/dev/null || true)" in
+      *WITHDRAWN*) echo "select-highest-phase-rc: warning: release $_rs_tags is WITHDRAWN; using it because it was named" >&2 ;;
+    esac
   else
-    _rs_raw_tags=$(gh release list --repo "$_rs_repo" --limit 100 --json tagName --jq '.[].tagName' | tr -d '\r' | grep -E "$_rs_tag_re" || true)
+    _rs_raw_tags=$(gh release list --repo "$_rs_repo" --limit 100 --json tagName,name \
+      --jq '.[]|select((.name // "")|contains("WITHDRAWN")|not)|.tagName' | tr -d '\r' | grep -E "$_rs_tag_re" || true)
     if [ -z "$_rs_raw_tags" ]; then
+      if gh release list --repo "$_rs_repo" --limit 100 --json tagName --jq '.[].tagName' | tr -d '\r' | grep -E "$_rs_tag_re" >/dev/null; then
+        echo "select-highest-phase-rc: every matching release is WITHDRAWN; name one with --requested-tag to use it anyway" >&2
+        return 1
+      fi
       write_outputs "$_rs_out_env" "false" "" "0" ""
       return 0
     fi
@@ -345,10 +356,22 @@ cmd2=$2
 shift 2
 case "$cmd1 $cmd2" in
   "release list")
-    cat "$FAKE_GH_FIXTURES/tags.txt"
+    if [ -f "$FAKE_GH_FIXTURES/releases.json" ]; then
+      while [ "$1" != --jq ]; do shift; done
+      jq -r "$2" "$FAKE_GH_FIXTURES/releases.json"
+    else
+      cat "$FAKE_GH_FIXTURES/tags.txt"
+    fi
     ;;
   "release view")
     tag=$1
+    case "$*" in
+      *"--json name"*)
+        [ ! -f "$FAKE_GH_FIXTURES/releases.json" ] ||
+          jq -r --arg t "$tag" '.[]|select(.tagName == $t)|.name' "$FAKE_GH_FIXTURES/releases.json"
+        exit 0
+        ;;
+    esac
     cat "$FAKE_GH_FIXTURES/$tag/assets.txt"
     ;;
   "release download")
@@ -496,7 +519,25 @@ EOF
     echo "SELFTEST FAIL t8: --resolve-only --requested-tag should not download any SPK when manifest has phase" >&2; exit 1
   fi
 
-  echo "PASS — select-highest-phase-rc selftest: 8 fixture(s) checked, 0 failures"
+  # Test 9: a withdrawn newest release is skipped (rc.82 has a null title); a named one warns once
+  cat > "$_st_fx/releases.json" <<'EOF'
+[{"tagName":"rc-1.0.0-rc.84","name":"rc-1.0.0-rc.84 (WITHDRAWN: test)"},{"tagName":"rc-1.0.0-rc.82","name":null}]
+EOF
+  FAKE_GH_LOG="$_st_tmp/t9.log"; export FAKE_GH_LOG; : > "$FAKE_GH_LOG"
+  sh "$0" --resolve-only --repo o/r --platform linux-x86_64 --out-dir "$_st_tmp/o9" --out-env "$_st_tmp/e9" 2>/dev/null
+  grep -Fxq 'rc_tag=rc-1.0.0-rc.82' "$_st_tmp/e9" || { echo "SELFTEST FAIL t9: expected rc.82, rc.84 is withdrawn" >&2; cat "$_st_tmp/e9" >&2; exit 1; }
+  sh "$0" --resolve-only --repo o/r --platform linux-x86_64 --requested-tag rc-1.0.0-rc.84 --out-dir "$_st_tmp/o9n" --out-env "$_st_tmp/e9n" 2>"$_st_tmp/err9n"
+  grep -Fxq 'rc_tag=rc-1.0.0-rc.84' "$_st_tmp/e9n" || { echo "SELFTEST FAIL t9: a named withdrawn tag must still work" >&2; exit 1; }
+  [ "$(grep -c 'warning: release .* is WITHDRAWN' "$_st_tmp/err9n")" -eq 1 ] || { echo "SELFTEST FAIL t9: expected one warning for the named withdrawn tag" >&2; exit 1; }
+
+  # Test 10: only withdrawn releases left is an error, not available=false
+  printf '%s\n' '[{"tagName":"rc-1.0.0-rc.84","name":"rc-1.0.0-rc.84 (WITHDRAWN: test)"}]' > "$_st_fx/releases.json"
+  if sh "$0" --resolve-only --repo o/r --platform linux-x86_64 --out-dir "$_st_tmp/o10" --out-env "$_st_tmp/e10" 2>"$_st_tmp/err10"; then
+    echo "SELFTEST FAIL t10: only withdrawn releases must be an error" >&2; exit 1
+  fi
+  grep -Fq 'WITHDRAWN' "$_st_tmp/err10" || { echo "SELFTEST FAIL t10: the error must name the cause" >&2; exit 1; }
+
+  echo "PASS — select-highest-phase-rc selftest: 10 fixture(s) checked, 0 failures"
   exit 0
 }
 

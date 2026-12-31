@@ -2,7 +2,7 @@
 
 - **Found:** 2026-12-23, while fixing the same fault for liquid and glass (commit dcb02cc34cfba).
 - **Severity:** P3.
-- **Status:** open. Decided 2026-12-23: fix after the theme comparison, as its own commit.
+- **Status:** CLOSED (FIXED, 2026-12-31, commit `78b0e08c83`). Resolved `.wm-title` `var(--font-weight-bold)` in `_material_from_css`, updated snapshots and `verify_snapshots.js`, verified `theme_package_spec.spl` 21/21 PASS and `theme_snapshot_title_weight_prevention_spec.spl` 2/2 PASS.
 
 ## Fault
 

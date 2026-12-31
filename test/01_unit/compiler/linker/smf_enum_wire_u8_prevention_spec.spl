@@ -1,0 +1,50 @@
+# @covers src/compiler/70.backend/linker/smf_enums.spl
+# @covers src/compiler/70.backend/linker/smf_header.spl
+# @covers src/compiler/99.loader/smf_image_exec.spl
+"""
+Prevention for SMF enum `.to_u8()` primitive-cast interception in Stage-2
+(selfhosted_run_refuses_smf_it_compiled_2026-12-23).
+Ensures SMF header/writer/loader encode and check Platform, Arch,
+CompressionType, and SmfAppType via explicit smf_*_wire_u8() functions rather
+than `.to_u8()` method calls that the Rust seed lowers as raw `movzbl %al` on
+heap-boxed enum pointers.
+"""
+use std.spec.{describe, it, expect}
+use std.io.{file_read}
+use compiler.backend.linker.smf_enums.{Platform, Arch, CompressionType, SmfAppType, smf_platform_wire_u8, smf_arch_wire_u8, smf_compression_wire_u8, smf_app_type_wire_u8}
+use compiler.backend.linker.smf_header.{SmfHeader, smf_header_check_machine}
+
+describe "SMF enum wire-byte encoding prevention":
+    it "round-trips Platform, Arch, CompressionType, and SmfAppType wire bytes":
+        expect(smf_platform_wire_u8(Platform.Any) as i64).to_equal(0)
+        expect(smf_platform_wire_u8(Platform.Linux) as i64).to_equal(1)
+        expect(smf_platform_wire_u8(Platform.Windows) as i64).to_equal(2)
+        expect(smf_platform_wire_u8(Platform.MacOS) as i64).to_equal(3)
+        expect(smf_platform_wire_u8(Platform.FreeBSD) as i64).to_equal(4)
+        expect(smf_platform_wire_u8(Platform.None_) as i64).to_equal(5)
+        expect(smf_arch_wire_u8(Arch.X86_64) as i64).to_equal(0)
+        expect(smf_arch_wire_u8(Arch.Aarch64) as i64).to_equal(1)
+        expect(smf_arch_wire_u8(Arch.Riscv64) as i64).to_equal(4)
+        expect(smf_arch_wire_u8(Arch.Wasm64) as i64).to_equal(7)
+        expect(smf_compression_wire_u8(CompressionType.None_) as i64).to_equal(0)
+        expect(smf_compression_wire_u8(CompressionType.Zstd) as i64).to_equal(1)
+        expect(smf_app_type_wire_u8(SmfAppType.Cli) as i64).to_equal(0)
+        expect(smf_app_type_wire_u8(SmfAppType.Gui) as i64).to_equal(2)
+
+    it "stamps exact platform=1 arch=0 bytes and validates known vs unknown machines":
+        val hdr = SmfHeader.new_v1_3(Platform.Linux, Arch.X86_64)
+        val bytes = hdr.to_bytes()
+        expect(bytes[6] as i64).to_equal(1)
+        expect(bytes[7] as i64).to_equal(0)
+        expect(smf_header_check_machine(bytes, 0).is_ok()).to_equal(true)
+        var bad = bytes
+        bad[7] = 241
+        expect(smf_header_check_machine(bad, 0).is_err()).to_equal(true)
+
+    it "uses smf_*_wire_u8 instead of .to_u8() in smf_header, smf_writer, and smf_image_exec":
+        val header_src = file_read("src/compiler/70.backend/linker/smf_header.spl")
+        val writer_src = file_read("src/compiler/70.backend/linker/smf_writer.spl")
+        val exec_src = file_read("src/compiler/99.loader/smf_image_exec.spl")
+        expect(header_src.contains(".to_u8()")).to_equal(false)
+        expect(writer_src.contains(".to_u8()")).to_equal(false)
+        expect(exec_src.contains(".to_u8()")).to_equal(false)

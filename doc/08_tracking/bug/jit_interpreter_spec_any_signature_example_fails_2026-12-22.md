@@ -1,6 +1,6 @@
 # jit_interpreter_spec: the `Any` signature example fails on MIR lowering
 
-**Status:** OPEN (P3)
+**Status:** FIXED (P3)
 **Date:** 2026-12-22
 
 `test/01_unit/compiler/backend/jit_interpreter_spec.spl`, example `handles Any, nil, Tuple, and payload enums in cache-key signatures without colliding`, fails with `expected true to equal false`. The other 4 of 5 pass.

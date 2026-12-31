@@ -13,13 +13,16 @@
 # image: `jmp [rip + slot]` on x86_64, `adrp x16; ldr x16, [x16]; br x16` on
 # aarch64, with the slot holding the 64-bit address.
 #
-# Planning and linking are pure: smf_image_plan_v1 lays the image out and
-# smf_image_link_v1 returns its relocated bytes for a given base address. Every
-# patch lands in that byte array, bounds checked, so a damaged file is an
-# error and never a write outside the mapping. Only smf_image_execute_main_v1
-# touches memory: one RW mapping, one copy, then code -> RX (which flushes the
-# instruction cache via rt_mprotect) and the GOT, read-only data and
-# .data.rel.ro* -> R. Nothing is ever writable and executable.
+# smf_image_execute_main_v1 plans with _smf_image_plan_fast_v1, which reads the
+# file's tables in place, and links with _smf_image_link_into_mapping_v1, which
+# copies the sections into one fresh RW mapping and patches them there. Every
+# offset, size and index from the file is checked by the plan, and every patch
+# against its section, so a damaged file is an error and never a write outside
+# the mapping. Then code -> RX (which flushes the instruction cache via
+# rt_mprotect) and the GOT, read-only data and .data.rel.ro* -> R. Nothing is
+# ever writable and executable.
+# smf_image_plan_v1 and smf_image_link_v1 are the pure reference: same layout
+# and same bytes, in an array instead of a mapping. The specs compare the two.
 #
 # Host symbols resolve only through native_host_symbol_address, a fixed name
 # table compiled into the runtime (src/runtime/runtime_alloc_observer.c,
@@ -43,12 +46,15 @@
 # - Mach-O: the object adapter does not read it.
 
 use compiler.backend.linker.smf_reader_memory.{SmfReaderMemory, SmfRelocEntry}
+use compiler.backend.linker.smf_enums.{smf_arch_wire_u8, smf_platform_wire_u8}
 use compiler.backend.linker.obj_taker.{SmfSymbol, SymbolType, SymbolBinding}
+use compiler.backend.linker.name_text.{linker_name_text}
 use compiler.loader.smf_segment_load.{smf_section_kind, smf_section_extent}
-use compiler.loader.smf_mmap_native.{native_alloc_exec_memory, native_write_exec_memory,
+use compiler.loader.smf_mmap_native.{native_alloc_exec_memory,
     native_make_executable, native_make_ro, native_flush_icache,
     native_free_exec_memory, native_call_function_0, native_host_symbol_address}
 use compiler.backend.linker.smf_meta.{smf_meta_entry_named}
+use std.common.text_bytes.{utf8_bytes_valid}
 use std.io_runtime.{file_read_bytes, host_os, host_arch}
 
 val SMF_IMAGE_PAGE: i64 = 4096
@@ -71,8 +77,8 @@ extern fn rt_ptr_write_i64(addr: i64, offset: i64, value: i64)
 extern fn rt_ptr_read_u8(addr: i64, offset: i64) -> i64
 @unsafe(reason: "nonnull borrowed byte-buffer 64-bit read with caller-owned bounds", capabilities: [ffi, raw_ptr])
 extern fn rt_ptr_read_i64(addr: i64, offset: i64) -> i64
-@unsafe(reason: "runtime UTF-8 byte decoder; contract: nil means bytes are not valid UTF-8", capabilities: [ffi])
-extern fn rt_bytes_to_text(bytes: [u8]) -> text?
+@unsafe(reason: "nonnull borrowed source is copied into an owned byte array", capabilities: [ffi, raw_ptr])
+extern fn rt_bytes_from_raw(addr: i64, length: i64) -> [u8]
 
 fn _smf_image_entry_is_relro(data: [u8], entry: i64) -> bool:
     if entry < 0 or entry + 64 > data.len():
@@ -163,48 +169,22 @@ fn _smf_fast_decode_sym_section(data: [u8], basis: i64, entry_off: i64, section_
         return Err("SMF symbol section index {raw} exceeds section count {section_count}")
     Ok(raw)
 
-fn _smf_fast_utf8_valid(bytes: [u8]) -> bool:
-    val n = bytes.len()
-    var i: i64 = 0
-    while i < n:
-        val b0 = bytes[i] as i64
-        if b0 < 0x80:
-            i = i + 1
-        elif b0 >= 0xC2 and b0 <= 0xDF:
-            if i + 1 >= n:
-                return false
-            val b1 = bytes[i + 1] as i64
-            if b1 < 0x80 or b1 > 0xBF:
-                return false
-            i = i + 2
-        elif b0 >= 0xE0 and b0 <= 0xEF:
-            if i + 2 >= n:
-                return false
-            val b1 = bytes[i + 1] as i64
-            val b2 = bytes[i + 2] as i64
-            if b1 < 0x80 or b1 > 0xBF or b2 < 0x80 or b2 > 0xBF:
-                return false
-            if b0 == 0xE0 and b1 < 0xA0:
-                return false
-            if b0 == 0xED and b1 >= 0xA0:
-                return false
-            i = i + 3
-        elif b0 >= 0xF0 and b0 <= 0xF4:
-            if i + 3 >= n:
-                return false
-            val b1 = bytes[i + 1] as i64
-            val b2 = bytes[i + 2] as i64
-            val b3 = bytes[i + 3] as i64
-            if b1 < 0x80 or b1 > 0xBF or b2 < 0x80 or b2 > 0xBF or b3 < 0x80 or b3 > 0xBF:
-                return false
-            if b0 == 0xF0 and b1 < 0x90:
-                return false
-            if b0 == 0xF4 and b1 > 0x8F:
-                return false
-            i = i + 4
-        else:
-            return false
-    true
+# True when the string table [start, end) is valid UTF-8 as a whole. Then every
+# name in it is valid that does not start inside a character (a name ends at a
+# NUL or at `end`, both character boundaries).
+fn _smf_fast_names_valid(data: [u8], basis: i64, start: i64, end: i64) -> bool:
+    if start < 0 or start >= end:
+        return true
+    var table: [u8] = []
+    if basis != 0:
+        unsafe(capabilities: [ffi, raw_ptr]):
+            table = rt_bytes_from_raw(basis + start, end - start)
+    else:
+        var at = start
+        while at < end:
+            table.push(data[at])
+            at = at + 1
+    table.len() == end - start and utf8_bytes_valid(table)
 
 fn _smf_fast_read_symbol_name(data: [u8], basis: i64, abs_offset: i64, str_limit: i64) -> Result<text, text>:
     var name_bytes: [u8] = []
@@ -217,16 +197,7 @@ fn _smf_fast_read_symbol_name(data: [u8], basis: i64, abs_offset: i64, str_limit
             break
         name_bytes.push(b as u8)
         pos = pos + 1
-    if name_bytes.len() == 0:
-        return Ok("")
-    if not _smf_fast_utf8_valid(name_bytes):
-        return Err("SMF symbol name at offset {abs_offset}: invalid UTF-8 in name")
-    var decoded_opt: text? = None
-    unsafe(capabilities: [ffi]):
-        decoded_opt = rt_bytes_to_text(name_bytes)
-    if val decoded = decoded_opt:
-        return Ok(decoded)
-    Err("SMF symbol name at offset {abs_offset}: invalid UTF-8 in name")
+    linker_name_text(name_bytes, "SMF symbol name at offset {abs_offset}")
 
 fn _smf_fast_read_symbol_name_by_index(data: [u8], basis: i64, data_len: i64, sym_table_off: i64, str_off: i64, str_limit: i64, sym_index: i64) -> text:
     val entry_off = sym_table_off + sym_index * 56
@@ -493,7 +464,7 @@ pub fn smf_image_plan_v1(data: [u8]) -> Result<SmfImagePlanV1, text>:
             got_of_symbol[target] = got_symbols.len()
             got_symbols.push(target)
 
-    val arch_byte = reader.header.arch.to_u8() as i64
+    val arch_byte = smf_arch_wire_u8(reader.header.arch) as i64
     val is_x86_64 = arch_byte == 0
     val is_aarch64 = arch_byte == 1
     val veneer_size = if is_aarch64: SMF_IMAGE_AARCH64_VENEER_SIZE else: SMF_IMAGE_VENEER_SIZE
@@ -580,7 +551,7 @@ pub fn smf_image_plan_v1(data: [u8]) -> Result<SmfImagePlanV1, text>:
         veneer_base: veneer_base, got_base: got_base, names_base: names_base, code_end: code_end,
         rodata_end: rodata_end, total: total, entry_offset: entry_offset,
         init_offsets: init_offsets,
-        x86_64: is_x86_64, platform_code: reader.header.platform.to_u8() as i64,
+        x86_64: is_x86_64, platform_code: smf_platform_wire_u8(reader.header.platform) as i64,
         aarch64: is_aarch64))
 
 # Relocated bytes of a planned image mapped at `base`. `host_addrs` holds one
@@ -959,6 +930,8 @@ fn _smf_image_plan_fast_v1(data: [u8]) -> Result<(SmfImagePlanV1, [i64]), text>:
     var got_of_symbol: [i64] = []
     var main_candidates: [i64] = []
     var init_candidates: [i64] = []
+    # An undecodable name is an error for every symbol, referenced or not.
+    val names_valid = _smf_fast_names_valid(data, basis, str_off, str_limit)
     var sym_idx = 0
     while sym_idx < sym_count:
         host_of_symbol.push(-1)
@@ -980,15 +953,19 @@ fn _smf_image_plan_fast_v1(data: [u8]) -> Result<(SmfImagePlanV1, [i64]), text>:
             name_off = _smf_fast_read_u32_i64(data, 0, data_len, entry_off)
             sym_type = data[entry_off + 8] as i64
             binding_raw = data[entry_off + 9] as i64
+        val abs_name = str_off + name_off
+        var first: i64 = 0
+        if abs_name >= 0 and abs_name < str_limit:
+            first = _smf_fast_read_u8(data, basis, abs_name)
+        # 0x80..0xBF: the name starts inside a character.
+        if not names_valid or (first >= 0x80 and first < 0xC0):
+            val _checked = _smf_fast_read_symbol_name(data, basis, abs_name, str_limit)?
         val sec_idx = _smf_fast_decode_sym_section(data, basis, entry_off, section_count, sym_type)?
         if sec_idx >= 0:
-            val abs_name = str_off + name_off
-            if abs_name >= 0 and abs_name < str_limit:
-                val first = _smf_fast_read_u8(data, basis, abs_name)
-                if first == 109 and _smf_fast_name_is_main(data, basis, abs_name, str_limit):
-                    main_candidates.push(sym_idx)
-                elif first == 95 and binding_raw != 2 and _smf_fast_name_is_module_init(data, basis, abs_name, str_limit):
-                    init_candidates.push(sym_idx)
+            if first == 109 and _smf_fast_name_is_main(data, basis, abs_name, str_limit):
+                main_candidates.push(sym_idx)
+            elif first == 95 and binding_raw != 2 and _smf_fast_name_is_module_init(data, basis, abs_name, str_limit):
+                init_candidates.push(sym_idx)
         sym_idx = sym_idx + 1
 
     # Stream raw 24-byte relocations directly from data (zero SmfRelocEntry allocs).
@@ -1074,7 +1051,7 @@ fn _smf_image_plan_fast_v1(data: [u8]) -> Result<(SmfImagePlanV1, [i64]), text>:
             got_symbols.push(target)
         reloc_idx = reloc_idx + 1
 
-    val arch_byte = reader.header.arch.to_u8() as i64
+    val arch_byte = smf_arch_wire_u8(reader.header.arch) as i64
     val is_x86_64 = arch_byte == 0
     val is_aarch64 = arch_byte == 1
     val veneer_size = if is_aarch64: SMF_IMAGE_AARCH64_VENEER_SIZE else: SMF_IMAGE_VENEER_SIZE
@@ -1164,7 +1141,7 @@ fn _smf_image_plan_fast_v1(data: [u8]) -> Result<(SmfImagePlanV1, [i64]), text>:
         veneer_base: veneer_base, got_base: got_base, names_base: names_base, code_end: code_end,
         rodata_end: rodata_end, total: total, entry_offset: entry_offset,
         init_offsets: init_offsets,
-        x86_64: is_x86_64, platform_code: reader.header.platform.to_u8() as i64,
+        x86_64: is_x86_64, platform_code: smf_platform_wire_u8(reader.header.platform) as i64,
         aarch64: is_aarch64)
     val meta: [i64] = [sym_table_off, sym_count, str_off, str_limit, reloc_off, reloc_count, reloc_mode, section_count]
     Ok((plan, meta))
