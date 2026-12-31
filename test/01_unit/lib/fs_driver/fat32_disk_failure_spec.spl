@@ -137,7 +137,8 @@ fn _df_two_files() -> Fat32Core:
     expect(core.mkdir("/SUB").is_ok()).to_equal(true)
     _df_write(core, "/SUB/B.TXT", 600, 66u8)
     _df_write(core, "/A.TXT", 1, 65u8)
-    # A new mount has read nothing yet.
+    # The volume is clean again, and a new mount has read nothing yet.
+    expect(core.sync().is_ok()).to_equal(true)
     _df_mount()
 
 fn _df_bytes(size: i64, byte: u8) -> [u8]:
@@ -298,8 +299,9 @@ describe "FAT32 on a disk that fails":
                         expect(_df_content(again, "/A.TXT")).to_equal(-1)
             # 3 for the clean mark: the other FAT with each kind, and the first one when
             # its write is lost. replace: 8 more, freeing the two old clusters in both FATs
-            # with each kind. rename: 1 more, the old name's deletion that did reach the disk.
-            val expected = if change == "replace": 11 else: 4
+            # with each kind, and 2 more, the new entry and the old name's deletion that did
+            # reach the disk. rename: 1 more, the old name's deletion that did reach the disk.
+            val expected = if change == "replace": 13 else: 4
             expect("{change} {seen}").to_equal("{change} {expected}")
 
     it "blocks changes when it cannot see whether a rename was cut":
@@ -583,6 +585,8 @@ describe "FAT32 on a disk that fails":
         # and the new entry are two writes that the disk can swap.
         var core = _df_format()
         _df_write(core, "/A.TXT", 512, 65u8)
+        # Clean, or the next mount frees the clusters that no file uses.
+        expect(core.sync().is_ok()).to_equal(true)
         for copy in [DF_FAT, DF_FAT + 2]:
             var full = _df_sectors[copy]
             for entry in 4..128:
@@ -594,6 +598,8 @@ describe "FAT32 on a disk that fails":
         core = _df_mount()
         val handle = core.open("/A.TXT").unwrap()
         expect(core.seek(handle, 512).is_ok()).to_equal(true)
+        # The mark "not clean" is in the sector of the link.
+        expect(core._begin_changes().is_ok()).to_equal(true)
         _df_log = []
         expect(core.write(handle, _df_bytes(512, 66u8), 512).is_ok()).to_equal(true)
         val used = _df_log.index_of(DF_FAT + 1)
@@ -1041,7 +1047,11 @@ describe "FAT32 on a disk that fails":
         var core = _df_format()
         _df_write(core, "/A.BIN", 700, 7u8)
         expect(core.sync().is_ok()).to_equal(true)
-        expect(_df_log[_df_log.len() - 1]).to_equal(-1)
+        # Only the mark "clean" comes after it, in both FATs. If that gets lost, the
+        # next mount searches the volume.
+        val end = _df_log.len()
+        expect(_df_log[end - 3:end] == [-1, DF_FAT + 2, DF_FAT]).to_equal(true)
+        expect((_df_sectors[DF_FAT][7] & 8u8) != 0u8).to_equal(true)
         _df_write(core, "/B.BIN", 700, 8u8)
         _df_bad_flush = 0
         expect(core.sync().is_err()).to_equal(true)
