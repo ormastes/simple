@@ -410,12 +410,45 @@ impl MirLowering:
         of an `any?`), the inverse of `box_tuple_for_any_v1`; any other local is
         returned unchanged. A word that is no runtime tuple gives nil members."""
         val fields = self.tuple_slot_types_v1(declared)
-        if fields.len() == 0 or not self.local_is_any_or_optional_any_v1(local):
+        if fields.len() == 0:
+            return local
+        if not self.local_is_any_or_optional_any_v1(local):
+            if self.local_is_bare_type_param_v1(local) and (self.local_mir_type_of(local) ?? MirType.unit()).kind == MirTypeKind.I64:
+                return self.tuple_of_type_param_v1(local, declared, fields)
             return local
         val word = if self.local_is_list_element_word_v1(local): local else: self.option_payload_or_self(local)
         val rebuilt = self.rebuild_tuple_dict_key_v1(word, Some(declared), fields, true)
         self.remember_local_hir_type(rebuilt.id, declared, 0, 0)
         rebuilt
+
+    me tuple_of_type_param_v1(local: LocalId, declared: HirType, fields: [MirType]) -> LocalId:
+        """The native tuple for a `T` word. A generic body hands on either form:
+        `fn first<T>(xs: [any]) -> T` a runtime tuple, `fn id<T>(x: T) -> T` the
+        native one it got; only the runtime can tell them apart."""
+        var b = self.builder
+        val arity = b.emit_call_value(tuple_key_runtime_v1("rt_tuple_len", 1, MirType.i64()), [mir_operand_copy(local)], MirType.i64())
+        val boxed = b.emit_binop(MirBinOp.Ge, mir_operand_copy(arity), mir_operand_const_int(0), MirType.bool())
+        val opened = b.new_temp(MirType(kind: MirTypeKind.Tuple(fields)))
+        val boxed_block = b.new_block(Some("tuple_word_boxed"))
+        val native_block = b.new_block(Some("tuple_word_native"))
+        val merge_block = b.new_block(Some("tuple_word_merge"))
+        b.terminate_if(mir_operand_copy(boxed), boxed_block, native_block)
+        b.switch_to_block(boxed_block)
+        self.builder = b
+        val rebuilt = self.rebuild_tuple_dict_key_v1(local, Some(declared), fields, true)
+        b = self.builder
+        b.emit_copy(opened, rebuilt)
+        b.terminate_goto(merge_block)
+        b.switch_to_block(native_block)
+        self.builder = b
+        val native = self.native_tuple_of_word_v1(local, declared)
+        b = self.builder
+        b.emit_copy(opened, native)
+        b.terminate_goto(merge_block)
+        b.switch_to_block(merge_block)
+        self.builder = b
+        self.remember_local_hir_type(opened.id, declared, 0, 0)
+        opened
 
     fn locals_typed_v1(scalar: bool) -> Dict<i64, bool>:
         """Locals whose every recorded type is a text / array / dict / tuple

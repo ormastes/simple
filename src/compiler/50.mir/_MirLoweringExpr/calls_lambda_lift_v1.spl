@@ -675,6 +675,7 @@ impl MirLowering:
                                                         recovered_tuple_param = true
                                                 case _: ()
                                     elif val bound_hir = erased_callback_hir_binding_lookup_v1(binder_name):
+                                        if bound_hir.kind == HirTypeKind.Any: param_hir = bound_hir
                                         if not lw.struct_value_syms.contains(argument_local.id):
                                             val bound_record = self.optional_payload_struct_name(bound_hir)
                                             if bound_record != "":
@@ -714,6 +715,7 @@ impl MirLowering:
                             if param_ann != None:
                                 match param_ann.kind:
                                     case HirTypeKind.Infer(_, _): ()
+                                    case HirTypeKind.Any: lw.mark_any_word_v1(argument_local)
                                     case HirTypeKind.Str:
                                         lw.mark_tagged_text_local(argument_local.id)
                                         lw.remember_local_hir_type(argument_local.id, param_ann, 0, 0)
@@ -1396,6 +1398,8 @@ impl MirLowering:
                     needs_adapt = true
             elif self.erased_type_param_name_v1(expected_params[pi]) == "" and actual_params[pi].kind == HirTypeKind.Any and expected_params[pi].kind != HirTypeKind.Any:
                 needs_adapt = true
+            if self.tuple_callback_slot_differs_v1(expected_params[pi], actual_params[pi]):
+                needs_adapt = true
             pi = pi + 1
         var decode_any_ret = false
         if self.erased_type_param_name_v1(expected_ret) != "" and self.erased_type_param_name_v1(actual_ret) == "":
@@ -1422,6 +1426,35 @@ impl MirLowering:
         val adapter_body = HirExpr(kind: HirExprKind.Call(arg_value, adapter_args, []), has_type_: true, type_: actual_ret, span: arg_value.span)
         val adapter = HirExpr(kind: HirExprKind.Lambda(adapter_params, adapter_body, []), has_type_: false, type_: expected_fn_type, span: arg_value.span)
         self.lower_lambda_value_for_type(adapter, Some(expected_fn_type), false, [], None, false, -1, decode_any_ret)
+
+    me tuple_callback_slot_differs_v1(slot: HirType, param: HirType) -> bool:
+        """`slot` is a `T` this call binds to a tuple where the function takes an
+        `any`, or to an `any` where it takes a tuple: the two forms differ."""
+        val binder = self.erased_type_param_name_v1(slot)
+        if binder == "": return false
+        if val bound = erased_callback_hir_binding_lookup_v1(binder):
+            return match (bound.kind, param.kind):
+                case (HirTypeKind.Tuple(_), HirTypeKind.Any): true
+                case (HirTypeKind.Any, HirTypeKind.Tuple(_)): true
+                case _: false
+        false
+
+    me tuple_callback_bindings_v1(callback: HirExpr, slot: HirType, bindings: Dict<text, HirType>) -> Dict<text, HirType>:
+        """`bindings` when the function value `callback` needs an adapter for a
+        tuple (`tuple_callback_slot_differs_v1`), else none."""
+        val none: Dict<text, HirType> = {}
+        if bindings.len() == 0: return none
+        if val actual = self.resolve_callable_arg_actual_hir_type_v1(callback):
+            match (slot.kind, actual.kind):
+                case (HirTypeKind.Function(expected, _, _), HirTypeKind.Function(params, _, _)):
+                    val outer = erased_callback_hir_bindings_swap_v1(bindings)
+                    var differs = false
+                    for i in 0..expected.len():
+                        if i < params.len() and self.tuple_callback_slot_differs_v1(expected[i], params[i]): differs = true
+                    val _ = erased_callback_hir_bindings_swap_v1(outer)
+                    if differs: return bindings
+                case _: ()
+        none
 
     me adapt_any_param_callable_arg_v1(arg_value: HirExpr, expected_params: [HirType], expected_fn_type: HirType) -> MirOperand?:
         """A named function whose body reads a tagged word for an untyped
