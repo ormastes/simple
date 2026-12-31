@@ -1,0 +1,71 @@
+"""Compiler staging of the RT/HAL plan: the rank comes from the @rt declarations,
+the identity from the canonical plan, and both reach the host call as literals."""
+# @cover src/compiler/35.semantics/rt_hal_tag.spl 60%
+# @cover src/compiler/50.mir/mir_rt_hal_boundary.spl 60%
+
+use std.spec
+use std.common.env_access.plan_sdn.{env_access_plan_parse_sdn_v1, env_access_plan_canonical_identity_v1}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_rt_hal_boundary.{inject_rt_hal_controller_finalize}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.semantics.rt_hal_tag.{validate_rt_hal_tags, rt_hal_compilation_required_assurance_rank, rt_hal_compilation_plan_identity}
+
+fn plan(rank: i64) -> text:
+    "{schema: simple-env-access-plan-v1, version: 1, plan_id: cold-main, canonical_repo_root: /workspace/repo" +
+        ", max_total_bytes: 512, max_processes: 1, instructions: []" +
+        ", tools: [{tool_id: c-tool, canonical_path: /workspace/tools/c-tool, identity_hash: \"sha256:" + "a".repeat(64) + "\"}]" +
+        ", hardware_probes: []" +
+        ", rt_hal_operations: [{operation_id: \"clock.spl::clock_read\", c_adapter_id: 1, rust_adapter_id: 0, effect_capable: false, c_effect_adapter_id: 0, rust_effect_adapter_id: 0}]" +
+        ", install: {compare_c: true, compare_rust: false, c_tool_id: c-tool, rust_tool_id: \"\", worker_count: 1, queue_capacity: 1, timeout_ticks: 100, max_output_bytes: 128, required_assurance_rank: " + rank.to_text() + "}" + "}"
+
+fn validate(source: text) -> text:
+    var lowering = HirLowering.with_filename("clock.spl")
+    val hir = lowering.lower_module(parse_and_build_module(source, "clock.spl"))
+    validate_rt_hal_tags({"clock": hir}, "/clock-plan.sdn").join("\n")
+
+fn literal(operand: MirOperand) -> text:
+    match operand.kind:
+        case MirOperandKind.Const(MirConstValue.Str(value), _): value
+        case MirOperandKind.Const(MirConstValue.Int(value), _): value.to_text()
+        case _: "not a literal"
+
+# The first instruction as "callee|arg|arg...".
+fn first_call(function: MirFunction) -> text:
+    match function.blocks[0].instructions[0].kind:
+        case MirInstKind.Call(_, callee, args):
+            var parts = [literal(callee)]
+            for arg in args: parts.push(literal(arg))
+            parts.join("|")
+        case _: "not a call"
+
+describe "RT/HAL plan staging":
+    it "binds the declared rank and the canonical plan identity":
+        expect(validate("@rt(hal, c)\nfn clock_read() -> i64:\n    0\n")).to_equal("")
+        expect(rt_hal_compilation_required_assurance_rank()).to_equal(3)
+        val expected = env_access_plan_canonical_identity_v1(env_access_plan_parse_sdn_v1(plan(3)).unwrap()).unwrap()
+        expect(rt_hal_compilation_plan_identity(plan(3)).unwrap()).to_equal(expected)
+
+    it "refuses a plan that claims another rank or does not parse":
+        expect(validate("@rt(hal, c)\nfn clock_read() -> i64:\n    0\n")).to_equal("")
+        expect(rt_hal_compilation_plan_identity(plan(2)).unwrap_err()).to_equal("E-RT-HAL-CONFIG: EnvAccessPlan assurance rank 2 does not match the declared @rt(hal) rank 3")
+        expect(rt_hal_compilation_plan_identity("{}").is_err()).to_equal(true)
+
+    it "drops the rank when nothing is compared":
+        expect(validate("@rt(hal)\nfn clock_read() -> i64:\n    0\n")).to_equal("")
+        expect(rt_hal_compilation_required_assurance_rank()).to_equal(0)
+
+    it "starts the program with the staged installer and its literal rank and identity":
+        var hir_lowering = HirLowering.with_filename("start.spl")
+        val hir = hir_lowering.lower_module(parse_and_build_module("fn start() -> i64:\n    0\n", "start.spl"))
+        var mir_lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+        val mir = mir_lowering.lower_module(hir)
+        var calls: [text] = []
+        for function in mir.functions.values():
+            calls.push(first_call(inject_rt_hal_controller_finalize(function, "/clock-plan.sdn", 3, "c".repeat(64))))
+        expect(calls).to_equal(["rt_hal_compiler_stage_isolated_exact_host_from_plan_path_or_fail|/clock-plan.sdn|3|" + "c".repeat(64)])
