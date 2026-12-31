@@ -1,0 +1,129 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/calls_lambda_lift_v1.spl
+# @req REQ-SSPEC-COMPILER
+#
+# Reproducer spec for native_bounded_generic_function_value_crash_2026-12-31:
+# Naming a function with a trait-bounded type parameter (`fn k<T: Area>(x: T) -> f64`)
+# or an explicit trait-object parameter (`fn m(x: Area) -> f64`) as a concrete
+# function value (`fn(Sq) -> f64`) must adapt the concrete argument into the
+# expected trait object before invoking the callee, both in the same module and
+# across module imports, while preserving `fn id_area<T: Area>(x: T) -> T` values.
+
+use std.spec.{describe, it, expect}
+use test.helpers.native_program_run.{native_program_output}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val OWN_AREA_MOD = r"""
+pub trait Area:
+    fn area() -> f64
+
+pub struct Sq:
+    w: f64
+
+impl Area for Sq:
+    fn area() -> f64:
+        self.w * self.w
+
+pub fn k<T: Area>(x: T) -> f64:
+    x.area()
+
+pub fn m(x: Area) -> f64:
+    x.area()
+
+pub fn keep<T: Area>(x: T) -> T:
+    x
+"""
+
+fn run_imported(tag: text, app_body: text) -> text:
+    val own_name = "bounded_fnval_own_" + tag
+    val app_name = "bounded_fnval_app_" + tag
+    native_modules_output(
+        [own_name, app_name],
+        [OWN_AREA_MOD, "use " + own_name + ".{Sq, k, m, keep}\n" + app_body],
+        "bounded_fnval_repro_imp_" + tag
+    )
+
+describe "native bounded-generic and trait-parameter function values (bug native_bounded_generic_function_value_crash_2026-12-31)":
+    it "calls a same-module trait-bounded generic function through a concrete fn(Sq) -> f64 value":
+        val src = r"""
+trait Area:
+    fn area() -> f64
+
+struct Sq:
+    w: f64
+
+impl Area for Sq:
+    fn area() -> f64:
+        self.w * self.w
+
+fn k<T: Area>(x: T) -> f64:
+    x.area()
+
+fn main():
+    val f: fn(Sq) -> f64 = k
+    print("{f(Sq(w: 3.5))}")
+"""
+        expect(native_program_output(src, "bounded_fnval_repro_same_mod")).to_equal("12.25\n")
+
+    it "calls an imported trait-bounded generic function through fn(Sq) -> f64 alongside direct calls":
+        expect(run_imported("bounded", r"""
+fn main():
+    val f: fn(Sq) -> f64 = k
+    val via_val = f(Sq(w: 3.5))
+    val direct = k(Sq(w: 1.5))
+    print("{via_val} {direct}")
+""")).to_equal("12.25 2.25\n")
+
+    it "calls an explicit trait-parameter fn(Area) -> f64 stored as fn(Sq) -> f64 in same and imported modules":
+        val same_src = r"""
+trait Area:
+    fn area() -> f64
+
+struct Sq:
+    w: f64
+
+impl Area for Sq:
+    fn area() -> f64:
+        self.w * self.w
+
+fn m(x: Area) -> f64:
+    x.area()
+
+fn main():
+    val f: fn(Sq) -> f64 = m
+    print("{f(Sq(w: 3.5))}")
+"""
+        expect(native_program_output(same_src, "bounded_fnval_repro_trait_param_same")).to_equal("12.25\n")
+        expect(run_imported("trait_param", r"""
+fn main():
+    val f: fn(Sq) -> f64 = m
+    print("{f(Sq(w: 4.0))} {m(Sq(w: 2.0))}")
+""")).to_equal("16.0 4.0\n")
+
+    it "preserves bounded generic fn<T: Area>(x: T) -> T stored as fn(Sq) -> Sq in same and imported modules":
+        val same_src = r"""
+trait Area:
+    fn area() -> f64
+
+struct Sq:
+    w: f64
+
+impl Area for Sq:
+    fn area() -> f64:
+        self.w * self.w
+
+fn keep<T: Area>(x: T) -> T:
+    x
+
+fn main():
+    val f: fn(Sq) -> Sq = keep
+    val s = f(Sq(w: 3.5))
+    print("{s.area()}")
+"""
+        expect(native_program_output(same_src, "bounded_fnval_repro_keep_same")).to_equal("12.25\n")
+        expect(run_imported("keep", r"""
+fn main():
+    val f: fn(Sq) -> Sq = keep
+    val a = f(Sq(w: 3.5))
+    val b = keep(Sq(w: 1.5))
+    print("{a.area()} {b.area()}")
+""")).to_equal("12.25 2.25\n")
