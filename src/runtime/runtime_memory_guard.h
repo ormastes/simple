@@ -91,8 +91,14 @@ static RT_MEM_GUARD_MAYBE_UNUSED size_t rt_mem_guard_resolve_page_size(void) {
 #define RT_MEM_GUARD_OWNER_MAX 48
 #define RT_MEM_GUARD_REPORT_MAX 320
 
+/* Threads, without a lock (the fault handler reads the table): a slot belongs
+ * to who puts RT_MEM_GUARD_CLAIMED into its empty user_ptr, then to the owner
+ * of the block, then to who sets `freed`, then to who exchanges it out of the
+ * free ring. */
+#define RT_MEM_GUARD_CLAIMED ((uint8_t*)1)
+
 typedef struct RtMemGuardSlot {
-    uint8_t* user_ptr;   /* NULL = empty array slot, free for reuse */
+    uint8_t* user_ptr;   /* atomic; NULL = empty array slot, free for reuse */
     uint8_t* page_base;
     size_t total_pages;
     size_t size;         /* requested (unpadded) size, for realloc/reporting */
@@ -102,9 +108,8 @@ typedef struct RtMemGuardSlot {
 
 static RtMemGuardSlot rt_mem_guard_slots[RT_MEM_GUARD_MAX_SLOTS];
 static size_t rt_mem_guard_slot_hwm = 0; /* high-water mark of used indices */
-static uintptr_t rt_mem_guard_free_ring[RT_MEM_GUARD_FREE_RING_CAP];
-static size_t rt_mem_guard_free_ring_head = 0;
-static size_t rt_mem_guard_free_ring_len = 0;
+static RtMemGuardSlot* rt_mem_guard_free_ring[RT_MEM_GUARD_FREE_RING_CAP];
+static size_t rt_mem_guard_free_ring_write = 0;
 static uint64_t rt_mem_guard_sample_counter = 0;
 static int64_t rt_mem_guard_sampled_total = 0;
 
@@ -129,22 +134,27 @@ static RT_MEM_GUARD_MAYBE_UNUSED size_t rt_mem_guard_record_slot(uint8_t* user_p
                                        size_t total_pages, size_t size) {
     size_t idx = RT_MEM_GUARD_MAX_SLOTS;
     for (size_t i = 0; i < RT_MEM_GUARD_MAX_SLOTS; i++) {
-        if (rt_mem_guard_slots[i].user_ptr == NULL) { idx = i; break; }
+        uint8_t* empty = NULL;
+        if (__atomic_load_n(&rt_mem_guard_slots[i].user_ptr, __ATOMIC_RELAXED) == NULL &&
+            __atomic_compare_exchange_n(&rt_mem_guard_slots[i].user_ptr, &empty, RT_MEM_GUARD_CLAIMED, 0,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) { idx = i; break; }
     }
     if (idx == RT_MEM_GUARD_MAX_SLOTS) return idx;
     RtMemGuardSlot* s = &rt_mem_guard_slots[idx];
     s->page_base = page_base;
     s->total_pages = total_pages;
     s->size = size;
-    s->freed = 0;
+    __atomic_store_n(&s->freed, 0, __ATOMIC_RELAXED);
     size_t k = 0;
     while (k + 1 < RT_MEM_GUARD_OWNER_MAX && rt_mem_guard_cur_owner[k] != '\0') {
         s->owner[k] = rt_mem_guard_cur_owner[k];
         k++;
     }
     s->owner[k] = '\0';
-    s->user_ptr = user_ptr; /* published last: NULL means empty */
-    if (idx >= rt_mem_guard_slot_hwm) rt_mem_guard_slot_hwm = idx + 1;
+    size_t hwm = __atomic_load_n(&rt_mem_guard_slot_hwm, __ATOMIC_RELAXED);
+    while (hwm <= idx && !__atomic_compare_exchange_n(&rt_mem_guard_slot_hwm, &hwm, idx + 1, 0,
+                                                      __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+    __atomic_store_n(&s->user_ptr, user_ptr, __ATOMIC_RELEASE); /* published last */
     return idx;
 }
 
@@ -171,14 +181,16 @@ static RT_MEM_GUARD_MAYBE_UNUSED size_t rt_mem_guard_rep_num(char* buf, size_t p
  * overflow; otherwise a stray access to a live data page. */
 static RT_MEM_GUARD_MAYBE_UNUSED size_t rt_mem_guard_fault_report(uintptr_t addr, char* buf, size_t cap) {
     if (cap == 0) return 0;
-    for (size_t i = 0; i < rt_mem_guard_slot_hwm; i++) {
+    const size_t hwm = __atomic_load_n(&rt_mem_guard_slot_hwm, __ATOMIC_ACQUIRE);
+    for (size_t i = 0; i < hwm; i++) {
         const RtMemGuardSlot* s = &rt_mem_guard_slots[i];
-        if (s->user_ptr == NULL) continue;
+        const uint8_t* user_ptr = __atomic_load_n(&s->user_ptr, __ATOMIC_ACQUIRE);
+        if (user_ptr == NULL || user_ptr == RT_MEM_GUARD_CLAIMED) continue;
         uintptr_t lo = (uintptr_t)s->page_base;
         uintptr_t hi = lo + s->total_pages * RT_MEM_GUARD_PAGE_SIZE;
         if (addr < lo || addr >= hi) continue;
         const char* cls = "access";
-        if (s->freed) cls = "use-after-free";
+        if (__atomic_load_n(&s->freed, __ATOMIC_RELAXED)) cls = "use-after-free";
         else if (addr < lo + RT_MEM_GUARD_PAGE_SIZE) cls = "underflow";
         else if (addr >= hi - RT_MEM_GUARD_PAGE_SIZE) cls = "overflow";
         size_t p = 0;
@@ -187,7 +199,7 @@ static RT_MEM_GUARD_MAYBE_UNUSED size_t rt_mem_guard_fault_report(uintptr_t addr
         p = rt_mem_guard_rep_str(buf, p, cap, " addr=0x");
         p = rt_mem_guard_rep_num(buf, p, cap, addr, 1);
         p = rt_mem_guard_rep_str(buf, p, cap, " slot=0x");
-        p = rt_mem_guard_rep_num(buf, p, cap, (uintptr_t)s->user_ptr, 1);
+        p = rt_mem_guard_rep_num(buf, p, cap, (uintptr_t)user_ptr, 1);
         p = rt_mem_guard_rep_str(buf, p, cap, " size=");
         p = rt_mem_guard_rep_num(buf, p, cap, (uintptr_t)s->size, 0);
         p = rt_mem_guard_rep_str(buf, p, cap, " owner=");
@@ -199,12 +211,12 @@ static RT_MEM_GUARD_MAYBE_UNUSED size_t rt_mem_guard_fault_report(uintptr_t addr
     return 0;
 }
 
-static int rt_mem_guard_rate_cached = -1;
-static long rt_mem_guard_rate_value = 0;
+static long rt_mem_guard_rate_cached = -1;
 
 /* Cached SIMPLE_MEM_GUARD_RATE, read via getenv exactly once. 0 = disabled. */
 static RT_MEM_GUARD_MAYBE_UNUSED long rt_mem_guard_rate(void) {
-    if (rt_mem_guard_rate_cached < 0) {
+    long rate = __atomic_load_n(&rt_mem_guard_rate_cached, __ATOMIC_RELAXED);
+    if (rate < 0) {
 #if defined(_MSC_VER) || (defined(_WIN32) && defined(_UCRT))
         char* v = NULL;
         size_t value_size = 0;
@@ -212,19 +224,18 @@ static RT_MEM_GUARD_MAYBE_UNUSED long rt_mem_guard_rate(void) {
 #else
         const char* v = getenv("SIMPLE_MEM_GUARD_RATE");
 #endif
-        long parsed = 0;
+        rate = 0;
         if (v != NULL && v[0] != '\0') {
             char* end = NULL;
             long n = strtol(v, &end, 10);
-            if (end != v && n > 0) parsed = n;
+            if (end != v && n > 0) rate = n;
         }
 #if defined(_MSC_VER) || (defined(_WIN32) && defined(_UCRT))
         free(v);
 #endif
-        rt_mem_guard_rate_value = parsed;
-        rt_mem_guard_rate_cached = 1;
+        __atomic_store_n(&rt_mem_guard_rate_cached, rate, __ATOMIC_RELAXED);
     }
-    return rt_mem_guard_rate_value;
+    return rate;
 }
 
 /* Deterministic 1-in-N sampling decision (never rand() -- CI/fixture
@@ -233,7 +244,7 @@ static RT_MEM_GUARD_MAYBE_UNUSED int rt_mem_guard_should_sample(size_t size) {
     (void)size;
     long rate = rt_mem_guard_rate();
     if (rate <= 0) return 0;
-    uint64_t n = rt_mem_guard_sample_counter++;
+    uint64_t n = __atomic_fetch_add(&rt_mem_guard_sample_counter, 1, __ATOMIC_RELAXED);
     return (n % (uint64_t)rate) == 0;
 }
 
@@ -310,14 +321,16 @@ static RT_MEM_GUARD_MAYBE_UNUSED void* rt_mem_guard_alloc_sampled(size_t size) {
         return NULL;
     }
     rt_mem_guard_install_handler();
-    rt_mem_guard_sampled_total++;
+    __atomic_fetch_add(&rt_mem_guard_sampled_total, 1, __ATOMIC_RELAXED);
     return user_ptr;
 }
 
 static RT_MEM_GUARD_MAYBE_UNUSED RtMemGuardSlot* rt_mem_guard_find(void* ptr) {
-    if (rt_mem_guard_slot_hwm == 0 || ptr == NULL) return NULL;
-    for (size_t i = 0; i < rt_mem_guard_slot_hwm; i++) {
-        if (rt_mem_guard_slots[i].user_ptr == (uint8_t*)ptr) return &rt_mem_guard_slots[i];
+    /* Relaxed: who holds the pointer already sees the slot that made it. */
+    const size_t hwm = __atomic_load_n(&rt_mem_guard_slot_hwm, __ATOMIC_RELAXED);
+    if (hwm == 0 || ptr == NULL) return NULL;
+    for (size_t i = 0; i < hwm; i++) {
+        if (__atomic_load_n(&rt_mem_guard_slots[i].user_ptr, __ATOMIC_RELAXED) == (uint8_t*)ptr) return &rt_mem_guard_slots[i];
     }
     return NULL;
 }
@@ -336,25 +349,19 @@ static RT_MEM_GUARD_MAYBE_UNUSED int rt_mem_guard_is_slot(void* ptr) {
 static RT_MEM_GUARD_MAYBE_UNUSED int rt_mem_guard_free_sampled(void* ptr) {
     RtMemGuardSlot* slot = rt_mem_guard_find(ptr);
     if (slot == NULL) return 0;
-    if (slot->freed) return 0; /* double free of a guard slot -- refuse */
-    slot->freed = 1;
+    /* double free of a guard slot -- refuse */
+    if (__atomic_exchange_n(&slot->freed, 1, __ATOMIC_ACQ_REL)) return 0;
     mprotect(slot->page_base, slot->total_pages * RT_MEM_GUARD_PAGE_SIZE, PROT_NONE);
 
-    if (rt_mem_guard_free_ring_len == RT_MEM_GUARD_FREE_RING_CAP) {
-        uintptr_t evict_ptr = rt_mem_guard_free_ring[rt_mem_guard_free_ring_head];
-        rt_mem_guard_free_ring_head =
-            (rt_mem_guard_free_ring_head + 1) % RT_MEM_GUARD_FREE_RING_CAP;
-        rt_mem_guard_free_ring_len--;
-        RtMemGuardSlot* evicted = rt_mem_guard_find((void*)evict_ptr);
-        if (evicted != NULL) {
-            munmap(evicted->page_base, evicted->total_pages * RT_MEM_GUARD_PAGE_SIZE);
-            evicted->user_ptr = NULL; /* free the array slot for reuse */
-        }
+    size_t write = __atomic_fetch_add(&rt_mem_guard_free_ring_write, 1, __ATOMIC_RELAXED);
+    RtMemGuardSlot* evicted = __atomic_exchange_n(
+        &rt_mem_guard_free_ring[write % RT_MEM_GUARD_FREE_RING_CAP], slot, __ATOMIC_ACQ_REL);
+    if (evicted != NULL) {
+        /* The address leaves the table before a new mapping can get it. */
+        __atomic_store_n(&evicted->user_ptr, RT_MEM_GUARD_CLAIMED, __ATOMIC_RELEASE);
+        munmap(evicted->page_base, evicted->total_pages * RT_MEM_GUARD_PAGE_SIZE);
+        __atomic_store_n(&evicted->user_ptr, NULL, __ATOMIC_RELEASE); /* free the array slot for reuse */
     }
-    size_t tail = (rt_mem_guard_free_ring_head + rt_mem_guard_free_ring_len)
-                  % RT_MEM_GUARD_FREE_RING_CAP;
-    rt_mem_guard_free_ring[tail] = (uintptr_t)ptr;
-    rt_mem_guard_free_ring_len++;
     return 1;
 }
 
@@ -379,7 +386,7 @@ static RT_MEM_GUARD_MAYBE_UNUSED RtMemGuardSlot* rt_mem_guard_find(void* ptr) { 
  * process (native mirror of the interpreter's rt_mem_guard_stats extern).
  * 0 whenever SIMPLE_MEM_GUARD_RATE is unset. */
 static RT_MEM_GUARD_MAYBE_UNUSED int64_t rt_mem_guard_stats_native(void) {
-    return rt_mem_guard_sampled_total;
+    return __atomic_load_n(&rt_mem_guard_sampled_total, __ATOMIC_RELAXED);
 }
 
 #endif /* RUNTIME_MEMORY_GUARD_H */
