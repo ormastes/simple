@@ -182,6 +182,14 @@ fetch_blobs() {
         --no-write-fetch-head --recurse-submodules=no --filter=blob:none --quiet --stdin < "$_fb/blobs.missing"
 }
 
+# grep_failed <stderr of git grep>: git could not read something. An unreadable
+# object is only a message there, with the exit status of "no match". Notes and
+# warnings (a lazy fetch, maintenance) do not count. Run git with LC_ALL=C.
+grep_failed() {
+    LC_ALL=C grep -qE '^(error|fatal|BUG):|unable to read' "$1" || return 1
+    cat "$1" >&2
+}
+
 # Fast committed-shard reader when bug_db.sdn is unchanged and no shard was
 # deleted/type-changed. Verifies the exact same full ls-tree safety invariants
 # (modes, decoy db/.sdn, nested dirs named *.sdn) and committed export-ignore
@@ -203,12 +211,10 @@ snapshot_subset() {
     ! LC_ALL=C grep -q "$_TAB\"" "$_dir/entries" || return 3
     # Check committed .gitattributes that could affect $DB or $SHARDS with export-ignore.
     _attr_rc=0
-    git grep 'export-ignore' "$_rev" -- \
+    LC_ALL=C git grep 'export-ignore' "$_rev" -- \
         .gitattributes doc/.gitattributes doc/08_tracking/.gitattributes \
         doc/08_tracking/bug/.gitattributes "$SHARDS/.gitattributes" > "$_dir/attr_hits" 2> "$_dir/grep_err" || _attr_rc=$?
-    # An object git cannot read is only a message here, with the exit status of
-    # "no match".
-    [ ! -s "$_dir/grep_err" ] || { cat "$_dir/grep_err" >&2; return 1; }
+    ! grep_failed "$_dir/grep_err" || return 1
     if [ "$_attr_rc" -gt 1 ]; then
         return 3
     fi
@@ -283,9 +289,9 @@ snapshot_subset() {
     # own bug: a row of another bug (a close, a blocker) needs the whole tree.
     # An oddly named shard took the full way above, so the path splits cleanly.
     _own_rc=0
-    git -c core.quotePath=false -c grep.lineNumber=false -c grep.column=false -c color.ui=false \
+    LC_ALL=C git -c core.quotePath=false -c grep.lineNumber=false -c grep.column=false -c color.ui=false \
         grep -a --full-name -E "^([A-Za-z_]+ \\||[ $_TAB]+[^ $_TAB#])" "$_rev" -- ":(top,glob)$SHARDS/*.sdn" > "$_dir/rows" 2> "$_dir/grep_err" || _own_rc=$?
-    [ ! -s "$_dir/grep_err" ] || { cat "$_dir/grep_err" >&2; return 1; }
+    ! grep_failed "$_dir/grep_err" || return 1
     [ "$_own_rc" -le 1 ] || return 3
     _own_rc=0
     LC_ALL=C SNAP_PREFIX="$_rev:$SHARDS/" "$AWK_BIN" '
@@ -940,13 +946,15 @@ run_scan() {
     _base=${_range%%..*}; _new=${_range##*..}
     _mb=$(git merge-base "$_base" "$_new" 2>/dev/null) ||
         { echo "ERROR — nothing was checked (cannot resolve merge base for $_range)"; _scan_end 2; return $?; }
-    if git diff --quiet "$_mb" "$_new" -- "$DB" ":(glob)$SHARDS/*.sdn"; then
+    # By object id: `git diff --quiet` of newer git reads the blobs and would
+    # fetch them one by one in a clone without blobs.
+    _diff_rc=0
+    _touched=$(git diff-tree -r --no-renames --name-only "$_mb" "$_new" -- "$DB" ":(glob)$SHARDS/*.sdn") || _diff_rc=$?
+    if [ "$_diff_rc" -eq 0 ] && [ -z "$_touched" ]; then
         echo "PASS — 0 transition(s) checked in $_range, tracker rows unchanged"
         _scan_end 0; return $?
-    else
-        _diff_rc=$?
     fi
-    [ "$_diff_rc" -eq 1 ] || { echo "ERROR — nothing was checked (cannot compare tracker rows)"; _scan_end 2; return $?; }
+    [ "$_diff_rc" -eq 0 ] || { echo "ERROR — nothing was checked (cannot compare tracker rows)"; _scan_end 2; return $?; }
     _tmp=$(mktemp -d) || { echo "ERROR — nothing was checked (mktemp failed)"; _scan_end 2; return $?; }
     fetch_blobs "$_tmp" "$_mb" "$_new" >&2 ||
         { echo "ERROR — nothing was checked (cannot fetch the tracker blobs for $_range)"; _scan_end 2; return $?; }
@@ -1592,7 +1600,16 @@ selftest() (
     _lost=$(git rev-parse "HEAD:$SHARDS/pad_02.sdn") && _lost=.git/objects/${_lost%"${_lost#??}"}/${_lost#??} &&
         mv "$_lost" "$_d/lost" || return 2
     _expect "an unchanged shard that cannot be read is an error" 2
-    mv "$_d/lost" "$_lost" && git reset -q --hard "$_sb" || return 2; _b=$_sb
+    mv "$_d/lost" "$_lost" || return 2
+    # (19) a note of git on stderr that is no read error changes nothing.
+    mkdir -p "$_d/noisy" || return 2
+    printf '%s\n' '#!/bin/sh' 'for _a in "$@"; do' \
+        '    [ "$_a" != grep ] || { echo "Auto packing the repository in background for optimum performance." >&2; echo "warning: a note" >&2; break; }' \
+        'done' 'PATH=$REAL_PATH exec git "$@"' > "$_d/noisy/git" && chmod +x "$_d/noisy/git" || return 2
+    REAL_PATH=$PATH; export REAL_PATH; PATH=$_d/noisy:$PATH
+    _expect "a harmless note of git grep is no error" 1
+    PATH=$REAL_PATH
+    git reset -q --hard "$_sb"; _b=$_sb
     if [ "$_fail" -ne 0 ]; then echo "FAIL — selftest"; return 1; fi
     echo "selftest ok ($_scans fixtures)"; return 0
 )

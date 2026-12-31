@@ -116,11 +116,18 @@ with_roots() {
         '.github/workflows/*.yml'
 }
 
+# grep_failed <stderr of git grep>: git could not read something. An unreadable
+# object is only a message there, with the exit status of "no match". Notes and
+# warnings (a lazy fetch, maintenance) do not count. Run git with LC_ALL=C.
+grep_failed() {
+    LC_ALL=C grep -qE '^(error|fatal|BUG):|unable to read' "$1" || return 1
+    cat "$1" >&2
+}
+
 # still_wired <root> <base> <tip>: print the roots a deletion-only range deletes
 # and the names of deleted scripts that are still held (or that git quotes);
 # prints nothing when there are none. Held: the whole file name stands in a line
-# that is not a comment. Status 2: git could not tell; `git grep` reports an
-# object it cannot read on stderr only and exits as for "no match".
+# that is not a comment. Status 2: git could not tell.
 still_wired() {
     with_roots git -C "$1" diff --name-only --no-renames --diff-filter=D "$2" "$3" -- 2>/dev/null || return 2
     _sw=$(git -C "$1" -c core.quotePath=false diff --name-only --no-renames --diff-filter=D "$2" "$3" -- \
@@ -129,14 +136,13 @@ still_wired() {
     printf '%s\n' "$_sw" | grep '^"'
     _sw_d=$(mktemp -d) || return 2
     printf '%s\n' "$_sw" | sed 's|.*/||' > "$_sw_d/names" &&
-        with_roots git -C "$1" -c color.ui=false -c grep.lineNumber=false -c grep.column=false \
+        with_roots env LC_ALL=C git -C "$1" -c color.ui=false -c grep.lineNumber=false -c grep.column=false \
             grep -h -a -F -f "$_sw_d/names" "$3" -- \
             ':(glob)scripts/check/**/*.shs' ':(glob)scripts/check/**/*.sh' \
             ':(glob)scripts/lib/**/*.shs' ':(glob)scripts/lib/**/*.sh' \
             ':(glob)scripts/bootstrap/**/*.shs' ':(glob)scripts/bootstrap/**/*.sh' > "$_sw_d/lines" 2> "$_sw_d/err"
     _sw_rc=$?
-    if [ "$_sw_rc" -gt 1 ] || [ -s "$_sw_d/err" ]; then
-        cat "$_sw_d/err" >&2
+    if grep_failed "$_sw_d/err" || [ "$_sw_rc" -gt 1 ]; then
         rm -rf "$_sw_d"
         return 2
     fi
@@ -519,6 +525,13 @@ echo ok
         *) echo "selftest FAIL calling script cannot be read: rc=$_rc $_out"; _fails=$((_fails + 1)) ;;
     esac
     mv "$_t/lost" "$_lost" && git -C "$_t/deleted" reset -q --hard HEAD~1
+    mkdir -p "$_t/noisy" || return 1
+    printf '%s\n' '#!/bin/sh' 'for _a in "$@"; do' \
+        '    [ "$_a" != grep ] || { echo "Auto packing the repository in background for optimum performance." >&2; echo "warning: a note" >&2; break; }' \
+        'done' 'PATH=$REAL_PATH exec git "$@"' > "$_t/noisy/git" && chmod +x "$_t/noisy/git" || return 1
+    REAL_PATH=$PATH; export REAL_PATH; PATH=$_t/noisy:$PATH
+    _deleted 1 "FAIL — " "a harmless note of git grep is no error" scripts/check/called.shs
+    PATH=$REAL_PATH
     _deleted 0 "PASS — 3 deleted file(s) in " "only a comment or a longer name holds the deleted name" \
         scripts/check/foo.shs scripts/check/tool.sh scripts/check/old.shs
     _deleted 1 "FAIL — " "gate manifest deleted" config/check/must_check_gates.sdn
