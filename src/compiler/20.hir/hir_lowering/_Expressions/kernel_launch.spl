@@ -13,6 +13,7 @@ use compiler.hir.hir_types.{HirType, HirTypeKind}
 use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirCallArg, HirStmt, HirStmtKind, HirBlock, hir_contextual_integer_literal_value}
 use compiler.frontend.parser_types.*
 use compiler.frontend.parser_types_expr.*
+use compiler.hir.hir_operators.{HirBinOp, HirUnaryOp}
 use compiler.common.diagnostics.span.{Span}
 use compiler.hir.hir_lowering.types.{HirLowering}
 use compiler.hir.hir_lowering._Expressions.expression_support.{_hir_expr_symbol_or_invalid}
@@ -73,18 +74,18 @@ impl HirLowering:
                     var axes: [HirExpr] = []
                     for raw_element in elements:
                         val element: HirExpr = raw_element
-                        val element_type: HirType = self.hir_arg_inferred_type_for_static_call(element)
+                        val element_type: HirType = self.computed_value_type(element)
                         match element_type.kind:
                             case HirTypeKind.Int(bits, signed):
                                 axes = axes.push(self.kernel_launch_i64(element, bits, signed))
-                            case HirTypeKind.Error | HirTypeKind.Infer(_, _):
+                            case HirTypeKind.Error | HirTypeKind.Infer(_, _) | HirTypeKind.Any:
                                 axes = axes.push(element)
                             case _:
                                 return self.kernel_launch_dim_error(dim, slot)
                     return _kl_expr(HirExprKind.TupleLit(axes), dim.span)
                 return self.kernel_launch_dim_error(dim, slot)
             case _: ()
-        val dim_type: HirType = self.hir_arg_inferred_type_for_static_call(dim)
+        val dim_type: HirType = self.computed_value_type(dim)
         match dim_type.kind:
             case HirTypeKind.Int(bits, signed):
                 val one = _kl_expr(HirExprKind.IntLit(1, None), dim.span)
@@ -92,15 +93,61 @@ impl HirLowering:
             case HirTypeKind.Tuple(elements):
                 if self.kernel_launch_int_axes(elements):
                     return dim
-            case HirTypeKind.Error | HirTypeKind.Infer(_, _):
-                # An unannotated tuple local records its slots, not its type.
-                val symbol = _hir_expr_symbol_or_invalid(dim.kind)
-                if symbol.is_valid() and self.local_tuple_types.has(symbol.id):
-                    val slots: [HirType] = self.local_tuple_types.get(symbol.id) ?? []
-                    if self.kernel_launch_int_axes(slots):
-                        return dim
             case _: ()
         self.kernel_launch_dim_error(dim, slot)
+
+    # The static type of `value`, Error when it is not known. Beside
+    # written_value_type it types arithmetic, and locals bound to arithmetic or
+    # to a tuple of it, by the rule of the Rust seed (hir/lower/expr/operators.rs
+    # `lower_binary`): one float operand makes the result a float.
+    me computed_value_type(value: HirExpr) -> HirType:
+        val unknown = HirType(kind: HirTypeKind.Error, span: value.span)
+        val symbol = _hir_expr_symbol_or_invalid(value.kind)
+        if symbol.is_valid() and self.computed_local_types.contains_key(symbol.id):
+            return self.computed_local_types[symbol.id]
+        match value.kind:
+            case HirExprKind.TupleLit(elements):
+                var element_types: [HirType] = []
+                for element in elements:
+                    element_types = element_types.push(self.computed_value_type(element))
+                return HirType(kind: HirTypeKind.Tuple(element_types), span: value.span)
+            case _: ()
+        val known: HirType = self.written_value_type(value)
+        match known.kind:
+            case HirTypeKind.Error | HirTypeKind.Infer(_, _): ()
+            case _: return known
+        match value.kind:
+            case HirExprKind.Unary(op, operand):
+                match op:
+                    case HirUnaryOp.Not: return HirType(kind: HirTypeKind.Bool, span: value.span)
+                    case HirUnaryOp.Neg | HirUnaryOp.BitNot: return self.computed_value_type(operand)
+                    case _: return unknown
+            case HirExprKind.Binary(op, left, right):
+                match op:
+                    case HirBinOp.Eq | HirBinOp.NotEq | HirBinOp.Lt | HirBinOp.LtEq | HirBinOp.Gt | HirBinOp.GtEq | HirBinOp.And | HirBinOp.Or | HirBinOp.In | HirBinOp.NotIn | HirBinOp.Is | HirBinOp.IsNot:
+                        return HirType(kind: HirTypeKind.Bool, span: value.span)
+                    case HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod | HirBinOp.Pow | HirBinOp.BitAnd | HirBinOp.BitOr | HirBinOp.BitXor | HirBinOp.Shl | HirBinOp.Shr: ()
+                    case _: return unknown
+                val left_type: HirType = self.computed_value_type(left)
+                val right_type: HirType = self.computed_value_type(right)
+                match (left_type.kind, right_type.kind):
+                    case (HirTypeKind.Float(a), HirTypeKind.Float(b)): return (if a >= b: left_type else: right_type)
+                    case (HirTypeKind.Float(_), HirTypeKind.Int(_, _)): return left_type
+                    case (HirTypeKind.Int(_, _), HirTypeKind.Float(_)): return right_type
+                    case (HirTypeKind.Int(_, _), HirTypeKind.Int(_, _)): return left_type
+                    case (HirTypeKind.Str, _) | (HirTypeKind.Int(_, _), HirTypeKind.Str): return HirType(kind: HirTypeKind.Str, span: value.span)
+                    # A record can declare its own operator with any result.
+                    case _: return unknown
+            case _: ()
+        unknown
+
+    # Remembers what an unannotated local holds when only
+    # computed_value_type can tell.
+    me note_computed_local_type(symbol: SymbolId, init: HirExpr):
+        match init.kind:
+            case HirExprKind.TupleLit(_) | HirExprKind.Unary(_, _) | HirExprKind.Binary(_, _, _):
+                self.computed_local_types[symbol.id] = self.computed_value_type(init)
+            case _: ()
 
     fn kernel_launch_int_axes(elements: [HirType]) -> bool:
         if elements.len() != 3:
@@ -108,7 +155,8 @@ impl HirLowering:
         for raw_element in elements:
             val element: HirType = raw_element
             match element.kind:
-                case HirTypeKind.Int(_, _): ()
+                # An unknown part passes, as the seed's ANY does.
+                case HirTypeKind.Int(_, _) | HirTypeKind.Error | HirTypeKind.Infer(_, _) | HirTypeKind.Any: ()
                 case _: return false
         true
 
@@ -118,18 +166,42 @@ impl HirLowering:
         val target = HirType(kind: HirTypeKind.Int(64, true), span: value.span)
         HirExpr(kind: HirExprKind.ConvertCall(value, target), has_type_: true, type_: target, span: value.span)
 
+    # The seed's `, got <type>`.
+    fn kernel_launch_got(found: HirType) -> text:
+        match found.kind:
+            case HirTypeKind.Error | HirTypeKind.Infer(_, _) | HirTypeKind.Any: "; annotate the value if its type is not declared"
+            case HirTypeKind.Tuple(parts):
+                var names: [text] = []
+                for part in parts:
+                    names = names.push(self.kernel_launch_type_name(part))
+                ", got (" + names.join(", ") + ")"
+            case _: ", got " + self.kernel_launch_type_name(found)
+
+    fn kernel_launch_type_name(type_: HirType) -> text:
+        match type_.kind:
+            case HirTypeKind.Named(owner, _):
+                if val declared = self.symbols.get_symbol_raw(owner.id):
+                    return declared.name
+                "another type"
+            case HirTypeKind.Int(bits, signed): (if signed: "i" else: "u") + "{bits}"
+            case HirTypeKind.Float(bits): "f{bits}"
+            case HirTypeKind.Bool: "bool"
+            case HirTypeKind.Str: "text"
+            case HirTypeKind.Error | HirTypeKind.Infer(_, _) | HirTypeKind.Any: "an undeclared type"
+            case _: "another type"
+
     me kernel_launch_dim_error(dim: HirExpr, slot: text) -> HirExpr:
-        self.error("kernel launch `<<<>>>` " + slot + " must be an int or a 3-tuple of ints; annotate the value if its type is not declared", dim.span)
+        self.error("kernel launch `<<<>>>` " + slot + " must be an int or a 3-tuple of ints" + self.kernel_launch_got(self.computed_value_type(dim)), dim.span)
         _kl_expr(HirExprKind.Error, dim.span)
 
     # The value of an optional slot, checked. An undeclared type passes: the
     # host executor does not use the value.
     me kernel_launch_slot(source: Expr, slot: text) -> HirStmt:
         val value = self.lower_hir_expr(source)
-        val value_type: HirType = self.hir_arg_inferred_type_for_static_call(value)
+        val value_type: HirType = self.computed_value_type(value)
         val accepted = match value_type.kind:
             case HirTypeKind.Int(_, _): not _kl_is_negative_literal(value)
-            case HirTypeKind.Error | HirTypeKind.Infer(_, _): true
+            case HirTypeKind.Error | HirTypeKind.Infer(_, _) | HirTypeKind.Any: true
             case HirTypeKind.Named(owner, _):
                 if slot == "stream":
                     val handle: HirType = self.field_type_for_owner_raw(owner.id, "handle")
@@ -141,5 +213,5 @@ impl HirLowering:
             case _: false
         if not accepted:
             val wanted = if slot == "stream": "handle or CudaStream" else: "byte count"
-            self.error("kernel launch `<<<>>>` " + slot + " slot must be a non-negative int " + wanted, value.span)
+            self.error("kernel launch `<<<>>>` " + slot + " slot must be a non-negative int " + wanted + self.kernel_launch_got(value_type), value.span)
         HirStmt(kind: HirStmtKind.Expr(value), span: value.span)
