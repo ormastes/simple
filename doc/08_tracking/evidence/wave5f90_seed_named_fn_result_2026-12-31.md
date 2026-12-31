@@ -20,7 +20,7 @@ Named functions with a declared return type had four gaps in Rust seed HIR lower
 - `src/compiler_rust/compiler/src/hir/lower/module_lowering/function.rs`:
   - Removed numeric-to-`bool` admission from `hir_types_compatible`.
   - Added `validate_declared_return_expr`, `validate_bool_return_expr`, `validate_bool_return_stmts`, `validate_optional_return_payload`, `validate_optional_return_stmts`, `validate_optional_payload_type`, `expr_has_nil_return_path`, `expr_is_option_or_nil_ctor`, and `is_synthetic_result_projection` to enforce compile-time `error[E1003]` for Cases 2, 3, and 4 on tail expressions, explicit `return` statements, `Option.None` / `Option::None` globals, nested `Some(Some(...))` / `Some(x: T?)` / `Some(None)` in non-nested `T?`, and `LetIn` / `If` / `Block` / `UnsafeBlock` ending in `HirStmt::If`, while preserving diverging `panic`/`exit`, `T?`/`Option<T>`/`Any`/`()`/raw-pointer `nil` returns, `Option<i64?>` nested optionals, `x.? -> bool`, synthetic `Result.ok`/`Result.err` projections, `Any`/generic returns, and valid optional values.
-  - Added `coerce_return_float_value` and `coerce_return_float_tail` recursing symmetrically through `Cast`, `LetIn`, `If`, `Block`, and `UnsafeBlock` (including trailing `HirStmt::If`) using `coerce_numeric_for_float_slot` to convert integer and mismatched-width float returns (including `f64?`/`f32?` and `match`/`unsafe` blocks) to the declared float type.
+  - Added `coerce_return_float_value`, `updated_coerced_float_ty`, and `coerce_return_float_tail` recursing symmetrically through `Cast`, `LetIn`, `If`, `Block`, and `UnsafeBlock` (including trailing `HirStmt::If`) using `coerce_numeric_for_float_slot` to convert integer and mismatched-width float returns (including `f64?`/`f32?` and `match`/`unsafe` blocks) while updating enclosing control-expression types (`i64?`/`i64` -> `f64?`/`f32?` or `f64`/`f32`) so MIR never re-tags boxed optional float pointers as integers.
 - `src/compiler_rust/compiler/src/hir/lower/stmt_lowering.rs`:
   - Routed explicit `Node::Return` in named functions through `validate_declared_return_expr` and `coerce_return_float_value`.
 - `src/compiler_rust/compiler/src/hir/lower/expr/control.rs`:
@@ -30,7 +30,7 @@ Named functions with a declared return type had four gaps in Rust seed HIR lower
 
 - **Path:** `src/compiler_rust/target/release/simple`
 - **Build command:** `systemd-run --user --scope -p MemoryMax=8G -- env CARGO_BUILD_JOBS=2 cargo build --release --bin simple`
-- **SHA-256:** `24eec11dc78c74a7eea6ab28c778edfc2ade931ceb50c12a96af31bf977a2080`
+- **SHA-256:** `c0df2b1b91890dad98b77990eca0549db429924dc1a29902bad150b60c66068f`
 
 ## Live Before vs After Verification (4 Exact Repros + 3 Review P1 Shapes)
 
@@ -43,15 +43,16 @@ Named functions with a declared return type had four gaps in Rust seed HIR lower
 | P1-1 | `fn f() -> i64: Option.None` / `Option::None` | escaped as raw pointer | `error[E1003]` declared `i64` but returns `nil` (exit 1) |
 | P1-2 | `fn f() -> i64?: Some(Some(1))` / `Some(x: i64?)` / `Some(None)` | escaped as nested wrapper | `error[E1003]` wraps optional or `nil` inside `Some(...)` (exit 1) |
 | P1-3 | `return match` / `unsafe:` ending in statement `if` (Cases 1, 3, 4) | bypassed coercion / checks | Case 1 yields `3.0`; Cases 3 & 4 refused with `error[E1003]` |
+| P1-NEW-1 | `return if c: x else: None` / `return match` into `-> f64?` / `-> f32?` | stale `i64?` type produced bogus float | `Some(3.0)` / `None` (strict JIT and interpreter parity) |
 
 ## Verification Results
 
 - Rust integration tests:
-  - `cargo test -p simple-compiler --test seed_named_function_result_conversion`: **8 passed, 0 failed**
+  - `cargo test -p simple-compiler --test seed_named_function_result_conversion`: **9 passed, 0 failed**
   - `cargo test -p simple-compiler --test seed_hir_accessor_match_lambda_jit`: **12 passed, 0 failed**
 - Simple specs on rebuilt release seed (`MemoryMax=5G`, `linux-x86_64`):
   - `test/01_unit/compiler/seed/seed_named_function_result_repro_spec.spl`: **4/4 PASS** (`executed=4 passed=4 failed=0`)
-  - `test/01_unit/compiler/seed/seed_named_function_result_prevention_spec.spl`: **6/6 PASS** (`executed=6 passed=6 failed=0`)
+  - `test/01_unit/compiler/seed/seed_named_function_result_prevention_spec.spl`: **7/7 PASS** (`executed=7 passed=7 failed=0`)
   - `test/01_unit/compiler/seed/seed_lambda_declared_result_conversion_spec.spl`: **6/6 PASS** (`executed=6 passed=6 failed=0`)
   - `test/01_unit/compiler/mir/dict_items_lowering_spec.spl`: **11/11 PASS** (`executed=11 passed=11 failed=0`)
   - `test/01_unit/compiler/hir/untyped_tail_return_infer_spec.spl`: **23/23 PASS** (`executed=23 passed=23 failed=0`)

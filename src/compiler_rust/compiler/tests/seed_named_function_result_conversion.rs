@@ -474,3 +474,63 @@ main()
     }
 }
 
+#[test]
+fn p1_new_1_optional_float_return_updates_enclosing_control_types() {
+    let src = r#"
+fn ret_if_f64_opt(c: bool, x: i64) -> f64?:
+    return if c: x else: None
+
+fn ret_match_f64_opt(k: i64, x: i64) -> f64?:
+    return match k:
+        1: x
+        _: nil
+
+fn ret_nested_match_if_f64_opt(k: i64, c: bool, x: i64) -> f64?:
+    return match k:
+        1:
+            if c:
+                x
+            else:
+                None
+        _: None
+
+fn ret_if_f32_opt(c: bool, x: i64) -> f32?:
+    return if c: x else: None
+
+fn ret_match_f32_opt(k: i64, x: i64) -> f32?:
+    return match k:
+        1: x
+        _: nil
+
+fn ret_nested_match_if_f32_opt(k: i64, c: bool, x: i64) -> f32?:
+    return match k:
+        1:
+            if c:
+                x
+            else:
+                None
+        _: None
+
+fn main():
+    print "f64_if={(ret_if_f64_opt(true, 3) ?? 0.0) == 3.0} {(ret_if_f64_opt(false, 3) ?? 9.5) == 9.5}"
+    print "f64_match={(ret_match_f64_opt(1, 3) ?? 0.0) == 3.0} {(ret_match_f64_opt(0, 3) ?? 9.5) == 9.5}"
+    print "f64_nested={(ret_nested_match_if_f64_opt(1, true, 3) ?? 0.0) == 3.0} {(ret_nested_match_if_f64_opt(1, false, 3) ?? 9.5) == 9.5} {(ret_nested_match_if_f64_opt(0, true, 3) ?? 9.5) == 9.5}"
+    print "f32_if={(ret_if_f32_opt(true, 3) ?? 0.0) == 3.0} {(ret_if_f32_opt(false, 3) ?? 9.5) == 9.5}"
+    print "f32_match={(ret_match_f32_opt(1, 3) ?? 0.0) == 3.0} {(ret_match_f32_opt(0, 3) ?? 9.5) == 9.5}"
+    print "f32_nested={(ret_nested_match_if_f32_opt(1, true, 3) ?? 0.0) == 3.0} {(ret_nested_match_if_f32_opt(1, false, 3) ?? 9.5) == 9.5} {(ret_nested_match_if_f32_opt(0, true, 3) ?? 9.5) == 9.5}"
+
+main()
+"#;
+    let expected = [
+        "f64_if=true true",
+        "f64_match=true true",
+        "f64_nested=true true true",
+        "f32_if=true true",
+        "f32_match=true true",
+        "f32_nested=true true true",
+    ]
+    .join("\n");
+    assert_interp_jit_parity(src, &expected);
+}
+
+

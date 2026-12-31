@@ -1365,6 +1365,36 @@ impl Lowerer {
         }
     }
 
+    fn updated_coerced_float_ty(
+        &self,
+        current_ty: TypeId,
+        expected: TypeId,
+        has_inner_float: bool,
+        has_expected_opt: bool,
+    ) -> TypeId {
+        if matches!(expected, TypeId::F32 | TypeId::F64) {
+            return if has_inner_float { expected } else { current_ty };
+        }
+        let Some(inner_float @ (TypeId::F32 | TypeId::F64)) = self.optional_declared_payload(expected) else {
+            return current_ty;
+        };
+        if has_expected_opt {
+            return expected;
+        }
+        if let Some(opt_inner) = self.optional_declared_payload(current_ty) {
+            if is_numeric_type(opt_inner) && opt_inner != inner_float {
+                return expected;
+            }
+        }
+        if is_numeric_type(current_ty) && has_inner_float {
+            return inner_float;
+        }
+        if current_ty == TypeId::NIL && has_inner_float {
+            return expected;
+        }
+        current_ty
+    }
+
     /// Convert an integer or mismatched-width float return expression to a
     /// declared `f32`/`f64` (or `f32?`/`f64?`) return type, recursing through
     /// `LetIn`, `If`, `Block`, and `UnsafeBlock` (including trailing `HirStmt::If`).
@@ -1378,6 +1408,10 @@ impl Lowerer {
             return expr;
         }
         let raw_float_target = matches!(expected, TypeId::F32 | TypeId::F64).then_some(expected);
+        let inner_float = raw_float_target
+            .or_else(|| self.optional_declared_payload(expected))
+            .unwrap_or(expected);
+        let opt_expected = raw_float_target.is_none().then_some(expected);
         let HirExpr { kind, mut ty } = expr;
         match kind {
             HirExprKind::Cast { expr: inner, target }
@@ -1405,11 +1439,12 @@ impl Lowerer {
             }
             HirExprKind::LetIn { local_idx, value, body } => {
                 let body = Box::new(self.coerce_return_float_value(*body, expected, ctx));
-                if let Some(target) = raw_float_target {
-                    if body.ty == target {
-                        ty = target;
-                    }
-                }
+                ty = self.updated_coerced_float_ty(
+                    ty,
+                    expected,
+                    body.ty == inner_float,
+                    opt_expected == Some(body.ty),
+                );
                 HirExpr {
                     kind: HirExprKind::LetIn { local_idx, value, body },
                     ty,
@@ -1422,11 +1457,12 @@ impl Lowerer {
             } => {
                 let then_branch = Box::new(self.coerce_return_float_value(*then_branch, expected, ctx));
                 let else_branch = Box::new(self.coerce_return_float_value(*else_branch, expected, ctx));
-                if let Some(target) = raw_float_target {
-                    if then_branch.ty == target || else_branch.ty == target {
-                        ty = target;
-                    }
-                }
+                ty = self.updated_coerced_float_ty(
+                    ty,
+                    expected,
+                    then_branch.ty == inner_float || else_branch.ty == inner_float,
+                    opt_expected.is_some_and(|opt| then_branch.ty == opt || else_branch.ty == opt),
+                );
                 HirExpr {
                     kind: HirExprKind::If {
                         condition,
@@ -1438,11 +1474,12 @@ impl Lowerer {
             }
             HirExprKind::Block(mut stmts) => {
                 self.coerce_return_float_tail(&mut stmts, expected, ctx);
-                if let Some(target) = raw_float_target {
-                    if Self::stmts_tail_has_type(&stmts, target) {
-                        ty = target;
-                    }
-                }
+                ty = self.updated_coerced_float_ty(
+                    ty,
+                    expected,
+                    Self::stmts_tail_has_type(&stmts, inner_float),
+                    opt_expected.is_some_and(|opt| Self::stmts_tail_has_type(&stmts, opt)),
+                );
                 HirExpr {
                     kind: HirExprKind::Block(stmts),
                     ty,
@@ -1453,11 +1490,12 @@ impl Lowerer {
                 capabilities,
             } => {
                 self.coerce_return_float_tail(&mut statements, expected, ctx);
-                if let Some(target) = raw_float_target {
-                    if Self::stmts_tail_has_type(&statements, target) {
-                        ty = target;
-                    }
-                }
+                ty = self.updated_coerced_float_ty(
+                    ty,
+                    expected,
+                    Self::stmts_tail_has_type(&statements, inner_float),
+                    opt_expected.is_some_and(|opt| Self::stmts_tail_has_type(&statements, opt)),
+                );
                 HirExpr {
                     kind: HirExprKind::UnsafeBlock {
                         statements,
