@@ -68,3 +68,8 @@ The copies depend on `m6_value_ownership_enabled_v1`, which `driver_mir_value_ow
 (`src/compiler/80.driver/driver_mir_target.spl`) allows only for hosted AOT builds with LLVM or Cranelift. In the self-hosted
 JIT, on baremetal and in wasm these forms do not get this copy. The runtime free functions that the paired drops need are
 missing there.
+Measured 2026-12-31 on the JIT lane with the JIT passes: after `list.push(home.s)` a change of `home.s` shows in the list element
+(1 instead of 3). With the ahead-of-time passes it stays 3. Reading the field into a name, a returned value, a struct or class literal
+and a call argument copies with both (`test/01_unit/compiler/backend/k1_jit_struct_assign_refill_exec_spec.spl`).
+`bin/simple run` of the same day (the Rust seed) is not affected: `list.push(home.s)`, `list.push(e)`, `f = e` and `[e]` all copy, in the
+interpreter and in its JIT. Only the self-hosted JIT lane shares.
