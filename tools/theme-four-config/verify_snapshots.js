@@ -42,8 +42,14 @@ for (const id of process.argv.slice(2).length ? process.argv.slice(2) : ["liquid
   chk("corner_radius_px", parseInt(tok(shape, "--radius-lg"), 10));
   // The material font is the window title's: the last exact .wm-title rule of the package CSS, else the base tokens.
   const titleDecl = prop => { let value = null; for (const block of head.split("}")) { const i = block.indexOf("{"); if (i < 0) continue; if (!block.slice(0, i).split(",").some(s => s.trim() === ".wm-title")) continue; for (const d of block.slice(i + 1).split(";")) { const t = d.trim(); if (t.startsWith(prop + ":")) value = t.slice(prop.length + 1).trim(); } } return value; };
-  // Like the generator, only a plain number or pixel length counts; a var() in the title rule keeps the base token.
-  const plain = (val, re) => (val && re.test(val) ? val : null);
+  // Resolve one var(--token) reference against base/shape CSS, matching _chrome_resolve in _material_from_css.
+  const resolveVar = val => {
+    if (!val) return null;
+    const m = /^var\(\s*(--[\w-]+)\s*(?:,\s*([^)]+))?\)$/.exec(val.trim());
+    if (!m) return val.trim();
+    return tok(base, m[1]) || tok(shape, m[1]) || (m[2] ? m[2].trim() : null);
+  };
+  const plain = (val, re) => { const r = resolveVar(val); return (r && re.test(r) ? r : null); };
   chk("font_size_px", parseInt(plain(titleDecl("font-size"), /^\d+px$/) || tok(base, "--font-size-base"), 10));
   chk("font_weight", parseInt(plain(titleDecl("font-weight"), /^\d+$/) || tok(base, "--font-weight-normal") || "400", 10));
   say(new RegExp(`id: "${id}", family_id: "${famId}"`).test(gen), `${id}: id and family ${famId}`);
