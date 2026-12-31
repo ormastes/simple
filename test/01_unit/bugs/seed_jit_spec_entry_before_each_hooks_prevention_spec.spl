@@ -86,3 +86,48 @@ describe "sibling group isolation and lambda/capturing hooks":
         val combined = out + "\n" + err
         expect(code).to_equal(1)
         expect(combined.contains("executed on cranelift-jit: 1 passed, 2 failed, 0 skipped")).to_equal(true)
+
+describe "dead local slot isolation across sibling describes (var then val)":
+    var y = 0
+    it "mutates local y in first describe":
+        y = y + 1
+        expect(y).to_equal(1)
+
+describe "live immutable local capture after earlier sibling var of same name":
+    val y = 99
+    before_each:
+        expect(y).to_equal(99)
+    it "captures only the live immutable y":
+        expect(y).to_equal(99)
+
+describe "higher-order hook closure variable with expect and invalid hook fail-closed":
+    val h_ok = fn(): expect(1).to_equal(1)
+    before_each(h_ok)
+
+    it "runs higher-order closure variable expect without vacuous failure":
+        expect(2).to_equal(2)
+
+    it "fails closed on non-callable and non-zero-arity hook args under strict JIT":
+        val bin = simple_binary()
+        val root = "build/tmp/jit_before_after_prev_{getpid()}"
+        expect(dir_create_all(root)).to_equal(true)
+
+        val bad_int_probe = root + "/bad_int_hook_spec.spl"
+        expect(file_write(bad_int_probe, "use std.spec.*\ndescribe \"bad\":\n    before_each(42)\n    it \"x\":\n        expect(1).to_equal(1)\n")).to_equal(true)
+        val (o1, e1, c1) = process_run(
+            "env",
+            ["SIMPLE_LIB=src", "SIMPLE_EXECUTION_MODE=jit", "SIMPLE_JIT_SPEC_ENTRY=1", "SIMPLE_JIT_STRICT_ALL=1", bin, "run", bad_int_probe]
+        )
+        val comb1 = o1 + "\n" + e1
+        expect(c1 > 0).to_equal(true)
+        expect(comb1.contains("executed on cranelift-jit")).to_equal(false)
+
+        val bad_arity_probe = root + "/bad_arity_hook_spec.spl"
+        expect(file_write(bad_arity_probe, "use std.spec.*\nstruct BoxVal:\n    v: i64\ndescribe \"bad_arity\":\n    before_each(fn(x: BoxVal): expect(x.v).to_equal(1))\n    it \"x\":\n        expect(1).to_equal(1)\n")).to_equal(true)
+        val (o2, e2, c2) = process_run(
+            "env",
+            ["SIMPLE_LIB=src", "SIMPLE_EXECUTION_MODE=jit", "SIMPLE_JIT_SPEC_ENTRY=1", "SIMPLE_JIT_STRICT_ALL=1", bin, "run", bad_arity_probe]
+        )
+        val comb2 = o2 + "\n" + e2
+        expect(c2 > 0).to_equal(true)
+        expect(comb2.contains("executed on cranelift-jit")).to_equal(false)

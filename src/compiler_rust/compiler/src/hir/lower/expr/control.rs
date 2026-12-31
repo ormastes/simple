@@ -2449,7 +2449,18 @@ impl Lowerer {
         let saved_local_fn_module_namespaces = self.local_fn_module_namespaces.clone();
         let saved_local_fn_global_scope = self.local_fn_saved_global_scope.take();
         let unit_scope = self.enter_lambda_unit_scope(params, ctx);
-        let body_result = self.lower_expr(body, ctx);
+        let body_result = if !matches!(body, Expr::DoBlock(_)) {
+            if let Some(bdd_stmts) = self.try_lower_bdd_statement(body, ctx)? {
+                Ok(HirExpr {
+                    kind: HirExprKind::Block(bdd_stmts),
+                    ty: TypeId::NIL,
+                })
+            } else {
+                self.lower_expr(body, ctx)
+            }
+        } else {
+            self.lower_expr(body, ctx)
+        };
         Self::leave_lambda_unit_scope(unit_scope, ctx);
         let body_result = body_result.and_then(|expr| match lambda_body_expected {
             Some(expected_ret) => self.lambda_result_value(expr, expected_ret, false, ctx),
@@ -2576,17 +2587,21 @@ impl Lowerer {
         capture_all: bool,
         ctx: &mut FunctionContext,
     ) -> LowerResult<HirExpr> {
-        let captures: Vec<usize> = if capture_all {
-            ctx.locals.iter().enumerate().map(|(i, _)| i).collect()
+        // Capture strictly from live lexical bindings in `ctx.local_map`, NOT
+        // dead/shadowed slots remaining in `ctx.locals` from earlier sibling
+        // `describe`/`it` blocks or lambdas.
+        let mut captures: Vec<usize> = if capture_all {
+            ctx.local_map.values().copied().collect()
         } else {
             let used_vars = collect_used_identifiers(body);
-            ctx.locals
+            ctx.local_map
                 .iter()
-                .enumerate()
-                .filter(|(_, local)| used_vars.contains(&local.name))
-                .map(|(i, _)| i)
+                .filter(|(name, _)| used_vars.contains(name.as_str()))
+                .map(|(_, &idx)| idx)
                 .collect()
         };
+        captures.sort_unstable();
+        captures.dedup();
 
         let saved_locals_len = ctx.locals.len();
         let saved_local_map = ctx.local_map.clone();
@@ -5991,6 +6006,12 @@ impl Lowerer {
                         false,
                     );
                 }
+                if let Some(bdd_stmts) = self.try_lower_bdd_statement(expr, ctx)? {
+                    return Ok(HirExpr {
+                        kind: HirExprKind::Block(bdd_stmts),
+                        ty: TypeId::NIL,
+                    });
+                }
                 return self.lower_expr(expr, ctx);
             }
         }
@@ -6040,9 +6061,14 @@ impl Lowerer {
                         block_stmts.extend(lowered);
                     }
                     simple_parser::ast::Node::Expression(expr) => {
-                        let expr = self.lower_expr(expr, ctx)?;
-                        result_ty = expr.ty;
-                        block_stmts.push(crate::hir::HirStmt::Expr(expr));
+                        if let Some(bdd_stmts) = self.try_lower_bdd_statement(expr, ctx)? {
+                            result_ty = TypeId::NIL;
+                            block_stmts.extend(bdd_stmts);
+                        } else {
+                            let expr = self.lower_expr(expr, ctx)?;
+                            result_ty = expr.ty;
+                            block_stmts.push(crate::hir::HirStmt::Expr(expr));
+                        }
                     }
                     simple_parser::ast::Node::Return(ret_stmt) => {
                         // S70 root cause (native-smoke-matrix `match_value_position_return`):

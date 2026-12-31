@@ -8594,17 +8594,53 @@ impl Lowerer {
                 // runs `before_each` outer->inner and `rt_bdd_it_end` runs `after_each`
                 // inner->outer before finalizing the example pass/fail verdict.
                 // doc/08_tracking/bug/db/seed_jit_spec_entry_before_each_failure_is_not_counted_2026-12-24.sdn
-                let Some(hook_arg) = args.iter().rev().find(|a| a.name.is_none() && a.label.is_none()) else {
+                //
+                // Fail closed when the hook argument is missing, has extra/named
+                // arguments, takes >= 1 parameters, or is not statically proven
+                // to be a zero-arg `fn()` type — preventing unsound `transmute`
+                // ABI calls (SIGSEGV) and silent false-green verdicts.
+                if args.len() != 1 || args[0].name.is_some() || args[0].label.is_some() {
+                    crate::hir::lower::record_dropped_unsupported_expr(if name == "before_each" {
+                        "before_each hook requires a single zero-arg callable argument"
+                    } else {
+                        "after_each hook requires a single zero-arg callable argument"
+                    });
                     return Ok(Some(vec![]));
-                };
+                }
+                let hook_arg = &args[0];
                 let hook_hir = match &hook_arg.value {
                     Expr::Lambda {
                         params,
                         body,
                         capture_all,
                         ..
-                    } if params.is_empty() => self.lower_bdd_hook_lambda(body, *capture_all, ctx)?,
-                    other => self.lower_expr(other, ctx)?,
+                    } => {
+                        if !params.is_empty() {
+                            crate::hir::lower::record_dropped_unsupported_expr(if name == "before_each" {
+                                "before_each hook expects a zero-arg callable"
+                            } else {
+                                "after_each hook expects a zero-arg callable"
+                            });
+                            return Ok(Some(vec![]));
+                        }
+                        self.lower_bdd_hook_lambda(body, *capture_all, ctx)?
+                    }
+                    other => {
+                        let lowered = self.lower_expr(other, ctx)?;
+                        let is_zero_arg_fn = matches!(
+                            self.module.types.get(lowered.ty),
+                            Some(HirType::Function { params, .. }) if params.is_empty()
+                        );
+                        if !is_zero_arg_fn {
+                            crate::hir::lower::record_dropped_unsupported_expr(if name == "before_each" {
+                                "before_each hook expects a zero-arg callable"
+                            } else {
+                                "after_each hook expects a zero-arg callable"
+                            });
+                            return Ok(Some(vec![]));
+                        }
+                        lowered
+                    }
                 };
                 // Closures in compiled mode capture locals by value rather than
                 // mutable cell. Module globals (`HirExprKind::Global`) and
@@ -8670,34 +8706,41 @@ impl Lowerer {
 
     /// Extract and lower the body of a BDD block (describe/it/before_each).
     /// The body is typically a Lambda { body: DoBlock([nodes]) } from colon-block syntax.
+    /// Restores `ctx.local_map` after the block (keeping `ctx.locals` slots intact)
+    /// so bindings declared inside one `describe`/`it` never leak into sibling blocks.
     fn lower_bdd_body(
         &mut self,
         body_expr: &Expr,
         stmts: &mut Vec<HirStmt>,
         ctx: &mut FunctionContext,
     ) -> LowerResult<()> {
-        // Colon-block: Lambda { params: [], body: DoBlock([...]) }
-        if let Expr::Lambda { body, .. } = body_expr {
-            if let Expr::DoBlock(body_stmts) = body.as_ref() {
+        let saved_local_map = ctx.local_map.clone();
+        let res = (|| -> LowerResult<()> {
+            // Colon-block: Lambda { params: [], body: DoBlock([...]) }
+            if let Expr::Lambda { body, .. } = body_expr {
+                if let Expr::DoBlock(body_stmts) = body.as_ref() {
+                    for stmt in body_stmts {
+                        let lowered = self.lower_node(stmt, ctx)?;
+                        stmts.extend(lowered);
+                    }
+                    return Ok(());
+                }
+            }
+            // Direct DoBlock (shouldn't happen but handle it)
+            if let Expr::DoBlock(body_stmts) = body_expr {
                 for stmt in body_stmts {
                     let lowered = self.lower_node(stmt, ctx)?;
                     stmts.extend(lowered);
                 }
                 return Ok(());
             }
-        }
-        // Direct DoBlock (shouldn't happen but handle it)
-        if let Expr::DoBlock(body_stmts) = body_expr {
-            for stmt in body_stmts {
-                let lowered = self.lower_node(stmt, ctx)?;
-                stmts.extend(lowered);
-            }
-            return Ok(());
-        }
-        // Fallback: lower as expression
-        let body_hir = self.lower_expr(body_expr, ctx)?;
-        stmts.push(HirStmt::Expr(body_hir));
-        Ok(())
+            // Fallback: lower as expression
+            let body_hir = self.lower_expr(body_expr, ctx)?;
+            stmts.push(HirStmt::Expr(body_hir));
+            Ok(())
+        })();
+        ctx.local_map = saved_local_map;
+        res
     }
 }
 

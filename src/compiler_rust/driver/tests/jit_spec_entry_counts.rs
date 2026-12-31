@@ -324,6 +324,163 @@ describe "mutable local capture":
     assert_eq!(code_fallback, Some(0), "{text_fallback}");
 }
 
+#[test]
+fn non_zero_arity_and_invalid_hook_args_fail_closed_without_crash() {
+    let cases: [(&str, &str); 5] = [
+        (
+            "one_arg_box_fn",
+            r#"use std.spec.{describe, it, expect, before_each}
+
+struct BoxVal:
+    v: i64
+
+fn bad_box(x: BoxVal):
+    expect(x.v).to_equal(1)
+
+describe "bad box fn":
+    before_each(bad_box)
+    it "never sigsegvs":
+        expect(1).to_equal(1)
+"#,
+        ),
+        (
+            "one_arg_box_lambda",
+            r#"use std.spec.{describe, it, expect, before_each}
+
+struct BoxVal:
+    v: i64
+
+describe "bad box lambda":
+    before_each(fn(x: BoxVal): expect(x.v).to_equal(1))
+    it "never sigsegvs":
+        expect(1).to_equal(1)
+"#,
+        ),
+        (
+            "one_arg_int_fn",
+            r#"use std.spec.{describe, it, expect, before_each}
+
+fn bad_int(x: i64):
+    val _ = x
+
+describe "bad int fn":
+    before_each(bad_int)
+    it "never false green":
+        expect(1).to_equal(1)
+"#,
+        ),
+        (
+            "non_callable_int",
+            r#"use std.spec.{describe, it, expect, before_each}
+
+describe "non callable":
+    before_each(42)
+    it "never false green":
+        expect(1).to_equal(1)
+"#,
+        ),
+        (
+            "missing_arg",
+            r#"use std.spec.{describe, it, expect, before_each}
+
+describe "missing arg":
+    before_each()
+    it "never false green":
+        expect(1).to_equal(1)
+"#,
+        ),
+    ];
+
+    for (label, src) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = dir.path().join(format!("{label}_spec.spl"));
+        std::fs::write(&spec, src).unwrap();
+
+        let (code_strict, text_strict) = run_on_the_jit_strict(&spec, "1");
+        assert!(
+            !text_strict.contains("executed on cranelift-jit"),
+            "{label} strict should fail closed:\n{text_strict}"
+        );
+        assert!(
+            code_strict.is_some_and(|c| c > 0),
+            "{label} strict must exit cleanly non-zero (no signal/SIGSEGV), got {code_strict:?}:\n{text_strict}"
+        );
+
+        let (code_non_strict, text_non_strict) = run_on_the_jit_strict(&spec, "0");
+        assert!(
+            !text_non_strict.contains("executed on cranelift-jit"),
+            "{label} non-strict should not produce JIT verdict:\n{text_non_strict}"
+        );
+        if label != "missing_arg" {
+            assert!(
+                code_non_strict.is_some_and(|c| c > 0),
+                "{label} non-strict must exit cleanly non-zero (no false green/signal), got {code_non_strict:?}:\n{text_non_strict}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sibling_describe_reusing_local_name_var_then_val_succeeds_on_cranelift_jit() {
+    let (code, text) = run_source(
+        r#"use std.spec.{describe, it, expect, before_each}
+
+describe "first":
+    var y = 0
+    it "uses mutable local y":
+        y = y + 1
+        expect(y).to_equal(1)
+
+describe "second":
+    val y = 99
+    before_each:
+        expect(y).to_equal(99)
+    it "captures only live immutable y":
+        expect(y).to_equal(99)
+"#,
+    );
+    assert!(
+        text.contains("executed on cranelift-jit: 2 passed, 0 failed, 0 skipped"),
+        "{text}"
+    );
+    assert_eq!(code, Some(0), "{text}");
+}
+
+#[test]
+fn higher_order_hook_variable_with_expect_runs_on_cranelift_jit() {
+    let (code_ok, text_ok) = run_source(
+        r#"use std.spec.{describe, it, expect, before_each}
+
+describe "higher order hook pass":
+    val h = fn(): expect(1).to_equal(1)
+    before_each(h)
+    it "passes with higher-order expect hook":
+        expect(2).to_equal(2)
+"#,
+    );
+    assert!(
+        text_ok.contains("executed on cranelift-jit: 1 passed, 0 failed, 0 skipped"),
+        "{text_ok}"
+    );
+    assert_eq!(code_ok, Some(0), "{text_ok}");
+
+    let (code_fail, text_fail) = run_source(
+        r#"use std.spec.{describe, it, expect, before_each}
+
+describe "higher order hook fail":
+    val h = fn(): expect(1).to_equal(2)
+    before_each(h)
+    it "fails when higher-order expect hook fails":
+        expect(2).to_equal(2)
+"#,
+    );
+    assert!(
+        text_fail.contains("executed on cranelift-jit: 0 passed, 1 failed, 0 skipped"),
+        "{text_fail}"
+    );
+    assert_eq!(code_fail, Some(1), "{text_fail}");
+}
+
 /// seed_jit_spec_entry_library_hook_and_after_all_failures_pass_2026-12-24:
 /// `after_all` and `before_all` must also be recorded as dropped so failing
 /// suite hooks never produce a false-green JIT verdict.
