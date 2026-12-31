@@ -1,0 +1,70 @@
+# @cover src/compiler/35.semantics/const_eval.spl
+# @cover src/compiler/80.driver/driver_hir_pipeline_passes.spl
+# @cover src/compiler/80.driver/driver_hir_pipeline_lowering.spl
+# Prevention spec for:
+#   doc/08_tracking/bug/db/constant_division_by_zero_not_a_compile_error_2026-12-23.sdn
+#
+# Pins:
+# 1) Driver semantic pass `run_const_div_zero_pass` records E2001 errors into
+#    CompileContext on both constant `/` and `%` by zero.
+# 2) Both streaming and non-streaming HIR driver paths invoke constant
+#    division-by-zero checking, and MIR lowering invokes it as defense in depth.
+# 3) Edge cases in constant folding (nested `1 / (2 / 0)`, struct field
+#    default `1 / 0`, `i64::MIN / -1`, negative/oversized shifts) never crash
+#    the compiler and diagnose only genuine constant division/modulo by zero.
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.io_runtime.{file_read}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.semantics.const_eval.{check_constant_div_zero_module_v1}
+use compiler.driver.driver_types.{CompileContext, CompileOptions}
+use compiler.driver.driver_hir_pipeline_passes.{run_const_div_zero_pass}
+
+fn lower_hir(name: text, src: text) -> HirModule:
+    val module = parse_full_frontend(src, name, name, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(name)
+    hir_lowering.lower_module(module)
+
+describe "constant division-by-zero compile-error prevention":
+    it "wires run_const_div_zero_pass into CompileContext errors":
+        step("Run run_const_div_zero_pass on a module containing `val q = 1 / 0`")
+        val hir = lower_hir("driver_const_div0.spl", "val q = 1 / 0\n")
+        var ctx = CompileContext.create(CompileOptions.default())
+        var mods: Dict<text, HirModule> = {}
+        mods["driver_const_div0"] = hir
+        run_const_div_zero_pass(ctx, mods)
+        expect(ctx.has_errors()).to_equal(true)
+        expect(ctx.error_count()).to_equal(1)
+        expect(ctx.error_message_at(0)).to_contain("error[E2001]")
+        expect(ctx.error_message_at(0)).to_contain("division by zero")
+
+    it "keeps streaming driver, non-streaming driver, and MIR lowering wired to the check":
+        step("Verify driver_hir_pipeline_lowering.spl and module_lowering.spl call the checker")
+        val driver_src = file_read("src/compiler/80.driver/driver_hir_pipeline_lowering.spl")
+        val mir_src = file_read("src/compiler/50.mir/_MirLowering/module_lowering.spl")
+        expect(driver_src).to_contain("check_constant_div_zero_module_v1")
+        expect(driver_src).to_contain("run_const_div_zero_pass")
+        expect(mir_src).to_contain("check_constant_div_zero_module_v1")
+
+    it "catches nested constant div-by-zero and field defaults without crashing on overflow/shift edge cases":
+        step("Check nested `1 / (2 / 0)`, struct field default, `i64::MIN / -1`, and shift bounds")
+        val nested_errs = check_constant_div_zero_module_v1(lower_hir("nested.spl", "val q = 1 / (2 / 0)\n"))
+        expect(nested_errs.len()).to_equal(1)
+        expect(nested_errs[0]).to_contain("division by zero")
+
+        val default_errs = check_constant_div_zero_module_v1(lower_hir("field_def.spl", "struct S:\n    x: i64 = 1 / 0\n"))
+        expect(default_errs.len()).to_equal(1)
+        expect(default_errs[0]).to_contain("division by zero")
+
+        val safe_edge_src = (
+            "val MIN_SAFE = -9223372036854775807 - 1\n" +
+            "val OVF = MIN_SAFE / -1\n" +
+            "val SH1 = 1 << 70\n" +
+            "val SH2 = 1 >> -1\n"
+        )
+        val edge_errs = check_constant_div_zero_module_v1(lower_hir("edges.spl", safe_edge_src))
+        expect(edge_errs.len()).to_equal(0)
