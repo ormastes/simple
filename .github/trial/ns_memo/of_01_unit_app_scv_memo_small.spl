@@ -1,0 +1,213 @@
+use test.helpers.ns_memo.harness.{native_group, native_example, native_check, native_fail, native_skip, native_skip_examples, step}
+use compiler.driver.scv.db_patch.*
+use compiler.driver.scv.db_receipt.*
+use compiler.driver.scv.db_canonical.*
+use compiler.driver.scv.db_snapshot.{db_snapshot_hex, db_snapshot_unhex}
+use app.scv.db.git_candidate.{DbGitCandidateFile}
+use app.scv.db.settlement_journal_codec.*
+use app.scv.db.settlement_queue_codec.*
+use compiler.driver.scv.db_paged_model.*
+use compiler.driver.scv.distributed_identity.*
+
+fn setup_item2_paged_ref(counter: u64) -> EntityRef:
+    entity_ref_provisional(EntityUid(database_namespace: "00112233445566778899aabbccddeeff", entity_kind: "bug", actor: ActorIncarnation(hex: "ffeeddccbbaa99887766554433221100"), counter: counter))
+
+fn setup_item2_paged_create(counter: u64, code: text, link: DbValue = DbValue.Absent) -> DbOperation:
+    DbOperation.Create(setup_item2_paged_ref(counter), "bug", [DbField(name: "code", value: DbValue.Text(code)), DbField(name: "link", value: link)])
+
+
+val MEMO_CONTEXT = "0000000000000000000000000000000000000000000000000000000000000001"
+val MEMO_STRUCTURE = "0000000000000000000000000000000000000000000000000000000000000002"
+val MEMO_HEAD = "1111111111111111111111111111111111111111"
+
+fn memo_patch(counter: u64, reducer: text) -> DbPatch:
+    var patch = DbPatch(batch_id: "", repository: "repo", namespace: "00112233445566778899aabbccddeeff", epoch: 1u64, actor: "ffeeddccbbaa99887766554433221100", actor_counter: counter, base_revision: "", causal_dependencies: [], schema_revision: "s1", reducer_revision: reducer, operations: [setup_item2_paged_create(counter, "memo-{counter}")], payload_digest: "", digest_algorithm: "sha256", digest_version: 1u64, signer: "paged-first", signature_algorithm: "ed25519", signature_version: 1u64, signature: [], provenance: "queue memo spec")
+    db_patch_seal(patch).unwrap()
+
+fn memo_queued_item(counter: u64) -> DbSettlementWorkItem:
+    DbSettlementWorkItem(patch: memo_patch(counter, "scv-merkle-reducer-v1"), phase: "queued", attempts: 0u64, journal: None, paged_journal: None, candidate_commit: "", observed_index_head: "", last_error: "", preparation_structure: "")
+
+fn memo_queue(first: u64, count: i64) -> DbSettlementQueue:
+    var items: [DbSettlementWorkItem] = []
+    for offset in 0..count: items.push(memo_queued_item(first + (offset as u64)))
+    DbSettlementQueue(context_digest: MEMO_CONTEXT, items: items)
+
+fn memo_operations(first: u64, count: i64):
+    val all = memo_queue(first, count)
+    for size in 1..(count + 1):
+        var items: [DbSettlementWorkItem] = []
+        for index in 0..size: items.push(all.items[index])
+        val encoded = db_settlement_queue_encode(DbSettlementQueue(context_digest: MEMO_CONTEXT, items: items)).unwrap()
+        val decoded = db_settlement_queue_decode(encoded).unwrap()
+        native_check((decoded.items.len()) == (size), "test/01_unit/app/scv/memo_small_spec.spl:42")
+
+fn memo_receipt(patch: DbPatch) -> DbSettlementReceipt:
+    DbSettlementReceipt(repository: "repo", namespace: patch.namespace, epoch: 1u64, remote: "remote.git", settled_ref: "refs/heads/settled", previous_receipt: "", previous_head: "", accepted_head: MEMO_HEAD, accepted_tree: "2222222222222222222222222222222222222222", object_format: "sha1", high_water: [], schema_revision: "s1", reducer_revision: patch.reducer_revision, batch_digests: [patch.batch_id], signer: "authority", signature: [7u8;64])
+
+fn memo_journal_files() -> [DbGitCandidateFile]:
+    db_settlement_files_canonical([DbGitCandidateFile(path: "scv/semantic.snapshot", content: "semantic\n"), DbGitCandidateFile(path: "scv/identity.snapshot", content: "identity\n"), DbGitCandidateFile(path: "scv/settled.snapshot", content: "settled\n")]).unwrap()
+
+fn memo_journal(patch: DbPatch) -> DbSettlementJournal:
+    val files = memo_journal_files()
+    DbSettlementJournal(receipt: memo_receipt(patch), files: files, projection_digest: db_settlement_projection_digest(files).unwrap(), phase: DbSettlementPhase.Prepared, index_ref: "", index_head: "", index_receipt_digest: "")
+
+fn memo_prepared_queue() -> DbSettlementQueue:
+    val patch = memo_patch(900u64, "scv-reference-queue-v1")
+    val item = DbSettlementWorkItem(patch: patch, phase: "prepared", attempts: 1u64, journal: Some(memo_journal(patch)), paged_journal: None, candidate_commit: "candidate-bytes", observed_index_head: "", last_error: "", preparation_structure: MEMO_STRUCTURE)
+    DbSettlementQueue(context_digest: MEMO_CONTEXT, items: [item])
+
+fn memo_reframe(children: [DbDecodedFrame]) -> [u8]:
+    var out: [u8] = []
+    for child in children: out = out + db_frame(child.tag, child.payload)
+    out
+
+fn memo_children(encoded: text, prefix: text, domain: text) -> [DbDecodedFrame]:
+    val bytes = db_snapshot_unhex(encoded[prefix.len():encoded.len() - 1]).unwrap()
+    val root = db_read_frame(bytes, db_domain_bytes(domain, []).unwrap().len()).unwrap()
+    db_read_children(root.payload).unwrap()
+
+fn memo_wire(prefix: text, domain: text, root_tag: u8, children: [DbDecodedFrame]) -> text:
+    prefix + db_snapshot_hex(db_domain_bytes(domain, db_frame(root_tag, memo_reframe(children))).unwrap()) + "\n"
+
+fn memo_legacy_journal_text(journal_text: text) -> text:
+    val fields = memo_children(journal_text, "SCVDB-SETTLEMENT-JOURNAL-v2\n", "settlement-journal")
+    memo_wire("SCVDB-SETTLEMENT-JOURNAL-v1\n", "settlement-journal", 98u8, [fields[0], fields[1], fields[2], fields[3]])
+
+fn example_1():
+        step("Run N persisted operations for N = 16, 32, 64 with fresh items each")
+        var decodes: [i64] = []
+        var encodes: [i64] = []
+        var first = 1u64
+        for size in [16, 32, 64]:
+            db_settlement_queue_telemetry_reset_v1()
+            memo_operations(first, size)
+            decodes.push(db_settlement_queue_item_decodes_v1())
+            encodes.push(db_settlement_queue_item_encodes_v1())
+            first = first + 100u64
+        # Without the memo: size*(size+1)/2 decodes and about twice that many encodes.
+        native_check((decodes[0]) == (16), "test/01_unit/app/scv/memo_small_spec.spl:89")
+        native_check((decodes[1]) == (32), "test/01_unit/app/scv/memo_small_spec.spl:90")
+        native_check((decodes[2]) == (64), "test/01_unit/app/scv/memo_small_spec.spl:91")
+        native_check((encodes[0]) == (16), "test/01_unit/app/scv/memo_small_spec.spl:92")
+        native_check((encodes[1]) == (32), "test/01_unit/app/scv/memo_small_spec.spl:93")
+        native_check((encodes[2]) == (64), "test/01_unit/app/scv/memo_small_spec.spl:94")
+        native_check((decodes[0]) > (0), "test/01_unit/app/scv/memo_small_spec.spl:95")
+        native_check((encodes[0]) > (0), "test/01_unit/app/scv/memo_small_spec.spl:96")
+
+fn example_2():
+        val queue = memo_prepared_queue()
+        val encoded = db_settlement_queue_encode(queue).unwrap()
+        native_check((db_settlement_queue_decode(encoded).unwrap().items.len()) == (1), "test/01_unit/app/scv/memo_small_spec.spl:101")
+        val fields = memo_children(encoded, "SCVDB-SETTLEMENT-WORK-v1\n", "settlement-work")
+        val parts = db_read_children(fields[1].payload).unwrap()
+        val journal_text = memo_legacy_journal_text(db_read_text(parts[3]).unwrap())
+        # The v1 journal is itself canonical in isolation.
+        native_check((db_settlement_journal_decode(journal_text).is_ok()) == (true), "test/01_unit/app/scv/memo_small_spec.spl:106")
+        var hostile_parts = parts
+        hostile_parts[3] = DbDecodedFrame(tag: 3u8, payload: db_read_frame(db_canonical_text(journal_text).unwrap(), 0).unwrap().payload, next_offset: 0)
+        val hostile_item = DbDecodedFrame(tag: 109u8, payload: memo_reframe(hostile_parts), next_offset: 0)
+        val hostile = memo_wire("SCVDB-SETTLEMENT-WORK-v1\n", "settlement-work", 110u8, [fields[0], hostile_item])
+        native_check((db_settlement_queue_decode(hostile).unwrap_err()) == ("SCVDB_QUEUE_NONCANONICAL"), "test/01_unit/app/scv/memo_small_spec.spl:111")
+        # Warm memo for the genuine queue does not change the verdict.
+        native_check((db_settlement_queue_decode(encoded).is_ok()) == (true), "test/01_unit/app/scv/memo_small_spec.spl:113")
+        native_check((db_settlement_queue_decode(hostile).unwrap_err()) == ("SCVDB_QUEUE_NONCANONICAL"), "test/01_unit/app/scv/memo_small_spec.spl:114")
+
+fn example_3():
+        val patch = memo_patch(900u64, "scv-reference-queue-v1")
+        val encoded = db_settlement_journal_encode(memo_journal(patch)).unwrap()
+        native_check((db_settlement_journal_decode(encoded).is_ok()) == (true), "test/01_unit/app/scv/memo_small_spec.spl:119")
+        val fields = memo_children(encoded, "SCVDB-SETTLEMENT-JOURNAL-v2\n", "settlement-journal")
+        val entries = db_read_children(fields[1].payload).unwrap()
+        var reversed: [DbDecodedFrame] = []
+        var index = entries.len() - 2
+        while index >= 0:
+            reversed.push(entries[index])
+            reversed.push(entries[index + 1])
+            index = index - 2
+        var hostile_fields = fields
+        hostile_fields[1] = DbDecodedFrame(tag: 8u8, payload: memo_reframe(reversed), next_offset: 0)
+        val hostile = memo_wire("SCVDB-SETTLEMENT-JOURNAL-v2\n", "settlement-journal", 98u8, hostile_fields)
+        native_check((db_settlement_journal_decode(hostile).unwrap_err()) == ("SCVDB_JOURNAL_NONCANONICAL"), "test/01_unit/app/scv/memo_small_spec.spl:131")
+
+fn example_4():
+        val queue = memo_prepared_queue()
+        val encoded = db_settlement_queue_encode(queue).unwrap()
+        native_check((db_settlement_queue_decode(encoded).is_ok()) == (true), "test/01_unit/app/scv/memo_small_spec.spl:136")
+        native_check((db_settlement_queue_decode(encoded).is_ok()) == (true), "test/01_unit/app/scv/memo_small_spec.spl:137")
+        val fields = memo_children(encoded, "SCVDB-SETTLEMENT-WORK-v1\n", "settlement-work")
+        val parts = db_read_children(fields[1].payload).unwrap()
+        # prepared -> prepareX: same frame length, one byte different.
+        var phase_payload = parts[1].payload
+        phase_payload[phase_payload.len() - 1] = 88u8
+        var hostile_parts = parts
+        hostile_parts[1] = DbDecodedFrame(tag: parts[1].tag, payload: phase_payload, next_offset: 0)
+        val hostile_item = DbDecodedFrame(tag: 109u8, payload: memo_reframe(hostile_parts), next_offset: 0)
+        val hostile = memo_wire("SCVDB-SETTLEMENT-WORK-v1\n", "settlement-work", 110u8, [fields[0], hostile_item])
+        native_check((db_settlement_queue_decode(hostile).unwrap_err()) == ("SCVDB_QUEUE_PHASE"), "test/01_unit/app/scv/memo_small_spec.spl:147")
+        native_check((db_settlement_queue_decode(encoded).is_ok()) == (true), "test/01_unit/app/scv/memo_small_spec.spl:148")
+
+fn example_5():
+        val all = memo_queue(5000u64, 64)
+        val first = db_settlement_queue_decode(db_settlement_queue_encode(all).unwrap()).unwrap()
+        native_check((first.items.len()) == (64), "test/01_unit/app/scv/memo_small_spec.spl:153")
+        db_settlement_queue_telemetry_reset_v1()
+        var current = first
+        for round in 1..7:
+            current.items[63].phase = "conflicted"
+            current.items[63].last_error = "round-{round}"
+            val decoded = db_settlement_queue_decode(db_settlement_queue_encode(current).unwrap()).unwrap()
+            native_check((decoded.items[63].last_error) == ("round-{round}"), "test/01_unit/app/scv/memo_small_spec.spl:160")
+            native_check((decoded == current) == (true), "test/01_unit/app/scv/memo_small_spec.spl:161")
+        # One changed item per operation: one real encode and one real decode.
+        native_check((db_settlement_queue_item_encodes_v1()) == (6), "test/01_unit/app/scv/memo_small_spec.spl:163")
+        native_check((db_settlement_queue_item_decodes_v1()) == (6), "test/01_unit/app/scv/memo_small_spec.spl:164")
+
+fn example_6():
+        val base = memo_prepared_queue()
+        val base_text = db_settlement_queue_encode(base).unwrap()
+        native_check((db_settlement_queue_decode(base_text).unwrap() == base) == (true), "test/01_unit/app/scv/memo_small_spec.spl:169")
+        var attempts = base
+        attempts.items[0].attempts = 7u64
+        var error = base
+        error.items[0].last_error = "different"
+        var nested = base
+        var journal = nested.items[0].journal.unwrap()
+        journal.receipt.remote = "other.git"
+        nested.items[0].journal = Some(journal)
+        for variant in [attempts, error, nested]:
+            val text_variant = db_settlement_queue_encode(variant).unwrap()
+            native_check((text_variant == base_text) == (false), "test/01_unit/app/scv/memo_small_spec.spl:180")
+            native_check((db_settlement_queue_decode(text_variant).unwrap() == variant) == (true), "test/01_unit/app/scv/memo_small_spec.spl:181")
+        native_check((db_settlement_queue_decode(base_text).unwrap() == base) == (true), "test/01_unit/app/scv/memo_small_spec.spl:182")
+
+fn example_7():
+        val base = memo_prepared_queue()
+        val base_text = db_settlement_queue_encode(base).unwrap()
+        var decoded = db_settlement_queue_decode(base_text).unwrap()
+        decoded.items[0].attempts = 9u64
+        var journal = decoded.items[0].journal.unwrap()
+        journal.receipt.remote = "mutated.git"
+        decoded.items[0].journal = Some(journal)
+        native_check((db_settlement_queue_encode(decoded).unwrap() == base_text) == (false), "test/01_unit/app/scv/memo_small_spec.spl:192")
+        native_check((db_settlement_queue_decode(base_text).unwrap() == base) == (true), "test/01_unit/app/scv/memo_small_spec.spl:193")
+        native_check((db_settlement_queue_encode(base).unwrap()) == (base_text), "test/01_unit/app/scv/memo_small_spec.spl:194")
+
+fn describe_1():
+    native_group("settlement queue per-item memo")
+    if native_example("keeps real item decodes and encodes linear in the operation count"):
+        example_1()
+    if native_example("still rejects a queue that embeds a v1 journal as noncanonical"):
+        example_2()
+    if native_example("still rejects a standalone journal whose files are out of canonical order"):
+        example_3()
+    if native_example("rejects a one-byte change to an item frame after the memo is warm"):
+        example_4()
+    if native_example("keeps hitting the memo when one late item of a full 64-item queue changes each operation"):
+        example_5()
+    if native_example("never serves stale bytes for an item that differs in one field"):
+        example_6()
+    if native_example("does not let mutating a decoded queue change what the memo returns"):
+        example_7()
+
+pub fn run_of_01_unit_app_scv_memo_small():
+    describe_1()

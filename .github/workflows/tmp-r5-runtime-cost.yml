@@ -9,6 +9,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   cost:
@@ -45,3 +46,146 @@ jobs:
             set -- $v
             sh here/.github/trial/run.shs "$1" "$PWD/$1/src/runtime" "$2" || true
           done
+
+  # The same program built by rc.87 and by 3bc027ac5fe on one machine, both sampled.
+  growth:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    env:
+      GH_TOKEN: ${{ github.token }}
+      COMPILER_SHA256: c78c65cd4b1f59d8768e1a94f8dcd04caf2b14e652d9c722b113816544141264
+    steps:
+      - name: simple-caret-suite, head of 102
+        uses: actions/checkout@v5
+        with:
+          repository: ormastes/simple-caret-suite
+          ref: b558c081084894b55595f329c6cdd902c5e902ca
+          persist-credentials: false
+      - name: Library of 3bc027ac5fe, the folders the CI of Caret takes
+        uses: actions/checkout@v5
+        with:
+          ref: 3bc027ac5fe3b33894403dc2005bae5ccbf29af0
+          path: _simple_stdlib
+          persist-credentials: false
+          sparse-checkout: |
+            src/lib
+            src/compiler
+            src/app/bootstrap_builder
+            src/app/browser
+            src/app/build
+            src/app/buildrunner
+            src/app/cli
+            src/app/compiler_entrypoint
+            src/app/editor
+            src/app/hosted_apps
+            src/app/io
+            src/app/mail_server
+            src/app/mcp
+            src/app/office
+            src/app/optimize
+            src/app/release
+            src/app/sj
+            src/app/slop
+            src/app/spipe
+            src/app/spipe_knowledge_provider
+            src/app/startup
+            src/app/test_runner
+            src/app/traceability
+            src/app/ui
+            src/app/ui.electron
+            src/app/ui.render
+            src/os/smf
+            src/plugins
+            src/runtime/simple_core
+            config
+            scripts/check
+            scripts/lib
+            test/helpers
+            test/support
+            test/fixtures/container
+            test/fixtures/daemon_sdk
+            test/fixtures/database/sqlcipher4
+            test/fixtures/orchestration
+            test/fixtures/orchestrator
+            test/fixtures/orchestrator_acceptance
+            test/fixtures/scv
+            test/fixtures/system_support
+      - name: smux
+        uses: actions/checkout@v5
+        with:
+          repository: ormastes/simple-os
+          ref: 9aa6704e1dc0a4b72fad5765e0439cbd09478bbc
+          path: _simple_os
+          persist-credentials: false
+          sparse-checkout: apps/smux
+      - name: Runtime sources beside the compiler, as in a release
+        uses: actions/checkout@v5
+        with:
+          ref: 3bc027ac5fe3b33894403dc2005bae5ccbf29af0
+          path: sdk
+          persist-credentials: false
+          sparse-checkout: |
+            src/app
+            src/compiler
+            src/lib
+            src/os
+            src/plugins
+            src/runtime
+            tools/counterpart
+            config
+            scripts/check
+            scripts/lib
+      - name: Compiler built from 3bc027ac5fe
+        uses: actions/download-artifact@v7
+        with:
+          name: ladder-linux-x86_64-r1
+          run-id: 52905499637
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/package
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/trial
+          path: _trial
+      - name: Place both compilers
+        run: |
+          set -eu
+          T=$RUNNER_TEMP; mv sdk "$T/sdk"; mv _trial "$T/trial"; mkdir -p "$T/sdk/bin" "$T/r87" out
+          find "$T/package" -type f -name simple | while read -r f; do echo "$COMPILER_SHA256  $f" | sha256sum -c --status && cp "$f" "$T/sdk/bin/simple"; done || true
+          chmod +x "$T/sdk/bin/simple"
+          gh release download rc-1.0.0-rc.87 -R "$GITHUB_REPOSITORY" -p simple-bootstrap-1.0.0-rc.87-linux-x86_64.spk -O "$T/r87.spk"
+          echo "081498a4f4fd6daa4c945f5c933a6969653ec55eb86abc00de298ba019cb14e9  $T/r87.spk" | sha256sum -c
+          tar -xzf "$T/r87.spk" -C "$T/r87" --strip-components=1
+          t=$T/trial/.github/trial; cp -r "$t/ns_memo" "$t/hf" test/helpers/; cp "$t/new.spl" "$t/old.spl" out/
+          for v in "87 $T/r87/bin/simple-runtime" "3b $T/sdk/bin/simple"; do
+            set -- $v; nm "$2" | awk 'NF==3 && $2 ~ /[tTwW]/' | sort > "$T/$1.srt"; wc -l < "$T/$1.srt"
+          done
+      - name: The digit parsers with rc.87
+        run: |
+          for v in new old; do
+            "$RUNNER_TEMP/r87/bin/simple" compile out/$v.spl --format=native -o "$PWD/out/$v.bin" > out/digit-$v.log 2>&1 || tail -n 5 out/digit-$v.log
+            echo "DIGIT $v"; timeout 20 out/$v.bin || echo "exit $?"
+          done
+      - name: Sampled builds
+        run: |
+          T=$RUNNER_TEMP; export SIMPLE_NATIVE_RUNTIME_BUNDLE=core-c-bootstrap SIMPLE_HOME="$PWD/_simple_stdlib" SIMPLE_LIB="$PWD/_simple_stdlib/src"
+          for v in 87 3b; do
+            if [ $v = 87 ]; then b=$T/r87/bin/simple-runtime; export SIMPLE_BINARY=$T/r87/bin/simple SIMPLE_ASSET_ROOT=$T/r87; else b=$T/sdk/bin/simple; export SIMPLE_BINARY=$b; unset SIMPLE_ASSET_ROOT; fi
+            mkdir -p "$T/home$v"; s=$(date +%s)
+            sudo -E env HOME="$T/home$v" XDG_CACHE_HOME="$T/home$v/.cache" timeout 4500 python3 -I "$T/trial/.github/trial/prof.py" "$T/$v.srt" "$b" "$PWD/out/prof$v.json" -- "$b" compile test/helpers/ns_memo/main.spl --format=native -o "$PWD/out/memo$v" > out/memo$v.log 2>&1
+            echo "GROWTH $v exit=$? seconds=$(($(date +%s) - s))"; tail -n 2 out/memo$v.log | cut -c1-300; grep -aE '^error|error in' out/memo$v.log | head -n 5 | cut -c1-300
+          done
+      - name: Which step of the container fixture fails
+        run: |
+          T=$RUNNER_TEMP; export SIMPLE_NATIVE_RUNTIME_BUNDLE=core-c-bootstrap SIMPLE_HOME="$PWD/_simple_stdlib" SIMPLE_LIB="$PWD/_simple_stdlib/src" SIMPLE_BINARY=$T/sdk/bin/simple
+          timeout 3000 "$SIMPLE_BINARY" compile test/helpers/hf/main.spl --format=native -o "$PWD/out/hf" > out/hf.log 2>&1; echo "HF build exit=$?"
+          grep -aE '^error|error in' out/hf.log | head -n 5 | cut -c1-300; timeout 120 out/hf; echo "HF run exit=$?"
+      - name: Keep the samples
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: growth
+          path: |
+            out/*.json
+            out/*.log
+          retention-days: 7

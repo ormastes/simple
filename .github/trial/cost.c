@@ -1,6 +1,9 @@
 /* cost <mode> <n>: runtime cost of typed structs and of the boxed-number counters. RT = path of runtime_native.c */
 #include RT
 #include <stdio.h>
+#ifndef RT_BASIC_STRUCT_HEADER /* rc.87: a plain type number */
+#define RT_BASIC_STRUCT_HEADER 0
+#endif
 #ifndef HAVE_NUM
 #define HAVE_NUM 1
 #endif
