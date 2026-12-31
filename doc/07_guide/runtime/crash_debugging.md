@@ -44,6 +44,16 @@ extra work when nothing fails.
 - **An operation guarded by AOP advice didn't happen:** `aop_denial_count()`
   rising means advice denied it — `aop_last_denial()` names the join point,
   advice kind, and error.
+- **A value made in a memory scope is used after the scope:** every scope that is
+  begun is ended on every path; what outlives it is promoted before the end
+  (`std.nogc_async_mut.sffi.transient`). `SIMPLE_MEM_HARDEN=1` stops with exit 86
+  at a second release of such a block, and at a use of such a list through the
+  C runtime, and says `freed by the end of a memory scope; promote it before the
+  end`. It knows the last 4,096 lists. A compiled field or element read makes no
+  runtime call, so it needs `SIMPLE_MEM_GUARD_RATE=1`: each raw block gets
+  its own page, and the read stops with `guard-page trap: use-after-free`.
+  Use it on small programs. Windows and SimpleOS have no guard pages; there the
+  setting does nothing.
 - **Interpreter and native disagree:** rerun with
   `SIMPLE_EXECUTION_MODE=interpret` vs `cranelift` to isolate the layer before
   filing the bug (`bin/simple bug-add`).
