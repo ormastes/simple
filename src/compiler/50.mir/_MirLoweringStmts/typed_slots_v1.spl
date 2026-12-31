@@ -67,7 +67,8 @@ use compiler.mir._MirLoweringStmts.control_flow_loops_v1.*
 
 fn array_literal_for_slot_v1(value: HirExpr, declared: HirType) -> HirExpr:
     """An array literal in a slot declared `[T]` stores its elements as `T`,
-    and a dict literal in a `Dict<K, Result<T, E>>` slot forwards its Result value slot."""
+    and a dict literal in a `Dict<K, Result<T, E>>` slot forwards its Result value slot.
+    A dict literal knows its declared text keys and text values, which a `char` becomes."""
     match declared.kind:
         case HirTypeKind.Array(slot, _):
             match value.kind:
@@ -75,15 +76,18 @@ fn array_literal_for_slot_v1(value: HirExpr, declared: HirType) -> HirExpr:
                     if elements.len() > 0:
                         return HirExpr(kind: HirExprKind.ArrayLit(elements, Some(slot)), has_type_: value.has_type_, type_: value.type_, span: value.span)
                 case _: ()
-        case HirTypeKind.Dict(_, val_slot):
-            match val_slot.kind:
-                case HirTypeKind.Result(_, _):
-                    match value.kind:
-                        case HirExprKind.DictLit(entries, existing_key, existing_val):
-                            if entries.len() > 0 and existing_val.is_none():
-                                return HirExpr(kind: HirExprKind.DictLit(entries, existing_key, Some(val_slot)), has_type_: value.has_type_, type_: value.type_, span: value.span)
-                        case _: ()
-                case _: ()
+        case HirTypeKind.Dict(key_slot, val_slot):
+            val typed_value = match val_slot.kind:
+                case HirTypeKind.Result(_, _) | HirTypeKind.Str: true
+                case _: false
+            if typed_value or key_slot.kind == HirTypeKind.Str:
+                match value.kind:
+                    case HirExprKind.DictLit(entries, existing_key, existing_val):
+                        if entries.len() > 0:
+                            val literal_key: HirType = if key_slot.kind == HirTypeKind.Str: key_slot else: existing_key
+                            val literal_value: HirType? = if typed_value and existing_val.is_none(): Some(val_slot) else: existing_val
+                            return HirExpr(kind: HirExprKind.DictLit(entries, literal_key, literal_value), has_type_: value.has_type_, type_: value.type_, span: value.span)
+                    case _: ()
         case _: ()
     value
 
@@ -388,7 +392,10 @@ impl MirLowering:
         (`i8`..`i64`, `u8`..`u64`) via MIR `Cast` (`fptosi`/`fptoui`, truncating
         toward zero) instead of keeping float bits or bitcasting them into an
         integer field word.
+        A `char` entering a declared text slot becomes a text here too.
         Bug: native_float_into_declared_integer_keeps_fraction_2026_12_31"""
+        if declared.kind == HirTypeKind.Str:
+            return self.char_in_text_slot_v1(value, declared)
         if not self.local_is_float(value):
             return value
         if self.exists_scalar_word_locals.contains(value.id):
@@ -1894,8 +1901,8 @@ impl MirLowering:
         if expected_enum_slot:
             val prev_expected_enum = self.expected_enum_construct_hir_type
             self.expected_enum_construct_hir_type = Some(declared)
-            val slot_lowered = self.lower_expr(value)
+            val slot_lowered = self.char_in_text_slot_v1(self.lower_expr(value), declared)
             self.expected_enum_construct_hir_type = prev_expected_enum
             return self.coerce_int_option_to_float_option_v1(slot_lowered, slot_lowered, declared)
-        self.lower_expr(value)
+        self.char_in_text_slot_v1(self.lower_expr(value), declared)
 
