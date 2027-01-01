@@ -10497,7 +10497,7 @@ impl<'a> MirLowerer<'a> {
     ) -> Vec<EntryAliasTarget> {
         let mut targets = Vec::new();
         if let Some(elem_ty) = registry.get_array_element(ty) {
-            if !self.array_param_is_written_in_body(&func.body, param_idx, &mut HashSet::new(), 0) {
+            if !self.array_param_is_written_in_body(&func.body, param_idx, &mut HashSet::new(), &mut HashSet::new(), 0) {
                 targets.push(EntryAliasTarget::ArrayElem(elem_ty));
                 if self.copies_as_value_struct(elem_ty) {
                     targets.push(EntryAliasTarget::ValueStruct(elem_ty));
@@ -10702,13 +10702,14 @@ impl<'a> MirLowerer<'a> {
         body: &[HirStmt],
         local_idx: usize,
         visited: &mut HashSet<(String, usize)>,
+        clean: &mut HashSet<(String, usize)>,
         depth: usize,
     ) -> bool {
         if depth >= 10 {
             return true;
         }
         body.iter()
-            .any(|s| self.stmt_writes_array_param(s, local_idx, visited, depth))
+            .any(|s| self.stmt_writes_array_param(s, local_idx, visited, clean, depth))
     }
 
     fn stmt_writes_array_param(
@@ -10716,6 +10717,7 @@ impl<'a> MirLowerer<'a> {
         stmt: &HirStmt,
         local_idx: usize,
         visited: &mut HashSet<(String, usize)>,
+        clean: &mut HashSet<(String, usize)>,
         depth: usize,
     ) -> bool {
         if let HirStmt::Assign { target, value } = stmt {
@@ -10725,15 +10727,15 @@ impl<'a> MirLowerer<'a> {
                 return true;
             }
             let target_hits = !matches!(target.kind, HirExprKind::Local(_))
-                && self.expr_writes_array_param(target, local_idx, visited, depth);
-            return target_hits || self.expr_writes_array_param(value, local_idx, visited, depth);
+                && self.expr_writes_array_param(target, local_idx, visited, clean, depth);
+            return target_hits || self.expr_writes_array_param(value, local_idx, visited, clean, depth);
         }
         super::array_move::stmt_direct_exprs(stmt)
             .into_iter()
-            .any(|e| self.expr_writes_array_param(e, local_idx, visited, depth))
+            .any(|e| self.expr_writes_array_param(e, local_idx, visited, clean, depth))
             || super::array_move::child_stmt_lists(stmt)
                 .into_iter()
-                .any(|l| l.iter().any(|s| self.stmt_writes_array_param(s, local_idx, visited, depth)))
+                .any(|l| l.iter().any(|s| self.stmt_writes_array_param(s, local_idx, visited, clean, depth)))
     }
 
     fn expr_writes_array_param(
@@ -10741,6 +10743,7 @@ impl<'a> MirLowerer<'a> {
         e: &HirExpr,
         local_idx: usize,
         visited: &mut HashSet<(String, usize)>,
+        clean: &mut HashSet<(String, usize)>,
         depth: usize,
     ) -> bool {
         match &e.kind {
@@ -10784,12 +10787,18 @@ impl<'a> MirLowerer<'a> {
                                     return true;
                                 }
                                 let key = (method.clone(), cidx);
-                                if visited.insert(key.clone()) {
-                                    let w = self.array_param_is_written_in_body(&uf.body, cidx, visited, depth + 1);
+                                if clean.contains(&key) {
+                                    // Already proven non-writing in this query.
+                                } else if !visited.insert(key.clone()) {
+                                    return true;
+                                } else {
+                                    let w =
+                                        self.array_param_is_written_in_body(&uf.body, cidx, visited, clean, depth + 1);
                                     visited.remove(&key);
                                     if w {
                                         return true;
                                     }
+                                    clean.insert(key);
                                 }
                             }
                         } else if self.imported_function_names.contains(method.as_str()) {
@@ -10801,7 +10810,7 @@ impl<'a> MirLowerer<'a> {
                 }
                 for (pos, a) in args.iter().enumerate() {
                     if super::array_move::place_root_local_pub(a) == Some(local_idx) {
-                        if self.method_arg_may_write_array(receiver.ty, method, pos, visited, depth) {
+                        if self.method_arg_may_write_array(receiver.ty, method, pos, visited, clean, depth) {
                             return true;
                         }
                     }
@@ -10813,7 +10822,7 @@ impl<'a> MirLowerer<'a> {
                         HirExprKind::Global(callee) => {
                             for (pos, a) in args.iter().enumerate() {
                                 if super::array_move::place_root_local_pub(a) == Some(local_idx)
-                                    && self.call_arg_may_write_array(callee, pos, args.len(), visited, depth)
+                                    && self.call_arg_may_write_array(callee, pos, args.len(), visited, clean, depth)
                                 {
                                     return true;
                                 }
@@ -10841,7 +10850,7 @@ impl<'a> MirLowerer<'a> {
             HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
                 if stmts
                     .iter()
-                    .any(|s| self.stmt_writes_array_param(s, local_idx, visited, depth))
+                    .any(|s| self.stmt_writes_array_param(s, local_idx, visited, clean, depth))
                 {
                     return true;
                 }
@@ -10852,7 +10861,7 @@ impl<'a> MirLowerer<'a> {
         super::array_move::expr_children(e, &mut children);
         children
             .into_iter()
-            .any(|c| self.expr_writes_array_param(c, local_idx, visited, depth))
+            .any(|c| self.expr_writes_array_param(c, local_idx, visited, clean, depth))
     }
 
     fn call_arg_may_write_array(
@@ -10861,6 +10870,7 @@ impl<'a> MirLowerer<'a> {
         pos: usize,
         nargs: usize,
         visited: &mut HashSet<(String, usize)>,
+        clean: &mut HashSet<(String, usize)>,
         depth: usize,
     ) -> bool {
         if super::stored_array_copy::is_runtime_release_callee(callee) && pos == 0 && nargs == 1 {
@@ -10877,11 +10887,17 @@ impl<'a> MirLowerer<'a> {
                 return true;
             }
             let key = (callee.to_string(), cidx);
+            if clean.contains(&key) {
+                return false;
+            }
             if !visited.insert(key.clone()) {
                 return true;
             }
-            let hit = self.array_param_is_written_in_body(&cf.body, cidx, visited, depth + 1);
+            let hit = self.array_param_is_written_in_body(&cf.body, cidx, visited, clean, depth + 1);
             visited.remove(&key);
+            if !hit {
+                clean.insert(key);
+            }
             return hit;
         }
         if self.imported_function_names.contains(callee) {
@@ -10901,6 +10917,7 @@ impl<'a> MirLowerer<'a> {
         method: &str,
         pos: usize,
         visited: &mut HashSet<(String, usize)>,
+        clean: &mut HashSet<(String, usize)>,
         depth: usize,
     ) -> bool {
         let Some(registry) = self.type_registry else {
@@ -10924,11 +10941,17 @@ impl<'a> MirLowerer<'a> {
                     return true;
                 }
                 let key = (method.to_string(), cidx);
+                if clean.contains(&key) {
+                    return false;
+                }
                 if !visited.insert(key.clone()) {
                     return true;
                 }
-                let hit = self.array_param_is_written_in_body(&uf.body, cidx, visited, depth + 1);
+                let hit = self.array_param_is_written_in_body(&uf.body, cidx, visited, clean, depth + 1);
                 visited.remove(&key);
+                if !hit {
+                    clean.insert(key);
+                }
                 return hit;
             }
             return self.imported_function_names.contains(method);
@@ -10940,7 +10963,7 @@ impl<'a> MirLowerer<'a> {
             return true;
         }
         let qualified = format!("{type_name}.{method}");
-        self.call_arg_may_write_array(&qualified, pos, usize::MAX, visited, depth)
+        self.call_arg_may_write_array(&qualified, pos, usize::MAX, visited, clean, depth)
     }
 
     fn wrapped_array_param_is_written_in_body(&self, body: &[HirStmt], param_idx: usize) -> bool {
@@ -10960,9 +10983,10 @@ impl<'a> MirLowerer<'a> {
                 }
             }
         });
+        let mut clean = HashSet::new();
         extracted
             .into_iter()
-            .any(|l| self.array_param_is_written_in_body(body, l, &mut HashSet::new(), 0))
+            .any(|l| self.array_param_is_written_in_body(body, l, &mut HashSet::new(), &mut clean, 0))
     }
 
     fn is_fresh_slice_or_copy_expr(e: &HirExpr) -> bool {
@@ -11465,9 +11489,12 @@ impl<'a> MirLowerer<'a> {
                 global_memo,
                 depth + 1,
             );
-            visited.remove(callee);
-            if visited.is_empty() || hit {
-                global_memo.insert(key, hit);
+            if hit {
+                global_memo.insert(key, true);
+            } else if depth == 0 {
+                for c in visited.iter() {
+                    global_memo.insert((c.clone(), target), false);
+                }
             }
             return hit;
         }
@@ -12374,9 +12401,12 @@ impl<'a> MirLowerer<'a> {
                 memo,
                 depth + 1,
             );
-            visited.remove(callee);
-            if visited.is_empty() || hit {
-                memo.insert(key, hit);
+            if hit {
+                memo.insert(key, true);
+            } else if depth == 0 {
+                for c in visited.iter() {
+                    memo.insert((c.clone(), target), false);
+                }
             }
             return hit;
         }

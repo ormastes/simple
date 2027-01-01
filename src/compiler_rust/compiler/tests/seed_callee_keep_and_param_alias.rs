@@ -239,3 +239,85 @@ fn main() -> i64:
     assert_eq!(interp_val, 222328);
     assert_eq!(jit_val, interp_val);
 }
+
+#[test]
+fn mutually_recursive_branching_and_readonly_diamond_lower_without_blowup() {
+    // Models exported_type_visibility_v1.spl (many mutually recursive branches
+    // passing a struct/array parameter) plus a deep diamond of read-only helpers.
+    let source = r#"
+struct Sym:
+    tag: i64
+
+struct Tab:
+    syms: [Sym]
+
+struct Node:
+    kind: i64
+    items: [Node]
+
+fn walk_list(tab: Tab, nodes: [Node], depth: i64) -> i64:
+    var acc = 0
+    for n in nodes:
+        acc = acc + walk_node(tab, n, depth + 1)
+    acc
+
+fn walk_node(tab: Tab, node: Node, depth: i64) -> i64:
+    if depth > 6:
+        return 0
+    if node.kind == 0: return tab.syms[0].tag
+    if node.kind == 1: return walk_list(tab, node.items, depth)
+    if node.kind == 2: return walk_list(tab, node.items, depth) + 1
+    if node.kind == 3: return walk_list(tab, node.items, depth) + 2
+    if node.kind == 4: return walk_list(tab, node.items, depth) + 3
+    if node.kind == 5: return walk_list(tab, node.items, depth) + 4
+    if node.kind == 6: return walk_list(tab, node.items, depth) + 5
+    if node.kind == 7: return walk_list(tab, node.items, depth) + 6
+    if node.kind == 8: return walk_list(tab, node.items, depth) + 7
+    if node.kind == 9: return walk_list(tab, node.items, depth) + 8
+    if node.kind == 10: return walk_list(tab, node.items, depth) + 9
+    if node.kind == 11: return walk_list(tab, node.items, depth) + 10
+    if node.kind == 12: return walk_list(tab, node.items, depth) + 11
+    if node.kind == 13: return walk_list(tab, node.items, depth) + 12
+    if node.kind == 14: return walk_list(tab, node.items, depth) + 13
+    if node.kind == 15: return walk_list(tab, node.items, depth) + 14
+    if node.kind == 16: return walk_list(tab, node.items, depth) + 15
+    if node.kind == 17: return walk_list(tab, node.items, depth) + 16
+    if node.kind == 18: return walk_list(tab, node.items, depth) + 17
+    if node.kind == 19: return walk_list(tab, node.items, depth) + 18
+    0
+
+fn d0(a: [i64]) -> i64: a[0]
+fn d1(a: [i64]) -> i64: d0(a) + d0(a)
+fn d2(a: [i64]) -> i64: d1(a) + d1(a)
+fn d3(a: [i64]) -> i64: d2(a) + d2(a)
+fn d4(a: [i64]) -> i64: d3(a) + d3(a)
+fn d5(a: [i64]) -> i64: d4(a) + d4(a)
+fn d6(a: [i64]) -> i64: d5(a) + d5(a)
+fn d7(a: [i64]) -> i64: d6(a) + d6(a)
+fn d8(a: [i64]) -> i64: d7(a) + d7(a)
+fn d9(a: [i64]) -> i64: d8(a) + d8(a)
+fn d10(a: [i64]) -> i64: d9(a) + d9(a)
+
+fn main() -> i64:
+    val tab = Tab(syms: [Sym(tag: 7)])
+    val leaf = Node(kind: 0, items: [])
+    val root = Node(kind: 3, items: [leaf])
+    val w = walk_node(tab, root, 0)
+    val d = d10([1])
+    w * 10000 + d
+"#;
+    let start = std::time::Instant::now();
+    let hir = lower_hir(source);
+    let mir_mod = mir::lower_to_mir(&hir).expect("MIR");
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed.as_secs() < 10,
+        "MIR lowering took {:?}, expected <10s (exponential callee-walk blowup)",
+        elapsed
+    );
+    assert_eq!(count_calls(&mir_mod, "d10", "rt_array_copy"), 0);
+    assert_eq!(count_calls(&mir_mod, "walk_node", "rt_array_copy"), 0);
+    // w = 7 + 2 = 9, d = 2^10 = 1024 => 91024
+    let jit_val = run_jit(source);
+    assert_eq!(jit_val, 91024);
+}
