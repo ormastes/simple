@@ -26,6 +26,7 @@ use app.cache_gateway.gateway.{
     gateway_principal_developer, gateway_principal_release_ci,
     gateway_authenticate, gateway_resolve_namespace,
     gateway_remote_client_local, gateway_put_action, gateway_get_action,
+    gateway_put_blob,
     gateway_promote, gateway_kind_is_servable, gateway_trust_for,
     gateway_digest_matches_ct, gateway_is_valid_sha256,
     gateway_prune_branch_records, gateway_prune_expired_branches
@@ -382,6 +383,27 @@ describe "branch TTL expiry pruning":
         )
         assert_true(main_still_there.ok)
         dir_remove_all(ttl_root)
+
+    it "quarantines blob digest mismatches and receipt-less main mappings":
+        val q_root = SPEC_ROOT + "-quarantine"
+        dir_remove_all(q_root)
+        val ci_auth = gateway_authenticate(all_principals(), "ci-token", CI_SECRET)
+        val client = gateway_remote_client_local(q_root, ci_auth.policy)
+        val quota = gateway_quota_default(1000000, 1000000, 1000000, 900000000, 1000000000)
+        val bad_blob = gateway_put_blob(
+            client, all_principals(), quota, gateway_metrics_new(),
+            "ci-token", CI_SECRET, A_DIGEST, "not-matching-digest-a", 1000
+        )
+        assert_false(bad_blob.ok)
+        assert_eq(bad_blob.metrics.quarantine_count, 1)
+        val good_payload = "verified-cas-bytes"
+        val good_digest = sha256_text(good_payload)
+        val ok_blob = gateway_put_blob(
+            client, all_principals(), quota, gateway_metrics_new(),
+            "ci-token", CI_SECRET, good_digest, good_payload, 1001
+        )
+        assert_true(ok_blob.ok)
+        dir_remove_all(q_root)
 
 describe "remote quota and TTL":
     it "accepts a write that fits":

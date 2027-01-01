@@ -119,8 +119,17 @@ fn set_kind_is_valid(kind: text) -> bool:
 fn set_member_key(m: CacheSetMember) -> text:
     m.namespace + "|" + m.triple + "|" + m.profile + "|" + m.abi
 
+fn _sdn_safe_scalar(value: text) -> bool:
+    if value.contains("\"") or value.contains("\n") or value.contains("\r"):
+        return false
+    true
+
 fn set_member_is_valid(m: CacheSetMember) -> bool:
     if m.namespace.trim() == "" or m.triple.trim() == "" or m.abi.trim() == "":
+        return false
+    if m.namespace.contains("|") or m.triple.contains("|") or m.abi.contains("|"):
+        return false
+    if not _sdn_safe_scalar(m.namespace) or not _sdn_safe_scalar(m.triple) or not _sdn_safe_scalar(m.profile) or not _sdn_safe_scalar(m.abi) or not _sdn_safe_scalar(m.toolchain_digest) or not _sdn_safe_scalar(m.input_digest):
         return false
     if not set_profile_is_valid(m.profile):
         return false
@@ -129,6 +138,13 @@ fn set_member_is_valid(m: CacheSetMember) -> bool:
     if m.size_bytes < 0:
         return false
     gateway_is_valid_sha256(m.sha256)
+
+fn _slot_matches_kind(kind: text, slot: text) -> bool:
+    if kind == SET_KIND_MAIN:
+        return slot == SET_MAIN_1 or slot == SET_MAIN_2
+    if kind == SET_KIND_RELEASE:
+        return slot == SET_RELEASE_1 or slot == SET_RELEASE_2
+    false
 
 # ============================================================================
 # Path helpers (cross-platform)
@@ -434,12 +450,12 @@ fn set_lease_decode_sdn(body: text) -> ReaderLease?:
 fn _read_member_blob(root: text, gen_id: text, digest: text, prefer_promoted: bool) -> text?:
     var candidates: [text] = []
     if prefer_promoted:
+        # Strict rollback / admitted-generation verification: never fall back
+        # to mutable staging/ or shared cas/ for a promoted generation.
         candidates.push(_set_gen_blob_path(root, gen_id, digest))
-        candidates.push(_set_staging_blob_path(root, gen_id, digest))
     else:
         candidates.push(_set_staging_blob_path(root, gen_id, digest))
-        candidates.push(_set_gen_blob_path(root, gen_id, digest))
-    candidates.push(_set_cas_blob_path(root, digest))
+        candidates.push(_set_cas_blob_path(root, digest))
     for path in candidates:
         if file_exists(path):
             return file_read_nullable(path)
@@ -455,6 +471,8 @@ fn set_write_staged_blob(root: text, gen_id: text, content: text) -> text:
     digest
 
 fn set_generation_verify_members(root: text, gen: CacheSetGeneration, required_triples: [text], prefer_promoted: bool) -> SetOpResult:
+    if not _sdn_safe_scalar(gen.source_commit):
+        return SetOpResult(ok: false, reason: "unsafe source_commit scalar", detail: gen.gen_id)
     if gen.members.len() == 0:
         return SetOpResult(ok: false, reason: "generation has no members", detail: gen.gen_id)
     var seen_keys: [text] = []
@@ -488,7 +506,7 @@ fn set_generation_verify_members(root: text, gen: CacheSetGeneration, required_t
 
 fn set_read_pointer(root: text, kind: text, slot: text, release_line: text, tag: text) -> CacheSetPointer:
     val empty = CacheSetPointer(found: false, slot: slot, gen_id: "", release_line: release_line, tag: tag, manifest_sha256: "", updated_epoch: 0)
-    if root == "" or not set_kind_is_valid(kind):
+    if root == "" or not set_kind_is_valid(kind) or not _slot_matches_kind(kind, slot):
         return empty
     if kind == SET_KIND_RELEASE and (not set_id_is_safe(release_line) or not set_id_is_safe(tag)):
         return empty
@@ -541,6 +559,8 @@ fn set_stage_generation(root: text, gen: CacheSetGeneration) -> SetOpResult:
     val scope = _validate_scope(gen.kind, gen.release_line, gen.tag)
     if not scope.ok:
         return scope
+    if not _sdn_safe_scalar(gen.source_commit):
+        return SetOpResult(ok: false, reason: "unsafe source_commit scalar", detail: gen.gen_id)
     if gen.members.len() == 0:
         return SetOpResult(ok: false, reason: "generation has no members", detail: gen.gen_id)
     for m in gen.members:
@@ -578,23 +598,16 @@ fn set_promote_generation(root: text, kind: text, gen_id: text, release_line: te
         case None:
             return SetOpResult(ok: false, reason: "staging manifest not found", detail: gen_id)
         case Some(gen):
+            if gen.gen_id != gen_id:
+                return SetOpResult(ok: false, reason: "staging manifest gen_id mismatch", detail: gen.gen_id + " != " + gen_id)
             if gen.kind != kind:
                 return SetOpResult(ok: false, reason: "generation kind mismatch", detail: gen.kind + " != " + kind)
             if kind == SET_KIND_RELEASE and (gen.release_line != norm_line or gen.tag != norm_tag):
                 return SetOpResult(ok: false, reason: "release scope mismatch", detail: norm_line + "/" + norm_tag)
-            val verify = set_generation_verify_members(root, gen, required_triples, false)
-            if not verify.ok:
-                return verify
-            # Materialize verified member blobs under the immutable generation dir
-            for m in gen.members:
-                match _read_member_blob(root, gen_id, m.sha256, false):
-                    case None:
-                        return SetOpResult(ok: false, reason: "missing member blob during promotion", detail: m.sha256)
-                    case Some(blob):
-                        if not _set_atomic_write(_set_gen_blob_path(root, gen_id, m.sha256), blob):
-                            return SetOpResult(ok: false, reason: "failed to persist generation blob", detail: m.sha256)
+            if not _sdn_safe_scalar(gen.source_commit):
+                return SetOpResult(ok: false, reason: "unsafe source_commit scalar", detail: gen_id)
             val admitted = CacheSetGeneration(
-                gen_id: gen.gen_id,
+                gen_id: gen_id,
                 kind: gen.kind,
                 release_line: norm_line,
                 tag: norm_tag,
@@ -604,8 +617,36 @@ fn set_promote_generation(root: text, kind: text, gen_id: text, release_line: te
                 members: gen.members
             )
             val admitted_sdn = set_generation_encode_sdn(admitted)
-            if not _set_atomic_write(_set_gen_manifest_path(root, gen_id), admitted_sdn):
-                return SetOpResult(ok: false, reason: "failed to persist admitted manifest", detail: gen_id)
+            val admitted_sha = sha256_text(admitted_sdn)
+            # Protect immutable admitted generations: re-promotion is allowed
+            # only when the existing admitted manifest is byte-identical.
+            val gen_manifest_path = _set_gen_manifest_path(root, gen_id)
+            if file_exists(gen_manifest_path):
+                match file_read_nullable(gen_manifest_path):
+                    case None:
+                        return SetOpResult(ok: false, reason: "existing admitted manifest unreadable", detail: gen_id)
+                    case Some(existing_raw):
+                        if not gateway_digest_matches_ct(sha256_text(existing_raw), admitted_sha):
+                            return SetOpResult(ok: false, reason: "generation id already admitted with different manifest", detail: gen_id)
+            val verify = set_generation_verify_members(root, gen, required_triples, false)
+            if not verify.ok:
+                return verify
+            # Read, re-verify exact bytes (defeating TOCTOU), and materialize
+            # verified member blobs under the immutable generation directory.
+            for m in gen.members:
+                match _read_member_blob(root, gen_id, m.sha256, false):
+                    case None:
+                        return SetOpResult(ok: false, reason: "missing member blob during promotion", detail: m.sha256)
+                    case Some(blob):
+                        if blob.byte_len() != m.size_bytes:
+                            return SetOpResult(ok: false, reason: "member size changed during promotion", detail: m.sha256)
+                        if not gateway_digest_matches_ct(sha256_text(blob), m.sha256):
+                            return SetOpResult(ok: false, reason: "member sha256 changed during promotion", detail: m.sha256)
+                        if not _set_atomic_write(_set_gen_blob_path(root, gen_id, m.sha256), blob):
+                            return SetOpResult(ok: false, reason: "failed to persist generation blob", detail: m.sha256)
+            if not file_exists(gen_manifest_path):
+                if not _set_atomic_write(gen_manifest_path, admitted_sdn):
+                    return SetOpResult(ok: false, reason: "failed to persist admitted manifest", detail: gen_id)
             val slot1 = if kind == SET_KIND_MAIN: SET_MAIN_1 else: SET_RELEASE_1
             val slot2 = if kind == SET_KIND_MAIN: SET_MAIN_2 else: SET_RELEASE_2
             val prev = set_read_pointer(root, kind, slot1, norm_line, norm_tag)
@@ -630,7 +671,7 @@ fn set_promote_generation(root: text, kind: text, gen_id: text, release_line: te
                 gen_id: gen_id,
                 release_line: norm_line,
                 tag: norm_tag,
-                manifest_sha256: sha256_text(admitted_sdn),
+                manifest_sha256: admitted_sha,
                 updated_epoch: now
             )
             if not _write_pointer(root, kind, next_ptr):
@@ -638,7 +679,9 @@ fn set_promote_generation(root: text, kind: text, gen_id: text, release_line: te
             SetOpResult(ok: true, reason: "promoted", detail: slot1 + "=" + gen_id)
 
 # Restores main_2 -> main_1 (or release_2 -> release_1) after verifying the
-# backup generation is intact. Swaps slot 1 and slot 2 so rollback is reversible.
+# backup manifest SHA-256, identity/scope/state, and member SHA-256s strictly
+# from the promoted generation directory. Swaps slot 1 and slot 2 so rollback
+# is reversible.
 fn set_rollback(root: text, kind: text, release_line: text, tag: text, now: i64) -> SetOpResult:
     if root == "":
         return SetOpResult(ok: false, reason: "empty store root", detail: "")
@@ -653,37 +696,58 @@ fn set_rollback(root: text, kind: text, release_line: text, tag: text, now: i64)
     val cur2 = set_read_pointer(root, kind, slot2, norm_line, norm_tag)
     if not cur2.found:
         return SetOpResult(ok: false, reason: "no fallback generation in " + slot2, detail: "")
-    match set_read_generation(root, cur2.gen_id):
+    if not set_id_is_safe(cur2.gen_id):
+        return SetOpResult(ok: false, reason: "unsafe fallback generation id", detail: cur2.gen_id)
+    if not gateway_is_valid_sha256(cur2.manifest_sha256):
+        return SetOpResult(ok: false, reason: "fallback pointer missing valid manifest_sha256", detail: cur2.gen_id)
+    val backup_manifest_path = _set_gen_manifest_path(root, cur2.gen_id)
+    if not file_exists(backup_manifest_path):
+        return SetOpResult(ok: false, reason: "fallback manifest missing", detail: cur2.gen_id)
+    match file_read_nullable(backup_manifest_path):
         case None:
-            return SetOpResult(ok: false, reason: "fallback manifest missing", detail: cur2.gen_id)
-        case Some(backup_gen):
-            val verify = set_generation_verify_members(root, backup_gen, [], true)
-            if not verify.ok:
-                return SetOpResult(ok: false, reason: "fallback generation corrupt: " + verify.reason, detail: cur2.gen_id)
-            val new1 = CacheSetPointer(
-                found: true,
-                slot: slot1,
-                gen_id: cur2.gen_id,
-                release_line: norm_line,
-                tag: norm_tag,
-                manifest_sha256: cur2.manifest_sha256,
-                updated_epoch: now
-            )
-            if not _write_pointer(root, kind, new1):
-                return SetOpResult(ok: false, reason: "failed to update " + slot1, detail: cur2.gen_id)
-            if cur1.found and cur1.gen_id != cur2.gen_id:
-                val new2 = CacheSetPointer(
-                    found: true,
-                    slot: slot2,
-                    gen_id: cur1.gen_id,
-                    release_line: norm_line,
-                    tag: norm_tag,
-                    manifest_sha256: cur1.manifest_sha256,
-                    updated_epoch: now
-                )
-                if not _write_pointer(root, kind, new2):
-                    return SetOpResult(ok: false, reason: "failed to update " + slot2, detail: cur1.gen_id)
-            SetOpResult(ok: true, reason: "rolled_back", detail: slot1 + "=" + cur2.gen_id)
+            return SetOpResult(ok: false, reason: "fallback manifest unreadable", detail: cur2.gen_id)
+        case Some(raw_manifest):
+            if not gateway_digest_matches_ct(sha256_text(raw_manifest), cur2.manifest_sha256):
+                return SetOpResult(ok: false, reason: "fallback manifest sha256 mismatch", detail: cur2.gen_id)
+            match set_generation_decode_sdn(raw_manifest):
+                case None:
+                    return SetOpResult(ok: false, reason: "fallback manifest corrupt", detail: cur2.gen_id)
+                case Some(backup_gen):
+                    if backup_gen.gen_id != cur2.gen_id:
+                        return SetOpResult(ok: false, reason: "fallback manifest gen_id mismatch", detail: cur2.gen_id)
+                    if backup_gen.kind != kind:
+                        return SetOpResult(ok: false, reason: "fallback manifest kind mismatch", detail: cur2.gen_id)
+                    if backup_gen.state != "admitted":
+                        return SetOpResult(ok: false, reason: "fallback generation is not admitted", detail: cur2.gen_id)
+                    if kind == SET_KIND_RELEASE and (backup_gen.release_line != norm_line or backup_gen.tag != norm_tag):
+                        return SetOpResult(ok: false, reason: "fallback release scope mismatch", detail: cur2.gen_id)
+                    val verify = set_generation_verify_members(root, backup_gen, [], true)
+                    if not verify.ok:
+                        return SetOpResult(ok: false, reason: "fallback generation corrupt: " + verify.reason, detail: cur2.gen_id)
+                    val new1 = CacheSetPointer(
+                        found: true,
+                        slot: slot1,
+                        gen_id: cur2.gen_id,
+                        release_line: norm_line,
+                        tag: norm_tag,
+                        manifest_sha256: cur2.manifest_sha256,
+                        updated_epoch: now
+                    )
+                    if not _write_pointer(root, kind, new1):
+                        return SetOpResult(ok: false, reason: "failed to update " + slot1, detail: cur2.gen_id)
+                    if cur1.found and cur1.gen_id != cur2.gen_id:
+                        val new2 = CacheSetPointer(
+                            found: true,
+                            slot: slot2,
+                            gen_id: cur1.gen_id,
+                            release_line: norm_line,
+                            tag: norm_tag,
+                            manifest_sha256: cur1.manifest_sha256,
+                            updated_epoch: now
+                        )
+                        if not _write_pointer(root, kind, new2):
+                            return SetOpResult(ok: false, reason: "failed to update " + slot2, detail: cur1.gen_id)
+                    SetOpResult(ok: true, reason: "rolled_back", detail: slot1 + "=" + cur2.gen_id)
 
 # ============================================================================
 # Active-reader leases & GC
@@ -692,6 +756,8 @@ fn set_rollback(root: text, kind: text, release_line: text, tag: text, now: i64)
 fn set_acquire_lease(root: text, lease_id: text, gen_id: text, reader_id: text, now: i64, ttl_seconds: i64) -> SetOpResult:
     if root == "" or not set_id_is_safe(lease_id) or not set_id_is_safe(gen_id):
         return SetOpResult(ok: false, reason: "invalid lease parameters", detail: lease_id)
+    if not _sdn_safe_scalar(reader_id):
+        return SetOpResult(ok: false, reason: "unsafe reader_id scalar", detail: lease_id)
     if ttl_seconds < 0:
         return SetOpResult(ok: false, reason: "negative lease ttl", detail: lease_id)
     val expires = if ttl_seconds > 0: now + ttl_seconds else: 0
@@ -738,11 +804,35 @@ fn set_active_leased_gen_ids(root: text, now: i64) -> [text]:
                 continue
     out
 
-fn _collect_protected_release_gens(root: text, out: [text]) -> [text]:
+struct _PointerCheckResult:
+    ok: bool
+    protected: [text]
+    errors: i64
+
+fn _gc_read_pointer_file(path: text, protected: [text], errors: i64) -> _PointerCheckResult:
+    var acc = protected
+    var errs = errors
+    if not file_exists(path):
+        return _PointerCheckResult(ok: true, protected: acc, errors: errs)
+    match file_read_nullable(path):
+        case None:
+            errs = errs + 1
+            return _PointerCheckResult(ok: false, protected: acc, errors: errs)
+        case Some(body):
+            val ptr = set_pointer_decode_sdn(body)
+            if not ptr.found:
+                errs = errs + 1
+                return _PointerCheckResult(ok: false, protected: acc, errors: errs)
+            if not _list_contains(acc, ptr.gen_id):
+                acc.push(ptr.gen_id)
+            _PointerCheckResult(ok: true, protected: acc, errors: errs)
+
+fn _collect_protected_release_gens(root: text, out: [text]) -> _PointerCheckResult:
     var acc = out
+    var errors: i64 = 0
     val rel_root = root + "/sets/pointers/release"
     if not is_dir(rel_root):
-        return acc
+        return _PointerCheckResult(ok: true, protected: acc, errors: 0)
     for line_entry in dir_list_or_empty(rel_root):
         val line_dir = _set_child_path(rel_root, line_entry)
         if not is_dir(line_dir):
@@ -752,33 +842,32 @@ fn _collect_protected_release_gens(root: text, out: [text]) -> [text]:
             if not is_dir(tag_dir):
                 continue
             for slot in [SET_RELEASE_1, SET_RELEASE_2]:
-                val ptr_path = tag_dir + "/" + slot + ".sdn"
-                if file_exists(ptr_path):
-                    match file_read_nullable(ptr_path):
-                        case Some(body):
-                            val ptr = set_pointer_decode_sdn(body)
-                            if ptr.found and not _list_contains(acc, ptr.gen_id):
-                                acc.push(ptr.gen_id)
-                        case None:
-                            continue
-    acc
+                val res = _gc_read_pointer_file(tag_dir + "/" + slot + ".sdn", acc, errors)
+                acc = res.protected
+                errors = res.errors
+    _PointerCheckResult(ok: errors == 0, protected: acc, errors: errors)
 
 # Garbage-collects unreferenced, unleased generations, removes expired leases,
 # and prunes expired branch action mappings. NEVER touches main_1, main_2,
 # release_1, release_2, or any generation held by an active reader lease.
+# Fails closed: any unreadable or corrupt pointer/lease file aborts deletion.
 fn set_gc(root: text, now: i64) -> SetGcResult:
     if root == "":
         return SetGcResult(ok: false, protected_gens: [], deleted_gens: [], expired_leases_removed: 0, branch_pruned: 0, branch_kept: 0, errors: 1)
     var protected: [text] = []
-    for slot in [SET_MAIN_1, SET_MAIN_2]:
-        val ptr = set_read_pointer(root, SET_KIND_MAIN, slot, "", "")
-        if ptr.found and not _list_contains(protected, ptr.gen_id):
-            protected.push(ptr.gen_id)
-    protected = _collect_protected_release_gens(root, protected)
-
-    # Remove expired leases and protect all active leases.
-    var expired_leases_removed: i64 = 0
     var errors: i64 = 0
+    for slot in [SET_MAIN_1, SET_MAIN_2]:
+        val res = _gc_read_pointer_file(_set_pointer_path(root, SET_KIND_MAIN, slot, "", ""), protected, errors)
+        protected = res.protected
+        errors = res.errors
+    val rel_res = _collect_protected_release_gens(root, protected)
+    protected = rel_res.protected
+    errors = errors + rel_res.errors
+
+    # Remove expired leases and protect all active leases. Any unreadable or
+    # corrupt lease file increments errors and prevents generation deletion.
+    var expired_leases_removed: i64 = 0
+    var expired_lease_paths: [text] = []
     val ldir = _set_lease_dir(root)
     if is_dir(ldir):
         for entry in dir_list_or_empty(ldir):
@@ -791,17 +880,31 @@ fn set_gc(root: text, now: i64) -> SetGcResult:
                         case Some(lease):
                             val expired = lease.expires_epoch > 0 and now >= lease.expires_epoch
                             if expired:
-                                if file_delete(path):
-                                    expired_leases_removed = expired_leases_removed + 1
-                                else:
-                                    errors = errors + 1
+                                expired_lease_paths.push(path)
                             else:
                                 if not _list_contains(protected, lease.gen_id):
                                     protected.push(lease.gen_id)
                         case None:
-                            continue
+                            errors = errors + 1
                 case None:
                     errors = errors + 1
+
+    if errors > 0:
+        return SetGcResult(
+            ok: false,
+            protected_gens: protected,
+            deleted_gens: [],
+            expired_leases_removed: 0,
+            branch_pruned: 0,
+            branch_kept: 0,
+            errors: errors
+        )
+
+    for path in expired_lease_paths:
+        if file_delete(path):
+            expired_leases_removed = expired_leases_removed + 1
+        else:
+            errors = errors + 1
 
     # Delete unreferenced, unleased generation directories.
     var deleted: [text] = []

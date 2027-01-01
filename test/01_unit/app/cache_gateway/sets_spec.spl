@@ -152,6 +152,47 @@ describe "four-set atomic promotion and rollback":
         val miss_res = set_promote_generation(root, SET_KIND_MAIN, "partial1", "", "", ["aarch64-apple-darwin"], 3004)
         assert_false(miss_res.ok)
         assert_eq(set_read_pointer(root, SET_KIND_MAIN, SET_MAIN_1, "", "").gen_id, "good1")
+
+        # Duplicate member descriptor key refused
+        val dup_d = set_write_staged_blob(root, "dup1", "dup-bytes")
+        val dup_gen = CacheSetGeneration(
+            gen_id: "dup1",
+            kind: SET_KIND_MAIN,
+            release_line: "",
+            tag: "",
+            source_commit: "c4",
+            created_epoch: 3005,
+            state: "staging",
+            members: [
+                mk_member("main", "x86_64-pc-windows-msvc", "release", "msvc", "dup-bytes", dup_d),
+                mk_member("main", "x86_64-pc-windows-msvc", "release", "msvc", "dup-bytes", dup_d)
+            ]
+        )
+        assert_true(set_stage_generation(root, dup_gen).ok)
+        assert_false(set_promote_generation(root, SET_KIND_MAIN, "dup1", "", "", [], 3006).ok)
+        assert_eq(set_read_pointer(root, SET_KIND_MAIN, SET_MAIN_1, "", "").gen_id, "good1")
+
+        # Overwriting an immutable admitted generation with a different manifest is refused
+        val collide_d = set_write_staged_blob(root, "good1", "different-payload")
+        val collide_gen = CacheSetGeneration(
+            gen_id: "good1",
+            kind: SET_KIND_MAIN,
+            release_line: "",
+            tag: "",
+            source_commit: "c-tampered",
+            created_epoch: 3007,
+            state: "staging",
+            members: [mk_member("main", "x86_64-pc-windows-msvc", "release", "msvc", "different-payload", collide_d)]
+        )
+        assert_true(set_stage_generation(root, collide_gen).ok)
+        assert_false(set_promote_generation(root, SET_KIND_MAIN, "good1", "", "", [], 3008).ok)
+
+        # Tampered backup manifest refuses rollback (P1 #1)
+        assert_true(stage_multi_target(root, SET_KIND_MAIN, "good2", "", "", "c5", "ok2"))
+        assert_true(set_promote_generation(root, SET_KIND_MAIN, "good2", "", "", [], 3009).ok)
+        file_write(root + "/sets/generations/good1/manifest.sdn", "cache_set_generation:\n  gen_id: \"good1\"\n  kind: \"main\"\n  state: \"admitted\"\n  members:\n")
+        assert_false(set_rollback(root, SET_KIND_MAIN, "", "", 3010).ok)
+        assert_eq(set_read_pointer(root, SET_KIND_MAIN, SET_MAIN_1, "", "").gen_id, "good2")
         dir_remove_all(root)
 
 describe "active-reader lease protection during GC":
@@ -181,4 +222,27 @@ describe "active-reader lease protection during GC":
         assert_eq(set_read_pointer(root, SET_KIND_MAIN, SET_MAIN_1, "", "").gen_id, "m3")
         assert_eq(set_read_pointer(root, SET_KIND_MAIN, SET_MAIN_2, "", "").gen_id, "m2")
         assert_true(set_release_lease(root, "lease-m1").ok)
+
+        # Corrupt lease file fails closed and deletes zero generations (P1 #3).
+        assert_true(stage_multi_target(root, SET_KIND_MAIN, "m4", "", "", "c4", "4"))
+        assert_true(set_promote_generation(root, SET_KIND_MAIN, "m4", "", "", [], 2001).ok)
+        file_write(root + "/sets/leases/corrupt.sdn", "not valid lease sdn")
+        val gc_fail = set_gc(root, 2002)
+        assert_false(gc_fail.ok)
+        assert_eq(gc_fail.deleted_gens.len(), 0)
+        assert_true(gc_fail.errors > 0)
+        dir_remove_all(root)
+
+    it "protects release_1 and release_2 during GC":
+        val root = "/tmp/cache-4sets-gc-rel-spec"
+        dir_remove_all(root)
+        assert_true(stage_multi_target(root, SET_KIND_RELEASE, "r1", "1.0", "v1.0.0", "c1", "1"))
+        assert_true(set_promote_generation(root, SET_KIND_RELEASE, "r1", "1.0", "v1.0.0", [], 100).ok)
+        assert_true(stage_multi_target(root, SET_KIND_RELEASE, "r2", "1.0", "v1.0.0", "c2", "2"))
+        assert_true(set_promote_generation(root, SET_KIND_RELEASE, "r2", "1.0", "v1.0.0", [], 101).ok)
+        val gc = set_gc(root, 500)
+        assert_true(gc.ok)
+        assert_eq(gc.deleted_gens.len(), 0)
+        assert_eq(set_read_pointer(root, SET_KIND_RELEASE, SET_RELEASE_1, "1.0", "v1.0.0").gen_id, "r2")
+        assert_eq(set_read_pointer(root, SET_KIND_RELEASE, SET_RELEASE_2, "1.0", "v1.0.0").gen_id, "r1")
         dir_remove_all(root)

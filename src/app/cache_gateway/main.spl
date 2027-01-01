@@ -29,6 +29,11 @@ use compiler.driver.cache.remote.namespace_policy.{
     namespace_policy_can_ever_write_main
 }
 use compiler.driver.cache.promotion.promotion_gate.{promotion_attestation_full}
+use compiler.driver.cache.promotion.git_ancestry.{GitAncestryOracle, MainSnapshot}
+use app.cache_gateway.request.{RequestParse, parse_promotion_request}
+use app.cache_gateway.validate.{
+    GatewayVerdict, validate_promotion, gateway_verdict_line, gateway_exit_code
+}
 use app.cache_gateway.quota.{gateway_quota_default, gateway_quota_report}
 use app.cache_gateway.metrics.{gateway_metrics_new, gateway_metrics_report}
 use app.cache_gateway.publish.{
@@ -41,7 +46,8 @@ use app.cache_gateway.sets.{
     set_gc, set_status_report
 }
 use std.cli.cli_util.{get_cli_args}
-use std.io_runtime.{file_exists, file_read_nullable}
+use std.io_runtime.{file_exists, file_read_nullable, dir_create_all, process_run_bounded, time_now_unix_micros}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 
 fn yes_no(b: bool) -> text:
     if b:
@@ -69,6 +75,93 @@ fn flag_values(argv: [text], name: text) -> [text]:
             out.push(argv[i + 1])
         i = i + 1
     out
+
+fn has_flag(argv: [text], name: text) -> bool:
+    for arg in argv:
+        if arg == name:
+            return true
+    false
+
+struct _PreFetchedGitOracle:
+    repo_dir: text
+    snapshot: MainSnapshot
+
+impl GitAncestryOracle for _PreFetchedGitOracle:
+    fn fetch_main_snapshot() -> MainSnapshot:
+        self.snapshot
+
+    fn is_ancestor(commit: text, snapshot: MainSnapshot) -> bool:
+        if not snapshot.fetch_authenticated or snapshot.tip_commit == "":
+            return false
+        val (_, _, exit_code) = process_run_bounded(
+            "git", ["-C", self.repo_dir, "merge-base", "--is-ancestor", commit, snapshot.tip_commit],
+            30000, 4096)
+        exit_code == 0
+
+fn _base_name(path: text) -> text:
+    var last: i64 = -1
+    var i: i64 = 0
+    val n = path.byte_len()
+    while i < n:
+        val b = path.byte_at(i) as i64
+        if b == 47 or b == 92:
+            last = i
+        i = i + 1
+    if last < 0:
+        return path
+    path.substring(last + 1, n)
+
+fn run_promote_request(argv: [text], request_path: text) -> i64:
+    if request_path == "" or not file_exists(request_path):
+        print(gateway_verdict_line(GatewayVerdict.Errored("request file not found: " + request_path), 0))
+        return 2
+    val target_set = flag_value(argv, "--set")
+    if target_set != "" and target_set != "main" and target_set != "release":
+        print(gateway_verdict_line(GatewayVerdict.Errored("invalid --set value: " + target_set), 0))
+        return 2
+    val repo_dir = flag_value(argv, "--repo")
+    val resolved_repo = if repo_dir != "": repo_dir else: "."
+    val main_tip = flag_value(argv, "--main-tip")
+    val fetched_at = flag_value(argv, "--fetched-at-micros").to_i64()
+    val fetch_auth = has_flag(argv, "--fetch-authenticated")
+    val repo_id = flag_value(argv, "--repository-id")
+    val remote_url = flag_value(argv, "--remote-url")
+    val out_dir = flag_value(argv, "--out")
+    val ref_name = if target_set == "release": flag_value(argv, "--ref") else: "refs/remotes/origin/main"
+    val resolved_ref = if ref_name != "": ref_name else: "refs/remotes/origin/main"
+
+    match file_read_nullable(request_path):
+        case None:
+            print(gateway_verdict_line(GatewayVerdict.Errored("could not read request file"), 0))
+            return 2
+        case Some(source):
+            match parse_promotion_request(source):
+                case RequestParse.Invalid(err):
+                    print(gateway_verdict_line(GatewayVerdict.Errored(err), 0))
+                    return 2
+                case RequestParse.Parsed(req):
+                    val snap = MainSnapshot(
+                        remote_url: remote_url,
+                        repository_id: repo_id,
+                        ref_name: resolved_ref,
+                        tip_commit: main_tip,
+                        fetched_at_unix_micros: fetched_at,
+                        fetch_authenticated: fetch_auth
+                    )
+                    val oracle = _PreFetchedGitOracle(repo_dir: resolved_repo, snapshot: snap)
+                    val now_micros = time_now_unix_micros()
+                    val verdict = validate_promotion(req, oracle, now_micros)
+                    match verdict:
+                        case GatewayVerdict.Approved:
+                            if out_dir != "":
+                                dir_create_all(out_dir)
+                                if not file_atomic_write(out_dir + "/" + _base_name(request_path), source):
+                                    print(gateway_verdict_line(GatewayVerdict.Errored("failed to write approved receipt"), 0))
+                                    return 2
+                        case _:
+                            val _ = 0
+                    print(gateway_verdict_line(verdict, 1))
+                    gateway_exit_code(verdict)
 
 fn resolve_now_epoch(argv: [text]) -> i64:
     val flag = flag_value(argv, "--now")
@@ -183,7 +276,10 @@ fn run_publish_main(argv: [text]) -> i64:
                 ext_params = env_or(name: "CACHE_EXTERNAL_PARAMS", fallback: "hermetic-mode-a")
             var approved_wf = flag_value(argv, "--approved-workflow")
             if approved_wf == "":
-                approved_wf = env_or(name: "CACHE_APPROVED_WORKFLOW_DIGEST", fallback: facts.workflow_digest)
+                approved_wf = env_or(name: "CACHE_APPROVED_WORKFLOW_DIGEST", fallback: "")
+            if approved_wf == "":
+                print("FAIL — CACHE_APPROVED_WORKFLOW_DIGEST (or --approved-workflow) is not set; refusing self-approved workflow")
+                return 1
             val out = publish_main_with_signing_key(
                 facts,
                 action_digest,
@@ -212,15 +308,20 @@ fn run_publish_branch(argv: [text]) -> i64:
         return 0
     1
 
-# Parses whitespace-separated member lines:
+# Parses space-separated member lines (fail-closed on malformed rows):
 #   <namespace> <triple> <profile> <abi> <toolchain_digest> <input_digest> <size_bytes> <sha256>
-fn _parse_members_file(path: text) -> [CacheSetMember]:
+struct _ParsedMembersResult:
+    ok: bool
+    reason: text
+    members: [CacheSetMember]
+
+fn _parse_members_file(path: text) -> _ParsedMembersResult:
     var members: [CacheSetMember] = []
     if not file_exists(path):
-        return members
+        return _ParsedMembersResult(ok: false, reason: "members file not found: " + path, members: members)
     match file_read_nullable(path):
         case None:
-            return members
+            return _ParsedMembersResult(ok: false, reason: "members file unreadable: " + path, members: members)
         case Some(body):
             for raw in body.split("\n"):
                 val line = raw.trim()
@@ -231,18 +332,19 @@ fn _parse_members_file(path: text) -> [CacheSetMember]:
                     val t = tok.trim()
                     if t != "":
                         cols.push(t)
-                if cols.len() >= 8:
-                    members.push(CacheSetMember(
-                        namespace: cols[0],
-                        triple: cols[1],
-                        profile: cols[2],
-                        abi: cols[3],
-                        toolchain_digest: cols[4],
-                        input_digest: cols[5],
-                        size_bytes: cols[6].to_i64(),
-                        sha256: cols[7]
-                    ))
-    members
+                if cols.len() < 8:
+                    return _ParsedMembersResult(ok: false, reason: "malformed member line (expected 8 columns): " + line, members: [])
+                members.push(CacheSetMember(
+                    namespace: cols[0],
+                    triple: cols[1],
+                    profile: cols[2],
+                    abi: cols[3],
+                    toolchain_digest: cols[4],
+                    input_digest: cols[5],
+                    size_bytes: cols[6].to_i64(),
+                    sha256: cols[7]
+                ))
+    _ParsedMembersResult(ok: true, reason: "ok", members: members)
 
 fn run_set_status(argv: [text]) -> i64:
     val root = flag_value(argv, "--root")
@@ -264,7 +366,10 @@ fn run_set_publish(argv: [text]) -> i64:
     if root == "" or kind == "" or gen_id == "" or members_file == "":
         print("usage: cache_gateway set-publish --root DIR --set main|release --gen ID --members FILE [--release-line L] [--tag T] [--commit SHA] [--now EPOCH]")
         return 2
-    val members = _parse_members_file(members_file)
+    val parsed = _parse_members_file(members_file)
+    if not parsed.ok:
+        print("FAIL — " + parsed.reason)
+        return 1
     val gen = CacheSetGeneration(
         gen_id: gen_id,
         kind: kind,
@@ -273,7 +378,7 @@ fn run_set_publish(argv: [text]) -> i64:
         source_commit: flag_value(argv, "--commit"),
         created_epoch: resolve_now_epoch(argv),
         state: "staging",
-        members: members
+        members: parsed.members
     )
     val res = set_stage_generation(root, gen)
     print(res.reason + ": " + res.detail)
@@ -354,5 +459,12 @@ fn main() -> i64:
         return run_set_rollback(argv)
     if cmd == "set-gc":
         return run_set_gc(argv)
-    print("usage: cache_gateway [audit|metrics|publish-main|publish-branch|set-status|set-publish|set-promote|set-rollback|set-gc]")
+    if cmd == "promote-request":
+        if argv.len() < 2:
+            print("usage: cache_gateway promote-request <request.sdn> [--set main|release] [--out DIR] [--repo DIR] --main-tip SHA --fetched-at-micros N [--fetch-authenticated] [--repository-id ID] [--remote-url URL]")
+            return 2
+        return run_promote_request(argv, argv[1])
+    if cmd.ends_with(".sdn"):
+        return run_promote_request(argv, cmd)
+    print("usage: cache_gateway [audit|metrics|publish-main|publish-branch|promote-request|set-status|set-publish|set-promote|set-rollback|set-gc]")
     2

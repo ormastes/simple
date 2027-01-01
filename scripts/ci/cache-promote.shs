@@ -2,11 +2,11 @@
 # cache-promote — thin CI wrapper around the promotion policy gateway (C9 slice 1)
 # with 4-set slot selection (main_1 | release_1) and optional offline fallback.
 #
-# Locates promotion requests, invokes src/app/cache_gateway per request, and
-# aggregates the per-request verdicts into the single last-line contract:
+# Locates promotion requests, invokes src/app/cache_gateway promote-request per
+# request, and aggregates the per-request verdicts into the last-line contract:
 #
 #   PASS — promoted <n>            exit 0   (n > 0; a vacuous run is never PASS)
-#   VERDICT: skipped (...)         exit 0   (only when --offline-ok / offline fallback)
+#   VERDICT: skipped (...)         exit 0   (only when --offline-ok and prerequisites missing)
 #   FAIL — <rule>                  exit 1   (first failing rule, by name)
 #   ERROR — nothing was checked …  exit 2
 #
@@ -40,9 +40,26 @@ done
 case "$TARGET_SET" in
     main_1)
         SET_KIND="main"
+        FETCH_REF="main"
+        TRUSTED_REF="refs/remotes/origin/main"
         ;;
     release_1)
         SET_KIND="release"
+        FETCH_REF="${GITHUB_REF:-}"
+        case "$FETCH_REF" in
+            refs/heads/release/*|refs/tags/v*)
+                TRUSTED_REF="FETCH_HEAD"
+                ;;
+            *)
+                if [ "$OFFLINE_OK" = "true" ] && [ -z "$FETCH_REF" ]; then
+                    echo "cache-promote: set=release_1 offline fallback (GITHUB_REF unset)"
+                    echo "VERDICT: skipped (offline — actions-cache fallback)"
+                    exit 0
+                fi
+                echo "ERROR — nothing was checked (release_1 requires refs/heads/release/* or refs/tags/v*, got '${FETCH_REF:-<unset>}')"
+                exit 2
+                ;;
+        esac
         ;;
     *)
         echo "ERROR — nothing was checked (invalid --set '${TARGET_SET}', expected main_1 or release_1)"
@@ -55,7 +72,7 @@ OUT_DIR="${CACHE_PROMOTION_OUT_DIR:-build/cache/promotion/approved}"
 SIMPLE_BIN="${SIMPLE_BIN:-bin/simple}"
 GATEWAY="src/app/cache_gateway/main.spl"
 
-fail_closed() {
+offline_or_error() {
     if [ "$OFFLINE_OK" = "true" ]; then
         echo "cache-promote: set=${TARGET_SET} offline fallback ($1)"
         echo "VERDICT: skipped (offline — actions-cache fallback)"
@@ -65,22 +82,27 @@ fail_closed() {
     exit 2
 }
 
-[ -x "$SIMPLE_BIN" ] || fail_closed "simple binary not found at $SIMPLE_BIN"
-[ -f "$GATEWAY" ] || fail_closed "gateway entry not found at $GATEWAY"
-[ -d "$REQUEST_DIR" ] || fail_closed "request directory not found: $REQUEST_DIR"
+hard_error() {
+    echo "ERROR — nothing was checked ($1)"
+    exit 2
+}
+
+[ -x "$SIMPLE_BIN" ] || offline_or_error "simple binary not found at $SIMPLE_BIN"
+[ -f "$GATEWAY" ] || offline_or_error "gateway entry not found at $GATEWAY"
+[ -d "$REQUEST_DIR" ] || offline_or_error "request directory not found: $REQUEST_DIR"
 
 # Authenticated snapshot of the trusted ref. A failed fetch must not degrade to
 # a stale local ref — that is exactly the trust proof git_ancestry.spl refuses.
-if ! git fetch --prune origin main >/dev/null 2>&1; then
-    fail_closed "could not fetch origin/main"
+if ! git fetch --prune origin "$FETCH_REF" >/dev/null 2>&1; then
+    offline_or_error "could not fetch origin $FETCH_REF"
 fi
-MAIN_TIP=$(git rev-parse refs/remotes/origin/main 2>/dev/null) || fail_closed "origin/main has no tip"
-[ -n "$MAIN_TIP" ] || fail_closed "origin/main has no tip"
+MAIN_TIP=$(git rev-parse "$TRUSTED_REF" 2>/dev/null) || offline_or_error "$TRUSTED_REF has no tip"
+[ -n "$MAIN_TIP" ] || offline_or_error "$TRUSTED_REF has no tip"
 FETCHED_AT_MICROS=$(( $(date +%s) * 1000000 ))
 REMOTE_URL=$(git remote get-url origin 2>/dev/null || echo "")
 REPOSITORY_ID=$(printf '%s' "$REMOTE_URL" | git hash-object --stdin 2>/dev/null || echo "")
 
-mkdir -p "$OUT_DIR" || fail_closed "cannot create output directory $OUT_DIR"
+mkdir -p "$OUT_DIR" || hard_error "cannot create output directory $OUT_DIR"
 
 CHECKED=0
 PROMOTED=0
@@ -89,8 +111,9 @@ FIRST_FAILURE=""
 for request in "$REQUEST_DIR"/*.sdn; do
     [ -f "$request" ] || continue
     CHECKED=$((CHECKED + 1))
-    out=$("$SIMPLE_BIN" run "$GATEWAY" "$request" \
+    out=$("$SIMPLE_BIN" run "$GATEWAY" promote-request "$request" \
         --set "$SET_KIND" \
+        --ref "$TRUSTED_REF" \
         --out "$OUT_DIR" \
         --repo . \
         --main-tip "$MAIN_TIP" \
@@ -106,12 +129,13 @@ for request in "$REQUEST_DIR"/*.sdn; do
     elif [ "$rc" -eq 1 ]; then
         [ -n "$FIRST_FAILURE" ] || FIRST_FAILURE=$(printf '%s' "$verdict" | sed 's/^FAIL — //')
     else
-        fail_closed "gateway could not check $request"
+        # Real request errors are never swallowed by --offline-ok.
+        hard_error "gateway could not check $request"
     fi
 done
 
 # A run that examined no request is not a pass.
-[ "$CHECKED" -gt 0 ] || fail_closed "no promotion requests in $REQUEST_DIR"
+[ "$CHECKED" -gt 0 ] || offline_or_error "no promotion requests in $REQUEST_DIR"
 
 if [ -n "$FIRST_FAILURE" ]; then
     echo "FAIL — $FIRST_FAILURE"

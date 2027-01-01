@@ -2,13 +2,10 @@
 # cache-publish-main — Mode A publisher (design §15.2) with 4-set slot support.
 #
 # MODE A ONLY: this script publishes mappings for actions THIS JOB REBUILT on
-# the exact main or release commit. It never relabels a pre-existing branch
-# result — that is Mode B and is deliberately not implemented.
-#
-# Ordering matters and is not negotiable:
-#   1. preflight (fail closed; downgrades cleanly offline / without secrets)
-#   2. collect git provenance — a REAL fetch, freshness BEFORE reachability
-#   3. publish, gated by the promotion gate
+# the exact main commit, or promotes a staged release_1 generation when
+# CACHE_RELEASE_LINE / CACHE_RELEASE_TAG / CACHE_RELEASE_MEMBERS_FILE are set.
+# It never relabels a branch result and never publishes release_1 under main_1
+# authority.
 #
 # BEST EFFORT: every failure after argument parsing is reported and swallowed.
 # This script exits 0 unless its own arguments are wrong, because a cache
@@ -93,6 +90,48 @@ if [ ! -x "$SIMPLE_BIN" ]; then
     exit 0
 fi
 
+# Dedicated release_1 path: NEVER falls back to publish-main / ROLE_TRUSTED_MAIN_CI.
+if [ "$TARGET_SET" = "release_1" ]; then
+    if [ -z "${CACHE_GATEWAY_ROOT:-}" ] || [ -z "${CACHE_RELEASE_LINE:-}" ] || \
+       [ -z "${CACHE_RELEASE_TAG:-}" ] || [ -z "${CACHE_RELEASE_MEMBERS_FILE:-}" ]; then
+        echo "cache-publish-main: release_1 requires CACHE_GATEWAY_ROOT, CACHE_RELEASE_LINE, CACHE_RELEASE_TAG, and CACHE_RELEASE_MEMBERS_FILE"
+        echo "VERDICT: skipped (release_1 metadata absent; actions-cache fallback)"
+        exit 0
+    fi
+    GEN_ID="${CACHE_RELEASE_GEN_ID:-${CACHE_RELEASE_TAG}-${GITHUB_SHA:-head}}"
+    NOW_EPOCH="$(date +%s)"
+    if "$SIMPLE_BIN" run "$REPO_ROOT/src/app/cache_gateway/main.spl" set-publish \
+        --root "$CACHE_GATEWAY_ROOT" \
+        --set release \
+        --gen "$GEN_ID" \
+        --release-line "$CACHE_RELEASE_LINE" \
+        --tag "$CACHE_RELEASE_TAG" \
+        --commit "${GITHUB_SHA:-}" \
+        --now "$NOW_EPOCH" \
+        --members "$CACHE_RELEASE_MEMBERS_FILE" >/dev/null 2>&1 && \
+       "$SIMPLE_BIN" run "$REPO_ROOT/src/app/cache_gateway/main.spl" set-promote \
+        --root "$CACHE_GATEWAY_ROOT" \
+        --set release \
+        --gen "$GEN_ID" \
+        --release-line "$CACHE_RELEASE_LINE" \
+        --tag "$CACHE_RELEASE_TAG" \
+        --now "$NOW_EPOCH" >/dev/null 2>&1; then
+        echo "VERDICT: promoted release_1 gen=${GEN_ID} (${CACHE_RELEASE_LINE}/${CACHE_RELEASE_TAG})"
+        exit 0
+    fi
+    echo "cache-publish-main: release_1 stage/promote failed; active sets untouched"
+    echo "VERDICT: skipped (release_1 promote failed; build unaffected)"
+    exit 0
+fi
+
+# main_1 path requires an explicit approved workflow digest (never self-approved).
+APPROVED_WF="${CACHE_APPROVED_WORKFLOW_DIGEST:-}"
+if [ -z "$APPROVED_WF" ]; then
+    echo "cache-publish-main: CACHE_APPROVED_WORKFLOW_DIGEST is not set; refusing self-approved publish"
+    echo "VERDICT: skipped (no approved workflow digest)"
+    exit 0
+fi
+
 if [ ! -f "$MAPPINGS" ]; then
     echo "cache-publish-main: no mappings file at $MAPPINGS; the build published nothing"
     echo "VERDICT: skipped (no mappings)"
@@ -124,32 +163,30 @@ if ! grep -q 'fetch_performed: true' "$PROV"; then
     exit 0
 fi
 
-EXTRA_ARGS=""
-if [ -n "${CACHE_TOOLCHAIN_DIGEST:-}" ]; then
-    EXTRA_ARGS="--toolchain ${CACHE_TOOLCHAIN_DIGEST}"
-fi
-
 PUBLISHED=0
 FAILED=0
 while read -r ACTION MANIFEST _rest; do
     [ -n "${ACTION:-}" ] || continue
     case "$ACTION" in \#*) continue ;; esac
-    # shellcheck disable=SC2086
-    if "$SIMPLE_BIN" run "$REPO_ROOT/src/app/cache_gateway/main.spl" publish-main \
+    set -- "$SIMPLE_BIN" run "$REPO_ROOT/src/app/cache_gateway/main.spl" publish-main \
         --provenance "$PROV" \
         --action "$ACTION" \
         --manifest "$MANIFEST" \
-        $EXTRA_ARGS >/dev/null 2>&1; then
+        --approved-workflow "$APPROVED_WF"
+    if [ -n "${CACHE_TOOLCHAIN_DIGEST:-}" ]; then
+        set -- "$@" --toolchain "$CACHE_TOOLCHAIN_DIGEST"
+    fi
+    if "$@" >/dev/null 2>&1; then
         PUBLISHED=$((PUBLISHED + 1))
     else
         FAILED=$((FAILED + 1))
     fi
 done < "$MAPPINGS"
 
-echo "cache-publish-main: set=${TARGET_SET} published=${PUBLISHED} failed=${FAILED}"
+echo "cache-publish-main: set=main_1 published=${PUBLISHED} failed=${FAILED}"
 if [ "$FAILED" -gt 0 ]; then
     # Reported, not fatal.
-    echo "VERDICT: partial (${PUBLISHED} published, ${FAILED} failed — set=${TARGET_SET}, build unaffected)"
+    echo "VERDICT: partial (${PUBLISHED} published, ${FAILED} failed — set=main_1, build unaffected)"
     exit 0
 fi
-echo "VERDICT: published ${PUBLISHED} mapping(s) (set=${TARGET_SET})"
+echo "VERDICT: published ${PUBLISHED} mapping(s) (set=main_1)"
