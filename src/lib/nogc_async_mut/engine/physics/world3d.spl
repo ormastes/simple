@@ -261,12 +261,16 @@ impl PhysicsWorld3D:
         while sub < self.config.sub_steps:
             val jointed = self.joints.active_count > 0
             if jointed: self.joints.begin_move(self.bodies, sub_dt)
-            self.bodies.integrate(sub_dt, self.config.gravity.x, self.config.gravity.y, self.config.gravity.z)
             if jointed:
+                self.bodies.integrate(sub_dt, self.config.gravity.x, self.config.gravity.y, self.config.gravity.z)
                 for _i in 0..self.config.velocity_iterations: self.joints.solve_motion(self.bodies, sub_dt)
-            self.detect_contacts()
-            if jointed: self.solve_with_joints(sub_dt)
-            else: self.solve_contacts()
+                self.detect_contacts()
+                self.solve_with_joints(sub_dt)
+            else:
+                # Bodies move only after the contacts have stopped them.
+                self.bodies.integrate_velocities(sub_dt, self.config.gravity.x, self.config.gravity.y, self.config.gravity.z)
+                self.detect_contacts()
+                self.solve_contacts(sub_dt)
             self.collect_impulses()
             sub = sub + 1
         # Contact events are frame-level (once per fixed step), not
@@ -555,13 +559,19 @@ impl PhysicsWorld3D:
         self.touch.feature_a = found.feature_id_a
         true
 
-    me solve_contacts():
+    me solve_contacts(dt: f64):
         if self.constraints.count == 0:
+            self.bodies.integrate_places(dt)
             return
         self.record_bounce()
         self.apply_warm_start()
+        if self.config.baumgarte_factor > 0.0:
+            self.solver.solve_soft(self.bodies, self.constraints, self.config.velocity_iterations, dt, self.config.slop)
+        else:
+            # Overlapping bodies stay where they are.
+            self.solve_velocity_inline_3d(self.config.velocity_iterations)
+        self.bodies.integrate_places(dt)
         self.solve_velocity_inline_3d(self.config.velocity_iterations)
-        self.solve_position_inline_3d(self.config.position_iterations, self.config.baumgarte_factor, self.config.slop)
 
     # Joints and contacts take turns, so that each sees what the other changed.
     me solve_with_joints(dt: f64):

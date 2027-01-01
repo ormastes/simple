@@ -12,6 +12,9 @@ use std.nogc_async_mut.engine.physics.data.constraint3d.{ContactConstraint3DSoA}
 # Speed below which a contact does not bounce, in m/s.
 val BOUNCE_SPEED: f64 = 1.0
 
+# Fastest that overlapping bodies are pushed apart, in metres per second.
+val PUSH_OUT_SPEED: f64 = 4.0
+
 # Velocity of a body with its inverse mass and world-space inverse inertia.
 class BodyMotion3D:
     vx: f64
@@ -295,6 +298,42 @@ class ContactSolver3D:
             contacts.lambda_tangent1[i] = row.tangent1.impulse
             contacts.lambda_tangent2[i] = row.tangent2.impulse
             i = i + 1
+        self.write_velocities(bodies)
+
+    # Like `solve`, but the contacts are stiff damped springs that rest at the depth
+    # `slop`, so that corners keep touching and a tilted box comes to lie flat again.
+    # Afterwards bodies move, and then `solve` takes out the speed the springs added.
+    # This is the Soft Step scheme of Box2D 3.
+    me solve_soft(mut bodies: SolverBodyStore3D, mut contacts: ContactConstraint3DSoA, iterations: i64, dt: f64, slop: f64):
+        # A quarter of the step rate: stiffer springs start to shake, softer ones let tall
+        # towers buckle.
+        val omega = 6.283185307179586 * 0.25 / dt
+        val a1 = 20.0 + dt * omega
+        val a2 = dt * omega * a1
+        val keep = 1.0 / (1.0 + a2)
+        val rate = omega / a1
+        var i = 0
+        while i < bodies.body_count:
+            self.motions[i].read_velocity(bodies, i)
+            i = i + 1
+        var round = 0
+        while round < iterations:
+            i = 0
+            while i < contacts.count:
+                val row = self.rows[i]
+                val normal = row.normal
+                if normal.response > 0.0:
+                    val old = normal.impulse
+                    var out = (contacts.penetration[i] - slop) * rate
+                    if out > PUSH_OUT_SPEED: out = PUSH_OUT_SPEED
+                    var next = old - a2 * keep * (normal.speed(row.a, row.b) + row.bounce - out) / normal.response - keep * old
+                    if next < 0.0: next = 0.0
+                    normal.impulse = next
+                    normal.push(row.a, row.b, next - old)
+                    row.tangent1.hold(row.a, row.b, next * row.friction)
+                    row.tangent2.hold(row.a, row.b, next * row.friction)
+                i = i + 1
+            round = round + 1
         self.write_velocities(bodies)
 
     me write_velocities(mut bodies: SolverBodyStore3D):
