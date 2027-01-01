@@ -52,20 +52,22 @@ pub class Scene3:
     nodes: [Node3]
 
     # Puts `child` under the first node with the name `parent_name`, parents before their
-    # children. False when there is none.
+    # children. False when there is none, or when it is too deep for its children to be drawn.
+    # The changed nodes are copies: other scenes with the same nodes stay as they are.
     me embed(parent_name: text, child: Node3) -> bool:
-        val found = _find_node(self.nodes, parent_name, 0)
-        if found.is_none(): return false
-        var parent = found.unwrap()
-        parent.children = parent.children + [child]
+        val changed = _with_child(self.nodes, parent_name, child, 0)
+        if changed.is_none(): return false
+        self.nodes = changed.unwrap()
         true
 
-fn _find_node(nodes: [Node3], name: text, depth: i64) -> Node3?:
-    if depth <= MAX_NODE_DEPTH:
-        for n in nodes:
-            if n.name == name: return Some(n)
-            val below = _find_node(n.children, name, depth + 1)
-            if below.is_some(): return below
+fn _with_child(nodes: [Node3], parent_name: text, child: Node3, depth: i64) -> [Node3]?:
+    if depth >= MAX_NODE_DEPTH: return None
+    for i in 0..nodes.len():
+        val n = nodes[i]
+        val below = if n.name == parent_name: Some(n.children + [child]) else: _with_child(n.children, parent_name, child, depth + 1)
+        if below.is_some():
+            val copy = Node3(name: n.name, shape: n.shape, center: n.center, size: n.size, color: n.color, corners: n.corners, vertex_count: n.vertex_count, children: below.unwrap())
+            return Some(nodes.slice(0, i) + [copy] + nodes.slice(i + 1, nodes.len()))
     None
 
 pub class NodeWorldPos:
@@ -351,16 +353,17 @@ pub fn parse_scene(path: text, src: text) -> Result<Scene3, text>:
     Ok(Scene3(name: name, background: background, eye: eye, target: target, fov_deg: fov_deg, unit: unit, nodes: nodes))
 
 # The parts of all nodes in the world, parents before their children.
+# The part of a nested node is called "parent/child", so hiding the parent hides it too.
 pub fn scene_parts(scene: Scene3) -> [Part3]:
     var out: [Part3] = []
-    _add_parts(out, scene.nodes, vec3(0.0, 0.0, 0.0), 0)
+    _add_parts(out, scene.nodes, "", vec3(0.0, 0.0, 0.0), 0)
     out
 
-fn _add_parts(mut out: [Part3], nodes: [Node3], from: Vec3, depth: i64):
+fn _add_parts(mut out: [Part3], nodes: [Node3], path: text, from: Vec3, depth: i64):
     if depth > MAX_NODE_DEPTH: return
     for n in nodes:
-        out.push(Part3(name: n.name, color: n.color, corners: if depth == 0: n.corners else: n.corners.map(\c: vec3(c.x + from.x, c.y + from.y, c.z + from.z))))
-        _add_parts(out, n.children, vec3(from.x + n.center.x, from.y + n.center.y, from.z + n.center.z), depth + 1)
+        out.push(Part3(name: path + n.name, color: n.color, corners: if depth == 0: n.corners else: n.corners.map(\c: vec3(c.x + from.x, c.y + from.y, c.z + from.z))))
+        if n.children.len() > 0: _add_parts(out, n.children, path + n.name + "/", vec3(from.x + n.center.x, from.y + n.center.y, from.z + n.center.z), depth + 1)
 
 fn _has_mesh(nodes: [Node3], depth: i64) -> bool:
     if depth <= MAX_NODE_DEPTH:

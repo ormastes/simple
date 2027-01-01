@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 9 | 9 | 0 | 0 |
+| 12 | 12 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -161,7 +161,7 @@ expect(positions[2].pos.x).to_equal(3.0)
    - Expected: scene.embed("mid", mk_node("leaf", 1.0, 0.0, 0.0, 0xFF0000FF)) is true
 - The leaf is drawn from 7 - 0.75 to 7 + 0.75
    - Expected: parts.len() equals `3`
-   - Expected: parts[2].name equals `leaf`
+   - Expected: parts[2].name equals `top/mid/leaf`
    - Expected: drawn.low.x equals `6.25`
    - Expected: drawn.high.x equals `7.75`
 - The top box stays where it was
@@ -183,7 +183,7 @@ expect(scene.embed("mid", mk_node("leaf", 1.0, 0.0, 0.0, 0xFF0000FF))).to_equal(
 step("The leaf is drawn from 7 - 0.75 to 7 + 0.75")
 val parts = scene_parts(scene)
 expect(parts.len()).to_equal(3)
-expect(parts[2].name).to_equal("leaf")
+expect(parts[2].name).to_equal("top/mid/leaf")
 val drawn = bounds_of(parts.slice(2, 3)).unwrap()
 expect(drawn.low.x).to_equal(6.25)
 expect(drawn.high.x).to_equal(7.75)
@@ -341,6 +341,99 @@ expect(scene.nodes[0].children[0].name).to_equal("child")
 
 </details>
 
+#### hides a child with its parent
+
+- Embed a wheel in a chassis, next to a road
+   - Expected: scene.embed("chassis", mk_node("wheel", 1.0, 0.0, 0.0, 0xFF00FF00)) is true
+- The wheel belongs to the chassis and not to the road
+   - Expected: parts[1].name equals `chassis/wheel`
+   - Expected: part_matches(parts[1].name, "chassis") is true
+   - Expected: part_matches(parts[1].name, "road") is false
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 9 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SSPEC-INTEGRATION
+step("Embed a wheel in a chassis, next to a road")
+var scene = mk_scene([mk_node("chassis", 0.0, 0.0, 0.0, 0xFFCC3020), mk_node("road", 0.0, -2.0, 0.0, 0xFF3060A0)])
+expect(scene.embed("chassis", mk_node("wheel", 1.0, 0.0, 0.0, 0xFF00FF00))).to_equal(true)
+step("The wheel belongs to the chassis and not to the road")
+val parts = scene_parts(scene)
+expect(parts[1].name).to_equal("chassis/wheel")
+expect(part_matches(parts[1].name, "chassis")).to_equal(true)
+expect(part_matches(parts[1].name, "road")).to_equal(false)
+```
+
+</details>
+
+#### leaves another scene with the same nodes as it was
+
+- Build two scenes from one node and embed in the first
+   - Expected: first.embed("a", mk_node("b", 1.0, 0.0, 0.0, 0xFF00FF00)) is true
+   - Expected: scene_parts(first).len() equals `2`
+   - Expected: scene_parts(second).len() equals `1`
+- A node embedded in itself is there twice, not without end
+   - Expected: second.embed("a", shared) is true
+   - Expected: scene_parts(second).len() equals `2`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 11 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SSPEC-INTEGRATION
+step("Build two scenes from one node and embed in the first")
+val shared = mk_node("a", 0.0, 0.0, 0.0, 0xFFCC3020)
+var first = mk_scene([shared])
+var second = mk_scene([shared])
+expect(first.embed("a", mk_node("b", 1.0, 0.0, 0.0, 0xFF00FF00))).to_equal(true)
+expect(scene_parts(first).len()).to_equal(2)
+expect(scene_parts(second).len()).to_equal(1)
+step("A node embedded in itself is there twice, not without end")
+expect(second.embed("a", shared)).to_equal(true)
+expect(scene_parts(second).len()).to_equal(2)
+```
+
+</details>
+
+#### refuses a child that would be too deep to be drawn
+
+- Embed each node in the one before it: eight levels fit
+   - Expected: scene.embed("n{i}", mk_node("n{i + 1}", 0.1, 0.0, 0.0, 0xFF00FF00)) is true
+   - Expected: scene_parts(scene).len() equals `9`
+- The ninth does not
+   - Expected: scene.embed("n8", mk_node("n9", 0.1, 0.0, 0.0, 0xFF00FF00)) is false
+   - Expected: scene_parts(scene).len() equals `9`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 9 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SSPEC-INTEGRATION
+step("Embed each node in the one before it: eight levels fit")
+var scene = mk_scene([mk_node("n0", 0.0, 0.0, 0.0, 0xFFCC3020)])
+for i in 0..8:
+    expect(scene.embed("n{i}", mk_node("n{i + 1}", 0.1, 0.0, 0.0, 0xFF00FF00))).to_equal(true)
+expect(scene_parts(scene).len()).to_equal(9)
+step("The ninth does not")
+expect(scene.embed("n8", mk_node("n9", 0.1, 0.0, 0.0, 0xFF00FF00))).to_equal(false)
+expect(scene_parts(scene).len()).to_equal(9)
+```
+
+</details>
+
 #### finds a nested (non-top-level) parent by name, searching the whole tree
 
 - finds a nested (non-top-level) parent by name, searching the whole tree
@@ -416,8 +509,8 @@ expect(scene.nodes[0].children.len()).to_equal(0)
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 9 |
-| Active scenarios | 9 |
+| Total scenarios | 12 |
+| Active scenarios | 12 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

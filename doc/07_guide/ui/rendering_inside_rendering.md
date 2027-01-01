@@ -84,11 +84,16 @@ Spec/reference: `test/02_integration/rendering/wm_nested_content_frame_spec.spl`
 (positions compose additively; `size` does not compose). Depth cap 8.
 
 ```simple:skip
-use std.gpu.scene_view.scene.{box_node, node_world_positions}
+use std.gpu.scene_view.scene.{box_node, load_scene}
+use std.gpu.scene_view.view3d.{vec3}
 
 var scene = load_scene("car.scene.sdn").unwrap()
 scene.embed("chassis", box_node("wheel", vec3(-1.0, -0.5, 0.0), vec3(0.4, 0.4, 0.2), 0xFF202020))
 ```
+
+The wheel is drawn as the part `chassis/wheel`: hiding `chassis` hides it too. `embed`
+returns false when there is no such parent or it is at the last level. Scene files have no
+nested nodes.
 
 Spec/reference: `test/02_integration/app/model3d/model3d_nested_nodes_spec.spl`.
 
