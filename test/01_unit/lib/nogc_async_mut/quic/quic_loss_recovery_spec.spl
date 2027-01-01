@@ -8,7 +8,7 @@ use std.io.quic.quic_crypto.{QuicCryptoState, QuicPacketKeys}
 use std.io.quic.quic_frames.{quic_wire_frame}
 use std.io.quic.quic_tls13.{QuicPeerLimits, QuicTls13Config}
 use nogc_async_mut.quic.quic_connection.{
-    _QuicLiveSess, _qfac_deadline, _qfac_drop_space, _qfac_frames_in, _qfac_payload, _qfac_session, _qfac_stream_out, _qfac_tick, _qfac_use_limits
+    _QSESS, _QuicLiveSess, quic_handle_stalled_ms, _qfac_deadline, _qfac_drop_space, _qfac_frames_in, _qfac_payload, _qfac_session, _qfac_stream_out, _qfac_tick, _qfac_use_limits
 }
 
 val NO_KEYS = QuicPacketKeys(aead_key: [], iv: [], hp_key: [])
@@ -191,6 +191,36 @@ describe "the window for packets without an ACK":
         expect(s.closed).to_equal(false)
         _qfac_tick(s, 5000)
         expect(s.closed).to_equal(true)
+
+describe "a peer that does not take what waits for it":
+    it "has its time for the next 16 KiB and for the ACKs of what was sent":
+        var s = session(true)
+        _QSESS[7001] = s
+        expect(quic_handle_stalled_ms(7001, 1000)).to_equal(0)
+        queue(s, 1, 20)
+        expect(quic_handle_stalled_ms(7001, 31000)).to_equal(0)
+        # The window takes 10 KiB.
+        sent(s)
+        expect(quic_handle_stalled_ms(7001, 41000)).to_equal(10000)
+        acknowledge(s, 0, 9, 1100)
+        expect(quic_handle_stalled_ms(7001, 42000)).to_equal(11000)
+        sent(s)
+        expect([s.waiting, quic_handle_stalled_ms(7001, 43000), quic_handle_stalled_ms(7001, 50000)]).to_equal([0, 0, 7000])
+        acknowledge(s, 10, 19, 1200)
+        expect(quic_handle_stalled_ms(7001, 60000)).to_equal(0)
+        _QSESS.remove(7001)
+
+    it "gets no more time for small answers beside a large one that it blocks":
+        var s = session(true)
+        _QSESS[7002] = s
+        queue(s, 1, 20)
+        s.streams[3].send_limit = 0
+        expect(quic_handle_stalled_ms(7002, 1000)).to_equal(0)
+        _qfac_stream_out(s, 7, [99u8], true)
+        expect(sent(s)).to_equal("0:99")
+        acknowledge(s, 0, 0, 1100)
+        expect(quic_handle_stalled_ms(7002, 31000)).to_equal(30000)
+        _QSESS.remove(7002)
 
 describe "two ends that lose a third of the packets":
     it "finish the handshake and a request, and each byte arrives once":
