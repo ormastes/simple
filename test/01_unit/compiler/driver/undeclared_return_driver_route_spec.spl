@@ -108,7 +108,7 @@ describe "a function without a return type in a build of two files":
         val m2 = "use m1.\{far, mk, C\}\n\nfn near(n: i64):\n    val _y = n\n\npub fn go(n: i64) -> i64:\n    val r = far(n)\n    val s = near(n)\n    var c = mk()\n    val t = c.zap(n)\n    n\n"
         expect(said(driven("unit", [m1, m2]), "W-UNIT-VALUE-USED")).to_equal(3)
 
-    it "is that type in its own module, and an error in an importer when two modules declare one of that name":
+    it "keeps the declaring module's record in its own module and in importers when two modules declare one of that name":
         val m1 = "pub struct T:\n    a: i64\n\npub fn mk() -> T:\n    T(a: 1)\n"
         val m2 = "pub struct T:\n    b: text\n"
         val body = "\n\npub fn a():\n    mk()\n\npub fn go() -> i64:\n    val k = a()\n    1\n"
@@ -121,7 +121,21 @@ describe "a function without a return type in a build of two files":
         expect(own.ctx.error_count()).to_equal(0)
         expect(return_types(own, ".a").filter(\t: t.contains("Struct")).len()).to_equal(2)
         val m4 = "use m3.\{a\}\n\npub fn far() -> i64:\n    val k = a()\n    k.a\n"
-        expect(said(driven("same_name_far", [m1, m2, m3, m4]), "E-RET-INFER-002")).to_equal(1)
+        val far = driven("same_name_far", [m1, m2, m3, m4])
+        expect(far.ctx.error_count()).to_equal(0)
+        expect(return_types(far, ".a").filter(\t: t.contains("Struct")).len()).to_equal(3)
+        val m3_glob = "use m2.*\nuse m1.\{T\}\n\npub fn a():\n    T(a: 1)\n"
+        val m4_glob = "use m2.*\nuse m3.\{a\}\n\npub fn far() -> i64:\n    a().a\n"
+        val far_glob = driven("same_name_glob_far", [m1, m2, m3_glob, m4_glob])
+        expect(far_glob.ctx.error_count()).to_equal(0)
+        expect(return_types(far_glob, ".a").filter(\t: t.contains("Struct")).len()).to_equal(2)
+
+    it "does not reject an unreachable call to endless recursion under if false":
+        val m1 = "pub fn loop_forever(n: i64):\n    loop_forever(n + 1)\n\npub fn guarded(n: i64):\n    if false:\n        loop_forever(n)\n    else:\n        7.5\n"
+        val m2 = "use m1.\{loop_forever, guarded\}\n\npub fn go(n: i64) -> f64:\n    var v: f64\n    if false:\n        v = loop_forever(n)\n    else:\n        v = guarded(n)\n    v\n"
+        val driver = driven("dead_if_false_rec", [m1, m2])
+        expect(driver.ctx.error_count()).to_equal(0)
+        expect(return_types(driver, ".guarded")).to_equal(["MirTypeKind::F64", "MirTypeKind::F64"])
 
     it "has one return type on both sides for f64, a record, a method and a function of a third module":
         val m1 = "pub enum Side:\n    Left\n    Right\n\npub struct Doc:\n    a: i64\n\npub struct Box:\n    v: f64\n\nfn half(x: f64) -> f64:\n    x * 0.5\n\npub fn free(x: f64):\n    half(x)\n\npub fn mk(n: i64):\n    Doc(a: n)\n\nimpl Box:\n    fn total():\n        half(self.v)\n"
@@ -222,11 +236,15 @@ fn unit_registry(name: text, box: text, leaf: text, whole_source: bool) -> Modul
     var opts = driver_core_compile_options_default()
     opts.mode = CompileMode.Check
     opts.input_files = [leaf_path, box_path]
+    val saved_stream = env_get_opt("SIMPLE_CHECK_STREAMING_HIR") ?? ""
+    env_set("SIMPLE_CHECK_STREAMING_HIR", "0")
     var driver = compiler_driver_create(opts)
     val (_ctx, loaded) = driver.load_sources_impl()
     expect(loaded).to_equal(true)
     expect(driver.stage_parse().is_none()).to_equal(true)
-    if whole_source: return module_surfaces_from_modules(driver.ctx.modules, driver.ctx.sources).unwrap()
+    if whole_source:
+        env_set("SIMPLE_CHECK_STREAMING_HIR", saved_stream)
+        return module_surfaces_from_modules(driver.ctx.modules, driver.ctx.sources).unwrap()
     # A unit child has no parsed form of what it imports.
     driver.ctx.sources = driver.ctx.sources.filter(\s: not s.path.ends_with("box.spl"))
     for key in driver.ctx.modules.keys():
@@ -248,6 +266,7 @@ fn unit_registry(name: text, box: text, leaf: text, whole_source: bool) -> Modul
     expect(driver.stage_lower_hir_check_v1().is_none()).to_equal(true)
     env_set("SIMPLE_HIR_SHARD_QUEUE", saved_queue)
     env_set("SIMPLE_UNIT_TLDR_IMPORTS", saved_switch)
+    env_set("SIMPLE_CHECK_STREAMING_HIR", saved_stream)
     unit_tldr_imports_memo_reset_v1()
     tldr_imports_memo_reset_v1()
     registry

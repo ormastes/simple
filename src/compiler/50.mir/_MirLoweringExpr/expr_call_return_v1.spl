@@ -103,6 +103,16 @@ var _mir_last_call_symbol_id_v1: i64 = -1
 var _mir_value_call_keys_v1: [text] = []
 var _mir_value_call_places_v1: [text] = []
 var _mir_value_call_lists_promoted_v1: bool = false
+var _mir_dead_branch_depth_v1: i64 = 0
+
+pub fn hir_const_bool_v1(expr: HirExpr) -> i64:
+    if expr == None: return -1
+    match expr.kind:
+        case HirExprKind.BoolLit(v): if v: 1 else: 0
+        case HirExprKind.Unary(HirUnaryOp.Not, inner):
+            val sub = hir_const_bool_v1(inner)
+            if sub == 0: 1 elif sub == 1: 0 else: -1
+        case _: -1
 
 pub fn mir_value_call_lists_discard_unpromoted_v1() -> ():
     # Called only after an aborted transient scope has ended: if lazy module
@@ -119,6 +129,7 @@ pub fn mir_value_call_lists_discard_unpromoted_v1() -> ():
             val _ = _mir_value_call_places_v1.pop()
     _mir_last_call_result_local_v1 = -1
     _mir_last_call_symbol_id_v1 = -1
+    _mir_dead_branch_depth_v1 = 0
 
 fn _mir_value_call_key_v1(expr: HirExpr) -> text:
     match expr.kind:
@@ -218,10 +229,20 @@ fn _lookup_qualified_ret_hir_type_v1(provider_name: text, owner_mod: text, sym_n
     None
 
 impl MirLowering:
+    me unit_value_enter_dead_v1(is_dead: bool):
+        if is_dead:
+            _mir_dead_branch_depth_v1 = _mir_dead_branch_depth_v1 + 1
+
+    me unit_value_leave_dead_v1(is_dead: bool):
+        if is_dead and _mir_dead_branch_depth_v1 > 0:
+            _mir_dead_branch_depth_v1 = _mir_dead_branch_depth_v1 - 1
+
     me unit_value_expect_v1(expr: HirExpr, place: text) -> i64:
         """`place` needs the value of `expr`. Returns the count to hand to
         `unit_value_done_v1` once `expr` is lowered."""
         val open = _mir_value_call_keys_v1.len()
+        if _mir_dead_branch_depth_v1 > 0:
+            return open
         val key = _mir_value_call_key_v1(expr)
         if key != "":
             _mir_value_call_keys_v1 = _mir_value_call_keys_v1.push(key)
@@ -254,6 +275,7 @@ impl MirLowering:
         self.unit_value_done_v1(0)
         _mir_last_call_result_local_v1 = -1
         _mir_last_call_symbol_id_v1 = -1
+        _mir_dead_branch_depth_v1 = 0
 
     me unit_value_promote_v1() -> bool:
         """Drain per-function entries and promote the unit-value tracking list

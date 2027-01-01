@@ -1983,20 +1983,37 @@ fn _surface_tail_expr_ref_v1(e: Expr, stmts: [Stmt], bound_before: i64, params: 
         case ExprKind.Field(base, name):
             val base_expr: Expr = base
             return _surface_tail_kind_v1("field", name, [_surface_tail_expr_ref_v1(base_expr, stmts, bound_before, params, owner, module_, depth + 1)])
-        case ExprKind.If(_, then_, else_):
+        case ExprKind.If(cond, then_, else_):
+            val cond_bool = _surface_const_bool_v1(cond)
+            if cond_bool == 1:
+                return _surface_tail_block_ref_v1(then_, stmts, bound_before, params, owner, module_, depth)
             val else_opt: Block? = else_
+            if cond_bool == 0:
+                if val else_block = else_opt:
+                    return _surface_tail_block_ref_v1(else_block, stmts, bound_before, params, owner, module_, depth)
+                return _surface_tail_kind_v1("unit")
             if val else_block = else_opt:
                 return _surface_tail_kind_v1("join", "", [_surface_tail_block_ref_v1(then_, stmts, bound_before, params, owner, module_, depth),
                     _surface_tail_block_ref_v1(else_block, stmts, bound_before, params, owner, module_, depth)])
             return _surface_tail_kind_v1("unit")
         case ExprKind.IfChain(arms, else_):
             var parts: [ModuleSurfaceTailRef] = []
+            var hit_const_true = false
             for raw_arm in arms:
                 val arm: IfArm = raw_arm
+                val arm_bool = _surface_const_bool_v1(arm.cond)
+                if arm_bool == 0:
+                    continue
                 parts = parts.push(_surface_tail_block_ref_v1(arm.then_, stmts, bound_before, params, owner, module_, depth))
+                if arm_bool == 1:
+                    hit_const_true = true
+                    break
+            if hit_const_true:
+                return if parts.len() == 1: parts[0] else: _surface_tail_kind_v1("join", "", parts)
             val else_opt: Block? = else_
             if val else_block = else_opt:
-                return _surface_tail_kind_v1("join", "", parts.push(_surface_tail_block_ref_v1(else_block, stmts, bound_before, params, owner, module_, depth)))
+                val with_else = parts.push(_surface_tail_block_ref_v1(else_block, stmts, bound_before, params, owner, module_, depth))
+                return if with_else.len() == 1: with_else[0] else: _surface_tail_kind_v1("join", "", with_else)
             return _surface_tail_kind_v1("unit")
         case ExprKind.MatchCase(scrutinee, arms):
             val matched: Expr = scrutinee
@@ -2015,6 +2032,17 @@ fn _surface_tail_expr_ref_v1(e: Expr, stmts: [Stmt], bound_before: i64, params: 
         case _: ()
     if val known = _surface_tuple_element_type_v1(e, stmts, bound_before, params, Some(module_), 0): return _surface_tail_scoped_type_v1(known, stmts, bound_before, owner)
     _surface_tail_value_ref_v1(e, stmts, bound_before, params, owner, module_, depth)
+
+fn _surface_const_bool_v1(e: Expr) -> i64:
+    match e.kind:
+        case ExprKind.BoolLit(v): if v: 1 else: 0
+        case ExprKind.Unary(op, inner):
+            match op:
+                case UnaryOp.Not:
+                    val sub = _surface_const_bool_v1(inner)
+                    if sub == 1: 0 elif sub == 0: 1 else: -1
+                case _: -1
+        case _: -1
 
 fn _surface_tail_value_ref_v1(e: Expr, stmts: [Stmt], bound_before: i64, params: [Param], owner: Type?, module_: ParserModule, depth: i64) -> ModuleSurfaceTailRef:
     """An operator or a literal, whose type follows from its parts."""
@@ -2102,7 +2130,7 @@ fn _surface_tail_ref_v1(function_: ParserFunction, module_: ParserModule, owner:
             var may_be_procedure = false
             match expr.kind:
                 # A lone string is a docstring; a tuple has its own fact.
-                case ExprKind.StringLit(_, _): if last == 0: return []
+                case ExprKind.StringLit(_, _): if last == 0 and (function_.span.line <= 0 or expr.span.line != function_.span.line): return []
                 case ExprKind.TupleLit(items): return if items.len() == 0: [] elif generic: [_surface_tail_kind_v1("dynamic", "generic")] else: dynamic
                 case ExprKind.Call(_, _) | ExprKind.MethodCall(_, _, _) | ExprKind.If(_, _, _) | ExprKind.IfChain(_, _) | ExprKind.MatchCase(_, _) | ExprKind.UnsafeBlock(_, _) | ExprKind.Block(_): may_be_procedure = true
                 case _: ()

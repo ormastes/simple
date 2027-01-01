@@ -1861,11 +1861,21 @@ impl HirLowering:
         # Iterate through a typed parameter so native lowering reads the
         # runtime array elements rather than indexing the enum binder.
         var hir_arms: [HirIfArm] = []
+        var saw_const_true = false
         for arm_value in arms:
             val arm: IfArm = arm_value
+            val arm_bool = self.ast_const_bool_v1(arm.cond)
+            if saw_const_true: self.dead_branch_depth_v1 = self.dead_branch_depth_v1 + 1
+            val lowered_cond = self.lower_if_condition_v1(arm.cond, binds and hir_arms.is_empty())
+            if saw_const_true: self.dead_branch_depth_v1 = self.dead_branch_depth_v1 - 1
+            val body_dead = saw_const_true or arm_bool == 0
+            if body_dead: self.dead_branch_depth_v1 = self.dead_branch_depth_v1 + 1
+            val lowered_then = self.lower_hir_block(arm.then_)
+            if body_dead: self.dead_branch_depth_v1 = self.dead_branch_depth_v1 - 1
+            if arm_bool == 1: saw_const_true = true
             hir_arms = hir_arms.push(HirIfArm(
-                cond: self.lower_if_condition_v1(arm.cond, binds and hir_arms.is_empty()),
-                then_: self.lower_hir_block(arm.then_),
+                cond: lowered_cond,
+                then_: lowered_then,
                 span: arm.span
             ))
             if binds and hir_arms.len() == 1: self.leave_if_val_scope_v1()
@@ -2432,7 +2442,13 @@ impl HirLowering:
                     # before the if-val destructure (p2_add cycle-65/66 class).
                     val else_opt: Block? = else_
                     if val else_block_src = else_opt:
+                        var else_dead = false
+                        for arm_check in if_arms_t:
+                            val chk: IfArm = arm_check
+                            if self.ast_const_bool_v1(chk.cond) == 1: else_dead = true
+                        if else_dead: self.dead_branch_depth_v1 = self.dead_branch_depth_v1 + 1
                         val chain_else = self.lower_hir_block(else_block_src)
+                        if else_dead: self.dead_branch_depth_v1 = self.dead_branch_depth_v1 - 1
                         self.symbols.current_scope = block_scope
                         return self.literal_arms_expr_v1(self.accessor_arms_v1(HirExprKind.IfChain(hir_arms, chain_else), e.span), e.span)
                     self.symbols.current_scope = block_scope
@@ -2448,13 +2464,18 @@ impl HirLowering:
                         val single_else: Block? = else_
                         return self.lower_cfg_when_chain([single_arm], single_else, e.span)
                     val binds = self.take_if_val_scope_v1()
+                    val cond_bool = self.ast_const_bool_v1(marker_cond_expr)
                     val hir_cond = self.lower_if_condition_v1(cond, binds)
+                    if cond_bool == 0: self.dead_branch_depth_v1 = self.dead_branch_depth_v1 + 1
                     val hir_then = self.lower_hir_block(then_)
+                    if cond_bool == 0: self.dead_branch_depth_v1 = self.dead_branch_depth_v1 - 1
                     val else_opt: Block? = else_
                     if val else_block_src = else_opt:
                         val block_scope = self.symbols.current_scope
                         if binds: self.leave_if_val_scope_v1()
+                        if cond_bool == 1: self.dead_branch_depth_v1 = self.dead_branch_depth_v1 + 1
                         val hir_else = self.lower_hir_block(else_block_src)
+                        if cond_bool == 1: self.dead_branch_depth_v1 = self.dead_branch_depth_v1 - 1
                         self.symbols.current_scope = block_scope
                         return self.literal_arms_expr_v1(self.accessor_arms_v1(HirExprKind.If(hir_cond, hir_then, hir_else), e.span), e.span)
                     return HirExpr(

@@ -21,7 +21,7 @@ use compiler.common.diagnostics.span.{Span}
 use compiler.hir.hir_lowering.types.HirLowering
 use compiler.hir.hir_lowering.type_aliases.*
 use compiler.hir.hir_lowering.types.{hir_type_env_get}
-use compiler.hir.hir_lowering._Items.module_reexport_materialization.{hir_surface_has_explicit_named_import_v1, hir_dependency_type_name, hir_dependency_is_builtin_type, hir_dependency_is_builtin_container}
+use compiler.hir.hir_lowering._Items.module_reexport_materialization.{hir_surface_has_explicit_named_import_v1, hir_dependency_type_name, hir_dependency_is_builtin_type, hir_dependency_is_builtin_container, hir_dependency_is_qualified_path}
 use compiler.hir.hir_lowering.context_helpers.*
 use compiler.hir.hir_lowering.module_surface.*
 use compiler.hir.hir_lowering.module_surface_tail_return_v1.{module_surface_own_tail_return_v1, module_surface_function_without_type_v1, module_surface_own_return_is_unknown_v1, module_surface_trait_states_no_result_v1, module_surface_states_no_value_v1, module_surface_method_without_type_v1, module_surface_generic_without_type_v1}
@@ -464,7 +464,7 @@ impl HirLowering:
             var foreign = false
             for name in parser_type_named_dependencies(found):
                 # The type of an imported function may be one this module never names.
-                if not hir_dependency_is_builtin_type(name) and not hir_dependency_is_builtin_container(name) and not self.symbols.lookup_or_invalid(name).is_valid():
+                if not hir_dependency_is_builtin_type(name) and not hir_dependency_is_builtin_container(name) and not hir_dependency_is_qualified_path(name) and not self.symbols.lookup_or_invalid(name).is_valid():
                     if self.repair_singleton_declarer_type_v1(name, [], fn_decl.span).is_none():
                         self.error("[E-RET-INFER-002] `{fn_decl.name}` returns `{name}`, which this module cannot name; import `{name}` or write the return type of `{fn_decl.name}`", fn_decl.span)
                         return Some(HirType(kind: HirTypeKind.Error, span: fn_decl.span))
@@ -488,6 +488,7 @@ impl HirLowering:
         """A value is needed here. A function that is typed neither by hand nor
         by its last expression cannot give one. A method is known only when its
         receiver is lowered: `settle_method_value_v1` answers for it."""
+        if self.dead_branch_depth_v1 > 0: return
         match expr.kind:
             case ExprKind.Call(callee, _):
                 val callee_expr: Expr = callee
@@ -497,17 +498,26 @@ impl HirLowering:
             case ExprKind.MethodCall(_, _, _):
                 val place = method_call_place_v1(expr.span)
                 if not self.passed_on_calls_v1.contains_key(place): self.value_method_calls_v1[place] = self.defer_unknown_v1
-            case ExprKind.If(_, then_, else_):
+            case ExprKind.If(cond, then_, else_):
+                val cond_bool = self.ast_const_bool_v1(cond)
                 val then_block: Block = then_
-                self.require_block_value_v1(then_block)
+                if cond_bool != 0: self.require_block_value_v1(then_block)
                 val else_opt: Block? = else_
-                if val else_block = else_opt: self.require_block_value_v1(else_block)
+                if cond_bool != 1:
+                    if val else_block = else_opt: self.require_block_value_v1(else_block)
             case ExprKind.IfChain(arms, else_):
+                var hit_true = false
                 for raw_arm in arms:
                     val arm: IfArm = raw_arm
+                    val arm_bool = self.ast_const_bool_v1(arm.cond)
+                    if arm_bool == 0: continue
                     self.require_block_value_v1(arm.then_)
-                val else_opt: Block? = else_
-                if val else_block = else_opt: self.require_block_value_v1(else_block)
+                    if arm_bool == 1:
+                        hit_true = true
+                        break
+                if not hit_true:
+                    val else_opt: Block? = else_
+                    if val else_block = else_opt: self.require_block_value_v1(else_block)
             case ExprKind.MatchCase(_, arms):
                 for raw_arm in arms:
                     val arm: MatchArm = raw_arm
@@ -559,6 +569,7 @@ impl HirLowering:
             case _: ()
 
     me unknown_value_v1(name: text, starts_binding: bool, span: Span):
+        if self.dead_branch_depth_v1 > 0: return
         if starts_binding: self.unknown_init_v1 = name
         else: self.unknown_value_error_v1(name, span)
 
@@ -582,7 +593,7 @@ impl HirLowering:
         else: self.unknown_locals_v1[symbol.id] = unknown
 
     me read_binding_v1(symbol: SymbolId, span: Span):
-        if not self.unknown_locals_v1.contains_key(symbol.id): return
+        if self.dead_branch_depth_v1 > 0 or not self.unknown_locals_v1.contains_key(symbol.id): return
         val unknown: text = self.unknown_locals_v1[symbol.id]
         self.unknown_locals_v1.remove(symbol.id)
         self.unknown_value_error_v1(unknown, span)
