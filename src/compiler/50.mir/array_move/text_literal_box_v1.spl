@@ -1,23 +1,108 @@
-# Store a text literal in a list, tuple, dict or `any` without copying it.
+# Store a text value in a list, tuple, dict or `any` without redundant copying.
 #
-# Boxing a text for such a slot emits
-#     p = rt_interp_cstr(lit);  n = rt_strlen(p);  r = rt_string_new(p, n)
-# which makes a new string each time, and nothing frees it. A literal of type
-# `str` is already boxed: codegen makes it with rt_string_new_literal, which
-# returns one shared string for each literal and never frees it. `r` is that
-# value here.
+# Boxing a text for a container or `any` slot emits either straight-line
+#     p = rt_interp_cstr(t);  n = rt_strlen(p);  r = rt_string_new(p, n)
+# or the null-guarded diamond (`box_str_invalid_nil` / `box_str_valid` /
+# `box_str_merge`) when `t` is copied, cross-block, conditional, or dynamic.
+# In a default build nothing frees the copy; under RC=3, diamond copies were
+# unrooted and leaked as well, while entry `Const(Zero)` initializers caused
+# literal boxing elimination to miss completely.
 #
-# This runs after the passes that free or count texts. They still see
-# rt_string_new, which already returns a shared string for a text of 0 or 1
-# bytes, so each of them accepts one. The exception is a deep free, which keeps
-# the whole container when an element is shared: a function that has one is left
-# as it is.
+# This pass runs last in MIR function lowering (after text_accum_release_v1,
+# text_accum_exit_release_v1, text_loop_char_release_v1, text_local_release_v1,
+# mir_m6_ownership_v1, text_array_elem_release_v1, native_text_rc_v1, and
+# boxed_number_rc_v1), so every compiler-emitted free and RC operation in the
+# function is already visible in MIR.
+#
+# Three fail-closed tiers:
+#   Tier 1 (Proven boxed literals, RC=0 and RC=3):
+#     `Const(Str(_), Opaque("str"))` (including `Copy`/`Move`/`Cast`/`Bitcast`
+#     chains and multi-def conditional joins) is lowered by codegen via
+#     `rt_string_new_literal` (process-shared, never freed, ignored by RC/free).
+#     Reused directly as `Bitcast(t, i64)` unless `r` can reach a container
+#     passed to a deep-free call (`rt_array_free_deep`, `rt_dict_free_deep`,
+#     `rt_free_deep`), which refuses the whole container when an element is
+#     shared. Unrelated containers in the same function still reuse literals.
+#   Tier 2a (Statically proven boxed non-literal texts, RC=0 and RC=3):
+#     Known always-tagged runtime string producers (and joins thereof) that are
+#     never explicitly freed in this function, never escape to an M6-owned
+#     wrapper that a caller could free, satisfy strict sole-owner same-block
+#     move when stored into an element-freed container, and satisfy 1-for-1
+#     `rt_rc_retain_value` balance under RC=3.
+#   Tier 2b (Dynamic `text` in `box_str_valid`, RC=0 and RC=3):
+#     For a non-freed `text` local (e.g. user call result, parameter, field of
+#     a non-freed struct) stored into a non-element-freed container (and with
+#     1-for-1 `rt_rc_retain_value` balance under RC=3), guard `box_str_valid`
+#     with the zero-call Core-C tagged-string check
+#         ((t_word & 7) == 1) & ((t_word + 15) == p_word)
+#     Since `p = rt_interp_cstr(t) != NULL`, a direct live `RtCoreString*`
+#     satisfies `t = s | 1` and `p = s + 16 = t + 15`; raw C strings, unit
+#     wrappers, and non-Core-C runtimes fail the check and fall back cleanly to
+#     `rt_strlen` + `rt_string_new`.
 
 use compiler.mir.mir_data.*
 use compiler.mir.mir_instructions.{MirFunction, MirBlock}
 use compiler.mir.array_move.rc_retain_v1.{rcs_inst_shape, rcs_term_reads}
 
-val TLB_DEEP_FREE_FNS: [text] = ["rt_array_free_deep", "rt_free_deep", "rt_dict_free_deep"]
+val TLB_DEEP_FREE_FNS: [text] = [
+    "rt_array_free_deep", "rt_free_deep", "rt_dict_free_deep"
+]
+
+val TLB_EXPLICIT_FREE_FNS: [text] = [
+    "rt_string_free", "rt_string_release_fresh",
+    "rt_free", "rt_free_deep",
+    "rt_array_free_deep", "rt_dict_free_deep",
+    "rt_array_free", "rt_array_free_deep_numbers",
+    "rt_enum_release_fresh", "rt_enum_box_free",
+    "rt_option_release_local", "rt_closure_release_fresh"
+]
+
+val TLB_RC_FNS: [text] = [
+    "rt_rc_retain_value", "rt_rc_release_value", "rt_rc_share_fresh_value",
+    "rt_rc_retain", "rt_rc_release", "rt_rc_share"
+]
+
+val TLB_RC_HARMLESS_FNS: [text] = [
+    "rt_rc_retain_value", "rt_rc_release_value", "rt_rc_share_fresh_value",
+    "rt_num_box_rc_share_fresh", "rt_num_box_rc_retain", "rt_num_box_rc_release"
+]
+
+val TLB_SCOPE_HAZARD_FNS: [text] = [
+    "rt_transient_array_scope_begin", "rt_transient_array_scope_pause",
+    "rt_transient_array_scope_end", "rt_transient_heap_promote",
+    "transient_scope_begin", "transient_scope_pause",
+    "transient_scope_end", "transient_promote",
+    "promote_and_release_transient_owner_roots",
+    "promote_and_release_transient_owner_root"
+]
+
+# Always return a non-null, freshly-allocated (or short-cached) tagged RtCoreString*.
+val TLB_ALWAYS_FRESH_NONNULL_FNS: [text] = [
+    "rt_strcat_tagged", "rt_string_new", "rt_string_new_literal",
+    "rt_raw_i64_to_string", "rt_raw_u64_to_string",
+    "rt_raw_f32_to_string", "rt_raw_f64_to_string", "rt_raw_bool_to_string",
+    "rt_i64_to_hex", "rt_to_string", "rt_array_join_any", "rt_char_from_code"
+]
+
+# Always return a fresh tagged RtCoreString* when their receiver is valid (non-null
+# inside box_str_valid where rt_interp_cstr(result) != NULL).
+val TLB_VALID_FRESH_FNS: [text] = [
+    "rt_string_slice_fresh",
+    "rt_string_to_lower", "rt_string_to_upper",
+    "rt_text_to_lower_ascii", "rt_text_to_upper_ascii",
+    "rt_string_trim", "rt_string_trim_start", "rt_string_trim_end"
+]
+
+# Always return a tagged RtCoreString* when non-null inside box_str_valid,
+# but may return the promoted receiver unchanged (so not guaranteed fresh).
+val TLB_VALID_MAYBE_RECEIVER_FNS: [text] = [
+    "rt_string_repeat",
+    "rt_string_trim_start_matches", "rt_string_trim_end_matches"
+]
+
+val TLB_DIRECT_CONTAINER_STORE_FNS: [text] = [
+    "rt_array_push", "rt_array_set", "rt_array_insert", "rt_dict_set"
+]
 
 fn tlb_runtime_callee(callee: MirOperand) -> text:
     if callee.call_origin != MirCallOrigin.Runtime:
@@ -29,6 +114,25 @@ fn tlb_runtime_callee(callee: MirOperand) -> text:
                 case _: ""
         case _: ""
 
+fn tlb_hazard_callee(callee: MirOperand) -> text:
+    """Match both Runtime and Foreign (extern fn) calls for free/RC/scope hazards."""
+    if callee.call_origin != MirCallOrigin.Runtime and callee.call_origin != MirCallOrigin.Foreign:
+        return ""
+    match callee.kind:
+        case Const(value, _):
+            match value:
+                case Str(name):
+                    var leaf = name
+                    val dcol = leaf.rfind("::")
+                    if dcol >= 0 and dcol + 2 < leaf.byte_len():
+                        leaf = leaf.substring(dcol + 2)
+                    val dot = leaf.rfind(".")
+                    if dot >= 0 and dot + 1 < leaf.byte_len():
+                        leaf = leaf.substring(dot + 1)
+                    leaf
+                case _: ""
+        case _: ""
+
 fn tlb_local(op: MirOperand) -> i64:
     match op.kind:
         case Copy(local): local.id
@@ -36,89 +140,903 @@ fn tlb_local(op: MirOperand) -> i64:
         case _: -1
 
 fn tlb_add(counts: Dict<i64, i64>, id: i64, by: i64):
-    counts[id] = (counts.get(id) ?? 0) + by
+    if id >= 0:
+        counts[id] = (counts.get(id) ?? 0) + by
 
-fn text_literal_box_v1(func: MirFunction) -> MirFunction:
-    var literals: Dict<i64, bool> = {}
-    var bytes_of: Dict<i64, i64> = {}
-    var length_of: Dict<i64, i64> = {}
-    var makes_text = false
+fn tlb_is_byte_ptr(t: MirType) -> bool:
+    match t.kind:
+        case Ptr(inner, _):
+            match inner.kind:
+                case U8: true
+                case I8: true
+                case _: false
+        case _: false
+
+fn tlb_type_is_text(t: MirType) -> bool:
+    match t.kind:
+        case Opaque(name): name == "str"
+        case Tuple(elems):
+            elems.len() == 2 and tlb_is_byte_ptr(elems[0])
+        case _: false
+
+fn tlb_is_str_opaque(t: MirType) -> bool:
+    match t.kind:
+        case Opaque(name): name == "str"
+        case _: false
+
+fn tlb_is_zero_const(inst: MirInst) -> bool:
+    match inst.kind:
+        case Const(_, value, _):
+            match value:
+                case Zero: true
+                case _: false
+        case _: false
+
+fn tlb_is_zero_or_int0_const(inst: MirInst) -> bool:
+    match inst.kind:
+        case Const(_, value, _):
+            match value:
+                case Zero: true
+                case Int(n): n == 0
+                case _: false
+        case _: false
+
+fn tlb_alias_src(inst: MirInst) -> (i64, i64):
+    match inst.kind:
+        case Copy(dest, src): (dest.id, src.id)
+        case Move(dest, src): (dest.id, src.id)
+        case Cast(dest, op, _): (dest.id, tlb_local(op))
+        case Bitcast(dest, op, _): (dest.id, tlb_local(op))
+        case _: (-1, -1)
+
+fn tlb_copy_move_src(inst: MirInst) -> (i64, i64):
+    match inst.kind:
+        case Copy(dest, src): (dest.id, src.id)
+        case Move(dest, src): (dest.id, src.id)
+        case _: (-1, -1)
+
+fn tlb_successors(term: MirTerminator) -> [i64]:
+    match term:
+        case Goto(target): [target.id]
+        case If(_, then_, else_): [then_.id, else_.id]
+        case Switch(_, cases, default):
+            var out: [i64] = []
+            for sc in cases:
+                out.push(sc.target.id)
+            out.push(default.id)
+            out
+        case _: []
+
+fn tlb_block_by_id(func: MirFunction, bid: i64) -> MirBlock?:
+    for block in func.blocks:
+        if block.id.id == bid:
+            return Some(block)
+    None
+
+fn tlb_no_write_between(block: MirBlock, start_excl: i64, end_excl: i64, a: i64, b: i64) -> bool:
+    var idx = start_excl + 1
+    while idx < end_excl and idx < block.instructions.len():
+        val def_id = rcs_inst_shape(block.instructions[idx]).def_id
+        if def_id >= 0 and (def_id == a or def_id == b):
+            return false
+        idx = idx + 1
+    true
+
+fn tlb_match_null_guard(block_p: MirBlock, bytes_id: i64, target_valid_bid: i64) -> (bool, i64, i64, i64):
+    """Check that `block_p` ends in `If(cond, inv, target_valid_bid)` (or flipped
+    with `Ne`) testing `Bitcast/Cast(bytes_id, i64) == 0`. Returns
+    (matched, cond_id, word_id, zero_id)."""
+    var cond_id = -1
+    var expect_eq = true
+    match block_p.terminator:
+        case If(cond, then_b, else_b):
+            if else_b.id == target_valid_bid and then_b.id != target_valid_bid:
+                cond_id = tlb_local(cond)
+                expect_eq = true
+            elif then_b.id == target_valid_bid and else_b.id != target_valid_bid:
+                cond_id = tlb_local(cond)
+                expect_eq = false
+            else:
+                return (false, -1, -1, -1)
+        case _:
+            return (false, -1, -1, -1)
+    if cond_id < 0:
+        return (false, -1, -1, -1)
+    var word_id = -1
+    var zero_id = -1
+    var matched_cmp = false
+    for inst in block_p.instructions:
+        match inst.kind:
+            case BinOp(dest, op, lhs, rhs):
+                if dest.id == cond_id:
+                    val is_eq = match op:
+                        case Eq: true
+                        case _: false
+                    val is_ne = match op:
+                        case Ne: true
+                        case _: false
+                    if (expect_eq and is_eq) or (not expect_eq and is_ne):
+                        word_id = tlb_local(lhs)
+                        zero_id = tlb_local(rhs)
+                        matched_cmp = word_id >= 0 and zero_id >= 0
+            case _: ()
+    if not matched_cmp:
+        return (false, -1, -1, -1)
+    var word_ok = false
+    var zero_ok = false
+    for inst in block_p.instructions:
+        match inst.kind:
+            case Bitcast(dest, src, _):
+                if dest.id == word_id and tlb_local(src) == bytes_id:
+                    word_ok = true
+            case Cast(dest, src, _):
+                if dest.id == word_id and tlb_local(src) == bytes_id:
+                    word_ok = true
+            case Const(dest, _, _):
+                if dest.id == zero_id and tlb_is_zero_or_int0_const(inst):
+                    zero_ok = true
+            case _: ()
+    if word_ok and zero_ok:
+        return (true, cond_id, word_id, zero_id)
+    (false, -1, -1, -1)
+
+fn tlb_close_alias_sym(func: MirFunction, seed: Dict<i64, bool>) -> Dict<i64, bool>:
+    var out: Dict<i64, bool> = {}
+    for k in seed.keys():
+        out[k] = true
+    if out.len() == 0:
+        return out
+    var changed = true
+    while changed:
+        changed = false
+        for block in func.blocks:
+            for inst in block.instructions:
+                val (d, s) = tlb_alias_src(inst)
+                if d >= 0 and s >= 0:
+                    if out.contains(s) and not out.contains(d):
+                        out[d] = true
+                        changed = true
+                    elif out.contains(d) and not out.contains(s):
+                        out[s] = true
+                        changed = true
+    out
+
+fn tlb_close_container_taint(func: MirFunction, seed: Dict<i64, bool>) -> Dict<i64, bool>:
+    """Fail-closed taint set of containers that may alias or flow into any
+    seeded container (deep-freed or element-freed)."""
+    var tainted = tlb_close_alias_sym(func, seed)
+    if tainted.len() == 0:
+        return tainted
+    var changed = true
+    while changed:
+        changed = false
+        for block in func.blocks:
+            for inst in block.instructions:
+                val (d, s) = tlb_alias_src(inst)
+                if d >= 0 and s >= 0:
+                    if tainted.contains(s) and not tainted.contains(d):
+                        tainted[d] = true
+                        changed = true
+                    elif tainted.contains(d) and not tainted.contains(s):
+                        tainted[s] = true
+                        changed = true
+                match inst.kind:
+                    case Call(dest, callee, args):
+                        val name = tlb_runtime_callee(callee)
+                        if TLB_DIRECT_CONTAINER_STORE_FNS.contains(name) and args.len() >= 2:
+                            val cont = tlb_local(args[0])
+                            if tainted.contains(cont):
+                                var ai = 1
+                                while ai < args.len():
+                                    val v = tlb_local(args[ai])
+                                    if v >= 0 and not tainted.contains(v):
+                                        tainted[v] = true
+                                        changed = true
+                                    ai = ai + 1
+                        elif name == "rt_array_get" or name == "rt_dict_get":
+                            val cont = tlb_local(args[0])
+                            if val dd = dest:
+                                if tainted.contains(dd.id) and cont >= 0 and not tainted.contains(cont):
+                                    tainted[cont] = true
+                                    changed = true
+                        elif name == "" or (not TLB_RC_HARMLESS_FNS.contains(name) and name != "rt_array_len" and name != "rt_len" and name != "rt_array_pop" and name != "rt_array_remove" and name != "rt_array_clear" and name != "rt_dict_len" and name != "rt_dict_has" and name != "rt_dict_keys" and name != "rt_dict_clear" and name != "rt_dict_remove"):
+                            # Any unknown or escaping call could alias a deep-freed container.
+                            for a in args:
+                                val aid = tlb_local(a)
+                                if aid >= 0 and tainted.contains(aid):
+                                    if val dd = dest:
+                                        if not tainted.contains(dd.id):
+                                            tainted[dd.id] = true
+                                            changed = true
+                    case Aggregate(dest, _, ops):
+                        if tainted.contains(dest.id):
+                            for op in ops:
+                                val oid = tlb_local(op)
+                                if oid >= 0 and not tainted.contains(oid):
+                                    tainted[oid] = true
+                                    changed = true
+                    case Store(ptr, v):
+                        val pid = tlb_local(ptr)
+                        val vid = tlb_local(v)
+                        if pid >= 0 and vid >= 0:
+                            if tainted.contains(pid) and not tainted.contains(vid):
+                                tainted[vid] = true
+                                changed = true
+                    case SetField(base, _, v):
+                        val bid = tlb_local(base)
+                        val vid = tlb_local(v)
+                        if bid >= 0 and vid >= 0 and tainted.contains(bid) and not tainted.contains(vid):
+                            tainted[vid] = true
+                            changed = true
+                    case _: ()
+    tainted
+
+fn tlb_reaches_container_set(func: MirFunction, r_id: i64, target_set: Dict<i64, bool>, any_in_fn: bool) -> bool:
+    """True (fail closed) if `r_id` may reach any container in `target_set`."""
+    if not any_in_fn:
+        return false
+    var work: [i64] = [r_id]
+    var seen: Dict<i64, bool> = {}
+    seen[r_id] = true
+    var wi = 0
+    while wi < work.len():
+        val cur = work[wi]
+        wi = wi + 1
+        if target_set.contains(cur):
+            return true
+        for block in func.blocks:
+            for inst in block.instructions:
+                val shape = rcs_inst_shape(inst)
+                var uses_cur = false
+                for rd in shape.reads:
+                    if rd == cur:
+                        uses_cur = true
+                if not uses_cur:
+                    continue
+                val (ad, asrc) = tlb_alias_src(inst)
+                if ad >= 0 and asrc == cur:
+                    if not seen.contains(ad):
+                        seen[ad] = true
+                        work.push(ad)
+                    continue
+                match inst.kind:
+                    case Call(_, callee, args):
+                        val name = tlb_runtime_callee(callee)
+                        if TLB_RC_HARMLESS_FNS.contains(name):
+                            continue
+                        if TLB_DIRECT_CONTAINER_STORE_FNS.contains(name) and args.len() >= 2:
+                            val cont = tlb_local(args[0])
+                            if cont == cur or cont < 0 or target_set.contains(cont):
+                                return true
+                            continue
+                        return true
+                    case _:
+                        return true
+            match rcs_term_reads(block.terminator):
+                case Some(ids):
+                    for id in ids:
+                        if id == cur:
+                            return true
+                case None:
+                    return true
+    false
+
+fn tlb_escapes_to_m6_owned_wrapper(func: MirFunction, src_id: i64) -> bool:
+    """True if `src_id` (or an alias) is stored into an enum box, tuple, struct,
+    or memory slot that a caller's M6 ownership pass could independently free."""
+    var cluster: Dict<i64, bool> = {}
+    cluster[src_id] = true
+    cluster = tlb_close_alias_sym(func, cluster)
+    for block in func.blocks:
+        for inst in block.instructions:
+            val shape = rcs_inst_shape(inst)
+            var reads_cluster = false
+            for rd in shape.reads:
+                if cluster.contains(rd):
+                    reads_cluster = true
+            if not reads_cluster:
+                continue
+            match inst.kind:
+                case Aggregate(_, _, _):
+                    return true
+                case SetField(_, _, _):
+                    return true
+                case Store(_, _):
+                    return true
+                case Call(_, callee, _):
+                    val name = tlb_runtime_callee(callee)
+                    if name == "rt_enum_new":
+                        return true
+                case _: ()
+    false
+
+fn tlb_sole_owner_same_block_fresh(func: MirFunction, src_id: i64, target_block: i64, defs: Dict<i64, i64>, reads: Dict<i64, i64>, is_arg: Dict<i64, bool>) -> bool:
+    """True iff `src_id` traces via single-def, single-read Copy/Move chain back
+    to an always-fresh runtime string call in the SAME basic block `target_block`."""
+    val maybe_blk = tlb_block_by_id(func, target_block)
+    if maybe_blk == None:
+        return false
+    val block = maybe_blk.unwrap()
+    var cur = src_id
+    var steps = 0
+    while steps < 16:
+        steps = steps + 1
+        if is_arg.contains(cur):
+            return false
+        if (defs.get(cur) ?? 0) != 1 or (reads.get(cur) ?? 0) != 1:
+            return false
+        var found = false
+        for inst in block.instructions:
+            val shape = rcs_inst_shape(inst)
+            if shape.def_id == cur:
+                found = true
+                val (cd, csrc) = tlb_copy_move_src(inst)
+                if cd == cur and csrc >= 0:
+                    cur = csrc
+                    break
+                match inst.kind:
+                    case Call(Some(dest), callee, _):
+                        if dest.id == cur:
+                            val name = tlb_runtime_callee(callee)
+                            return TLB_ALWAYS_FRESH_NONNULL_FNS.contains(name) or TLB_VALID_FRESH_FNS.contains(name)
+                    case _:
+                        return false
+        if not found:
+            return false
+    false
+
+fn tlb_dynamic_source_safe(func: MirFunction, src_id: i64, explicitly_freed: Dict<i64, bool>, elem_freed_containers: Dict<i64, bool>) -> bool:
+    """Verify `src_id` (and its alias cluster) is not read from a freed
+    container/struct and not produced by a call receiving a freed argument."""
+    var cluster: Dict<i64, bool> = {}
+    cluster[src_id] = true
+    cluster = tlb_close_alias_sym(func, cluster)
+    for k in cluster.keys():
+        if explicitly_freed.contains(k):
+            return false
+    for block in func.blocks:
+        for inst in block.instructions:
+            val shape = rcs_inst_shape(inst)
+            if shape.def_id < 0 or not cluster.contains(shape.def_id):
+                continue
+            match inst.kind:
+                case GetField(_, base, _):
+                    val bid = tlb_local(base)
+                    if bid >= 0 and (explicitly_freed.contains(bid) or elem_freed_containers.contains(bid)):
+                        return false
+                case Load(_, ptr):
+                    val pid = tlb_local(ptr)
+                    if pid >= 0 and (explicitly_freed.contains(pid) or elem_freed_containers.contains(pid)):
+                        return false
+                case Call(_, callee, args):
+                    val name = tlb_runtime_callee(callee)
+                    if (name == "rt_array_get" or name == "rt_dict_get" or name == "rt_tuple_get") and args.len() >= 1:
+                        val cid = tlb_local(args[0])
+                        if cid >= 0 and (explicitly_freed.contains(cid) or elem_freed_containers.contains(cid)):
+                            return false
+                    elif callee.call_origin == MirCallOrigin.Source:
+                        for a in args:
+                            val aid = tlb_local(a)
+                            if aid >= 0 and (explicitly_freed.contains(aid) or elem_freed_containers.contains(aid)):
+                                return false
+                    elif callee.call_origin == MirCallOrigin.Foreign:
+                        return false
+                case _: ()
+    true
+
+fn tlb_can_reuse_non_literal_rc(func: MirFunction, r_id: i64, reads: Dict<i64, i64>) -> bool:
+    """Under RC=2/3 (`has_rc_calls`), verify that `r_id` (or its unique
+    `box_str_merge` copy target `m`) is NOT share-freshed or released, and that
+    every consumer of `m` is paired 1-for-1 with an immediately-preceding
+    `rt_rc_retain_value(m)` in the same basic block."""
+    var target = r_id
+    if (reads.get(r_id) ?? 0) == 1:
+        for block in func.blocks:
+            for inst in block.instructions:
+                val (cd, csrc) = tlb_copy_move_src(inst)
+                if cd >= 0 and csrc == r_id:
+                    target = cd
+    # Reject if r_id itself is ever share-freshed, released, or explicitly freed.
     for block in func.blocks:
         for inst in block.instructions:
             match inst.kind:
-                case Const(dest, Str(_), type_):
-                    match type_.kind:
-                        case Opaque(name): if name == "str": literals[dest.id] = true
-                        case _: ()
+                case Call(_, callee, args):
+                    val name = tlb_hazard_callee(callee)
+                    if name == "rt_rc_share_fresh_value" or name == "rt_rc_release_value" or TLB_EXPLICIT_FREE_FNS.contains(name):
+                        for a in args:
+                            val aid = tlb_local(a)
+                            if aid == r_id or aid == target:
+                                return false
+                case _: ()
+    var consumer_count = 0
+    for block in func.blocks:
+        var credit = 0
+        for inst in block.instructions:
+            val shape = rcs_inst_shape(inst)
+            var reads_target = false
+            for rd in shape.reads:
+                if rd == target:
+                    reads_target = true
+            if reads_target:
+                match inst.kind:
+                    case Call(_, callee, args):
+                        val name = tlb_runtime_callee(callee)
+                        if name == "rt_rc_retain_value" and args.len() == 1 and tlb_local(args[0]) == target:
+                            credit = credit + 1
+                        else:
+                            if credit <= 0:
+                                return false
+                            credit = credit - 1
+                            consumer_count = consumer_count + 1
+                    case _:
+                        if credit <= 0:
+                            return false
+                        credit = credit - 1
+                        consumer_count = consumer_count + 1
+            if shape.def_id == target:
+                credit = 0
+        match rcs_term_reads(block.terminator):
+            case Some(ids):
+                for id in ids:
+                    if id == target:
+                        if credit <= 0:
+                            return false
+                        credit = credit - 1
+                        consumer_count = consumer_count + 1
+            case None:
+                return false
+    consumer_count > 0
+
+fn tlb_build_lit_and_boxed_sets(
+    func: MirFunction,
+    is_arg: Dict<i64, bool>,
+    local_types: Dict<i64, MirType>
+) -> (Dict<i64, bool>, Dict<i64, bool>, Dict<i64, bool>, Dict<i64, bool>):
+    """Compute:
+      - always_lit: every def is Const(Str, Opaque("str")) or alias of always_lit
+      - nonnull_lit: every non-zero def is boxed literal (may have Zero/Int(0) init)
+      - always_fresh_nonnull: every def is always-nonnull fresh boxed runtime producer or always_lit or alias
+      - valid_boxed_text: every non-zero def is guaranteed tagged RtCoreString* when rt_interp_cstr != NULL
+    """
+    var has_any_def: Dict<i64, bool> = {}
+    var has_nonzero_def: Dict<i64, bool> = {}
+    for block in func.blocks:
+        for inst in block.instructions:
+            val d = rcs_inst_shape(inst).def_id
+            if d >= 0:
+                has_any_def[d] = true
+                if not tlb_is_zero_or_int0_const(inst):
+                    has_nonzero_def[d] = true
+
+    var always_lit: Dict<i64, bool> = {}
+    var nonnull_lit: Dict<i64, bool> = {}
+    var always_fresh_nonnull: Dict<i64, bool> = {}
+    var valid_boxed_text: Dict<i64, bool> = {}
+
+    for d in has_any_def.keys():
+        if not is_arg.contains(d):
+            always_lit[d] = true
+            always_fresh_nonnull[d] = true
+            if has_nonzero_def.contains(d):
+                nonnull_lit[d] = true
+                valid_boxed_text[d] = true
+
+    var changed = true
+    while changed:
+        changed = false
+        for block in func.blocks:
+            for inst in block.instructions:
+                val d = rcs_inst_shape(inst).def_id
+                if d < 0:
+                    continue
+                if always_lit.contains(d):
+                    var ok_al = false
+                    match inst.kind:
+                        case Const(_, Str(_), ty):
+                            ok_al = tlb_is_str_opaque(ty)
+                        case _:
+                            val (ad, asrc) = tlb_alias_src(inst)
+                            if ad == d and asrc >= 0 and always_lit.contains(asrc):
+                                ok_al = true
+                    if not ok_al:
+                        always_lit.remove(d)
+                        changed = true
+                if nonnull_lit.contains(d):
+                    var ok_nl = false
+                    if tlb_is_zero_or_int0_const(inst):
+                        ok_nl = true
+                    else:
+                        match inst.kind:
+                            case Const(_, Str(_), ty):
+                                ok_nl = tlb_is_str_opaque(ty)
+                            case _:
+                                val (ad, asrc) = tlb_alias_src(inst)
+                                if ad == d and asrc >= 0 and nonnull_lit.contains(asrc):
+                                    ok_nl = true
+                    if not ok_nl:
+                        nonnull_lit.remove(d)
+                        changed = true
+                if always_fresh_nonnull.contains(d):
+                    var ok_af = false
+                    match inst.kind:
+                        case Const(_, Str(_), ty):
+                            ok_af = tlb_is_str_opaque(ty)
+                        case Call(_, callee, _):
+                            val name = tlb_runtime_callee(callee)
+                            ok_af = TLB_ALWAYS_FRESH_NONNULL_FNS.contains(name)
+                        case _:
+                            val (ad, asrc) = tlb_alias_src(inst)
+                            if ad == d and asrc >= 0 and always_fresh_nonnull.contains(asrc):
+                                ok_af = true
+                    if not ok_af:
+                        always_fresh_nonnull.remove(d)
+                        changed = true
+                if valid_boxed_text.contains(d):
+                    var ok_vb = false
+                    if tlb_is_zero_or_int0_const(inst):
+                        ok_vb = true
+                    else:
+                        match inst.kind:
+                            case Const(_, Str(_), ty):
+                                ok_vb = tlb_is_str_opaque(ty)
+                            case Call(_, callee, args):
+                                val name = tlb_runtime_callee(callee)
+                                if TLB_ALWAYS_FRESH_NONNULL_FNS.contains(name) or TLB_VALID_FRESH_FNS.contains(name) or TLB_VALID_MAYBE_RECEIVER_FNS.contains(name):
+                                    ok_vb = true
+                                elif name == "rt_slice_text_bytes" and args.len() == 4:
+                                    if val lty = local_types.get(d):
+                                        ok_vb = tlb_type_is_text(lty)
+                                elif (name == "rt_string_replace" or name == "rt_string_replace_first") and args.len() == 3:
+                                    val recv = tlb_local(args[0])
+                                    ok_vb = recv >= 0 and valid_boxed_text.contains(recv)
+                            case _:
+                                val (ad, asrc) = tlb_alias_src(inst)
+                                if ad == d and asrc >= 0 and valid_boxed_text.contains(asrc):
+                                    ok_vb = true
+                    if not ok_vb:
+                        valid_boxed_text.remove(d)
+                        changed = true
+
+    (always_lit, nonnull_lit, always_fresh_nonnull, valid_boxed_text)
+
+fn text_literal_box_v1(func: MirFunction) -> MirFunction:
+    var makes_text = false
+    var has_deep_free = false
+    var has_rc_calls = false
+    var has_scope_hazard = false
+
+    for block in func.blocks:
+        for inst in block.instructions:
+            match inst.kind:
                 case Call(dest, callee, args):
                     val name = tlb_runtime_callee(callee)
-                    if TLB_DEEP_FREE_FNS.contains(name):
-                        return func
-                    if val d = dest:
-                        if name == "rt_interp_cstr" and args.len() == 1:
-                            bytes_of[d.id] = tlb_local(args[0])
-                        elif name == "rt_strlen" and args.len() == 1:
-                            length_of[d.id] = tlb_local(args[0])
-                        elif name == "rt_string_new" and args.len() == 2:
-                            makes_text = true
+                    val hname = tlb_hazard_callee(callee)
+                    if name == "rt_string_new" and args.len() == 2 and dest.is_some():
+                        makes_text = true
+                    if TLB_DEEP_FREE_FNS.contains(hname):
+                        has_deep_free = true
+                    if TLB_RC_FNS.contains(hname):
+                        has_rc_calls = true
+                    if TLB_SCOPE_HAZARD_FNS.contains(hname):
+                        has_scope_hazard = true
                 case _: ()
-    if literals.len() == 0 or not makes_text:
+    if not makes_text:
         return func
 
     var defs: Dict<i64, i64> = {}
+    var non_zero_defs: Dict<i64, i64> = {}
     var reads: Dict<i64, i64> = {}
+    var preds_of: Dict<i64, [i64]> = {}
+    var bytes_src: Dict<i64, i64> = {}
+    var bytes_blk: Dict<i64, i64> = {}
+    var bytes_idx: Dict<i64, i64> = {}
+    var len_src: Dict<i64, i64> = {}
+    var len_blk: Dict<i64, i64> = {}
+    var len_idx: Dict<i64, i64> = {}
+    var deep_free_seed: Dict<i64, bool> = {}
+    var explicit_free_seed: Dict<i64, bool> = {}
+
     for block in func.blocks:
+        val bid = block.id.id
+        var idx = 0
         for inst in block.instructions:
             val shape = rcs_inst_shape(inst)
             if not shape.modelled:
                 return func
-            tlb_add(defs, shape.def_id, 1)
+            if shape.def_id >= 0:
+                tlb_add(defs, shape.def_id, 1)
+                if not (bid == func.entry_block.id and tlb_is_zero_const(inst)):
+                    tlb_add(non_zero_defs, shape.def_id, 1)
             for id in shape.reads:
                 tlb_add(reads, id, 1)
+            match inst.kind:
+                case Call(dest, callee, args):
+                    val name = tlb_runtime_callee(callee)
+                    val hname = tlb_hazard_callee(callee)
+                    if TLB_DEEP_FREE_FNS.contains(hname) and args.len() >= 1:
+                        val target = tlb_local(args[0])
+                        if target >= 0:
+                            deep_free_seed[target] = true
+                    if TLB_EXPLICIT_FREE_FNS.contains(hname) and args.len() >= 1:
+                        val target = tlb_local(args[0])
+                        if target >= 0:
+                            explicit_free_seed[target] = true
+                    if val d = dest:
+                        if name == "rt_interp_cstr" and args.len() == 1:
+                            bytes_src[d.id] = tlb_local(args[0])
+                            bytes_blk[d.id] = bid
+                            bytes_idx[d.id] = idx
+                        elif name == "rt_strlen" and args.len() == 1:
+                            len_src[d.id] = tlb_local(args[0])
+                            len_blk[d.id] = bid
+                            len_idx[d.id] = idx
+                case _: ()
+            idx = idx + 1
         match rcs_term_reads(block.terminator):
             case Some(ids):
                 for id in ids:
                     tlb_add(reads, id, 1)
-            case None: return func
+            case None:
+                return func
+        for succ in tlb_successors(block.terminator):
+            var ps = preds_of.get(succ) ?? []
+            ps.push(bid)
+            preds_of[succ] = ps
 
-    var boxed: Dict<i64, i64> = {}
+    var is_arg: Dict<i64, bool> = {}
+    var local_types: Dict<i64, MirType> = {}
+    var next_local_id = 0
+    for l in func.locals:
+        local_types[l.id.id] = l.type_
+        if l.id.id >= next_local_id:
+            next_local_id = l.id.id + 1
+        match l.kind:
+            case LocalKind.Arg(_): is_arg[l.id.id] = true
+            case _: ()
+    var next_block_id = 0
+    for b in func.blocks:
+        if b.id.id >= next_block_id:
+            next_block_id = b.id.id + 1
+
+    val (always_lit, nonnull_lit, always_fresh_nonnull, valid_boxed_text) = tlb_build_lit_and_boxed_sets(func, is_arg, local_types)
+    val explicitly_freed = tlb_close_alias_sym(func, explicit_free_seed)
+    val deep_free_tainted = tlb_close_container_taint(func, deep_free_seed)
+
+    var elem_free_seed: Dict<i64, bool> = {}
+    for k in deep_free_seed.keys():
+        elem_free_seed[k] = true
     for block in func.blocks:
         for inst in block.instructions:
             match inst.kind:
                 case Call(Some(dest), callee, args):
-                    if tlb_runtime_callee(callee) == "rt_string_new" and args.len() == 2 and defs[dest.id] == 1:
-                        val bytes = tlb_local(args[0])
-                        val length = tlb_local(args[1])
-                        val literal = bytes_of.get(bytes) ?? -1
-                        if literals.contains(literal) and length_of.get(length) == Some(bytes) and defs[literal] == 1 and defs[bytes] == 1 and defs[length] == 1:
-                            boxed[dest.id] = literal
-                            tlb_add(reads, bytes, -1)
-                            tlb_add(reads, length, -1)
-                            if reads[length] == 0:
-                                tlb_add(reads, bytes, -1)
+                    val name = tlb_runtime_callee(callee)
+                    if (name == "rt_array_get" or name == "rt_dict_get") and args.len() >= 1 and explicitly_freed.contains(dest.id):
+                        val cid = tlb_local(args[0])
+                        if cid >= 0:
+                            elem_free_seed[cid] = true
+                case GetField(dest, base, _):
+                    if explicitly_freed.contains(dest.id):
+                        val bid = tlb_local(base)
+                        if bid >= 0:
+                            elem_free_seed[bid] = true
                 case _: ()
-    if boxed.len() == 0:
+    val elem_freed_containers = tlb_close_container_taint(func, elem_free_seed)
+    val has_elem_free = elem_freed_containers.len() > 0
+
+    var site_tier: Dict<i64, i64> = {}
+    var site_src: Dict<i64, i64> = {}
+    var site_bytes: Dict<i64, i64> = {}
+    var site_len: Dict<i64, i64> = {}
+    var fold_block_to: Dict<i64, i64> = {}
+    var dead_guard_locals: Dict<i64, bool> = {}
+    var moved_strlen_ids: Dict<i64, bool> = {}
+    var strlen_inst_of: Dict<i64, MirInst> = {}
+
+    for block in func.blocks:
+        val bid = block.id.id
+        var idx = 0
+        for inst in block.instructions:
+            match inst.kind:
+                case Call(Some(dest), callee, args):
+                    val name = tlb_runtime_callee(callee)
+                    if name == "rt_strlen" and args.len() == 1:
+                        strlen_inst_of[dest.id] = inst
+                    elif name == "rt_string_new" and args.len() == 2 and (non_zero_defs.get(dest.id) ?? 0) == 1:
+                        val bytes_id = tlb_local(args[0])
+                        val len_id = tlb_local(args[1])
+                        if bytes_id >= 0 and len_id >= 0 and (non_zero_defs.get(bytes_id) ?? 0) == 1 and (non_zero_defs.get(len_id) ?? 0) == 1:
+                            if bytes_src.contains(bytes_id) and len_src.contains(len_id):
+                                val src_id = bytes_src[bytes_id]
+                                val bp_blk = bytes_blk[bytes_id]
+                                val bp_idx = bytes_idx[bytes_id]
+                                val lp_src = len_src[len_id]
+                                val lp_blk = len_blk[len_id]
+                                val lp_idx = len_idx[len_id]
+                                if src_id >= 0 and lp_src == bytes_id and lp_blk == bid and lp_idx < idx:
+                                    var shape_ok = false
+                                    var is_diamond = false
+                                    var guard_cond = -1
+                                    var guard_word = -1
+                                    var guard_zero = -1
+                                    if bp_blk == bid and bp_idx < lp_idx:
+                                        if tlb_no_write_between(block, bp_idx, idx, src_id, bytes_id) and tlb_no_write_between(block, lp_idx, idx, len_id, -1):
+                                            shape_ok = true
+                                    elif bp_blk != bid:
+                                        val preds = preds_of.get(bid) ?? []
+                                        if preds.len() == 1 and preds[0] == bp_blk:
+                                            val maybe_pred = tlb_block_by_id(func, bp_blk)
+                                            if val pred_blk = maybe_pred:
+                                                val (gok, gc, gw, gz) = tlb_match_null_guard(pred_blk, bytes_id, bid)
+                                                if gok and tlb_no_write_between(pred_blk, bp_idx, pred_blk.instructions.len(), src_id, bytes_id) and tlb_no_write_between(block, -1, idx, src_id, bytes_id) and tlb_no_write_between(block, lp_idx, idx, len_id, -1):
+                                                    shape_ok = true
+                                                    is_diamond = true
+                                                    guard_cond = gc
+                                                    guard_word = gw
+                                                    guard_zero = gz
+                                    if shape_ok:
+                                        var chosen_tier = 0
+                                        var can_fold = false
+                                        # Tier 1: Proven boxed text literal (RC=0 and RC=3).
+                                        val is_lit = always_lit.contains(src_id) or (is_diamond and nonnull_lit.contains(src_id))
+                                        if is_lit and not tlb_reaches_container_set(func, dest.id, deep_free_tainted, has_deep_free):
+                                            chosen_tier = 1
+                                            can_fold = is_diamond and always_lit.contains(src_id) and not has_rc_calls
+                                        # Tier 2a: Statically proven boxed non-literal text.
+                                        if chosen_tier == 0 and not has_scope_hazard and not explicitly_freed.contains(src_id):
+                                            val is_static_boxed = always_fresh_nonnull.contains(src_id) or (is_diamond and valid_boxed_text.contains(src_id))
+                                            if is_static_boxed:
+                                                val rc_ok = (not has_rc_calls) or tlb_can_reuse_non_literal_rc(func, dest.id, reads)
+                                                if rc_ok:
+                                                    var own_ok = false
+                                                    if tlb_reaches_container_set(func, dest.id, elem_freed_containers, has_elem_free):
+                                                        own_ok = tlb_sole_owner_same_block_fresh(func, src_id, bp_blk, defs, reads, is_arg)
+                                                    else:
+                                                        own_ok = not tlb_escapes_to_m6_owned_wrapper(func, src_id)
+                                                    if own_ok:
+                                                        chosen_tier = 2
+                                                        can_fold = is_diamond and always_fresh_nonnull.contains(src_id) and not has_rc_calls
+                                        # Tier 2b: Dynamic text local in box_str_valid with zero-call Core-C tag+offset check.
+                                        if chosen_tier == 0 and is_diamond and not has_scope_hazard and not explicitly_freed.contains(src_id):
+                                            val src_is_text = if val sty = local_types.get(src_id): tlb_type_is_text(sty) else: false
+                                            if src_is_text and not tlb_reaches_container_set(func, dest.id, elem_freed_containers, has_elem_free):
+                                                if tlb_dynamic_source_safe(func, src_id, explicitly_freed, elem_freed_containers) and not tlb_escapes_to_m6_owned_wrapper(func, src_id):
+                                                    val rc_ok = (not has_rc_calls) or tlb_can_reuse_non_literal_rc(func, dest.id, reads)
+                                                    if rc_ok:
+                                                        chosen_tier = 3
+
+                                        if chosen_tier > 0:
+                                            site_tier[dest.id] = chosen_tier
+                                            site_src[dest.id] = src_id
+                                            site_bytes[dest.id] = bytes_id
+                                            site_len[dest.id] = len_id
+                                            if chosen_tier == 1 or chosen_tier == 2:
+                                                tlb_add(reads, bytes_id, -1)
+                                                tlb_add(reads, len_id, -1)
+                                                if (reads.get(len_id) ?? 0) == 0:
+                                                    tlb_add(reads, bytes_id, -1)
+                                                if can_fold and not fold_block_to.contains(bp_blk):
+                                                    fold_block_to[bp_blk] = bid
+                                                    tlb_add(reads, guard_cond, -1)
+                                                    if (reads.get(guard_cond) ?? 0) == 0 and (defs.get(guard_cond) ?? 0) == 1:
+                                                        dead_guard_locals[guard_cond] = true
+                                                        tlb_add(reads, guard_word, -1)
+                                                        tlb_add(reads, guard_zero, -1)
+                                                        if (reads.get(guard_word) ?? 0) == 0 and (defs.get(guard_word) ?? 0) == 1:
+                                                            dead_guard_locals[guard_word] = true
+                                                            tlb_add(reads, bytes_id, -1)
+                                                        if (reads.get(guard_zero) ?? 0) == 0 and (defs.get(guard_zero) ?? 0) == 1:
+                                                            dead_guard_locals[guard_zero] = true
+                                            elif chosen_tier == 3:
+                                                if (reads.get(len_id) ?? 0) == 1 and (defs.get(len_id) ?? 0) == 1:
+                                                    moved_strlen_ids[len_id] = true
+                case _: ()
+            idx = idx + 1
+
+    if site_tier.len() == 0:
         return func
 
+    var new_locals = func.locals
     var blocks: [MirBlock] = []
     for block in func.blocks:
-        var insts: [MirInst] = []
+        val bid = block.id.id
+        var cur_bid = block.id
+        var cur_label = block.label
+        var cur_insts: [MirInst] = []
         for inst in block.instructions:
             var kept = true
             var out = inst
+            var handled_split = false
             match inst.kind:
                 case Call(Some(dest), callee, _):
                     val name = tlb_runtime_callee(callee)
-                    if boxed.contains(dest.id):
-                        val literal = LocalId(id: boxed[dest.id])
-                        out = MirInst(kind: MirInstKind.Bitcast(dest, mir_operand_copy(literal), MirType.i64()), span: inst.span)
-                    elif (name == "rt_interp_cstr" or name == "rt_strlen") and defs[dest.id] == 1 and reads.get(dest.id) == Some(0):
+                    if site_tier.contains(dest.id):
+                        val tier = site_tier[dest.id]
+                        val s_src = site_src[dest.id]
+                        val s_bytes = site_bytes[dest.id]
+                        val s_len = site_len[dest.id]
+                        if tier == 1 or tier == 2:
+                            out = MirInst(kind: MirInstKind.Bitcast(dest, mir_operand_copy(LocalId(id: s_src)), MirType.i64()), span: inst.span)
+                        else:
+                            # Tier 2b: inline Core-C tagged RtCoreString* fast path.
+                            val sp = inst.span
+                            val t_word = LocalId(id: next_local_id)
+                            val p_word = LocalId(id: next_local_id + 1)
+                            val tag_mask = LocalId(id: next_local_id + 2)
+                            val tag_bits = LocalId(id: next_local_id + 3)
+                            val heap_tag = LocalId(id: next_local_id + 4)
+                            val is_heap = LocalId(id: next_local_id + 5)
+                            val hdr_delta = LocalId(id: next_local_id + 6)
+                            val expected_p = LocalId(id: next_local_id + 7)
+                            val ptr_match = LocalId(id: next_local_id + 8)
+                            val is_tagged = LocalId(id: next_local_id + 9)
+                            next_local_id = next_local_id + 10
+                            for lid in [t_word, p_word, tag_mask, tag_bits, heap_tag, hdr_delta, expected_p]:
+                                new_locals.push(MirLocal(id: lid, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+                            for lid in [is_heap, ptr_match, is_tagged]:
+                                new_locals.push(MirLocal(id: lid, name: None, type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false))
+
+                            cur_insts.push(MirInst(kind: MirInstKind.Bitcast(t_word, mir_operand_copy(LocalId(id: s_src)), MirType.i64()), span: sp))
+                            cur_insts.push(MirInst(kind: MirInstKind.Bitcast(p_word, mir_operand_copy(LocalId(id: s_bytes)), MirType.i64()), span: sp))
+                            cur_insts.push(MirInst(kind: MirInstKind.Const(tag_mask, MirConstValue.Int(7), MirType.i64()), span: sp))
+                            cur_insts.push(MirInst(kind: MirInstKind.BinOp(tag_bits, MirBinOp.BitAnd, mir_operand_copy(t_word), mir_operand_copy(tag_mask)), span: sp))
+                            cur_insts.push(MirInst(kind: MirInstKind.Const(heap_tag, MirConstValue.Int(1), MirType.i64()), span: sp))
+                            cur_insts.push(MirInst(kind: MirInstKind.BinOp(is_heap, MirBinOp.Eq, mir_operand_copy(tag_bits), mir_operand_copy(heap_tag)), span: sp))
+                            cur_insts.push(MirInst(kind: MirInstKind.Const(hdr_delta, MirConstValue.Int(15), MirType.i64()), span: sp))
+                            cur_insts.push(MirInst(kind: MirInstKind.BinOp(expected_p, MirBinOp.Add, mir_operand_copy(t_word), mir_operand_copy(hdr_delta)), span: sp))
+                            cur_insts.push(MirInst(kind: MirInstKind.BinOp(ptr_match, MirBinOp.Eq, mir_operand_copy(expected_p), mir_operand_copy(p_word)), span: sp))
+                            cur_insts.push(MirInst(kind: MirInstKind.BinOp(is_tagged, MirBinOp.BitAnd, mir_operand_copy(is_heap), mir_operand_copy(ptr_match)), span: sp))
+
+                            val reuse_bid = BlockId(id: next_block_id)
+                            val copy_bid = BlockId(id: next_block_id + 1)
+                            val cont_bid = BlockId(id: next_block_id + 2)
+                            next_block_id = next_block_id + 3
+
+                            blocks.push(MirBlock(
+                                id: cur_bid,
+                                label: cur_label,
+                                instructions: cur_insts,
+                                terminator: MirTerminator.If(mir_operand_copy(is_tagged), reuse_bid, copy_bid)
+                            ))
+                            blocks.push(MirBlock(
+                                id: reuse_bid,
+                                label: Some("tlb_reuse_tagged"),
+                                instructions: [MirInst(kind: MirInstKind.Copy(dest, t_word), span: sp)],
+                                terminator: MirTerminator.Goto(cont_bid)
+                            ))
+                            var copy_insts: [MirInst] = []
+                            if moved_strlen_ids.contains(s_len):
+                                if val sl_inst = strlen_inst_of.get(s_len):
+                                    copy_insts.push(sl_inst)
+                            copy_insts.push(inst)
+                            blocks.push(MirBlock(
+                                id: copy_bid,
+                                label: Some("tlb_copy_raw"),
+                                instructions: copy_insts,
+                                terminator: MirTerminator.Goto(cont_bid)
+                            ))
+                            cur_bid = cont_bid
+                            cur_label = Some("tlb_valid_cont")
+                            cur_insts = []
+                            handled_split = true
+                    elif name == "rt_strlen" and moved_strlen_ids.contains(dest.id):
                         kept = false
-                case _: ()
-            if kept:
-                insts.push(out)
-        blocks.push(MirBlock(id: block.id, label: block.label, instructions: insts, terminator: block.terminator))
+                    elif (name == "rt_interp_cstr" or name == "rt_strlen") and (non_zero_defs.get(dest.id) ?? 0) == 1 and (reads.get(dest.id) ?? 0) == 0:
+                        kept = false
+                case _:
+                    val d = rcs_inst_shape(inst).def_id
+                    if d >= 0 and dead_guard_locals.contains(d):
+                        kept = false
+            if kept and not handled_split:
+                cur_insts.push(out)
+
+        val out_term = if fold_block_to.contains(bid):
+            MirTerminator.Goto(BlockId(id: fold_block_to[bid]))
+        else:
+            block.terminator
+        blocks.push(MirBlock(id: cur_bid, label: cur_label, instructions: cur_insts, terminator: out_term))
+
     var result = func
+    result.locals = new_locals
     result.blocks = blocks
     result
 

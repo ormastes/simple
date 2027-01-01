@@ -2,11 +2,16 @@
 # @cover src/compiler/50.mir/array_move/text_literal_box_v1.spl
 # @tag: unit, compiler, mir, memory
 """
-# A text literal in a list slot is not copied
+# Boxed text in a container slot is reused without redundant copying
 
-Storing a text in a list, tuple, dict or `any` made a new string each time, also
-for a literal, whose boxed value is shared and never freed. Nothing freed the
-copy (`native_text_literal_copied_into_container_2026-12-31`).
+Storing a text in a list, tuple, dict or `any` emitted `rt_interp_cstr` +
+`rt_strlen` + `rt_string_new` (straight-line or null-guarded diamond), making
+an unfreed copy each time (`native_text_literal_copied_into_container_2026-12-31`).
+`text_literal_box_v1` eliminates redundant copies across three fail-closed tiers:
+proven boxed literals (RC=0 and RC=3, per-container deep-free precision),
+statically proven boxed runtime texts, and dynamic texts via an inline Core-C
+tagged-string guard in `box_str_valid`, while preserving every UAF, deep-free,
+element-free, and RC=3 refcount invariant.
 """
 
 use std.spec.*
@@ -90,6 +95,31 @@ fn local_of(id: i64, type_: MirType) -> MirLocal:
 fn literal(type_: MirType) -> MirInst:
     MirInst(kind: MirInstKind.Const(LocalId(id: 1), MirConstValue.Str("ab"), type_), span: None)
 
+fn summarize_block(block: MirBlock) -> text:
+    var out = ""
+    for inst in block.instructions:
+        match inst.kind:
+            case Bitcast(dest, src, _): out = out + "{dest.id}={op_local(src)} "
+            case _:
+                val name = callee_of(inst)
+                if name != "": out = out + name + " "
+    out.trim()
+
+fn count_callee_in_fn(func: MirFunction, target: text) -> i64:
+    var n = 0
+    for b in func.blocks:
+        for inst in b.instructions:
+            if callee_of(inst) == target:
+                n = n + 1
+    n
+
+fn has_block_label(func: MirFunction, label: text) -> bool:
+    for b in func.blocks:
+        if val lbl = b.label:
+            if lbl == label:
+                return true
+    false
+
 fn boxed_push(first: MirInst, last: [MirInst]) -> text:
     """The calls left after the pass for `list.push(value)`; `value` is local 1."""
     var insts = [
@@ -106,14 +136,56 @@ fn boxed_push(first: MirInst, last: [MirInst]) -> text:
         MirLocal(id: LocalId(id: 0), name: Some("list"), type_: MirType.i64(), kind: LocalKind.Arg(0), is_ghost: false),
         local_of(1, str_type()), local_of(2, str_type()), local_of(3, MirType.i64()), local_of(4, MirType.i64()), local_of(5, MirType.i64())
     ], [block])
-    var out = ""
-    for inst in text_literal_box_v1(func).blocks[0].instructions:
-        match inst.kind:
-            case Bitcast(dest, src, _): out = out + "{dest.id}={op_local(src)} "
-            case _:
-                val name = callee_of(inst)
-                if name != "": out = out + name + " "
-    out.trim()
+    summarize_block(text_literal_box_v1(func).blocks[0])
+
+fn make_diamond_push_fn(
+    src_is_arg: bool,
+    prefix: [MirInst],
+    merge_prefix: [MirInst],
+    merge_suffix: [MirInst]
+) -> MirFunction:
+    """Build a standard box_str_invalid_nil / box_str_valid / box_str_merge
+    diamond pushing local 1 into arg 0 (`list`)."""
+    var b0_insts: [MirInst] = []
+    for inst in prefix:
+        b0_insts.push(inst)
+    b0_insts.push(call_inst(2, "rt_interp_cstr", MirCallOrigin.Runtime, [copy_op(1)]))
+    b0_insts.push(MirInst(kind: MirInstKind.Bitcast(LocalId(id: 3), copy_op(2), MirType.i64()), span: None))
+    b0_insts.push(MirInst(kind: MirInstKind.Const(LocalId(id: 4), MirConstValue.Int(0), MirType.i64()), span: None))
+    b0_insts.push(MirInst(kind: MirInstKind.BinOp(LocalId(id: 5), MirBinOp.Eq, copy_op(3), copy_op(4)), span: None))
+    val b0 = MirBlock(id: BlockId(id: 0), label: Some("entry"), instructions: b0_insts,
+        terminator: MirTerminator.If(copy_op(5), BlockId(id: 1), BlockId(id: 2)))
+    val b1 = MirBlock(id: BlockId(id: 1), label: Some("box_str_invalid_nil"), instructions: [
+        MirInst(kind: MirInstKind.Const(LocalId(id: 7), MirConstValue.Int(3), MirType.i64()), span: None),
+        MirInst(kind: MirInstKind.Copy(LocalId(id: 6), LocalId(id: 7)), span: None)
+    ], terminator: MirTerminator.Goto(BlockId(id: 3)))
+    val b2 = MirBlock(id: BlockId(id: 2), label: Some("box_str_valid"), instructions: [
+        call_inst(8, "rt_strlen", MirCallOrigin.Runtime, [copy_op(2)]),
+        call_inst(9, "rt_string_new", MirCallOrigin.Runtime, [copy_op(2), copy_op(8)]),
+        MirInst(kind: MirInstKind.Copy(LocalId(id: 6), LocalId(id: 9)), span: None)
+    ], terminator: MirTerminator.Goto(BlockId(id: 3)))
+    var b3_insts: [MirInst] = []
+    for inst in merge_prefix:
+        b3_insts.push(inst)
+    b3_insts.push(call_inst(10, "rt_array_push", MirCallOrigin.Runtime, [copy_op(0), copy_op(6)]))
+    for inst in merge_suffix:
+        b3_insts.push(inst)
+    val b3 = MirBlock(id: BlockId(id: 3), label: Some("box_str_merge"), instructions: b3_insts,
+        terminator: MirTerminator.Ret(Some(const_i64(0))))
+
+    val loc1 = if src_is_arg:
+        MirLocal(id: LocalId(id: 1), name: Some("s"), type_: str_type(), kind: LocalKind.Arg(1), is_ghost: false)
+    else:
+        local_of(1, str_type())
+    val params = if src_is_arg: [MirType.i64(), str_type()] else: [MirType.i64()]
+    make_blocks_fn("diamond_push", params, [
+        MirLocal(id: LocalId(id: 0), name: Some("list"), type_: MirType.i64(), kind: LocalKind.Arg(0), is_ghost: false),
+        loc1,
+        local_of(2, str_type()), local_of(3, MirType.i64()), local_of(4, MirType.i64()),
+        local_of(5, MirType.bool()), local_of(6, MirType.i64()), local_of(7, MirType.i64()),
+        local_of(8, MirType.i64()), local_of(9, MirType.i64()), local_of(10, MirType.i64()),
+        local_of(11, str_type()), local_of(12, MirType.i64())
+    ], [b0, b1, b2, b3])
 
 val COPIED = "rt_interp_cstr rt_strlen rt_string_new rt_array_push"
 
@@ -125,15 +197,135 @@ describe "text_literal_box_v1":
         val read = call_inst(-1, "rt_println", MirCallOrigin.Runtime, [copy_op(2)])
         expect(boxed_push(literal(str_type()), [read])).to_equal("rt_interp_cstr 4=1 rt_array_push rt_println")
 
-    it "copies a text that is not a literal":
+    it "moves an unfreed fresh runtime text without copying it":
         val made = call_inst(1, "rt_raw_i64_to_string", MirCallOrigin.Runtime, [copy_op(0)])
-        expect(boxed_push(made, [])).to_equal("rt_raw_i64_to_string " + COPIED)
+        expect(boxed_push(made, [])).to_equal("rt_raw_i64_to_string 4=1 rt_array_push")
+
+    it "copies a fresh runtime text when rt_string_free or rt_string_release_fresh frees it":
+        val made = call_inst(1, "rt_raw_i64_to_string", MirCallOrigin.Runtime, [copy_op(0)])
+        val free1 = call_inst(-1, "rt_string_free", MirCallOrigin.Runtime, [copy_op(1)])
+        expect(boxed_push(made, [free1])).to_equal("rt_raw_i64_to_string " + COPIED + " rt_string_free")
+        val free2 = call_inst(-1, "rt_string_release_fresh", MirCallOrigin.Runtime, [copy_op(1), const_i64(1)])
+        expect(boxed_push(made, [free2])).to_equal("rt_raw_i64_to_string " + COPIED + " rt_string_release_fresh")
 
     it "copies a literal that is a raw pointer":
         val raw = MirType(kind: MirTypeKind.Ptr(MirType(kind: MirTypeKind.I8), false))
         expect(boxed_push(literal(raw), [])).to_equal(COPIED)
 
-    it "copies when the function frees a list with its elements":
+    it "copies when the literal enters a container freed by rt_array_free_deep":
         # rt_array_free_deep keeps the whole list when an element is shared.
         val free = call_inst(-1, "rt_array_free_deep", MirCallOrigin.Runtime, [copy_op(0)])
         expect(boxed_push(literal(str_type()), [free])).to_equal(COPIED + " rt_array_free_deep")
+
+    it "reuses a literal for an unrelated container even when another container is deep-freed":
+        val insts = [
+            call_inst(6, "rt_array_new", MirCallOrigin.Runtime, [const_i64(0)]),
+            call_inst(-1, "rt_array_free_deep", MirCallOrigin.Runtime, [copy_op(6)]),
+            literal(str_type()),
+            call_inst(2, "rt_interp_cstr", MirCallOrigin.Runtime, [copy_op(1)]),
+            call_inst(3, "rt_strlen", MirCallOrigin.Runtime, [copy_op(2)]),
+            call_inst(4, "rt_string_new", MirCallOrigin.Runtime, [copy_op(2), copy_op(3)]),
+            call_inst(5, "rt_array_push", MirCallOrigin.Runtime, [copy_op(0), copy_op(4)])
+        ]
+        val block = MirBlock(id: BlockId(id: 0), label: Some("entry"), instructions: insts, terminator: MirTerminator.Ret(Some(const_i64(0))))
+        val func = make_blocks_fn("unrelated_deep_free", [MirType.i64()], [
+            MirLocal(id: LocalId(id: 0), name: Some("out"), type_: MirType.i64(), kind: LocalKind.Arg(0), is_ghost: false),
+            local_of(1, str_type()), local_of(2, str_type()), local_of(3, MirType.i64()),
+            local_of(4, MirType.i64()), local_of(5, MirType.i64()), local_of(6, MirType.i64())
+        ], [block])
+        val out = text_literal_box_v1(func)
+        expect(count_callee_in_fn(out, "rt_string_new")).to_equal(0)
+        expect(count_callee_in_fn(out, "rt_interp_cstr")).to_equal(0)
+
+    it "reuses a copied literal across a box_str_valid diamond and folds the null branch":
+        val f = make_diamond_push_fn(false, [
+            MirInst(kind: MirInstKind.Const(LocalId(id: 11), MirConstValue.Str("copied"), str_type()), span: None),
+            MirInst(kind: MirInstKind.Copy(LocalId(id: 1), LocalId(id: 11)), span: None)
+        ], [], [])
+        val out = text_literal_box_v1(f)
+        expect(count_callee_in_fn(out, "rt_string_new")).to_equal(0)
+        expect(count_callee_in_fn(out, "rt_strlen")).to_equal(0)
+        expect(count_callee_in_fn(out, "rt_interp_cstr")).to_equal(0)
+
+    it "reuses a literal under RC=3 despite entry Const(Zero) initializers":
+        val insts = [
+            MirInst(kind: MirInstKind.Const(LocalId(id: 2), MirConstValue.Zero, str_type()), span: None),
+            literal(str_type()),
+            call_inst(2, "rt_interp_cstr", MirCallOrigin.Runtime, [copy_op(1)]),
+            call_inst(-1, "rt_rc_retain_value", MirCallOrigin.Runtime, [copy_op(2)]),
+            call_inst(3, "rt_strlen", MirCallOrigin.Runtime, [copy_op(2)]),
+            call_inst(4, "rt_string_new", MirCallOrigin.Runtime, [copy_op(2), copy_op(3)]),
+            call_inst(-1, "rt_rc_share_fresh_value", MirCallOrigin.Runtime, [copy_op(4)]),
+            call_inst(5, "rt_array_push", MirCallOrigin.Runtime, [copy_op(0), copy_op(4)]),
+            call_inst(-1, "rt_rc_release_value", MirCallOrigin.Runtime, [copy_op(2)])
+        ]
+        val block = MirBlock(id: BlockId(id: 0), label: Some("entry"), instructions: insts, terminator: MirTerminator.Ret(Some(const_i64(0))))
+        val func = make_blocks_fn("rc3_lit", [MirType.i64()], [
+            MirLocal(id: LocalId(id: 0), name: Some("list"), type_: MirType.i64(), kind: LocalKind.Arg(0), is_ghost: false),
+            local_of(1, str_type()), local_of(2, str_type()), local_of(3, MirType.i64()),
+            local_of(4, MirType.i64()), local_of(5, MirType.i64())
+        ], [block])
+        val out = text_literal_box_v1(func)
+        expect(count_callee_in_fn(out, "rt_string_new")).to_equal(0)
+        expect(count_callee_in_fn(out, "rt_strlen")).to_equal(0)
+
+    it "refuses non-literal reuse under RC=3 when rt_rc_share_fresh_value is present":
+        val insts = [
+            MirInst(kind: MirInstKind.Const(LocalId(id: 2), MirConstValue.Zero, str_type()), span: None),
+            call_inst(1, "rt_raw_i64_to_string", MirCallOrigin.Runtime, [copy_op(0)]),
+            call_inst(2, "rt_interp_cstr", MirCallOrigin.Runtime, [copy_op(1)]),
+            call_inst(3, "rt_strlen", MirCallOrigin.Runtime, [copy_op(2)]),
+            call_inst(4, "rt_string_new", MirCallOrigin.Runtime, [copy_op(2), copy_op(3)]),
+            call_inst(-1, "rt_rc_share_fresh_value", MirCallOrigin.Runtime, [copy_op(4)]),
+            call_inst(5, "rt_array_push", MirCallOrigin.Runtime, [copy_op(0), copy_op(4)])
+        ]
+        val block = MirBlock(id: BlockId(id: 0), label: Some("entry"), instructions: insts, terminator: MirTerminator.Ret(Some(const_i64(0))))
+        val func = make_blocks_fn("rc3_share_fresh_nonlit", [MirType.i64()], [
+            MirLocal(id: LocalId(id: 0), name: Some("list"), type_: MirType.i64(), kind: LocalKind.Arg(0), is_ghost: false),
+            local_of(1, str_type()), local_of(2, str_type()), local_of(3, MirType.i64()),
+            local_of(4, MirType.i64()), local_of(5, MirType.i64())
+        ], [block])
+        val out = text_literal_box_v1(func)
+        expect(count_callee_in_fn(out, "rt_string_new")).to_equal(1)
+
+    it "emits inline Core-C tagged fast path for dynamic text params in RC=0 and retained RC=3":
+        val f0 = make_diamond_push_fn(true, [], [], [])
+        val out0 = text_literal_box_v1(f0)
+        expect(has_block_label(out0, "tlb_reuse_tagged")).to_equal(true)
+        expect(has_block_label(out0, "tlb_copy_raw")).to_equal(true)
+
+        val f3 = make_diamond_push_fn(true, [
+            MirInst(kind: MirInstKind.Const(LocalId(id: 2), MirConstValue.Zero, str_type()), span: None),
+            call_inst(-1, "rt_rc_retain_value", MirCallOrigin.Runtime, [copy_op(1)])
+        ], [
+            call_inst(-1, "rt_rc_retain_value", MirCallOrigin.Runtime, [copy_op(6)])
+        ], [
+            call_inst(-1, "rt_rc_release_value", MirCallOrigin.Runtime, [copy_op(1)])
+        ])
+        val out3 = text_literal_box_v1(f3)
+        expect(has_block_label(out3, "tlb_reuse_tagged")).to_equal(true)
+
+        # Negative RC=3 guard: missing rt_rc_retain_value(6) before push MUST NOT reuse.
+        val f3_bad = make_diamond_push_fn(true, [
+            MirInst(kind: MirInstKind.Const(LocalId(id: 2), MirConstValue.Zero, str_type()), span: None),
+            call_inst(-1, "rt_rc_retain_value", MirCallOrigin.Runtime, [copy_op(1)])
+        ], [], [
+            call_inst(-1, "rt_rc_release_value", MirCallOrigin.Runtime, [copy_op(1)])
+        ])
+        val out3_bad = text_literal_box_v1(f3_bad)
+        expect(has_block_label(out3_bad, "tlb_reuse_tagged")).to_equal(false)
+
+    it "refuses dynamic reuse when target container has element freeing":
+        val f = make_diamond_push_fn(true, [], [], [
+            call_inst(11, "rt_array_get", MirCallOrigin.Runtime, [copy_op(0), const_i64(0)]),
+            call_inst(-1, "rt_string_free", MirCallOrigin.Runtime, [copy_op(11)])
+        ])
+        val out = text_literal_box_v1(f)
+        expect(has_block_label(out, "tlb_reuse_tagged")).to_equal(false)
+
+    it "honors Foreign extern fn rt_array_free_deep and rt_string_free hazards":
+        val fdeep = call_inst(-1, "rt_array_free_deep", MirCallOrigin.Foreign, [copy_op(0)])
+        expect(boxed_push(literal(str_type()), [fdeep])).to_equal(COPIED + " rt_array_free_deep")
+        val made = call_inst(1, "rt_raw_i64_to_string", MirCallOrigin.Runtime, [copy_op(0)])
+        val ffree = call_inst(-1, "rt_string_free", MirCallOrigin.Foreign, [copy_op(1)])
+        expect(boxed_push(made, [ffree])).to_equal("rt_raw_i64_to_string " + COPIED + " rt_string_free")
