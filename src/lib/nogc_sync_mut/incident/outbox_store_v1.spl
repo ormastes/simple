@@ -34,6 +34,7 @@ pub val OUTBOX_DEFAULT_MAX_ENTRY_BYTES: OutboxBytesV1 = OutboxBytesV1(value: 327
 pub val OUTBOX_DEFAULT_MAX_ENTRIES: OutboxAttemptCountV1 = OutboxAttemptCountV1(value: 1024)
 pub val OUTBOX_DEFAULT_MAX_STORE_BYTES: OutboxBytesV1 = OutboxBytesV1(value: 33554432)
 val _OUTBOX_META_FILE: text = "outbox_meta.sdn"
+const _STAGED_MAX_AGE_US: i64 = 3600000000
 
 pub enum OutboxPresenceV1:
     Present
@@ -158,6 +159,18 @@ fn _outbox_sdn_names(outbox_dir: text) -> [text]:
             names.push(base)
     names.sort()
     names
+
+# A writer that was killed leaves its `.tmp_<id>_<pid>_<microseconds>` behind. The
+# caller holds the store lock, so no other writer is staging; the age is a second
+# guard. Any other name is left alone.
+fn _remove_old_staged(outbox_dir: text):
+    for entry in dir_list_or_empty(outbox_dir):
+        val base = _basename(entry)
+        if base.starts_with(".tmp_"):
+            val parts = base.split("_")
+            val made = parts[parts.len() - 1].parse_i64() ?? 0
+            if made > 0 and time_now_unix_micros() - made > _STAGED_MAX_AGE_US:
+                val _removed = file_delete(outbox_dir + "/" + base)
 
 fn _quarantine_names(outbox_dir: text) -> [text]:
     val qdir = outbox_dir + "/quarantine"
@@ -385,6 +398,7 @@ pub class OutboxStoreV1:
         if lock_handle < 0:
             self._record_write_error()
             return [Err("failed to lock outbox store for enqueue")]
+        _remove_old_staged(self.config.outbox_dir)
         var index: _KeyIndexV1? = None
         var failure: _StoreNewV1? = None
         for entry in entries:
@@ -436,6 +450,7 @@ pub class OutboxStoreV1:
             return _StoreNewV1.Dropped(reason: "outbox byte quota exceeded ({max_bytes_cap})")
         val staged = self.config.outbox_dir + "/.tmp_" + redacted.entry_id.value + "_{getpid()}_{time_now_unix_micros()}"
         if not file_create_exclusive(staged, encoded):
+            val _cleanup = file_delete(staged)
             return _StoreNewV1.WriteFailed(reason: "failed to create staged outbox file")
         match file_publish_noreplace(staged, dest):
             case Ok(published):
