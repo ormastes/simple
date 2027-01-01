@@ -1861,11 +1861,21 @@ impl HirLowering:
         # Iterate through a typed parameter so native lowering reads the
         # runtime array elements rather than indexing the enum binder.
         var hir_arms: [HirIfArm] = []
+        var saw_const_true = false
         for arm_value in arms:
             val arm: IfArm = arm_value
+            val arm_bool = self.ast_const_bool_v1(arm.cond)
+            if saw_const_true: self.dead_branch_depth_v1 = self.dead_branch_depth_v1 + 1
+            val lowered_cond = self.lower_if_condition_v1(arm.cond, binds and hir_arms.is_empty())
+            if saw_const_true: self.dead_branch_depth_v1 = self.dead_branch_depth_v1 - 1
+            val body_dead = saw_const_true or arm_bool == 0
+            if body_dead: self.dead_branch_depth_v1 = self.dead_branch_depth_v1 + 1
+            val lowered_then = self.lower_hir_block(arm.then_)
+            if body_dead: self.dead_branch_depth_v1 = self.dead_branch_depth_v1 - 1
+            if arm_bool == 1: saw_const_true = true
             hir_arms = hir_arms.push(HirIfArm(
-                cond: self.lower_if_condition_v1(arm.cond, binds and hir_arms.is_empty()),
-                then_: self.lower_hir_block(arm.then_),
+                cond: lowered_cond,
+                then_: lowered_then,
                 span: arm.span
             ))
             if binds and hir_arms.len() == 1: self.leave_if_val_scope_v1()
@@ -1916,6 +1926,7 @@ impl HirLowering:
         # `e` itself is corrupted upstream (bug doc iteration 17).
         val expr_kind_value: ExprKind = e.kind
         val expr_kind_discriminant: i64 = hir_expr_kind_disc(expr_kind_value)
+        self.require_operand_values_v1(e)
         val host_gpu_lane = self.try_lower_host_gpu_lane_expr(e)
         if val lowered_host_gpu_lane = host_gpu_lane:
             return lowered_host_gpu_lane
@@ -2320,6 +2331,7 @@ impl HirLowering:
                                     case _:
                                         ()
                     val mc_arity_sym_id = self.resolve_method_call_arity_symbol_id(mc_resolution, mc_lowered_receiver, method_name_t)
+                    self.settle_method_value_v1(mc_arity_sym_id, method_name_t, e.span)
                     hir_args = self.check_call_arity_by_symbol_id(mc_arity_sym_id, hir_args, e.span, true)
                     self.check_builtin_method_placeholder_args(mc_lowered_receiver, method_name_t, mc_arity_sym_id, hir_args, e.span)
                     self.flag_immutable_view_method_call(mc_lowered_receiver, method_name_t, mc_resolution, e.span)
@@ -2430,7 +2442,13 @@ impl HirLowering:
                     # before the if-val destructure (p2_add cycle-65/66 class).
                     val else_opt: Block? = else_
                     if val else_block_src = else_opt:
+                        var else_dead = false
+                        for arm_check in if_arms_t:
+                            val chk: IfArm = arm_check
+                            if self.ast_const_bool_v1(chk.cond) == 1: else_dead = true
+                        if else_dead: self.dead_branch_depth_v1 = self.dead_branch_depth_v1 + 1
                         val chain_else = self.lower_hir_block(else_block_src)
+                        if else_dead: self.dead_branch_depth_v1 = self.dead_branch_depth_v1 - 1
                         self.symbols.current_scope = block_scope
                         return self.literal_arms_expr_v1(self.accessor_arms_v1(HirExprKind.IfChain(hir_arms, chain_else), e.span), e.span)
                     self.symbols.current_scope = block_scope
@@ -2446,13 +2464,18 @@ impl HirLowering:
                         val single_else: Block? = else_
                         return self.lower_cfg_when_chain([single_arm], single_else, e.span)
                     val binds = self.take_if_val_scope_v1()
+                    val cond_bool = self.ast_const_bool_v1(marker_cond_expr)
                     val hir_cond = self.lower_if_condition_v1(cond, binds)
+                    if cond_bool == 0: self.dead_branch_depth_v1 = self.dead_branch_depth_v1 + 1
                     val hir_then = self.lower_hir_block(then_)
+                    if cond_bool == 0: self.dead_branch_depth_v1 = self.dead_branch_depth_v1 - 1
                     val else_opt: Block? = else_
                     if val else_block_src = else_opt:
                         val block_scope = self.symbols.current_scope
                         if binds: self.leave_if_val_scope_v1()
+                        if cond_bool == 1: self.dead_branch_depth_v1 = self.dead_branch_depth_v1 + 1
                         val hir_else = self.lower_hir_block(else_block_src)
+                        if cond_bool == 1: self.dead_branch_depth_v1 = self.dead_branch_depth_v1 - 1
                         self.symbols.current_scope = block_scope
                         return self.literal_arms_expr_v1(self.accessor_arms_v1(HirExprKind.If(hir_cond, hir_then, hir_else), e.span), e.span)
                     return HirExpr(
@@ -2688,6 +2711,7 @@ impl HirLowering:
                             self.warning("use of deprecated alias `" + ident_name_t + "`", e.span)
                     ident_name_t = self.builtin_function_aliases[ident_name_t]
                 if val found_symbol = resolved_ident_symbol:
+                    self.read_binding_v1(found_symbol, e.span)
                     if self.deprecated_symbol_ids.contains_key(found_symbol.id):
                         val dep_msg = self.deprecated_symbol_ids[found_symbol.id]
                         if dep_msg != "":
@@ -3200,6 +3224,7 @@ impl HirLowering:
                     return enum_constructor
                 hir_args = self.float_slot_enum_args_v1(lowered_method_receiver, method_name_t, hir_args)
                 val fb_arity_sym_id = self.resolve_method_call_arity_symbol_id(fallback_resolution, lowered_method_receiver, method_name_t)
+                self.settle_method_value_v1(fb_arity_sym_id, method_name_t, e.span)
                 hir_args = self.check_call_arity_by_symbol_id(fb_arity_sym_id, hir_args, e.span, true)
                 self.check_builtin_method_placeholder_args(lowered_method_receiver, method_name_t, fb_arity_sym_id, hir_args, e.span)
                 self.flag_immutable_view_method_call(lowered_method_receiver, method_name_t, fallback_resolution, e.span)

@@ -613,7 +613,8 @@ EOF
 
 # ------------------------------------------------------- capacity-guard ----
 macci_capacity_guard() {
-    _cg_prof="local_mac_protected" _cg_tmp="${TMPDIR:-/tmp}" _cg_out="" _cg_sim_free_pct="" _cg_sim_disk_mib=""
+    _cg_prof="local_mac_protected" _cg_tmp="${TMPDIR:-/tmp}" _cg_out=""
+    _cg_sim_free_pct="" _cg_sim_disk_mib="" _cg_sim_comp_pct="" _cg_sim_swap_mib=""
     while [ $# -gt 0 ]; do
         case "$1" in
             --profile) _cg_prof=$2; shift ;;
@@ -621,6 +622,8 @@ macci_capacity_guard() {
             --out) _cg_out=$2; shift ;;
             --simulate-free-pct) _cg_sim_free_pct=$2; shift ;;
             --simulate-disk-mib) _cg_sim_disk_mib=$2; shift ;;
+            --simulate-compressor-pct) _cg_sim_comp_pct=$2; shift ;;
+            --simulate-swap-mib) _cg_sim_swap_mib=$2; shift ;;
             *) macci_die "capacity-guard: unknown option $1" ;;
         esac
         shift
@@ -646,6 +649,53 @@ macci_capacity_guard() {
     else
         _cg_free_pct=50
     fi
+    _cg_comp_mib=0
+    if [ -n "$_cg_sim_comp_pct" ]; then
+        _cg_comp_pct=$_cg_sim_comp_pct
+    elif command -v vm_stat >/dev/null 2>&1 && command -v sysctl >/dev/null 2>&1; then
+        _cg_ram_bytes=$(sysctl -n hw.memsize 2>/dev/null || echo 0)
+        _cg_comp_mib=$(vm_stat 2>/dev/null | awk '
+            /page size of [0-9]+ bytes/ {
+                for (i = 1; i <= NF; i++) if ($i == "of") { ps = $(i+1) + 0; break }
+            }
+            /Pages occupied by compressor:/ {
+                gsub(/\./, "", $NF); comp = $NF + 0
+            }
+            END {
+                if (ps <= 0) ps = 16384
+                printf "%d", int((comp * ps) / 1048576)
+            }
+        ')
+        _cg_comp_mib=${_cg_comp_mib:-0}
+        if [ "${_cg_ram_bytes:-0}" -gt 0 ]; then
+            _cg_ram_mib=$((_cg_ram_bytes / 1048576))
+            _cg_comp_pct=$((_cg_comp_mib * 100 / _cg_ram_mib))
+        else
+            _cg_comp_pct=0
+        fi
+    else
+        _cg_comp_pct=0
+    fi
+    if [ -n "$_cg_sim_swap_mib" ]; then
+        _cg_swap_mib=$_cg_sim_swap_mib
+    elif command -v sysctl >/dev/null 2>&1; then
+        _cg_swap_mib=$(sysctl -n vm.swapusage 2>/dev/null | awk '
+            {
+                for (i = 1; i <= NF; i++) {
+                    if ($i == "used" && $(i+1) == "=") {
+                        v = $(i+2)
+                        if (v ~ /G$/) { sub(/G$/, "", v); printf "%d", int((v + 0) * 1024); exit }
+                        if (v ~ /M$/) { sub(/M$/, "", v); printf "%d", int(v + 0); exit }
+                        printf "%d", int(v + 0); exit
+                    }
+                }
+                print 0
+            }
+        ')
+        _cg_swap_mib=${_cg_swap_mib:-0}
+    else
+        _cg_swap_mib=0
+    fi
 
     _cg_status="ok"
     _cg_reason="nominal"
@@ -661,9 +711,19 @@ macci_capacity_guard() {
         _cg_reason="ram_free_pct=${_cg_free_pct}<25"
         _cg_jobs=0
         _cg_rc=1
-    elif [ "$_cg_free_pct" -lt 60 ]; then
+    elif [ "$_cg_comp_pct" -ge 50 ]; then
+        _cg_status="blocked_memory"
+        _cg_reason="compressor_pct=${_cg_comp_pct}>=50"
+        _cg_jobs=0
+        _cg_rc=1
+    elif [ "$_cg_swap_mib" -ge 12288 ]; then
+        _cg_status="blocked_memory"
+        _cg_reason="swap_used_mib=${_cg_swap_mib}>=12288"
+        _cg_jobs=0
+        _cg_rc=1
+    elif [ "$_cg_free_pct" -lt 60 ] || [ "$_cg_comp_pct" -ge 35 ] || [ "$_cg_swap_mib" -ge 8192 ]; then
         _cg_status="throttled"
-        _cg_reason="ram_free_pct=${_cg_free_pct}_reduced_compile_workers"
+        _cg_reason="ram_free_pct=${_cg_free_pct}_comp_pct=${_cg_comp_pct}_swap_mib=${_cg_swap_mib}_reduced_compile_workers"
         _cg_jobs="$_cg_jobs_prs"
     fi
 
@@ -673,6 +733,9 @@ macci_capacity_guard() {
         printf 'status: %s\n' "$_cg_status"
         printf 'reason: %s\n' "$_cg_reason"
         printf 'ram_free_pct: %s\n' "$_cg_free_pct"
+        printf 'compressor_mib: %s\n' "$_cg_comp_mib"
+        printf 'compressor_pct: %s\n' "$_cg_comp_pct"
+        printf 'swap_used_mib: %s\n' "$_cg_swap_mib"
         printf 'temp_free_mib: %s\n' "$_cg_disk_mib"
         printf 'min_temp_free_mib: %s\n' "$_cg_min_disk"
         printf 'compile_jobs: %s\n' "$_cg_jobs"
@@ -1638,9 +1701,13 @@ EOF
     _chk "duplicate retry is idempotent_noop" \
         sh -c "sh '$MACCI_SCRIPT_DIR/macos-arm64-ci.shs' run-job --job-file '$_st/sign_ok.sdn' --out '$_st/sign_ok2' --worker-class hosted_macos_15 --latest-tag-file '$_st/latest_tag.txt' && grep -q '^publish_action: idempotent_noop$' '$_st/sign_ok2/simply_receipt.sdn'"
     _chk "capacity-guard reduces compile jobs under RAM pressure" \
-        sh -c "sh '$MACCI_SCRIPT_DIR/macos-arm64-ci.shs' capacity-guard --profile local_mac_protected --simulate-free-pct 45 --simulate-disk-mib 20000 --out '$_st/cap.sdn' && grep -q '^compile_jobs: 1$' '$_st/cap.sdn' && grep -q '^link_jobs: 1$' '$_st/cap.sdn'"
+        sh -c "sh '$MACCI_SCRIPT_DIR/macos-arm64-ci.shs' capacity-guard --profile local_mac_protected --simulate-free-pct 45 --simulate-compressor-pct 10 --simulate-swap-mib 1024 --simulate-disk-mib 20000 --out '$_st/cap.sdn' && grep -q '^compile_jobs: 1$' '$_st/cap.sdn' && grep -q '^link_jobs: 1$' '$_st/cap.sdn'"
+    _chk "capacity-guard throttles under high Darwin compressor pressure" \
+        sh -c "sh '$MACCI_SCRIPT_DIR/macos-arm64-ci.shs' capacity-guard --profile local_mac_protected --simulate-free-pct 80 --simulate-compressor-pct 38 --simulate-swap-mib 2048 --simulate-disk-mib 20000 --out '$_st/cap_comp.sdn' && grep -q '^status: throttled$' '$_st/cap_comp.sdn' && grep -q '^compile_jobs: 1$' '$_st/cap_comp.sdn'"
+    _chk "capacity-guard blocks when Darwin compressor or swap exceeds safety ceiling" \
+        sh -c "! sh '$MACCI_SCRIPT_DIR/macos-arm64-ci.shs' capacity-guard --profile local_mac_protected --simulate-free-pct 80 --simulate-compressor-pct 55 --simulate-swap-mib 2048 --simulate-disk-mib 20000 --out '$_st/cap_comp_blk.sdn' && grep -q '^status: blocked_memory$' '$_st/cap_comp_blk.sdn' && ! sh '$MACCI_SCRIPT_DIR/macos-arm64-ci.shs' capacity-guard --profile local_mac_protected --simulate-free-pct 80 --simulate-compressor-pct 10 --simulate-swap-mib 14000 --simulate-disk-mib 20000 --out '$_st/cap_swap_blk.sdn' && grep -q '^status: blocked_memory$' '$_st/cap_swap_blk.sdn'"
     _chk "capacity-guard blocks when temp disk below floor" \
-        sh -c "! sh '$MACCI_SCRIPT_DIR/macos-arm64-ci.shs' capacity-guard --profile hosted_macos_15 --simulate-free-pct 80 --simulate-disk-mib 512 --out '$_st/cap_disk.sdn'"
+        sh -c "! sh '$MACCI_SCRIPT_DIR/macos-arm64-ci.shs' capacity-guard --profile hosted_macos_15 --simulate-free-pct 80 --simulate-compressor-pct 10 --simulate-swap-mib 1024 --simulate-disk-mib 512 --out '$_st/cap_disk.sdn'"
 
     echo "== Summary: $_st_pass passed, $_st_fail failed =="
     [ "$_st_fail" -eq 0 ]
