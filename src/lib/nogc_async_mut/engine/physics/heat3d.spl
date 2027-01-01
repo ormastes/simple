@@ -55,6 +55,8 @@ class HeatGrid3D:
     # Of the equations: diagonal, and one over it
     diagonal: [f64]
     scale: [f64]
+    # Watts that enter the whole block at the start of a solve
+    gain: f64
     change: [f64]
     rest: [f64]
     direction: [f64]
@@ -84,7 +86,7 @@ fn heat_grid3d(nx: i64, ny: i64, nz: i64, hx: f64, hy: f64, hz: f64, conductivit
         temperature: heat_numbers(n, temperature), conductivity: heat_numbers(n, conductivity),
         capacity: heat_numbers(n, capacity), source: heat_numbers(n, 0.0),
         film: heat_numbers(6, 0.0), ambient: heat_numbers(6, 0.0), flux: heat_numbers(6, 0.0),
-        implicit_part: 0.5, tolerance: 1.0e-10, iterations: 0,
+        implicit_part: 0.5, tolerance: 1.0e-10, iterations: 0, gain: 0.0,
         link_x: heat_numbers(n, 0.0), link_y: heat_numbers(n, 0.0), link_z: heat_numbers(n, 0.0),
         wall: heat_numbers(n, 0.0), diagonal: heat_numbers(n, 0.0), scale: heat_numbers(n, 0.0), change: heat_numbers(n, 0.0),
         rest: heat_numbers(n, 0.0), direction: heat_numbers(n, 0.0), image: heat_numbers(n, 0.0)
@@ -184,6 +186,9 @@ impl HeatGrid3D:
                         val link = self.side_link(s, c)
                         self.wall[c] = self.wall[c] + link
                         self.rest[c] = self.rest[c] + self.side_gain(s, c, link)
+        # Before the flows between cells, whose sum is zero only up to rounding.
+        self.gain = 0.0
+        for heat in self.rest: self.gain = self.gain + heat
         var c = 0
         for k in 0..self.nz:
             for j in 0..self.ny:
@@ -225,8 +230,9 @@ impl HeatGrid3D:
     # Warms all cells by the same amount, such that the heat of the whole block balances.
     # A nearly insulated block needs this: its level hardly shows in any one cell.
     me balance(anchor: f64, inertia: f64, part: f64):
-        var sum = 0.0
-        for left in self.rest: sum = sum + left
+        var sum = self.gain
+        for c in 0..self.rest.len():
+            sum = sum - self.change[c] * (inertia * self.capacity[c] + part * self.wall[c])
         val shift = sum / anchor
         for c in 0..self.rest.len():
             self.change[c] = self.change[c] + shift
@@ -255,6 +261,7 @@ impl HeatGrid3D:
             if c >= layer: sum = sum + self.link_z[c - layer]
             self.diagonal[c] = sum
             self.scale[c] = 1.0 / sum
+        if not heat_finite(size): return false
         val goal = math_sqrt(size) * self.tolerance
         self.balance(anchor, inertia, part)
         size = 0.0
@@ -294,8 +301,8 @@ impl HeatGrid3D:
             for c in 0..n: self.direction[c] = self.rest[c] * self.scale[c] + turn * self.direction[c]
         self.balance(anchor, inertia, part)
         # After an overflow the numbers are not finite.
-        for x in self.change:
-            if not heat_finite(x): return false
+        for c in 0..n:
+            if not heat_finite(self.temperature[c] + self.change[c]): return false
         for c in 0..n: self.temperature[c] = self.temperature[c] + self.change[c]
         true
 

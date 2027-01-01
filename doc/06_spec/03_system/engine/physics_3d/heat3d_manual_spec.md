@@ -47,7 +47,8 @@ Everything is in SI units. Temperatures may be in kelvin or degrees Celsius.
 ## Compatibility and limitations
 
 Unsupported: radiation, contact resistance, moving fluids, materials that depend on
-temperature, and shapes other than a block of equal cells. `PhysicsWorld3D` and the grid
+temperature, and shapes other than a block of equal cells. Parts that hardly lose heat and
+are parted by insulation a thousand times better than foam settle at a wrong level. `PhysicsWorld3D` and the grid
 do not exchange anything by themselves.
 
 ## Verification guidance and troubleshooting
@@ -141,12 +142,15 @@ for cells in [1, 2, 8]:
 - Insulate it and take a step of a day
    - Expected: copper.step(86400.0) is true
    - Expected: math_abs(copper.stored_heat() - stored) < 0.000001 is true
+- Take a step of 30 million years
+   - Expected: copper.step(1000000000000000.0) is true
+   - Expected: math_abs(copper.stored_heat() - stored) < 0.000001 is true
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 16 lines folded for reproduction.
+Runnable source: 19 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -165,6 +169,9 @@ copper.implicit_part = 1.0
 val stored = copper.stored_heat()
 expect(copper.step(86400.0)).to_equal(true)
 # oracle: no joule is made; 0.5 cm3 of copper store 1.7 J per degree
+expect(math_abs(copper.stored_heat() - stored) < 0.000001).to_equal(true)
+step("Take a step of 30 million years")
+expect(copper.step(1000000000000000.0)).to_equal(true)
 expect(math_abs(copper.stored_heat() - stored) < 0.000001).to_equal(true)
 ```
 
@@ -334,6 +341,9 @@ expect(math_abs(leaving + 420.0) < 0.00001).to_equal(true)
    - Expected: block.step(1.0) is false
    - Expected: block.step(1.0) is false
    - Expected: block.temperature equals `[30.0, 30.0, 30.0, 30.0]`
+- Hold a side at a temperature that is too large to work with
+   - Expected: block.step(1.0) is false
+   - Expected: block.temperature equals `[30.0, 30.0, 30.0, 30.0]`
 - Name a side that does not exist, and lose a cell
    - Expected: block.hold_side(0 - 1, 5.0) is false
    - Expected: block.cool_side(6, 5.0, 5.0) is false
@@ -346,7 +356,7 @@ expect(math_abs(leaving + 420.0) < 0.00001).to_equal(true)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 32 lines folded for reproduction.
+Runnable source: 37 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -374,6 +384,11 @@ block.tolerance = 1.0
 expect(block.step(1.0)).to_equal(false)
 block.tolerance = 0.0000000001
 expect(block.temperature).to_equal([30.0, 30.0, 30.0, 30.0])
+step("Hold a side at a temperature that is too large to work with")
+block.hold_side(HEAT_X_HIGH, 1.0e200)
+expect(block.step(1.0)).to_equal(false)
+expect(block.temperature).to_equal([30.0, 30.0, 30.0, 30.0])
+block.cool_side(HEAT_X_HIGH, 0.0, 0.0)
 step("Name a side that does not exist, and lose a cell")
 expect(block.hold_side(0 - 1, 5.0)).to_equal(false)
 expect(block.cool_side(6, 5.0, 5.0)).to_equal(false)
