@@ -1,0 +1,164 @@
+# Simple CI on Apple Silicon (aarch64-apple-darwin)
+# Protected CI policy, slot ownership, Darwin PR selection rules, cache sets,
+# worker capacity budgets, signing authority, and Simply receipt contract.
+#
+# Shared entry point: scripts/ci/macos-arm64-ci.shs
+# Plan & cutover doc: doc/03_plan/infra/macos_arm64_ci_plan_2027-01-01.md
+
+schema: simple.ci.macos_arm64.v1
+
+policy:
+    platform: darwin-arm64
+    triple: aarch64-apple-darwin
+    arch: arm64
+    macos_deployment_target: 15.0
+    pr_budget_seconds: 600
+    pr_inner_budget_seconds: 480
+    pr_cleanup_reserve_seconds: 120
+    hosted_free_plan_macos_cap: 5
+    hosted_global_cap: 20
+    max_borrowed_spares_for_macos: 1
+    public_pr_allow_local_worker: 0
+    fork_pr_allow_local_worker: 0
+    release_variants_order: debug release
+    release_variants_sequential: 1
+    link_jobs_max: 1
+    link_threads_max: 1
+    build_mode: file
+
+slot pr_mac_1:
+    kind: pr
+    eligible_workers: hosted_macos_15
+    protected_only: 0
+    max_concurrent: 1
+    timeout_seconds: 600
+
+slot pr_mac_2:
+    kind: pr
+    eligible_workers: hosted_macos_15
+    protected_only: 0
+    max_concurrent: 1
+    timeout_seconds: 600
+
+slot main_mac_1:
+    kind: main
+    eligible_workers: hosted_macos_15 local_mac_protected
+    protected_only: 1
+    max_concurrent: 1
+    timeout_seconds: 600
+
+slot release_mac_1:
+    kind: release
+    eligible_workers: hosted_macos_15 local_mac_protected
+    protected_only: 1
+    sequential_variants: 1
+    max_concurrent: 1
+    timeout_seconds: 21600
+
+slot shared_spare_1:
+    kind: spare
+    eligible_workers: hosted_macos_15
+    borrow_limit_macos: 1
+    protected_only: 0
+
+slot shared_spare_2:
+    kind: spare
+    eligible_workers: hosted_macos_15
+    borrow_limit_macos: 1
+    protected_only: 0
+
+# Separate measured capacity profiles. Local Macs enforce measured whole-tree
+# limits and reduce compile workers first under RAM pressure while keeping one
+# linker active.
+worker_profile hosted_macos_15:
+    runner_label: macos-15
+    cores_nominal: 3
+    ram_gib_nominal: 7
+    ssd_gib_nominal: 14
+    compile_jobs_default: 2
+    compile_jobs_pressure: 1
+    link_jobs: 1
+    link_threads: 1
+    min_temp_free_mib: 2048
+    tree_rss_cap_kib: 5242880
+    capabilities: darwin_sdk_loader
+
+worker_profile local_mac_protected:
+    runner_label: local-mac-arm64
+    cores_nominal: 18
+    ram_gib_nominal: 48
+    ssd_gib_nominal: 64
+    compile_jobs_default: 2
+    compile_jobs_pressure: 1
+    link_jobs: 1
+    link_threads: 1
+    min_temp_free_mib: 8192
+    tree_rss_cap_kib: 18874368
+    capabilities: darwin_sdk_loader metal_hardware physical_display apple_codesign
+
+# Four logical cache sets with digest-bound member keys and atomic generation
+# pointers. PR jobs have read access to compatible sets and attempt-scoped
+# writes only.
+cache_set main_1:
+    lane: main
+    members: toolchain_runtime debug_objects release_objects test_inventory
+    key_fields: target profile effective_toolchain deployment_min dependencies source_inputs
+    pr_access: read_only
+
+cache_set main_2:
+    lane: main
+    members: toolchain_runtime debug_objects release_objects test_inventory
+    key_fields: target profile effective_toolchain deployment_min dependencies source_inputs
+    pr_access: read_only
+
+cache_set release_1:
+    lane: release
+    members: toolchain_runtime debug_objects release_objects test_inventory
+    key_fields: target profile effective_toolchain deployment_min dependencies source_inputs
+    pr_access: read_only
+
+cache_set release_2:
+    lane: release
+    members: toolchain_runtime debug_objects release_objects test_inventory
+    key_fields: target profile effective_toolchain deployment_min dependencies source_inputs
+    pr_access: read_only
+
+# Explicit Darwin PR ownership rules. Portable PRs matching none of these
+# prefixes select 0 Mac jobs (Linux lint and portable compile/test run once on
+# Linux). Capability-gated rules route only to workers advertising that
+# capability.
+ownership darwin_ci_contract:
+    paths: config/ci/macos_arm64_ci.sdn scripts/ci/macos-arm64-ci.shs .github/workflows/macos-arm64-ci.yml .github/workflows/macos-arm64-p4-ci.yml .github/workflows/macos-phase23-evidence.yml scripts/setup/install-phase23-llvm23.shs
+    check: darwin_ci_selftest
+    required_capability: darwin_sdk_loader
+    worker_scope: hosted_macos_15
+
+ownership darwin_linker_runtime:
+    paths: src/compiler/70.backend/linker/macho src/runtime/platform/macos src/runtime/darwin src/lib/nogc_sync_mut/platform/macos scripts/bootstrap/macos scripts/release/build-macos-spm-pkg.shs
+    check: darwin_sdk_loader_smoke
+    required_capability: darwin_sdk_loader
+    worker_scope: hosted_macos_15
+
+ownership darwin_codesign_policy:
+    paths: config/security/macos_gui_es_collector_policy.env config/security/macos_gui_es_collector.entitlements.xml tools/native/macos/ scripts/check/build-macos-es-history-collector.shs
+    check: darwin_codesign_policy_check
+    required_capability: apple_codesign
+    worker_scope: local_mac_protected
+
+ownership darwin_metal_appkit:
+    paths: src/lib/nogc_sync_mut/gpu/metal src/lib/nogc_sync_mut/winit/ src/os/compositor/ scripts/check/check-macos-gui-live-window-evidence.shs scripts/check/check-wm-retained-web2d-perf-evidence.shs
+    check: darwin_metal_display_diag
+    required_capability: metal_hardware
+    worker_scope: local_mac_protected
+
+signing:
+    sci_kms_operation: sci-sign-v1
+    require_available_signer_for_promote: 1
+    unavailable_disposition: waiting_signer
+    apple_developer_id_separate_creds: 1
+    notarization_in_packaging_workflow: 1
+
+simply:
+    receipt_schema: simple.ci.simply_receipt.v1
+    required_fields: tag sha artifact_digest version test_count smoke_count duration_s target variant signature_status receipt_id
+    idempotent_by_tag_sha_variant: 1
