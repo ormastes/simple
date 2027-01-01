@@ -1,0 +1,63 @@
+# @cover src/lib/gc_async_mut/web/browser_session.spl
+# @cover src/lib/gc_async_mut/web/browser_session_runtime.spl
+# Prevention for web_host_reparse_drops_comments_2026-12-31.
+# Verifies comment-only innerHTML, comments alongside elements, createComment +
+# appendChild, clearing via textContent, and editing a text node next to a comment.
+
+use std.spec.*
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+
+describe "Web page comment preservation across scripts (prevention)":
+    it "preserves comment-only innerHTML and clears it when replaced by textContent":
+        var session = BrowserSession.new()
+        val html = "<html><body><div id='c'></div></body></html>"
+        match session.open_html("https://example.test/comment-prev-1.html", html):
+            Ok(_): pass_do_nothing
+            Err(err): fail("open failed: {err}")
+        match session.eval_script("document.getElementById('c').innerHTML = '<!--only-->';"):
+            Ok(_): pass_do_nothing
+            Err(err): fail("script 1 failed: {err}")
+        match session.eval_script("document.getElementById('c').innerHTML + '|' + document.getElementById('c').textContent"):
+            Ok(JsValue.String(s)): expect(s).to_equal("<!--only-->|")
+            Ok(other): fail("expected string, got {other}")
+            Err(err): fail("script 2 failed: {err}")
+        match session.eval_script("document.getElementById('c').textContent = 'plain';"):
+            Ok(_): pass_do_nothing
+            Err(err): fail("script 3 failed: {err}")
+        match session.eval_script("document.getElementById('c').innerHTML"):
+            Ok(JsValue.String(s)): expect(s).to_equal("plain")
+            Ok(other): fail("expected string, got {other}")
+            Err(err): fail("script 4 failed: {err}")
+
+    it "preserves comments alongside element children and across text-node edits":
+        var session = BrowserSession.new()
+        val html = "<html><body><div id='c'></div></body></html>"
+        match session.open_html("https://example.test/comment-prev-2.html", html):
+            Ok(_): pass_do_nothing
+            Err(err): fail("open failed: {err}")
+        match session.eval_script("document.getElementById('c').innerHTML = 'a<!--mid--><span>b</span>c';"):
+            Ok(_): pass_do_nothing
+            Err(err): fail("script 1 failed: {err}")
+        match session.eval_script("document.getElementById('c').firstChild.nodeValue = 'A';"):
+            Ok(_): pass_do_nothing
+            Err(err): fail("script 2 failed: {err}")
+        match session.eval_script("var el = document.getElementById('c'); el.innerHTML + '|' + el.children.length + '|' + el.textContent"):
+            Ok(JsValue.String(s)): expect(s).to_equal("A<!--mid--><span>b</span>c|1|Abc")
+            Ok(other): fail("expected string, got {other}")
+            Err(err): fail("script 3 failed: {err}")
+
+    it "preserves comments appended via createComment and insertAdjacentHTML":
+        var session = BrowserSession.new()
+        val html = "<html><body><div id='c'>x</div></body></html>"
+        match session.open_html("https://example.test/comment-prev-3.html", html):
+            Ok(_): pass_do_nothing
+            Err(err): fail("open failed: {err}")
+        match session.eval_script("var el = document.getElementById('c'); el.appendChild(document.createComment('k')); el.insertAdjacentHTML('beforeend', '<!--j-->y');"):
+            Ok(_): pass_do_nothing
+            Err(err): fail("script 1 failed: {err}")
+        match session.eval_script("document.getElementById('c').innerHTML"):
+            Ok(JsValue.String(s)): expect(s).to_equal("x<!--k--><!--j-->y")
+            Ok(other): fail("expected string, got {other}")
+            Err(err): fail("script 2 failed: {err}")

@@ -1,0 +1,37 @@
+# @cover src/lib/nogc_sync_mut/js/engine/parser.spl
+# Prevention for js_semicolon_insertion_missed_line_ends_2026-12-31.
+# Guards edge cases around division vs regex, prefix vs postfix ++/--,
+# U+2028/U+2029 inside strings and comments, and header-brace constructs
+# (class/function/switch/catch) spanning a line break before `{`.
+
+use std.spec.{describe, it, expect}
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.nogc_sync_mut.js.engine.runtime.{JsRuntime}
+
+fn run_js(source: text) -> text:
+    var rt = JsRuntime.new_browser(JsLogger.new("js-asi-prev", LogLevel.Error))
+    match rt.eval(source):
+        Ok(JsValue.String(s)): s
+        Ok(other): "not a string: {other}"
+        Err(e): "Error: {e}"
+
+describe "JS ASI line-end edge cases and non-regression (prevention)":
+    it "distinguishes regex line ends from division continuing onto the next line":
+        val src = "(function()\{\nlet r = /xy/i\nlet n = 10 /\n2\nreturn [r.test('XY'), n].join()\n\})()"
+        expect(run_js(src)).to_equal("true,5")
+
+    it "handles from on the next line and keyword-named methods without misclassifying loop headers":
+        val src = "(function()\{\nlet from = 1\nlet x = 2\nfrom = 9\nlet o = \{ if: function(v) \{ return v + 1 \}, for: function(v) \{ return v * 2 \}, new: 4 \}\nlet p = o.if(3)\nlet q = o.for(5)\nlet r = o.new\nreturn [x, from, p, q, r].join()\n\})()"
+        expect(run_js(src)).to_equal("2,9,4,10,4")
+
+    it "distinguishes postfix i++ at line end from prefix ++ on its own line":
+        val src = "(function()\{\nlet i = 1, j = 2, k = 10\ni++\nj\ni\n--\nk\nreturn [i, j, k].join()\n\})()"
+        expect(run_js(src)).to_equal("2,2,9")
+
+    it "treats U+2028/U+2029 as line terminators in code and comments while preserving them in strings":
+        val src = "(function()\{\n// comment\u{2028}let s = 'a\u{2028}b'\u{2029}function g() \{ return\u{2028}5 \}\nreturn [s.charCodeAt(1), String(g())].join()\n\})()"
+        expect(run_js(src)).to_equal("8232,undefined")
+
+    it "keeps multi-line class, function, switch, and catch braces attached while splitting standalone blocks":
+        val src = "(function()\{\nclass A\n\{\n  m() \{ return 10 \}\n\}\nclass B extends A\n\{\n\}\nfunction f(x)\n\{\n  return x + 1\n\}\nlet res = 0\nswitch (f(1))\n\{\n  case 2: res = new B().m(); break\n\}\ntry \{\n  throw new Error('ok')\n\}\ncatch (e)\n\{\n  res = res + e.message.length\n\}\n\{ res = res + 100 \}\nreturn String(res)\n\})()"
+        expect(run_js(src)).to_equal("112")
