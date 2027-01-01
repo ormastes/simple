@@ -1,24 +1,236 @@
-# cache_gateway admin entry.
+# cache_gateway admin & publish entry.
 #
-#   cache_gateway audit    — print the resolved §15.4 authority matrix
-#   cache_gateway metrics  — print the metrics/quota report schema
+#   cache_gateway audit
+#   cache_gateway metrics
+#   cache_gateway publish-main   --provenance F --action D --manifest D [--toolchain D] [--external-params S] [--approved-workflow W]
+#   cache_gateway publish-branch --action D --manifest D
+#   cache_gateway set-status     --root DIR [--release-line L] [--tag T]
+#   cache_gateway set-publish    --root DIR --set main|release --gen ID --members FILE [--release-line L] [--tag T] [--commit SHA] [--now EPOCH]
+#   cache_gateway set-promote    --root DIR --set main|release --gen ID [--release-line L] [--tag T] [--required-triple T ...] [--now EPOCH]
+#   cache_gateway set-rollback   --root DIR --set main|release [--release-line L] [--tag T] [--now EPOCH]
+#   cache_gateway set-gc         --root DIR [--now EPOCH]
 #
-# `audit` is the artifact CI publishes to prove the read-only-on-main property
-# holds in the DEPLOYED code rather than in the design document. It derives the
-# matrix by calling the real policy functions; it does not restate them.
+# `audit` derives the §15.4 authority matrix by calling the real
+# `compiler.driver.cache.remote.namespace_policy` policy functions and fails
+# closed (exit 1) if any security invariant is violated.
 
+use compiler.driver.cache.remote.namespace_policy.{
+    NS_MAIN, NS_BRANCH,
+    TRUST_WORKSPACE_LOCAL, TRUST_MACHINE_LOCAL,
+    TRUST_TRUSTED_BRANCH_CI, TRUST_TRUSTED_MAIN_CI, TRUST_RELEASE_PINNED,
+    ROLE_DIRTY_DEVELOPER, ROLE_CLEAN_DEVELOPER, ROLE_UNTRUSTED_PR,
+    ROLE_TRUSTED_BRANCH_CI, ROLE_TRUSTED_MAIN_CI, ROLE_RELEASE_CI,
+    cache_trust_may_hold_main,
+    policy_requires_pin,
+    namespace_policy_developer_default,
+    namespace_policy_for_attestation,
+    namespace_policy_may_read,
+    namespace_policy_may_write,
+    namespace_policy_can_ever_write_main
+}
+use compiler.driver.cache.promotion.promotion_gate.{promotion_attestation_full}
+use compiler.driver.cache.promotion.git_ancestry.{GitAncestryOracle, MainSnapshot}
+use app.cache_gateway.request.{RequestParse, parse_promotion_request}
+use app.cache_gateway.validate.{
+    GatewayVerdict, validate_promotion, gateway_verdict_line, gateway_exit_code
+}
 use app.cache_gateway.quota.{gateway_quota_default, gateway_quota_report}
 use app.cache_gateway.metrics.{gateway_metrics_new, gateway_metrics_report}
-use app.cache_gateway.publish.{load_git_provenance_facts, publish_branch_via_gateway, env_or}
+use app.cache_gateway.publish.{
+    load_git_provenance_facts, publish_main_with_signing_key,
+    publish_branch_via_gateway, env_or
+}
+use app.cache_gateway.sets.{
+    CacheSetMember, CacheSetGeneration,
+    set_stage_generation, set_promote_generation, set_rollback,
+    set_gc, set_status_report
+}
 use std.cli.cli_util.{get_cli_args}
+use std.io_runtime.{file_exists, file_read_nullable, dir_create_all, process_run_bounded, time_now_unix_micros}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 
 fn yes_no(b: bool) -> text:
     if b:
         return "WRITE"
     "read-only"
 
+fn read_yes_no(b: bool) -> text:
+    if b:
+        return "READ"
+    "deny"
+
+fn flag_value(argv: [text], name: text) -> text:
+    var i: i64 = 0
+    while i + 1 < argv.len():
+        if argv[i] == name:
+            return argv[i + 1]
+        i = i + 1
+    ""
+
+fn flag_values(argv: [text], name: text) -> [text]:
+    var out: [text] = []
+    var i: i64 = 0
+    while i + 1 < argv.len():
+        if argv[i] == name:
+            out.push(argv[i + 1])
+        i = i + 1
+    out
+
+fn has_flag(argv: [text], name: text) -> bool:
+    for arg in argv:
+        if arg == name:
+            return true
+    false
+
+struct _PreFetchedGitOracle:
+    repo_dir: text
+    snapshot: MainSnapshot
+
+impl GitAncestryOracle for _PreFetchedGitOracle:
+    fn fetch_main_snapshot() -> MainSnapshot:
+        self.snapshot
+
+    fn is_ancestor(commit: text, snapshot: MainSnapshot) -> bool:
+        if not snapshot.fetch_authenticated or snapshot.tip_commit == "":
+            return false
+        val (_, _, exit_code) = process_run_bounded(
+            "git", ["-C", self.repo_dir, "merge-base", "--is-ancestor", commit, snapshot.tip_commit],
+            30000, 4096)
+        exit_code == 0
+
+fn _base_name(path: text) -> text:
+    var last: i64 = -1
+    var i: i64 = 0
+    val n = path.byte_len()
+    while i < n:
+        val b = path.byte_at(i) as i64
+        if b == 47 or b == 92:
+            last = i
+        i = i + 1
+    if last < 0:
+        return path
+    path.substring(last + 1, n)
+
+fn run_promote_request(argv: [text], request_path: text) -> i64:
+    if request_path == "" or not file_exists(request_path):
+        print(gateway_verdict_line(GatewayVerdict.Errored("request file not found: " + request_path), 0))
+        return 2
+    val target_set = flag_value(argv, "--set")
+    if target_set != "" and target_set != "main" and target_set != "release":
+        print(gateway_verdict_line(GatewayVerdict.Errored("invalid --set value: " + target_set), 0))
+        return 2
+    val repo_dir = flag_value(argv, "--repo")
+    val resolved_repo = if repo_dir != "": repo_dir else: "."
+    val main_tip = flag_value(argv, "--main-tip")
+    val fetched_at = flag_value(argv, "--fetched-at-micros").to_i64()
+    val fetch_auth = has_flag(argv, "--fetch-authenticated")
+    val repo_id = flag_value(argv, "--repository-id")
+    val remote_url = flag_value(argv, "--remote-url")
+    val out_dir = flag_value(argv, "--out")
+    val ref_name = if target_set == "release": flag_value(argv, "--ref") else: "refs/remotes/origin/main"
+    val resolved_ref = if ref_name != "": ref_name else: "refs/remotes/origin/main"
+
+    match file_read_nullable(request_path):
+        case None:
+            print(gateway_verdict_line(GatewayVerdict.Errored("could not read request file"), 0))
+            return 2
+        case Some(source):
+            match parse_promotion_request(source):
+                case RequestParse.Invalid(err):
+                    print(gateway_verdict_line(GatewayVerdict.Errored(err), 0))
+                    return 2
+                case RequestParse.Parsed(req):
+                    val snap = MainSnapshot(
+                        remote_url: remote_url,
+                        repository_id: repo_id,
+                        ref_name: resolved_ref,
+                        tip_commit: main_tip,
+                        fetched_at_unix_micros: fetched_at,
+                        fetch_authenticated: fetch_auth
+                    )
+                    val oracle = _PreFetchedGitOracle(repo_dir: resolved_repo, snapshot: snap)
+                    val now_micros = time_now_unix_micros()
+                    val verdict = validate_promotion(req, oracle, now_micros)
+                    match verdict:
+                        case GatewayVerdict.Approved:
+                            if out_dir != "":
+                                dir_create_all(out_dir)
+                                if not file_atomic_write(out_dir + "/" + _base_name(request_path), source):
+                                    print(gateway_verdict_line(GatewayVerdict.Errored("failed to write approved receipt"), 0))
+                                    return 2
+                        case _:
+                            val _ = 0
+                    print(gateway_verdict_line(verdict, 1))
+                    gateway_exit_code(verdict)
+
+fn resolve_now_epoch(argv: [text]) -> i64:
+    val flag = flag_value(argv, "--now")
+    if flag != "":
+        return flag.to_i64()
+    env_or(name: "CACHE_NOW_EPOCH", fallback: "0").to_i64()
+
 fn run_audit() -> i64:
-    print("FAIL — compiler.driver.cache.remote.namespace_policy is not available")
+    val dev_dirty = namespace_policy_for_attestation(
+        ROLE_DIRTY_DEVELOPER, "dev-dirty", "", "", false, true, false
+    )
+    val dev_clean = namespace_policy_developer_default("dev-clean")
+    val untrusted_pr = namespace_policy_for_attestation(
+        ROLE_UNTRUSTED_PR, "fork-pr", "b-1", "wf-1", false, false, true
+    )
+    val branch_off = namespace_policy_for_attestation(
+        ROLE_TRUSTED_BRANCH_CI, "branch-ci-off", "b-branch", "wf-branch", true, false, false
+    )
+    val branch_on = namespace_policy_for_attestation(
+        ROLE_TRUSTED_BRANCH_CI, "branch-ci", "b-branch", "wf-branch", true, false, true
+    )
+    val main_ci = namespace_policy_for_attestation(
+        ROLE_TRUSTED_MAIN_CI, "main-ci", "b-main", "wf-main", true, false, false
+    )
+    val release_ci = namespace_policy_for_attestation(
+        ROLE_RELEASE_CI, "release-pinned", "b-release", "wf-release", true, false, false
+    )
+
+    print("cache_gateway authority matrix (§15.4, resolved from namespace_policy):")
+    print("  developer (dirty_developer_worktree): read_main=" + read_yes_no(namespace_policy_may_read(dev_dirty, NS_MAIN)) + " branch=" + yes_no(namespace_policy_may_write(dev_dirty, NS_BRANCH)) + " main=" + yes_no(namespace_policy_may_write(dev_dirty, NS_MAIN)))
+    print("  developer (clean_developer_branch):   read_main=" + read_yes_no(namespace_policy_may_read(dev_clean, NS_MAIN)) + " branch=" + yes_no(namespace_policy_may_write(dev_clean, NS_BRANCH)) + " main=" + yes_no(namespace_policy_may_write(dev_clean, NS_MAIN)))
+    print("  untrusted_pull_request:               read_main=" + read_yes_no(namespace_policy_may_read(untrusted_pr, NS_MAIN)) + " branch=" + yes_no(namespace_policy_may_write(untrusted_pr, NS_BRANCH)) + " main=" + yes_no(namespace_policy_may_write(untrusted_pr, NS_MAIN)))
+    print("  trusted_branch_ci (disabled):         read_main=" + read_yes_no(namespace_policy_may_read(branch_off, NS_MAIN)) + " branch=" + yes_no(namespace_policy_may_write(branch_off, NS_BRANCH)) + " main=" + yes_no(namespace_policy_may_write(branch_off, NS_MAIN)))
+    print("  trusted_branch_ci (enabled):          read_main=" + read_yes_no(namespace_policy_may_read(branch_on, NS_MAIN)) + " branch=" + yes_no(namespace_policy_may_write(branch_on, NS_BRANCH)) + " main=" + yes_no(namespace_policy_may_write(branch_on, NS_MAIN)))
+    print("  trusted_main_ci:                      read_main=" + read_yes_no(namespace_policy_may_read(main_ci, NS_MAIN)) + " branch=" + yes_no(namespace_policy_may_write(main_ci, NS_BRANCH)) + " main=" + yes_no(namespace_policy_may_write(main_ci, NS_MAIN)))
+    print("  release_pinned (release_ci):          read_main=" + read_yes_no(namespace_policy_may_read(release_ci, NS_MAIN)) + " branch=" + yes_no(namespace_policy_may_write(release_ci, NS_BRANCH)) + " main=" + yes_no(namespace_policy_may_write(release_ci, NS_MAIN)) + " pin_required=" + policy_requires_pin(release_ci.role).to_text())
+
+    var ok = true
+    if namespace_policy_can_ever_write_main(dev_dirty) or namespace_policy_may_write(dev_dirty, NS_MAIN):
+        print("FAIL — dirty developer can write main")
+        ok = false
+    if namespace_policy_can_ever_write_main(dev_clean) or namespace_policy_may_write(dev_clean, NS_MAIN):
+        print("FAIL — clean developer can write main")
+        ok = false
+    if namespace_policy_can_ever_write_main(untrusted_pr) or namespace_policy_may_write(untrusted_pr, NS_MAIN) or namespace_policy_may_write(untrusted_pr, NS_BRANCH):
+        print("FAIL — untrusted PR gained remote write authority")
+        ok = false
+    if namespace_policy_may_write(branch_off, NS_BRANCH):
+        print("FAIL — disabled trusted_branch_ci can write branch")
+        ok = false
+    if not namespace_policy_may_write(branch_on, NS_BRANCH) or namespace_policy_can_ever_write_main(branch_on):
+        print("FAIL — trusted_branch_ci invariant violated")
+        ok = false
+    if not namespace_policy_may_write(main_ci, NS_MAIN) or namespace_policy_may_write(main_ci, NS_BRANCH):
+        print("FAIL — trusted_main_ci invariant violated")
+        ok = false
+    if not namespace_policy_may_write(release_ci, NS_MAIN) or not policy_requires_pin(release_ci.role):
+        print("FAIL — release_pinned invariant violated")
+        ok = false
+    if cache_trust_may_hold_main(TRUST_WORKSPACE_LOCAL) or cache_trust_may_hold_main(TRUST_MACHINE_LOCAL) or cache_trust_may_hold_main(TRUST_TRUSTED_BRANCH_CI):
+        print("FAIL — non-main trust tier allowed to hold main")
+        ok = false
+    if not cache_trust_may_hold_main(TRUST_TRUSTED_MAIN_CI) or not cache_trust_may_hold_main(TRUST_RELEASE_PINNED):
+        print("FAIL — main/release trust tier denied main")
+        ok = false
+
+    if ok:
+        print("PASS — all §15.4 namespace authority invariants hold")
+        return 0
     1
 
 fn run_metrics() -> i64:
@@ -35,35 +247,53 @@ fn run_metrics() -> i64:
         print(line)
     0
 
-fn flag_value(argv: [text], name: text) -> text:
-    var i: i64 = 0
-    while i + 1 < argv.len():
-        if argv[i] == name:
-            return argv[i + 1]
-        i = i + 1
-    ""
-
 # Mode A publish. Builds the receipt from the provenance the CI job collected,
-# signs it, runs C2's gate, and writes through the gateway — which re-derives
-# the namespace from the credential, so this command cannot address main by
-# itself either.
+# signs it, runs C2's real promotion gate, and writes through the gateway —
+# which re-derives the namespace from the credential, so this command cannot
+# address main by itself either.
 fn run_publish_main(argv: [text]) -> i64:
     val prov_path = flag_value(argv, "--provenance")
     val action_digest = flag_value(argv, "--action")
     val manifest_digest = flag_value(argv, "--manifest")
     if prov_path == "" or action_digest == "" or manifest_digest == "":
-        print("usage: cache_gateway publish-main --provenance F --action D --manifest D")
+        print("usage: cache_gateway publish-main --provenance F --action D --manifest D [--toolchain D] [--external-params S] [--approved-workflow W]")
         return 2
-    val facts = load_git_provenance_facts(prov_path)
-    if not facts:
-        print("FAIL — could not read provenance from " + prov_path)
-        return 1
-    val signing_key = env_or(name: "PROMOTION_SIGNING_KEY", fallback: "")
-    if signing_key == "":
-        print("FAIL — PROMOTION_SIGNING_KEY is not set; refusing to publish unsigned")
-        return 1
-    print("FAIL — compiler.driver.cache.promotion.promotion_receipt signing helpers unavailable")
-    1
+    val facts_opt = load_git_provenance_facts(prov_path)
+    match facts_opt:
+        case None:
+            print("FAIL — could not read provenance from " + prov_path)
+            return 1
+        case Some(facts):
+            val signing_key = env_or(name: "PROMOTION_SIGNING_KEY", fallback: "")
+            if signing_key == "":
+                print("FAIL — PROMOTION_SIGNING_KEY is not set; refusing to publish unsigned")
+                return 1
+            var toolchain_digest = flag_value(argv, "--toolchain")
+            if toolchain_digest == "":
+                toolchain_digest = env_or(name: "CACHE_TOOLCHAIN_DIGEST", fallback: facts.workflow_digest)
+            var ext_params = flag_value(argv, "--external-params")
+            if ext_params == "":
+                ext_params = env_or(name: "CACHE_EXTERNAL_PARAMS", fallback: "hermetic-mode-a")
+            var approved_wf = flag_value(argv, "--approved-workflow")
+            if approved_wf == "":
+                approved_wf = env_or(name: "CACHE_APPROVED_WORKFLOW_DIGEST", fallback: "")
+            if approved_wf == "":
+                print("FAIL — CACHE_APPROVED_WORKFLOW_DIGEST (or --approved-workflow) is not set; refusing self-approved workflow")
+                return 1
+            val out = publish_main_with_signing_key(
+                facts,
+                action_digest,
+                manifest_digest,
+                toolchain_digest,
+                ext_params,
+                signing_key,
+                approved_wf,
+                promotion_attestation_full()
+            )
+            print(out.reason)
+            if out.ok:
+                return 0
+            1
 
 fn run_publish_branch(argv: [text]) -> i64:
     val action_digest = flag_value(argv, "--action")
@@ -71,12 +301,138 @@ fn run_publish_branch(argv: [text]) -> i64:
     if action_digest == "" or manifest_digest == "":
         print("usage: cache_gateway publish-branch --action D --manifest D")
         return 2
-    # The wall clock comes from the caller (`date +%s` in the CI script), so the
-    # command stays deterministic and testable.
-    val now_raw = env_or(name: "CACHE_NOW_EPOCH", fallback: "0")
-    val out = publish_branch_via_gateway(action_digest, manifest_digest, now_raw.to_i64())
+    val now = resolve_now_epoch(argv)
+    val out = publish_branch_via_gateway(action_digest, manifest_digest, now)
     print(out.reason)
     if out.ok:
+        return 0
+    1
+
+# Parses space-separated member lines (fail-closed on malformed rows):
+#   <namespace> <triple> <profile> <abi> <toolchain_digest> <input_digest> <size_bytes> <sha256>
+struct _ParsedMembersResult:
+    ok: bool
+    reason: text
+    members: [CacheSetMember]
+
+fn _parse_members_file(path: text) -> _ParsedMembersResult:
+    var members: [CacheSetMember] = []
+    if not file_exists(path):
+        return _ParsedMembersResult(ok: false, reason: "members file not found: " + path, members: members)
+    match file_read_nullable(path):
+        case None:
+            return _ParsedMembersResult(ok: false, reason: "members file unreadable: " + path, members: members)
+        case Some(body):
+            for raw in body.split("\n"):
+                val line = raw.trim()
+                if line == "" or line.starts_with("#"):
+                    continue
+                var cols: [text] = []
+                for tok in line.split(" "):
+                    val t = tok.trim()
+                    if t != "":
+                        cols.push(t)
+                if cols.len() < 8:
+                    return _ParsedMembersResult(ok: false, reason: "malformed member line (expected 8 columns): " + line, members: [])
+                members.push(CacheSetMember(
+                    namespace: cols[0],
+                    triple: cols[1],
+                    profile: cols[2],
+                    abi: cols[3],
+                    toolchain_digest: cols[4],
+                    input_digest: cols[5],
+                    size_bytes: cols[6].to_i64(),
+                    sha256: cols[7]
+                ))
+    _ParsedMembersResult(ok: true, reason: "ok", members: members)
+
+fn run_set_status(argv: [text]) -> i64:
+    val root = flag_value(argv, "--root")
+    if root == "":
+        print("usage: cache_gateway set-status --root DIR [--release-line L] [--tag T] [--now EPOCH]")
+        return 2
+    val release_line = flag_value(argv, "--release-line")
+    val tag = flag_value(argv, "--tag")
+    val now = resolve_now_epoch(argv)
+    for line in set_status_report(root, release_line, tag, now):
+        print(line)
+    0
+
+fn run_set_publish(argv: [text]) -> i64:
+    val root = flag_value(argv, "--root")
+    val kind = flag_value(argv, "--set")
+    val gen_id = flag_value(argv, "--gen")
+    val members_file = flag_value(argv, "--members")
+    if root == "" or kind == "" or gen_id == "" or members_file == "":
+        print("usage: cache_gateway set-publish --root DIR --set main|release --gen ID --members FILE [--release-line L] [--tag T] [--commit SHA] [--now EPOCH]")
+        return 2
+    val parsed = _parse_members_file(members_file)
+    if not parsed.ok:
+        print("FAIL — " + parsed.reason)
+        return 1
+    val gen = CacheSetGeneration(
+        gen_id: gen_id,
+        kind: kind,
+        release_line: flag_value(argv, "--release-line"),
+        tag: flag_value(argv, "--tag"),
+        source_commit: flag_value(argv, "--commit"),
+        created_epoch: resolve_now_epoch(argv),
+        state: "staging",
+        members: parsed.members
+    )
+    val res = set_stage_generation(root, gen)
+    print(res.reason + ": " + res.detail)
+    if res.ok:
+        return 0
+    1
+
+fn run_set_promote(argv: [text]) -> i64:
+    val root = flag_value(argv, "--root")
+    val kind = flag_value(argv, "--set")
+    val gen_id = flag_value(argv, "--gen")
+    if root == "" or kind == "" or gen_id == "":
+        print("usage: cache_gateway set-promote --root DIR --set main|release --gen ID [--release-line L] [--tag T] [--required-triple T ...] [--now EPOCH]")
+        return 2
+    val res = set_promote_generation(
+        root,
+        kind,
+        gen_id,
+        flag_value(argv, "--release-line"),
+        flag_value(argv, "--tag"),
+        flag_values(argv, "--required-triple"),
+        resolve_now_epoch(argv)
+    )
+    print(res.reason + ": " + res.detail)
+    if res.ok:
+        return 0
+    1
+
+fn run_set_rollback(argv: [text]) -> i64:
+    val root = flag_value(argv, "--root")
+    val kind = flag_value(argv, "--set")
+    if root == "" or kind == "":
+        print("usage: cache_gateway set-rollback --root DIR --set main|release [--release-line L] [--tag T] [--now EPOCH]")
+        return 2
+    val res = set_rollback(
+        root,
+        kind,
+        flag_value(argv, "--release-line"),
+        flag_value(argv, "--tag"),
+        resolve_now_epoch(argv)
+    )
+    print(res.reason + ": " + res.detail)
+    if res.ok:
+        return 0
+    1
+
+fn run_set_gc(argv: [text]) -> i64:
+    val root = flag_value(argv, "--root")
+    if root == "":
+        print("usage: cache_gateway set-gc --root DIR [--now EPOCH]")
+        return 2
+    val res = set_gc(root, resolve_now_epoch(argv))
+    print("gc protected=" + res.protected_gens.len().to_text() + " deleted=" + res.deleted_gens.len().to_text() + " expired_leases=" + res.expired_leases_removed.to_text() + " branch_pruned=" + res.branch_pruned.to_text() + " branch_kept=" + res.branch_kept.to_text() + " errors=" + res.errors.to_text())
+    if res.ok:
         return 0
     1
 
@@ -93,5 +449,22 @@ fn main() -> i64:
         return run_publish_main(argv)
     if cmd == "publish-branch":
         return run_publish_branch(argv)
-    print("usage: cache_gateway [audit|metrics|publish-main|publish-branch]")
+    if cmd == "set-status":
+        return run_set_status(argv)
+    if cmd == "set-publish":
+        return run_set_publish(argv)
+    if cmd == "set-promote":
+        return run_set_promote(argv)
+    if cmd == "set-rollback":
+        return run_set_rollback(argv)
+    if cmd == "set-gc":
+        return run_set_gc(argv)
+    if cmd == "promote-request":
+        if argv.len() < 2:
+            print("usage: cache_gateway promote-request <request.sdn> [--set main|release] [--out DIR] [--repo DIR] --main-tip SHA --fetched-at-micros N [--fetch-authenticated] [--repository-id ID] [--remote-url URL]")
+            return 2
+        return run_promote_request(argv, argv[1])
+    if cmd.ends_with(".sdn"):
+        return run_promote_request(argv, cmd)
+    print("usage: cache_gateway [audit|metrics|publish-main|publish-branch|promote-request|set-status|set-publish|set-promote|set-rollback|set-gc]")
     2

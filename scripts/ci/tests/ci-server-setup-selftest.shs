@@ -1,0 +1,269 @@
+#!/bin/sh
+# ci-server-setup-selftest.shs — Self-test for ci.home.arpa coordinator setup,
+# Windows x64 MSVC worker setup (live preflight + Job Object smoke), and
+# GitHub CI readiness doctor (offline fixture + mock gh API modes).
+#
+# Uses scripts/lib/host.shs exclusively (zero raw host-specific constructs).
+set -eu
+export LC_ALL=C
+
+CST_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+CST_REPO=$(CDPATH= cd -- "${CST_DIR}/../../.." && pwd -P)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "${CST_REPO}/scripts/lib/host.shs"
+
+CST_SETUP_SRV="${CST_REPO}/scripts/ci/setup-ci-server.shs"
+CST_SETUP_WIN="${CST_REPO}/scripts/ci/setup-windows-msvc-worker.shs"
+CST_GH_DOC="${CST_REPO}/scripts/ci/check-gh-ci-readiness.shs"
+CST_CFG="${CST_REPO}/config/ci/ci_home_arpa.sdn"
+CST_LLVM="${LLVM_ROOT:-${SIMPLE_LLVM_WIN_ROOT_23:-/c/dev/tool/clang+llvm-23.1.1-x86_64-pc-windows-msvc}}"
+
+CST_TMP=$(mktemp -d "${TMPDIR:-/tmp}/ci-server-setup-selftest.XXXXXX")
+cleanup() {
+    rm -rf "$CST_TMP"
+}
+trap 'cleanup' EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+
+fail() {
+    printf 'FAIL: %s\n' "$1" >&2
+    exit 1
+}
+
+assert_contains() {
+    _ac_file=$1
+    _ac_needle=$2
+    _ac_label=$3
+    grep -Fq "$_ac_needle" "$_ac_file" || fail "$_ac_label (missing '$_ac_needle' in $_ac_file)"
+}
+
+assert_not_contains() {
+    _anc_file=$1
+    _anc_needle=$2
+    _anc_label=$3
+    if grep -Fq "$_anc_needle" "$_anc_file"; then
+        fail "$_anc_label (unexpectedly found '$_anc_needle' in $_anc_file)"
+    fi
+}
+
+assert_int_field() {
+    _af_file=$1
+    _af_key=$2
+    grep -Eq "^${_af_key}: [0-9]+$" "$_af_file" || fail "field $_af_key is not a single-line non-negative integer in $_af_file"
+}
+
+# 1. Config sanity checks
+[ -f "$CST_CFG" ] || fail "missing $CST_CFG"
+assert_contains "$CST_CFG" 'coordinator_host: "ci.home.arpa"' "cfg coordinator_host"
+assert_contains "$CST_CFG" 'keys_on_worker: false' "cfg keys_on_worker"
+assert_contains "$CST_CFG" 'signer_command: "sci-sign-v1"' "cfg signer_command"
+
+# 2. setup-ci-server.shs --init --check --receipt
+_srv_root="${CST_TMP}/ci-server"
+_srv_receipt="${CST_TMP}/ci-server-receipt.sdn"
+sh "$CST_SETUP_SRV" --root "$_srv_root" --init --check --receipt "$_srv_receipt" || \
+    fail "setup-ci-server --init --check failed"
+
+for _d in ledger ledger/leases cache/main_1 cache/main_2 cache/release_1 cache/release_2 cache/staging rr-state worktrees receipts logs; do
+    [ -d "${_srv_root}/${_d}" ] || fail "missing server dir ${_d}"
+done
+assert_contains "$_srv_receipt" 'schema: "simple-ci-server-setup-receipt-v1"' "srv receipt schema"
+assert_contains "$_srv_receipt" 'status: "pass"' "srv receipt status"
+assert_contains "$_srv_receipt" 'config_valid: true' "srv receipt config_valid"
+assert_contains "$_srv_receipt" 'policy_valid: true' "srv receipt policy_valid"
+assert_contains "$_srv_receipt" 'ledger_reconciled: true' "srv receipt ledger_reconciled"
+assert_int_field "$_srv_receipt" "host_ncpu"
+assert_int_field "$_srv_receipt" "host_mem_total_mib"
+
+# Standalone --check on initialized dir
+sh "$CST_SETUP_SRV" --root "$_srv_root" --check >/dev/null || \
+    fail "setup-ci-server standalone --check failed"
+
+# Negative cases for setup-ci-server.shs
+if sh "$CST_SETUP_SRV" --root "${CST_TMP}/no-such-root" --check >/dev/null 2>&1; then
+    fail "setup-ci-server --check unexpectedly passed on missing root"
+fi
+if sh "$CST_SETUP_SRV" --check >/dev/null 2>&1; then
+    fail "setup-ci-server unexpectedly passed without --root"
+fi
+if sh "$CST_SETUP_SRV" --root "$_srv_root" --render-service bogus >/dev/null 2>&1; then
+    fail "setup-ci-server unexpectedly accepted bogus --render-service"
+fi
+_bad_cfg="${CST_TMP}/bad-server.sdn"
+cat > "$_bad_cfg" <<'EOF'
+schema: simple.ci.server.v1
+coordinator:
+    coordinator_host: "evil.example.invalid"
+EOF
+if sh "$CST_SETUP_SRV" --root "$_srv_root" --config "$_bad_cfg" --render-service systemd --receipt "${CST_TMP}/bad-srv.sdn" >/dev/null 2>&1; then
+    fail "setup-ci-server render-only unexpectedly passed with invalid config"
+fi
+[ ! -f "${CST_TMP}/bad-srv.sdn" ] || fail "invalid config wrote a passing receipt"
+
+# 3. --render-service systemd and windows-task (including space-safe quoting)
+_space_root="${CST_TMP}/ci server root"
+_systemd_out="${CST_TMP}/simple-ci.service"
+sh "$CST_SETUP_SRV" --root "$_space_root" --render-service systemd > "$_systemd_out" || \
+    fail "render-service systemd failed"
+assert_contains "$_systemd_out" "[Unit]" "systemd [Unit]"
+assert_contains "$_systemd_out" "[Service]" "systemd [Service]"
+assert_contains "$_systemd_out" "ci.home.arpa" "systemd host"
+assert_contains "$_systemd_out" "WorkingDirectory=${CST_REPO}" "systemd unquoted WorkingDirectory"
+assert_not_contains "$_systemd_out" 'WorkingDirectory="' "systemd WorkingDirectory not quoted"
+assert_contains "$_systemd_out" "ReadWritePaths=\"${_space_root}\"" "systemd quoted path"
+assert_not_contains "$_systemd_out" "PASSWORD" "systemd no password"
+
+_wintask_out="${CST_TMP}/simple-ci-task.xml"
+sh "$CST_SETUP_SRV" --root "$_srv_root" --render-service windows-task > "$_wintask_out" || \
+    fail "render-service windows-task failed"
+assert_contains "$_wintask_out" "<Task " "windows-task <Task>"
+assert_contains "$_wintask_out" "ci.home.arpa" "windows-task host"
+assert_contains "$_wintask_out" "<Exec>" "windows-task <Exec>"
+
+# 4. check-gh-ci-readiness.shs --offline-fixture (ready + incomplete)
+_fx_ok="${CST_TMP}/fx-ok"
+mkdir -p "$_fx_ok"
+cat > "${_fx_ok}/workflows.txt" <<'EOF'
+simple-ci-controller.yml
+windows-build.yml
+rr-remote-build.yml
+platform-wide-rc.yml
+cache-main-writer.yml
+cache-branch-ci.yml
+EOF
+printf 'ci-tag-status.yml\n' > "${_fx_ok}/simply_workflows.txt"
+cat > "${_fx_ok}/secrets.txt" <<'EOF'
+CACHE_GATEWAY_URL
+CACHE_GATEWAY_TOKEN_ID
+CACHE_GATEWAY_SECRET
+CACHE_GATEWAY_ROOT
+PROMOTION_SIGNING_KEY
+SIMPLY_DISPATCH_TOKEN
+EOF
+cat > "${_fx_ok}/vars.txt" <<'EOF'
+SCHEDULED_RC_PUBLISH
+CACHE_APPROVED_WORKFLOW_DIGEST
+EOF
+cat > "${_fx_ok}/required_checks.txt" <<'EOF'
+Code Idiom & Structural Ratchet Gates
+SPipe Self Review Admission
+EOF
+
+_rd_ok="${CST_TMP}/readiness-ok.sdn"
+sh "$CST_GH_DOC" --offline-fixture "$_fx_ok" --out-sdn "$_rd_ok" || \
+    fail "check-gh-ci-readiness ready fixture failed"
+assert_contains "$_rd_ok" 'status: "ready"' "readiness ready status"
+assert_contains "$_rd_ok" 'missing_count: 0' "readiness ready missing_count"
+assert_contains "$_rd_ok" 'missing_items: []' "readiness empty missing_items list"
+
+_fx_miss="${CST_TMP}/fx-miss"
+mkdir -p "$_fx_miss"
+printf 'windows-build.yml\n' > "${_fx_miss}/workflows.txt"
+: > "${_fx_miss}/simply_workflows.txt"
+printf 'CACHE_GATEWAY_URL\n' > "${_fx_miss}/secrets.txt"
+printf 'SCHEDULED_RC_PUBLISH\n' > "${_fx_miss}/vars.txt"
+printf 'Code Idiom & Structural Ratchet Gates\n' > "${_fx_miss}/required_checks.txt"
+
+_rd_miss="${CST_TMP}/readiness-miss.sdn"
+_miss_rc=0
+sh "$CST_GH_DOC" --offline-fixture "$_fx_miss" --out-sdn "$_rd_miss" || _miss_rc=$?
+[ "$_miss_rc" -eq 1 ] || fail "check-gh-ci-readiness incomplete fixture expected exit 1, got $_miss_rc"
+assert_contains "$_rd_miss" 'status: "incomplete"' "readiness incomplete status"
+assert_contains "$_rd_miss" 'simple-ci-controller.yml: false' "readiness missing workflow"
+assert_contains "$_rd_miss" 'SIMPLY_DISPATCH_TOKEN: false' "readiness missing secret"
+assert_contains "$_rd_miss" 'SPipe Self Review Admission' "readiness missing required check"
+
+# Negative cases for check-gh-ci-readiness.shs
+if sh "$CST_GH_DOC" --offline-fixture "${CST_TMP}/missing-fixture" >/dev/null 2>&1; then
+    fail "check-gh-ci-readiness accepted missing --offline-fixture dir"
+fi
+if sh "$CST_GH_DOC" --repo "../evil" --offline-fixture "$_fx_ok" >/dev/null 2>&1; then
+    fail "check-gh-ci-readiness accepted traversal --repo"
+fi
+
+# Mock gh CLI test: verifies --paginate, .variables[].name omitting sentinel value,
+# main-scoped ruleset filtering, and exit 2 on per-ruleset API error.
+_mock_bin="${CST_TMP}/mock-bin"
+mkdir -p "$_mock_bin"
+cat > "${_mock_bin}/gh" <<'EOF'
+#!/bin/sh
+args="$*"
+case "$args" in
+    *"repos/ormastes/simple/contents/.github/workflows?ref=main"*)
+        printf 'simple-ci-controller.yml\nwindows-build.yml\nrr-remote-build.yml\nplatform-wide-rc.yml\ncache-main-writer.yml\ncache-branch-ci.yml\n'
+        ;;
+    *"repos/ormastes/simply/contents/.github/workflows?ref=main"*)
+        printf 'ci-tag-status.yml\n'
+        ;;
+    *"actions/secrets"*)
+        case "$args" in *--paginate*) ;; *) echo "missing --paginate" >&2; exit 1 ;; esac
+        printf 'CACHE_GATEWAY_URL\nCACHE_GATEWAY_TOKEN_ID\nCACHE_GATEWAY_SECRET\nCACHE_GATEWAY_ROOT\nPROMOTION_SIGNING_KEY\nSIMPLY_DISPATCH_TOKEN\n'
+        ;;
+    *"actions/variables"*)
+        case "$args" in *--paginate*) ;; *) echo "missing --paginate" >&2; exit 1 ;; esac
+        case "$args" in *".variables[].name"*) ;; *) echo "must query .variables[].name only" >&2; exit 1 ;; esac
+        printf 'SCHEDULED_RC_PUBLISH\nCACHE_APPROVED_WORKFLOW_DIGEST\n'
+        ;;
+    *"rulesets?per_page=100"*)
+        case "$args" in *--paginate*) ;; *) echo "missing --paginate on rulesets" >&2; exit 1 ;; esac
+        printf '10\n20\n'
+        ;;
+    *"rulesets/10"*)
+        if [ "${MOCK_RULESET_FAIL:-0}" = "1" ]; then
+            echo "HTTP 403 Forbidden" >&2
+            exit 1
+        fi
+        printf 'Code Idiom & Structural Ratchet Gates\n'
+        ;;
+    *"rulesets/20"*)
+        printf 'SPipe Self Review Admission\n'
+        ;;
+    *)
+        echo "unexpected mock gh call: $args" >&2
+        exit 1
+        ;;
+esac
+EOF
+chmod +x "${_mock_bin}/gh"
+
+_rd_mock="${CST_TMP}/readiness-mock.sdn"
+GH_TOKEN="SENTINEL_SECRET_DO_NOT_LEAK" PATH="${_mock_bin}:$PATH" \
+    sh "$CST_GH_DOC" --repo ormastes/simple --simply-repo ormastes/simply --out-sdn "$_rd_mock" || \
+    fail "check-gh-ci-readiness mock gh live mode failed"
+assert_contains "$_rd_mock" 'status: "ready"' "mock gh ready status"
+assert_not_contains "$_rd_mock" "SENTINEL_SECRET_DO_NOT_LEAK" "mock gh no secret leak"
+
+_err_rc=0
+MOCK_RULESET_FAIL=1 PATH="${_mock_bin}:$PATH" \
+    sh "$CST_GH_DOC" --repo ormastes/simple --simply-repo ormastes/simply --out-sdn "${CST_TMP}/readiness-err.sdn" >/dev/null 2>&1 || _err_rc=$?
+[ "$_err_rc" -eq 2 ] || fail "mock gh ruleset error expected exit 2, got $_err_rc"
+
+# 5. Live Windows x64 MSVC worker setup + Job Object smoke (runs on Windows x64 when LLVM present)
+_cur_os=$(host_os)
+_cur_arch=$(host_arch)
+if [ "$_cur_os" = "windows" ] && [ "$_cur_arch" = "x86_64" ] && [ -d "$CST_LLVM/bin" ]; then
+    _win_root="${CST_TMP}/win-worker"
+    _win_receipt="${CST_TMP}/win-worker-setup.sdn"
+    sh "$CST_SETUP_WIN" \
+        --root "$_win_root" \
+        --llvm-root "$CST_LLVM" \
+        --host-id "selftest-ci-worker" \
+        --receipt "$_win_receipt" || fail "setup-windows-msvc-worker live smoke failed"
+    for _wd in workspace cache receipts tmp; do
+        [ -d "${_win_root}/${_wd}" ] || fail "missing worker dir ${_wd}"
+    done
+    assert_contains "$_win_receipt" 'schema: "simple-ci-windows-msvc-worker-setup-v1"' "win receipt schema"
+    assert_contains "$_win_receipt" 'status: "pass"' "win receipt status"
+    assert_contains "$_win_receipt" 'preflight_status: "pass"' "win receipt preflight_status"
+    assert_contains "$_win_receipt" 'job_smoke_status: "pass"' "win receipt job_smoke_status"
+    assert_contains "$_win_receipt" 'keys_on_worker: false' "win receipt keys_on_worker"
+    assert_int_field "$_win_receipt" "host_ncpu"
+    assert_int_field "$_win_receipt" "host_mem_total_mib"
+    assert_not_contains "$_win_receipt" '\\\\' "win receipt vc_tools_dir not double-escaped"
+else
+    sh "$CST_SETUP_WIN" --help >/dev/null || fail "setup-windows-msvc-worker --help failed"
+fi
+
+printf 'PASS: ci-server-setup-selftest (config, init/check, negative cases, systemd/windows-task, gh-readiness offline+mock, windows worker live=%s/%s)\n' \
+    "$_cur_os" "$_cur_arch"
+exit 0
