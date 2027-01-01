@@ -2732,6 +2732,119 @@ impl Lowerer {
         }
     }
 
+    /// Whether a place on a variable goes through a built-in unwrap (`o!.n`,
+    /// `h.r.unwrap().n`, `list[i]!.n`): `None` when it is no such place, else
+    /// its index expressions that are neither a name nor a literal, outer first.
+    fn unwrap_place_indices<'e>(&mut self, place: &'e Expr, ctx: &FunctionContext) -> Option<Vec<&'e Expr>> {
+        let mut indices = Vec::new();
+        let mut unwraps = false;
+        let mut place = place;
+        loop {
+            match place {
+                Expr::Identifier(_) => break,
+                Expr::FieldAccess { receiver, .. } => place = receiver,
+                Expr::Index { receiver, index } => {
+                    if !matches!(index.as_ref(), Expr::Identifier(_) | Expr::Integer(_) | Expr::String(_)) {
+                        indices.push(index.as_ref());
+                    }
+                    place = receiver;
+                }
+                Expr::ForceUnwrap(inner) => {
+                    unwraps = true;
+                    place = inner;
+                }
+                Expr::MethodCall { receiver, method, args, .. } if method == "unwrap" && args.is_empty() => {
+                    // A type's own `unwrap()` is user code and makes a new value.
+                    let ty = self.infer_type(receiver, ctx).ok()?;
+                    if self.has_declared_user_method(ty, "unwrap") {
+                        return None;
+                    }
+                    unwraps = true;
+                    place = receiver;
+                }
+                _ => return None,
+            }
+        }
+        indices.reverse();
+        unwraps.then_some(indices)
+    }
+
+    /// `list[next()].unwrap().n += v`: the right side and then each computed
+    /// index go into a temporary, so that what is left is a place that can be
+    /// read and written without one. `None` for every other assignment.
+    /// Bug: seed_interpreter_loses_change_through_unwrap_of_list_entry_2026-12-26.
+    fn lower_unwrap_place_compound_assign(
+        &mut self,
+        assign: &ast::ast::AssignmentStmt,
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<Option<Vec<HirStmt>>> {
+        let computed: Vec<Expr> = match self.unwrap_place_indices(&assign.target, ctx) {
+            Some(indices) if !indices.is_empty() => indices.into_iter().cloned().collect(),
+            _ => return Ok(None),
+        };
+        let mut stmts = Vec::new();
+        let mut hoist = |this: &mut Self, value: &Expr, ctx: &mut FunctionContext| -> LowerResult<Expr> {
+            let value = this.lower_expr(value, ctx)?;
+            let (ty, name) = (value.ty, format!("$aug_place_{}", ctx.locals.len()));
+            let local_index = ctx.add_local(name.clone(), ty, Mutability::Immutable);
+            stmts.push(HirStmt::Let { local_index, ty, value: Some(value) });
+            Ok(Expr::Identifier(name))
+        };
+        let mut plain = assign.clone();
+        if !matches!(plain.value, Expr::Integer(_) | Expr::Float(_) | Expr::String(_)) {
+            plain.value = hoist(self, &assign.value, ctx)?;
+        }
+        let mut names = Vec::new();
+        for index in &computed {
+            names.push(hoist(self, index, ctx)?);
+        }
+        let mut place = &mut plain.target;
+        loop {
+            match place {
+                Expr::FieldAccess { receiver, .. } | Expr::MethodCall { receiver, .. } => place = receiver,
+                Expr::ForceUnwrap(inner) => place = inner,
+                Expr::Index { receiver, index } => {
+                    if !matches!(index.as_ref(), Expr::Identifier(_) | Expr::Integer(_) | Expr::String(_)) {
+                        **index = names.pop().expect("one name for each computed index");
+                    }
+                    place = receiver;
+                }
+                _ => break,
+            }
+        }
+        stmts.extend(self.lower_node(&Node::Assignment(plain), ctx)?);
+        Ok(Some(stmts))
+    }
+
+    /// An operand that must be present: an operand of arithmetic or an ordering
+    /// comparison, a range bound, an index. `a.pop()` (also `first`, `last`)
+    /// there stops on an empty array, as at a plain binding (decision 21); its
+    /// absent word would otherwise be read as a number.
+    /// Bug: seed_empty_accessor_reads_zero_and_index_pop_refused_2026-12-24.
+    pub(in crate::hir::lower) fn lower_present_operand(
+        &mut self,
+        operand: &Expr,
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<HirExpr> {
+        let check = match operand {
+            Expr::MethodCall { receiver, method, args, .. }
+                if args.is_empty()
+                    && matches!(method.as_str(), "pop" | "first" | "last")
+                    && is_plain_place(receiver) =>
+            {
+                self.lower_empty_accessor_check(receiver, method, ctx)?
+            }
+            _ => None,
+        };
+        let value = self.lower_expr(operand, ctx)?;
+        let Some(check) = check else { return Ok(value) };
+        let ty = value.ty;
+        Ok(HirExpr {
+            kind: HirExprKind::Block(vec![check, HirStmt::Expr(value)]),
+            ty,
+        })
+    }
+
     /// `if a.len() == 0: panic("pop on empty array")` before a binding that
     /// takes the element as a `T`.
     fn lower_empty_accessor_check(
@@ -3624,6 +3737,11 @@ impl Lowerer {
             }
 
             Node::Assignment(assign) => {
+                if compound_assign_binop(assign.op).is_some() {
+                    if let Some(stmts) = self.lower_unwrap_place_compound_assign(assign, ctx)? {
+                        return Ok(stmts);
+                    }
+                }
                 // A local named `vec` must win over the SIMD literal form:
                 // the parser reads `vec[...]` as Expr::VecLiteral without
                 // scope knowledge, so `vec[i] = x` reached MIR as a
@@ -4054,7 +4172,11 @@ impl Lowerer {
                             prelude.push(HirStmt::Let { local_index: rhs_local, ty: rhs_ty, value: Some(value) });
                             HirExpr { ty: rhs_ty, kind: HirExprKind::Local(rhs_local) }
                         };
-                        let target = if hir_place_index_has_effects(&target) {
+                        // A temporary for an unwrapped struct holds a copy, and
+                        // the write would be lost with it.
+                        let target = if hir_place_index_has_effects(&target)
+                            && self.unwrap_place_indices(&assign.target, ctx).is_none()
+                        {
                             freeze_hir_place_indices(target, ctx, &mut prelude)
                         } else {
                             target

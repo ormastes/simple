@@ -79,6 +79,12 @@ pub fn handle_compile(args: &[String]) -> i32 {
 
     // GPU source/assembly backends.
     if let Some(ref b) = backend {
+        if b == "c" {
+            // The seed has no C emitter. It used to write an SMF container to the
+            // requested C file and report success.
+            eprintln!("error: --backend=c is not available in the Rust seed; use a self-hosted compiler");
+            return 1;
+        }
         if b == "cuda" || b == "ptx" {
             return compile_file_to_ptx(&source, output);
         }

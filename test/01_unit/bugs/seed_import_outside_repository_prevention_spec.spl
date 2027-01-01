@@ -1,0 +1,33 @@
+# @cover src/compiler_rust/compiler/src/module_resolver/resolution.rs
+# @cover src/compiler_rust/compiler/src/interpreter_module/path_resolution.rs
+# @req REQ-SSPEC-UNIT
+"""
+# The imports outside a repository that must still be found
+
+A module beside the program and one in its own src folder.
+Bug: doc/08_tracking/bug/db/seed_import_binds_to_unrelated_src_without_repository_2026-12-24.sdn
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run}
+
+val SCRIPT = "d=$(mktemp -d) && mkdir -p $d/src/foo && printf 'pub fn hello() -> text:\\n    \"own src\"\\n' > $d/src/foo/bar.spl && printf 'pub fn near() -> text:\\n    \"beside\"\\n' > $d/side.spl && printf 'use foo.bar.\{hello\}\\nuse side.\{near\}\\nfn main():\\n    print hello()\\n    print near()\\n' > $d/main.spl && cd $d && SIMPLE_EXECUTION_MODE=$1 \"$0\" run main.spl; rc=$?; rm -rf \"$d\"; exit $rc"
+
+# X/foo/bar.spl, beside no src folder, and X/a/b/proj/main.spl. $2 runs in between.
+val ABOVE = "d=$(mktemp -d) && mkdir -p $d/a/b/proj/src $d/foo && eval \"$2\" && printf 'pub fn hello() -> text:\\n    \"from above\"\\n' > $d/foo/bar.spl && printf 'use foo.bar.\{hello\}\\nfn main():\\n    print hello()\\n' > $d/a/b/proj/main.spl && cd $d/a/b/proj && SIMPLE_EXECUTION_MODE=$1 \"$0\" run main.spl; rc=$?; rm -rf \"$d\"; exit $rc"
+
+describe "a program outside a repository":
+    it "finds its own modules":
+        for mode in ["interpreter", "jit"]:
+            val (out, err, code) = process_run("sh", ["-c", SCRIPT, simple_binary(), mode])
+            expect(if code == 0: out.trim() else: err).to_equal("own src\nbeside")
+
+    it "does not take a file of a folder above it":
+        for mode in ["interpreter", "jit"]:
+            val (out, err, code) = process_run("sh", ["-c", ABOVE, simple_binary(), mode, "true"])
+            expect(code == 0).to_equal(false)
+            expect(out.trim()).to_equal("")
+
+    it "takes it when both are in one repository":
+        val (out, err, code) = process_run("sh", ["-c", ABOVE, simple_binary(), "interpreter", "mkdir $d/.git"])
+        expect(if code == 0: out.trim() else: err).to_equal("from above")

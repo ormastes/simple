@@ -146,6 +146,45 @@ mod multiline_shapes {
         );
     }
 
+    /// Bug closer_after_nested_if_or_for_block_refused_2026-12-24: `)` or `,`
+    /// on the last line of a block nested in a lambda ends every open block.
+    #[test]
+    fn a_closer_on_the_last_line_of_a_nested_block_ends_the_lambda() {
+        for head in ["fn(x: i64) -> i64:", "\\x:"] {
+            for body in [
+                "        if x == 1:\n            2\n        else:\n            x",
+                "        if x == 1:\n            2\n        elif x == 2:\n            x",
+                "        for i in xs:\n            g(i)",
+                "        while x < 1:\n            g(x)",
+                "        for i in xs:\n            if i == 1:\n                g(i)",
+                "        match x:\n            case 1:\n                g(x)\n            case _:\n                g(x)",
+            ] {
+                for tail in [")", ", 7)", ", key: 7)"] {
+                    let src = format!("fn f():\n    val r = apply({head}\n{body}{tail}\n    return\nfn after():\n    return\n");
+                    let module = crate::Parser::new(&src)
+                        .parse()
+                        .unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+                    assert_eq!(module.items.len(), 2, "the next function was swallowed:\n{src}");
+                    let crate::Node::Function(f) = &module.items[0] else { panic!("{src}") };
+                    assert_eq!(f.body.statements.len(), 2, "{src}");
+                }
+            }
+        }
+        assert!(parses("fn f():\n    val r = [\\x:\n        if x:\n            1]\n    return\n"));
+    }
+
+    #[test]
+    fn a_stray_closer_in_a_block_is_still_refused() {
+        for src in [
+            "fn f(c: bool):\n    if c:\n        g(1))\n    return\n",
+            "fn f(c: bool):\n    if c:\n        g(1),\n    return\n",
+            "fn f():\n    apply(\\x:\n        if x:\n            1))\n    return\n",
+            "fn f():\n    apply(\\x:\n        if x:\n            1]\n    return\n",
+        ] {
+            assert!(!parses(src), "{src}");
+        }
+    }
+
     fn assert_ambiguous(src: &str) {
         let error = crate::Parser::new(src).parse().expect_err("ambiguous continuation parsed");
         assert!(

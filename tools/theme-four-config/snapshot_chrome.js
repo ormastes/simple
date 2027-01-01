@@ -6,7 +6,7 @@
 //   node snapshot_chrome.js --write [theme...]    write the block into the generated files WITHOUT the Simple generator
 //
 // chrome_model.js resolves the block from the rules of the package CSS; this file prints it exactly as
-// _format_desktop_chrome in src/app/cli/theme_sync.spl does. A theme without the block must have no trace of it in
+// _format_desktop_chrome in src/app/cli/theme_snapshot_compile.spl does. A theme without the block must have no trace of it in
 // its generated file. --write is a stand-in for the generator while no native build may run: it touches only the
 // import line, the `val chrome` line and the `chrome:` argument, and leaves the material, both hashes and the
 // embedded CSS alone. The generator has to produce the same bytes afterwards.
