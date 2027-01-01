@@ -1,0 +1,171 @@
+# Lists written as `[i, i + 1]` with local numbers: freed after the round, unless something keeps them.
+# Prints `wrong=<n> grew <KiB> KiB`; the KiB cover only the forms that nothing keeps.
+extern fn rt_process_rss_kib() -> i64
+struct Box:
+    items: [i64]
+    n: i64
+fn sum_of(xs: [i64]) -> i64:
+    var s = 0
+    for x in xs: s = s + x
+    s
+fn plain_loop(m: i64) -> i64:
+    var n = 0
+    for i in 0..m:
+        val xs = [i, i + 1]
+        n = n + xs[1]
+    n
+fn while_loop(m: i64) -> i64:
+    var n = 0
+    var i = 0
+    while i < m:
+        val xs = [i, i + 1, n]
+        n = n + xs[1] - xs[2] + n
+        i = i + 1
+    n
+fn exits(m: i64) -> i64:
+    var n = 0
+    for i in 0..m:
+        val xs = [i, i * 2]
+        if i % 3 == 0: continue
+        if xs[0] == m - 4: break
+        n = n + xs[1]
+    n
+fn early(m: i64) -> i64:
+    for i in 0..m:
+        val xs = [i, i * 2]
+        if xs[1] >= m: return xs[1]
+    0
+fn kept_list(m: i64) -> i64:
+    var all: [[i64]] = []
+    for i in 0..m:
+        val xs = [i, i + 1]
+        all.push(xs)
+    var n = 0
+    for xs in all: n = n + xs[1]
+    n
+fn kept_struct(m: i64) -> i64:
+    var all: [Box] = []
+    for i in 0..m:
+        val xs = [i, i + 1]
+        all.push(Box(items: xs, n: i))
+    var n = 0
+    for b in all: n = n + b.items[1]
+    n
+fn kept_prev(m: i64) -> i64:
+    var prev = [0, 0]
+    var n = 0
+    for i in 0..m:
+        val xs = [i, i + 1]
+        n = n + prev[1]
+        prev = xs
+    n + prev[1]
+fn kept_dict(m: i64) -> i64:
+    var d: Dict<i64, [i64]> = {}
+    for i in 0..m:
+        val xs = [i, i + 1]
+        d[i % 7] = xs
+    d[3][1]
+fn kept_closure(m: i64) -> i64:
+    var fs: [fn() -> i64] = []
+    for i in 0..m:
+        val xs = [i, i + 1]
+        fs.push(\: xs[1])
+    var n = 0
+    for f in fs: n = n + f()
+    n
+fn kept_tuple(m: i64) -> i64:
+    var last = ([0, 0], 0)
+    for i in 0..m:
+        val xs = [i, i + 1]
+        last = (xs, i)
+    last.0[1] + last.1
+fn given(i: i64) -> [i64]:
+    val k = i + 1
+    val xs = [k, k + 1]
+    xs
+fn returned(m: i64) -> i64:
+    var n = 0
+    for i in 0..m: n = n + given(i)[1]
+    n
+fn same(xs: [i64]) -> [i64]: xs
+fn same_or_new(xs: [i64], keep: bool) -> [i64]:
+    if keep: return xs
+    var out: [i64] = []
+    for x in xs: out.push(x + 1)
+    out
+fn kept_through_call(m: i64) -> i64:
+    var bad = 0
+    var prev = [0, 1]
+    for i in 1..m:
+        val xs = [i, i + 1]
+        val ys = same(xs)
+        val zs = same_or_new(xs, i % 2 == 0)
+        val other = [i * 7, i * 7]
+        if ys[0] != i or ys[1] != i + 1: bad = bad + 1
+        if zs[0] != i + i % 2 or other[1] != i * 7: bad = bad + 1
+        if prev[1] != i: bad = bad + 1
+        prev = same(xs)
+    bad
+fn nested(m: i64) -> i64:
+    var n = 0
+    for i in 0..m:
+        val xs = [i, i + 1]
+        for j in 0..3:
+            val ys = [j, i, xs[0]]
+            n = n + ys[2] + ys[0]
+    n
+fn called(m: i64) -> i64:
+    var n = 0
+    for i in 0..m:
+        val xs = [i, i + 1]
+        n = n + sum_of(xs)
+    n
+fn big_numbers(m: i64) -> i64:
+    var bad = 0
+    var big = 4611686018427387904
+    for i in 0..m:
+        val xs = [big, big + i]
+        if xs[1] - xs[0] != i: bad = bad + 1
+    bad
+fn floats(m: i64) -> i64:
+    var bad = 0
+    var f = 0.5
+    for i in 0..m:
+        val xs = [f, f + 1.0]
+        if xs[1] != f + 1.0: bad = bad + 1
+        f = f + 1.0
+    bad
+fn texts(m: i64) -> i64:
+    var bad = 0
+    for i in 0..m:
+        val t = "t{i}"
+        val xs = [t, t]
+        if xs[1] != "t{i}": bad = bad + 1
+    bad
+fn main():
+    val m = 200000
+    val tri = m * (m - 1) / 2
+    var exits_want = 0
+    for i in 0..(m - 4):
+        if i % 3 != 0: exits_want = exits_want + i * 2
+    var wrong = 0
+    val before = rt_process_rss_kib()
+    if plain_loop(m) != tri + m: wrong = wrong + 1
+    if while_loop(m) != tri + m: wrong = wrong + 1
+    if exits(m) != exits_want: wrong = wrong + 1
+    if early(m) != m: wrong = wrong + 1
+    val grew = rt_process_rss_kib() - before
+    if nested(m) != 3 * tri + 3 * m: wrong = wrong + 1
+    if called(m) != 2 * tri + m: wrong = wrong + 1
+    if big_numbers(m) != 0: wrong = wrong + 1
+    if floats(m) != 0: wrong = wrong + 1
+    if texts(m) != 0: wrong = wrong + 1
+    if kept_list(m) != tri + m: wrong = wrong + 1
+    if kept_struct(m) != tri + m: wrong = wrong + 1
+    if kept_prev(m) != tri + m: wrong = wrong + 1
+    if kept_dict(700) != 697: wrong = wrong + 1
+    if kept_closure(m) != tri + m: wrong = wrong + 1
+    if kept_tuple(m) != m + m - 1: wrong = wrong + 1
+    if kept_through_call(m) != 0: wrong = wrong + 1
+    if returned(m) != tri + 2 * m: wrong = wrong + 1
+    print "wrong={wrong} grew {grew} KiB"

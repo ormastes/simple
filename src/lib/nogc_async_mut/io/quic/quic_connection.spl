@@ -7,6 +7,7 @@ use std.io.quic.quic_packet.{
     protect_quic_long_packet, protect_quic_short_packet, unprotect_quic_packet
 }
 use std.io.quic.quic_stream.{QuicStream, StreamState, StreamEvent}
+use std.io.quic.quic_frames.{quic_wire_frame}
 use std.io.quic.quic_crypto.{
     QuicCryptoState, QuicEncryptionLevel, QuicTlsState, QuicPacketKeys,
     derive_initial_secrets, crypto_buffer_append_checked,
@@ -492,6 +493,7 @@ class QuicConnection:
         var actions: [QuicAction] = []
         var pos: i64 = 0
         while pos < data.len():
+            val start = pos
             match quic_varint_decode(data, pos):
                 case Err(_): break
                 case Ok(tr):
@@ -499,8 +501,6 @@ class QuicConnection:
                     pos = pos + tr.consumed
                     if ft == QUIC_FRAME_PADDING or ft == QUIC_FRAME_PING:
                         pass
-                    elif ft == QUIC_FRAME_ACK or ft == QUIC_FRAME_ACK + 1:
-                        break
                     elif ft == QUIC_FRAME_CONNECTION_CLOSE or ft == QUIC_FRAME_CONNECTION_CLOSE + 1:
                         self.state = QuicConnectionState.Draining
                         actions.push(QuicAction.ConnectionClosed(reason: "peer sent CONNECTION_CLOSE"))
@@ -559,7 +559,11 @@ class QuicConnection:
                             break
                         pos = new_pos
                     else:
-                        break
+                        # ponytail: ACK and flow control frames are only passed over;
+                        # quic/quic_connection.spl acts on them.
+                        pos = quic_wire_frame(data, start).next
+                        if pos < 0:
+                            break
         actions
 
     me _parse_stream_frame_adv(frame_type: i64, data: [u8], start: i64) -> ([QuicAction], i64):
@@ -603,17 +607,18 @@ class QuicConnection:
         val fresh = stream.receive_data(fdata, s_off)
         if fresh.len() > 0:
             actions.push(QuicAction.StreamData(stream_id: sid, data: fresh))
-        if has_fin and stream.receive_fin(s_off + flen) and stream.is_closed():
+        if stream.receive_fin(if has_fin: s_off + flen else: stream.final_size) and stream.is_closed():
             actions.push(QuicAction.StreamClosed(stream_id: sid))
         self.streams[sid] = stream
         (actions, pos)
 
     me _process_crypto_data(level: QuicEncryptionLevel, data: [u8], offset: i64) -> [QuicAction]:
         var actions: [QuicAction] = []
-        val buf_res = if _qconn_level_is_initial(level):
-            crypto_buffer_append_checked(self.crypto.initial_crypto_buf, data, offset)
-        else:
-            crypto_buffer_append_checked(self.crypto.handshake_crypto_buf, data, offset)
+        val have = if _qconn_level_is_initial(level): self.crypto.initial_crypto_buf else: self.crypto.handshake_crypto_buf
+        # A peer that sees no answer sends the same bytes again.
+        if offset >= 0 and offset + data.len() <= have.len():
+            return actions
+        val buf_res = crypto_buffer_append_checked(have, data, offset)
         if not buf_res.ok:
             self.cancel()
             actions.push(QuicAction.ConnectionClosed(reason: buf_res.error))

@@ -18,9 +18,9 @@ use std.common.hpack.huffman_h2.{hpack_huffman_decode}
 use std.nogc_sync_mut.http.h3.qpack_static.{QpackStaticEntry, qpack_static_table}
 use std.nogc_sync_mut.http.h3.qpack_encoder.{qpack_encode_prefixed_int}
 use std.nogc_sync_mut.http.h3.qpack_decoder.{QpackIntResult, qpack_decode_prefixed_int}
-use std.nogc_async_mut.http_server.h2_request_headers.{h2_validate_request_headers}
+use std.nogc_async_mut.http_server.h2_request_headers.{h2_request_authority_error, h2_validate_request_headers}
 use std.common.hpack.encoder.{HpackHeader}
-use std.common.net.http_core.{header_field_injects}
+use std.common.net.http_core.{content_length_from_text, header_field_injects}
 use std.common.encoding.external_text.{bytes_to_text_checked}
 
 # ============================================================================
@@ -34,6 +34,11 @@ val H3_FRAME_SETTINGS: i64 = 0x04
 val H3_FRAME_PUSH_PROMISE: i64 = 0x05
 val H3_FRAME_GOAWAY: i64 = 0x07
 val H3_FRAME_MAX_PUSH_ID: i64 = 0x0d
+
+# Control stream frames, PUSH_PROMISE of a client, and the HTTP/2 frame types
+# that HTTP/3 reserves (RFC 9114 §7.2 and §7.2.8).
+val H3_NOT_ON_REQUEST_STREAM: [i64] = [0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0d]
+val H3_CONNECTION_FIELDS: [text] = ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade"]
 
 # ============================================================================
 # HTTP/3 Settings — RFC 9114 §7.2.4.1
@@ -427,8 +432,10 @@ class H3Stream:
                     continue
                 # HTTP/2 and HTTP/3 have the same rules for the request fields
                 # (RFC 9113 §8.3.1, RFC 9114 §4.3.1).
-                if not h2_validate_request_headers(decoded.map(\h: HpackHeader(name: h.0, value: h.1))).valid:
+                val fields = decoded.map(\h: HpackHeader(name: h.0, value: h.1))
+                if not h2_validate_request_headers(fields).valid or h2_request_authority_error(fields) != "":
                     return self._reject()
+                var host = ""
                 for hdr in decoded:
                     if hdr.0 == ":method":
                         method = hdr.1
@@ -439,7 +446,11 @@ class H3Stream:
                     elif hdr.0 == ":authority":
                         authority = hdr.1
                     else:
+                        if hdr.0 == "host": host = hdr.1
                         req_headers.push(hdr)
+                # http and https need an authority, also for OPTIONS *.
+                if authority == "" and host == "":
+                    return self._reject()
                 got_headers = true
 
             elif frame.frame_type == H3_FRAME_DATA:
@@ -447,9 +458,15 @@ class H3Stream:
                     return self._reject()
                 _h3_append(body, frame.payload)
 
+            elif H3_NOT_ON_REQUEST_STREAM.contains(frame.frame_type):
+                return self._reject()
+
         # The stream must end with a frame, not inside one.
         if not got_headers or pos != self.recv_buf.len():
             return self._reject()
+        for hdr in req_headers:
+            if hdr.0 == "content-length" and content_length_from_text(hdr.1) != body.len():
+                return self._reject()
         self.recv_buf = []
 
         val req = H3Request(
@@ -466,8 +483,10 @@ class H3Stream:
     me encode_response(resp: H3Response) -> [u8]:
         """Encode an H3Response into HEADERS + DATA frames for transmission.
 
-        Returns the concatenated frame bytes to send on the QUIC stream, or no
-        bytes when a header is not a valid field or is a pseudo-header.
+        Names are sent in lowercase and connection-specific fields are left out
+        (RFC 9114 §4.2). Returns the concatenated frame bytes to send on the QUIC
+        stream, or no bytes when a header is not a valid field or is a
+        pseudo-header.
         """
         var result: [u8] = []
 
@@ -478,10 +497,12 @@ class H3Stream:
         loop:
             if i >= resp.headers.len():
                 break
-            val header = resp.headers[i]
-            if header.0.starts_with(":") or not _h3_field_is_valid(header.0, header.1):
+            val name = resp.headers[i].0.lower()
+            val value = resp.headers[i].1
+            if name.starts_with(":") or not _h3_field_is_valid(name, value):
                 return []
-            resp_headers.push(header)
+            if not H3_CONNECTION_FIELDS.contains(name):
+                resp_headers.push((name, value))
             i = i + 1
 
         # Encode HEADERS frame
@@ -568,3 +589,5 @@ fn _h3_varint_decode(data: [u8], offset: i64) -> (i64, i64)?:
             return nil
         val v = ((first & 0x3f) << 56) | (data[offset + 1] << 48) | (data[offset + 2] << 40) | (data[offset + 3] << 32) | (data[offset + 4] << 24) | (data[offset + 5] << 16) | (data[offset + 6] << 8) | data[offset + 7]
         return (v, offset + 8)
+
+export h3_encode_frame, h3_decode_frame, h3_encode_settings

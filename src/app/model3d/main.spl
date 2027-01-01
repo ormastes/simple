@@ -49,6 +49,8 @@
 #![allow(primitive_api)]
 
 use std.cli.cli_util.{get_cli_args}
+use std.common.fs.host_path.{host_path_is_absolute}
+use std.nogc_sync_mut.io_runtime.{env_get_or, process_run_bounded}
 use std.io_runtime.{file_exists, file_read, write_file}
 use std.sdn.{SdnValue, parse}
 use std.common.color.convert.{hex_to_int}
@@ -62,7 +64,7 @@ use std.nogc_sync_mut.ui.gui_renderer.{
     GUI_EVT_KEYBOARD, GUI_EVT_MOUSE_MOVED, GUI_EVT_MOUSE_BUTTON, GUI_EVT_MOUSE_WHEEL
 }
 use std.nogc_sync_mut.io.time_ops.{sleep_ms}
-use std.gpu.scene_view.scene.{Scene3, Shown3, load_scene, scene_parts, scene_camera, draw_parts, show_scene, draw_shown, pick_shown, step_view, point_text}
+use std.gpu.scene_view.scene.{Scene3, Shown3, load_scene, parse_scene, scene_parts, scene_camera, draw_parts, show_scene, draw_shown, pick_shown, step_view, point_text}
 use std.gpu.scene_view.view3d.{Vec3, Part3, Orbit3, Cut3, ViewState, bounds_of, named_orbit, part_matches, drag_view, zoom_view, view_key_action}
 
 val MIN_DIM: i64 = 8
@@ -105,8 +107,28 @@ fn inspect_report(scene: Scene3) -> [text]:
     lines.push("bounds: min={point_text(all.low)} max={point_text(all.high)}")
     lines
 
+# Only a host-configured executable can translate source documents. Pass
+# argv directly and discard partial stdout on any provider failure.
+fn model_input(path: text) -> Result<Scene3, text>:
+    if not (path.ends_with(".partdown.sdn") or path.ends_with(".part") or path.ends_with(".asm")):
+        return load_scene(path)
+    val program = env_get_or("SIMPLE_PARTDOWN", "")
+    if not host_path_is_absolute(program):
+        return Err("set SIMPLE_PARTDOWN to the absolute path of the Engineering workbench with partdown scene support")
+    if path.starts_with("-"): return Err("prefix a filename beginning with - with ./")
+    val limit = 16777216
+    val (scene_text, diagnostic, status) = process_run_bounded(program, ["partdown", "scene", path], 30000, limit)
+    if status != 0:
+        val detail = diagnostic.trim()
+        return Err("{path}: partdown scene failed ({status}): " + (if detail == "": scene_text.trim() else: detail))
+    # Capture may return a bare prefix or insert a truncation notice while
+    # reporting exit 0. Even a parseable prefix can silently lose bodies.
+    if scene_text.byte_len() >= limit:
+        return Err("{path}: partdown scene reached the {limit} byte capture limit")
+    parse_scene(path, scene_text)
+
 fn cmd_inspect(path: text) -> i64:
-    val r = load_scene(path)
+    val r = model_input(path)
     if val Err(e) = r:
         print "error: {e}"
         return 1
@@ -481,6 +503,7 @@ fn print_usage():
     print "Usage: simple model3d <subcommand> [args]"
     print ""
     print "Subcommands:"
+    print "  Scene inputs also accept .partdown.sdn, .part and .asm with SIMPLE_PARTDOWN=/absolute/path/to/workbench"
     print "  inspect <scene.sdn>              Validate scene; print node tree, counts, materials, bounds"
     print "  render <scene.sdn> --out <ppm>   Render headless to a P3 PPM"
     print "      [--width N] [--height N]     Default 256x192, range {MIN_DIM}..{MAX_DIM}"
@@ -628,7 +651,7 @@ fn _parse_view_args(args: [text], usage: text) -> Result<ViewArgs, text>:
     Ok(o)
 
 fn _open_view(o: ViewArgs) -> Result<Shown3, text>:
-    val loaded = load_scene(o.scene_path)
+    val loaded = model_input(o.scene_path)
     if val Err(e) = loaded:
         return Err(e)
     var scene = loaded.unwrap()

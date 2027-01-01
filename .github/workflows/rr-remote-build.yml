@@ -36,7 +36,7 @@ on:
         description: runner label
         required: true
         type: choice
-        options: [windows-latest, macos-15, macos-15-intel, ubuntu-latest]
+        options: [windows-latest, windows-2025, macos-15, macos-15-intel, ubuntu-latest]
 
 permissions:
   contents: read
@@ -142,6 +142,45 @@ jobs:
           }
           (Join-Path $env:LLVM_ROOT 'bin') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           "SIMPLE_LLVM_PATH=$env:LLVM_ROOT\bin\LLVM-C.dll" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Setup MSVC
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Hide Git link.exe
+        if: runner.os == 'Windows'
+        run: |
+          if [ -f /usr/bin/link ]; then mv /usr/bin/link /usr/bin/link.bak; fi
+
+      - name: Preflight Windows MSVC worker (shared SHS)
+        if: runner.os == 'Windows'
+        timeout-minutes: 5
+        env:
+          RR_OUT: ${{ runner.temp }}/rr-out
+        run: |
+          mkdir -p "$RR_OUT"
+          sh scripts/ci/windows-msvc-worker.shs preflight \
+            --llvm-root "$LLVM_ROOT" \
+            --work-dir "$RUNNER_TEMP/windows-msvc-preflight" \
+            --receipt "$RR_OUT/windows-msvc-preflight.sdn" \
+            --env-file "$GITHUB_ENV" \
+            --host-id "github-${RUNNER_NAME:-windows-2025}" \
+            --expected-llvm-version "$LLVM_VERSION"
+
+      - name: Bind Apple Silicon SDK and deployment policy (macOS)
+        if: runner.os == 'macOS' && inputs.platform == 'aarch64-apple-darwin'
+        run: |
+          set -euo pipefail
+          sdkroot=$(xcrun --sdk macosx --show-sdk-path)
+          macos_target=$(sh scripts/ci/macos-arm64-ci.shs policy-deployment-target)
+          echo "SDKROOT=$sdkroot" >> "$GITHUB_ENV"
+          echo "MACOSX_DEPLOYMENT_TARGET=$macos_target" >> "$GITHUB_ENV"
+          echo "SIMPLE_LINK_THREADS=1" >> "$GITHUB_ENV"
+          echo "SIMPLE_RELEASE_LINK_JOBS=1" >> "$GITHUB_ENV"
+          echo "SIMPLE_RELEASE_LINK_THREADS=1" >> "$GITHUB_ENV"
+          echo "SIMPLE_FILE_WORKERS=1" >> "$GITHUB_ENV"
+          sh scripts/ci/macos-arm64-ci.shs toolchain-receipt --out "$RUNNER_TEMP/rr-out/darwin-toolchain-receipt.sdn"
+          cat "$RUNNER_TEMP/rr-out/darwin-toolchain-receipt.sdn"
 
       - name: Restore round-robin artifact store
         uses: actions/cache/restore@v4

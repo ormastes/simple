@@ -1,0 +1,60 @@
+# Reproducer spec for own_some_none_enum_in_optional_of_unknown_type_2026-12-31.
+#
+# User enum `Pick` declaring its own `Some(value: i64)` and `None` variants,
+# returned as `Pick?` and matched in an untyped parameter with qualified arms
+# `Pick.Some(v)` and `Pick.None`.
+# Before the fix:
+# - Native returned `other | other | other` because `open_untyped_match_subject_v1`
+#   treated any `Some`/`None` variant name as an Option arm regardless of qualifier.
+# - Interpreter returned `none | some Pick::None | some Pick::Some(2)` because
+#   `enum_pattern_head_matches`/`enum_pattern_binds` matched Option/Nil ignoring qualifier.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_set}
+use test.helpers.native_program_run.{native_program_output}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+val REPRO_BODY = """
+enum Pick:
+    Some(value: i64)
+    None
+
+fn give(k: i64) -> Pick?:
+    if k == 0: return nil
+    if k == 1: return Pick.None
+    Pick.Some(value: k)
+
+fn untyped(x) -> text:
+    match x:
+        case Pick.Some(v): "some {v}"
+        case Pick.None: "none"
+        case _: "other"
+
+fn run_repro() -> text:
+    "{untyped(give(0))} | {untyped(give(1))} | {untyped(give(2))}"
+"""
+
+fn run_interp_output(source: text) -> text:
+    val module = parse_full_frontend(source, "own_some_none_repro.spl", "own_some_none_repro", Logger(level: 0))
+    var lowering = HirLowering.with_filename("own_some_none_repro.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "no text"
+        case Err(e): "error: " + e.message
+
+describe "own_some_none_enum_in_optional_of_unknown_type_2026-12-31 reproducer":
+    it "opens the optional box for qualified Pick.Some/Pick.None on an untyped parameter natively":
+        val _ = env_set("SIMPLE_MEM_HARDEN", "1")
+        val src = REPRO_BODY + "\nfn main() -> i64:\n    print run_repro()\n    0\n"
+        val out = native_program_output(src, "own_some_none_optional_untyped_repro")
+        expect(out).to_equal("other | none | some 2\n")
+
+    it "matches Pick.Some/Pick.None on an untyped optional in the self-hosted HIR interpreter":
+        val src = REPRO_BODY + "\nfn main() -> text: run_repro()\n"
+        expect(run_interp_output(src)).to_equal("other | none | some 2")

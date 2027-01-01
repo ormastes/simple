@@ -1,0 +1,340 @@
+# reason: WebAssembly values, function indices and step counts are raw slots by
+# specification (see wasm_exec.spl).
+#![allow(primitive_api)]
+# Hot-function tier of the WebAssembly interpreter (todo 584): runs functions
+# lowered by wasm_jir_lower.spl on a fuelled sandbox handle, through the shared
+# web coordinator (std.nogc_sync_mut.jit.web_jir_executor).
+# Design: doc/05_design/compiler/jit/shared_hotspot_execution_service.md §8.7.
+#
+# A native call is a transaction. The interpreter's memory and globals are the
+# only state of record; native code works on the sandbox's copy, and the
+# results are committed only after a normal return within the step budget. Any
+# other outcome (a trap, the step limit, a refusal) discards the copy and runs
+# the call again in the interpreter, which then produces the trap, the step
+# count and the memory itself. Lowered code has no imports, so nothing it does
+# is visible before the commit.
+#
+# The guest memory's size is compiled in. Growth, by guest code in the
+# interpreter or by the embedder, closes the tier for that instance.
+
+use std.common.exec_contract.function_unit.{ExecLanguage}
+use std.nogc_async_mut.io.time_ops.{time_now_micros}
+use std.nogc_sync_mut.jit.web_jir_executor.{WebSharedJitCoordinator, WebJirCallKind, WebJirCallResult}
+use std.nogc_sync_mut.js.wasm.wasm_module.*
+use std.nogc_sync_mut.js.wasm.wasm_exec.*
+use std.nogc_sync_mut.js.wasm.wasm_jir_lower.*
+
+# Calls worth compiling for before a function is lowered.
+val HOT_CALLS: i64 = 2
+# Lowerings per instance, and discarded native calls before the tier closes.
+val MAX_LOWERINGS: i64 = 4
+val MAX_BAILOUTS: i64 = 3
+val MAX_SLOW_RUNS: i64 = 2
+# Largest dirty range read back after one call.
+val MAX_COMMIT_WORDS: i64 = 4096
+val NATIVE_DEADLINE_US: i64 = 2000000
+val HELPER_STEPS: i64 = 1000
+# Mailbox accesses are ticks that the interpreter does not count.
+val FUEL_MARGIN: i64 = 64
+# First guess at one host-to-sandbox call; replaced by what is measured.
+val HOST_CALL_US: i64 = 400
+
+struct WasmJirStats:
+    calls: i64
+    micros: i64
+    steps: i64
+    slow_runs: i64
+    committed_words: i64
+
+pub class WasmJirTier:
+    coordinator: WebSharedJitCoordinator
+    # true: go native whenever a function is lowered, without timing (specs)
+    always: bool
+    closed: text                  # why the tier is off, "" while it is on
+    program: WasmJirProgram
+    compiled: bool
+    pages: i64
+    read_id: i64                  # coordinator ids of the memory accessors
+    write_id: i64
+    ids: Dict<i64, i64>           # function index -> coordinator id
+    entry_of: [i64]               # coordinator id -> program.entries index
+    reasons: [text]               # coordinator id -> refusal
+    stats: [WasmJirStats]
+    native_globals: [i64]
+    globals_known: bool
+    host_call_us: i64
+    lowerings: i64
+    native_calls: i64
+    bailouts: i64
+    max_bailouts: i64
+    last_bailout: text
+    host_calls: i64
+
+    static fn create(always: bool) -> WasmJirTier:
+        val threshold = if always: 1 else: HOT_CALLS
+        WasmJirTier(coordinator: WebSharedJitCoordinator.create(ExecLanguage.Wasm, threshold, threshold),
+            always: always, closed: "", program: wasm_jir_lower(WasmModule.empty(), -1, 0), compiled: false, pages: 0, read_id: -1, write_id: -1,
+            ids: {}, entry_of: [], reasons: [], stats: [], native_globals: [], globals_known: false,
+            host_call_us: HOST_CALL_US, lowerings: 0, native_calls: 0, bailouts: 0, max_bailouts: MAX_BAILOUTS, last_bailout: "", host_calls: 0)
+
+    # Why `func_index` stays in the interpreter, "" when it does not (yet).
+    fn refusal(func_index: i64) -> text:
+        if self.closed != "": return self.closed
+        if not self.ids.contains_key(func_index): return ""
+        self.reasons[self.ids[func_index]]
+
+    # Times the prologue of the function's native entry ran.
+    fn native_entries(func_index: i64) -> i64:
+        if not self.ids.contains_key(func_index): return 0
+        self.coordinator.native_entry_count(self.ids[func_index])
+
+    me close(reason: text):
+        if self.closed == "": self.closed = reason
+        self.coordinator.close()
+
+    me id_of(m: WasmModule, func_index: i64) -> i64:
+        if self.ids.contains_key(func_index): return self.ids[func_index]
+        val id = self.entry_of.len()
+        val func = m.funcs[func_index - m.func_import_count]
+        self.coordinator.register_fn(id, "wasm_fn_{func_index}", (func_index * 65599 + func.code.len()) as u64, func.param_count, true, func.code.len())
+        if not self.coordinator.is_registered(id): return -1
+        self.ids[func_index] = id
+        self.entry_of.push(-1)
+        self.reasons.push("")
+        self.stats.push(WasmJirStats(calls: 0, micros: 0, steps: 0, slow_runs: 0, committed_words: 0))
+        id
+
+    me refuse(id: i64, reason: text):
+        self.reasons[id] = reason
+        self.coordinator.mark_rejected(id, reason)
+
+    # Lowers and compiles the module around the hot function, once.
+    me compile(inst: WasmInstance, func_index: i64, id: i64):
+        val m = inst.module
+        val local = func_index - m.func_import_count
+        val known = if local < self.program.refusals.len(): self.program.refusals[local] else: ""
+        if known != "":
+            self.refuse(id, known)
+            return
+        if self.compiled:
+            # an instance has one native memory, so it gets one native module
+            self.refuse(id, "wasm-jir-not-an-entry")
+            return
+        if self.lowerings >= MAX_LOWERINGS:
+            self.refuse(id, "wasm-jir-lowering-limit")
+            return
+        self.lowerings = self.lowerings + 1
+        self.program = wasm_jir_lower(m, local, inst.mem_pages)
+        if self.program.error != "":
+            self.refuse(id, self.program.error)
+            return
+        var publish_ids: [i64] = []
+        var publish_indices: [i64] = []
+        for index in 0..self.program.entries.len():
+            val entry = self.program.entries[index]
+            val entry_id = self.id_of(m, entry.func + m.func_import_count)
+            if entry_id >= 0:
+                self.entry_of[entry_id] = index
+                publish_ids.push(entry_id)
+                publish_indices.push(entry.jir_index)
+        # the two memory accessors take coordinator ids of their own
+        for jir_index in [self.program.read_index, self.program.write_index]:
+            val accessor_id = self.entry_of.len()
+            self.coordinator.register_fn(accessor_id, "wasm_memory_{jir_index}", jir_index as u64, 1, false, 1)
+            self.entry_of.push(-1)
+            self.reasons.push("")
+            self.stats.push(WasmJirStats(calls: 0, micros: 0, steps: 0, slow_runs: 0, committed_words: 0))
+            if jir_index == self.program.read_index: self.read_id = accessor_id
+            else: self.write_id = accessor_id
+            publish_ids.push(accessor_id)
+            publish_indices.push(jir_index)
+        val ok = self.coordinator.compile_and_publish_with_memory(publish_ids, publish_indices, 0, self.program.module, self.program.memories, HELPER_STEPS, 0)
+        if not ok or not self.coordinator.is_compiled(self.write_id):
+            self.close("wasm-jir-compile-refused: {self.coordinator.hotspot.failure_reason(self.coordinator.regs[id].key)}")
+            return
+        self.compiled = true
+        self.pages = inst.mem_pages
+        self.native_globals = []
+        for _global in m.globals:
+            self.native_globals.push(0)
+        self.globals_known = true
+
+    me host_call(id: i64, args: [i64], steps: i64) -> WebJirCallResult:
+        self.host_calls = self.host_calls + 1
+        self.coordinator.call_fn(id, args, steps, NATIVE_DEADLINE_US)
+
+
+    # One 64-bit word of the sandbox memory. A failed read is reported in `ok`.
+    me read_word(address: i64, mut ok: [bool]) -> i64:
+        val res = self.host_call(self.read_id, [address], HELPER_STEPS)
+        match res.kind:
+            WebJirCallKind.Ok: return res.raw_value
+            _: ok[0] = false
+        0
+
+    me write_words(address: i64, words: [i64]) -> bool:
+        val res = self.host_call(self.write_id, [address, words[0], words[1], words[2], words[3], words[4]], HELPER_STEPS)
+        match res.kind:
+            WebJirCallKind.Ok: return true
+            _: return false
+
+    # Host calls that one native call of this function is likely to need.
+    fn expected_host_calls(entry: WasmJirEntry, inst: WasmInstance, committed_words: i64) -> i64:
+        var calls = 1 + self.program.written_globals.len()
+        if not entry.packed: calls = calls + 1
+        if self.program.used_globals.len() > 0: calls = calls + 1
+        calls = calls + (_span_words(inst.tier_lo, inst.tier_hi) + 4) / 5
+        if entry.stores: calls = calls + 1 + committed_words
+        calls
+
+    fn worth_it(id: i64, entry: WasmJirEntry, inst: WasmInstance) -> bool:
+        if self.always: return true
+        val seen = self.stats[id]
+        if seen.calls == 0: return false
+        seen.micros / seen.calls > 2 * self.host_call_us * self.expected_host_calls(entry, inst, seen.committed_words)
+
+    # What the interpreter or the embedder wrote since the last call.
+    me push_state(mut inst: WasmInstance) -> bool:
+        if inst.tier_lo >= 0:
+            val total = inst.mem_words.len()
+            var at = inst.tier_lo >> 3
+            val end = (inst.tier_hi + 7) >> 3
+            while at < end:
+                # five words a call; the last group slides back to end in bounds
+                val first = if at + 5 > total: total - 5 else: at
+                val w = inst.mem_words
+                if not self.write_words(MAILBOX_BYTES + first * 8, [w[first], w[first + 1], w[first + 2], w[first + 3], w[first + 4]]): return false
+                at = first + 5
+            inst.tier_lo = -1
+            inst.tier_hi = -1
+        for index in self.program.used_globals:
+            if not self.globals_known or self.native_globals[index] != inst.globals[index]:
+                var words: [i64] = []
+                for k in 0..5:
+                    words.push(if index + k < inst.globals.len(): inst.globals[index + k] else: 0)
+                if not self.write_words(MAILBOX_GLOBALS + index * 8, words): return false
+                for k in 0..5:
+                    if index + k < inst.globals.len(): self.native_globals[index + k] = words[k]
+        self.globals_known = true
+        true
+
+    # The sandbox copy is no longer known to match: rewrite all of it next time.
+    me discard(mut inst: WasmInstance, reason: text) -> bool:
+        self.last_bailout = reason
+        self.bailouts = self.bailouts + 1
+        self.globals_known = false
+        if inst.memory.len() > 0: inst.mark_tier_dirty(0, inst.memory.len())
+        if self.bailouts >= self.max_bailouts: self.close("wasm-jir-bailout-limit: {reason}")
+        false
+
+    # Runs the call natively and commits it. False: nothing happened to `inst`
+    # that a run in the interpreter would not repeat.
+    me run_native(mut inst: WasmInstance, id: i64, entry: WasmJirEntry, args: [i64]) -> bool:
+        if not self.push_state(inst): return self.discard(inst, "wasm-jir-memory-access")
+        val res = self.host_call(id, args, inst.max_steps + FUEL_MARGIN)
+        match res.kind:
+            WebJirCallKind.Ok: pass_do_nothing("committed below")
+            _: return self.discard(inst, res.detail)
+        var ok = [true]
+        val steps = if entry.packed: res.raw_value >> 32 else: self.read_word(MAILBOX_STEPS, ok)
+        if ok[0] and steps > inst.max_steps: return self.discard(inst, "wasm-jir-step-budget")
+        val hi = if ok[0] and entry.stores: self.read_word(MAILBOX_DIRTY_HI, ok) else: 0
+        val lo = if ok[0] and hi > 0: self.read_word(MAILBOX_DIRTY_LO, ok) else: 0
+        val count = _span_words(lo, hi)
+        if hi > inst.memory.len() or lo < 0 or count > MAX_COMMIT_WORDS: return self.discard(inst, "wasm-jir-dirty-range")
+        val first = lo >> 3
+        var words: [i64] = []
+        while ok[0] and words.len() < count:
+            words.push(self.read_word(MAILBOX_BYTES + (first + words.len()) * 8, ok))
+        var globals: [i64] = []
+        for index in self.program.written_globals:
+            val word = if ok[0]: self.read_word(MAILBOX_GLOBALS + index * 8, ok) else: 0
+            globals.push(if inst.module.globals[index].value_type == WASM_T_I32: _i32_slot(word) else: word)
+        if not ok[0]: return self.discard(inst, "wasm-jir-memory-access")
+        # commit
+        if count > 0:
+            var memory = inst.memory
+            var mem_words = inst.mem_words
+            for k in 0..count:
+                mem_words[first + k] = words[k]
+                for b in 0..8:
+                    memory[(first + k) * 8 + b] = ((words[k] >> (b * 8)) & 0xFF).to_u8()
+            inst.memory = memory
+            inst.mem_words = mem_words
+            inst.mark_embedder_dirty(lo, hi)
+        for k in 0..globals.len():
+            val index = self.program.written_globals[k]
+            inst.globals[index] = globals[k]
+            self.native_globals[index] = globals[k]
+        val results = inst.module.func_type(entry.func + inst.module.func_import_count).results
+        inst.results = if results.len() == 0: [] elif results[0] == WASM_T_I32: [_i32_slot(res.raw_value)] else: [res.raw_value]
+        inst.trap = ""
+        inst.steps = steps
+        self.native_calls = self.native_calls + 1
+        var seen = self.stats[id]
+        seen.committed_words = count
+        self.stats[id] = seen
+        true
+
+    # One native call in place of wasm_invoke, or false to use the interpreter.
+    me try_native(mut inst: WasmInstance, id: i64, args: [i64]) -> bool:
+        if inst.mem_pages != self.pages:
+            self.close("wasm-jir-memory-grown")
+            return false
+        val entry = self.program.entries[self.entry_of[id]]
+        if not self.worth_it(id, entry, inst): return false
+        for k in 0..args.len():
+            # an i32 slot holds a sign-extended value; anything else is foreign
+            if inst.module.func_type(entry.func + inst.module.func_import_count).params[k] == WASM_T_I32 and args[k] != _i32_slot(args[k]): return false
+        val calls_before = self.host_calls
+        val start = time_now_micros()
+        val done = self.run_native(inst, id, entry, args)
+        val took = time_now_micros() - start
+        if self.always or not done: return done
+        var seen = self.stats[id]
+        if seen.steps > 0 and took > inst.steps * seen.micros / seen.steps:
+            seen.slow_runs = seen.slow_runs + 1
+            self.stats[id] = seen
+            if seen.slow_runs >= MAX_SLOW_RUNS: self.refuse(id, "wasm-jir-not-faster")
+        val helper_calls = self.host_calls - calls_before - 1
+        if inst.steps < HELPER_STEPS: self.host_call_us = (self.host_call_us * 3 + took / (helper_calls + 1)) / 4
+        done
+
+    # False when this function can not go native now.
+    me admits(inst: WasmInstance, func_index: i64, args: [i64]) -> bool:
+        if self.closed != "" or inst.running: return false
+        val m = inst.module
+        val local = func_index - m.func_import_count
+        if m.error != "" or local < 0 or local >= m.funcs.len(): return false
+        args.len() == m.funcs[local].param_count
+
+fn _span_words(lo: i64, hi: i64) -> i64:
+    if lo < 0 or hi <= lo: return 0
+    ((hi + 7) >> 3) - (lo >> 3)
+
+fn _i32_slot(value: i64) -> i64:
+    ((value & 0xFFFFFFFF) ^ 0x80000000) - 0x80000000
+
+# wasm_invoke with the native tier in front: same arguments, status, results,
+# trap, step count, memory and globals.
+pub fn wasm_tier_invoke(mut tier: WasmJirTier, mut inst: WasmInstance, func_index: i64, args: [i64]) -> i64:
+    if not tier.admits(inst, func_index, args): return wasm_invoke(inst, func_index, args)
+    val id = tier.id_of(inst.module, func_index)
+    if id < 0 or tier.coordinator.is_rejected(id): return wasm_invoke(inst, func_index, args)
+    if not tier.coordinator.is_compiled(id):
+        val seen = tier.stats[id]
+        val long_enough = tier.always or (seen.calls > 0 and seen.micros / seen.calls > 2 * tier.host_call_us)
+        if long_enough and tier.coordinator.record_call_should_compile(id): tier.compile(inst, func_index, id)
+    if tier.closed == "" and tier.coordinator.is_compiled(id):
+        if tier.try_native(inst, id, args): return WASM_STATUS_OK
+    val start = time_now_micros()
+    val status = wasm_invoke(inst, func_index, args)
+    if status == WASM_STATUS_OK:
+        var seen = tier.stats[id]
+        seen.calls = seen.calls + 1
+        seen.micros = seen.micros + (time_now_micros() - start)
+        seen.steps = seen.steps + inst.steps
+        tier.stats[id] = seen
+    status
+
+export WasmJirTier, wasm_tier_invoke

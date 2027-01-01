@@ -1,0 +1,105 @@
+# Reproducer spec for seed_jit_repeated_float_literal_makes_boxed_array_2026-12-31
+#
+# Verifies that `[1.0; n]` on a `[f64]` slot, struct field, assignment, and
+# function return produces the same packed `[f64]` behavior as a `push(1.0)`
+# loop across repeated overwrites without boxing or value corruption.
+
+use std.spec.{describe, it, expect}
+
+struct DepthBuffer:
+    width: i64
+    height: i64
+    depth: [f64]
+
+impl DepthBuffer:
+    static fn from_repeat(width: i64, height: i64) -> DepthBuffer:
+        val size = width * height
+        DepthBuffer(
+            width: width,
+            height: height,
+            depth: [1.0; size]
+        )
+
+    me resize(width: i64, height: i64):
+        self.width = width
+        self.height = height
+        val size = width * height
+        self.depth = [1.0; size]
+
+fn empty_depth_repeat(count: i64) -> [f64]:
+    [1.0; count]
+
+fn empty_depth_pushed(count: i64) -> [f64]:
+    var depth: [f64] = []
+    var i = 0
+    while i < count:
+        depth.push(1.0)
+        i = i + 1
+    depth
+
+fn overwrite_buffer(buf_in: [f64], passes: i64) -> [f64]:
+    var buf = buf_in
+    val n = buf.len()
+    var round = 0
+    while round < passes:
+        val v = (round as f64) * 0.125 + 0.25
+        var i = 0
+        while i < n:
+            if v < buf[i] or round > 0:
+                buf[i] = v
+            i = i + 1
+        round = round + 1
+    buf
+
+describe "Seed JIT repeated float array reproducer":
+    it "matches pushed [f64] across repeated full overwrites":
+        val n = 2000
+        var rep: [f64] = [1.0; n]
+        var pushed: [f64] = empty_depth_pushed(n)
+
+        expect(rep.len()).to_equal(n)
+        expect(pushed.len()).to_equal(n)
+        expect(rep[0]).to_equal(1.0)
+        expect(rep[n - 1]).to_equal(1.0)
+
+        rep = overwrite_buffer(rep, 8)
+        pushed = overwrite_buffer(pushed, 8)
+
+        expect(rep[0]).to_equal(pushed[0])
+        expect(rep[n / 2]).to_equal(pushed[n / 2])
+        expect(rep[n - 1]).to_equal(pushed[n - 1])
+        expect(rep[0]).to_equal(1.125)
+
+    it "handles large constant count repeat [1.0; 300] and inferred local":
+        var big = [1.0; 300]
+        expect(big.len()).to_equal(300)
+        expect(big[0]).to_equal(1.0)
+        expect(big[299]).to_equal(1.0)
+        var i = 0
+        while i < 300:
+            big[i] = (i as f64) * 0.5
+            i = i + 1
+        expect(big[0]).to_equal(0.0)
+        expect(big[100]).to_equal(50.0)
+        expect(big[299]).to_equal(149.5)
+
+    it "works in struct field init, field reassign, and function return":
+        var db = DepthBuffer.from_repeat(16, 16)
+        expect(db.depth.len()).to_equal(256)
+        expect(db.depth[0]).to_equal(1.0)
+        expect(db.depth[255]).to_equal(1.0)
+        db.depth[42] = 0.25
+        expect(db.depth[42]).to_equal(0.25)
+
+        db.resize(20, 20)
+        expect(db.depth.len()).to_equal(400)
+        expect(db.depth[42]).to_equal(1.0)
+        expect(db.depth[399]).to_equal(1.0)
+
+        var ret = empty_depth_repeat(512)
+        expect(ret.len()).to_equal(512)
+        ret[0] = 0.5
+        ret[511] = 0.75
+        expect(ret[0]).to_equal(0.5)
+        expect(ret[1]).to_equal(1.0)
+        expect(ret[511]).to_equal(0.75)

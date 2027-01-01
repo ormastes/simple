@@ -335,8 +335,32 @@ int main(void) {
         check(num_rc_len() == 0, "p22 num_rc_table empty");
     }
 
+    /* 12. With counted numbers live, a tuple is passed over without the lock, and a
+     *     float inside or outside the slab and a wide int are still counted. */
+    {
+        /* The groups above left stale bits (ASan never reuses an address, so nearly
+         * all of them); the table is empty here, so none is needed. */
+        check(num_rc_len() == 0, "p13 starts empty");
+        memset(core_num_rc_seen, 0, sizeof(core_num_rc_seen));
+        int64_t f = rt_value_float(1.5);
+        int64_t w = rt_value_int_wide(4100000000000000000LL);
+        check(rt_num_box_rc_share_fresh(f) == 1 && rt_num_box_rc_share_fresh(w) == 1, "p13 share_fresh");
+        int passed_over = 0;
+        for (int i = 0; i < 1000; i++) {
+            int64_t t = rt_tuple_new(2);
+            if (!core_num_rc_maybe_counted((void*)(uintptr_t)(((uint64_t)t) & ~RT_VALUE_TAG_MASK))) passed_over++;
+            check(rt_num_box_rc_retain(t) == 0 && rt_num_box_rc_release(t) == 0, "p13 tuple is not counted");
+        }
+        check(passed_over > 900, "p13 tuples skip the lock");
+        check(rt_num_box_rc_retain(f) == 1 && rt_num_box_rc_retain(w) == 1, "p13 numbers are counted");
+        check(rt_num_box_rc_release(f) == 1 && rt_num_box_rc_release(w) == 1, "p13 first release");
+        check(num_rc_len() == 2, "p13 both numbers still live");
+        check(rt_num_box_rc_release(f) == 1 && rt_num_box_rc_release(w) == 1, "p13 last release");
+        check(num_rc_len() == 0, "p13 num_rc_table empty");
+    }
+
     if (failures == 0) {
-        puts("PASS: rt_num_box_rc_selfcheck (all 11 groups passed)");
+        puts("PASS: rt_num_box_rc_selfcheck (all 12 groups passed)");
         return 0;
     }
     printf("FAIL: %d failure(s)\n", failures);

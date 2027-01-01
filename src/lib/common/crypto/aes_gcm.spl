@@ -18,8 +18,12 @@ use std.common.crypto.constant_time.{constant_time_compare_bytes}
 
 extern fn rt_bytes_u8_at(arr: [u8], idx: i64) -> i64
 
+fn _byte_at(buf: [u8], idx: i64) -> i64:
+    """The byte as a number of 0 to 255; 0 behind the end."""
+    rt_bytes_u8_at(buf, idx) & 0xFF
+
 fn _u8_at(buf: [u8], idx: u64) -> u8:
-    rt_bytes_u8_at(buf, idx.to_i64()).to_u8()
+    _byte_at(buf, idx.to_i64()).to_u8()
 
 # ============================================================================
 # AES S-Box (FIPS 197, Section 5.1.1) — inline table, no SFFI
@@ -149,36 +153,6 @@ fn _aes_sub_word_bytes(sb: [u8], b0: u8, b1: u8, b2: u8, b3: u8) -> [u8]:
     r.push(_aes_sbox(sb, b3.to_i64()))
     r
 
-fn _aes_sub_bytes(sb: [u8], state: [u8]) -> [u8]:
-    """Apply S-box substitution to each byte of the 16-byte state."""
-    var result: [u8] = []
-    var i: u64 = 0
-    while i < 16:
-        result.push(_aes_sbox(sb, _u8_at(state, i).to_i64()))
-        i = i + 1
-    result
-
-fn _aes_shift_rows(state: [u8]) -> [u8]:
-    """Cyclically shift rows left: row k shifted by k positions."""
-    var r: [u8] = []
-    r.push(_u8_at(state, 0))
-    r.push(_u8_at(state, 5))
-    r.push(_u8_at(state, 10))
-    r.push(_u8_at(state, 15))
-    r.push(_u8_at(state, 4))
-    r.push(_u8_at(state, 9))
-    r.push(_u8_at(state, 14))
-    r.push(_u8_at(state, 3))
-    r.push(_u8_at(state, 8))
-    r.push(_u8_at(state, 13))
-    r.push(_u8_at(state, 2))
-    r.push(_u8_at(state, 7))
-    r.push(_u8_at(state, 12))
-    r.push(_u8_at(state, 1))
-    r.push(_u8_at(state, 6))
-    r.push(_u8_at(state, 11))
-    r
-
 fn _aes_xtime(b: u8) -> u8:
     """Multiply by x (0x02) in GF(2^8) with reduction polynomial 0x1b."""
     val shifted = (b.to_i64() << 1) & 0xFF
@@ -200,27 +174,6 @@ fn _aes_gf_mul(a: u8, b: u8) -> u8:
         bb = (bb >> 1).to_u8()
         i = i + 1
     result
-
-fn _aes_mix_columns(state: [u8]) -> [u8]:
-    """Mix columns (xtime form: 2*a = xtime(a), 3*a = xtime(a) ^ a)."""
-    var r: [u8] = []
-    var c: u64 = 0
-    while c < 4:
-        val base = c * 4
-        val s0 = _u8_at(state, base)
-        val s1 = _u8_at(state, base + 1)
-        val s2 = _u8_at(state, base + 2)
-        val s3 = _u8_at(state, base + 3)
-        val d0 = _aes_xtime(s0)
-        val d1 = _aes_xtime(s1)
-        val d2 = _aes_xtime(s2)
-        val d3 = _aes_xtime(s3)
-        r.push(d0 ^ d1 ^ s1 ^ s2 ^ s3)
-        r.push(s0 ^ d1 ^ d2 ^ s2 ^ s3)
-        r.push(s0 ^ s1 ^ d2 ^ d3 ^ s3)
-        r.push(d0 ^ s0 ^ s1 ^ s2 ^ d3)
-        c = c + 1
-    r
 
 fn _aes_add_round_key(state: [u8], round_keys: [u8], round: u64) -> [u8]:
     """XOR state with the 16-byte round key for the given round."""
@@ -410,39 +363,74 @@ fn aes192_key_expansion(key: [u8]) -> [u8]:
 # AES-256: pass round_keys from aes256_key_expansion (240 bytes), num_rounds=14
 # ============================================================================
 
-fn _aes_encrypt_block(sb: [u8], plaintext: [u8], round_keys: [u8], num_rounds: u64) -> [u8]:
-    """Encrypt one 16-byte block with the given round schedule and round count (sb = prebuilt S-box)."""
-    var state = _aes_add_round_key(plaintext, round_keys, 0)
+fn _aes_word(data: [u8], at: i64) -> i64:
+    """Four bytes as a big-endian word; bytes behind the end read as 0."""
+    (_byte_at(data, at) << 24) | (_byte_at(data, at + 1) << 16) | (_byte_at(data, at + 2) << 8) | _byte_at(data, at + 3)
 
-    var round: u64 = 1
-    while round < num_rounds:
-        state = _aes_sub_bytes(sb, state)
-        state = _aes_shift_rows(state)
-        state = _aes_mix_columns(state)
-        state = _aes_add_round_key(state, round_keys, round)
-        round = round + 1
+fn _aes_push_word(mut out: [u8], word: i64):
+    out.push(((word >> 24) & 0xFF).to_u8())
+    out.push(((word >> 16) & 0xFF).to_u8())
+    out.push(((word >> 8) & 0xFF).to_u8())
+    out.push((word & 0xFF).to_u8())
 
-    state = _aes_sub_bytes(sb, state)
-    state = _aes_shift_rows(state)
-    _aes_add_round_key(state, round_keys, num_rounds)
+fn _aes_sub_shift(sb: [u8], a: i64, b: i64, c: i64, d: i64) -> i64:
+    """SubBytes and ShiftRows: the new column from this one and the next three."""
+    (_byte_at(sb, (a >> 24) & 0xFF) << 24) | (_byte_at(sb, (b >> 16) & 0xFF) << 16) | (_byte_at(sb, (c >> 8) & 0xFF) << 8) | _byte_at(sb, d & 0xFF)
+
+fn _aes_mix_word(w: i64) -> i64:
+    """MixColumns of one column: 2a + 3b + c + d, for its four bytes at once."""
+    val x = ((w & 0x7F7F7F7F) << 1) ^ (((w >> 7) & 0x01010101) * 0x1B)
+    val y = w ^ x
+    x ^ (((y << 8) | (y >> 24)) & 0xFFFFFFFF) ^ (((w << 16) | (w >> 16)) & 0xFFFFFFFF) ^ (((w << 24) | (w >> 8)) & 0xFFFFFFFF)
+
+fn _aes_encrypt_words(mut out: [u8], sb: [u8], a: i64, b: i64, c: i64, d: i64, round_keys: [u8], num_rounds: i64):
+    """Append the encrypted block. The state is four column words and not arrays: an
+    array for each step of each round costs 40 for a block, and compiled code
+    does not give them back."""
+    var s0 = a ^ _aes_word(round_keys, 0)
+    var s1 = b ^ _aes_word(round_keys, 4)
+    var s2 = c ^ _aes_word(round_keys, 8)
+    var s3 = d ^ _aes_word(round_keys, 12)
+    var at: i64 = 16
+    while at < num_rounds * 16:
+        val t0 = _aes_mix_word(_aes_sub_shift(sb, s0, s1, s2, s3)) ^ _aes_word(round_keys, at)
+        val t1 = _aes_mix_word(_aes_sub_shift(sb, s1, s2, s3, s0)) ^ _aes_word(round_keys, at + 4)
+        val t2 = _aes_mix_word(_aes_sub_shift(sb, s2, s3, s0, s1)) ^ _aes_word(round_keys, at + 8)
+        val t3 = _aes_mix_word(_aes_sub_shift(sb, s3, s0, s1, s2)) ^ _aes_word(round_keys, at + 12)
+        s0 = t0
+        s1 = t1
+        s2 = t2
+        s3 = t3
+        at = at + 16
+    _aes_push_word(out, _aes_sub_shift(sb, s0, s1, s2, s3) ^ _aes_word(round_keys, at))
+    _aes_push_word(out, _aes_sub_shift(sb, s1, s2, s3, s0) ^ _aes_word(round_keys, at + 4))
+    _aes_push_word(out, _aes_sub_shift(sb, s2, s3, s0, s1) ^ _aes_word(round_keys, at + 8))
+    _aes_push_word(out, _aes_sub_shift(sb, s3, s0, s1, s2) ^ _aes_word(round_keys, at + 12))
+
+fn _aes_encrypt_block(plaintext: [u8], round_keys: [u8], num_rounds: i64) -> [u8]:
+    """Encrypt one 16-byte block with the given round schedule and round count."""
+    var out: [u8] = []
+    _aes_encrypt_words(out, _aes_gcm_aes_sbox_table(), _aes_word(plaintext, 0), _aes_word(plaintext, 4),
+        _aes_word(plaintext, 8), _aes_word(plaintext, 12), round_keys, num_rounds)
+    out
 
 fn aes128_encrypt_block(plaintext: [u8], round_keys: [u8]) -> [u8]:
     """Encrypt one 16-byte block with AES-128 (pre-expanded 176-byte schedule)."""
     if plaintext.len() != 16 or round_keys.len() != 176:
         return []
-    _aes_encrypt_block(_aes_gcm_aes_sbox_table(), plaintext, round_keys, 10)
+    _aes_encrypt_block(plaintext, round_keys, 10)
 
 fn aes192_encrypt_block(plaintext: [u8], round_keys: [u8]) -> [u8]:
     """Encrypt one 16-byte block with AES-192 (pre-expanded 208-byte schedule)."""
     if plaintext.len() != 16 or round_keys.len() != 208:
         return []
-    _aes_encrypt_block(_aes_gcm_aes_sbox_table(), plaintext, round_keys, 12)
+    _aes_encrypt_block(plaintext, round_keys, 12)
 
 fn aes256_encrypt_block(plaintext: [u8], round_keys: [u8]) -> [u8]:
     """Encrypt one 16-byte block with AES-256 (pre-expanded 240-byte schedule)."""
     if plaintext.len() != 16 or round_keys.len() != 240:
         return []
-    _aes_encrypt_block(_aes_gcm_aes_sbox_table(), plaintext, round_keys, 14)
+    _aes_encrypt_block(plaintext, round_keys, 14)
 
 # ============================================================================
 # AES Inverse Cipher (FIPS 197, Section 5.3 / Figure 12)
@@ -555,8 +543,7 @@ fn _aes_inv_sub_bytes(isb: [u8], state: [u8]) -> [u8]:
 fn _aes_inv_shift_rows(state: [u8]) -> [u8]:
     """InvShiftRows: cyclically shift row k RIGHT by k positions.
 
-    Exact index-wise inverse of `_aes_shift_rows` above (column-major state,
-    byte index = 4*column + row).
+    Index-wise inverse of ShiftRows (column-major state, byte index = 4*column + row).
     """
     var r: [u8] = []
     r.push(_u8_at(state, 0))
@@ -683,63 +670,56 @@ fn aes_inv_sbox_table() -> [u8]:
 # Polynomial: x^128 + x^7 + x^2 + x + 1  (R = 0xE1000000...)
 # ============================================================================
 
-fn _aes_gcm_gf128_mul(x: [u8], y: [u8]) -> [u8]:
-    """Multiply two 128-bit elements in GF(2^128)."""
-    var z: [u8] = []
-    var i: u64 = 0
-    while i < 16:
-        z.push(0x00u8)
-        i = i + 1
+class _GhashState:
+    """The hash key H and the running value Y, each as four 32-bit words. Words, so
+    that a block needs no array: a multiplication has 128 steps."""
+    h0: i64
+    h1: i64
+    h2: i64
+    h3: i64
+    y0: i64
+    y1: i64
+    y2: i64
+    y3: i64
 
-    var v: [u8] = []
-    i = 0
-    while i < 16:
-        v.push(_u8_at(y, i))
-        i = i + 1
-
-    i = 0
+fn _aes_gcm_ghash_block(mut g: _GhashState, a: i64, b: i64, c: i64, d: i64):
+    """Y = (Y xor block) * H. The same steps for every value."""
+    val x0 = g.y0 ^ a
+    val x1 = g.y1 ^ b
+    val x2 = g.y2 ^ c
+    val x3 = g.y3 ^ d
+    var v0 = g.h0
+    var v1 = g.h1
+    var v2 = g.h2
+    var v3 = g.h3
+    var z0: i64 = 0
+    var z1: i64 = 0
+    var z2: i64 = 0
+    var z3: i64 = 0
+    var i: i64 = 0
     while i < 128:
-        val byte_idx = i / 8
-        val bit_idx = 7 - (i % 8)
-
-        if ((_u8_at(x, byte_idx) >> bit_idx) & 0x01) != 0:
-            var z_next: [u8] = []
-            var j: u64 = 0
-            while j < 16:
-                z_next.push(_u8_at(z, j) ^ _u8_at(v, j))
-                j = j + 1
-            z = z_next
-
-        val lsb = _u8_at(v, 15) & 0x01
-        var v_next: [u8] = []
-        var first = (_u8_at(v, 0).to_i64() >> 1) & 0x7F
-        if lsb != 0:
-            first = first ^ 0xE1
-        v_next.push(first.to_u8())
-        var j: u64 = 1
-        while j < 16:
-            val cur: i64 = _u8_at(v, j).to_i64() & 0xFF
-            val prev: i64 = _u8_at(v, j - 1).to_i64() & 0xFF
-            v_next.push((((cur >> 1) | ((prev & 0x01) << 7)) & 0xFF).to_u8())
-            j = j + 1
-        v = v_next
+        val x = if i < 32: x0 elif i < 64: x1 elif i < 96: x2 else: x3
+        val bit = (x >> (31 - (i & 31))) & 1
+        val take = 0 - bit
+        z0 = z0 ^ (v0 & take)
+        z1 = z1 ^ (v1 & take)
+        z2 = z2 ^ (v2 & take)
+        z3 = z3 ^ (v3 & take)
+        val reduce = 0 - (v3 & 1)
+        v3 = (v3 >> 1) | ((v2 & 1) << 31)
+        v2 = (v2 >> 1) | ((v1 & 1) << 31)
+        v1 = (v1 >> 1) | ((v0 & 1) << 31)
+        v0 = (v0 >> 1) ^ (0xE1000000 & reduce)
         i = i + 1
-
-    z
+    g.y0 = z0
+    g.y1 = z1
+    g.y2 = z2
+    g.y3 = z3
 
 # ============================================================================
 # GHASH (NIST SP 800-38D, Section 6.4)
 # Processes: pad(AAD) || pad(ciphertext) || len(A)||len(C)
 # ============================================================================
-
-fn _aes_gcm_ghash_block(h: [u8], y: [u8], x_block: [u8]) -> [u8]:
-    """Process one 16-byte block: Y_i = (Y_{i-1} XOR X_i) * H."""
-    var xored: [u8] = []
-    var i: u64 = 0
-    while i < 16:
-        xored.push(_u8_at(y, i) ^ _u8_at(x_block, i))
-        i = i + 1
-    _aes_gcm_gf128_mul(xored, h)
 
 fn _aes_gcm_pad_to_16(data: [u8]) -> [u8]:
     """Pad data to a multiple of 16 bytes with zeros."""
@@ -770,67 +750,32 @@ fn _aesgcm_append_bytes(a: [u8], b: [u8]) -> [u8]:
 val _AES_GCM_MAX_PAYLOAD_BYTES: i64 = 68719476704
 val _AES_GCM_MAX_AAD_BYTES: i64 = 1152921504606846975
 
-fn _aes_gcm_ghash_stream(h: [u8], y_in: [u8], data: [u8]) -> [u8]:
-    """Feed arbitrary-length data into GHASH without copying the full buffer."""
-    var y = y_in
-    val total = data.len().to_u64()
-    var i: u64 = 0
-    while i + 16 <= total:
-        var block: [u8] = []
-        var j: u64 = 0
-        while j < 16:
-            block.push(_u8_at(data, i + j))
-            j = j + 1
-        y = _aes_gcm_ghash_block(h, y, block)
+fn _aes_gcm_ghash_stream(mut g: _GhashState, data: [u8]):
+    """Feed data into GHASH, with zeros up to a whole block."""
+    val total: i64 = data.len()
+    var i: i64 = 0
+    while i < total:
+        _aes_gcm_ghash_block(g, _aes_word(data, i), _aes_word(data, i + 4), _aes_word(data, i + 8), _aes_word(data, i + 12))
         i = i + 16
-    val rem = total - i
-    if rem > 0:
-        var block: [u8] = []
-        var j: u64 = 0
-        while j < rem:
-            block.push(_u8_at(data, i + j))
-            j = j + 1
-        while j < 16:
-            block.push(0x00u8)
-            j = j + 1
-        y = _aes_gcm_ghash_block(h, y, block)
-    y
 
 fn _aes_gcm_ghash(h: [u8], aad: [u8], ciphertext: [u8]) -> [u8]:
     """Compute GHASH for GCM: pad(A) || pad(C) || len(A)||len(C)."""
-    var y: [u8] = []
-    var i: u64 = 0
-    while i < 16:
-        y.push(0x00u8)
-        i = i + 1
-
-    y = _aes_gcm_ghash_stream(h, y, aad)
-    y = _aes_gcm_ghash_stream(h, y, ciphertext)
+    val g = _GhashState(h0: _aes_word(h, 0), h1: _aes_word(h, 4), h2: _aes_word(h, 8), h3: _aes_word(h, 12),
+        y0: 0, y1: 0, y2: 0, y3: 0)
+    _aes_gcm_ghash_stream(g, aad)
+    _aes_gcm_ghash_stream(g, ciphertext)
 
     # Final block: len(A) || len(C) in bits, each as 64-bit big-endian
-    # Use i64 for shifts to avoid Cranelift u32/u64 miscompile on wide shifts
     val aad_bits: i64 = aad.len() * 8
     val ct_bits: i64 = ciphertext.len() * 8
+    _aes_gcm_ghash_block(g, (aad_bits >> 32) & 0xFFFFFFFF, aad_bits & 0xFFFFFFFF, (ct_bits >> 32) & 0xFFFFFFFF, ct_bits & 0xFFFFFFFF)
 
-    var len_block: [u8] = []
-    len_block.push(((aad_bits >> 56) & 0xFF).to_u8())
-    len_block.push(((aad_bits >> 48) & 0xFF).to_u8())
-    len_block.push(((aad_bits >> 40) & 0xFF).to_u8())
-    len_block.push(((aad_bits >> 32) & 0xFF).to_u8())
-    len_block.push(((aad_bits >> 24) & 0xFF).to_u8())
-    len_block.push(((aad_bits >> 16) & 0xFF).to_u8())
-    len_block.push(((aad_bits >> 8) & 0xFF).to_u8())
-    len_block.push((aad_bits & 0xFF).to_u8())
-    len_block.push(((ct_bits >> 56) & 0xFF).to_u8())
-    len_block.push(((ct_bits >> 48) & 0xFF).to_u8())
-    len_block.push(((ct_bits >> 40) & 0xFF).to_u8())
-    len_block.push(((ct_bits >> 32) & 0xFF).to_u8())
-    len_block.push(((ct_bits >> 24) & 0xFF).to_u8())
-    len_block.push(((ct_bits >> 16) & 0xFF).to_u8())
-    len_block.push(((ct_bits >> 8) & 0xFF).to_u8())
-    len_block.push((ct_bits & 0xFF).to_u8())
-
-    _aes_gcm_ghash_block(h, y, len_block)
+    var y: [u8] = []
+    _aes_push_word(y, g.y0)
+    _aes_push_word(y, g.y1)
+    _aes_push_word(y, g.y2)
+    _aes_push_word(y, g.y3)
+    y
 
 # ============================================================================
 # GCTR — AES-CTR with Incrementing Counter (NIST SP 800-38D, Section 6.5)
@@ -859,40 +804,27 @@ fn _aes_gcm_inc32(counter: [u8]) -> [u8]:
     result.push((c_inc & 0xFF).to_u8())
     result
 
-fn _gctr(round_keys: [u8], icb: [u8], input: [u8], num_rounds: u64) -> [u8]:
-    """AES-CTR mode: encrypts each block by XORing with AES_K(counter).
+fn _gctr(round_keys: [u8], icb: [u8], input: [u8], num_rounds: i64) -> [u8]:
+    """AES-CTR mode: XORs the input with AES_K(counter), block by block.
 
     num_rounds controls which AES variant is used (10=AES-128, 14=AES-256).
     """
-    if input.len() == 0:
-        return []
-
+    val total: i64 = input.len()
     val sb = _aes_gcm_aes_sbox_table()
+    var counter = _aes_word(icb, 12)
+    var stream: [u8] = []
+    var i: i64 = 0
+    while i < total:
+        _aes_encrypt_words(stream, sb, _aes_word(icb, 0), _aes_word(icb, 4), _aes_word(icb, 8), counter, round_keys, num_rounds)
+        # Only the last 32 bits count (SP 800-38D §6.2).
+        counter = (counter + 1) & 0xFFFFFFFF
+        i = i + 16
 
     var output: [u8] = []
-    var cb = icb
-    val num_full_blocks = input.len().to_u64() / 16
-
-    var i: u64 = 0
-    while i < num_full_blocks:
-        val enc_cb = _aes_encrypt_block(sb, cb, round_keys, num_rounds)
-        val offset = i * 16
-        var j: u64 = 0
-        while j < 16:
-            output.push(_u8_at(input, offset + j) ^ _u8_at(enc_cb, j))
-            j = j + 1
-        cb = _aes_gcm_inc32(cb)
+    i = 0
+    while i < total:
+        output.push(((_byte_at(input, i) ^ _byte_at(stream, i)) & 0xFF).to_u8())
         i = i + 1
-
-    val remaining = input.len().to_u64() % 16
-    if remaining > 0:
-        val enc_cb = _aes_encrypt_block(sb, cb, round_keys, num_rounds)
-        val offset = num_full_blocks * 16
-        var j: u64 = 0
-        while j < remaining:
-            output.push(_u8_at(input, offset + j) ^ _u8_at(enc_cb, j))
-            j = j + 1
-
     output
 
 # ============================================================================

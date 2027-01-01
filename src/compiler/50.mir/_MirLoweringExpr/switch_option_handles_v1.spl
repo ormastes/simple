@@ -461,6 +461,20 @@ impl MirLowering:
 
     me ensure_option_handle(local: LocalId, option_type: HirType) -> LocalId:
         """Promote a typed Optional value to the canonical enum-id-1 handle."""
+        match option_type.kind:
+            case HirTypeKind.Optional(slot):
+                if slot.kind == HirTypeKind.Any:
+                    val boxed_tuple = self.box_tuple_for_any_v1(local)
+                    if boxed_tuple.id != local.id:
+                        return self.normalize_option_handle(boxed_tuple, option_type)
+                    if self.local_is_list_element_word_v1(local) and self.presence_word_bit(local.id) < 0 and not self.option_value_locals.has(local.id):
+                        # Only the word tells whether it is nil.
+                        return self.normalize_option_handle(local, option_type)
+                if self.local_is_list_element_word_v1(local):
+                    match slot.kind:
+                        case HirTypeKind.Tuple(_): return self.optional_tuple_of_any_v1(local, option_type, slot)
+                        case _: ()
+            case _: ()
         if self.presence_word_bit(local.id) >= 0:
             val from_presence = self.presence_word_as_option_handle(local)
             if from_presence.id != local.id:
@@ -646,7 +660,7 @@ impl MirLowering:
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
         ), call_origin: MirCallOrigin.Runtime)
         val ctor_op = MirOperand(kind: MirOperandKind.Const(
-            MirConstValue.Str("rt_enum_new"),
+            MirConstValue.Str(if is_float: "rt_enum_new_raw_f64" else: "rt_enum_new"),
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType(kind: MirTypeKind.I32), MirType(kind: MirTypeKind.I32), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
         ), call_origin: MirCallOrigin.Runtime)
         var b = self.builder
@@ -760,7 +774,7 @@ impl MirLowering:
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
         ), call_origin: MirCallOrigin.Runtime)
         val ctor_op = MirOperand(kind: MirOperandKind.Const(
-            MirConstValue.Str("rt_enum_new"),
+            MirConstValue.Str(if is_float: "rt_enum_new_raw_f64" else: "rt_enum_new"),
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType(kind: MirTypeKind.I32), MirType(kind: MirTypeKind.I32), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
         ), call_origin: MirCallOrigin.Runtime)
         var b = self.builder
@@ -837,6 +851,7 @@ impl MirLowering:
         var disc_local = b.new_temp(MirType(kind: MirTypeKind.I32))
         b.emit_const(disc_local, MirConstValue.Int(disc), MirType(kind: MirTypeKind.I32))
         var payload_local = local
+        var opt_raw_f64 = false
         if disc == 1:
             payload_local = b.emit_const_int(3)
         elif disc == 0:
@@ -867,14 +882,16 @@ impl MirLowering:
                             payload_local = self.box_u64_runtime_value(payload_local)
                             b = self.builder
                         case MirTypeKind.F64:
+                            opt_raw_f64 = true
                             payload_local = b.emit_bitcast(mir_operand_copy(payload_local), MirType.i64())
                         case MirTypeKind.F32:
+                            opt_raw_f64 = true
                             val promoted = b.emit_cast(mir_operand_copy(payload_local), MirType.f64())
                             payload_local = b.emit_bitcast(mir_operand_copy(promoted), MirType.i64())
                         case _:
                             ()
         val ctor = MirOperand(kind: MirOperandKind.Const(
-            MirConstValue.Str("rt_enum_new"),
+            MirConstValue.Str(if opt_raw_f64: "rt_enum_new_raw_f64" else: "rt_enum_new"),
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType(kind: MirTypeKind.I32), MirType(kind: MirTypeKind.I32), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
         ), call_origin: MirCallOrigin.Runtime)
         val result = b.emit_call(ctor, [mir_operand_copy(enum_id_local), mir_operand_copy(disc_local), mir_operand_copy(payload_local)], MirType.i64())
@@ -1120,6 +1137,7 @@ impl MirLowering:
         b.switch_to_block(some_block)
         self.builder = b
         val decoded = self.decode_runtime_value(word, inner_mir)
+        var is_float = false
         var payload_word = decoded
         match inner.kind:
             case HirTypeKind.Int(64, false):
@@ -1129,10 +1147,12 @@ impl MirLowering:
                 val f64_w = bf32.emit_cast(mir_operand_copy(decoded), MirType.f64())
                 payload_word = bf32.emit_bitcast(mir_operand_copy(f64_w), MirType.i64())
                 self.builder = bf32
+                is_float = true
             case HirTypeKind.Float(_):
                 var bf64 = self.builder
                 payload_word = bf64.emit_bitcast(mir_operand_copy(decoded), MirType.i64())
                 self.builder = bf64
+                is_float = true
             case HirTypeKind.Bool | HirTypeKind.Char:
                 var bw = self.builder
                 payload_word = bw.emit_cast(mir_operand_copy(decoded), MirType.i64())
@@ -1149,7 +1169,7 @@ impl MirLowering:
         val disc_s = bs.new_temp(MirType(kind: MirTypeKind.I32))
         bs.emit_const(disc_s, MirConstValue.Int(0), MirType(kind: MirTypeKind.I32))
         val ctor_op = MirOperand(kind: MirOperandKind.Const(
-            MirConstValue.Str("rt_enum_new"),
+            MirConstValue.Str(if is_float: "rt_enum_new_raw_f64" else: "rt_enum_new"),
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType(kind: MirTypeKind.I32), MirType(kind: MirTypeKind.I32), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
         ), call_origin: MirCallOrigin.Runtime)
         val some_raw = bs.emit_call(ctor_op, [mir_operand_copy(eid_s), mir_operand_copy(disc_s), mir_operand_copy(payload_word)], MirType.i64()) ?? LocalId(id: 0)
@@ -1164,7 +1184,11 @@ impl MirLowering:
         val disc_n = bs2.new_temp(MirType(kind: MirTypeKind.I32))
         bs2.emit_const(disc_n, MirConstValue.Int(1), MirType(kind: MirTypeKind.I32))
         val pay_n = bs2.emit_const_int(3)
-        val none_raw = bs2.emit_call(ctor_op, [mir_operand_copy(eid_n), mir_operand_copy(disc_n), mir_operand_copy(pay_n)], MirType.i64()) ?? LocalId(id: 0)
+        val none_ctor_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_enum_new"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType(kind: MirTypeKind.I32), MirType(kind: MirTypeKind.I32), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val none_raw = bs2.emit_call(none_ctor_op, [mir_operand_copy(eid_n), mir_operand_copy(disc_n), mir_operand_copy(pay_n)], MirType.i64()) ?? LocalId(id: 0)
         self.builder = bs2
         val none_tagged = self.tag_enum_construct_result(none_raw)
         var bn2 = self.builder
@@ -1306,13 +1330,15 @@ impl MirLowering:
     me is_plain_tuple_conditional_return_v1(declared: HirType, value: HirExpr) -> bool:
         """The one gate, shared by the implicit tail and lower_return_expr,
         for lowering a conditional value against a declared plain tuple
-        return, so each `(A, B)?` arm is narrowed (lower_block_expected)."""
-        if not self.is_plain_tuple_payload_slot_v1(declared):
+        return, so each `(A, B)?` arm is narrowed (lower_block_expected), or
+        against `any`, so each arm is a tagged word (join_arm_of_type_v1)."""
+        if declared.kind != HirTypeKind.Any and not self.is_plain_tuple_payload_slot_v1(declared):
             return false
         match value.kind:
             case HirExprKind.If(_, _, else_): else_ != None
             case HirExprKind.IfChain(_, else_): else_ != None
             case HirExprKind.MatchCase(_, _): true
+            case HirExprKind.Block(_): declared.kind == HirTypeKind.Any
             case _: false
 
     me option_payload_for_plain_sink(local: LocalId, value_type: HirType) -> LocalId?:
@@ -1362,6 +1388,9 @@ impl MirLowering:
             case _: false
         if not target_matches:
             return local
+        val opened_tuple = self.tuple_list_of_any_v1(self.tuple_of_any_v1(local, declared), declared)
+        if opened_tuple.id != local.id:
+            return opened_tuple
         if val inner = self.option_inner_hir_type_for_local(arg, local):
             val compatible = match (declared.kind, inner.kind):
                 case (HirTypeKind.Str, HirTypeKind.Str): true
@@ -1428,6 +1457,48 @@ impl MirLowering:
                         return wide
                     return self.builder.emit_cast(mir_operand_copy(wide), target)
                 return self.decode_runtime_value(local, target)
+        val target_is_f64 = target.kind == MirTypeKind.F64
+        val target_is_f32 = target.kind == MirTypeKind.F32
+        if target_is_f64 or target_is_f32:
+            val local_mir = self.local_mir_type_of(local) ?? MirType.unit()
+            if local_mir.kind == MirTypeKind.I64 and not self.static_scalar_locals.contains(local.id) and not self.local_is_str(local) and not self.runtime_array_locals.contains(local.id) and not self.runtime_dict_locals.contains(local.id):
+                var known_plain_scalar = false
+                if val known_hir = self.find_local_hir_type(local.id):
+                    match known_hir.kind:
+                        case HirTypeKind.Int(_, _) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Float(_):
+                            known_plain_scalar = true
+                        case _: ()
+                if not known_plain_scalar:
+                    var b = self.builder
+                    val tag_mask = b.emit_const_int(7)
+                    val tag = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(local), mir_operand_copy(tag_mask), MirType.i64())
+                    val heap_tag = b.emit_const_int(1)
+                    val is_heap = b.emit_binop(MirBinOp.Eq, mir_operand_copy(tag), mir_operand_copy(heap_tag), MirType.bool())
+                    val heap_check_block = b.new_block(Some("untyped_f64_heap_check"))
+                    val float_box_block = b.new_block(Some("untyped_f64_box"))
+                    val int_cast_block = b.new_block(Some("untyped_f64_int"))
+                    val merge_block = b.new_block(Some("untyped_f64_merge"))
+                    val out = b.new_temp(target)
+                    b.terminate_if(mir_operand_copy(is_heap), heap_check_block, int_cast_block)
+                    b.switch_to_block(heap_check_block)
+                    self.builder = b
+                    val is_f = self.emit_rt_value_tag_pred_cond("rt_value_is_float", local)
+                    var b_chk = self.builder
+                    b_chk.terminate_if(mir_operand_copy(is_f), float_box_block, int_cast_block)
+                    b_chk.switch_to_block(float_box_block)
+                    self.builder = b_chk
+                    val unboxed_f64 = self.emit_rt_value_as_float(local)
+                    var b_fb = self.builder
+                    val unboxed_target = if target_is_f32: b_fb.emit_cast(mir_operand_copy(unboxed_f64), target) else: unboxed_f64
+                    b_fb.emit_copy(out, unboxed_target)
+                    b_fb.terminate_goto(merge_block)
+                    b_fb.switch_to_block(int_cast_block)
+                    val as_num = b_fb.emit_cast(mir_operand_copy(local), target)
+                    b_fb.emit_copy(out, as_num)
+                    b_fb.terminate_goto(merge_block)
+                    b_fb.switch_to_block(merge_block)
+                    self.builder = b_fb
+                    return out
         local
 
     me match_word_is_key_v1(word: LocalId, key: LocalId) -> LocalId:
@@ -1746,6 +1817,11 @@ impl MirLowering:
         val arm = self.promote_presence_join_arm_v1(arm, expected)
         val arm = self.decode_scalar_call_arm_v1(arm, earlier, expected, beside.has_plain)
         val arm = self.option_beside_absent_arm_v1(arm, expected, beside)
+        if earlier.len() > 0 and mir_expected_join_type_v1(expected) == None:
+            # A tuple beside an `any` takes the form of the first arm.
+            val formed = if self.local_is_list_element_word_v1(earlier[0]): self.box_tuple_for_any_v1(arm) else: self.tuple_of_any_v1(arm, self.find_local_hir_type(earlier[0].id) ?? HirType(kind: HirTypeKind.Unit, span: Span.empty()))
+            if formed.id != arm.id:
+                return formed
         if beside.has_tagged_and_absent and mir_expected_join_type_v1(expected) == None and not optional_join_strict_v1():
             return arm
         if val declared = mir_expected_join_type_v1(expected):
@@ -1753,12 +1829,21 @@ impl MirLowering:
             # or the tagged word of `false` is stored as a true bool.
             if hir_type_is_plain_scalar(declared) and self.local_is_list_element_word_v1(arm):
                 return self.decode_erased_word_v1(arm, self.lower_type(declared), true)
-            return arm
+            match declared.kind:
+                case HirTypeKind.Float(_):
+                    return self.decode_erased_word_v1(arm, self.lower_type(declared), true)
+                case _: ()
+            return self.join_arm_of_type_v1(arm, declared)
         if earlier.len() == 0:
             return arm
         val first = earlier[0]
         val arm_word = self.local_is_list_element_word_v1(arm)
         if arm_word == self.local_is_list_element_word_v1(first):
+            if not arm_word:
+                val first_mir = self.local_mir_type_of(first) ?? MirType.unit()
+                val arm_mir = self.local_mir_type_of(arm) ?? MirType.unit()
+                if (first_mir.kind == MirTypeKind.F64 or first_mir.kind == MirTypeKind.F32) and arm_mir.kind == MirTypeKind.I64:
+                    return self.decode_erased_word_v1(arm, first_mir)
             return arm
         val plain = if arm_word: first else: arm
         if self.local_is_unbound_type_param_word(plain) or self.is_runtime_value_local(plain.id) or self.nil_locals.contains(plain.id) or self.option_none_locals.contains(plain.id):
@@ -1773,6 +1858,32 @@ impl MirLowering:
         if val word_hir = self.find_local_hir_type(first.id):
             self.remember_local_hir_type(boxed.id, word_hir, 0, 0)
         boxed
+
+    me join_arm_of_type_v1(arm: LocalId, declared: HirType) -> LocalId:
+        """An arm of a join declared as a tuple or `any`, in the form of that
+        type: the join keeps no record of which arm was taken."""
+        match declared.kind:
+            case HirTypeKind.Tuple(_): return self.tuple_of_any_v1(arm, declared)
+            case HirTypeKind.Any: ()
+            case _: return arm
+        if self.nil_locals.contains(arm.id) or self.option_none_locals.contains(arm.id):
+            return arm
+        val unit_free = self.box_unit_for_any_v1(self.scalar_option_word_v1(arm, false))
+        val word = self.box_runtime_generic_argument_v1(self.box_tuple_for_any_v1(unit_free))
+        if word.id == arm.id or (self.local_mir_type_of(word) ?? MirType.i64()).kind == MirTypeKind.I64:
+            return word
+        var b = self.builder
+        val tagged = b.emit_cast(mir_operand_copy(word), MirType.i64())
+        self.builder = b
+        self.mark_any_word_v1(tagged)
+        tagged
+
+    me joined_any_v1(joined: LocalId, expected: HirType?) -> LocalId:
+        """The value of a join declared `any`: every arm is a tagged word."""
+        if val declared = mir_expected_join_type_v1(expected):
+            if declared.kind == HirTypeKind.Any and joined.id >= 0 and not self.merge_result_is_payloadless(joined):
+                self.mark_any_word_v1(joined)
+        joined
 
     me option_payload_for_int_sink(local: LocalId, sink_type: HirType, float_only: bool = false) -> LocalId:
         """Payload-typed USE of an Optional local in a declared SCALAR sink
@@ -2121,10 +2232,13 @@ impl MirLowering:
         var decoded = if self.local_is_list_element_word_v1(local): self.decode_erased_word_v1(local, inner_mir, true) else: self.decode_runtime_value(local, inner_mir)
         var b2 = self.builder
         var payload_word = decoded
+        var some_raw_f64 = false
         match inner_mir.kind:
             case MirTypeKind.F64:
+                some_raw_f64 = true
                 payload_word = b2.emit_bitcast(mir_operand_copy(decoded), MirType.i64())
             case MirTypeKind.F32:
+                some_raw_f64 = true
                 val promoted = b2.emit_cast(mir_operand_copy(decoded), MirType.f64())
                 payload_word = b2.emit_bitcast(mir_operand_copy(promoted), MirType.i64())
             case MirTypeKind.I64:
@@ -2140,7 +2254,7 @@ impl MirLowering:
         val some_disc = b2.new_temp(MirType(kind: MirTypeKind.I32))
         b2.emit_const(some_disc, MirConstValue.Int(0), MirType(kind: MirTypeKind.I32))
         val some_ctor = MirOperand(kind: MirOperandKind.Const(
-            MirConstValue.Str("rt_enum_new"),
+            MirConstValue.Str(if some_raw_f64: "rt_enum_new_raw_f64" else: "rt_enum_new"),
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType(kind: MirTypeKind.I32), MirType(kind: MirTypeKind.I32), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
         ), call_origin: MirCallOrigin.Runtime)
         val some_boxed_res = b2.emit_call(some_ctor, [mir_operand_copy(some_enum_id), mir_operand_copy(some_disc), mir_operand_copy(payload_word)], MirType.i64())

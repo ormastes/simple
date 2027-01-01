@@ -1,0 +1,285 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/calls_lambda_lift_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/calls_lambda_capture_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/calls_direct_invoke_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/typed_slots_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/call_args_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/enum_constructor_payload.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_collection_literals_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_array_ops_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_resolution_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_array_hofs_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_runtime_decode_v1.spl
+"""
+Prevention spec for the 7 remaining shapes of
+`native_bounded_generic_function_value_crash_2026-12-31`:
+Covers Sq + Rect + class Disc implementors, empty dict + .set + bracket assign,
+nested/two-fn tuples, list push/insert/index-assign + struct field push,
+optional params (free fn + method + local Some(k)/k/None/lambda), generic fn(T)
+in both arg orders + multi-type-param + explicit type args, array HOFs
+(map/filter/count/any/all + trailing defaults + fn(Area) variable), lambdas
+returning traits (direct, capturing, passed to param, trait-param lambda), and
+cross-module imported bounded generics with no direct call.
+"""
+
+use std.spec.{describe, it, expect}
+use test.helpers.native_program_run.{native_program_output}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val PREV_CONTAINERS_PROG = r"""
+trait Area:
+    fn area() -> f64
+
+struct Sq:
+    side: f64
+
+struct Rect:
+    w: f64
+    h: f64
+
+impl Area for Sq:
+    fn area() -> f64:
+        self.side * self.side
+
+impl Area for Rect:
+    fn area() -> f64:
+        self.w * self.h
+
+fn k<T: Area>(x: T) -> f64:
+    x.area()
+
+fn trait_area(x: Area) -> f64:
+    x.area() + 1.0
+
+struct ListHolder:
+    fns: [fn(Rect) -> f64]
+
+fn main() -> i64:
+    var d1: Dict<text, fn(Sq) -> f64> = {"a": k}
+    d1["b"] = trait_area
+    var d2: Dict<text, fn(Rect) -> f64> = {}
+    d2["r1"] = k
+    d2.set("r2", trait_area)
+    val t1: (fn(Sq) -> f64, text) = (k, "ok")
+    val t2: (fn(Sq) -> f64, fn(Rect) -> f64) = (k, trait_area)
+    val t3: ((fn(Sq) -> f64, i64), fn(Rect) -> f64) = ((k, 7), k)
+    var xs: [fn(Sq) -> f64] = []
+    xs.push(k)
+    xs.push(trait_area)
+    xs.insert(1, k)
+    xs[0] = trait_area
+    var holder = ListHolder(fns: [])
+    holder.fns.push(k)
+    val sq = Sq(side: 3.0)
+    val rc = Rect(w: 2.0, h: 5.0)
+    val a = d1["a"](sq)
+    val b = d1["b"](sq)
+    val c = d2["r1"](rc)
+    val d = d2["r2"](rc)
+    val e = t1.0(sq)
+    val f = t2.0(sq) + t2.1(rc)
+    val g = t3.0.0(sq) + t3.1(rc)
+    val h = xs[0](sq) + xs[1](sq) + xs[2](sq)
+    val j = holder.fns[0](rc)
+    print "{a} {b} {c} {d} {e} {f} {g} {h} {j}"
+    0
+"""
+
+val PREV_OPT_GENERIC_PROG = r"""
+trait Area:
+    fn area() -> f64
+
+struct Sq:
+    side: f64
+
+struct Rect:
+    w: f64
+    h: f64
+
+impl Area for Sq:
+    fn area() -> f64:
+        self.side * self.side
+
+impl Area for Rect:
+    fn area() -> f64:
+        self.w * self.h
+
+fn k<T: Area>(x: T) -> f64:
+    x.area()
+
+fn trait_area(x: Area) -> f64:
+    x.area() + 2.0
+
+fn run_opt(f: (fn(Sq) -> f64)?, s: Sq) -> f64:
+    if val cb = f:
+        return cb(s)
+    -1.0
+
+class Runner:
+    bias: f64
+    me run_rect(f: (fn(Rect) -> f64)?, r: Rect) -> f64:
+        if val cb = f:
+            return cb(r) + self.bias
+        -2.0
+
+fn apply<T>(f: fn(T) -> f64, x: T) -> f64:
+    f(x)
+
+fn apply_rev<T>(x: T, f: fn(T) -> f64) -> f64:
+    f(x)
+
+fn apply_two<A, B>(fa: fn(A) -> f64, fb: fn(B) -> f64, a: A, b: B) -> f64:
+    fa(a) + fb(b)
+
+fn main() -> i64:
+    val sq = Sq(side: 3.0)
+    val rc = Rect(w: 2.0, h: 4.5)
+    val opt_local: (fn(Sq) -> f64)? = Some(k)
+    val o1 = run_opt(Some(k), sq)
+    val o2 = run_opt(k, sq)
+    val o3 = run_opt(trait_area, sq)
+    val o4 = run_opt(\s: s.area() + 3.0, sq)
+    val o5 = run_opt(None, sq)
+    val o6 = run_opt(opt_local, sq)
+    var runner = Runner(bias: 0.5)
+    val m1 = runner.run_rect(Some(k), rc)
+    val m2 = runner.run_rect(k, rc)
+    val g1 = apply(k, sq)
+    val g2 = apply(k, rc)
+    val g3 = apply(trait_area, sq)
+    val g4 = apply_rev(rc, k)
+    val g5 = apply<Sq>(k, sq)
+    val g6 = apply_two(k, trait_area, sq, rc)
+    print "{o1} {o2} {o3} {o4} {o5} {o6} {m1} {m2} {g1} {g2} {g3} {g4} {g5} {g6}"
+    0
+"""
+
+val PREV_HOF_LAMBDA_PROG = r"""
+trait Area:
+    fn area() -> f64
+
+struct Sq:
+    side: f64
+
+struct Rect:
+    w: f64
+    h: f64
+
+impl Area for Sq:
+    fn area() -> f64:
+        self.side * self.side
+
+impl Area for Rect:
+    fn area() -> f64:
+        self.w * self.h
+
+fn k<T: Area>(x: T) -> f64:
+    x.area()
+
+fn scaled<T: Area>(x: T, factor: f64 = 2.0) -> f64:
+    x.area() * factor
+
+fn is_big<T: Area>(x: T) -> bool:
+    x.area() >= 9.0
+
+fn make_and_area(mk: fn(f64) -> Area, p: f64) -> f64:
+    mk(p).area()
+
+fn use_trait_fn(f: fn(Area) -> f64, s: Sq) -> f64:
+    f(s)
+
+fn main() -> i64:
+    val sqs = [Sq(side: 2.0), Sq(side: 3.0), Sq(side: 4.0)]
+    val rcs = [Rect(w: 2.0, h: 3.0), Rect(w: 3.0, h: 4.0)]
+    val m1 = sqs.map(k)
+    val m2 = rcs.map(scaled)
+    val f_var: fn(Area) -> f64 = k
+    val m3 = sqs.map(f_var)
+    val flt = sqs.filter(is_big)
+    val cnt = sqs.count(is_big)
+    val has_big = sqs.any(is_big)
+    val all_big = sqs.all(is_big)
+    val mk_sq: fn(f64) -> Area = \p: Sq(side: p)
+    val bonus = 1.0
+    val mk_rc: fn(f64) -> Area = \p: Rect(w: p, h: p + bonus)
+    val l1 = mk_sq(3.5).area()
+    val l2 = make_and_area(mk_sq, 2.5)
+    val l3 = make_and_area(\p: Rect(w: p, h: 2.0), 4.0)
+    val l4 = mk_rc(3.0).area()
+    val wrap: fn(Area) -> f64 = \a: a.area() * 2.0
+    val l5 = wrap(Sq(side: 3.0))
+    val l6 = use_trait_fn(wrap, Sq(side: 2.0))
+    print "{m1[0]} {m1[2]} {m2[0]} {m2[1]} {m3[1]} {flt.len()} {cnt} {has_big} {all_big} {l1} {l2} {l3} {l4} {l5} {l6}"
+    0
+"""
+
+val IMPORTED_7S_OWN = r"""
+pub trait Area:
+    fn area() -> f64
+
+pub fn k<T: Area>(x: T) -> f64:
+    x.area()
+
+pub fn is_big<T: Area>(x: T) -> bool:
+    x.area() > 5.0
+"""
+
+val IMPORTED_7S_APP = r"""
+use bounded_7s_own.{Area, k, is_big}
+
+struct Sq:
+    side: f64
+
+impl Area for Sq:
+    fn area() -> f64:
+        self.side * self.side
+
+fn run_opt(f: (fn(Sq) -> f64)?) -> f64:
+    if val cb = f:
+        return cb(Sq(side: 3.0))
+    -1.0
+
+fn apply<T>(f: fn(T) -> f64, x: T) -> f64:
+    f(x)
+
+fn use_mk(mk: fn(f64) -> Area, s: f64) -> f64:
+    mk(s).area()
+
+fn main() -> i64:
+    var d: Dict<text, fn(Sq) -> f64> = {"a": k}
+    d["b"] = k
+    val t: (fn(Sq) -> f64, i64) = (k, 1)
+    var xs: [fn(Sq) -> f64] = []
+    xs.push(k)
+    val r1 = d["a"](Sq(side: 2.0)) + d["b"](Sq(side: 3.0))
+    val r2 = t.0(Sq(side: 3.0))
+    val r3 = xs[0](Sq(side: 4.0))
+    val r4 = run_opt(Some(k)) + run_opt(k)
+    val r5 = apply(k, Sq(side: 3.5))
+    val mapped = [Sq(side: 2.0), Sq(side: 3.0)].map(k)
+    val filtered = [Sq(side: 2.0), Sq(side: 3.0)].filter(is_big)
+    val mk: fn(f64) -> Area = \p: Sq(side: p)
+    val r7 = mk(2.5).area() + use_mk(\p: Sq(side: p), 3.0)
+    print "{r1} {r2} {r3} {r4} {r5} {mapped[0]} {mapped[1]} {filtered.len()} {r7}"
+    0
+"""
+
+describe "native bounded-generic function values — 7 remaining shapes (prevention)":
+    it "adapts dicts (literal/empty/assign/set), tuples (mixed/nested), and list push/insert/assign/field":
+        val out = native_program_output(PREV_CONTAINERS_PROG, "bounded_fnval_7s_prev_containers")
+        expect(out.trim()).to_equal("9.0 10.0 10.0 11.0 9.0 20.0 19.0 29.0 10.0")
+
+    it "adapts optional parameters (Some/bare/None/lambda/method) and generic fn(T) (both orders/multi/explicit)":
+        val out = native_program_output(PREV_OPT_GENERIC_PROG, "bounded_fnval_7s_prev_opt_generic")
+        expect(out.trim()).to_equal("9.0 9.0 11.0 12.0 -1.0 9.0 9.5 9.5 9.0 9.0 11.0 9.0 9.0 20.0")
+
+    it "adapts array HOFs (map/filter/count/any/all/defaults/fn-var) and lambdas returning/taking traits":
+        val out = native_program_output(PREV_HOF_LAMBDA_PROG, "bounded_fnval_7s_prev_hof_lambda")
+        expect(out.trim()).to_equal("4.0 16.0 12.0 24.0 9.0 2 2 true false 12.25 6.25 8.0 12.0 18.0 8.0")
+
+    it "adapts all 7 shapes when bounded generics are imported with no direct call":
+        val out = native_modules_output(
+            ["bounded_7s_own", "bounded_7s_app"],
+            [IMPORTED_7S_OWN, IMPORTED_7S_APP],
+            "bounded_fnval_7s_prev_imported"
+        )
+        expect(out.trim()).to_equal("13.0 9.0 16.0 18.0 12.25 4.0 9.0 1 15.25")

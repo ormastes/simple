@@ -68,6 +68,7 @@ use compiler.common.value_access.{compiler_value_discriminant}
 use compiler.frontend.resource_registry.{resource_is_declared, resource_open_symbol, resource_method_symbol}
 use compiler.mir._MirLoweringExpr.method_calls_option_result_v1.*
 use compiler.mir._MirLoweringExpr.method_calls_array_ops_v1.*
+use compiler.mir._MirLowering.struct_refill_v2.*
 use compiler.mir._MirLoweringExpr.method_calls_resolution_v1.*
 use compiler.mir._MirLoweringExpr.method_calls_collection_literals_v1.*
 use compiler.mir._MirLoweringExpr.method_calls_array_hofs_v1.*
@@ -1310,6 +1311,29 @@ impl MirLowering:
                         else:
                             len_symbol = "rt_len"
                     case _: ()
+            # Generic field/index projections (`b.val_[0].len()` on `Box<[[i64]]>`)
+            # can carry a flat placeholder HIR `Int` stamp on `receiver.type_`
+            # even though the lowered local is a proven runtime array/dict/str.
+            if len_symbol == "" and not len_recovery_allowed and resolution_is_unresolved and static_receiver_name == "":
+                val is_projected_recv = match receiver.kind:
+                    case HirExprKind.Field(_, _, _) | HirExprKind.Index(_, _) | HirExprKind.TupleIndex(_, _): true
+                    case _: false
+                if is_projected_recv:
+                    if has_prelowered_method_receiver:
+                        receiver_local = prelowered_method_receiver
+                    else:
+                        receiver_local = self.lower_expr(receiver)
+                        prelowered_method_receiver = receiver_local
+                        has_prelowered_method_receiver = true
+                    receiver_lowered = true
+                    if not self.receiver_local_owns_user_method_v1(receiver_local, method):
+                        if self.local_is_runtime_array(receiver_local):
+                            len_symbol = "rt_len"
+                        elif self.local_is_runtime_dict(receiver_local):
+                            self.runtime_dict_locals[receiver_local.id] = true
+                            len_symbol = "rt_dict_len"
+                        elif self.local_is_str(receiver_local):
+                            len_symbol = "rt_string_char_count"
             if len_symbol != "":
                 if not receiver_lowered:
                     receiver_local = self.lower_expr(receiver)
@@ -1834,6 +1858,7 @@ impl MirLowering:
         # Same shape as the `set` gap documented directly below.
         if receiver_is_dict and method == "clear" and args.len() == 0:
             val receiver_local = if dict_recv_lowered: dict_recv_local else: self.lower_expr(receiver)
+            self.maybe_free_dict_struct_values_before_clear_v3(receiver, receiver_local)
             val clear_op = MirOperand(kind: MirOperandKind.Const(
                 MirConstValue.Str("rt_dict_clear"),
                 MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
@@ -1871,6 +1896,11 @@ impl MirLowering:
                 case _: false
             var raw_key_local = if set_key_is_char and set_key_is_char_lit:
                 self.lower_expr_for_char_slot_v1(args[0].value)
+            elif val set_dk_t = set_dk_opt:
+                if self.tuple_needs_slot_types_v1(set_dk_t):
+                    self.lower_expr_for_slot(args[0].value, set_dk_t)
+                else:
+                    self.lower_expr(args[0].value)
             else:
                 self.lower_expr(args[0].value)
             raw_key_local = self.guard_dict_key_present_v1(args[0].value, raw_key_local, set_dk_opt)
@@ -1885,14 +1915,33 @@ impl MirLowering:
             val key_local = self.box_struct_or_runtime_value_key_v1(raw_key_local, hir_expr_is_tuple_literal_v1(args[0].value))
             val made_key = self.take_tuple_key_v1(key_local)
             val value_expr = self.int_stored_value_v1(receiver, args[1].value)
-            var value_local = self.lower_expr(value_expr)
-            if val dict_type = self.receiver_declared_or_result_type(receiver, receiver_local):
+            val set_dict_type = self.receiver_declared_or_result_type(receiver, receiver_local)
+            var value_local = LocalId(id: 0)
+            var set_fn_lowered = false
+            if val dict_type = set_dict_type:
                 match dict_type.kind:
                     case HirTypeKind.Dict(_, slot):
-                        if slot.kind == HirTypeKind.Any or (self.hir_type_is_bare_type_param(slot) and not self.current_fn_is_class_erased_container_method_v1()):
+                        if self.slot_holds_function_v1(slot) or self.tuple_needs_slot_types_v1(slot):
+                            value_local = self.lower_expr_for_slot(value_expr, slot)
+                            set_fn_lowered = true
+                    case _: ()
+            if not set_fn_lowered:
+                value_local = self.lower_expr(value_expr)
+            var set_dict_slot_handled = false
+            if val dict_type = set_dict_type:
+                match dict_type.kind:
+                    case HirTypeKind.Dict(_, slot):
+                        set_dict_slot_handled = true
+                        if slot.kind == HirTypeKind.Any:
+                            value_local = self.box_value_for_any_v1(value_local, value_expr)
+                        elif (self.hir_type_is_bare_type_param(slot) and not self.current_fn_is_class_erased_container_method_v1()):
                             value_local = self.box_unit_for_any_v1(value_local)
+                        elif self.is_scalar_optional_type(slot) or self.is_text_optional_type_v1(slot):
+                            value_local = self.scalar_option_word_v1(value_local, false)
                         value_local = self.option_payload_for_slot_v1(value_expr, value_local, slot)
                     case _: ()
+            if not set_dict_slot_handled:
+                value_local = self.scalar_option_word_v1(value_local, false)
             var actual_wb_base = wb_base
             if wb_deferred:
                 val loaded_ds = self.emit_wb_receiver_load_v1(receiver, wb_kind, wb_base, wb_index, wb_field_idx, true, receiver_local)

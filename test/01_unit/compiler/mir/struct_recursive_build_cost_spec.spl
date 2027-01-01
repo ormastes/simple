@@ -7,20 +7,28 @@ chain of 1,500 nodes and 648 MB for the 3,000 inserts.
 """
 
 use std.spec.{describe, it, expect}
-use std.io_runtime.{cwd_process, process_run_timeout}
+use std.io_runtime.{cwd_process, process_run_timeout, host_os}
 use test.helpers.native_program_run.{native_program_build}
 
 fn peak_rss_kb(stderr_text: text) -> i64:
-    val marker = "Maximum resident set size (kbytes):"
-    if not stderr_text.contains(marker):
-        return -1
-    stderr_text.split(marker)[1].split("\n")[0].trim().to_int() ?? -1
+    val linux_marker = "Maximum resident set size (kbytes):"
+    if stderr_text.contains(linux_marker):
+        return stderr_text.split(linux_marker)[1].split("\n")[0].trim().to_int() ?? -1
+    val mac_marker = "maximum resident set size"
+    if stderr_text.contains(mac_marker):
+        val before = stderr_text.split(mac_marker)[0]
+        val lines = before.split("\n")
+        val bytes = lines[lines.len() - 1].trim().to_int() ?? -1
+        if bytes > 0:
+            return (bytes + 1023) / 1024
+    -1
 
 fn check_cost(name: text, source: text, expected: text, limit_kb: i64):
     expect(native_program_build(source, name)).to_equal("")
     val exe = cwd_process() + "/build/test/native_program_run/" + name + "/main.exe"
     # The time limit only stops a build that is quadratic again; the memory limit is the test.
-    val (out, err, rc) = process_run_timeout("/usr/bin/time", ["-v", exe], 60000)
+    val time_flag = if host_os() == "macos": "-l" else: "-v"
+    val (out, err, rc) = process_run_timeout("/usr/bin/time", [time_flag, exe], 60000)
     expect(rc).to_equal(0)
     expect(out.trim()).to_equal(expected)
     val peak = peak_rss_kb(err)

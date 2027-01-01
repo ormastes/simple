@@ -1,0 +1,392 @@
+# Prevention spec for draw_ir_adv_native_build_needs_over_24gb_2026-12-31
+#
+# Verifies edge cases, clipping, alpha/opacity blending, borders, rounded
+# corners, dash runs, image scaling/sub-rect, multi-batch embedding offsets,
+# negative/empty/zero-size inputs, honest unsupported-command reporting, and
+# pixel parity with direct SoftwareBackend primitives.
+
+use std.spec.*
+use std.common.ui.draw_ir.{
+    DRAW_IR_BACKEND_CPU,
+    DRAW_IR_EDGE_BEZIER,
+    DRAW_IR_EDGE_STRAIGHT,
+    draw_edge,
+    draw_ir_affine2d,
+    draw_ir_affine_rect,
+    draw_ir_batch,
+    draw_ir_box_with_style,
+    draw_ir_composition,
+    draw_ir_edge_command,
+    draw_ir_embedding_config,
+    draw_ir_fractional_rect,
+    draw_ir_group_command,
+    draw_ir_image_command,
+    draw_ir_no_rect,
+    draw_ir_path_command,
+    draw_ir_point,
+    draw_ir_port_command,
+    draw_ir_rect,
+    draw_ir_rect_bounds,
+    draw_ir_rect_clipped,
+    draw_ir_style_prop,
+    draw_ir_text,
+    draw_ir_text_styled
+}
+use std.gc_async_mut.gpu.engine2d.backend_software.{SoftwareBackend}
+use std.gc_async_mut.gpu.engine2d.draw_ir_software.{
+    software_draw_ir_batch,
+    software_draw_ir_batch_with_images,
+    software_draw_ir_composition,
+    software_draw_ir_composition_owner_with_images,
+    software_draw_ir_image,
+    software_draw_ir_render_composition_cleared
+}
+
+val BLACK: u32 = 0xFF000000u32
+val WHITE: u32 = 0xFFFFFFFFu32
+val RED: u32 = 0xFFFF0000u32
+val GREEN: u32 = 0xFF00FF00u32
+val BLUE: u32 = 0xFF0000FFu32
+val HALF_RED: u32 = 0x80FF0000u32
+val HALF_RED_OVER_BLACK: u32 = 0xFF800000u32
+
+describe "Draw IR software executor prevention":
+
+    it "handles clipping for partially and fully out-of-bounds rect, line, text, and image":
+        val w = 24
+        val h = 24
+        # Batch clip restricts drawing to (4, 4, 12, 12) => x in [4, 16), y in [4, 16)
+        val partial_rect = draw_ir_rect("r-part", 0, 0, 8, 8, RED)
+        val out_rect = draw_ir_rect("r-out", 18, 18, 4, 4, BLUE)
+        val clipped_line = draw_ir_edge_command(
+            draw_edge(
+                "l-clip", "s", "t", DRAW_IR_EDGE_STRAIGHT,
+                [draw_ir_point(0, 10), draw_ir_point(23, 10)],
+                [draw_ir_style_prop("stroke-color", "4278255360")]
+            )
+        )
+        val out_img = draw_ir_image_command("img-out", 18, 0, 2, 2, "img://b", [])
+        val img = software_draw_ir_image("img://b", 2, 2, [BLUE, BLUE, BLUE, BLUE])
+        # Command with empty intersection clip_rect vs batch clip
+        val disjoint_rect = draw_ir_rect_clipped(
+            "r-disjoint", 4, 4, 6, 6, WHITE, draw_ir_rect_bounds(20, 20, 2, 2)
+        )
+
+        val batch = draw_ir_batch(
+            "clip-batch", DRAW_IR_BACKEND_CPU,
+            draw_ir_embedding_config("s", "c", 0, 0, 16, 16, 0, 1000, true),
+            [partial_rect, out_rect, clipped_line, out_img, disjoint_rect]
+        )
+        # Shift batch by (4, 4) with clip (4, 4, 12, 12) using separate batch
+        val batch2 = draw_ir_batch(
+            "clip-shifted", DRAW_IR_BACKEND_CPU,
+            draw_ir_embedding_config("s2", "c2", 4, 4, 12, 12, 0, 1000, true),
+            [
+                draw_ir_rect("r-neg", -4, -4, 8, 8, RED),
+                draw_ir_edge_command(
+                    draw_edge(
+                        "l-shift", "s", "t", DRAW_IR_EDGE_STRAIGHT,
+                        [draw_ir_point(-4, 6), draw_ir_point(18, 6)],
+                        [draw_ir_style_prop("stroke-color", "4278255360")]
+                    )
+                ),
+                draw_ir_image_command("img-part", 10, 0, 4, 2, "img://b", [])
+            ]
+        )
+        val comp = draw_ir_composition("clip-comp", "clip", DRAW_IR_BACKEND_CPU, [batch2])
+        val res = software_draw_ir_render_composition_cleared(w, h, BLACK, comp, [img])
+
+        expect(res.rendered_command_count).to_equal(3)
+        expect(res.skipped_command_count).to_equal(0)
+        # Inside batch clip (4..8, 4..8) painted RED; outside (3, 4) stays BLACK
+        expect(res.pixels[4 + 4 * w]).to_equal(RED)
+        expect(res.pixels[7 + 7 * w]).to_equal(RED)
+        expect(res.pixels[3 + 4 * w]).to_equal(BLACK)
+        expect(res.pixels[4 + 3 * w]).to_equal(BLACK)
+        # Line at y = 4 + 6 = 10: painted for x in [4, 16), untouched at x=3 and x=16
+        expect(res.pixels[4 + 10 * w]).to_equal(GREEN)
+        expect(res.pixels[15 + 10 * w]).to_equal(GREEN)
+        expect(res.pixels[3 + 10 * w]).to_equal(BLACK)
+        expect(res.pixels[16 + 10 * w]).to_equal(BLACK)
+        # Scaled image at (14, 4, 4, 2): clipped to x=14..15, untouched at x=16
+        expect(res.pixels[14 + 4 * w]).to_equal(BLUE)
+        expect(res.pixels[15 + 4 * w]).to_equal(BLUE)
+        expect(res.pixels[16 + 4 * w]).to_equal(BLACK)
+
+        # Also verify batch with disjoint clip does not paint
+        val comp1 = draw_ir_composition("clip-comp-1", "clip1", DRAW_IR_BACKEND_CPU, [batch])
+        val res1 = software_draw_ir_render_composition_cleared(w, h, BLACK, comp1, [img])
+        expect(res1.rendered_command_count).to_equal(5)
+        expect(res1.pixels[18 + 18 * w]).to_equal(BLACK)
+        expect(res1.pixels[18 + 0 * w]).to_equal(BLACK)
+
+    it "supports alpha blending, command opacity-milli, and sub-opaque or zero-opacity batches":
+        val w = 16
+        val h = 16
+        val half_rect = draw_ir_rect("half-red", 0, 0, 4, 4, HALF_RED)
+        val styled_opacity = draw_ir_box_with_style(
+            "op-500", 6, 0, 4, 4, RED,
+            draw_ir_no_rect(), draw_ir_no_rect(), draw_ir_no_rect(), draw_ir_no_rect(),
+            [draw_ir_style_prop("opacity-milli", "500")]
+        )
+        val batch_opaque = draw_ir_batch(
+            "b-op", DRAW_IR_BACKEND_CPU,
+            draw_ir_embedding_config("s", "c", 0, 0, w, h, 0, 1000, false),
+            [half_rect, styled_opacity]
+        )
+        val batch_half = draw_ir_batch(
+            "b-half", DRAW_IR_BACKEND_CPU,
+            draw_ir_embedding_config("s2", "c2", 0, 8, 6, 6, 0, 500, true),
+            [draw_ir_rect("sub-red", 0, 0, 6, 6, RED)]
+        )
+        val batch_zero = draw_ir_batch(
+            "b-zero", DRAW_IR_BACKEND_CPU,
+            draw_ir_embedding_config("s3", "c3", 8, 8, 6, 6, 0, 0, true),
+            [draw_ir_rect("invis", 0, 0, 6, 6, WHITE)]
+        )
+        val comp = draw_ir_composition("alpha-comp", "alpha", DRAW_IR_BACKEND_CPU, [batch_opaque, batch_half, batch_zero])
+        val res = software_draw_ir_render_composition_cleared(w, h, BLACK, comp, [])
+
+        expect(res.rendered_command_count).to_equal(4)
+        expect(res.skipped_command_count).to_equal(0)
+        expect(res.pixels[1 + 1 * w]).to_equal(HALF_RED_OVER_BLACK)
+        # Opacity 500 on 0xFFFF0000 produces blended red strictly between black and full red
+        val p_op = res.pixels[7 + 1 * w]
+        val r_op = ((p_op >> 16u32) & 0xFFu32) as i32
+        expect(r_op).to_be_greater_than(100)
+        expect(r_op).to_be_less_than(160)
+        # Sub-opaque batch at (0, 8) also blends red
+        val p_sub = res.pixels[2 + 10 * w]
+        val r_sub = ((p_sub >> 16u32) & 0xFFu32) as i32
+        expect(r_sub).to_be_greater_than(100)
+        expect(r_sub).to_be_less_than(160)
+        # Zero-opacity batch at (8, 8) leaves BLACK untouched
+        expect(res.pixels[10 + 10 * w]).to_equal(BLACK)
+
+    it "renders border-only, fill-plus-border, rounded rect, and dash-runs commands":
+        val w = 32
+        val h = 32
+        # Border-only rect (transparent fill 0x00000000, 1px RED border)
+        val border_only = draw_ir_box_with_style(
+            "border-only", 2, 2, 8, 8, 0x00000000u32,
+            draw_ir_no_rect(), draw_ir_no_rect(), draw_ir_no_rect(), draw_ir_no_rect(),
+            [
+                draw_ir_style_prop("border-width", "1"),
+                draw_ir_style_prop("border-color", "4294901760")
+            ]
+        )
+        # Fill + per-side border rect (BLUE fill, 2px GREEN top border)
+        val fill_and_border = draw_ir_box_with_style(
+            "fill-border", 14, 2, 8, 8, BLUE,
+            draw_ir_no_rect(), draw_ir_no_rect(), draw_ir_no_rect(), draw_ir_no_rect(),
+            [
+                draw_ir_style_prop("border-top-width", "2"),
+                draw_ir_style_prop("border-top-color", "4278255360")
+            ]
+        )
+        # Rounded rect at (2, 14, 12, 12) with radius 4: corner (2, 14) stays BLACK, center (8, 20) is WHITE
+        val rounded = draw_ir_box_with_style(
+            "rounded", 2, 14, 12, 12, WHITE,
+            draw_ir_no_rect(), draw_ir_no_rect(), draw_ir_no_rect(), draw_ir_no_rect(),
+            [draw_ir_style_prop("border-radius", "4")]
+        )
+        # Dash-runs horizontal line at (16, 20, 10, 2): dashes at [0..3) and [6..9)
+        val dashed = draw_ir_box_with_style(
+            "dashed", 16, 20, 10, 2, 0u32,
+            draw_ir_no_rect(), draw_ir_no_rect(), draw_ir_no_rect(), draw_ir_no_rect(),
+            [draw_ir_style_prop("dash-runs", "0,0,3,4294901760,6,3,4278255360")]
+        )
+        val batch = draw_ir_batch(
+            "styled-rects", DRAW_IR_BACKEND_CPU,
+            draw_ir_embedding_config("s", "c", 0, 0, w, h, 0, 1000, false),
+            [border_only, fill_and_border, rounded, dashed]
+        )
+        val comp = draw_ir_composition("styled-comp", "styled", DRAW_IR_BACKEND_CPU, [batch])
+        val res = software_draw_ir_render_composition_cleared(w, h, BLACK, comp, [])
+
+        expect(res.rendered_command_count).to_equal(4)
+        expect(res.skipped_command_count).to_equal(0)
+        # Border-only: edge is RED, interior is BLACK
+        expect(res.pixels[2 + 2 * w]).to_equal(RED)
+        expect(res.pixels[5 + 5 * w]).to_equal(BLACK)
+        # Fill + top border: top row GREEN, interior BLUE
+        expect(res.pixels[16 + 2 * w]).to_equal(GREEN)
+        expect(res.pixels[16 + 6 * w]).to_equal(BLUE)
+        # Rounded rect: outer corner untouched, center filled
+        expect(res.pixels[2 + 14 * w]).to_equal(BLACK)
+        expect(res.pixels[8 + 20 * w]).to_equal(WHITE)
+        # Dash runs: first dash RED, gap BLACK, second dash GREEN
+        expect(res.pixels[17 + 20 * w]).to_equal(RED)
+        expect(res.pixels[20 + 20 * w]).to_equal(BLACK)
+        expect(res.pixels[23 + 20 * w]).to_equal(GREEN)
+
+    it "supports image scaling, source sub-rect cropping, and alpha image blending":
+        val w = 16
+        val h = 16
+        val atlas = software_draw_ir_image("img://atlas", 2, 2, [RED, GREEN, BLUE, HALF_RED])
+        # Blit only bottom-right 1x1 sub-rect (HALF_RED) scaled to 2x2 at (2, 2)
+        val sub_cmd = draw_ir_image_command(
+            "sub", 2, 2, 2, 2, "img://atlas",
+            [
+                draw_ir_style_prop("src-x", "1"),
+                draw_ir_style_prop("src-y", "1"),
+                draw_ir_style_prop("src-width", "1"),
+                draw_ir_style_prop("src-height", "1")
+            ]
+        )
+        # Blit opaque 2x1 image scaled to 4x2 at (8, 8)
+        val solid = software_draw_ir_image("img://solid", 2, 1, [RED, BLUE])
+        val scaled_cmd = draw_ir_image_command("scaled", 8, 8, 4, 2, "img://solid", [])
+        val batch = draw_ir_batch(
+            "img-ops", DRAW_IR_BACKEND_CPU,
+            draw_ir_embedding_config("s", "c", 0, 0, w, h, 0, 1000, false),
+            [sub_cmd, scaled_cmd]
+        )
+        val comp = draw_ir_composition("img-comp", "img", DRAW_IR_BACKEND_CPU, [batch])
+        val res = software_draw_ir_render_composition_cleared(w, h, BLACK, comp, [atlas, solid])
+
+        expect(res.rendered_command_count).to_equal(2)
+        expect(res.skipped_command_count).to_equal(0)
+        # Sub-rect HALF_RED blended over BLACK
+        val p_sub = res.pixels[2 + 2 * w]
+        val r_sub = ((p_sub >> 16u32) & 0xFFu32) as i32
+        expect(r_sub).to_be_greater_than(115)
+        expect(r_sub).to_be_less_than(140)
+        # Scaled solid image: left half RED, right half BLUE
+        expect(res.pixels[8 + 8 * w]).to_equal(RED)
+        expect(res.pixels[9 + 8 * w]).to_equal(RED)
+        expect(res.pixels[10 + 8 * w]).to_equal(BLUE)
+        expect(res.pixels[11 + 9 * w]).to_equal(BLUE)
+
+    it "handles empty batches, zero-size commands, negative coords, and uninitialized backend safely":
+        # Empty composition
+        val empty_comp = draw_ir_composition("empty", "empty", DRAW_IR_BACKEND_CPU, [])
+        val empty_res = software_draw_ir_render_composition_cleared(8, 8, BLACK, empty_comp, [])
+        expect(empty_res.rendered_command_count).to_equal(0)
+        expect(empty_res.skipped_command_count).to_equal(0)
+        expect(empty_res.unsupported_kinds).to_equal("none")
+        expect(empty_res.pixels.len()).to_equal(64)
+
+        # Zero-size rect and negative coordinates
+        val edge_batch = draw_ir_batch(
+            "zero-neg", DRAW_IR_BACKEND_CPU,
+            draw_ir_embedding_config("s", "c", 0, 0, 8, 8, 0, 1000, false),
+            [
+                draw_ir_rect("zero-w", 2, 2, 0, 4, RED),
+                draw_ir_rect("zero-h", 2, 2, 4, 0, RED),
+                draw_ir_rect("neg-box", -2, -2, 4, 4, GREEN)
+            ]
+        )
+        var sw = SoftwareBackend.create()
+        expect(sw.init_with_initial_color(8, 8, BLACK)).to_be(true)
+        val res = software_draw_ir_batch(sw, edge_batch)
+        expect(res.rendered_command_count).to_equal(3)
+        expect(res.skipped_command_count).to_equal(0)
+        expect(res.pixels[0]).to_equal(GREEN)
+        expect(res.pixels[1 + 1 * 8]).to_equal(GREEN)
+        expect(res.pixels[2 + 2 * 8]).to_equal(BLACK)
+        sw.shutdown()
+
+        # Uninitialized backend fails closed
+        var uninit = SoftwareBackend.create()
+        val fail_res = software_draw_ir_batch(uninit, edge_batch)
+        expect(fail_res.rendered_command_count).to_equal(0)
+        expect(fail_res.skipped_command_count).to_equal(3)
+        expect(fail_res.fallback_required).to_be(true)
+        expect(fail_res.unsupported_kinds).to_equal("uninitialized-backend")
+        expect(fail_res.pixels.len()).to_equal(0)
+
+    it "honestly reports unsupported path, group, port, bezier edge, missing image, glass, and v4 commands":
+        val w = 24
+        val h = 24
+        val pts = [draw_ir_point(2, 2), draw_ir_point(10, 2)]
+        val bezier_edge = draw_ir_edge_command(
+            draw_edge("bez", "a", "b", DRAW_IR_EDGE_BEZIER, pts, [draw_ir_style_prop("stroke-color", "4294901760")])
+        )
+        val glass_rect = draw_ir_box_with_style(
+            "glass", 2, 2, 6, 6, RED,
+            draw_ir_no_rect(), draw_ir_no_rect(), draw_ir_no_rect(), draw_ir_no_rect(),
+            [draw_ir_style_prop("wm-material-request", "window-surface-glass")]
+        )
+        val affine_cmd = draw_ir_affine_rect("aff", 4.0, 4.0, RED, draw_ir_affine2d(1.0, 0.0, 0.0, 1.0, 0.0, 0.0))
+        val frac_cmd = draw_ir_fractional_rect("frac", 1.5, 1.5, 4.0, 4.0, RED)
+        val batch = draw_ir_batch(
+            "mixed-unsupported", DRAW_IR_BACKEND_CPU,
+            draw_ir_embedding_config("s", "c", 0, 0, w, h, 0, 1000, false),
+            [
+                draw_ir_rect("ok-rect", 0, 0, 2, 2, GREEN),
+                draw_ir_path_command("p", pts, []),
+                draw_ir_group_command("g", "root"),
+                draw_ir_port_command("pt", "g", 4, 4),
+                bezier_edge,
+                draw_ir_image_command("missing", 4, 4, 2, 2, "img://missing", []),
+                glass_rect,
+                affine_cmd,
+                frac_cmd
+            ]
+        )
+        val comp = draw_ir_composition("unsup-comp", "unsup", DRAW_IR_BACKEND_CPU, [batch])
+        val res = software_draw_ir_render_composition_cleared(w, h, BLACK, comp, [])
+
+        expect(res.rendered_command_count).to_equal(1)
+        expect(res.skipped_command_count).to_equal(8)
+        expect(res.fallback_required).to_be(true)
+        expect(res.unsupported_kinds).to_contain("path")
+        expect(res.unsupported_kinds).to_contain("group")
+        expect(res.unsupported_kinds).to_contain("port")
+        expect(res.unsupported_kinds).to_contain("edge")
+        expect(res.unsupported_kinds).to_contain("image")
+        expect(res.unsupported_kinds).to_contain("glass-material")
+        expect(res.unsupported_kinds).to_contain("v4-state")
+        expect(res.unsupported_kinds).to_contain("fractional-geometry")
+        # Supported command still rendered cleanly
+        expect(res.pixels[0]).to_equal(GREEN)
+        expect(res.pixels[10 + 10 * w]).to_equal(BLACK)
+
+    it "matches direct SoftwareBackend primitives pixel-for-pixel":
+        val w = 32
+        val h = 32
+        val sprite_px = [RED, GREEN, BLUE, WHITE]
+
+        # Direct SoftwareBackend oracle
+        var oracle = SoftwareBackend.create()
+        expect(oracle.init_with_initial_color(w, h, BLACK)).to_be(true)
+        oracle.draw_rect_filled(2, 2, 8, 6, RED)
+        oracle.draw_line(2, 12, 20, 12, GREEN, 2)
+        oracle.draw_text(2, 16, "OK", WHITE, 12)
+        oracle.draw_image(24, 24, 2, 2, sprite_px)
+        val oracle_px = oracle.read_pixels()
+        oracle.shutdown()
+
+        # Equivalent DrawIR composition via draw_ir_software
+        val img = software_draw_ir_image("img://sprite", 2, 2, sprite_px)
+        val batch = draw_ir_batch(
+            "parity", DRAW_IR_BACKEND_CPU,
+            draw_ir_embedding_config("s", "c", 0, 0, w, h, 0, 1000, false),
+            [
+                draw_ir_rect("r", 2, 2, 8, 6, RED),
+                draw_ir_edge_command(
+                    draw_edge(
+                        "e", "a", "b", DRAW_IR_EDGE_STRAIGHT,
+                        [draw_ir_point(2, 12), draw_ir_point(20, 12)],
+                        [
+                            draw_ir_style_prop("stroke-color", "4278255360"),
+                            draw_ir_style_prop("stroke-width", "2")
+                        ]
+                    )
+                ),
+                draw_ir_text_styled("t", 2, 16, "OK", WHITE, [draw_ir_style_prop("font-size", "12")]),
+                draw_ir_image_command("i", 24, 24, 2, 2, "img://sprite", [])
+            ]
+        )
+        val comp = draw_ir_composition("parity-comp", "parity", DRAW_IR_BACKEND_CPU, [batch])
+        var sw = SoftwareBackend.create()
+        expect(sw.init_with_initial_color(w, h, BLACK)).to_be(true)
+        val owned = software_draw_ir_composition_owner_with_images(sw, comp, [img])
+        var done_sw = owned.backend
+        val res = owned.result
+
+        expect(res.rendered_command_count).to_equal(4)
+        expect(res.skipped_command_count).to_equal(0)
+        expect(res.pixels).to_equal(oracle_px)
+        done_sw.shutdown()

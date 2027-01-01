@@ -495,7 +495,7 @@ impl MirLowering:
                 # describes the general fat-pointer text ABI instead, so it is not
                 # the static slot representation used by literal lowering.
                 case HirTypeKind.Str: Some(self.bootstrap_text_type())
-                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool:
+                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
                     Some(self.lower_type(concrete_type))
                 case _: None
         else:
@@ -737,7 +737,12 @@ fn runtime_module_initializer_supported(const_: HirConst) -> bool:
         # admitted here, so lower_static emitted no static and every later
         # `G = x` died with "assignment target has no local binding".
         case NilLit: true
-        case StringLit(_, interps):
+        case StringLit(text_val, interps):
+            # A char-typed single-scalar literal folds to an i32 code point
+            # static constant (native_module_char_variable_does_not_build_2026-12-31)
+            # and needs no runtime string boxing.
+            if const_.type_.kind == HirTypeKind.Char and not string_literal_has_runtime_interpolations(interps):
+                return mir_single_scalar_code_point(text_val).is_none()
             # Any stored text slot needs a boxed runtime string, including
             # immutable exported values read through imported global storage.
             # Private immutable literals remain inlinable constants.
@@ -1121,6 +1126,8 @@ pub fn mir_lowering_for_target(symbols: SymbolTable, target_context: MirTargetCo
         struct_field_over_type_param: {},
         generic_instance_field_types: {},
         generic_instance_field_struct_names: {},
+        path_cow_wb_cloned: {},
+        path_cow_wb_depth: {},
         erased_callback_record_bindings: {},
         struct_field_repr_name: {},
         struct_field_hir_type: {},
@@ -1259,7 +1266,15 @@ pub fn mir_lowering_for_target(symbols: SymbolTable, target_context: MirTargetCo
         m6_struct_ctor_copy_params: {},
         rsf_body_flags_cache: {},
         rsf_harmless_fns: {},
-        rsf_module_fn_index: {}
+        rsf_module_fn_index: {},
+        m6_fresh_prim_array_returns: {},
+        m6_fresh_text_array_returns: {},
+        m6_fresh_tuple_returns: {},
+        xmod_m6_fresh_prim_arrays: {},
+        xmod_m6_fresh_text_arrays: {},
+        xmod_m6_fresh_tuples: {},
+        xmod_m6_fresh_structs: {},
+        xmod_m6_fresh_bad: {}
     )
 
 impl MirLowering:
@@ -3625,6 +3640,8 @@ impl MirLowering:
             self.module_fn_declared_returns = {}
             self.module_fn_params = {}
         self.module_me_methods = {}
+        # Set again from the HIR module at the start of every lower_module.
+        self.local_annotation_provenance = {}
         if not self.ambient_bootstrap_enabled():
             self.field_map = {}
             self.bitfield_map = {}
@@ -4392,6 +4409,7 @@ impl MirLowering:
             self.register_declaration_provider_globals_v1(module)
         else:
             self.register_imported_global_bindings(module, providers)
+        self.register_imported_untyped_callable_returns_v1(module, providers)
         mir_section_profile_mark("p7_globals", module.name)
 
         if bootstrap_mode:
@@ -5566,7 +5584,11 @@ impl MirLowering:
                     case _: self.lower_type(const_.type_)
             case _:
                 match const_.value.kind:
-                    case StringLit(_, _): self.bootstrap_text_type()
+                    case StringLit(_, _):
+                        if const_.type_.kind == HirTypeKind.Char:
+                            MirType(kind: MirTypeKind.Char)
+                        else:
+                            self.bootstrap_text_type()
                     case Binary(_, _, _):
                         # A runtime module initializer overwrites this static
                         # later on the ordinary path, but bootstrap functions
@@ -5713,6 +5735,27 @@ impl MirLowering:
             case DictLit(_, _, _): value_type = MirType.i64()
             case _: ()
         self.register_local_dict_const_symbol_type_v1(const_)
+        if const_.symbol.id >= 0 and self.symbols.symbols.has(const_.symbol.id):
+            if val inferred_global_hir = self.find_local_hir_type(value.id):
+                var keep_inferred_global = self.tuple_needs_slot_types_v1(inferred_global_hir)
+                if not keep_inferred_global:
+                    match inferred_global_hir.kind:
+                        case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem):
+                            keep_inferred_global = self.tuple_needs_slot_types_v1(elem)
+                        case _: ()
+                if keep_inferred_global:
+                    var existing_global_sym: HirSymbol = self.symbols.symbols[const_.symbol.id]
+                    val sym_unresolved = if val existing_ty = existing_global_sym.type_:
+                        match existing_ty.kind:
+                            case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any: true
+                            case _: false
+                    else:
+                        true
+                    if sym_unresolved:
+                        existing_global_sym.type_ = Some(inferred_global_hir)
+                        var syms_g = self.symbols
+                        syms_g.symbols[const_.symbol.id] = existing_global_sym
+                        self.symbols = syms_g
         # The size of the literal is only the first size of the array: any
         # function of the module may shorten it, through a `val` name as well,
         # so a read must not take that size for a proof. HIR does not keep the
