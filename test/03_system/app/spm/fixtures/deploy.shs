@@ -1,0 +1,75 @@
+#!/bin/sh
+set -eu
+umask 077
+HOME=$(mktemp -d)
+export HOME
+trap 'rm -rf "$HOME"' EXIT
+service=src/app/spm/deploy.shs
+sh "$service" init
+root=$HOME/.spm-deploy
+for target in macos ios android windows ubuntu spm; do
+    dir=$root/$target
+    printf 'fixture' > "$dir/artifact"
+    printf 'fixture' > "$dir/login"
+    case "$target" in spm|ubuntu) ;; *) printf 'fixture' > "$dir/signing-key" ;; esac
+    cat > "$dir/tool" <<'TOOL'
+#!/bin/sh
+set -eu
+[ "$#" = 1 ] && [ . -ef "$HOME/.spm-deploy/$SPM_TARGET" ] || exit 2
+[ -z "${UNTRUSTED:-}" ] || exit 3
+echo confidential
+echo confidential >&2
+case "$1" in
+    check) [ ! -f block ] ;;
+    publish) echo "$SPM_TARGET" >> "$HOME/submissions" ;;
+    *) exit 4 ;;
+esac
+TOOL
+    chmod 700 "$dir/tool"
+done
+export UNTRUSTED=fixture
+out=$(printf '%s\n' 'check android' 'publish android' 'check ../spm' 'bad' | sh "$service" serve 2>&1)
+[ "$out" = 'android ready
+error disabled
+error invalid-target
+error invalid-request' ]
+[ ! -e "$HOME/submissions" ]
+echo 'PASS private server protocol'
+dir=$root/ios
+printf '%s\n' '#!/bin/sh' 'echo "$2" >> route-log' 'exec "$@"' > "$dir/orch"
+chmod 700 "$dir/orch"
+out=$(printf 'publish ios\n' | sh "$service" serve --allow-publish)
+[ "$out" = 'ios submitted' ]
+[ "$(cat "$dir/route-log")" = 'check
+publish' ]
+cp "$dir/orch" "$dir/container"
+chmod 700 "$dir/container"
+reject() {
+    if response=$(sh "$service" publish ios); then exit 1; fi
+    [ "$response" = "ios error $1" ]
+    [ "$(cat "$HOME/submissions")" = ios ]
+}
+reject ambiguous-route
+rm "$dir/orch"
+chmod 644 "$dir/login"
+reject login
+chmod 600 "$dir/login"
+mv "$dir/signing-key" "$dir/real-key"
+ln -s real-key "$dir/signing-key"
+reject signing-key
+mv -f "$dir/real-key" "$dir/signing-key"
+mkdir "$dir/.busy"
+reject busy
+rmdir "$dir/.busy"
+touch "$dir/block"
+reject preflight
+rm "$dir/block" "$HOME/submissions"
+echo 'PASS route, permission, symlink, lock and preflight checks'
+sh "$service" publish all
+[ "$(cat "$HOME/submissions")" = 'macos
+ios
+android
+windows
+ubuntu
+spm' ]
+echo 'PASS six local fixture submissions'
