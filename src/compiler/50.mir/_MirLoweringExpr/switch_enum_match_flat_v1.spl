@@ -115,11 +115,12 @@ impl MirLowering:
         for raw_arm in arms:
             val arm: HirMatchArm = raw_arm
             match arm.pattern.kind:
-                case Enum(etype, variant, _):
+                case Enum(etype, variant, epayload):
                     val arm_owner = self.enum_match_type_owner_key(etype)
                     val is_option_arm = arm_owner == "" or self.enum_bare_of(arm_owner) == "Option"
-                    if is_option_arm and (variant == "Some" or variant == "None"): return subject
-                    names_variant = true
+                    if is_option_arm and variant == "Some": return subject
+                    if not (is_option_arm and variant == "None" and epayload == None):
+                        names_variant = true
                 case _: ()
         if not names_variant: return subject
         val signature = MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)
@@ -320,8 +321,9 @@ impl MirLowering:
             while shape_i < source_arms.len():
                 val shape_arm: HirMatchArm = source_arms[shape_i]
                 match shape_arm.pattern.kind:
-                    case Enum(shape_etype, shape_variant, _):
-                        if self.enum_match_type_owner_key(shape_etype) == "" and self.enum_variant_discriminant(shape_lookup, shape_variant) < 0:
+                    case Enum(shape_etype, shape_variant, shape_epayload):
+                        val shape_opened_none = scrut_local.id != scrut_word.id and shape_variant == "None" and shape_epayload == None
+                        if not shape_opened_none and self.enum_match_type_owner_key(shape_etype) == "" and self.enum_variant_discriminant(shape_lookup, shape_variant) < 0:
                             self.error_fatal("enum match: retained subject owner '{shape_lookup}' does not declare bare arm variant '{shape_variant}'; the subject's recorded type is not trustworthy here -- annotate the subject or qualify the variant", Some(shape_arm.pattern.span))
                             scrut_enum_key = ""
                             scrut_enum_name = ""
@@ -475,6 +477,28 @@ impl MirLowering:
             match arm.pattern.kind:
                 case Enum(etype, variant, epayload):
                     val pattern_owner = self.enum_match_type_owner_key(etype)
+                    val opened_option_none_arm = (
+                        scrut_local.id != scrut_word.id and
+                        variant == "None" and
+                        epayload == None and
+                        (pattern_owner == "" or self.enum_bare_of(pattern_owner) == "Option")
+                    )
+                    if opened_option_none_arm:
+                        val none_binds: [SymbolId] = []
+                        val none_bind_pos: [i64] = []
+                        enum_discs = enum_discs.push(0)
+                        enum_binds = enum_binds.push(none_binds)
+                        enum_bind_pos = enum_bind_pos.push(none_bind_pos)
+                        enum_arities = enum_arities.push(0)
+                        enum_variants = enum_variants.push("")
+                        enum_deep_flags = enum_deep_flags.push(0)
+                        enum_opt_arm_modes = enum_opt_arm_modes.push(0)
+                        enum_arm_srcidx = enum_arm_srcidx.push(ai)
+                        enum_arm_kinds = enum_arm_kinds.push(1)
+                        enum_arm_owner_keys = enum_arm_owner_keys.push("")
+                        has_literal_arm = true
+                        ai = ai + 1
+                        continue
                     if scrut_enum_lookup != "" and pattern_owner != "" and pattern_owner != scrut_enum_lookup:
                         self.error_fatal(
                             "enum match: pattern owner '{pattern_owner}' does not match subject owner '{scrut_enum_lookup}'",
@@ -721,10 +745,12 @@ impl MirLowering:
                     match nil_lit.kind:
                         case HirExprKind.NilLit: nil_arm = true
                         case _: ()
-                    val mixed_dynamic_literal = scrut_enum_lookup == "" and (
+                    val opened_literal_ok = scrut_local.id != scrut_word.id and (nil_arm or hir_literal_pattern_supported_in_mixed_enum_match_v1(nil_lit))
+                    val dynamic_literal_ok = scrut_enum_lookup == "" and (
                         (not nil_arm and hir_literal_pattern_supported_in_mixed_enum_match_v1(nil_lit)) or
                         (nil_arm and (match_has_non_nil_literal or match_has_non_none_enum))
                     )
+                    val mixed_dynamic_literal = opened_literal_ok or dynamic_literal_ok
                     if mixed_dynamic_literal:
                         val lit_binds: [SymbolId] = []
                         val lit_bind_pos: [i64] = []
@@ -1090,6 +1116,15 @@ impl MirLowering:
                 match semantic_pattern_arm.pattern.kind:
                     case HirPatternKind.Literal(lit_arm_expr):
                         cmp_local = self.emit_mixed_enum_literal_match_cond_v1(scrut_word, lit_arm_expr, next_block, semantic_pattern_arm.pattern.span)
+                    case Enum(none_etype, "None", None):
+                        val none_owner = self.enum_match_type_owner_key(none_etype)
+                        val none_fn_name = if none_owner == "": "rt_is_none_variant" else: "rt_is_none"
+                        val none_fn = MirOperand(kind: MirOperandKind.Const(
+                            MirConstValue.Str(none_fn_name),
+                            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
+                        ), call_origin: MirCallOrigin.Runtime)
+                        val none_res = self.builder.emit_call(none_fn, [mir_operand_copy(scrut_word)], MirType.bool())
+                        cmp_local = none_res ?? self.builder.emit_const_bool(false)
                     case _:
                         cmp_local = self.builder.emit_const_bool(false)
             else:
@@ -1158,16 +1193,19 @@ impl MirLowering:
                     case _:
                         ()
                 val deep_owner = if enum_arm_owner_keys[ci] != "": enum_arm_owner_keys[ci] elif enum_key != "": enum_key else: enum_name
+                val deep_owner_bare = self.enum_bare_of(deep_owner)
+                val deep_is_builtin_wrapper = deep_owner_bare == "" or deep_owner_bare == "Result" or deep_owner_bare == "Option"
                 val deep_enum_type = self.enum_arm_payload_instance_v1(deep_arm, scrutinee_enum_type)
                 var deep_subject_owner = ""
                 var deep_subject_optional = false
                 var deep_subject_payload_type: HirType? = None
-                if val deep_payload_type = self.result_variant_payload_type(scrutinee, enum_variants[ci], scrut_local.id):
-                    deep_subject_payload_type = Some(deep_payload_type)
-                    deep_subject_owner = self.enum_match_type_owner_key(deep_payload_type)
-                    match deep_payload_type.kind:
-                        case HirTypeKind.Optional(_): deep_subject_optional = true
-                        case _: ()
+                if deep_is_builtin_wrapper:
+                    if val deep_payload_type = self.result_variant_payload_type(scrutinee, enum_variants[ci], scrut_local.id):
+                        deep_subject_payload_type = Some(deep_payload_type)
+                        deep_subject_owner = self.enum_match_type_owner_key(deep_payload_type)
+                        match deep_payload_type.kind:
+                            case HirTypeKind.Optional(_): deep_subject_optional = true
+                            case _: ()
                 self.emit_enum_payload_deep(scrut_local, arm_payload, payload_symbol, next_block, true, deep_arm.pattern.span, deep_owner, enum_variants[ci], enum_semantic_capture, semantic_pattern_root, deep_subject_owner, deep_subject_optional, deep_enum_type, deep_subject_payload_type)
                 # The pre-existing `b_arm.switch_to_block(arm_block)` just
                 # below performs the actual switch into arm_block for BOTH
@@ -1195,9 +1233,12 @@ impl MirLowering:
                 # stamped by rt_enum_new_raw_f64 are boxed losslessly into
                 # RtCoreFloat instead of arriving as integer bits at float sinks.
                 val payload_owner_key = if enum_arm_owner_keys[ci] != "": enum_arm_owner_keys[ci] elif enum_key != "": enum_key else: enum_name
+                val payload_owner_bare = self.enum_bare_of(payload_owner_key)
+                val is_builtin_result_or_option = payload_owner_bare == "" or payload_owner_bare == "Result" or payload_owner_bare == "Option"
+                val is_builtin_option = payload_owner_bare == "Option"
                 val payload_key = "{payload_owner_key}::{enum_variants[ci]}"
                 val payload_struct = self.enum_payload_struct_names.get(payload_key)
-                val result_payload_type = self.result_variant_payload_type(scrutinee, enum_variants[ci], scrut_local.id)
+                val result_payload_type = if is_builtin_result_or_option: self.result_variant_payload_type(scrutinee, enum_variants[ci], scrut_local.id) else: None
                 val pre_err_owner_present = enum_name == "Result" and enum_variants[ci] == "Err" and self.result_err_record_owners.contains(scrut_local.id)
                 val pre_exact_err_record = pre_err_owner_present and ((self.result_err_record_owners.get(scrut_local.id) ?? "") != "" or result_payload_type == None)
                 val pre_exact_optional_record = enum_name == "Option" and enum_variants[ci] == "Some" and self.optional_record_owners.contains(scrut_local.id)
@@ -1216,7 +1257,7 @@ impl MirLowering:
                                     case Some(found_bind_symbol): found_bind_symbol.type_
                                     case _: None
                 var pre_effective_payload_type: HirType? = pre_payload_hir_type
-                if pre_effective_payload_type == None:
+                if pre_effective_payload_type == None and is_builtin_option:
                     if val pre_option_inner = self.option_inner_hir_type_for_local(scrutinee, scrut_local):
                         pre_effective_payload_type = Some(pre_option_inner)
                 var untyped_enum_payload = false
@@ -1310,7 +1351,7 @@ impl MirLowering:
                         scrutinee_payload_struct = self.optional_record_owners.get(scrut_local.id) ?? ""
                     elif exact_err_record:
                         scrutinee_payload_struct = self.checked_result_err_record_owner(scrut_local.id, scrutinee.span)
-                    elif enum_variants[ci] == "Some" and self.option_inner_hir_type_for_local(scrutinee, scrut_local) != None and self.struct_value_syms.contains(scrut_local.id):
+                    elif is_builtin_option and enum_variants[ci] == "Some" and self.option_inner_hir_type_for_local(scrutinee, scrut_local) != None and self.struct_value_syms.contains(scrut_local.id):
                         # mcp_record_array_owner_loss_2026_10_11 (#3079).
                         # An optional call stored in a local retains its exact
                         # provider layout; the bare Some payload registry is
@@ -1320,12 +1361,12 @@ impl MirLowering:
                             scrutinee_payload_is_trait = true
                         else:
                             scrutinee_payload_struct = self.struct_value_syms[scrut_local.id]
-                    elif val safe_payload_name = self.result_variant_payload_struct_name(scrutinee, enum_variants[ci]):
+                    elif is_builtin_result_or_option and self.result_variant_payload_struct_name(scrutinee, enum_variants[ci]) != None:
                         # Cross-module-safe: resolved by NAME
                         # (bootstrap_fn_ret_ok_shape_*), never by dereferencing
                         # a possibly-foreign-module SymbolId. See
                         # result_variant_payload_struct_name's doc comment.
-                        scrutinee_payload_struct = safe_payload_name
+                        scrutinee_payload_struct = self.result_variant_payload_struct_name(scrutinee, enum_variants[ci]) ?? ""
                     elif val known_rpt = result_payload_type:
                         match known_rpt.kind:
                             case HirTypeKind.Named(rpt_sym, _):
@@ -1384,7 +1425,7 @@ impl MirLowering:
                     # sniffing the lowered shape. Collections and records also
                     # need this declaration for subsequent receiver dispatch.
                     var effective_payload_type: HirType? = payload_hir_type
-                    if effective_payload_type == None:
+                    if effective_payload_type == None and is_builtin_option:
                         if val option_inner = self.option_inner_hir_type_for_local(scrutinee, scrut_local):
                             effective_payload_type = Some(option_inner)
                     if val eff_pt = effective_payload_type:
