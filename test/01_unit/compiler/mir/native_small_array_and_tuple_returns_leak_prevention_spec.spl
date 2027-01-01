@@ -1,0 +1,391 @@
+# Covers: src/compiler/50.mir/_MirLoweringStmts/typed_slots_v1.spl
+# Covers: src/compiler/50.mir/_MirLowering/returned_struct_free_objects_v1.spl
+# Covers: src/compiler/50.mir/_MirLowering/returned_struct_free_structs_v1.spl
+# Covers: src/compiler/50.mir/array_move/mir_m6_ownership_v1.spl
+"""
+Prevention spec for `native_small_array_and_tuple_returns_leak_2026_12_31`:
+verifies zero UAF and zero double-free under `MallocScribble=1`,
+`MallocGuardEdges=1`, `SIMPLE_MEM_HARDEN=1`, and `SIMPLE_ARRAY_FREE_QUARANTINE=1`
+(plus `SIMPLE_NATIVE_TEXT_RC=3` composition and cross-module safety) across:
+  - returning a received returned array/tuple/mixed-tuple out of the caller
+  - returning an extracted owned slot out of a returned tuple (`text`, `[f64]`, `Vec3`)
+  - storing returned arrays/tuples/extracted slots in struct fields, arrays, dicts,
+    and captured closures
+  - aliasing (`val b = a`, conditional `if cond: a else: b`, `var` reassign after alias)
+  - borrowing / returning parameters and module globals (must never free caller/global)
+  - duplicate slot locals `(s, s)` and `(v, v)` (must never double-free)
+  - escaping elements from returned `[text]` arrays (`val v = mk_arr_text(i); return v[0]`)
+  - loop `break` / `continue` / early `return` paths
+  - cross-module escaping & borrowed parameter returns.
+"""
+
+use std.spec.{describe, it, expect}
+use std.env.variables.{env_get, env_has, env_set, env_unset}
+use std.io_runtime.{cwd_process, host_os, process_run_timeout}
+use test.helpers.native_program_run.{native_program_build}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val PREVENTION_SRC = """
+struct Vec3:
+    x: f64
+    y: f64
+    z: f64
+
+struct ArrHolder:
+    arr: [f64]
+    tup: (f64, f64, f64)
+    label: text
+
+class PersistentStore:
+    arr: [f64]
+    tup: (f64, f64, f64)
+
+fn mk_arr_f64(a: f64, b: f64, c: f64) -> [f64]:
+    [a, b, c]
+
+fn mk_arr_text(i: i64) -> [text]:
+    ["t_" + i.to_text(), "lit_b", "lit_c"]
+
+fn mk_tup_f64(a: f64, b: f64, c: f64) -> (f64, f64, f64):
+    (a, b, c)
+
+fn mk_tup_mixed(i: i64) -> (text, f64, i64):
+    ("m_" + i.to_text(), 2.5, i)
+
+fn mk_tup_arr(a: f64, b: f64) -> ([f64], f64):
+    ([a, b, a + b], a * b)
+
+fn mk_tup_struct(a: f64, b: f64) -> (Vec3, f64):
+    (Vec3(x: a, y: b, z: a + b), a * b)
+
+# Forwarding / escaping returns: MUST NOT free before return!
+fn relay_arr(a: f64) -> [f64]:
+    val r = mk_arr_f64(a, a + 1.0, a + 2.0)
+    r
+
+fn relay_tup(a: f64) -> (f64, f64, f64):
+    val t = mk_tup_f64(a, a + 1.0, a + 2.0)
+    t
+
+fn relay_mixed(i: i64) -> (text, f64, i64):
+    mk_tup_mixed(i)
+
+fn keep_slot_text(i: i64) -> text:
+    val (s, _, _) = mk_tup_mixed(i)
+    s
+
+fn keep_slot_arr(a: f64) -> [f64]:
+    val (xs, _) = mk_tup_arr(a, a + 1.0)
+    xs
+
+fn keep_slot_struct(a: f64) -> Vec3:
+    val (v, _) = mk_tup_struct(a, a + 1.0)
+    v
+
+fn keep_text_elem(i: i64) -> text:
+    val v = mk_arr_text(i)
+    v[0]
+
+fn keep_multiread_slot(i: i64) -> text:
+    val t = mk_tup_mixed(i)
+    val a = t.0
+    val b = t.0
+    if i % 2 == 0:
+        return a
+    b
+
+# Borrowed / global / duplicate-slot functions: MUST NOT free caller/global or double-free!
+fn id_arr(xs: [f64]) -> [f64]:
+    xs
+
+fn id_tup(t: (f64, f64, f64)) -> (f64, f64, f64):
+    t
+
+fn get_store_arr(st: PersistentStore) -> [f64]:
+    st.arr
+
+fn get_store_tup(st: PersistentStore) -> (f64, f64, f64):
+    st.tup
+
+fn branch_borrow_arr(c: bool, xs: [f64]) -> [f64]:
+    if c:
+        return [1.0, 2.0, 3.0]
+    xs
+
+fn branch_borrow_tup(c: bool, t: (f64, f64, f64)) -> (f64, f64, f64):
+    if c:
+        return (1.0, 2.0, 3.0)
+    t
+
+fn tup_from_params(s: text, xs: [f64]) -> (text, [f64], i64):
+    (s, xs, 7)
+
+fn dup_slot_text(i: i64) -> (text, text):
+    val s = "dup_" + i.to_text()
+    (s, s)
+
+fn dup_slot_arr(a: f64) -> ([f64], [f64]):
+    val v = [a, a + 1.0]
+    (v, v)
+
+fn churn():
+    var acc: f64 = 0.0
+    for i in 0..500:
+        val v = mk_arr_f64(9.0, 8.0, 7.0)
+        val (x, y, z) = mk_tup_f64(9.0, 8.0, 7.0)
+        val (s, f, n) = mk_tup_mixed(i)
+        acc = acc + v[0] + x + y + z + f + s.len().to_f64() + n.to_f64()
+    if acc < 0.0:
+        print "impossible"
+
+fn case0_return_and_slots() -> text:
+    val a = relay_arr(10.0)
+    val t = relay_tup(20.0)
+    val m = relay_mixed(42)
+    val s = keep_slot_text(77)
+    val xs = keep_slot_arr(5.0)
+    val v = keep_slot_struct(3.0)
+    val te = keep_text_elem(99)
+    val mr0 = keep_multiread_slot(10)
+    val mr1 = keep_multiread_slot(11)
+    churn()
+    val sum = (a[0] + a[1] + a[2] + t.0 + t.1 + t.2 + xs[2] + v.z).to_int()
+    "c0:{sum}|{m.0}|{s}|{te}|{mr0}|{mr1}"
+
+fn case1_store_containers_and_closures() -> text:
+    var arrs: [[f64]] = []
+    var tups: [(f64, f64, f64)] = []
+    var strs: [text] = []
+    var d: Dict<text, text> = {}
+    for i in 0..50:
+        val fi = i.to_f64()
+        arrs.push(mk_arr_f64(fi, fi + 1.0, fi + 2.0))
+        tups.push(mk_tup_f64(fi, fi + 10.0, fi + 20.0))
+        val (ms, _, _) = mk_tup_mixed(i)
+        strs.push(ms)
+        val (ds, _, _) = mk_tup_mixed(i + 100)
+        d["k_" + i.to_text()] = ds
+    val h = ArrHolder(arr: mk_arr_f64(1.0, 2.0, 3.0), tup: mk_tup_f64(4.0, 5.0, 6.0), label: keep_slot_text(88))
+    val cap_a = mk_arr_f64(7.0, 8.0, 9.0)
+    val cap_t = mk_tup_f64(10.0, 11.0, 12.0)
+    val f = \: (cap_a[2] + cap_t.2).to_int()
+    churn()
+    val a49 = arrs[49]
+    val t49 = tups[49]
+    val hsum = (h.arr[2] + h.tup.2 + a49[0] + t49.1).to_int()
+    val d49 = d["k_49"] ?? ""
+    "c1:{hsum}|{h.label}|{strs[49]}|{d49}|{f()}"
+
+fn case2_aliasing_and_joins() -> text:
+    val a = mk_arr_f64(1.0, 2.0, 3.0)
+    val b = a
+    var t = mk_tup_f64(10.0, 20.0, 30.0)
+    val talias = t
+    t = mk_tup_f64(40.0, 50.0, 60.0)
+    var jsum: f64 = 0.0
+    for i in 0..200:
+        val jt = if i % 2 == 0: mk_tup_f64(1.0, 2.0, 3.0) else: mk_tup_f64(4.0, 5.0, 6.0)
+        jsum = jsum + jt.0 + jt.1 + jt.2
+    churn()
+    val keep_sum = (a[0] + b[2] + talias.0 + t.2).to_int()
+    "c2:{keep_sum}|{jsum.to_int()}"
+
+fn case3_borrow_globals_and_dup_slots() -> text:
+    val st = PersistentStore(arr: [10.0, 20.0, 30.0], tup: (11.0, 22.0, 33.0))
+    val mine_a = mk_arr_f64(100.0, 200.0, 300.0)
+    val mine_t = mk_tup_f64(101.0, 202.0, 303.0)
+    val mine_s = "alive_" + 777.to_text()
+    var acc: f64 = 0.0
+    for i in 0..200:
+        val ba = id_arr(mine_a)
+        val bt = id_tup(mine_t)
+        val ga = get_store_arr(st)
+        val gt = get_store_tup(st)
+        val bba = branch_borrow_arr(i % 2 == 0, mine_a)
+        val bbt = branch_borrow_tup(i % 2 == 0, mine_t)
+        val (ps, pa, pn) = tup_from_params(mine_s, mine_a)
+        val (d1, d2) = dup_slot_text(i)
+        val (da1, da2) = dup_slot_arr(i.to_f64())
+        acc = acc + ba[0] + bt.0 + ga[0] + gt.0 + bba[0] + bbt.0 + pa[0] + (ps.len() + pn + d1.len() + d2.len()).to_f64() + da1[0] + da2[1]
+    churn()
+    val still_ok = (mine_a[2] + mine_t.2 + st.arr[2] + st.tup.2).to_int()
+    "c3:{still_ok}|{mine_s}|{acc.to_int()}"
+
+fn case4_loop_break_continue_early_return(limit: i64, do_break: bool) -> i64:
+    var acc: f64 = 0.0
+    for i in 0..limit:
+        val v = mk_arr_f64(1.0, 2.0, 3.0)
+        val (x, y, z) = mk_tup_f64(1.0, 2.0, 3.0)
+        val (s, f, n) = mk_tup_mixed(i)
+        if i % 5 == 0:
+            acc = acc + v[0] + x + f
+            continue
+        if do_break and i == 151:
+            acc = acc + v[1] + y + s.len().to_f64()
+            break
+        if i == 999:
+            return (acc + v[2] + z + n.to_f64()).to_int()
+        acc = acc + v[2] + z + f
+    acc.to_int()
+
+extern fn native_program_case() -> i64
+
+fn main() -> i64:
+    val c = native_program_case()
+    if c == 0:
+        print case0_return_and_slots()
+    elif c == 1:
+        print case1_store_containers_and_closures()
+    elif c == 2:
+        print case2_aliasing_and_joins()
+    elif c == 3:
+        print case3_borrow_globals_and_dup_slots()
+    elif c == 4:
+        val r1 = case4_loop_break_continue_early_return(200, true)
+        val r2 = case4_loop_break_continue_early_return(1000, false)
+        print "c4:{r1}|{r2}"
+    0
+"""
+
+val XMOD_SAFE_PROV_SRC = """
+pub class XStore:
+    arr: [f64]
+    tup: (f64, f64, f64)
+
+pub fn xp_arr(a: f64, b: f64, c: f64) -> [f64]:
+    [a, b, c]
+
+pub fn xp_tup(a: f64, b: f64, c: f64) -> (f64, f64, f64):
+    (a, b, c)
+
+pub fn xp_mixed(i: i64) -> (text, [f64], i64):
+    ("xp_" + i.to_text(), [1.0, 2.0, 3.0], i)
+
+pub fn xp_id_arr(xs: [f64]) -> [f64]:
+    xs
+
+pub fn xp_id_tup(t: (f64, f64, f64)) -> (f64, f64, f64):
+    t
+
+pub fn xp_store_arr(st: XStore) -> [f64]:
+    st.arr
+
+pub fn xp_store_tup(st: XStore) -> (f64, f64, f64):
+    st.tup
+"""
+
+val XMOD_SAFE_MAIN_SRC = """
+use xmod_safe_prov.{XStore, xp_arr, xp_tup, xp_mixed, xp_id_arr, xp_id_tup, xp_store_arr, xp_store_tup}
+
+fn keep_x_arr() -> [f64]:
+    xp_arr(1.0, 2.0, 3.0)
+
+fn keep_x_tup() -> (f64, f64, f64):
+    xp_tup(4.0, 5.0, 6.0)
+
+fn keep_x_slot(i: i64) -> text:
+    val (s, _, _) = xp_mixed(i)
+    s
+
+fn main() -> i64:
+    val xst = XStore(arr: [7.0, 8.0, 9.0], tup: (17.0, 18.0, 19.0))
+    val local_a = xp_arr(10.0, 20.0, 30.0)
+    val local_t = xp_tup(40.0, 50.0, 60.0)
+    val kept_a = keep_x_arr()
+    val kept_t = keep_x_tup()
+    val kept_s = keep_x_slot(55)
+    var acc: f64 = 0.0
+    for i in 0..200:
+        val ba = xp_id_arr(local_a)
+        val bt = xp_id_tup(local_t)
+        val ga = xp_store_arr(xst)
+        val gt = xp_store_tup(xst)
+        val (ms, ma, mn) = xp_mixed(i)
+        acc = acc + ba[0] + bt.0 + ga[0] + gt.0 + ma[2] + (ms.len() + mn).to_f64()
+    val res = (local_a[2] + local_t.2 + kept_a[2] + kept_t.2 + xst.arr[2] + xst.tup.2).to_int()
+    print "xmod:{res}|{kept_s}|{acc.to_int()}"
+    0
+"""
+
+fn run_hardened(exe: text, case_id: i64) -> (i64, text, text):
+    val (out, err, rc) = process_run_timeout(
+        "env",
+        [
+            "MallocScribble=1",
+            "MallocGuardEdges=1",
+            "SIMPLE_MEM_HARDEN=1",
+            "SIMPLE_ARRAY_FREE_QUARANTINE=1",
+            exe,
+            case_id.to_text()
+        ],
+        60000
+    )
+    (rc, out.trim(), err)
+
+describe "native small array and tuple returns memory safety under hardening (prevention)":
+    it "has zero UAF and zero double-free under MallocScribble + MallocGuardEdges + SIMPLE_MEM_HARDEN":
+        val prog_name = "native_small_ret_prevention_v1"
+        expect(native_program_build(PREVENTION_SRC, prog_name)).to_equal("")
+        val exe = cwd_process() + "/build/test/native_program_run/" + prog_name + "/main.exe"
+
+        val (rc0, out0, _) = run_hardened(exe, 0)
+        expect(rc0).to_equal(0)
+        expect(out0).to_equal("c0:114|m_42|m_77|t_99|m_10|m_11")
+
+        val (rc1, out1, _) = run_hardened(exe, 1)
+        expect(rc1).to_equal(0)
+        expect(out1).to_equal("c1:117|m_88|m_49|m_149|21")
+
+        val (rc2, out2, _) = run_hardened(exe, 2)
+        expect(rc2).to_equal(0)
+        expect(out2).to_equal("c2:74|2100")
+
+        val (rc3, out3, _) = run_hardened(exe, 3)
+        expect(rc3).to_equal(0)
+        expect(out3).to_equal("c3:666|alive_777|130480")
+
+        val (rc4, out4, _) = run_hardened(exe, 4)
+        expect(rc4).to_equal(0)
+        expect(out4).to_equal("c4:1168|8696")
+
+    it "composes cleanly with SIMPLE_NATIVE_TEXT_RC=3 under hardening":
+        val had_rc = env_has("SIMPLE_NATIVE_TEXT_RC")
+        val prev_rc = env_get("SIMPLE_NATIVE_TEXT_RC") ?? ""
+        val _s = env_set("SIMPLE_NATIVE_TEXT_RC", "3")
+        val prog_name = "native_small_ret_prevention_rc3_v1"
+        val build_err = native_program_build(PREVENTION_SRC, prog_name)
+        if had_rc:
+            val _r = env_set("SIMPLE_NATIVE_TEXT_RC", prev_rc)
+        else:
+            val _r = env_unset("SIMPLE_NATIVE_TEXT_RC")
+        expect(build_err).to_equal("")
+        val exe = cwd_process() + "/build/test/native_program_run/" + prog_name + "/main.exe"
+
+        val (rc0, out0, _) = run_hardened(exe, 0)
+        expect(rc0).to_equal(0)
+        expect(out0).to_equal("c0:114|m_42|m_77|t_99|m_10|m_11")
+
+        val (rc1, out1, _) = run_hardened(exe, 1)
+        expect(rc1).to_equal(0)
+        expect(out1).to_equal("c1:117|m_88|m_49|m_149|21")
+
+        val (rc2, out2, _) = run_hardened(exe, 2)
+        expect(rc2).to_equal(0)
+        expect(out2).to_equal("c2:74|2100")
+
+        val (rc3, out3, _) = run_hardened(exe, 3)
+        expect(rc3).to_equal(0)
+        expect(out3).to_equal("c3:666|alive_777|130480")
+
+        val (rc4, out4, _) = run_hardened(exe, 4)
+        expect(rc4).to_equal(0)
+        expect(out4).to_equal("c4:1168|8696")
+
+    it "preserves cross-module escaping and borrowed parameter/global returns under hardening":
+        val prog_name = "native_small_ret_xmod_prevention_v1"
+        val out_init = native_modules_output(["xmod_safe_prov", "xmod_safe_main"], [XMOD_SAFE_PROV_SRC, XMOD_SAFE_MAIN_SRC], prog_name)
+        expect(out_init.trim()).to_equal("xmod:127|xp_55|36390")
+        val exe = cwd_process() + "/build/test/native_program_run/" + prog_name + "/main.exe"
+        val (rc, out, _) = run_hardened(exe, 0)
+        expect(rc).to_equal(0)
+        expect(out).to_equal("xmod:127|xp_55|36390")

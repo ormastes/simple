@@ -1,0 +1,212 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/calls_lambda_lift_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/typed_slots_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_collection_literals_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_array_ops_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_resolution_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/calls_direct_invoke_v1.spl
+"""
+Reproducer spec for the 7 remaining shapes of
+`native_bounded_generic_function_value_crash_2026-12-31`:
+1. dict value: `val d: Dict<text, fn(Sq) -> f64> = {"a": k}` and `d["b"] = k` -> `d["a"](Sq(side: 3.5))`
+2. tuple member: `val t: (fn(Sq) -> f64, i64) = (k, 1)` -> `t.0(Sq(side: 3.5))`
+3. push into a list: `var xs: [fn(Sq) -> f64] = []; xs.push(k)` -> `xs[0](Sq(side: 3.5))`
+4. optional parameter: `fn run(f: (fn(Sq) -> f64)?) -> f64` called with `run(Some(k))` and `run(k)`
+5. generic `f: fn(T)`: `fn apply<T>(f: fn(T) -> f64, x: T) -> f64` called with `apply(k, Sq(side: 3.5))`
+6. `map(k)` (and `.filter`): `[Sq(side: 2.0), Sq(side: 3.0)].map(k)`
+7. lambda returning a trait: `val mk: fn(f64) -> Area = \p: Sq(side: p)` -> `mk(3.5).area()`
+   and lambda passed to a param `fn(f64) -> Area`
+"""
+
+use std.spec.{describe, it, expect}
+use test.helpers.native_program_run.{native_program_output}
+
+val SHAPE1_DICT_PROG = r"""
+trait Area:
+    fn area() -> f64
+
+struct Sq:
+    side: f64
+
+impl Area for Sq:
+    fn area() -> f64:
+        self.side * self.side
+
+fn k<T: Area>(x: T) -> f64:
+    x.area()
+
+fn main() -> i64:
+    var d: Dict<text, fn(Sq) -> f64> = {"a": k}
+    d["b"] = k
+    val r1 = d["a"](Sq(side: 3.5))
+    val r2 = d["b"](Sq(side: 2.5))
+    print "{r1} {r2}"
+    0
+"""
+
+val SHAPE2_TUPLE_PROG = r"""
+trait Area:
+    fn area() -> f64
+
+struct Sq:
+    side: f64
+
+impl Area for Sq:
+    fn area() -> f64:
+        self.side * self.side
+
+fn k<T: Area>(x: T) -> f64:
+    x.area()
+
+fn main() -> i64:
+    val t: (fn(Sq) -> f64, i64) = (k, 1)
+    val r = t.0(Sq(side: 3.5))
+    print "{r} {t.1}"
+    0
+"""
+
+val SHAPE3_PUSH_PROG = r"""
+trait Area:
+    fn area() -> f64
+
+struct Sq:
+    side: f64
+
+impl Area for Sq:
+    fn area() -> f64:
+        self.side * self.side
+
+fn k<T: Area>(x: T) -> f64:
+    x.area()
+
+fn main() -> i64:
+    var xs: [fn(Sq) -> f64] = []
+    xs.push(k)
+    val r = xs[0](Sq(side: 3.5))
+    print "{r}"
+    0
+"""
+
+val SHAPE4_OPT_PARAM_PROG = r"""
+trait Area:
+    fn area() -> f64
+
+struct Sq:
+    side: f64
+
+impl Area for Sq:
+    fn area() -> f64:
+        self.side * self.side
+
+fn k<T: Area>(x: T) -> f64:
+    x.area()
+
+fn run(f: (fn(Sq) -> f64)?) -> f64:
+    if val cb = f:
+        return cb(Sq(side: 3.5))
+    -1.0
+
+fn main() -> i64:
+    val r1 = run(Some(k))
+    val r2 = run(k)
+    val r3 = run(None)
+    print "{r1} {r2} {r3}"
+    0
+"""
+
+val SHAPE5_GENERIC_FN_PROG = r"""
+trait Area:
+    fn area() -> f64
+
+struct Sq:
+    side: f64
+
+impl Area for Sq:
+    fn area() -> f64:
+        self.side * self.side
+
+fn k<T: Area>(x: T) -> f64:
+    x.area()
+
+fn apply<T>(f: fn(T) -> f64, x: T) -> f64:
+    f(x)
+
+fn main() -> i64:
+    val r = apply(k, Sq(side: 3.5))
+    print "{r}"
+    0
+"""
+
+val SHAPE6_MAP_PROG = r"""
+trait Area:
+    fn area() -> f64
+
+struct Sq:
+    side: f64
+
+impl Area for Sq:
+    fn area() -> f64:
+        self.side * self.side
+
+fn k<T: Area>(x: T) -> f64:
+    x.area()
+
+fn is_big<T: Area>(x: T) -> bool:
+    x.area() > 5.0
+
+fn main() -> i64:
+    val areas = [Sq(side: 2.0), Sq(side: 3.0)].map(k)
+    val big = [Sq(side: 2.0), Sq(side: 3.0)].filter(is_big)
+    print "{areas[0]} {areas[1]} {big.len()}"
+    0
+"""
+
+val SHAPE7_LAMBDA_TRAIT_RET_PROG = r"""
+trait Area:
+    fn area() -> f64
+
+struct Sq:
+    side: f64
+
+impl Area for Sq:
+    fn area() -> f64:
+        self.side * self.side
+
+fn make_and_area(mk: fn(f64) -> Area, s: f64) -> f64:
+    mk(s).area()
+
+fn main() -> i64:
+    val mk: fn(f64) -> Area = \p: Sq(side: p)
+    val r1 = mk(3.5).area()
+    val r2 = make_and_area(\p: Sq(side: p), 2.5)
+    print "{r1} {r2}"
+    0
+"""
+
+describe "native bounded-generic function values — 7 remaining shapes (repro)":
+    it "shape 1: dict literal value and dict index assignment":
+        val out = native_program_output(SHAPE1_DICT_PROG, "bounded_fnval_7s_dict")
+        expect(out.trim()).to_equal("12.25 6.25")
+
+    it "shape 2: tuple member":
+        val out = native_program_output(SHAPE2_TUPLE_PROG, "bounded_fnval_7s_tuple")
+        expect(out.trim()).to_equal("12.25 1")
+
+    it "shape 3: push into a list":
+        val out = native_program_output(SHAPE3_PUSH_PROG, "bounded_fnval_7s_push")
+        expect(out.trim()).to_equal("12.25")
+
+    it "shape 4: optional parameter with Some(k), k, and None":
+        val out = native_program_output(SHAPE4_OPT_PARAM_PROG, "bounded_fnval_7s_opt_param")
+        expect(out.trim()).to_equal("12.25 12.25 -1.0")
+
+    it "shape 5: generic f: fn(T) callback parameter":
+        val out = native_program_output(SHAPE5_GENERIC_FN_PROG, "bounded_fnval_7s_generic_fn")
+        expect(out.trim()).to_equal("12.25")
+
+    it "shape 6: array map(k) and filter(is_big)":
+        val out = native_program_output(SHAPE6_MAP_PROG, "bounded_fnval_7s_map")
+        expect(out.trim()).to_equal("4.0 9.0 1")
+
+    it "shape 7: lambda returning a trait in binding and call argument":
+        val out = native_program_output(SHAPE7_LAMBDA_TRAIT_RET_PROG, "bounded_fnval_7s_lambda_trait")
+        expect(out.trim()).to_equal("12.25 6.25")
