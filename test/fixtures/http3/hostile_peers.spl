@@ -52,6 +52,8 @@ fn receive(socket: QuicUdpSocket, client: QuicConnection) -> text:
     while true:
         match socket.recv_from(65535):
             case Received(data, _):
+                # Late repeats for another client can end this one.
+                if not _QSESS.contains(client.handle): return last
                 val s = _QSESS[client.handle]
                 if s.established:
                     match unprotect_quic_packet(data, 0, 8, s.crypto.server_app_keys, s.crypto.app_largest_pn):
@@ -190,6 +192,26 @@ fn main():
         own.send_to(finished, port)
         server = h3_server_process(server).0
         print "slow, {one.0}: {began}, {state_of(server)}"
+        h3_server_close(server)
+
+    # Three clients with one connection id on one socket: what the servers repeat for
+    # one comes to the next. It can end a client, and this program goes on.
+    val shared = QuicUdpSocket.bind("127.0.0.1:0").unwrap()
+    shared.set_read_timeout(20)
+    for count in 1..4:
+        server = h3_server_new("127.0.0.1", 0, quic_config_server_tls("h3", [chain[0]], filled(34), NOW))
+        val port = "127.0.0.1:{server.port}"
+        client = quic_connect("localhost", "0a02030405060708", config)
+        send(shared, client, port)
+        server = h3_server_process(server).0
+        receive(shared, client)
+        print "client {count} on one socket: {if _QSESS.contains(client.handle): "there" else: "ended"}"
+        val later = quic_get_outgoing_bytes(client).packets
+        # The server repeats its packets meanwhile.
+        thread_sleep(1100)
+        server = h3_server_process(server).0
+        for packet in later.slice(0, 1): shared.send_to(packet, port)
+        server = h3_server_process(server).0
         h3_server_close(server)
 
     # 20 packets of strangers are tried in a second; then a client has to come again.
