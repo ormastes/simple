@@ -309,6 +309,8 @@ pub(super) struct StoredArrayCopyPlanner<'p> {
     /// Cache for `body_param_not_retained` keyed by `(body_ptr, local_idx, allow_for_callee)`.
     /// `false` is inserted while active so recursive cycles conservatively count as retaining.
     non_retaining_cache: std::cell::RefCell<HashMap<(usize, usize, bool), bool>>,
+    /// Cache for `body_param_reaches_external_sink` at depth 0, keyed by `(body_ptr, local_idx)`.
+    external_sink_cache: std::cell::RefCell<HashMap<(usize, usize), bool>>,
     /// Addresses of the stored value expressions that get `rt_array_copy`.
     pub out: HashSet<usize>,
     /// Stored value-struct locals (expression address) and the array-field
@@ -1372,7 +1374,9 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                         (&func.kind, args.iter().position(|a| std::ptr::eq(c, a)))
                     {
                         let is_direct_place = self.array_local(c).is_some() || self.struct_local(c).is_some();
-                        if !is_direct_place && self.callee_param_reaches_external_sink(callee, pos, 0) {
+                        if !is_direct_place
+                            && self.callee_param_reaches_external_sink(callee, pos, 0, &mut HashMap::new())
+                        {
                             (Some(EXTERNAL_SINK_HOLDER), Some(vec![Pat::Any]))
                         } else if !is_direct_place
                             && !is_scalar(e.ty)
@@ -1697,17 +1701,24 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         rest: &[HirStmt],
         frames: &[Frame<'_>],
     ) -> bool {
-        self.list_reaches_external_sink(names, rest, 0)
+        let mut seen = HashMap::new();
+        self.list_reaches_external_sink(names, rest, 0, &mut seen)
             || frames.iter().any(|f| {
                 f.loop_cond
-                    .is_some_and(|c| self.expr_reaches_external_sink(names, c, 0))
+                    .is_some_and(|c| self.expr_reaches_external_sink(names, c, 0, &mut seen))
                     || f.loop_body
-                        .is_some_and(|b| self.list_reaches_external_sink(names, b, 0))
-                    || self.list_reaches_external_sink(names, f.rest, 0)
+                        .is_some_and(|b| self.list_reaches_external_sink(names, b, 0, &mut seen))
+                    || self.list_reaches_external_sink(names, f.rest, 0, &mut seen)
             })
     }
 
-    fn list_reaches_external_sink(&self, names: &[(usize, Vec<Pat>)], list: &[HirStmt], depth: usize) -> bool {
+    fn list_reaches_external_sink(
+        &self,
+        names: &[(usize, Vec<Pat>)],
+        list: &[HirStmt],
+        depth: usize,
+        seen: &mut HashMap<(usize, usize), usize>,
+    ) -> bool {
         let carries = |e: &HirExpr| {
             (!(self.no_buffer)(e.ty) || e.ty == TypeId::ANY) && names.iter().any(|(n, _)| mentions(e, *n))
         };
@@ -1720,14 +1731,20 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             direct_assign
                 || stmt_direct_exprs(stmt)
                     .into_iter()
-                    .any(|e| self.expr_reaches_external_sink(names, e, depth))
+                    .any(|e| self.expr_reaches_external_sink(names, e, depth, seen))
                 || child_stmt_lists(stmt)
                     .into_iter()
-                    .any(|l| self.list_reaches_external_sink(names, l, depth))
+                    .any(|l| self.list_reaches_external_sink(names, l, depth, seen))
         })
     }
 
-    fn expr_reaches_external_sink(&self, names: &[(usize, Vec<Pat>)], e: &HirExpr, depth: usize) -> bool {
+    fn expr_reaches_external_sink(
+        &self,
+        names: &[(usize, Vec<Pat>)],
+        e: &HirExpr,
+        depth: usize,
+        seen: &mut HashMap<(usize, usize), usize>,
+    ) -> bool {
         let carries = |arg: &HirExpr| {
             (!(self.no_buffer)(arg.ty) || arg.ty == TypeId::ANY) && names.iter().any(|(n, _)| mentions(arg, *n))
         };
@@ -1751,7 +1768,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                     for (pos, a) in args.iter().enumerate() {
                         if carries(a) {
                             if let Some(Some((body, idx))) = (self.method_param)(receiver.ty, method, pos) {
-                                if self.body_param_reaches_external_sink(body, idx, depth + 1) {
+                                if self.body_param_reaches_external_sink(body, idx, depth + 1, seen) {
                                     return true;
                                 }
                             }
@@ -1766,7 +1783,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                     }
                     if depth < 6 {
                         for (pos, a) in args.iter().enumerate() {
-                            if carries(a) && self.callee_param_reaches_external_sink(callee, pos, depth + 1) {
+                            if carries(a) && self.callee_param_reaches_external_sink(callee, pos, depth + 1, seen) {
                                 return true;
                             }
                         }
@@ -1774,7 +1791,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 }
             }
             HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
-                if self.list_reaches_external_sink(names, stmts, depth) {
+                if self.list_reaches_external_sink(names, stmts, depth, seen) {
                     return true;
                 }
             }
@@ -1784,27 +1801,53 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         expr_children(e, &mut children);
         children
             .into_iter()
-            .any(|c| self.expr_reaches_external_sink(names, c, depth))
+            .any(|c| self.expr_reaches_external_sink(names, c, depth, seen))
     }
 
-    fn callee_param_reaches_external_sink(&self, callee: &str, pos: usize, depth: usize) -> bool {
+    fn callee_param_reaches_external_sink(
+        &self,
+        callee: &str,
+        pos: usize,
+        depth: usize,
+        seen: &mut HashMap<(usize, usize), usize>,
+    ) -> bool {
         if depth >= 6 || is_pointer_identity_callee(callee) {
             return false;
         }
         let Some((body, idx)) = (self.callee_param)(callee, pos) else {
             return false;
         };
-        self.body_param_reaches_external_sink(body, idx, depth)
+        self.body_param_reaches_external_sink(body, idx, depth, seen)
     }
 
-    fn body_param_reaches_external_sink(&self, body: &[HirStmt], idx: usize, depth: usize) -> bool {
+    fn body_param_reaches_external_sink(
+        &self,
+        body: &[HirStmt],
+        idx: usize,
+        depth: usize,
+        seen: &mut HashMap<(usize, usize), usize>,
+    ) -> bool {
         if depth >= 6 {
             return false;
         }
-        match holder_names(idx, &[], body, &[], self.is_array) {
-            Some(names) => self.list_reaches_external_sink(&names, body, depth),
-            None => false,
+        let key = (body.as_ptr() as usize, idx);
+        if let Some(&cached) = self.external_sink_cache.borrow().get(&key) {
+            if !cached || depth == 0 {
+                return cached;
+            }
         }
+        if seen.get(&key).is_some_and(|&best| best <= depth) {
+            return false;
+        }
+        seen.insert(key, depth);
+        let hit = match holder_names(idx, &[], body, &[], self.is_array) {
+            Some(names) => self.list_reaches_external_sink(&names, body, depth, seen),
+            None => false,
+        };
+        if depth == 0 {
+            self.external_sink_cache.borrow_mut().insert(key, hit);
+        }
+        hit
     }
 
     fn add_out_struct(&mut self, v: &HirExpr, paths: Vec<Vec<usize>>) {
@@ -4614,6 +4657,7 @@ impl<'a> MirLowerer<'a> {
             },
             disjoint_cache: Default::default(),
             non_retaining_cache: Default::default(),
+            external_sink_cache: Default::default(),
             out: HashSet::new(),
             out_struct: Default::default(),
             takes: Default::default(),
@@ -8353,6 +8397,7 @@ mod exit_read_after_tests {
             escaping_unknown_callee: &|callee| callee.starts_with("imp_"),
             disjoint_cache: Default::default(),
             non_retaining_cache: Default::default(),
+            external_sink_cache: Default::default(),
             out,
             out_struct,
             takes: Default::default(),
