@@ -846,22 +846,31 @@ impl MirLowering:
                     if generic_owner != "":
                         bare_param = self.generic_field_param_name(generic_owner, field_idx)
                         if bare_param != "" or self.generic_field_is_over_param(generic_owner, field_idx):
-                            if bare_param == "":
-                                # `items: [T]` / `first: T?` read off a base whose
-                                # HIR type carries the instance's arguments: prefer
-                                # substituting the declared field type with the
-                                # base's concrete type arguments over `expr_value.type_`
-                                # (HIR can stamp an erased `[i64]` on `m.items` for
-                                # `Many<Rec>` when `Rec` itself has an `[i64]` field,
-                                # which would decode the `Rec` pointer with `>> 3`).
-                                val substituted_field: HirType? = self.generic_instance_field_substituted(generic_owner, base_local, field_idx)
-                                if val present_substituted = substituted_field:
-                                    val substituted_t: HirType = present_substituted
-                                    val (sub_type, sub_nested) = self.instance_field_mir_type(substituted_t)
+                            # Prefer the receiver's own instantiated HIR type
+                            # arguments first (both `items: [T]` and bare
+                            # `val_: T`), then the receiver's own construct-site
+                            # `generic_instance_field_types`, and only fall back
+                            # to `instance_field_stamp(expr_value)` when the
+                            # receiver carries no instance metadata: HIR can
+                            # stamp an erased/unrelated type from another
+                            # construct site onto `expr_value.type_` (e.g.
+                            # `[i64]` on `Box<[[i64]]>.val_` or a later
+                            # `Box<Pair>.val_`).
+                            val substituted_field: HirType? = self.generic_instance_field_substituted(generic_owner, base_local, field_idx)
+                            if val present_substituted = substituted_field:
+                                val substituted_t: HirType = present_substituted
+                                val (sub_type, sub_nested) = self.instance_field_mir_type(substituted_t)
+                                generic_field_resolved = true
+                                generic_field_hir = substituted_field
+                                field_type = sub_type
+                                generic_field_nested_name = sub_nested
+                            if not generic_field_resolved and bare_param != "":
+                                val (gf_resolved, gf_type, gf_nested) = self.generic_instance_field_type(generic_owner, base_local, field_idx)
+                                if gf_resolved:
                                     generic_field_resolved = true
-                                    generic_field_hir = substituted_field
-                                    field_type = sub_type
-                                    generic_field_nested_name = sub_nested
+                                    field_type = gf_type
+                                    generic_field_nested_name = gf_nested
+                                    generic_field_hir = self.generic_instance_field_hir_arg(generic_owner, base_local, field_idx)
                             if not generic_field_resolved:
                                 # In the erased body of `fn f<T>` the field is `T` or
                                 # `[T]` still; a stamp that names a type there (`[i64]`)
@@ -875,14 +884,7 @@ impl MirLowering:
                                     field_type = st_type
                                     generic_field_nested_name = st_nested
                                 elif bare_param != "":
-                                    val (gf_resolved, gf_type, gf_nested) = self.generic_instance_field_type(generic_owner, base_local, field_idx)
-                                    if gf_resolved:
-                                        generic_field_resolved = true
-                                        field_type = gf_type
-                                        generic_field_nested_name = gf_nested
-                                        generic_field_hir = self.generic_instance_field_hir_arg(generic_owner, base_local, field_idx)
-                                    else:
-                                        generic_field_unknown_param = bare_param
+                                    generic_field_unknown_param = bare_param
                     var read_field_type = field_type
                     # A bare `T` field of a generic struct holds the tagged word
                     # (see the constructor): a read through a known instance
@@ -990,6 +992,19 @@ impl MirLowering:
                                     case HirTypeKind.Optional(_):
                                         self.native_trait_concrete_option_locals[final_field_result.id] = true
                                     case _: ()
+                        else:
+                            match field_type.kind:
+                                case MirTypeKind.Array(ft_elem, _) | MirTypeKind.Slice(ft_elem):
+                                    self.runtime_array_locals[final_field_result.id] = true
+                                    self.mark_runtime_value_local(final_field_result.id)
+                                    match ft_elem.kind:
+                                        case MirTypeKind.Array(_, _) | MirTypeKind.Slice(_):
+                                            self.array_element_struct_syms[final_field_result.id] = "__runtime_array__"
+                                        case _: ()
+                                case MirTypeKind.Dict(_, _):
+                                    self.runtime_dict_locals[final_field_result.id] = true
+                                    self.mark_runtime_value_local(final_field_result.id)
+                                case _: ()
                         self.release_field_temp_object_v1(base, lowered_field_base, base_local, field_temp_suppressed)
                         return final_field_result
                     # Keep chained aggregate and array-field identity on the
