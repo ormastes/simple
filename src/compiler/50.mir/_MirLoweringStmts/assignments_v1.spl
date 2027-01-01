@@ -882,9 +882,10 @@ impl MirLowering:
             return false
         val layout = rsf_refill_entry_layout_v2(matched_entry)
         val is_deep = rsf_refill_entry_is_deep_v2(matched_entry)
+        val is_s4 = rsf_refill_entry_is_s4_v4(matched_entry)
         val source = assigned_expression_v1(value_kind, span)
         if self.struct_store_refills_v1(source, value) and self.refill_fits_v1(sid, slot, value):
-            self.emit_store_into_own_block_v2(LocalId(id: self.struct_refill_own[key]), LocalId(id: self.struct_refill_own[key + "#scope"]), slot == "", holder, field_index, value, value_kind, layout, is_deep)
+            self.emit_store_into_own_block_v2(LocalId(id: self.struct_refill_own[key]), LocalId(id: self.struct_refill_own[key + "#scope"]), slot == "", holder, field_index, value, value_kind, layout, is_deep, is_s4)
             return true
         self.forget_own_block_v2(key, layout, is_deep, Some(value))
         false
@@ -1063,14 +1064,15 @@ impl MirLowering:
             else:
                 var assigned_value = value_local
                 val assigned_rhs_expr = assigned_expression_v1(value_kind, span)
-                if self.local_is_runtime_dict(assigned_value) and not self.option_value_locals.contains(assigned_value.id) and not self.nil_locals.contains(assigned_value.id) and not self.m6_in_pointer_identity_context_v1() and self.local_hir_type_isolation_state(assigned_value.id) != 1 and (mir_expr_kind_may_alias_place(assigned_rhs_expr.kind) or self.local_is_symbol_bound(assigned_value)) and not (self.m6_value_ownership_enabled_v1() and self.m6_store_source_is_dead_movable_v1(assigned_rhs_expr)):
+                if self.local_is_runtime_dict(assigned_value) and not self.option_value_locals.contains(assigned_value.id) and not self.nil_locals.contains(assigned_value.id) and not self.m6_in_pointer_identity_context_v1() and self.local_hir_type_isolation_state(assigned_value.id) != 1 and (mir_expr_kind_may_alias_place(assigned_rhs_expr.kind) or self.local_is_symbol_bound(assigned_value)) and not (self.m6_value_ownership_enabled_v1() and not self.rsf_expr_is_planned_refill_var_v4(assigned_rhs_expr) and self.m6_store_source_is_dead_movable_v1(assigned_rhs_expr)):
                     val dict_g_ty = self.local_mir_type_of(assigned_value) ?? g_type
-                    val (b_dc, copied_dict) = mir_copy_dict_value_v1(self.builder, assigned_value, dict_g_ty)
-                    self.builder = b_dc
+                    val copied_dict = self.emit_copy_dict_value_v4(assigned_value, dict_g_ty)
                     self.runtime_dict_locals[copied_dict.id] = true
                     self.mark_runtime_value_local(copied_dict.id)
                     if self.runtime_elem_value_type.contains(assigned_value.id):
                         self.runtime_elem_value_type[copied_dict.id] = self.runtime_elem_value_type[assigned_value.id]
+                    if self.array_element_struct_syms.contains(assigned_value.id):
+                        self.array_element_struct_syms[copied_dict.id] = self.array_element_struct_syms[assigned_value.id]
                     self.copy_local_hir_type_metadata(assigned_value.id, copied_dict.id)
                     assigned_value = copied_dict
                 elif self.copies_stored_structs_v1():
@@ -1181,14 +1183,15 @@ impl MirLowering:
                                     case _: false
                             case _: false
                     case None: false)
-                if not is_mut_dict_param_assign and assigned_value.id != local.id and self.local_is_runtime_dict(assigned_value) and not self.option_value_locals.contains(assigned_value.id) and not self.nil_locals.contains(assigned_value.id) and not self.m6_in_pointer_identity_context_v1() and self.local_hir_type_isolation_state(assigned_value.id) != 1 and (mir_expr_kind_may_alias_place(assigned_rhs_expr.kind) or self.local_is_symbol_bound(assigned_value)) and not (self.m6_value_ownership_enabled_v1() and self.m6_store_source_is_dead_movable_v1(assigned_rhs_expr)):
+                if not is_mut_dict_param_assign and assigned_value.id != local.id and self.local_is_runtime_dict(assigned_value) and not self.option_value_locals.contains(assigned_value.id) and not self.nil_locals.contains(assigned_value.id) and not self.m6_in_pointer_identity_context_v1() and self.local_hir_type_isolation_state(assigned_value.id) != 1 and (mir_expr_kind_may_alias_place(assigned_rhs_expr.kind) or self.local_is_symbol_bound(assigned_value)) and not (self.m6_value_ownership_enabled_v1() and not self.rsf_expr_is_planned_refill_var_v4(assigned_rhs_expr) and self.m6_store_source_is_dead_movable_v1(assigned_rhs_expr)):
                     val dict_slot_ty = self.local_mir_type_of(assigned_value) ?? (self.local_mir_type_of(local) ?? MirType.i64())
-                    val (b_dc, copied_dict) = mir_copy_dict_value_v1(self.builder, assigned_value, dict_slot_ty)
-                    self.builder = b_dc
+                    val copied_dict = self.emit_copy_dict_value_v4(assigned_value, dict_slot_ty, self.find_local_hir_type(local.id))
                     self.runtime_dict_locals[copied_dict.id] = true
                     self.mark_runtime_value_local(copied_dict.id)
                     if self.runtime_elem_value_type.contains(assigned_value.id):
                         self.runtime_elem_value_type[copied_dict.id] = self.runtime_elem_value_type[assigned_value.id]
+                    if self.array_element_struct_syms.contains(assigned_value.id):
+                        self.array_element_struct_syms[copied_dict.id] = self.array_element_struct_syms[assigned_value.id]
                     self.copy_local_hir_type_metadata(assigned_value.id, copied_dict.id)
                     assigned_value = copied_dict
                 elif assigned_value.id != local.id and self.copies_stored_structs_v1():
@@ -1200,6 +1203,7 @@ impl MirLowering:
                     if self.m6_owned_local_array_syms.contains(symbol_id):
                         self.m6_owned_local_array_syms = i64_map_without(self.m6_owned_local_array_syms, symbol_id)
                 self.maybe_free_overwritten_array_v1(symbol_id, local, assigned_value, value_kind)
+                self.maybe_free_overwritten_planned_dict_v4(symbol_id, local, assigned_value, assigned_rhs_expr)
                 # any_slot_holds_untagged_scalar_2026-08-05: a var whose
                 # DECLARED type is Any keeps that erased identity across
                 # re-assignment; the concrete scalar type of the assigned
