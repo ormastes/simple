@@ -19,6 +19,7 @@
 
 use std.common.exec_contract.function_unit.{ExecLanguage}
 use std.nogc_async_mut.io.time_ops.{time_now_micros}
+use std.sffi.platform.{host_is_interpreted}
 use std.nogc_sync_mut.jit.web_jir_executor.{WebSharedJitCoordinator, WebJirCallKind, WebJirCallResult}
 use std.nogc_sync_mut.js.wasm.wasm_module.*
 use std.nogc_sync_mut.js.wasm.wasm_exec.*
@@ -38,6 +39,36 @@ val HELPER_STEPS: i64 = 1000
 val FUEL_MARGIN: i64 = 64
 # First guess at one host-to-sandbox call; replaced by what is measured.
 val HOST_CALL_US: i64 = 400
+pub val WASM_JIR_INTERPRETED_HOST = "wasm-jir-interpreted-host"
+
+# What one page may spend on compiling, in units of one code slot read, one JIR
+# instruction made or one page of native memory. A compiled host never frees
+# what a compilation allocates, so this is not refilled: not by a new instance,
+# and not by navigation inside one browser session.
+pub val WASM_COMPILE_UNITS_PER_PAGE: i64 = 32768
+# Units of a module apart from its code.
+val MODULE_UNITS: i64 = 512
+# The most one module spends: its slots, and the instructions of its last
+# function past the cap.
+val MAX_MODULE_UNITS: i64 = 16384
+# Script steps one unit costs the running task.
+pub val WASM_COMPILE_STEPS_PER_UNIT: i64 = 64
+
+pub class WasmCompileBudget:
+    units_left: i64
+    # script steps the running task has left; the caller charges what is used
+    task_steps: i64
+
+    static fn create() -> WasmCompileBudget:
+        WasmCompileBudget(units_left: WASM_COMPILE_UNITS_PER_PAGE, task_steps: 9223372036854775807)
+
+    # The task can pay for any one module.
+    fn task_affords() -> bool:
+        self.task_steps / WASM_COMPILE_STEPS_PER_UNIT >= MAX_MODULE_UNITS
+
+    me spend(units: i64):
+        self.units_left = if units > self.units_left: 0 else: self.units_left - units
+        self.task_steps = self.task_steps - units * WASM_COMPILE_STEPS_PER_UNIT
 
 struct WasmJirStats:
     calls: i64
@@ -48,6 +79,7 @@ struct WasmJirStats:
 
 pub class WasmJirTier:
     coordinator: WebSharedJitCoordinator
+    budget: WasmCompileBudget     # the page's, shared by all its tiers
     # true: go native whenever a function is lowered, without timing (specs)
     always: bool
     closed: text                  # why the tier is off, "" while it is on
@@ -72,8 +104,10 @@ pub class WasmJirTier:
 
     static fn create(always: bool) -> WasmJirTier:
         val threshold = if always: 1 else: HOT_CALLS
+        # An interpreted host compiles a thousand times slower than it saves.
+        val closed = if not always and host_is_interpreted(): WASM_JIR_INTERPRETED_HOST else: ""
         WasmJirTier(coordinator: WebSharedJitCoordinator.create(ExecLanguage.Wasm, threshold, threshold),
-            always: always, closed: "", program: wasm_jir_lower(WasmModule.empty(), -1, 0), compiled: false, pages: 0, read_id: -1, write_id: -1,
+            budget: WasmCompileBudget.create(), always: always, closed: closed, program: wasm_jir_no_program(), compiled: false, pages: 0, read_id: -1, write_id: -1,
             ids: {}, entry_of: [], reasons: [], stats: [], native_globals: [], globals_known: false,
             host_call_us: HOST_CALL_US, lowerings: 0, native_calls: 0, bailouts: 0, max_bailouts: MAX_BAILOUTS, last_bailout: "", host_calls: 0)
 
@@ -123,8 +157,13 @@ pub class WasmJirTier:
         if self.lowerings >= MAX_LOWERINGS:
             self.refuse(id, "wasm-jir-lowering-limit")
             return
+        val fixed = MODULE_UNITS + inst.mem_pages
+        if m.funcs[local].code.len() + fixed > self.budget.units_left:
+            self.refuse(id, "wasm-jir-page-budget")
+            return
         self.lowerings = self.lowerings + 1
-        self.program = wasm_jir_lower(m, local, inst.mem_pages)
+        self.program = wasm_jir_lower(m, local, inst.mem_pages, self.budget.units_left - fixed)
+        self.budget.spend(self.program.spent + fixed)
         if self.program.error != "":
             self.refuse(id, self.program.error)
             return
@@ -324,7 +363,7 @@ pub fn wasm_tier_invoke(mut tier: WasmJirTier, mut inst: WasmInstance, func_inde
     if not tier.coordinator.is_compiled(id):
         val seen = tier.stats[id]
         val long_enough = tier.always or (seen.calls > 0 and seen.micros / seen.calls > 2 * tier.host_call_us)
-        if long_enough and tier.coordinator.record_call_should_compile(id): tier.compile(inst, func_index, id)
+        if long_enough and tier.budget.task_affords() and tier.coordinator.record_call_should_compile(id): tier.compile(inst, func_index, id)
     if tier.closed == "" and tier.coordinator.is_compiled(id):
         if tier.try_native(inst, id, args): return WASM_STATUS_OK
     val start = time_now_micros()
@@ -337,4 +376,4 @@ pub fn wasm_tier_invoke(mut tier: WasmJirTier, mut inst: WasmInstance, func_inde
         tier.stats[id] = seen
     status
 
-export WasmJirTier, wasm_tier_invoke
+export WasmJirTier, WasmCompileBudget, wasm_tier_invoke, WASM_JIR_INTERPRETED_HOST, WASM_COMPILE_UNITS_PER_PAGE, WASM_COMPILE_STEPS_PER_UNIT

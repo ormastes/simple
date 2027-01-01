@@ -12,7 +12,7 @@ use std.nogc_sync_mut.js.types.js_bigint.{js_bigint_from_i64, js_bigint_to_i64_w
 use std.nogc_sync_mut.js.wasm.wasm_module.*
 use std.nogc_sync_mut.js.wasm.wasm_decode.{wasm_decode_module, wasm_hex_to_bytes}
 use std.nogc_sync_mut.js.wasm.wasm_exec.*
-use std.nogc_sync_mut.js.wasm.wasm_jir_tier.{WasmJirTier, wasm_tier_invoke}
+use std.nogc_sync_mut.js.wasm.wasm_jir_tier.{WasmJirTier, WasmCompileBudget, wasm_tier_invoke}
 use std.nogc_sync_mut.js.wasm.wasm_numeric.{wasm_wrap32, wasm_f64, wasm_f64_bits, wasm_f32_to_f64, wasm_f64_to_f32_bits, wasm_trunc_f64}
 
 class WasmEngineStore:
@@ -20,6 +20,8 @@ class WasmEngineStore:
     instances: [WasmInstance]
     # native tier of each instance, same index
     tiers: [WasmJirTier]
+    # shared by the tiers; a browser session puts its own here
+    compile_budget: WasmCompileBudget
     rejected_ids: [i64]
     rejected_reasons: [text]
     export_fn_ids: [i64]
@@ -37,6 +39,7 @@ class WasmEngineStore:
             instance_ids: [],
             instances: [],
             tiers: [],
+            compile_budget: WasmCompileBudget.create(),
             rejected_ids: [],
             rejected_reasons: [],
             export_fn_ids: [],
@@ -206,7 +209,7 @@ class WasmEngineStore:
     me add(instance_id: i64, inst: WasmInstance) -> i64:
         self.instance_ids.push(instance_id)
         self.instances.push(inst)
-        self.tiers.push(WasmJirTier.create(false))
+        self.tiers.push(self.new_tier())
         self.last_slot = self.instance_ids.len() - 1
         self.last_slot
 
@@ -218,6 +221,21 @@ class WasmEngineStore:
         val status = wasm_tier_invoke(tier, inst, func_index, args)
         self.tiers[slot] = tier
         status
+
+    fn new_tier() -> WasmJirTier:
+        var tier = WasmJirTier.create(false)
+        tier.budget = self.compile_budget
+        tier
+
+    # A cloned runtime shares this store. When the original is closed and the
+    # clone takes its place, every instance starts over with an open tier whose
+    # native memory holds nothing yet.
+    me reopen_tiers():
+        for slot in 0..self.tiers.len():
+            self.tiers[slot] = self.new_tier()
+            var inst = self.instances[slot]
+            if inst.memory.len() > 0: inst.mark_tier_dirty(0, inst.memory.len())
+            self.instances[slot] = inst
 
     # Release the native code of every instance.
     me close_tiers():

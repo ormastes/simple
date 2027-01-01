@@ -14,6 +14,7 @@ use std.gc_async_mut.web.browser_session.{BrowserSession, BrowserResponse}
 use std.gc_async_mut.web.browser_session_runtime.*
 use std.gc_async_mut.web.browser_session_loading.*
 use std.js.types.js_types.{JsValue}
+use std.nogc_sync_mut.js.wasm.wasm_jir_tier.{WASM_COMPILE_UNITS_PER_PAGE, WASM_COMPILE_STEPS_PER_UNIT}
 
 
 fn _display_js(v: JsValue) -> text:
@@ -122,3 +123,50 @@ describe "BrowserSession WASM script resources":
                         fail("Expected JS after invalid WASM to evaluate: {err}")
             Err(err):
                 fail("Expected invalid WASM page to load with warning: {err}")
+
+    it "keeps one compile budget for every page of the session":
+        # @req REQ-SSPEC-LIB
+        # f(n): a loop that counts n down to 0
+        val page = "<html><body><script>var make = function() { return new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,3,2,1,0,7,5,1,1,102,0,0,10,18,1,16,0,3,64,32,0,65,1,107,34,0,13,0,11,32,0,11]))).exports; }; var f = make().f;</script></body></html>"
+        var session = BrowserSession.new()
+        expect(session.open_html("https://example.com/one.html", page).is_ok()).to_equal(true)
+        expect(_display_js(session.eval_script("f(5)").unwrap())).to_equal("0")
+        expect(session.wasm_compile_budget.units_left).to_equal(WASM_COMPILE_UNITS_PER_PAGE)
+
+        step("a compilation is paid by the session and by the task that caused it")
+        var js = session.runtime_state.unwrap().runtime.interpreter
+        var engine = js.wasm_engine
+        engine.tiers[0].closed = ""
+        engine.tiers[0].always = true
+        val store_id = engine.instance_ids[0]
+        var module_id = store_id
+        while _display_js(js.get_object_property(module_id, "functionExportWasmIndex0")) != "0":
+            module_id = module_id - 1
+        js.script_budget.begin_task(0)
+        val task_steps = js.script_budget.steps_remaining
+        # the second call reaches the call threshold
+        for _call in 0..2:
+            expect(js._native_webassembly_engine_call(module_id, store_id, 0, [JsValue.Number(v: 5.0)]).results).to_equal([0])
+        expect(engine.tiers[0].native_calls).to_equal(1)
+        val left = session.wasm_compile_budget.units_left
+        expect(left < WASM_COMPILE_UNITS_PER_PAGE).to_equal(true)
+        expect(task_steps - js.script_budget.steps_remaining).to_equal((WASM_COMPILE_UNITS_PER_PAGE - left) * WASM_COMPILE_STEPS_PER_UNIT)
+
+        step("neither a page without scripts nor the next scripted page refills it")
+        expect(session.open_html("https://example.com/plain.html", "<html><body>plain</body></html>").is_ok()).to_equal(true)
+        expect(session.open_html("https://example.com/two.html", page).is_ok()).to_equal(true)
+        expect(_display_js(session.eval_script("f(5)").unwrap())).to_equal("0")
+        var next = session.runtime_state.unwrap().runtime.interpreter.wasm_engine
+        expect(next.tiers.len()).to_equal(1)
+        expect(next.tiers[0].budget.units_left).to_equal(left)
+
+        step("once it is spent, calls stay interpreted")
+        session.wasm_compile_budget.units_left = 100
+        next.tiers[0].closed = ""
+        next.tiers[0].always = true
+        expect(_display_js(session.eval_script("f(5) + f(7)").unwrap())).to_equal("0")
+        expect(next.tiers[0].native_calls).to_equal(0)
+        expect(next.tiers[0].refusal(0)).to_equal("wasm-jir-page-budget")
+
+        step("another session has its own")
+        expect(BrowserSession.new().wasm_compile_budget.units_left).to_equal(WASM_COMPILE_UNITS_PER_PAGE)
