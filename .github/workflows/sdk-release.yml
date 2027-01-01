@@ -13,6 +13,12 @@ name: SDK Assembly, Qualification & Downloads Manifest
 #   - scripts/release/validate-downloads-manifest.shs
 
 on:
+  schedule:
+    # Weekly off-peak darwin-arm64 SDK dry-run on release/1.0.0 (publish=false,
+    # channel=rc, variant=release); respects Free-plan 5-macOS / 20-global cap
+    # via the hosted-heavy-darwin concurrency group and skips cleanly if no
+    # non-seed darwin-arm64 RC compiler has been published yet.
+    - cron: '17 19 * * 0'
   workflow_dispatch:
     inputs:
       platforms:
@@ -53,8 +59,12 @@ on:
         description: "Advance channel index pointer after read-back SHA-256 verification (requires publish=true)"
         type: boolean
         default: false
+      skip_unsigned_installers_on_stable:
+        description: "On channel=stable, skip unsigned Windows MSI and macOS .pkg installers instead of failing promote (never promotes unsigned installers)"
+        type: boolean
+        default: false
       skip_unsigned_msi_on_stable:
-        description: "On channel=stable, skip unsigned Windows MSI installers instead of failing promote (never promotes unsigned MSIs)"
+        description: "Deprecated alias for skip_unsigned_installers_on_stable"
         type: boolean
         default: false
 
@@ -63,15 +73,17 @@ permissions:
   actions: read
 
 concurrency:
-  group: sdk-release-${{ github.ref }}-${{ inputs.publish == true && format('publish-{0}', inputs.variant || 'release') || format('dry-{0}-{1}', inputs.platforms || 'linux-x86_64', inputs.variant || 'release') }}
+  group: sdk-release-${{ github.ref }}-${{ github.event_name == 'schedule' && 'dry-schedule-darwin-arm64-release' || (inputs.publish == true && format('publish-{0}', inputs.variant || 'release') || format('dry-{0}-{1}', inputs.platforms || 'linux-x86_64', inputs.variant || 'release')) }}
   cancel-in-progress: ${{ inputs.publish != true }}
 
 jobs:
   select:
     name: Select SDK Matrix & Verify Release Tools
+    if: github.event_name != 'schedule' || github.ref == 'refs/heads/release/1.0.0'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
+      skip_scheduled: ${{ steps.plan.outputs.skip_scheduled }}
       target_commit: ${{ steps.plan.outputs.target_commit }}
       channel: ${{ steps.plan.outputs.channel }}
       variant: ${{ steps.plan.outputs.variant }}
@@ -91,9 +103,10 @@ jobs:
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
-          INPUT_PLATFORMS: ${{ inputs.platforms || 'linux-x86_64' }}
-          INPUT_VARIANT: ${{ inputs.variant || 'release' }}
-          INPUT_CHANNEL: ${{ inputs.channel || 'rc' }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PLATFORMS: ${{ github.event_name == 'schedule' && 'darwin-arm64' || inputs.platforms || 'linux-x86_64' }}
+          INPUT_VARIANT: ${{ github.event_name == 'schedule' && 'release' || inputs.variant || 'release' }}
+          INPUT_CHANNEL: ${{ github.event_name == 'schedule' && 'rc' || inputs.channel || 'rc' }}
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
           INPUT_SIMPLE_RC_TAG: ${{ inputs.simple_rc_tag }}
           INPUT_TOOLS_RC_TAG: ${{ inputs.tools_rc_tag }}
@@ -106,6 +119,19 @@ jobs:
             TARGET_COMMIT=$(git rev-parse HEAD)
           fi
           printf '%s\n' "$TARGET_COMMIT" | grep -Eq '^[0-9a-f]{40}$'
+          if [ "$EVENT_NAME" = "schedule" ] && [ -z "$INPUT_SIMPLE_RC_TAG" ]; then
+            INPUT_SIMPLE_RC_TAG=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=50" \
+              --jq '.[] | select(.draft != true) | select((.name // "")|contains("WITHDRAWN")|not) | select(.tag_name | test("^(rc-|compiler-v)")) | select(any(.assets[]; (.name | test("^simple-bootstrap-.*-(darwin-arm64|aarch64-apple-darwin)\\.spk$")) and ((.name | test("-phase1-")) | not))) | .tag_name' \
+              | head -n 1 || true)
+            if [ -z "$INPUT_SIMPLE_RC_TAG" ]; then
+              echo "::notice::Scheduled darwin-arm64 SDK dry-run skipped: no published non-seed darwin-arm64 compiler RC exists yet"
+              echo "skip_scheduled=true" >> "$GITHUB_OUTPUT"
+              echo "matrix_json=[]" >> "$GITHUB_OUTPUT"
+              echo 'smoke_json=[{"platform":"none","sfx":"","runner":"ubuntu-24.04"}]' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "skip_scheduled=false" >> "$GITHUB_OUTPUT"
           [ -n "$INPUT_SIMPLE_RC_TAG" ] || {
             echo "::error::simple_rc_tag is required: name the compiler release this SDK is built with"
             exit 1
@@ -116,6 +142,7 @@ jobs:
           for _s in $(grep -v '^ *#' .github/workflows/sdk-release.yml | grep -oE 'scripts/[A-Za-z0-9_./-]+\.shs' | sort -u); do
             [ -f "$_s" ] || continue
             [ "$_s" != scripts/release/compiler-native-smoke.shs ] || continue
+            [ "$_s" != scripts/ci/macos-arm64-ci.shs ] || continue
             git cat-file -e "$TARGET_COMMIT:$_s" 2>/dev/null || missing_scripts="$missing_scripts $_s"
           done
           [ -z "$missing_scripts" ] || {
@@ -238,7 +265,7 @@ jobs:
               "darwin-arm64": ("macho", "stable", "macos-15"),
               "windows-x86_64": ("gnu", "stable", "windows-2025"),
               "windows-x86_64-msvc": ("msvc", "stable", "windows-2025"),
-              "darwin-x86_64": ("macho", "experimental", "macos-15"),
+              "darwin-x86_64": ("macho", "experimental", "macos-15-intel"),
               "windows-aarch64": ("gnu", "experimental", "ubuntu-24.04"),
               "linux-riscv64": ("gnu", "experimental", "ubuntu-24.04"),
               "freebsd-x86_64": ("elf", "experimental", "ubuntu-24.04"),
@@ -299,7 +326,12 @@ jobs:
             case ",$may_fail," in
               *",$platform,"*)
                 echo "::warning::Tools release $tools_release lacks tools for $platform; its assembly builds them from source, which can exceed the time limit" ;;
-              *) refused="$refused $platform" ;;
+              *)
+                if [ "$INPUT_CHANNEL" = "rc" ] && [ "$platform" = "darwin-arm64" ]; then
+                  echo "::warning::Tools release $tools_release lacks tools for $platform on channel=rc; assembly will use bounded macos-15 fallback (stable channel still refuses)"
+                else
+                  refused="$refused $platform"
+                fi ;;
             esac
           done
           if [ -n "$refused" ]; then
@@ -318,13 +350,18 @@ jobs:
           echo "matrix_json=$MATRIX_JSON" >> "$GITHUB_OUTPUT"
           # Compilers to try before assembly: each shipped one with a runner, in
           # the variant that ships, and the release one for Linux that builds the
-          # other platforms on ubuntu-24.04. macOS is not covered.
+          # other platforms on ubuntu-24.04 (including darwin-arm64 on macos-15).
           # "none" keeps the job green: a skipped job would skip every later one.
           SMOKE_JSON=$(python3 - "$MATRIX_JSON" "$INPUT_VARIANT" <<'PY'
           import json, sys
           rows = [r for r in json.loads(sys.argv[1]) if not r["platform"].startswith("simpleos-")]
           sfx = "-debug" if sys.argv[2] == "debug" else ""
-          runners = {"linux-x86_64": "ubuntu-24.04", "linux-aarch64": "ubuntu-24.04-arm", "windows-x86_64": "windows-2025"}
+          runners = {
+              "linux-x86_64": "ubuntu-24.04",
+              "linux-aarch64": "ubuntu-24.04-arm",
+              "darwin-arm64": "macos-15",
+              "windows-x86_64": "windows-2025",
+          }
           want = {(r["platform"], sfx) for r in rows if r["platform"] in runners}
           if any(r["asm_runner"] == "ubuntu-24.04" and r["platform"] != "linux-x86_64" for r in rows):
               want.add(("linux-x86_64", ""))
@@ -337,6 +374,7 @@ jobs:
   compiler-smoke:
     name: Compiler native smoke (${{ matrix.target.platform }}${{ matrix.target.sfx }})
     needs: select
+    if: needs.select.outputs.skip_scheduled != 'true'
     runs-on: ${{ matrix.target.runner }}
     timeout-minutes: 45
     strategy:
@@ -354,13 +392,42 @@ jobs:
       - uses: actions/checkout@v5
         with:
           path: build/workflow-owner
-          sparse-checkout: scripts/release
+          sparse-checkout: |
+            scripts/release
+            scripts/ci
+            config/ci
           persist-credentials: false
       - name: Install Linux toolchain
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang lld llvm libunwind-dev
+      - name: Cache Homebrew downloads (darwin-arm64 compiler smoke)
+        if: matrix.target.platform == 'darwin-arm64'
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: macos-sdk-homebrew-v1-${{ runner.os }}-${{ runner.arch }}-llvm
+          restore-keys: |
+            macos-sdk-homebrew-v1-${{ runner.os }}-${{ runner.arch }}-
+      - name: Setup macOS Apple SDK & policy deployment target (darwin-arm64)
+        if: matrix.target.platform == 'darwin-arm64'
+        run: |
+          set -euo pipefail
+          HOMEBREW_NO_AUTO_UPDATE=1 brew list llvm >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm
+          llvm_prefix=$(brew --prefix llvm)
+          sdkroot=$(xcrun --sdk macosx --show-sdk-path)
+          macos_target=$(sh build/workflow-owner/scripts/ci/macos-arm64-ci.shs policy-deployment-target)
+          [ -n "$sdkroot" ] && [ -d "$sdkroot" ] || { echo "Missing macOS SDKROOT: '$sdkroot'" >&2; exit 1; }
+          [ -n "$macos_target" ] || { echo "Missing policy MACOSX_DEPLOYMENT_TARGET" >&2; exit 1; }
+          echo "$llvm_prefix/bin" >> "$GITHUB_PATH"
+          echo "LLVM_PREFIX=$llvm_prefix" >> "$GITHUB_ENV"
+          echo "SDKROOT=$sdkroot" >> "$GITHUB_ENV"
+          echo "MACOSX_DEPLOYMENT_TARGET=$macos_target" >> "$GITHUB_ENV"
+          echo "SIMPLE_LINK_THREADS=1" >> "$GITHUB_ENV"
+          echo "SIMPLE_RELEASE_LINK_JOBS=1" >> "$GITHUB_ENV"
+          echo "SIMPLE_RELEASE_LINK_THREADS=1" >> "$GITHUB_ENV"
+          echo "DYLD_LIBRARY_PATH=$llvm_prefix/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" >> "$GITHUB_ENV"
       - name: Setup MinGW UCRT toolchain (windows-x86_64)
         if: matrix.target.platform == 'windows-x86_64'
         run: |
@@ -382,6 +449,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PLATFORM: ${{ matrix.target.platform }}
           VAR_SFX: ${{ matrix.target.sfx }}
+          CHANNEL: ${{ needs.select.outputs.channel }}
           SIMPLE_RC_TAG: ${{ needs.select.outputs.simple_rc_tag }}
         run: |
           set -euo pipefail
@@ -390,11 +458,19 @@ jobs:
             none) echo "No compiler to try for these platforms"; exit 0 ;;
             linux-x86_64) triple=x86_64-unknown-linux-gnu ;;
             linux-aarch64) triple=aarch64-unknown-linux-gnu ;;
+            darwin-arm64) triple=aarch64-apple-darwin ;;
             windows-x86_64) triple=x86_64-pc-windows-gnu ;;
           esac
           asset=$(gh release view "$SIMPLE_RC_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' \
             | grep -E "^simple-bootstrap-.*-($PLATFORM|$triple)$VAR_SFX\.spk$" | grep -Ev -- '-phase1-' | head -n 1 || true)
-          [ -n "$asset" ] || { echo "::error::$SIMPLE_RC_TAG has no compiler for $PLATFORM$VAR_SFX"; exit 1; }
+          if [ -z "$asset" ]; then
+            if [ "$PLATFORM" = "darwin-arm64" ] && [ "$CHANNEL" = "rc" ]; then
+              echo "::warning::$SIMPLE_RC_TAG has no non-seed compiler for $PLATFORM$VAR_SFX on channel=rc; deferring to bounded cold fallback in assemble"
+              exit 0
+            fi
+            echo "::error::$SIMPLE_RC_TAG has no compiler for $PLATFORM$VAR_SFX"
+            exit 1
+          fi
           work=build/compiler-smoke-in
           mkdir -p "$work/x"
           gh release download "$SIMPLE_RC_TAG" --repo "$GITHUB_REPOSITORY" -p "$asset" -p "$asset.sha256" -D "$work"
@@ -416,6 +492,7 @@ jobs:
   assemble:
     name: Assemble SDK (${{ matrix.target.platform }})
     needs: [select, compiler-smoke]
+    if: needs.select.outputs.skip_scheduled != 'true'
     # One hosted slot per platform family, shared by all heavy workflows and refs.
     concurrency:
       group: hosted-heavy-${{ fromJSON('{"linux-x86_64":"linux-x86_64","linux-aarch64":"linux-aarch64","windows-aarch64":"linux-aarch64","linux-riscv64":"riscv64","freebsd-riscv64":"riscv64","simpleos-x86_64":"riscv64","simpleos-aarch64":"riscv64","simpleos-riscv64":"riscv64","darwin-arm64":"darwin","darwin-x86_64":"darwin","windows-x86_64":"windows-x86_64","windows-x86_64-msvc":"windows-x86_64-msvc"}')[matrix.target.platform] || 'freebsd' }}
@@ -625,12 +702,12 @@ jobs:
             "$tar_cmd" -xzf "$work/compiler_dl/$spk_asset" -C "$work/compiler"
             compiler_dir=$(find "$work/compiler" -mindepth 1 -maxdepth 1 -type d | head -n 1)
             [ -n "$compiler_dir" ] || compiler_dir="$work/compiler"
-          elif [ "$PLATFORM" = "windows-x86_64-msvc" ] && [ "$CHANNEL" = "rc" ]; then
+          elif [ "$CHANNEL" = "rc" ] && { [ "$PLATFORM" = "windows-x86_64-msvc" ] || [ "$PLATFORM" = "darwin-arm64" ]; }; then
             need_compiler_build="true"
             need_fallback_build="true"
             spk_tag=""
             compiler_dir=""
-            echo "::warning::No non-seed compiler SPK matching $spk_pat found in $SIMPLE_RC_TAG (channel=$CHANNEL, base=$BASE_VER); will cold-build windows-x86_64-msvc compiler from pinned source SHA"
+            echo "::warning::No non-seed compiler SPK matching $spk_pat found in $SIMPLE_RC_TAG (channel=$CHANNEL, base=$BASE_VER); will cold-build $PLATFORM compiler from pinned source SHA"
           else
             echo "No non-seed compiler SPK matching $spk_pat in $SIMPLE_RC_TAG (channel=$CHANNEL, base=$BASE_VER)" >&2
             exit 1
@@ -832,15 +909,28 @@ jobs:
           sudo chmod 600 /ladder.swap
           sudo mkswap /ladder.swap
           sudo swapon /ladder.swap
+      - name: Cache Homebrew downloads (macos-15 fallback SDK build)
+        if: steps.dl.outputs.need_fallback_build == 'true' && matrix.target.asm_runner == 'macos-15'
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: macos-sdk-homebrew-v1-${{ runner.os }}-${{ runner.arch }}-llvm-coreutils
+          restore-keys: |
+            macos-sdk-homebrew-v1-${{ runner.os }}-${{ runner.arch }}-
       - name: Install macOS LLVM & Apple SDK (fallback SDK build)
         if: steps.dl.outputs.need_fallback_build == 'true' && matrix.target.asm_runner == 'macos-15'
         run: |
           set -euo pipefail
-          HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm coreutils
+          HOMEBREW_NO_AUTO_UPDATE=1 brew list llvm >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm
+          HOMEBREW_NO_AUTO_UPDATE=1 brew list coreutils >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install coreutils
           llvm_prefix=$(brew --prefix llvm)
           hb_prefix=$(brew --prefix)
           sdkroot=$(xcrun --sdk macosx --show-sdk-path)
-          macos_target=$(xcrun --sdk macosx --show-sdk-version)
+          if [ -f scripts/ci/macos-arm64-ci.shs ]; then
+            macos_target=$(sh scripts/ci/macos-arm64-ci.shs policy-deployment-target)
+          else
+            macos_target="15.0"
+          fi
           echo "LLVM_PREFIX=$llvm_prefix" >> "$GITHUB_ENV"
           echo "LLVM_BIN=$llvm_prefix/bin" >> "$GITHUB_ENV"
           echo "CC=$llvm_prefix/bin/clang" >> "$GITHUB_ENV"
@@ -1002,6 +1092,86 @@ jobs:
           fi
           sh scripts/release/native-platform-rc.shs "$@"
           echo "compiler_dir=$compiler_out" >> "$GITHUB_OUTPUT"
+      - name: Install Rust nightly toolchain (darwin-arm64 cold compiler fallback)
+        if: steps.dl.outputs.need_compiler_build == 'true' && matrix.target.platform == 'darwin-arm64'
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-09-15
+          targets: aarch64-apple-darwin
+      - name: Cache macOS bootstrap Cargo target (darwin-arm64 cold compiler fallback)
+        if: steps.dl.outputs.need_compiler_build == 'true' && matrix.target.platform == 'darwin-arm64'
+        uses: actions/cache@v4
+        with:
+          path: build/c
+          key: macos-arm64-sdk-cargo-v1-${{ hashFiles('src/compiler_rust/Cargo.lock', 'src/compiler_rust/**/*.rs', 'src/runtime/**') }}
+          restore-keys: |
+            macos-arm64-sdk-cargo-v1-${{ hashFiles('src/compiler_rust/Cargo.lock') }}-
+            macos-arm64-sdk-cargo-v1-
+      - name: Compile darwin-arm64 compiler (cold fallback under 7 GiB RAM cap)
+        id: fallback_compiler_darwin
+        if: steps.dl.outputs.need_compiler_build == 'true' && matrix.target.platform == 'darwin-arm64'
+        env:
+          VARIANT: ${{ needs.select.outputs.variant }}
+          SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB: "4718592"
+          SIMPLE_PROCESS_TREE_RSS_CAP_KIB: "5242880"
+          SIMPLE_FILE_WORKERS: "1"
+          SIMPLE_FILE_WORKER_BATCH: "4"
+          SIMPLE_LINK_THREADS: "1"
+          SIMPLE_LINK_LOW_MEMORY: "1"
+          SIMPLE_RELEASE_LINK_JOBS: "1"
+          SIMPLE_RELEASE_LINK_THREADS: "1"
+        run: |
+          set -euo pipefail
+          cold_out="$PWD/build/platform-tools/cold-start-bootstrap-darwin-arm64"
+          compiler_out="$RUNNER_TEMP/sdk-inputs/compiler-built-darwin"
+          mkdir -p "$cold_out" "$compiler_out"
+          export LLVM_SYS_231_PREFIX="$LLVM_PREFIX"
+          export SIMPLE_NATIVE_BUILD_TARGET="aarch64-apple-darwin"
+          export SIMPLE_BOOTSTRAP_LIVE_TREE=1
+          export SIMPLE_BOOTSTRAP_SCHEDULER_CPU_SLOTS=1
+          rc=0
+          SIMPLE_COMPILE_FAIL_FAST=${SIMPLE_COMPILE_FAIL_FAST:-1} sh scripts/bootstrap/bootstrap-from-scratch.sh \
+            --target=aarch64-apple-darwin \
+            --backend=llvm \
+            --mode=dynload \
+            --full-bootstrap \
+            --stop-after-stage2 \
+            --defer-stage2-compiler-tests \
+            --no-mcp \
+            --output="$cold_out" \
+            --jobs=1 || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            for f in "$cold_out"/logs/*/stage2-native-build.log "$cold_out"/logs/*/stage2-compiler-tests.log; do
+              if [ -f "$f" ]; then
+                echo "=== tail -n 80 $f ===" >&2
+                tail -n 80 "$f" >&2 || true
+              fi
+            done
+            exit "$rc"
+          fi
+          bin="$cold_out/stage2/aarch64-apple-darwin/simple"
+          [ -f "$bin" ] || bin=$(find "$cold_out/stage2" -type f -name simple -print -quit)
+          [ -n "$bin" ] && [ -f "$bin" ] || { echo "cold-start bootstrap missing Stage 2 compiler under $cold_out/stage2" >&2; exit 1; }
+          chmod +x "$bin"
+          "$bin" --version
+          set -- \
+            --platform darwin-arm64 \
+            --compiler "$bin" \
+            --out "$compiler_out" \
+            --cache-dir "build/platform-tools/cache-darwin-arm64" \
+            --variant "$VARIANT" \
+            --backends none \
+            --skip-dynlibs \
+            --threads 2 \
+            --stream-log \
+            --verify
+          if [ "$VARIANT" = "release" ]; then
+            set -- "$@" --reuse-bin "$bin" --phase 2
+          else
+            set -- "$@" --phase 3
+          fi
+          sh scripts/release/native-platform-rc.shs "$@"
+          echo "compiler_dir=$compiler_out" >> "$GITHUB_OUTPUT"
       - name: Compile mandatory SDK binaries and backend plugin (fallback)
         id: fallback_tools
         if: steps.dl.outputs.need_fallback_build == 'true'
@@ -1012,10 +1182,10 @@ jobs:
           VARIANT: ${{ needs.select.outputs.variant }}
           SIMPLE_RC_TAG: ${{ needs.select.outputs.simple_rc_tag }}
           SPK_TAG: ${{ steps.dl.outputs.spk_tag }}
-          COMPILER_DIR: ${{ steps.fallback_compiler.outputs.compiler_dir || steps.dl.outputs.compiler_dir }}
+          COMPILER_DIR: ${{ steps.fallback_compiler.outputs.compiler_dir || steps.fallback_compiler_darwin.outputs.compiler_dir || steps.dl.outputs.compiler_dir }}
           EXISTING_TOOLS_DIR: ${{ steps.dl.outputs.tools_dir }}
-          SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB: "10485760"
-          SIMPLE_FILE_WORKER_BATCH: ${{ matrix.target.asm_runner == 'windows-2025' && '8' || '24' }}
+          SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB: ${{ matrix.target.asm_runner == 'macos-15' && '5242880' || '10485760' }}
+          SIMPLE_FILE_WORKER_BATCH: ${{ matrix.target.asm_runner == 'macos-15' && '4' || matrix.target.asm_runner == 'windows-2025' && '8' || '24' }}
           SIMPLE_LINK_THREADS: "1"
           SIMPLE_LINK_LOW_MEMORY: "1"
           SIMPLE_RELEASE_LINK_JOBS: '1'
@@ -1078,10 +1248,10 @@ jobs:
           [ -n "$host_bin" ] && [ -f "$host_bin" ] || { echo "Missing host compiler binary for fallback build" >&2; exit 1; }
           chmod +x "$host_bin"
 
-          # Multi-job compile (3 on macos-15, 4 on 4-vCPU Linux/Windows) paired with
-          # serialized 1-job/1-thread linking via SIMPLE_RELEASE_LINK_{JOBS,THREADS}=1.
+          # Multi-job compile (2 on 7 GiB macos-15 with batch=4, 4 on 4-vCPU Linux/Windows)
+          # paired with serialized 1-job/1-thread linking via SIMPLE_RELEASE_LINK_{JOBS,THREADS}=1.
           threads="4"
-          [ "$ASM_RUNNER" = "macos-15" ] && threads="3"
+          [ "$ASM_RUNNER" = "macos-15" ] && threads="2"
           mkdir -p "$shared_cache/frontend" "$shared_cache/hir"
           export SIMPLE_FRONTEND_CACHE_DIR="$PWD/$shared_cache/frontend"
           export SIMPLE_HIR_CACHE_DIR="$PWD/$shared_cache/hir"
@@ -1185,7 +1355,7 @@ jobs:
           VARIANT: ${{ needs.select.outputs.variant }}
           SOURCE_REVISION: ${{ needs.select.outputs.target_commit }}
           TOOLS_RC_TAG: ${{ steps.dl.outputs.tools_tag || needs.select.outputs.tools_rc_tag }}
-          COMPILER_DIR: ${{ steps.fallback_compiler.outputs.compiler_dir || steps.dl.outputs.compiler_dir }}
+          COMPILER_DIR: ${{ steps.fallback_compiler.outputs.compiler_dir || steps.fallback_compiler_darwin.outputs.compiler_dir || steps.dl.outputs.compiler_dir }}
           TOOLS_DIR: ${{ steps.fallback_tools.outputs.tools_dir || steps.dl.outputs.tools_dir }}
           LIB_DIR: ${{ steps.dl.outputs.lib_dir }}
           BACKENDS_DIR: ${{ steps.fallback_tools.outputs.backends_dir || steps.dl.outputs.backends_dir }}
@@ -1230,6 +1400,7 @@ jobs:
   install-and-qualify:
     name: Clean-Install Qualify (${{ matrix.target.platform }})
     needs: [select, assemble]
+    if: needs.select.outputs.skip_scheduled != 'true'
     # One hosted slot per platform family, shared by all heavy workflows and refs.
     concurrency:
       group: hosted-heavy-${{ fromJSON('{"linux-x86_64":"linux-x86_64","linux-aarch64":"linux-aarch64","windows-aarch64":"linux-aarch64","linux-riscv64":"riscv64","freebsd-riscv64":"riscv64","simpleos-x86_64":"riscv64","simpleos-aarch64":"riscv64","simpleos-riscv64":"riscv64","darwin-arm64":"darwin","darwin-x86_64":"darwin","windows-x86_64":"windows-x86_64","windows-x86_64-msvc":"windows-x86_64-msvc"}')[matrix.target.platform] || 'freebsd' }}
@@ -1257,25 +1428,46 @@ jobs:
       - name: Setup MSVC (windows-x86_64-msvc)
         if: matrix.target.platform == 'windows-x86_64-msvc'
         uses: ilammy/msvc-dev-cmd@v1
+      - name: Cache Homebrew downloads (macOS qualify)
+        if: matrix.target.platform == 'darwin-arm64'
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: macos-sdk-homebrew-v1-${{ runner.os }}-${{ runner.arch }}-llvm-coreutils
+          restore-keys: |
+            macos-sdk-homebrew-v1-${{ runner.os }}-${{ runner.arch }}-
       - name: Setup Homebrew LLVM & Apple SDK (macOS)
         if: startsWith(matrix.target.platform, 'darwin-')
         env:
           TARGET_PLATFORM: ${{ matrix.target.platform }}
         run: |
           set -euo pipefail
-          HOMEBREW_NO_AUTO_UPDATE=1 brew list llvm >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm
+          if [ "$TARGET_PLATFORM" = "darwin-x86_64" ]; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew list llvm >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install --force-bottle llvm || true
+          else
+            HOMEBREW_NO_AUTO_UPDATE=1 brew list llvm >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm
+          fi
           HOMEBREW_NO_AUTO_UPDATE=1 brew list coreutils >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install coreutils
-          llvm_prefix=$(brew --prefix llvm)
+          llvm_prefix=$(brew --prefix llvm 2>/dev/null || true)
           sdkroot=$(xcrun --sdk macosx --show-sdk-path)
-          macos_target=$(xcrun --sdk macosx --show-sdk-version)
+          if [ -f scripts/ci/macos-arm64-ci.shs ]; then
+            macos_target=$(sh scripts/ci/macos-arm64-ci.shs policy-deployment-target)
+          else
+            macos_target="15.0"
+          fi
           [ -n "$sdkroot" ] && [ -d "$sdkroot" ] || { echo "Missing macOS SDKROOT: '$sdkroot'" >&2; exit 1; }
           [ -n "$macos_target" ] || { echo "Missing MACOSX_DEPLOYMENT_TARGET" >&2; exit 1; }
-          echo "$llvm_prefix/bin" >> "$GITHUB_PATH"
-          if [ "$TARGET_PLATFORM" != "darwin-x86_64" ]; then
-            echo "DYLD_LIBRARY_PATH=$llvm_prefix/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          if [ -n "$llvm_prefix" ] && [ -d "$llvm_prefix/bin" ]; then
+            echo "$llvm_prefix/bin" >> "$GITHUB_PATH"
+            if [ "$TARGET_PLATFORM" != "darwin-x86_64" ]; then
+              echo "DYLD_LIBRARY_PATH=$llvm_prefix/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+            fi
           fi
           echo "SDKROOT=$sdkroot" >> "$GITHUB_ENV"
           echo "MACOSX_DEPLOYMENT_TARGET=$macos_target" >> "$GITHUB_ENV"
+          echo "SIMPLE_LINK_THREADS=1" >> "$GITHUB_ENV"
+          echo "SIMPLE_RELEASE_LINK_JOBS=1" >> "$GITHUB_ENV"
+          echo "SIMPLE_RELEASE_LINK_THREADS=1" >> "$GITHUB_ENV"
       - name: Setup MinGW UCRT toolchain (windows-x86_64)
         if: matrix.target.platform == 'windows-x86_64'
         run: |
@@ -1975,6 +2167,48 @@ jobs:
               pkgutil --payload-files "$spm_pkg" >/dev/null
               signing_status="unsigned"
             fi
+            # Expand both .pkg payloads and verify Mach-O arch, policy minos, and native CLI smoke.
+            if [ -f scripts/ci/macos-arm64-ci.shs ]; then
+              policy_minos=$(sh scripts/ci/macos-arm64-ci.shs policy-deployment-target)
+            else
+              policy_minos="15.0"
+            fi
+            pkgutil --expand-full "$sdk_pkg" "$work_tmp/expanded-sdk"
+            pkgutil --expand-full "$spm_pkg" "$work_tmp/expanded-spm"
+            verify_macho_minos() {
+              local _bin="$1" _arch="$2" _max_minos="$3" _minos=""
+              [ -f "$_bin" ] || return 0
+              lipo -verify_arch "$_arch" "$_bin"
+              _minos=$(otool -l "$_bin" | awk '
+                /cmd LC_BUILD_VERSION/ { in_bv = 1; in_vm = 0; next }
+                /cmd LC_VERSION_MIN_MACOSX/ { in_vm = 1; in_bv = 0; next }
+                /^[[:space:]]*cmd / { in_bv = 0; in_vm = 0; next }
+                in_bv && /minos / { print $2; exit }
+                in_vm && /version / { print $2; exit }
+              ')
+              [ -n "$_minos" ] || { echo "Missing Mach-O minos load command in $_bin" >&2; return 1; }
+              awk -v got="$_minos" -v cap="$_max_minos" 'BEGIN {
+                split(got, g, "."); split(cap, c, ".");
+                gm = g[1]+0; gn = (g[2]=="" ? 0 : g[2]+0);
+                cm = c[1]+0; cn = (c[2]=="" ? 0 : c[2]+0);
+                if (gm > cm || (gm == cm && gn > cn)) exit 1;
+              }' || { echo "Mach-O minos $_minos exceeds policy $_max_minos in $_bin" >&2; return 1; }
+            }
+            # Resolve Payload directory for both component (pkgbuild) and product (productbuild/productsign) archives.
+            exp_sdk_bin=$(find "$work_tmp/expanded-sdk" -type d -path '*/Payload/usr/local/lib/simple-sdk/bin' | head -n 1 || true)
+            exp_spm_bin=$(find "$work_tmp/expanded-spm" -type f -path '*/Payload/usr/local/lib/simple-spm/bin/spm' | head -n 1 || true)
+            [ -n "$exp_sdk_bin" ] && [ -x "$exp_sdk_bin/simple" ] || { echo "Expanded SDK .pkg missing bin/simple launcher" >&2; exit 1; }
+            [ -x "$exp_sdk_bin/simple-runtime" ] || { echo "Expanded SDK .pkg missing bin/simple-runtime" >&2; exit 1; }
+            [ -x "$exp_sdk_bin/spm" ] || { echo "Expanded SDK .pkg missing bin/spm" >&2; exit 1; }
+            [ -n "$exp_spm_bin" ] && [ -x "$exp_spm_bin" ] || { echo "Expanded SPM .pkg missing bin/spm" >&2; exit 1; }
+            for bin_name in simple-runtime spm simple_build_runner simple_test_runner; do
+              verify_macho_minos "$exp_sdk_bin/$bin_name" "$arch" "$policy_minos"
+            done
+            verify_macho_minos "$exp_spm_bin" "$arch" "$policy_minos"
+            if [ "$platform" = "darwin-arm64" ]; then
+              "$exp_sdk_bin/simple" --version
+              "$exp_spm_bin" --version
+            fi
             for pkg in "$sdk_pkg" "$spm_pkg"; do
               name=$(basename "$pkg")
               (cd "$out_dir" && shasum -a 256 "$name" > "${name}.sha256")
@@ -2012,7 +2246,7 @@ jobs:
   build-manifest:
     name: Build & Validate Downloads Manifest
     needs: [select, assemble, install-and-qualify]
-    if: always() && needs.select.result == 'success'
+    if: always() && needs.select.result == 'success' && needs.select.outputs.skip_scheduled != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -2147,7 +2381,7 @@ jobs:
           CHANNEL: ${{ needs.select.outputs.channel }}
           SDK_VERSION: ${{ needs.select.outputs.version }}
           ADVANCE_INDEX: ${{ inputs.advance_index == true }}
-          SKIP_UNSIGNED_MSI_ON_STABLE: ${{ inputs.skip_unsigned_msi_on_stable == true }}
+          SKIP_UNSIGNED_INSTALLERS_ON_STABLE: ${{ inputs.skip_unsigned_installers_on_stable == true || inputs.skip_unsigned_msi_on_stable == true }}
         run: |
           set -euo pipefail
           manifest="build/sdk/manifest/simple-downloads-v1.sdn"
@@ -2229,8 +2463,8 @@ jobs:
             esac
             if [ -n "$msi_plat" ]; then
               if [ "$CHANNEL" = "stable" ]; then
-                if [ "$SKIP_UNSIGNED_MSI_ON_STABLE" = "true" ]; then
-                  echo "::warning::Skipping unsigned Windows MSI installer candidates on stable channel (skip_unsigned_msi_on_stable=true): $asset"
+                if [ "$SKIP_UNSIGNED_INSTALLERS_ON_STABLE" = "true" ]; then
+                  echo "::warning::Skipping unsigned Windows MSI installer candidates on stable channel (skip_unsigned_installers_on_stable=true): $asset"
                 else
                   echo "Refusing to promote unsigned Windows MSI installer candidates on stable channel: $asset" >&2
                   exit 1
@@ -2275,8 +2509,8 @@ jobs:
               else
                 pkg_sign=$(sed -n 's/^signing_status:[[:space:]]*//p' "$pkg_dir/signing_status.sdn" 2>/dev/null | head -n 1 || echo "unknown")
                 if [ "$CHANNEL" = "stable" ] && [ "$pkg_sign" != "signed" ]; then
-                  if [ "$SKIP_UNSIGNED_MSI_ON_STABLE" = "true" ]; then
-                    echo "::warning::Skipping unsigned macOS .pkg installer candidates on stable channel (signing_status=$pkg_sign, skip_unsigned_msi_on_stable=true): $asset"
+                  if [ "$SKIP_UNSIGNED_INSTALLERS_ON_STABLE" = "true" ]; then
+                    echo "::warning::Skipping unsigned macOS .pkg installer candidates on stable channel (signing_status=$pkg_sign, skip_unsigned_installers_on_stable=true): $asset"
                   else
                     echo "Refusing to promote unsigned macOS .pkg installer candidates on stable channel (signing_status=$pkg_sign): $asset" >&2
                     exit 1
