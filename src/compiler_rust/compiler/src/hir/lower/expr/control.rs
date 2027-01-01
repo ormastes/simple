@@ -79,7 +79,7 @@ fn weak_expr(expr: &HirExpr) -> Option<bool> {
     match &expr.kind {
         HirExprKind::Array(items) => Some(items.is_empty()),
         HirExprKind::Dict(pairs) => Some(pairs.is_empty()),
-        HirExprKind::Block(stmts) => weak_stmts(stmts),
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => weak_stmts(stmts),
         HirExprKind::LetIn { body, .. } => weak_expr(body),
         // `Some([])` is as weak as `[]`: the Option wrapper adds no element evidence.
         HirExprKind::Call { func, args } if args.len() == 1 && matches!(&func.kind, HirExprKind::Global(n) if n == "Some") => {
@@ -124,7 +124,7 @@ fn weak_literal_is_dict(expr: &HirExpr) -> Option<bool> {
             weak_literal_is_dict(&args[0])
         }
         HirExprKind::LetIn { body, .. } => weak_literal_is_dict(body),
-        HirExprKind::Block(stmts) => match stmts.last() {
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => match stmts.last() {
             Some(HirStmt::Expr(e)) => weak_literal_is_dict(e),
             _ => None,
         },
@@ -166,7 +166,7 @@ fn hir_hollow_literal_depth(expr: &HirExpr) -> Option<usize> {
             }
             Some(if items.is_empty() { 1 } else { depth + 1 })
         }
-        HirExprKind::Block(stmts) => match stmts.last() {
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => match stmts.last() {
             Some(HirStmt::Expr(tail)) => hir_hollow_literal_depth(tail),
             _ => None,
         },
@@ -191,7 +191,9 @@ fn hir_is_value_join(expr: &HirExpr) -> bool {
     match &expr.kind {
         HirExprKind::If { else_branch: Some(_), .. } => true,
         HirExprKind::LetIn { body, .. } => hir_is_value_join(body),
-        HirExprKind::Block(stmts) => matches!(stmts.last(), Some(HirStmt::Expr(tail)) if hir_is_value_join(tail)),
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            matches!(stmts.last(), Some(HirStmt::Expr(tail)) if hir_is_value_join(tail))
+        }
         _ => false,
     }
 }
@@ -1005,7 +1007,7 @@ impl Lowerer {
                 .fn_local_resolved_sigs
                 .get(&ctx.canonical_fn_local(*index))
                 .copied(),
-            HirExprKind::Block(stmts) => match stmts.last() {
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => match stmts.last() {
                 Some(HirStmt::Expr(tail)) => self.lambda_closure_signature(tail, ctx).map(|_| e.ty),
                 _ => None,
             },
@@ -1047,7 +1049,7 @@ impl Lowerer {
                 .or_else(|| ctx.fn_local_early_returns.get(&ctx.canonical_fn_local(*index)))
                 .cloned()
                 .unwrap_or_default(),
-            HirExprKind::Block(stmts) => match stmts.last() {
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => match stmts.last() {
                 Some(HirStmt::Expr(tail)) => self.closure_early_return_types(tail, ctx),
                 _ => Vec::new(),
             },
@@ -1078,7 +1080,7 @@ impl Lowerer {
             HirExprKind::Local(index) => ctx
                 .fn_locals_literal_tail_only
                 .contains(&ctx.canonical_fn_local(*index)),
-            HirExprKind::Block(stmts) => match stmts.last() {
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => match stmts.last() {
                 Some(HirStmt::Expr(tail)) => self.closure_result_is_tail_only(tail, ctx),
                 _ => false,
             },
@@ -6033,6 +6035,15 @@ impl Lowerer {
         let block_stmts = lowered?;
         let result_ty = match block_stmts.last() {
             Some(crate::hir::HirStmt::Expr(expr)) => expr.ty,
+            Some(crate::hir::HirStmt::If { .. }) => {
+                if let Some(ty) = hir_tail_if_value_type(&block_stmts) {
+                    let (mut types, mut nil) = (Vec::new(), false);
+                    hir_tail_arms(&block_stmts, &mut types, &mut nil);
+                    self.optional_scalar_join(&types, nil).unwrap_or(ty)
+                } else {
+                    TypeId::NIL
+                }
+            }
             _ => TypeId::NIL,
         };
         Ok(HirExpr {
@@ -6522,7 +6533,7 @@ impl Lowerer {
                     && matches!(method.as_str(), "Some" | "None")
             }
             HirExprKind::LetIn { body, .. } => Self::is_erased_option_expr(body),
-            HirExprKind::Block(stmts) => match stmts.last() {
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => match stmts.last() {
                 Some(HirStmt::Expr(e)) => Self::is_erased_option_expr(e),
                 _ => false,
             },

@@ -1,0 +1,241 @@
+# Focused regression spec for Wave-9 Lane 5 (#22852 seed Option<Struct> snapshot UAF repair):
+# - Pins Option<Struct> with nested structs carrying odd scalar integers (0x41 = 65, 1, 3, 9, 17)
+#   that numerically collide with TAG_HEAP (v & 7 == 1) and TAG_SPECIAL (v & 7 == 3)
+# - Verifies outer/persistent Option<Struct> survives transient scope + session retirement
+#   and 0x41 heap-reuse churn (both directly and across indirect callbacks and escaping returns)
+# - Verifies #22852 alias-isolation snapshots continue to protect read-only Option<Struct>
+#   parameters across global and sibling in-place mutations
+# - Verifies `native_build_closure_compiler_digest_v1` executes cleanly across transient
+#   parse-closure session + scope checkpoints in Cranelift JIT, quarantine, and interpreter
+
+use std.spec.{describe, it, expect}
+use std.nogc_async_mut.sffi.transient.{
+    transient_array_scope_state_v1,
+    transient_scope_begin,
+    transient_scope_pause,
+    transient_scope_end
+}
+use app.cli.native_build_selected_compiler_v1.{
+    NativeBuildSelectedCompilerV1,
+    native_build_measure_selected_compiler_v1,
+    native_build_closure_compiler_digest_v1
+}
+use app.cli.native_build_parse_closure_scratch.{
+    NativeBuildParseClosureSessionV1,
+    native_build_parse_closure_session_open_v1,
+    native_build_parse_closure_stage_end_v1,
+    native_build_parse_closure_session_end_v1
+}
+
+struct OddFileId:
+    dev: i64
+    ino: i64
+
+struct OddDescStat:
+    identity: OddFileId
+    size: i64
+    mode: i64
+    links: i64
+
+struct OddHeldDigest:
+    digest: text
+    metadata: OddDescStat
+    running_image: bool
+
+struct OddSelectedCompiler:
+    path: text
+    measured: OddHeldDigest
+
+class OddCompilerHold:
+    selected: OddSelectedCompiler?
+
+var _odd_hold = OddCompilerHold(selected: None)
+var _odd_stashed: OddSelectedCompiler? = None
+
+fn make_odd_selected(offset: i64) -> OddSelectedCompiler:
+    OddSelectedCompiler(
+        path: "/proc/self/exe",
+        measured: OddHeldDigest(
+            digest: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            metadata: OddDescStat(
+                identity: OddFileId(dev: offset + 1, ino: offset + 0x41),
+                size: offset + 3,
+                mode: offset + 9,
+                links: offset + 17
+            ),
+            running_image: true
+        )
+    )
+
+fn reset_odd_hold():
+    _odd_hold = OddCompilerHold(selected: Some(make_odd_selected(0)))
+
+fn mutate_odd_hold():
+    _odd_hold.selected!.measured.metadata.identity.ino = 7065
+    _odd_hold.selected!.measured.metadata.size = 7003
+
+fn sum_odd_selected(selected: OddSelectedCompiler?) -> i64:
+    if val w = selected:
+        val m = w.measured.metadata
+        if w.measured.running_image and w.path == "/proc/self/exe":
+            return m.identity.dev + m.identity.ino + m.size + m.mode + m.links
+    -1
+
+fn checkpoint_and_churn_0x41(label: text) -> bool:
+    var stage_carrier: [text] = [label]
+    val paused = transient_scope_pause()
+    val ended = if paused:
+        native_build_parse_closure_stage_end_v1(stage_carrier)
+    else:
+        transient_scope_end()
+        false
+    if not ended:
+        return false
+    if not transient_scope_begin():
+        return false
+    var churn: [i64] = []
+    var i = 0
+    while i < 64:
+        churn.push(0x41)
+        i = i + 1
+    var stage_carrier2: [text] = [label + "_2"]
+    val paused2 = transient_scope_pause()
+    if paused2:
+        return native_build_parse_closure_stage_end_v1(stage_carrier2)
+    transient_scope_end()
+    false
+
+fn stage_retiring_caller_scope(selected: OddSelectedCompiler?) -> i64:
+    mutate_odd_hold()
+    if not checkpoint_and_churn_0x41("stage_1"):
+        return -10
+    sum_odd_selected(selected)
+
+fn retire_cb_20():
+    val _ok = checkpoint_and_churn_0x41("stage_20")
+
+fn stage_retiring_via_callback(selected: OddSelectedCompiler?, cb: fn()) -> i64:
+    cb()
+    sum_odd_selected(selected)
+
+fn escape_selected_after_mutate(selected: OddSelectedCompiler?) -> OddSelectedCompiler?:
+    mutate_odd_hold()
+    _odd_stashed = selected
+    selected
+
+fn read_isolated_outside_scope(selected: OddSelectedCompiler?) -> i64:
+    mutate_odd_hold()
+    sum_odd_selected(selected)
+
+fn read_isolated_with_inner_scope(selected: OddSelectedCompiler?) -> i64:
+    if not transient_scope_begin():
+        return -20
+    mutate_odd_hold()
+    var tmp = [0x41, 1, 3, 9, 17]
+    tmp.push(65)
+    val _e = transient_scope_end()
+    sum_odd_selected(selected)
+
+fn run_closure_digest_after_checkpoints(path: text, selected: NativeBuildSelectedCompilerV1?) -> text?:
+    if not checkpoint_and_churn_0x41("stage_10"):
+        return None
+    native_build_closure_compiler_digest_v1(path, selected)
+
+fn suspend_runner_scope() -> bool:
+    val had_scope = transient_array_scope_state_v1() != 0
+    if had_scope:
+        val _p = transient_scope_pause()
+        val _e = transient_scope_end()
+    had_scope
+
+fn restore_runner_scope(had_scope: bool):
+    if transient_array_scope_state_v1() != 0:
+        val _p = transient_scope_pause()
+        val _e = transient_scope_end()
+    if had_scope:
+        val _b = transient_scope_begin()
+
+describe "Seed Option<Struct> nested odd-scalar snapshot and transient-scope lifetime":
+    it "preserves outer Option<Struct> carrying odd scalars (0x41, 1, 3, 9, 17) across transient session and scope retirement":
+        val had_runner = suspend_runner_scope()
+        reset_odd_hold()
+        val persistent = Some(make_odd_selected(0))
+        val session = native_build_parse_closure_session_open_v1()
+        val began = transient_scope_begin()
+        expect(began).to_equal(true)
+
+        val got = stage_retiring_caller_scope(persistent)
+        if transient_array_scope_state_v1() != 0:
+            val _p = transient_scope_pause()
+            val _e = transient_scope_end()
+        val _s = native_build_parse_closure_session_end_v1(session)
+        restore_runner_scope(had_runner)
+
+        expect(got).to_equal(95)
+
+    it "preserves outer Option<Struct> when an indirect callback or caller retires the active transient scope":
+        val had_runner = suspend_runner_scope()
+        reset_odd_hold()
+        _odd_stashed = None
+        val persistent = Some(make_odd_selected(0))
+
+        val session = native_build_parse_closure_session_open_v1()
+        expect(transient_scope_begin()).to_equal(true)
+        val via_cb = stage_retiring_via_callback(persistent, \: retire_cb_20())
+        expect(via_cb).to_equal(95)
+
+        expect(transient_scope_begin()).to_equal(true)
+        val escaped = escape_selected_after_mutate(persistent)
+        expect(checkpoint_and_churn_0x41("stage_30")).to_equal(true)
+        if transient_array_scope_state_v1() != 0:
+            val _p = transient_scope_pause()
+            val _e = transient_scope_end()
+        val _s = native_build_parse_closure_session_end_v1(session)
+
+        val escaped_sum = sum_odd_selected(escaped)
+        val stashed_sum = sum_odd_selected(_odd_stashed)
+        restore_runner_scope(had_runner)
+
+        expect(escaped_sum).to_equal(95)
+        expect(stashed_sum).to_equal(95)
+
+    it "preserves #22852 alias isolation for Option<Struct> with odd scalars outside transient scopes":
+        val had_runner = suspend_runner_scope()
+        reset_odd_hold()
+        val isolated_plain = read_isolated_outside_scope(_odd_hold.selected)
+        val ino1 = _odd_hold.selected!.measured.metadata.identity.ino
+        val size1 = _odd_hold.selected!.measured.metadata.size
+
+        reset_odd_hold()
+        val isolated_scoped = read_isolated_with_inner_scope(_odd_hold.selected)
+        val ino2 = _odd_hold.selected!.measured.metadata.identity.ino
+        val size2 = _odd_hold.selected!.measured.metadata.size
+        restore_runner_scope(had_runner)
+
+        expect(isolated_plain).to_equal(95)
+        expect(ino1).to_equal(7065)
+        expect(size1).to_equal(7003)
+        expect(isolated_scoped).to_equal(95)
+        expect(ino2).to_equal(7065)
+        expect(size2).to_equal(7003)
+
+    it "executes native_build_closure_compiler_digest_v1 cleanly across transient session and scope checkpoints":
+        val had_runner = suspend_runner_scope()
+        val probe_path = "src/app/cli/native_build_selected_compiler_v1.spl"
+        val (d1, sel) = native_build_measure_selected_compiler_v1(probe_path)
+        val d1_len = d1.len()
+
+        val session = native_build_parse_closure_session_open_v1()
+        expect(transient_scope_begin()).to_equal(true)
+        val d2 = run_closure_digest_after_checkpoints(probe_path, sel)
+        val d2_some = d2.is_some()
+        val d2_matches = if d2_some: d2! == d1 else: false
+        if transient_array_scope_state_v1() != 0:
+            val _p = transient_scope_pause()
+            val _e = transient_scope_end()
+        val _s = native_build_parse_closure_session_end_v1(session)
+        restore_runner_scope(had_runner)
+
+        expect(d1_len).to_equal(64)
+        expect(d2_some).to_equal(true)
+        expect(d2_matches).to_equal(true)
