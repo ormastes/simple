@@ -2,7 +2,6 @@
 # h3_server_loopback_spec.spl as compiled code.
 
 use std.common.string_core.{text_to_bytes}
-use std.io_runtime.{file_read}
 use std.io.quic.h3_stream.{H3_FRAME_HEADERS, h3_encode_frame, QpackCodec}
 use std.io.quic.quic_cert_verify.{QuicUnixTime, quic_build_ed25519_cert_fixture}
 use std.io.quic.quic_crypto.{derive_initial_secrets}
@@ -14,7 +13,7 @@ use nogc_async_mut.quic.quic_connection.{
     _QSESS, QuicConfig, QuicConnection, quic_config_client_tls, quic_config_server_tls, quic_connect,
     quic_feed_udp_bytes, quic_get_outgoing_bytes, quic_stream_send_bytes
 }
-use nogc_async_mut.quic.h3_server.{H3Server, H3ServerEvent, H3ServerState, h3_server_new, h3_server_process, h3_server_respond, h3_server_close}
+use nogc_async_mut.quic.h3_server.{_H3_LIVE, H3Server, H3ServerEvent, H3ServerState, h3_server_new, h3_server_process, h3_server_respond, h3_server_close}
 
 val CID: [u8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
 val NOW = QuicUnixTime(seconds: 1735689600)
@@ -26,21 +25,15 @@ fn filled(value: i64) -> [u8]:
 
 fn state_of(server: H3Server) -> text:
     match server.state:
-        case Listening: if server.quic.handle > 0: "handshake" else: "listening"
-        case Connected: "connected"
+        case Listening: if server.connections > 0: "handshake {server.connections}" else: "listening"
+        case Connected: "connected {server.connections}"
         case Draining: "draining"
         case Closed: "closed"
-
-# What this process holds, in KB; 0 where the system does not tell.
-fn memory() -> i64:
-    for line in file_read("/proc/self/status").split("\n"):
-        if line.starts_with("VmRSS:"): return line.replace("VmRSS:", "").replace("kB", "").trim().to_i64()
-    0
 
 fn listed(events: [H3ServerEvent]) -> text:
     events.map(\event: match event:
         case Request(request): "request {request.stream_id}"
-        case Data(data): "data {data.data}"
+        case Data(data): "data {data.data.len()} bytes"
         case Finished(done): "finished {done.stream_id}").join(" ")
 
 fn send(socket: QuicUdpSocket, client: QuicConnection, address: text):
@@ -73,7 +66,7 @@ fn connected(server: H3Server, socket: QuicUdpSocket, config: QuicConfig) -> Qui
     val client = quic_connect("localhost", "0a02030405060708", config)
     val start = time_now_monotonic_ms()
     send(socket, client, address)
-    while state_of(h3_server_process(server).0) != "connected" and time_now_monotonic_ms() - start < 5000:
+    while not state_of(h3_server_process(server).0).starts_with("connected") and time_now_monotonic_ms() - start < 5000:
         receive(socket, client)
         send(socket, client, address)
     receive(socket, client)
@@ -99,35 +92,32 @@ fn main():
         server = h3_server_process(server).0
         print state_of(server)
 
-    # A stranger that goes no further gives way after a second, not before.
+    # A stranger that goes no further does not keep a client waiting.
     stranger.send_to(ping, address)
     server = h3_server_process(server).0
     var client = quic_connect("localhost", "0a02030405060708", config)
-    val hello = quic_get_outgoing_bytes(client).packets[0]
-    for wait in [0, 1000]:
-        thread_sleep(wait)
-        socket.send_to(hello, address)
-        server = h3_server_process(server).0
-        receive(socket, client)
-        print "after {wait} ms: client {if client.handle > 0 and _QSESS[client.handle].established: "answered" else: "waits"}"
+    send(socket, client, address)
+    server = h3_server_process(server).0
+    receive(socket, client)
     send(socket, client, address)
     server = h3_server_process(server).0
     print state_of(server)
 
     # A stranger without any connection id of the server, and then with it, from another address.
-    val before = _QSESS[server.quic.handle].bytes_received
+    val asker = _H3_LIVE[server.udp_fd].conns.keys()[1]
+    val before = _QSESS[asker].bytes_received
     quic_stream_send_bytes(client, 0, h3_encode_frame(H3_FRAME_HEADERS, QpackCodec.create().encode_headers([
         (":method", "GET"), (":path", "/"), (":scheme", "https"), (":authority", "localhost")])), true)
     val request = quic_get_outgoing_bytes(client).packets[0]
     stranger.send_to(request, address)
-    print "another address: [{listed(h3_server_process(server).1)}], {_QSESS[server.quic.handle].bytes_received - before} bytes counted"
+    print "another address: [{listed(h3_server_process(server).1)}], {_QSESS[asker].bytes_received - before} bytes counted"
     socket.send_to(request, address)
     print "its own: [{listed(h3_server_process(server).1)}]"
 
     # An answer that is not sent leaves the request open for another one.
-    val long = h3_server_respond(server, 0, 200, [], "x".repeat(4194304))
+    val long = h3_server_respond(server, asker, 0, 200, [], text_to_bytes("x".repeat(4194304)))
     print "long: {if long.is_err(): long.unwrap_err() else: "sent"}"
-    print "short: {h3_server_respond(server, 0, 200, [], "x").is_ok()}, again: {h3_server_respond(server, 0, 200, [], "x").unwrap_err()}"
+    print "short: {h3_server_respond(server, asker, 0, 200, [], [120u8]).is_ok()}, again: {h3_server_respond(server, asker, 0, 200, [], [120u8]).unwrap_err()}"
 
     # Stream 6 is an extension: nothing of it is SETTINGS. The control stream comes in pieces.
     for piece in [(6, [33u8]), (6, [4u8, 1u8, 0xffu8]), (2, [0u8]), (2, [4u8, 2u8]), (2, [6u8, 1u8])]:
@@ -194,46 +184,21 @@ fn main():
         print "slow, {one.0}: {began}, {state_of(server)}"
         h3_server_close(server)
 
-    # Three clients with one connection id on one socket: what the servers repeat for
-    # one comes to the next. It can end a client, and this program goes on.
+    # Two clients with one connection id on one socket: the answer for the first comes
+    # to the second. It ends that client, and this program goes on.
     val shared = QuicUdpSocket.bind("127.0.0.1:0").unwrap()
     shared.set_read_timeout(20)
-    for count in 1..4:
-        server = h3_server_new("127.0.0.1", 0, quic_config_server_tls("h3", [chain[0]], filled(34), NOW))
-        val port = "127.0.0.1:{server.port}"
-        client = quic_connect("localhost", "0a02030405060708", config)
-        send(shared, client, port)
-        server = h3_server_process(server).0
-        receive(shared, client)
-        print "client {count} on one socket: {if _QSESS.contains(client.handle): "there" else: "ended"}"
-        val later = quic_get_outgoing_bytes(client).packets
-        # The server repeats its packets meanwhile.
-        thread_sleep(1100)
-        server = h3_server_process(server).0
-        for packet in later.slice(0, 1): shared.send_to(packet, port)
-        server = h3_server_process(server).0
-        h3_server_close(server)
-
-    # 20 packets of strangers are tried in a second; then a client has to come again.
-    val wrong = protect_quic_long_packet(QuicPacketType.Initial, CID, CID, [], 0, [1u8], derive_initial_secrets(CID).1, 1200)
-    for count in [19, 20]:
-        server = h3_server_new("127.0.0.1", 0, quic_config_server_tls("h3", [chain[0]], filled(34), NOW))
-        val port = "127.0.0.1:{server.port}"
-        val before = memory()
-        for _ in 0..count:
-            stranger.send_to(wrong, port)
-            server = h3_server_process(server).0
-        val own = QuicUdpSocket.bind("127.0.0.1:0").unwrap()
-        client = quic_connect("localhost", "0a02030405060708", config)
-        val first = quic_get_outgoing_bytes(client).packets[0]
-        var states: [text] = []
-        for wait in [0, 1000]:
-            thread_sleep(wait)
-            own.send_to(first, port)
-            server = h3_server_process(server).0
-            states.push(state_of(server))
-        print "{count} strangers: {states.join(", ")}, little memory {memory() - before < 32768}"
-        h3_server_close(server)
+    server = h3_server_new("127.0.0.1", 0, quic_config_server_tls("h3", [chain[0]], filled(34), NOW))
+    send(shared, quic_connect("localhost", "0a02030405060708", config), "127.0.0.1:{server.port}")
+    server = h3_server_process(server).0
+    client = quic_connect("localhost", "0a02030405060708", config)
+    receive(shared, client)
+    # After its last words the session is gone, and more comes.
+    send(shared, client, "127.0.0.1:{server.port}")
+    stranger.send_to([64u8], shared.local_addr)
+    receive(shared, client)
+    print "answer for another client: {if _QSESS.contains(client.handle): "there" else: "ended"}"
+    h3_server_close(server)
 
     # A silent client is left after the idle time, one that does not finish its
     # handshake after 10 seconds, whatever the idle time is.
@@ -246,7 +211,7 @@ fn main():
         val start = time_now_monotonic_ms()
         server = h3_server_process(server).0
         val began = state_of(server)
-        while server.quic.handle > 0 and time_now_monotonic_ms() - start < 20000: server = h3_server_process(server).0
+        while server.connections > 0 and time_now_monotonic_ms() - start < 20000: server = h3_server_process(server).0
         val took = time_now_monotonic_ms() - start
         print "{one.0}: {began}, {state_of(server)}, in time {took >= (if one.0 == "idle": 1000 else: 9900) and took < 20000}"
         h3_server_close(server)

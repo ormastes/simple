@@ -22,7 +22,7 @@ describe "H3Server fail-closed contract":
         val srv = h3_server_new("127.0.0.1", 0, quic_config_default())
         expect(_is_closed_state(srv.state)).to_be(true)
         expect(srv.udp_fd).to_be(-1)
-        expect(h3_server_respond(srv, 0, 200, [], "no").unwrap_err()).to_be("the server is closed")
+        expect(h3_server_respond(srv, 1, 0, 200, [], []).unwrap_err()).to_be("the server is closed")
 
 describe "H3Server authenticated loopback UDP exchange":
     it "answers requests and nothing else":
@@ -43,7 +43,8 @@ describe "H3Server authenticated loopback UDP exchange":
             "body 104 101 108 108 111 45 104 51",
             # A request is reported once and with its whole body, when its stream has ended.
             "end: request",
-            "end: onetwo",
+            # "onetwo"
+            "end: 111 110 101 116 119 111",
             # ":status 500" instead of a header that would add a line.
             "refused header: 1 4 0 0 255 8",
             "cut request: 0 events",
@@ -53,42 +54,35 @@ describe "H3Server authenticated loopback UDP exchange":
     it "goes on when a peer disturbs it, and says what is wrong":
         expect(printed("hostile_peers").split("\n")).to_equal([
             # The PING of a stranger, then its CONNECTION_CLOSE: the socket stays open.
-            "handshake",
+            "handshake 1",
             "listening",
-            # An unproven connection gives way to a new client after a second.
-            "after 0 ms: client waits",
-            "after 1000 ms: client answered",
-            "connected",
+            # A stranger and a client.
+            "connected 2",
             "another address: [], 0 bytes counted",
             "its own: [request 0]",
             "long: the answer is too long: 4194314 bytes, and the connection takes 4194304 now",
-            "short: true, again: no request waits on stream 0",
-            "settings in pieces: connected",
-            "with a close: [request 4], listening",
+            "short: true, again: no request waits on stream 0 of connection 4",
+            "settings in pieces: connected 2",
+            "with a close: [request 4], handshake 1",
             # CONNECTION_CLOSE of an application, and the error codes of RFC 9114.
-            "bad SETTINGS: 29/265, listening",
-            "no SETTINGS: 29/266, listening",
-            "control stream ends: 29/260, listening",
-            "push stream: 29/259, listening",
-            "QPACK stream ends: 29/260, listening",
-            "type in two bytes: 29/265, listening",
+            "bad SETTINGS: 29/265, handshake 1",
+            "no SETTINGS: 29/266, handshake 1",
+            "control stream ends: 29/260, handshake 1",
+            "push stream: 29/259, handshake 1",
+            "QPACK stream ends: 29/260, handshake 1",
+            "type in two bytes: 29/265, handshake 1",
             "server closes: 29/256, closed",
             # An honest client that takes its time, alone and with strangers.
-            "slow, 1100 ms: handshake, connected",
-            "slow, 3000 ms: handshake, connected",
-            "slow, lost once: handshake, connected",
-            "slow, PING: handshake, connected",
-            "slow, close: handshake, connected",
-            "slow, broken: handshake, connected",
-            # What a server repeats for one client ends another, not the program.
-            "client 1 on one socket: there",
-            "client 2 on one socket: there",
-            "client 3 on one socket: ended",
-            # 20 packets of strangers are tried in a second, and cost little.
-            "19 strangers: handshake, handshake, little memory true",
-            "20 strangers: listening, handshake, little memory true",
-            "idle: connected, listening, in time true",
-            "handshake: handshake, listening, in time true"
+            "slow, 1100 ms: handshake 1, connected 1",
+            "slow, 3000 ms: handshake 1, connected 1",
+            "slow, lost once: handshake 1, connected 1",
+            "slow, PING: handshake 2, connected 2",
+            "slow, close: handshake 1, connected 1",
+            "slow, broken: handshake 1, connected 1",
+            # What a server sends to one client ends another, not the program.
+            "answer for another client: ended",
+            "idle: connected 1, listening, in time true",
+            "handshake: handshake 1, listening, in time true"
         ])
 
     it "carries more than the first windows let through":
@@ -99,8 +93,11 @@ describe "H3Server authenticated loopback UDP exchange":
             # Type 0, then SETTINGS: no QPACK table, 65536 bytes of fields, no blocked streams.
             "control stream: 0 4 9 1 0 6 128 1 0 0 7 0",
             "150 answers, open streams of the server: [3]",
-            "refused: [600], connected true",
-            "without an end: [600, 620], connected true"
+            # ":status 400" for a request without headers, "413" above 1 MiB, "503" when
+            # all incomplete ones have more than 4 MiB.
+            "refused: 1 4 0 0 255 4, connected true",
+            "too long: 1 8 0 0 95 9 3 52 49 51, connected true",
+            "without an end: 1 3 0 0 220, others [], connected true"
         ])
 
     it "sends a lost answer again and leaves a silent client":

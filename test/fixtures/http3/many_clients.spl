@@ -1,0 +1,245 @@
+# An HTTP/3 server with many clients and many strangers. Run by
+# h3_server_crowd_spec.spl as compiled code, with the name of a case.
+
+use std.common.string_core.{text_to_bytes}
+use std.io_runtime.{file_read, get_args}
+use std.io.quic.h3_stream.{H3_FRAME_DATA, H3_FRAME_HEADERS, h3_encode_frame, QpackCodec}
+use std.io.quic.quic_cert_verify.{QuicUnixTime, quic_build_ed25519_cert_fixture}
+use std.io.quic.quic_crypto.{derive_initial_secrets}
+use std.io.quic.quic_packet.{QuicPacketType, QuicUnprotectResult, protect_quic_long_packet, unprotect_quic_packet}
+use std.io.quic.quic_udp_socket.{QuicUdpSocket, UdpResult}
+use std.nogc_sync_mut.time_prim.{thread_sleep, time_now_monotonic_ms}
+use nogc_async_mut.quic.quic_connection.{
+    _QSESS, QuicConnection, quic_config_client_tls, quic_config_server_tls, quic_connect,
+    quic_feed_udp_bytes, quic_get_outgoing_bytes, quic_stream_send_bytes, quic_take_stream_events
+}
+use nogc_async_mut.quic.h3_server.{_H3_LIVE, H3Server, H3ServerEvent, h3_server_new, h3_server_process, h3_server_respond, h3_server_close}
+
+val NOW = QuicUnixTime(seconds: 1735689600)
+
+class Client:
+    socket: QuicUdpSocket
+    quic: QuicConnection
+    # What its streams brought, whether the answer has ended, and the error code of
+    # the server in the first packet that says one.
+    got: [u8]
+    ended: bool
+    error: text
+
+fn filled(value: i64, count: i64) -> [u8]:
+    var out: [u8] = []
+    for _ in 0..count: out.push(value as u8)
+    out
+
+fn chain() -> [[u8]]:
+    quic_build_ed25519_cert_fixture(filled(17, 32), filled(34, 32), "localhost",
+        QuicUnixTime(seconds: 1704067200), QuicUnixTime(seconds: 1893456000))
+
+fn new_server(certs: [[u8]]) -> H3Server:
+    h3_server_new("127.0.0.1", 0, quic_config_server_tls("h3", [certs[0]], filled(34, 32), NOW))
+
+fn socket_at(host: i64) -> QuicUdpSocket:
+    val socket = QuicUdpSocket.bind("127.0.0.{host}:0").unwrap()
+    socket.set_nonblocking(true)
+    socket
+
+var next_id: i64 = 1
+
+fn new_client(certs: [[u8]], host: i64) -> Client:
+    next_id = next_id + 1
+    Client(socket: socket_at(host), quic: quic_connect("localhost", "{1000000000000000 + next_id}", quic_config_client_tls("localhost", "h3", [certs[1]], NOW)),
+        got: [], ended: false, error: "")
+
+fn is_there(client: Client) -> bool:
+    _QSESS.contains(client.quic.handle) and _QSESS[client.quic.handle].established
+
+fn push(client: Client, server: H3Server):
+    for packet in quic_get_outgoing_bytes(client.quic).packets: client.socket.send_to(packet, "127.0.0.1:{server.port}")
+
+fn pull(mut client: Client):
+    while true:
+        match client.socket.recv_from(65535):
+            case Received(data, _):
+                if _QSESS.contains(client.quic.handle):
+                    val s = _QSESS[client.quic.handle]
+                    val is_long = (data[0].to_i64() & 0x80) != 0
+                    val keys = if is_long: s.crypto.server_initial_keys else: s.crypto.server_app_keys
+                    if keys.is_some():
+                        match unprotect_quic_packet(data, 0, 8, keys, if is_long: s.crypto.initial_largest_pn else: s.crypto.app_largest_pn):
+                            case Ok(opened): if opened.payload[0] == 0x1cu8 or opened.payload[0] == 0x1du8: client.error = "{opened.payload[0].to_i64()}/{opened.payload[1].to_i64()}"
+                            case Err(_): pass
+                    quic_feed_udp_bytes(client.quic, data)
+                    for event in quic_take_stream_events(client.quic).1:
+                        if event.stream_id == 0:
+                            val got = client.got
+                            for b in event.data: got.push(b)
+                            client.got = got
+                            client.ended = client.ended or event.fin
+            case _: return
+
+# The server and these clients go on until each of them is connected or refused.
+fn join(start: H3Server, clients: [Client]) -> H3Server:
+    var server = start
+    val began = time_now_monotonic_ms()
+    while clients.any(\client: not is_there(client) and client.error == "") and time_now_monotonic_ms() - began < 30000:
+        for client in clients: push(client, server)
+        server = h3_server_process(server).0
+        for client in clients: pull(client)
+    for client in clients: push(client, server)
+    for _ in 0..2: server = h3_server_process(server).0
+    for client in clients: pull(client)
+    server
+
+fn request(body: [u8]) -> [u8]:
+    val head = h3_encode_frame(H3_FRAME_HEADERS, QpackCodec.create().encode_headers([
+        (":method", "POST"), (":path", "/"), (":scheme", "https"), (":authority", "localhost")]))
+    if body.len() == 0: head else: head + h3_encode_frame(H3_FRAME_DATA, body)
+
+fn memory() -> i64:
+    for line in file_read("/proc/self/status").split("\n"):
+        if line.starts_with("VmRSS:"): return line.replace("VmRSS:", "").replace("kB", "").trim().to_i64() / 1024
+    0
+
+# A packet that only a client can make, with a PING, or one that nobody can read.
+fn stranger_packet(id: i64, is_right: bool) -> [u8]:
+    val cid = filled(200, 7) + [id as u8]
+    val (right, wrong) = derive_initial_secrets(cid)
+    protect_quic_long_packet(QuicPacketType.Initial, cid, cid, [], 0, [1u8], if is_right: right else: wrong, 1200)
+
+# How many Retry packets wait here.
+fn retries(socket: QuicUdpSocket) -> i64:
+    var count: i64 = 0
+    while true:
+        match socket.recv_from(65535):
+            case Received(data, _): if data[0] == 0xffu8: count = count + 1
+            case _: return count
+    count
+
+fn strangers(certs: [[u8]]):
+    var server = new_server(certs)
+    val stranger = socket_at(2)
+    val address = "127.0.0.1:{server.port}"
+    val before = memory()
+    for i in 0..25: stranger.send_to(stranger_packet(i, false), address)
+    server = h3_server_process(server).0
+    print "25 unreadable packets: {server.connections} connections, {_QSESS.len()} sessions, {retries(stranger)} Retry packets"
+    h3_server_close(server)
+    server = new_server(certs)
+    for i in 0..30: stranger.send_to(stranger_packet(i, true), "127.0.0.1:{server.port}")
+    server = h3_server_process(server).0
+    print "30 strangers: {server.connections} connections, {retries(stranger)} Retry packets, little memory {memory() - before < 32}"
+    eprint "{memory() - before} MB for the 55"
+    # They go on, and a client comes.
+    val client = new_client(certs, 1)
+    val began = time_now_monotonic_ms()
+    quic_stream_send_bytes(client.quic, 0, [], false)
+    var asked = false
+    var i: i64 = 30
+    while not client.ended and time_now_monotonic_ms() - began < 20000:
+        for _ in 0..30:
+            i = i + 1
+            stranger.send_to(stranger_packet(i % 250, true), "127.0.0.1:{server.port}")
+        push(client, server)
+        val (next, events) = h3_server_process(server)
+        server = next
+        for event in events:
+            match event:
+                case Request(asking): server = h3_server_respond(server, asking.connection, asking.stream_id, 200, [], text_to_bytes("hello")).unwrap()
+                case _: pass
+        pull(client)
+        if is_there(client) and not asked:
+            asked = true
+            quic_stream_send_bytes(client.quic, 0, request([]), true)
+    print "a client among them: with a token {_QSESS[client.quic.handle].token.len() > 0}, answer {client.got.map(\b: "{b.to_i64()}").join(" ")}, in time {time_now_monotonic_ms() - began < 5000}, {server.connections} connections"
+    eprint "after {time_now_monotonic_ms() - began} ms and {i} strangers, {memory()} MB"
+
+fn together(certs: [[u8]]):
+    var server = new_server(certs)
+    val clients = [new_client(certs, 1), new_client(certs, 1)]
+    server = join(server, clients)
+    # No text in any encoding, and more than the first window of a stream, both ways.
+    for i in 0..2: quic_stream_send_bytes(clients[i].quic, 0, request(filled(200 + i, 100000)), true)
+    val began = time_now_monotonic_ms()
+    var asked: [i64] = []
+    var mixed = false
+    while clients.any(\client: not client.ended) and time_now_monotonic_ms() - began < 40000:
+        for client in clients: push(client, server)
+        val (next, events) = h3_server_process(server)
+        server = next
+        for event in events:
+            match event:
+                case Request(asking): asked.push(asking.connection)
+                case Data(data):
+                    print "body {data.data.len()} of {data.data[0].to_i64()}, all right {data.data == filled(data.data[0].to_i64(), 100000)}"
+                    # Each gets its own bytes back, twice.
+                    server = h3_server_respond(server, data.connection, data.stream_id, 200, [], data.data + data.data).unwrap()
+                case _: pass
+        for client in clients: pull(client)
+        mixed = mixed or (clients.all(\client: client.got.len() > 0 and not client.ended))
+    for i in 0..2: print "client {i}: {clients[i].got.len()} bytes, all right {clients[i].got.slice(10, clients[i].got.len()) == filled(200 + i, 200000)}"
+    print "both at once {mixed}, two connections {asked.len() == 2 and asked[0] != asked[1]}, {_H3_LIVE[server.udp_fd].waiting} bytes wait"
+
+    # One sends 40 packets, then the other one asks: it has its turn after the first.
+    for _ in 0..40:
+        _QSESS[clients[0].quic.handle].app.unsent.push([1u8])
+        push(clients[0], server)
+    quic_stream_send_bytes(clients[1].quic, 4, request([]), true)
+    push(clients[1], server)
+    val (after, events) = h3_server_process(server)
+    val asker = _H3_LIVE[server.udp_fd].conns.keys()[0]
+    print "40 packets and a request: {events.len()} event, {_H3_LIVE[server.udp_fd].conns[asker].inbox.len()} packets wait"
+    print "another client's request: {h3_server_respond(after, asker, 4, 200, [], []).is_err()}"
+
+fn full(certs: [[u8]]):
+    var server = new_server(certs)
+    val before = memory()
+    var clients: [Client] = []
+    # 16 from each of four addresses. The last eight of the first one come at once.
+    for host in 1..5:
+        for count in (if host == 1: [4, 8, 8] else: [8, 8]):
+            var batch: [Client] = []
+            for _ in 0..count: batch.push(new_client(certs, host))
+            server = join(server, batch)
+            clients = clients + batch
+        val mine = clients.slice(clients.len() - (if host == 1: 20 else: 16), clients.len())
+        print "address {host}: {mine.filter(\one: one.error == "").len()} there, refused {mine.filter(\one: one.error != "").map(\one: one.error)}"
+    print "{server.connections} connections"
+    eprint "{before} MB before, {memory()} MB with {server.connections} connections and their clients"
+    for host in [1, 5]:
+        val late = new_client(certs, host)
+        server = join(server, [late])
+        print "one more from address {host}: {late.error}, {server.connections} connections"
+    val still = memory()
+    for _ in 0..100: server = h3_server_process(server).0
+    print "idle: {server.connections} connections, little memory {memory() - still < 16}"
+    eprint "{memory() - still} MB more after 100 calls"
+    # Who is there is still answered; who leaves makes room.
+    val first = clients[0]
+    quic_stream_send_bytes(first.quic, 0, request([]), true)
+    val began = time_now_monotonic_ms()
+    while not first.ended and time_now_monotonic_ms() - began < 10000:
+        push(first, server)
+        val (next, events) = h3_server_process(server)
+        server = next
+        for event in events:
+            match event:
+                case Request(asking): server = h3_server_respond(server, asking.connection, asking.stream_id, 200, [], text_to_bytes("hello")).unwrap()
+                case _: pass
+        pull(first)
+    print "the first one: {first.got.map(\b: "{b.to_i64()}").join(" ")}"
+    _QSESS[first.quic.handle].app.unsent.push([0x1du8, 0u8, 0u8])
+    push(first, server)
+    server = h3_server_process(server).0
+    print "it leaves: {server.connections} connections, {_QSESS.len() - clients.filter(\one: _QSESS.contains(one.quic.handle)).len()} sessions"
+    val late = new_client(certs, 5)
+    server = join(server, [late])
+    print "one more from address 5: {if is_there(late): "connected" else: late.error}, {server.connections} connections"
+
+fn main():
+    val certs = chain()
+    val name = get_args().last() ?? ""
+    if name == "strangers": strangers(certs)
+    elif name == "together": together(certs)
+    else: full(certs)
+
+main()
