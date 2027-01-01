@@ -368,6 +368,7 @@ pub(super) fn eval_control_expr(
                         // entry, so `val s = match v: case String(value): value`
                         // returned the imported `sdn.value` module namespace.
                         // doc/08_tracking/bug/match_binding_shadowed_by_module_namespace_2026-08-18.md
+                        arm_env.clear_local_use_override(&name);
                         arm_env.enter_block_local(name.clone());
                         arm_env.insert(name, value);
                     }

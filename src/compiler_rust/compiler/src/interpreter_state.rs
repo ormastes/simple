@@ -189,6 +189,19 @@ pub(crate) fn record_owner_binding(importer: Arc<str>, local_name: String, bindi
 /// driver propagates the error instead of silently falling back.
 pub const UNLISTED_SELECTIVE_IMPORT_TAG: &str = "[E-IMPORT-UNLISTED]";
 
+/// Substring emitted on ambiguous wildcard private-global diagnostics (matches
+/// HIR lowering and native codegen from PR #22780) so the JIT driver and module
+/// loader propagate the error instead of silently falling back.
+pub const AMBIGUOUS_PRIVATE_GLOBAL_MARKER: &str = "ambiguous private global `";
+
+pub(crate) fn ambiguous_private_global_message(name: &str) -> String {
+    format!("ambiguous private global `{name}` must be imported explicitly")
+}
+
+pub(crate) fn is_ambiguous_private_global_error(e: &crate::error::CompileError) -> bool {
+    e.to_string().contains(AMBIGUOUS_PRIVATE_GLOBAL_MARKER)
+}
+
 pub(crate) fn record_selective_import_source(importer: Arc<str>, source_owner: Arc<str>) {
     if importer == source_owner {
         return;
@@ -205,8 +218,11 @@ pub(crate) fn record_selective_import_source(importer: Arc<str>, source_owner: A
 /// Lexical module owner for `env` (or `"<entry>"` for entry-file code).
 pub(crate) fn lexical_exec_owner(env: &crate::value::Env) -> Arc<str> {
     env.scope()
-        .map(|s| Arc::clone(s.owner()))
-        .or_else(|| env.closure_caller().cloned())
+        .map(|s| crate::interpreter::interpreter_module::exec_owner_of(s.owner()))
+        .or_else(|| {
+            env.closure_caller()
+                .map(crate::interpreter::interpreter_module::exec_owner_of)
+        })
         .or_else(|| CURRENT_EXEC_MODULE.with(|cell| cell.borrow().clone()))
         .unwrap_or_else(|| Arc::from("<entry>"))
 }
@@ -232,7 +248,7 @@ pub(crate) fn check_unlisted_selective_global(
     name: &str,
     env: &crate::value::Env,
 ) -> Result<(), crate::error::CompileError> {
-    if env.is_local(name) {
+    if env.is_local(name) || env.local_use_explicit(name).is_some() {
         return Ok(());
     }
     let owner = lexical_exec_owner(env);
@@ -281,6 +297,7 @@ pub(crate) fn check_unlisted_selective_global(
         return Ok(());
     };
     let mut glob_stack = owner_glob_sources(&owner);
+    glob_stack.extend(env.local_use_globs().iter().cloned());
     let mut glob_visited: std::collections::HashSet<Arc<str>> = std::collections::HashSet::new();
     while let Some(glob_src) = glob_stack.pop() {
         if !glob_visited.insert(Arc::clone(&glob_src)) {
@@ -299,6 +316,131 @@ pub(crate) fn check_unlisted_selective_global(
     Err(crate::error::CompileError::semantic(format!(
         "{UNLISTED_SELECTIVE_IMPORT_TAG} `{name}` is declared in `{declaring_owner}` which is imported selectively without listing `{name}`"
     )))
+}
+
+pub(crate) fn record_owner_explicit_source(importer: Arc<str>, local_name: String, source: (Arc<str>, String)) {
+    MODULE_GLOBAL_BINDINGS_BY_OWNER.with(|cell| {
+        let mut by_owner = cell.borrow_mut();
+        let bindings = by_owner.entry(importer).or_default();
+        Arc::make_mut(bindings).record_explicit_source(local_name, source);
+    });
+}
+
+/// Walk `seeds` through `MODULE_GLOBALS_BY_OWNER` and transitive `export use`
+/// re-exports (`EXTERN_LINK_NAMES.reexports`) to find all distinct canonical
+/// `(declaring_owner, declaring_name)` module globals reachable from `seeds`.
+pub(crate) fn global_declarers_from(
+    seeds: impl IntoIterator<Item = (Arc<str>, String)>,
+) -> Vec<(Arc<str>, String)> {
+    let mut stack: Vec<(Arc<str>, String)> = seeds.into_iter().collect();
+    let mut visited: std::collections::HashSet<(Arc<str>, String)> = std::collections::HashSet::new();
+    let mut declarers: Vec<(Arc<str>, String)> = Vec::new();
+    while let Some((src, cur_name)) = stack.pop() {
+        if !visited.insert((Arc::clone(&src), cur_name.clone())) {
+            continue;
+        }
+        if owned_global(&src, &cur_name).is_some() {
+            let declarer = (src, cur_name);
+            if !declarers.contains(&declarer) {
+                declarers.push(declarer);
+            }
+            continue;
+        }
+        let forwarded: Vec<(Arc<str>, String)> = EXTERN_LINK_NAMES.with(|cell| {
+            cell.borrow()
+                .reexports
+                .forwards(&src, &cur_name)
+                .map(|edge| {
+                    let next_name = if edge.source == "*" {
+                        cur_name.clone()
+                    } else {
+                        edge.source.clone()
+                    };
+                    (Arc::from(edge.owner.as_str()), next_name)
+                })
+                .collect()
+        });
+        stack.extend(forwarded);
+    }
+    declarers
+}
+
+/// Reject bare reads or writes of a `_`-prefixed private module global
+/// provided by two or more distinct declaring modules through wildcard
+/// imports (`use left.*` and `use right.*`) or a multi-owner re-export facade
+/// (`use fac_both.{_tmp}`). Mirrors HIR lowering
+/// (`Lowerer::check_ambiguous_private_global` and `promote_glob_private_global`).
+/// Bug: interp_two_wildcard_owners_private_global_silent_2026-12-31.
+pub(crate) fn check_ambiguous_private_global(
+    name: &str,
+    env: &crate::value::Env,
+) -> Result<(), crate::error::CompileError> {
+    // Only skip when `name` is an INITIALIZED user local (present in the frame
+    // overlay and not a refreshed/bound local-`use` global or callable), not
+    // merely hoisted by `mark_block_locals` before execution reaches its
+    // declaration (`var _tmp = _tmp`, `_tmp = 1; var _tmp = 2`, or
+    // `use left.*; use right.*; val x = _tmp; val _tmp = 42`).
+    if !name.starts_with('_') || name.len() <= 1 || env.is_active_user_local(name) {
+        return Ok(());
+    }
+    // 1. Function-body local explicit `use m.{_tmp}` overrides module globs;
+    //    still refuse if `m` itself transitively re-exports two owners.
+    if let Some((src_owner, src_name)) = env.local_use_explicit(name) {
+        if global_declarers_from([(Arc::clone(src_owner), src_name.clone())]).len() > 1 {
+            return Err(crate::error::CompileError::semantic(
+                ambiguous_private_global_message(name),
+            ));
+        }
+        return Ok(());
+    }
+    let owner = lexical_exec_owner(env);
+    // 2. Own module's own global declaration shadows wildcard imports.
+    if owned_global(&owner, name).is_some() {
+        return Ok(());
+    }
+    // 3. Module-level explicit import (`use m.{_tmp}`): chase transitive
+    //    re-exports from the pre-collapse source so `use fac_both.{_tmp}`
+    //    refuses while `use facade_l.{_tmp}; use right.*` disambiguates.
+    if let Some(bindings) = owner_bindings(&owner) {
+        if let Some((src_owner, src_name)) = bindings.explicit_source(name) {
+            if global_declarers_from([(Arc::clone(src_owner), src_name.clone())]).len() > 1 {
+                return Err(crate::error::CompileError::semantic(
+                    ambiguous_private_global_message(name),
+                ));
+            }
+            return Ok(());
+        }
+    }
+    let local_globs = env.local_use_globs();
+    let direct_globs = owner_glob_sources(&owner);
+    if local_globs.is_empty() && direct_globs.is_empty() {
+        return Ok(());
+    }
+    if let Some(val) = env.get(name) {
+        match val {
+            Value::Function { def, .. }
+                if crate::interpreter::interpreter_call::function_module_owner(def).as_deref()
+                    == Some(owner.as_ref()) =>
+            {
+                return Ok(());
+            }
+            Value::Dict(_) if crate::interpreter::module_cache::module_exports_owner(val).is_some() => {
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    let seeds = local_globs
+        .iter()
+        .cloned()
+        .chain(direct_globs)
+        .map(|src| (src, name.to_owned()));
+    if global_declarers_from(seeds).len() > 1 {
+        return Err(crate::error::CompileError::semantic(
+            ambiguous_private_global_message(name),
+        ));
+    }
+    Ok(())
 }
 
 /// Glob counterpart of [`record_owner_binding`]: one name of a `use m.*`

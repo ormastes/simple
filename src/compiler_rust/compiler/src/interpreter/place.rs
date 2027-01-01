@@ -100,6 +100,10 @@ pub(crate) fn resolve_place(
 ) -> Result<Option<Place>, CompileError> {
     match expr {
         Expr::Identifier(name) => {
+            crate::interpreter::interpreter_module::force_all_lazy_imports_for_private_global(
+                name, env, functions, classes,
+            )?;
+            crate::interpreter::check_ambiguous_private_global(name, env)?;
             if !env.is_local(name) {
                 crate::interpreter::check_unlisted_selective_global(name, env)?;
             }

@@ -442,6 +442,11 @@ pub(crate) fn record_resolved_import_binding(importer: &str, local_name: &str, s
     let glob = local_name == "*";
     if !glob {
         crate::interpreter::record_selective_import_source(Arc::clone(&importer), Arc::clone(&source_owner));
+        crate::interpreter::record_owner_explicit_source(
+            Arc::clone(&importer),
+            local_name.to_owned(),
+            (Arc::clone(&source_owner), source_name.to_owned()),
+        );
     }
     for (local_name, binding) in entries {
         if glob {
@@ -2577,6 +2582,11 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                                 Arc::from("<entry>"),
                                                 local.to_owned(),
                                                 resolved_binding,
+                                            );
+                                            crate::interpreter::record_owner_explicit_source(
+                                                Arc::from("<entry>"),
+                                                local.to_owned(),
+                                                (Arc::clone(owner), source_name.to_owned()),
                                             );
                                         }
                                         Ok(())

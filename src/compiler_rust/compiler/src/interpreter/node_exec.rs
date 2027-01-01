@@ -2253,97 +2253,211 @@ pub(crate) fn exec_node(
         // imports never resolved) unable to run at all.
         // See doc/08_tracking/bug/block_scoped_use_no_op_symbol_resolution_2026-08-18.md
         Node::UseStmt(use_stmt) => {
-            let current_file = super::get_current_file();
-            // `enums` is borrowed immutably in this signature, so the loader
-            // gets a local clone to register the imported closure's enums
-            // into -- and that clone used to be dropped on the floor. The old
-            // comment here claimed those enums "reach the interpreter through
-            // the GLOBAL_ENUMS thread-local"; nothing on this path put them
-            // there, so a block-scoped import of a module whose closure defines
-            // an enum loaded the FUNCTIONS and lost the ENUMS, and the first use
-            // failed at run time with "enum `X` not found in this scope".
-            // Publish them below.
-            // See doc/08_tracking/bug/function_local_use_loses_enum_scope_2026-09-12.md
-            let mut merged_enums = enums.clone();
-            let loaded = crate::interpreter::interpreter_module::load_and_merge_module(
-                use_stmt,
-                current_file.as_deref(),
-                functions,
-                classes,
-                &mut merged_enums,
-            )?;
-            // Publish enums the import brought in to the cross-module registry
-            // every enum lookup already falls back to (expr/calls.rs,
-            // interpreter_call/mod.rs, interpreter_method/mod.rs). Only names
-            // the local map does not already carry are published, so a local
-            // definition is never clobbered by an import.
-            GLOBAL_ENUMS.with(|cell| {
-                let mut registry = cell.borrow_mut();
-                for (enum_name, enum_def) in merged_enums.iter() {
-                    if !enums.contains_key(enum_name) {
-                        registry.insert(enum_name.clone(), Arc::clone(enum_def));
-                    }
-                }
-            });
-            if let Value::Dict(exports) = &loaded {
-                // Same unpack rules as module scope: Group binds only the named
-                // items, Glob binds everything, Single/Aliased bind the module
-                // dict and unpack nothing.
-                let mut bindings: Vec<(String, Value)> = Vec::new();
-                match &use_stmt.target {
-                    ImportTarget::Group(items) => {
-                        for item_target in items {
-                            match item_target {
-                                ImportTarget::Single(name) => {
-                                    if let Some(v) = crate::interpreter::module_dict_get(exports, name) {
-                                        bindings.push((name.clone(), v));
-                                    }
-                                }
-                                ImportTarget::Aliased { name, alias } => {
-                                    if let Some(v) = crate::interpreter::module_dict_get(exports, name) {
-                                        bindings.push((alias.clone(), v));
-                                    }
-                                }
-                                // Nested groups are unsupported at module scope
-                                // too; stay consistent rather than inventing a
-                                // rule here.
-                                _ => {}
-                            }
-                        }
-                    }
-                    ImportTarget::Glob => {
-                        crate::interpreter::module_dict_for_each_visible(exports, |name, value| {
-                            // Never glob-import `main`: it would be picked up by
-                            // the entry-point fallback and run instead of the
-                            // script's own main. Same guard as module scope. A
-                            // NAMED import of `main` is an explicit opt-in and
-                            // is deliberately not filtered.
-                            if matches!(value, Value::Function { .. }) && name == "main" {
-                                return;
-                            }
-                            bindings.push((name.clone(), value.clone()));
-                        });
-                    }
-                    ImportTarget::Single(_) | ImportTarget::Aliased { .. } => {}
-                }
-                for (name, value) in bindings {
-                    if let Value::Function { def, .. } = &value {
-                        functions.insert(name.clone(), Arc::clone(def));
-                    }
-                    // Mark as a frame-local binding so `interpreter_call`
-                    // Priority 3.9 dispatches directly to the imported callable
-                    // instead of treating a co-compiled duplicate as ambiguous.
-                    env.mark_local(name.clone());
-                    env.insert(name.clone(), value.clone());
-                    MODULE_GLOBALS.with(|cell| {
-                        cell.borrow_mut().insert(name, value);
-                    });
-                }
-            }
+            exec_local_use_stmt(use_stmt, env, functions, classes, enums)?;
             Ok(Control::Next)
         }
         _ => Ok(Control::Next),
     }
+}
+
+/// Shared execution for a function- or block-scoped `use` statement (`node_exec`,
+/// `exec_block_closure_into`, and `exec_block_closure_mut_inner`).
+pub(crate) fn exec_local_use_stmt(
+    use_stmt: &simple_parser::ast::UseStmt,
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+) -> Result<(), CompileError> {
+    let exec_owner = crate::interpreter::lexical_exec_owner(env);
+    let current_file = if exec_owner.as_ref() != "<entry>" {
+        Some(std::path::PathBuf::from(exec_owner.as_ref()))
+    } else {
+        super::get_current_file()
+    };
+    let mut merged_enums = enums.clone();
+    // Pass a scratch function map so loading a function-local `use` target does
+    // not clobber the caller's live `functions` map before precedence filtering
+    // (or leak function-local imports into sibling functions).
+    let mut scratch_functions = functions.clone();
+    let loaded = crate::interpreter::interpreter_module::load_and_merge_module(
+        use_stmt,
+        current_file.as_deref(),
+        &mut scratch_functions,
+        classes,
+        &mut merged_enums,
+    )?;
+    GLOBAL_ENUMS.with(|cell| {
+        let mut registry = cell.borrow_mut();
+        for (enum_name, enum_def) in merged_enums.iter() {
+            if !enums.contains_key(enum_name) {
+                registry.insert(enum_name.clone(), Arc::clone(enum_def));
+            }
+        }
+    });
+    let source_owner = crate::interpreter::module_cache::module_exports_owner(&loaded);
+    if let Value::Dict(exports) = &loaded {
+        let is_glob = matches!(&use_stmt.target, ImportTarget::Glob);
+        let mut bindings: Vec<(String, String, Value)> = Vec::new();
+        match &use_stmt.target {
+            ImportTarget::Group(items) => {
+                for item_target in items {
+                    match item_target {
+                        ImportTarget::Single(name) => {
+                            if let Some(v) = crate::interpreter::module_dict_get(exports, name) {
+                                bindings.push((name.clone(), name.clone(), v));
+                            }
+                        }
+                        ImportTarget::Aliased { name, alias } => {
+                            if let Some(v) = crate::interpreter::module_dict_get(exports, name) {
+                                bindings.push((alias.clone(), name.clone(), v));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            ImportTarget::Glob => {
+                if let Some(owner) = &source_owner {
+                    env.record_local_use_glob(Arc::clone(owner));
+                }
+                let caller_key: Option<Arc<str>> = current_file
+                    .as_deref()
+                    .map(crate::interpreter::module_cache::module_owner_key);
+                crate::interpreter::module_dict_for_each_visible(exports, |name, value| {
+                    if matches!(value, Value::Function { .. }) {
+                        if name == "main" {
+                            return;
+                        }
+                        if let (Some(owner), Some(caller)) = (&source_owner, &caller_key) {
+                            if crate::interpreter::interpreter_module::check_private_call_visibility(
+                                name, owner, caller,
+                            )
+                            .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                    bindings.push((name.clone(), name.clone(), value.clone()));
+                });
+            }
+            ImportTarget::Single(_) | ImportTarget::Aliased { .. } => {}
+        }
+        for (name, source_name, value) in bindings {
+            if !is_glob {
+                if let Some(owner) = &source_owner {
+                    env.record_local_use_explicit(name.clone(), (Arc::clone(owner), source_name.clone()));
+                }
+            }
+            if let Value::Function { def, .. } = &value {
+                if is_glob {
+                    // Tier 1 (function-body explicit `use m.{name}`) always beats
+                    // any function-body glob import in the same scope.
+                    if env.local_use_explicit(&name).is_some() {
+                        continue;
+                    }
+                    let incoming_owner = crate::interpreter::interpreter_call::function_module_owner(def)
+                        .or_else(|| source_owner.clone());
+                    let incoming_is_private = incoming_owner.as_ref().is_some_and(|owner| {
+                        crate::interpreter::interpreter_module::is_private_fn_of(owner, &def.name)
+                    });
+                    // Tier 2 (non-private function-body glob) beats module-level
+                    // own/explicit/glob definitions. Tier 3: an incoming private
+                    // function-body glob NEVER overwrites caller's own fn or any
+                    // existing module-level explicit / non-private callable (even
+                    // if brought in via a pending `use lazy` glob!).
+                    if incoming_is_private {
+                        crate::interpreter::interpreter_module::force_all_lazy_imports_for_name(
+                            &name, env, functions, classes,
+                        )?;
+                        let has_module_explicit = crate::interpreter::owner_bindings(&exec_owner)
+                            .is_some_and(|b| b.explicit(&name).is_some());
+                        let env_has_higher_fn = match env.get(&name) {
+                            Some(Value::Function { def: existing_def, .. }) => {
+                                match crate::interpreter::interpreter_call::function_module_owner(existing_def) {
+                                    Some(existing_owner) => {
+                                        existing_owner == exec_owner
+                                            || !crate::interpreter::interpreter_module::is_private_fn_of(
+                                                &existing_owner,
+                                                &existing_def.name,
+                                            )
+                                    }
+                                    None => true,
+                                }
+                            }
+                            _ => false,
+                        };
+                        let owner_has_non_private_fn = crate::interpreter::owner_bindings(&exec_owner)
+                            .and_then(|b| b.get(&name).map(std::borrow::Cow::into_owned))
+                            .is_some_and(|(existing_owner, existing_src)| {
+                                existing_owner == exec_owner
+                                    || !crate::interpreter::interpreter_module::is_private_fn_of(
+                                        &existing_owner,
+                                        &existing_src,
+                                    )
+                            });
+                        let glob_has_higher_fn = functions.get(&name).is_some_and(|existing_def| {
+                            match crate::interpreter::interpreter_call::function_module_owner(existing_def) {
+                                Some(existing_owner) => {
+                                    existing_owner == exec_owner
+                                        || (!crate::interpreter::interpreter_module::is_private_fn_of(
+                                            &existing_owner,
+                                            &existing_def.name,
+                                        ) && crate::interpreter::owner_glob_sources(&exec_owner)
+                                            .iter()
+                                            .any(|g| g == &existing_owner))
+                                }
+                                None => exec_owner.as_ref() == "<entry>",
+                            }
+                        });
+                        if has_module_explicit || env_has_higher_fn || owner_has_non_private_fn || glob_has_higher_fn {
+                            continue;
+                        }
+                    }
+                }
+                // Bind function/block-local `use` callables into the local `env`
+                // only (block-scoped via `bind_local_use_value`, never clobbering
+                // an active user param/local and never leaking into `functions`,
+                // `MODULE_GLOBALS`, or enclosing blocks).
+                if !env.is_active_user_local(&name) {
+                    env.bind_local_use_value(name, value);
+                }
+                continue;
+            }
+            let global_declarers = source_owner
+                .as_ref()
+                .map(|owner| crate::interpreter::global_declarers_from([(Arc::clone(owner), source_name.clone())]))
+                .unwrap_or_default();
+            if !global_declarers.is_empty() {
+                if is_glob && env.local_use_explicit(&name).is_some() {
+                    continue;
+                }
+                if global_declarers.len() == 1 && !env.is_active_user_local(&name) {
+                    let (decl_owner, decl_name) = &global_declarers[0];
+                    if env.holds_unpublished_global(&name) {
+                        if let (Some((prev_owner, prev_src)), Some(prev_val)) =
+                            (env.global_binding(&name), env.get(&name).cloned())
+                        {
+                            crate::interpreter::set_owned_global(&prev_owner, &prev_src, prev_val, false);
+                        }
+                    }
+                    let live = crate::interpreter::owned_global(decl_owner, decl_name).unwrap_or(value);
+                    env.bind_global_for_local_use(name.clone(), Arc::clone(decl_owner), decl_name.clone());
+                    env.refresh_globals([(name, live)]);
+                }
+                continue;
+            }
+            // Bind non-global local `use` exports (classes, enums, constructors)
+            // into the local `env` only (never clobbering an active user
+            // param/local and never leaking into `MODULE_GLOBALS` or enclosing
+            // blocks).
+            if !env.is_active_user_local(&name) {
+                env.bind_local_use_value(name, value);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Mutate an indexed same-file module global in its authoritative store.
@@ -2621,8 +2735,19 @@ pub(crate) fn lazy_assign_target(
     functions: &mut HashMap<String, Arc<FunctionDef>>,
     classes: &mut HashMap<String, Arc<ClassDef>>,
 ) -> Result<(), CompileError> {
+    if let Expr::Tuple(targets) = target {
+        for sub in targets {
+            lazy_assign_target(sub, env, functions, classes)?;
+        }
+        return Ok(());
+    }
     match crate::interpreter::expr::receiver_root_identifier(target) {
-        Some(name) => crate::interpreter::interpreter_module::force_lazy_import_bound_here(name, env, functions, classes),
+        Some(name) => {
+            crate::interpreter::interpreter_module::force_all_lazy_imports_for_private_global(
+                name, env, functions, classes,
+            )?;
+            crate::interpreter::interpreter_module::force_lazy_import_bound_here(name, env, functions, classes)
+        }
         None => Ok(()),
     }
 }
@@ -2719,10 +2844,21 @@ pub(crate) fn resolve_assign_slot_type(target: &Expr, env: &Env, classes: &HashM
 /// globals generation on every local write); the frame's owned globals are
 /// published via `sync_owned_captured_globals`.
 pub(crate) fn sync_module_global_write(env: &Env, name: &str, value: &Value) {
+    if env.is_active_user_local(name) {
+        return;
+    }
+    if let Some((owner, source_name)) = env.explicit_global_binding(name) {
+        crate::interpreter::set_owned_global(&owner, &source_name, value.clone(), false);
+        return;
+    }
     if env.is_local(name) {
         return;
     }
     if env.scope().is_none() {
+        if let Some((owner, source_name)) = env.global_binding(name) {
+            crate::interpreter::set_owned_global(&owner, &source_name, value.clone(), false);
+            return;
+        }
         super::interpreter_helpers::sync_flat_global(name, value);
         return;
     }
@@ -2748,6 +2884,9 @@ pub(crate) fn exec_assignment(
     impl_methods: &ImplMethods,
 ) -> Result<Control, CompileError> {
     lazy_assign_target(&assign.target, env, functions, classes)?;
+    if let Some(root) = super::expr::receiver_root_identifier(&assign.target) {
+        crate::interpreter::check_ambiguous_private_global(root, env)?;
+    }
     if assign.op == AssignOp::Assign {
         if let Some(slot_ty) = resolve_assign_slot_type(&assign.target, env, classes) {
             crate::impl_duplicate_check::check_declared_integer_literal(Some(&slot_ty), &assign.value)
@@ -4343,50 +4482,9 @@ pub(crate) fn exec_assignment(
             ))
         }
     } else if let Expr::Tuple(targets) = &assign.target {
-        // Handle tuple unpacking: (a, b) = (x, y)
+        // Handle tuple unpacking: (a, b) = (x, y) (including nested tuples)
         let value = evaluate_expr(&assign.value, env, functions, classes, enums, impl_methods)?;
-        let values: Vec<Value> = match value {
-            Value::Tuple(v) => v,
-            Value::Array(arc) => Arc::unwrap_or_clone(arc).into_vec(),
-            _ => {
-                let ctx = ErrorContext::new()
-                    .with_code(codes::TYPE_MISMATCH)
-                    .with_help("tuple unpacking requires a tuple or array on the right side");
-                return Err(CompileError::semantic_with_context(
-                    format!(
-                        "type mismatch: tuple unpacking requires tuple or array, got {}",
-                        value.type_name()
-                    ),
-                    ctx,
-                ));
-            }
-        };
-        if targets.len() != values.len() {
-            let ctx = ErrorContext::new()
-                .with_code(codes::ARGUMENT_COUNT_MISMATCH)
-                .with_help("ensure the right side has the same number of elements as the left side");
-            return Err(CompileError::semantic_with_context(
-                format!(
-                    "argument count mismatch: tuple unpacking expected {}, got {}",
-                    targets.len(),
-                    values.len()
-                ),
-                ctx,
-            ));
-        }
-        for (target_expr, val) in targets.iter().zip(values.into_iter()) {
-            if let Expr::Identifier(name) = target_expr {
-                env.insert(name.clone(), val);
-            } else {
-                let ctx = ErrorContext::new()
-                    .with_code(codes::INVALID_ASSIGNMENT)
-                    .with_help("tuple unpacking targets must be identifiers");
-                return Err(CompileError::semantic_with_context(
-                    "invalid assignment: tuple unpacking target must be identifier",
-                    ctx,
-                ));
-            }
-        }
+        assign_tuple_targets(targets, value, env, functions, classes)?;
         Ok(Control::Next)
     } else {
         let ctx = ErrorContext::new()
@@ -4397,6 +4495,94 @@ pub(crate) fn exec_assignment(
             ctx,
         ))
     }
+}
+
+fn assign_tuple_targets(
+    targets: &[Expr],
+    value: Value,
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+) -> Result<(), CompileError> {
+    let values: Vec<Value> = match value {
+        Value::Tuple(v) => v,
+        Value::Array(arc) => Arc::unwrap_or_clone(arc).into_vec(),
+        _ => {
+            let ctx = ErrorContext::new()
+                .with_code(codes::TYPE_MISMATCH)
+                .with_help("tuple unpacking requires a tuple or array on the right side");
+            return Err(CompileError::semantic_with_context(
+                format!(
+                    "type mismatch: tuple unpacking requires tuple or array, got {}",
+                    value.type_name()
+                ),
+                ctx,
+            ));
+        }
+    };
+    if targets.len() != values.len() {
+        let ctx = ErrorContext::new()
+            .with_code(codes::ARGUMENT_COUNT_MISMATCH)
+            .with_help("ensure the right side has the same number of elements as the left side");
+        return Err(CompileError::semantic_with_context(
+            format!(
+                "argument count mismatch: tuple unpacking expected {}, got {}",
+                targets.len(),
+                values.len()
+            ),
+            ctx,
+        ));
+    }
+    for (target_expr, val) in targets.iter().zip(values.into_iter()) {
+        match target_expr {
+            Expr::Identifier(name) => {
+                crate::interpreter::interpreter_module::force_all_lazy_imports_for_private_global(
+                    name, env, functions, classes,
+                )?;
+                crate::interpreter::interpreter_module::force_lazy_import_bound_here(name, env, functions, classes)?;
+                crate::interpreter::check_ambiguous_private_global(name, env)?;
+                if !env.is_local(name) {
+                    crate::interpreter::check_unlisted_selective_global(name, env)?;
+                }
+                let is_first_assignment =
+                    !env.contains_key(name) && !crate::interpreter::is_bound_imported_global(name, env);
+                let is_const = CONST_NAMES.with(|cell| cell.borrow().contains(name));
+                if is_const {
+                    crate::interpreter::const_trace("node_exec:enforce-const-hit", name);
+                    return Err(crate::error::factory::cannot_assign_to_const(name));
+                }
+                if !is_first_assignment {
+                    let is_immutable = IMMUTABLE_VARS.with(|cell| cell.borrow().contains(name));
+                    if is_immutable && !name.ends_with('_') {
+                        let ctx = ErrorContext::new()
+                            .with_code(codes::INVALID_ASSIGNMENT)
+                            .with_help(format!(
+                                "consider using '{name}_' for a mutable variable, or use '{name}->method()' for functional updates"
+                            ));
+                        return Err(CompileError::semantic_with_context(
+                            format!("invalid assignment: cannot reassign to immutable variable '{}'", name),
+                            ctx,
+                        ));
+                    }
+                }
+                env.insert(name.clone(), val.clone());
+                sync_module_global_write(env, name, &val);
+            }
+            Expr::Tuple(sub_targets) => {
+                assign_tuple_targets(sub_targets, val, env, functions, classes)?;
+            }
+            _ => {
+                let ctx = ErrorContext::new()
+                    .with_code(codes::INVALID_ASSIGNMENT)
+                    .with_help("tuple unpacking targets must be identifiers");
+                return Err(CompileError::semantic_with_context(
+                    "invalid assignment: tuple unpacking target must be identifier",
+                    ctx,
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Fast-path helper: `arr = arr + [e1, e2, ...]` / `arr += [e1, e2, ...]` on a
@@ -4622,6 +4808,9 @@ pub(crate) fn exec_augmented_assignment(
     impl_methods: &ImplMethods,
 ) -> Result<Control, CompileError> {
     lazy_assign_target(&assign.target, env, functions, classes)?;
+    if let Some(root) = super::expr::receiver_root_identifier(&assign.target) {
+        crate::interpreter::check_ambiguous_private_global(root, env)?;
+    }
     // `self.items += [v]` in a plain method and `p += [v]` of a by-value
     // parameter replace the container (the JIT builds a new array): keep the
     // old handle before any in-place append.
@@ -4659,6 +4848,9 @@ pub(crate) fn exec_augmented_assignment(
 
     // Handle identifier targets: x += 1 or x ~+= promise
     if let Expr::Identifier(name) = &assign.target {
+        if !env.is_local(name) {
+            crate::interpreter::check_unlisted_selective_global(name, env)?;
+        }
         let is_const = CONST_NAMES.with(|cell| cell.borrow().contains(name));
         if is_const {
             return Err(crate::error::factory::cannot_assign_to_const(name));

@@ -2183,6 +2183,7 @@ impl Lowerer {
         let saved_local_fn_import_bindings = self.local_fn_import_bindings.clone();
         let saved_local_fn_glob_sources = self.local_fn_glob_sources.clone();
         let saved_local_fn_module_namespaces = self.local_fn_module_namespaces.clone();
+        let saved_local_fn_global_scope = self.local_fn_saved_global_scope.take();
         let unit_scope = self.enter_lambda_unit_scope(params, ctx);
         let body_result = self.lower_expr(body, ctx);
         Self::leave_lambda_unit_scope(unit_scope, ctx);
@@ -2190,6 +2191,8 @@ impl Lowerer {
             Some(expected_ret) => self.lambda_result_value(expr, expected_ret, false, ctx),
             None => Ok(expr),
         });
+        self.restore_local_fn_global_scope(body_result.is_ok());
+        self.local_fn_saved_global_scope = saved_local_fn_global_scope;
         self.local_fn_import_bindings = saved_local_fn_import_bindings;
         self.local_fn_glob_sources = saved_local_fn_glob_sources;
         self.local_fn_module_namespaces = saved_local_fn_module_namespaces;
@@ -5509,6 +5512,11 @@ impl Lowerer {
         }
 
         let saved_target = self.expected_target_type.take();
+        let saved_local_map = ctx.local_map.clone();
+        let saved_local_fn_imports = self.local_fn_import_bindings.clone();
+        let saved_local_fn_globs = self.local_fn_glob_sources.clone();
+        let saved_local_fn_namespaces = self.local_fn_module_namespaces.clone();
+        let saved_local_fn_global_scope = self.local_fn_saved_global_scope.take();
         let mut block_stmts = Vec::new();
         let mut result_ty = TypeId::NIL;
         let last_index = statements.len() - 1;
@@ -5575,6 +5583,12 @@ impl Lowerer {
             })
         })();
         self.expected_target_type = saved_target;
+        ctx.local_map = saved_local_map;
+        self.restore_local_fn_global_scope(block_result.is_ok());
+        self.local_fn_saved_global_scope = saved_local_fn_global_scope;
+        self.local_fn_import_bindings = saved_local_fn_imports;
+        self.local_fn_glob_sources = saved_local_fn_globs;
+        self.local_fn_module_namespaces = saved_local_fn_namespaces;
         block_result
     }
 

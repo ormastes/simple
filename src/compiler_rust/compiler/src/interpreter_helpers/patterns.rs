@@ -1628,6 +1628,10 @@ pub(crate) fn handle_method_call_with_self_update(
     }
     if let Expr::MethodCall { receiver, .. } = value_expr {
         if let Some(name) = crate::interpreter::expr::receiver_root_identifier(receiver) {
+            crate::interpreter::interpreter_module::force_all_lazy_imports_for_private_global(
+                name, env, functions, classes,
+            )?;
+            crate::interpreter::check_ambiguous_private_global(name, env)?;
             // A receiver named by a pending `use lazy` of this module loads
             // first, so `items.push(x)` writes the owner's storage.
             crate::interpreter::interpreter_module::force_lazy_import_bound_here(name, env, functions, classes)?;
@@ -3136,6 +3140,7 @@ fn handle_method_call_with_self_update_inner(
 fn bind_let_pattern_element(pat: &Pattern, val: Value, is_mutable: bool, env: &mut Env) {
     match pat {
         Pattern::Identifier(name) => {
+            env.clear_local_use_override(name);
             env.insert(name.clone(), val);
             // A local `val` binding must not const-poison a name that is also a
             // mutable module-level global. CONST_NAMES is a process-global set
@@ -3159,12 +3164,14 @@ fn bind_let_pattern_element(pat: &Pattern, val: Value, is_mutable: bool, env: &m
             }
         }
         Pattern::MutIdentifier(name) => {
+            env.clear_local_use_override(name);
             env.insert(name.clone(), val);
             crate::interpreter::const_trace("patterns:remove", name);
             CONST_NAMES.with(|cell| cell.borrow_mut().remove(name));
         }
         Pattern::MoveIdentifier(name) => {
             // Move pattern - transfers ownership
+            env.clear_local_use_override(name);
             env.insert(name.clone(), val);
         }
         Pattern::Typed { pattern, .. } => {

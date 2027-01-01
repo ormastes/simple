@@ -338,6 +338,10 @@ pub(super) fn eval_literal_expr(
             if let Some(enum_name) = crate::interpreter::block_enum_uninitialized_named(env, name) {
                 return Err(crate::interpreter::block_enum_uninitialized_error(enum_name));
             }
+            crate::interpreter::interpreter_module::force_all_lazy_imports_for_private_global(
+                name, env, functions, classes,
+            )?;
+            crate::interpreter::check_ambiguous_private_global(name, env)?;
             if !env.is_local(name) {
                 crate::interpreter::check_unlisted_selective_global(name, env)?;
             }
