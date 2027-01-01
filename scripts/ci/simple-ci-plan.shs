@@ -1,0 +1,863 @@
+#!/bin/sh
+# simple-ci-plan.shs — Unified Simple CI policy validator, 20-slot coordinator
+# ledger, PR selector/planner, and SemVer release-tag selector.
+#
+# Uses scripts/lib/host.shs exclusively for cross-platform host operations.
+#
+# Subcommands:
+#   validate-policy [--policy FILE]
+#   plan-pr --base SHA --head SHA [--repo DIR] [--policy FILE] [--now-epoch N]
+#           [--out-sdn FILE] [--out-json FILE]
+#   slot-acquire --ledger DIR --slot NAME --owner ID --generation N --runner R
+#                [--macos] [--policy FILE] [--now-epoch N]
+#   slot-release --ledger DIR --slot NAME --owner ID --generation N [--policy FILE]
+#   slot-reconcile --ledger DIR [--policy FILE]
+#   select-release-tag --repo DIR --release-line REF [--policy FILE]
+#                      [--check-current TAG] [--out-sdn FILE]
+#
+# Exit codes:
+#   0  success / valid / current
+#   1  policy invalid / slot refused / invariant violated / superseded / no eligible tag
+#   2  usage error
+set -u
+export LC_ALL=C
+
+SCP_SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+SCP_ROOT=$(CDPATH= cd -- "$SCP_SCRIPT_DIR/../.." && pwd -P)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$SCP_SCRIPT_DIR/../lib/host.shs"
+
+SCP_DEFAULT_POLICY="$SCP_ROOT/config/ci/simple_ci_policy.sdn"
+SCP_LOCK_DIR=""
+
+scp_die() { printf 'simple-ci-plan: %s\n' "$*" >&2; exit 2; }
+scp_fail() { printf 'simple-ci-plan: %s\n' "$*" >&2; exit 1; }
+
+scp_lock_release() {
+    if [ -n "${SCP_LOCK_DIR:-}" ] && [ -d "$SCP_LOCK_DIR" ]; then
+        rmdir "$SCP_LOCK_DIR" 2>/dev/null || true
+    fi
+    SCP_LOCK_DIR=""
+}
+
+scp_lock_acquire() { # <ledger-dir>
+    _la_dir="$1/.lock"
+    _la_tries=0
+    while [ "$_la_tries" -lt 100 ]; do
+        if mkdir "$_la_dir" 2>/dev/null; then
+            SCP_LOCK_DIR=$_la_dir
+            trap 'scp_lock_release' EXIT INT TERM
+            return 0
+        fi
+        _la_tries=$((_la_tries + 1))
+        sleep 0.05 2>/dev/null || sleep 1
+    done
+    scp_fail "failed to acquire ledger lock: $_la_dir"
+}
+
+scp_now_epoch() {
+    date -u +%s
+}
+
+scp_epoch_to_utc() { # <epoch-int> -> YYYY-MM-DDTHH:MM:SSZ (portable POSIX awk)
+    awk -v ep="$1" 'BEGIN {
+        s = ep % 86400
+        if (s < 0) { s += 86400; ep -= 86400 }
+        z = int(ep / 86400) + 719468
+        hh = int(s / 3600); s = s % 3600
+        mm = int(s / 60); ss = s % 60
+        era = (z >= 0) ? int(z / 146097) : int((z - 146096) / 146097)
+        doe = z - era * 146097
+        yoe = int((doe - int(doe / 1460) + int(doe / 36524) - int(doe / 146096)) / 365)
+        y = yoe + era * 400
+        doy = doe - (365 * yoe + int(yoe / 4) - int(yoe / 100))
+        mp = int((5 * doy + 2) / 153)
+        d = doy - int((153 * mp + 2) / 5) + 1
+        m = (mp < 10) ? mp + 3 : mp - 9
+        if (m <= 2) y++
+        printf "%04d-%02d-%02dT%02d:%02d:%02dZ\n", y, m, d, hh, mm, ss
+    }'
+}
+
+scp_sha256_str() { # <string> -> 64-hex lowercase sha256
+    _hs_tmp=$(mktemp "${TMPDIR:-/tmp}/scp-sha.XXXXXX") || return 1
+    printf '%s' "$1" > "$_hs_tmp"
+    host_sha256_file "$_hs_tmp"
+    _hs_rc=$?
+    rm -f "$_hs_tmp"
+    return $_hs_rc
+}
+
+scp_json_escape() { # <string> -> JSON-escaped string (without outer quotes)
+    printf '%s' "$1" | awk '
+        BEGIN { ORS="" }
+        {
+            if (NR > 1) printf "\\n"
+            s = $0
+            gsub(/\\/, "\\\\", s)
+            gsub(/"/, "\\\"", s)
+            gsub(/\t/, "\\t", s)
+            gsub(/\r/, "", s)
+            printf "%s", s
+        }'
+}
+
+# Parse SDN policy into TSV: section<TAB>name<TAB>key<TAB>value
+scp_policy_tsv() { # <policy-file>
+    awk '
+        { sub(/\r$/, "") }
+        /^[ \t]*#/ || /^[ \t]*$/ { next }
+        /^[^ \t]/ {
+            line = $0
+            sub(/:[ \t]*$/, "", line)
+            n = split(line, a, /[ \t]+/)
+            if (n > 1) {
+                sec = a[1]; name = a[2]
+                next
+            }
+            if (index($0, ":") > 0) {
+                k = $0; sub(/:.*/, "", k)
+                v = $0; sub(/^[^:]*:[ \t]*/, "", v)
+                if (v != "") {
+                    printf "top\t-\t%s\t%s\n", k, v
+                    sec = ""; name = ""
+                } else {
+                    sec = k; name = "-"
+                }
+            }
+            next
+        }
+        sec != "" {
+            line = $0; sub(/^[ \t]+/, "", line)
+            k = line; sub(/:.*/, "", k)
+            v = line; sub(/^[^:]*:[ \t]*/, "", v)
+            printf "%s\t%s\t%s\t%s\n", sec, name, k, v
+        }
+    ' "$1"
+}
+
+scp_tsv_get() { # <tsv-file> <sec> <name> <key> [default]
+    _tg_val=$(awk -F'\t' -v s="$2" -v n="$3" -v k="$4" \
+        '$1==s && $2==n && $3==k { print $4; exit }' "$1")
+    if [ -n "$_tg_val" ]; then printf '%s\n' "$_tg_val"; else printf '%s\n' "${5-}"; fi
+}
+
+scp_runner_valid() {
+    case "$1" in
+        ubuntu-24.04|ubuntu-24.04-arm|windows-2025|macos-15|macos-15-intel) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+scp_is_semver_tag() { # <tag> -> 0 if strict vX.Y.Z[-rc.N] and not excluded prefix
+    case "$1" in
+        rc-*|tools-*|sdk-*|compiler-*) return 1 ;;
+    esac
+    printf '%s\n' "$1" | awk '
+        /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$/ { ok=1 }
+        END { exit !ok }'
+}
+
+scp_is_pos_int() {
+    case "$1" in
+        ''|*[!0-9]*|0) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+scp_is_nonneg_int() {
+    case "$1" in
+        ''|*[!0-9]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+scp_is_40hex() {
+    printf '%s\n' "$1" | awk '/^[0-9a-f]{40}$/ { ok=1 } END { exit !ok }'
+}
+
+scp_required_slots="pr_linux_1 pr_linux_2 pr_linux_3 pr_linux_4 pr_linux_5 pr_linux_6 pr_windows_1 pr_windows_2 pr_mac_1 pr_mac_2 main_linux_1 main_linux_2 main_windows_1 main_mac_1 release_linux_1 release_linux_2 release_windows_1 release_mac_1 shared_spare_1 shared_spare_2"
+
+# --------------------------------------------------------- validate-policy ----
+cmd_validate_policy() {
+    _vp_policy=$SCP_DEFAULT_POLICY
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --policy) [ $# -ge 2 ] || scp_die "missing --policy value"; _vp_policy=$2; shift 2 ;;
+            *) scp_die "validate-policy: unknown option $1" ;;
+        esac
+    done
+    [ -f "$_vp_policy" ] || scp_fail "policy file not found: $_vp_policy"
+
+    _vp_tsv=$(mktemp "${TMPDIR:-/tmp}/scp-pol.XXXXXX") || scp_fail "mktemp failed"
+    scp_policy_tsv "$_vp_policy" > "$_vp_tsv"
+
+    _vp_err=0
+    _vp_bad() { printf 'FAIL: %s\n' "$*" >&2; _vp_err=$((_vp_err + 1)); }
+
+    _max_std=$(scp_tsv_get "$_vp_tsv" limits - max_standard_jobs)
+    _max_mac=$(scp_tsv_get "$_vp_tsv" limits - max_macos_jobs)
+    _max_spare_mac=$(scp_tsv_get "$_vp_tsv" limits - max_macos_spare_jobs)
+    [ "$_max_std" = 20 ] || _vp_bad "limits.max_standard_jobs must be 20 (got '$_max_std')"
+    [ "$_max_mac" = 5 ] || _vp_bad "limits.max_macos_jobs must be 5 (got '$_max_mac')"
+    [ "$_max_spare_mac" = 1 ] || _vp_bad "limits.max_macos_spare_jobs must be 1 (got '$_max_spare_mac')"
+
+    _btot=$(scp_tsv_get "$_vp_tsv" budget - total_sec)
+    _bplan=$(scp_tsv_get "$_vp_tsv" budget - plan_sec)
+    _blint=$(scp_tsv_get "$_vp_tsv" budget - lint_sec)
+    _bgraph=$(scp_tsv_get "$_vp_tsv" budget - graph_longest_path_sec)
+    _bfin=$(scp_tsv_get "$_vp_tsv" budget - finalize_sec)
+    if scp_is_pos_int "$_btot" && scp_is_pos_int "$_bplan" && scp_is_pos_int "$_blint" && scp_is_pos_int "$_bgraph" && scp_is_pos_int "$_bfin"; then
+        _bsum=$((_bplan + _blint + _bgraph + _bfin))
+        [ "$_btot" = 600 ] || _vp_bad "budget.total_sec must be 600 (got '$_btot')"
+        [ "$_bsum" -eq "$_btot" ] || _vp_bad "budget sum ($_bsum) != total_sec ($_btot)"
+    else
+        _vp_bad "budget fields must be positive integers"
+    fi
+
+    _prio=$(scp_tsv_get "$_vp_tsv" priority - order)
+    [ "$_prio" = "pr_required release_tag main_rr" ] || _vp_bad "priority.order must be 'pr_required release_tag main_rr' (got '$_prio')"
+
+    _rc_idiom=$(scp_tsv_get "$_vp_tsv" required_checks - idiom_gate)
+    _rc_spipe=$(scp_tsv_get "$_vp_tsv" required_checks - spipe_admission)
+    [ "$_rc_idiom" = "Code Idiom & Structural Ratchet Gates" ] || _vp_bad "required check idiom_gate altered: '$_rc_idiom'"
+    [ "$_rc_spipe" = "SPipe Self Review Admission" ] || _vp_bad "required check spipe_admission altered: '$_rc_spipe'"
+
+    _rel_lines=$(scp_tsv_get "$_vp_tsv" release - admitted_release_lines)
+    _rel_excl=$(scp_tsv_get "$_vp_tsv" release - exclude_tag_prefixes)
+    [ "$_rel_lines" = "release/*" ] || _vp_bad "release.admitted_release_lines must be 'release/*' (got '$_rel_lines')"
+    for _ex in rc- tools- sdk- compiler-; do
+        case " $_rel_excl " in
+            *" $_ex "*) ;;
+            *) _vp_bad "release.exclude_tag_prefixes missing '$_ex'" ;;
+        esac
+    done
+
+    # Check unique slots (detect duplicate `slot <name>:` headers directly).
+    _slot_raw=$(awk '
+        { sub(/\r$/, "") }
+        /^slot[ \t]+[^ \t:]+:[ \t]*$/ {
+            s = $2; sub(/:$/, "", s); print s
+        }' "$_vp_policy")
+    _slot_total=$(printf '%s\n' "$_slot_raw" | awk 'NF { c++ } END { print c+0 }')
+    _slot_uniq=$(printf '%s\n' "$_slot_raw" | awk 'NF && !seen[$0]++ { c++ } END { print c+0 }')
+    [ "$_slot_total" -eq 20 ] || _vp_bad "expected exactly 20 slot definitions (got $_slot_total)"
+    [ "$_slot_uniq" -eq "$_slot_total" ] || _vp_bad "duplicate slot names detected (total=$_slot_total, unique=$_slot_uniq)"
+
+    for _req in $scp_required_slots; do
+        printf '%s\n' "$_slot_raw" | grep -qx "$_req" || _vp_bad "missing required slot '$_req'"
+    done
+
+    _fixed_mac=0
+    _spare_cnt=0
+    for _sl in $(printf '%s\n' "$_slot_raw" | awk 'NF && !seen[$0]++'); do
+        _sr=$(scp_tsv_get "$_vp_tsv" slot "$_sl" runner)
+        scp_runner_valid "$_sr" || _vp_bad "slot '$_sl' has invalid runner '$_sr'"
+        _sm=$(scp_tsv_get "$_vp_tsv" slot "$_sl" macos 0)
+        _sp=$(scp_tsv_get "$_vp_tsv" slot "$_sl" spare 0)
+        [ "$_sm" = 1 ] && _fixed_mac=$((_fixed_mac + 1))
+        [ "$_sp" = 1 ] && _spare_cnt=$((_spare_cnt + 1))
+        _ser=$(scp_tsv_get "$_vp_tsv" slot "$_sl" eligible_runners)
+        if [ -n "$_ser" ]; then
+            for _er in $_ser; do
+                scp_runner_valid "$_er" || _vp_bad "slot '$_sl' has invalid eligible_runner '$_er'"
+            done
+        fi
+    done
+    [ "$_fixed_mac" -eq 4 ] || _vp_bad "expected 4 fixed macOS slots (got $_fixed_mac)"
+    [ "$_spare_cnt" -eq 2 ] || _vp_bad "expected 2 spare slots (got $_spare_cnt)"
+    if scp_is_nonneg_int "${_max_spare_mac:-}" && scp_is_pos_int "${_max_mac:-}"; then
+        [ $((_fixed_mac + _max_spare_mac)) -eq "$_max_mac" ] || \
+            _vp_bad "fixed_mac ($_fixed_mac) + max_macos_spare_jobs ($_max_spare_mac) != max_macos_jobs ($_max_mac)"
+    fi
+
+    rm -f "$_vp_tsv"
+    if [ "$_vp_err" -gt 0 ]; then
+        scp_fail "policy validation failed ($_vp_err error(s))"
+    fi
+    printf 'PASS — simple_ci_policy.sdn valid (20 slots, %d fixed macOS + %d spare = %d max, %d max standard, budget %ss)\n' \
+        "$_fixed_mac" "$_max_spare_mac" "$_max_mac" "$_max_std" "$_btot"
+}
+
+# ----------------------------------------------------------------- plan-pr ----
+cmd_plan_pr() {
+    _pp_base="" _pp_head="" _pp_repo="$SCP_ROOT" _pp_policy="$SCP_DEFAULT_POLICY"
+    _pp_now="" _pp_out_sdn="" _pp_out_json=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --base) [ $# -ge 2 ] || scp_die "missing --base"; _pp_base=$2; shift 2 ;;
+            --head) [ $# -ge 2 ] || scp_die "missing --head"; _pp_head=$2; shift 2 ;;
+            --repo) [ $# -ge 2 ] || scp_die "missing --repo"; _pp_repo=$2; shift 2 ;;
+            --policy) [ $# -ge 2 ] || scp_die "missing --policy"; _pp_policy=$2; shift 2 ;;
+            --now-epoch) [ $# -ge 2 ] || scp_die "missing --now-epoch"; _pp_now=$2; shift 2 ;;
+            --out-sdn) [ $# -ge 2 ] || scp_die "missing --out-sdn"; _pp_out_sdn=$2; shift 2 ;;
+            --out-json) [ $# -ge 2 ] || scp_die "missing --out-json"; _pp_out_json=$2; shift 2 ;;
+            *) scp_die "plan-pr: unknown option $1" ;;
+        esac
+    done
+    [ -n "$_pp_base" ] && [ -n "$_pp_head" ] || scp_die "plan-pr requires --base and --head"
+    [ -f "$_pp_policy" ] || scp_fail "policy file not found: $_pp_policy"
+    if [ -n "$_pp_now" ]; then
+        scp_is_nonneg_int "$_pp_now" || scp_die "--now-epoch must be a non-negative integer"
+    else
+        _pp_now=$(scp_now_epoch)
+    fi
+
+    _base_sha=$(git -C "$_pp_repo" rev-parse -q --verify "${_pp_base}^{commit}" 2>/dev/null | tr -d '\r') || \
+        scp_fail "cannot resolve --base commit: $_pp_base"
+    _head_sha=$(git -C "$_pp_repo" rev-parse -q --verify "${_pp_head}^{commit}" 2>/dev/null | tr -d '\r') || \
+        scp_fail "cannot resolve --head commit: $_pp_head"
+
+    _pp_tsv=$(mktemp "${TMPDIR:-/tmp}/scp-ppts.XXXXXX") || scp_fail "mktemp failed"
+    _pp_diff=$(mktemp "${TMPDIR:-/tmp}/scp-diff.XXXXXX") || { rm -f "$_pp_tsv"; scp_fail "mktemp failed"; }
+    _pp_paths=$(mktemp "${TMPDIR:-/tmp}/scp-paths.XXXXXX") || { rm -f "$_pp_tsv" "$_pp_diff"; scp_fail "mktemp failed"; }
+    _pp_jobs=$(mktemp "${TMPDIR:-/tmp}/scp-jobs.XXXXXX") || { rm -f "$_pp_tsv" "$_pp_diff" "$_pp_paths"; scp_fail "mktemp failed"; }
+    scp_policy_tsv "$_pp_policy" > "$_pp_tsv"
+
+    _btot=$(scp_tsv_get "$_pp_tsv" budget - total_sec 600)
+    _bplan=$(scp_tsv_get "$_pp_tsv" budget - plan_sec 45)
+    _blint=$(scp_tsv_get "$_pp_tsv" budget - lint_sec 75)
+    _bgraph=$(scp_tsv_get "$_pp_tsv" budget - graph_longest_path_sec 420)
+    _bfin=$(scp_tsv_get "$_pp_tsv" budget - finalize_sec 60)
+
+    _plan_end=$((_pp_now + _bplan))
+    _lint_end=$((_plan_end + _blint))
+    _graph_end=$((_lint_end + _bgraph))
+    _deadline=$((_pp_now + _btot))
+    _now_utc=$(scp_epoch_to_utc "$_pp_now")
+    _plan_end_utc=$(scp_epoch_to_utc "$_plan_end")
+    _lint_end_utc=$(scp_epoch_to_utc "$_lint_end")
+    _graph_end_utc=$(scp_epoch_to_utc "$_graph_end")
+    _deadline_utc=$(scp_epoch_to_utc "$_deadline")
+
+    # Single git diff --name-status -M (handles renames & deletions).
+    git -C "$_pp_repo" -c core.quotePath=false diff --name-status -M "$_base_sha" "$_head_sha" | tr -d '\r' > "$_pp_diff" || {
+        rm -f "$_pp_tsv" "$_pp_diff" "$_pp_paths" "$_pp_jobs"
+        scp_fail "git diff failed between $_base_sha and $_head_sha"
+    }
+
+    # Extract all touched paths (both old and new for R/C renames/copies).
+    awk -F'\t' '
+        NF >= 2 { print $2 }
+        NF >= 3 { print $3 }
+    ' "$_pp_diff" | LC_ALL=C sort -u > "$_pp_paths"
+
+    _changed_count=$(awk 'NF { c++ } END { print c+0 }' "$_pp_paths")
+    _plan_digest=$(host_sha256_file "$_pp_policy") || {
+        rm -f "$_pp_tsv" "$_pp_diff" "$_pp_paths" "$_pp_jobs"
+        scp_fail "failed to hash policy file"
+    }
+    _input_list=$(cat "$_pp_paths")
+    _input_hash=$(scp_sha256_str "$_input_list")
+
+    # Classify paths using awk.
+    _cls=$(awk '
+        BEGIN {
+            win = 0; mac = 0; sosix_win = 0; sosix_mac = 0; sosix_any = 0; non_doc = 0; total = 0
+        }
+        NF == 0 { next }
+        {
+            total++
+            p = tolower($0)
+            if (p !~ /\.(md|txt|rst)$/) non_doc = 1
+
+            is_sosix_fl = 0
+            if ((p ~ /sosix/ && p ~ /(foreign|launch|cross|win(dows|32|64)?|mac(os)?|darwin)/) ||
+                p ~ /foreign[-_]launch/ ||
+                p ~ /cross[-_]host[-_]launch/) {
+                is_sosix_fl = 1
+                if (p ~ /(windows|win32|win64|msvc)/) sosix_win = 1
+                else if (p ~ /(macos|darwin|apple)/) sosix_mac = 1
+                else sosix_any = 1
+            }
+
+            if (p ~ /(^|\/)(windows|win32|win64|msvc|clang[-_]cl|pwsh|winsock|iocp|schannel|pe[-_]coff|ntdll|kernel32)([\/_.-]|$)/ ||
+                p ~ /\.(ps1|bat|cmd|def)$/) {
+                win = 1
+            }
+            if (p ~ /(^|\/)(macos|darwin|apple|cocoa|metal|mach|arm64[-_]darwin|aarch64[-_]apple)([\/_.-]|$)/ ||
+                p ~ /\.(mm|plist)$/) {
+                mac = 1
+            }
+        }
+        END {
+            if (sosix_any) { sosix_win = 1; sosix_mac = 1 }
+            printf "%d %d %d %d %d %d\n", total, non_doc, win, mac, sosix_win, sosix_mac
+        }
+    ' "$_pp_paths")
+
+    set -- $_cls
+    _c_total=$1 _c_nondoc=$2 _c_win=$3 _c_mac=$4 _c_swin=$5 _c_smac=$6
+
+    _linux_jobs=0 _win_jobs=0 _mac_jobs=0 _sosix_jobs=0 _job_count=0
+    _seen_keys="|"
+
+    _add_job() { # <id> <host> <runner> <variant> <pool> <reason>
+        _aj_id=$1 _aj_host=$2 _aj_runner=$3 _aj_var=$4 _aj_pool=$5 _aj_reason=$6
+        _aj_key=$(scp_sha256_str "${_head_sha}|${_base_sha}|${_plan_digest}|${_input_list}|${_aj_host}|${_aj_var}")
+        case "$_seen_keys" in
+            *"|$_aj_key|"*) return 0 ;;
+        esac
+        _seen_keys="${_seen_keys}${_aj_key}|"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$_aj_id" "$_aj_host" "$_aj_runner" "$_aj_var" "$_aj_pool" "$_aj_key" "$_aj_reason" >> "$_pp_jobs"
+        _job_count=$((_job_count + 1))
+        case "$_aj_runner" in
+            ubuntu*) _linux_jobs=$((_linux_jobs + 1)) ;;
+            windows*) _win_jobs=$((_win_jobs + 1)) ;;
+            macos*) _mac_jobs=$((_mac_jobs + 1)) ;;
+        esac
+        case "$_aj_var" in
+            sosix-foreign-launch) _sosix_jobs=$((_sosix_jobs + 1)) ;;
+        esac
+    }
+
+    if [ "$_c_total" -gt 0 ]; then
+        _add_job "linux-lint" "x86_64-unknown-linux-gnu" "ubuntu-24.04" "lint" "pr_required" "common-owner"
+        if [ "$_c_nondoc" -eq 1 ]; then
+            _add_job "linux-common" "x86_64-unknown-linux-gnu" "ubuntu-24.04" "common" "pr_required" "common-owner"
+        fi
+    fi
+    if [ "$_c_win" -eq 1 ]; then
+        _add_job "windows-msvc-native" "x86_64-pc-windows-msvc" "windows-2025" "native" "pr_required" "affected-windows"
+    fi
+    if [ "$_c_mac" -eq 1 ]; then
+        _add_job "macos-arm64-native" "aarch64-apple-darwin" "macos-15" "native" "pr_required" "affected-macos"
+    fi
+    if [ "$_c_swin" -eq 1 ]; then
+        _add_job "sosix-foreign-windows" "x86_64-pc-windows-msvc" "windows-2025" "sosix-foreign-launch" "pr_required" "sosix-foreign-launch"
+    fi
+    if [ "$_c_smac" -eq 1 ]; then
+        _add_job "sosix-foreign-macos" "aarch64-apple-darwin" "macos-15" "sosix-foreign-launch" "pr_required" "sosix-foreign-launch"
+    fi
+
+    _emit_sdn() {
+        printf 'schema: simple.ci.plan.v1\n'
+        printf 'base: %s\n' "$_base_sha"
+        printf 'head: %s\n' "$_head_sha"
+        printf 'plan_digest: %s\n' "$_plan_digest"
+        printf 'input_list_sha256: %s\n' "$_input_hash"
+        printf 'changed_paths: %d\n' "$_changed_count"
+        printf 'now_epoch: %d\n' "$_pp_now"
+        printf 'now_utc: %s\n' "$_now_utc"
+        printf 'deadline_epoch: %d\n' "$_deadline"
+        printf 'deadline_utc: %s\n' "$_deadline_utc"
+        printf 'budget:\n'
+        printf '    total_sec: %d\n' "$_btot"
+        printf '    plan_end_utc: %s\n' "$_plan_end_utc"
+        printf '    lint_end_utc: %s\n' "$_lint_end_utc"
+        printf '    graph_end_utc: %s\n' "$_graph_end_utc"
+        printf '    finalize_end_utc: %s\n' "$_deadline_utc"
+        printf 'summary:\n'
+        printf '    job_count: %d\n' "$_job_count"
+        printf '    linux_jobs: %d\n' "$_linux_jobs"
+        printf '    windows_jobs: %d\n' "$_win_jobs"
+        printf '    macos_jobs: %d\n' "$_mac_jobs"
+        printf '    sosix_foreign_jobs: %d\n' "$_sosix_jobs"
+        printf '    affected_windows: %d\n' "$_c_win"
+        printf '    affected_macos: %d\n' "$_c_mac"
+        while IFS="$(printf '\t')" read -r _jid _jhost _jrun _jvar _jpool _jkey _jrsn; do
+            [ -n "$_jid" ] || continue
+            printf 'job %s:\n' "$_jid"
+            printf '    host: %s\n' "$_jhost"
+            printf '    runner: %s\n' "$_jrun"
+            printf '    variant: %s\n' "$_jvar"
+            printf '    pool: %s\n' "$_jpool"
+            printf '    key: %s\n' "$_jkey"
+            printf '    reason: %s\n' "$_jrsn"
+            printf '    deadline_utc: %s\n' "$_deadline_utc"
+        done < "$_pp_jobs"
+    }
+
+    _emit_json() {
+        _first=1
+        printf '{"base":"%s","head":"%s","plan_digest":"%s","input_list_sha256":"%s","now_epoch":%d,"deadline_epoch":%d,"deadline_utc":"%s","include":[' \
+            "$(scp_json_escape "$_base_sha")" "$(scp_json_escape "$_head_sha")" \
+            "$(scp_json_escape "$_plan_digest")" "$(scp_json_escape "$_input_hash")" \
+            "$_pp_now" "$_deadline" "$(scp_json_escape "$_deadline_utc")"
+        while IFS="$(printf '\t')" read -r _jid _jhost _jrun _jvar _jpool _jkey _jrsn; do
+            [ -n "$_jid" ] || continue
+            [ "$_first" -eq 1 ] && _first=0 || printf ','
+            printf '{"id":"%s","host":"%s","runner":"%s","variant":"%s","pool":"%s","key":"%s","reason":"%s","deadline_utc":"%s"}' \
+                "$(scp_json_escape "$_jid")" "$(scp_json_escape "$_jhost")" \
+                "$(scp_json_escape "$_jrun")" "$(scp_json_escape "$_jvar")" \
+                "$(scp_json_escape "$_jpool")" "$(scp_json_escape "$_jkey")" \
+                "$(scp_json_escape "$_jrsn")" "$(scp_json_escape "$_deadline_utc")"
+        done < "$_pp_jobs"
+        printf ']}\n'
+    }
+
+    if [ -n "$_pp_out_sdn" ]; then
+        mkdir -p "$(dirname "$_pp_out_sdn")"
+        _emit_sdn > "$_pp_out_sdn"
+    fi
+    if [ -n "$_pp_out_json" ]; then
+        mkdir -p "$(dirname "$_pp_out_json")"
+        _emit_json > "$_pp_out_json"
+    fi
+    if [ -z "$_pp_out_sdn" ] && [ -z "$_pp_out_json" ]; then
+        _emit_sdn
+    fi
+
+    rm -f "$_pp_tsv" "$_pp_diff" "$_pp_paths" "$_pp_jobs"
+}
+
+# ------------------------------------------------------------ slot-acquire ----
+scp_read_lease_field() { # <lease-file> <key>
+    awk -v k="$2" '
+        { sub(/\r$/, "") }
+        index($0, k ": ") == 1 { print substr($0, length(k) + 3); exit }
+    ' "$1"
+}
+
+cmd_slot_acquire() {
+    _sa_ledger="" _sa_slot="" _sa_owner="" _sa_gen="" _sa_runner=""
+    _sa_macos=0 _sa_policy="$SCP_DEFAULT_POLICY" _sa_now=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --ledger) [ $# -ge 2 ] || scp_die "missing --ledger"; _sa_ledger=$2; shift 2 ;;
+            --slot) [ $# -ge 2 ] || scp_die "missing --slot"; _sa_slot=$2; shift 2 ;;
+            --owner) [ $# -ge 2 ] || scp_die "missing --owner"; _sa_owner=$2; shift 2 ;;
+            --generation) [ $# -ge 2 ] || scp_die "missing --generation"; _sa_gen=$2; shift 2 ;;
+            --runner) [ $# -ge 2 ] || scp_die "missing --runner"; _sa_runner=$2; shift 2 ;;
+            --macos) _sa_macos=1; shift ;;
+            --policy) [ $# -ge 2 ] || scp_die "missing --policy"; _sa_policy=$2; shift 2 ;;
+            --now-epoch) [ $# -ge 2 ] || scp_die "missing --now-epoch"; _sa_now=$2; shift 2 ;;
+            *) scp_die "slot-acquire: unknown option $1" ;;
+        esac
+    done
+    [ -n "$_sa_ledger" ] && [ -n "$_sa_slot" ] && [ -n "$_sa_owner" ] && [ -n "$_sa_gen" ] && [ -n "$_sa_runner" ] || \
+        scp_die "slot-acquire requires --ledger --slot --owner --generation --runner"
+    scp_is_pos_int "$_sa_gen" || scp_die "--generation must be a positive integer"
+    scp_runner_valid "$_sa_runner" || scp_fail "invalid runner: $_sa_runner"
+    [ -f "$_sa_policy" ] || scp_fail "policy file not found: $_sa_policy"
+    case "$_sa_runner" in macos*) _sa_macos=1 ;; esac
+    if [ -n "$_sa_now" ]; then
+        scp_is_nonneg_int "$_sa_now" || scp_die "--now-epoch must be a non-negative integer"
+    else
+        _sa_now=$(scp_now_epoch)
+    fi
+
+    _sa_tsv=$(mktemp "${TMPDIR:-/tmp}/scp-sa.XXXXXX") || scp_fail "mktemp failed"
+    scp_policy_tsv "$_sa_policy" > "$_sa_tsv"
+
+    _slot_runner=$(scp_tsv_get "$_sa_tsv" slot "$_sa_slot" runner)
+    if [ -z "$_slot_runner" ]; then
+        rm -f "$_sa_tsv"
+        scp_fail "unknown slot '$_sa_slot'"
+    fi
+    _max_std=$(scp_tsv_get "$_sa_tsv" limits - max_standard_jobs 20)
+    _max_mac=$(scp_tsv_get "$_sa_tsv" limits - max_macos_jobs 5)
+    _max_spare_mac=$(scp_tsv_get "$_sa_tsv" limits - max_macos_spare_jobs 1)
+    _is_spare=$(scp_tsv_get "$_sa_tsv" slot "$_sa_slot" spare 0)
+    _mac_elig=$(scp_tsv_get "$_sa_tsv" slot "$_sa_slot" macos_eligible 0)
+    rm -f "$_sa_tsv"
+
+    if [ "$_sa_macos" -eq 1 ] && [ "$_mac_elig" != 1 ]; then
+        scp_fail "slot '$_sa_slot' is not eligible for macOS jobs"
+    fi
+    case "$_sa_runner" in
+        macos*) ;;
+        *) [ "$_sa_macos" -eq 1 ] && _sa_runner=macos-15 ;;
+    esac
+
+    mkdir -p "$_sa_ledger/leases"
+    scp_lock_acquire "$_sa_ledger"
+
+    _lease_path="$_sa_ledger/leases/$_sa_slot.sdn"
+    if [ -f "$_lease_path" ]; then
+        _cur_owner=$(scp_read_lease_field "$_lease_path" owner)
+        _cur_gen=$(scp_read_lease_field "$_lease_path" generation)
+        scp_lock_release
+        scp_fail "slot '$_sa_slot' already claimed by owner='$_cur_owner' generation=$_cur_gen"
+    fi
+
+    _active_total=0
+    _active_mac=0
+    _active_spare_mac=0
+    for _lf in "$_sa_ledger/leases"/*.sdn; do
+        [ -f "$_lf" ] || continue
+        _active_total=$((_active_total + 1))
+        _lm=$(scp_read_lease_field "$_lf" macos)
+        _lsp=$(scp_read_lease_field "$_lf" spare)
+        [ "$_lm" = 1 ] && _active_mac=$((_active_mac + 1))
+        [ "$_lm" = 1 ] && [ "$_lsp" = 1 ] && _active_spare_mac=$((_active_spare_mac + 1))
+    done
+
+    if [ $((_active_total + 1)) -gt "$_max_std" ]; then
+        scp_lock_release
+        scp_fail "standard slot cap exceeded ($_active_total/$_max_std)"
+    fi
+    if [ "$_sa_macos" -eq 1 ]; then
+        if [ $((_active_mac + 1)) -gt "$_max_mac" ]; then
+            scp_lock_release
+            scp_fail "macOS cap exceeded ($_active_mac/$_max_mac)"
+        fi
+        if [ "$_is_spare" = 1 ] && [ $((_active_spare_mac + 1)) -gt "$_max_spare_mac" ]; then
+            scp_lock_release
+            scp_fail "macOS spare cap exceeded ($_active_spare_mac/$_max_spare_mac)"
+        fi
+    fi
+
+    _now_utc=$(scp_epoch_to_utc "$_sa_now")
+    _tmp_lease="$_lease_path.tmp.$$"
+    cat > "$_tmp_lease" <<EOF
+slot: $_sa_slot
+owner: $_sa_owner
+generation: $_sa_gen
+runner: $_sa_runner
+macos: $_sa_macos
+spare: $_is_spare
+acquired_epoch: $_sa_now
+acquired_utc: $_now_utc
+EOF
+    mv -f "$_tmp_lease" "$_lease_path"
+    scp_lock_release
+    printf 'status: acquired\nslot: %s\nowner: %s\ngeneration: %s\nrunner: %s\nmacos: %s\nactive_total: %d\nactive_mac: %d\n' \
+        "$_sa_slot" "$_sa_owner" "$_sa_gen" "$_sa_runner" "$_sa_macos" \
+        "$((_active_total + 1))" "$((_active_mac + _sa_macos))"
+}
+
+# ------------------------------------------------------------ slot-release ----
+cmd_slot_release() {
+    _sr_ledger="" _sr_slot="" _sr_owner="" _sr_gen="" _sr_policy="$SCP_DEFAULT_POLICY"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --ledger) [ $# -ge 2 ] || scp_die "missing --ledger"; _sr_ledger=$2; shift 2 ;;
+            --slot) [ $# -ge 2 ] || scp_die "missing --slot"; _sr_slot=$2; shift 2 ;;
+            --owner) [ $# -ge 2 ] || scp_die "missing --owner"; _sr_owner=$2; shift 2 ;;
+            --generation) [ $# -ge 2 ] || scp_die "missing --generation"; _sr_gen=$2; shift 2 ;;
+            --policy) [ $# -ge 2 ] || scp_die "missing --policy"; _sr_policy=$2; shift 2 ;;
+            *) scp_die "slot-release: unknown option $1" ;;
+        esac
+    done
+    [ -n "$_sr_ledger" ] && [ -n "$_sr_slot" ] && [ -n "$_sr_owner" ] && [ -n "$_sr_gen" ] || \
+        scp_die "slot-release requires --ledger --slot --owner --generation"
+    scp_is_pos_int "$_sr_gen" || scp_die "--generation must be a positive integer"
+
+    mkdir -p "$_sr_ledger/leases"
+    scp_lock_acquire "$_sr_ledger"
+
+    _lease_path="$_sr_ledger/leases/$_sr_slot.sdn"
+    if [ ! -f "$_lease_path" ]; then
+        scp_lock_release
+        scp_fail "slot '$_sr_slot' is not leased"
+    fi
+
+    _cur_owner=$(scp_read_lease_field "$_lease_path" owner)
+    _cur_gen=$(scp_read_lease_field "$_lease_path" generation)
+    if [ "$_cur_owner" != "$_sr_owner" ] || [ "$_cur_gen" != "$_sr_gen" ]; then
+        scp_lock_release
+        scp_fail "generation-fenced release refused for '$_sr_slot': held by owner='$_cur_owner' gen=$_cur_gen (got owner='$_sr_owner' gen=$_sr_gen)"
+    fi
+
+    rm -f "$_lease_path"
+    scp_lock_release
+    printf 'status: released\nslot: %s\nowner: %s\ngeneration: %s\n' "$_sr_slot" "$_sr_owner" "$_sr_gen"
+}
+
+# ---------------------------------------------------------- slot-reconcile ----
+cmd_slot_reconcile() {
+    _sc_ledger="" _sc_policy="$SCP_DEFAULT_POLICY"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --ledger) [ $# -ge 2 ] || scp_die "missing --ledger"; _sc_ledger=$2; shift 2 ;;
+            --policy) [ $# -ge 2 ] || scp_die "missing --policy"; _sc_policy=$2; shift 2 ;;
+            *) scp_die "slot-reconcile: unknown option $1" ;;
+        esac
+    done
+    [ -n "$_sc_ledger" ] || scp_die "slot-reconcile requires --ledger"
+    [ -f "$_sc_policy" ] || scp_fail "policy file not found: $_sc_policy"
+
+    _sc_tsv=$(mktemp "${TMPDIR:-/tmp}/scp-sc.XXXXXX") || scp_fail "mktemp failed"
+    scp_policy_tsv "$_sc_policy" > "$_sc_tsv"
+    _max_std=$(scp_tsv_get "$_sc_tsv" limits - max_standard_jobs 20)
+    _max_mac=$(scp_tsv_get "$_sc_tsv" limits - max_macos_jobs 5)
+    _max_spare_mac=$(scp_tsv_get "$_sc_tsv" limits - max_macos_spare_jobs 1)
+    _all_slots=$(awk -F'\t' '$1=="slot" && !s[$2]++ { print $2 }' "$_sc_tsv")
+    rm -f "$_sc_tsv"
+
+    _total_slots=$(printf '%s\n' "$_all_slots" | awk 'NF { c++ } END { print c+0 }')
+    _active_total=0 _active_mac=0 _active_spare_mac=0 _violations=0
+    _seen_slots="|"
+
+    if [ -d "$_sc_ledger/leases" ]; then
+        for _lf in "$_sc_ledger/leases"/*.sdn; do
+            [ -f "$_lf" ] || continue
+            _lslot=$(scp_read_lease_field "$_lf" slot)
+            _lmac=$(scp_read_lease_field "$_lf" macos)
+            _lsp=$(scp_read_lease_field "$_lf" spare)
+            if ! printf '%s\n' "$_all_slots" | grep -qx "$_lslot"; then
+                printf 'VIOLATION: unknown slot in lease: %s\n' "$_lslot" >&2
+                _violations=$((_violations + 1))
+            fi
+            case "$_seen_slots" in
+                *"|$_lslot|"*)
+                    printf 'VIOLATION: duplicate lease for slot: %s\n' "$_lslot" >&2
+                    _violations=$((_violations + 1))
+                    ;;
+            esac
+            _seen_slots="${_seen_slots}${_lslot}|"
+            _active_total=$((_active_total + 1))
+            [ "$_lmac" = 1 ] && _active_mac=$((_active_mac + 1))
+            [ "$_lmac" = 1 ] && [ "$_lsp" = 1 ] && _active_spare_mac=$((_active_spare_mac + 1))
+        done
+    fi
+
+    [ "$_active_total" -le "$_max_std" ] || { printf 'VIOLATION: active_total %d > %d\n' "$_active_total" "$_max_std" >&2; _violations=$((_violations + 1)); }
+    [ "$_active_mac" -le "$_max_mac" ] || { printf 'VIOLATION: active_mac %d > %d\n' "$_active_mac" "$_max_mac" >&2; _violations=$((_violations + 1)); }
+    [ "$_active_spare_mac" -le "$_max_spare_mac" ] || { printf 'VIOLATION: active_spare_mac %d > %d\n' "$_active_spare_mac" "$_max_spare_mac" >&2; _violations=$((_violations + 1)); }
+
+    _free_total=$((_total_slots - _active_total))
+    _free_mac=$((_max_mac - _active_mac))
+    printf 'total_slots: %d\n' "$_total_slots"
+    printf 'active_total: %d\n' "$_active_total"
+    printf 'free_total: %d\n' "$_free_total"
+    printf 'active_mac: %d\n' "$_active_mac"
+    printf 'free_mac: %d\n' "$_free_mac"
+    printf 'active_spare_mac: %d\n' "$_active_spare_mac"
+    printf 'max_standard_jobs: %d\n' "$_max_std"
+    printf 'max_macos_jobs: %d\n' "$_max_mac"
+    printf 'violations: %d\n' "$_violations"
+    for _sl in $_all_slots; do
+        _lf="$_sc_ledger/leases/$_sl.sdn"
+        if [ -f "$_lf" ]; then
+            printf 'slot %s: active owner=%s generation=%s runner=%s macos=%s\n' \
+                "$_sl" "$(scp_read_lease_field "$_lf" owner)" "$(scp_read_lease_field "$_lf" generation)" \
+                "$(scp_read_lease_field "$_lf" runner)" "$(scp_read_lease_field "$_lf" macos)"
+        else
+            printf 'slot %s: free\n' "$_sl"
+        fi
+    done
+    [ "$_violations" -eq 0 ]
+}
+
+# ------------------------------------------------------- select-release-tag ----
+cmd_select_release_tag() {
+    _rt_repo="$SCP_ROOT" _rt_line="" _rt_policy="$SCP_DEFAULT_POLICY"
+    _rt_check="" _rt_out=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --repo) [ $# -ge 2 ] || scp_die "missing --repo"; _rt_repo=$2; shift 2 ;;
+            --release-line) [ $# -ge 2 ] || scp_die "missing --release-line"; _rt_line=$2; shift 2 ;;
+            --policy) [ $# -ge 2 ] || scp_die "missing --policy"; _rt_policy=$2; shift 2 ;;
+            --check-current) [ $# -ge 2 ] || scp_die "missing --check-current"; _rt_check=$2; shift 2 ;;
+            --out-sdn) [ $# -ge 2 ] || scp_die "missing --out-sdn"; _rt_out=$2; shift 2 ;;
+            *) scp_die "select-release-tag: unknown option $1" ;;
+        esac
+    done
+    [ -n "$_rt_line" ] || scp_die "select-release-tag requires --release-line"
+    [ -f "$_rt_policy" ] || scp_fail "policy file not found: $_rt_policy"
+
+    # Normalize release line name (strip refs/heads/ or origin/) and enforce release/*.
+    _norm_line=$_rt_line
+    case "$_norm_line" in
+        refs/heads/*) _norm_line=${_norm_line#refs/heads/} ;;
+        origin/*) _norm_line=${_norm_line#origin/} ;;
+    esac
+    case "$_norm_line" in
+        release/*) ;;
+        *) scp_fail "release line '$_rt_line' is not admitted (must match release/*)" ;;
+    esac
+
+    _line_commit=""
+    for _cand in "$_rt_line" "refs/heads/$_norm_line" "refs/remotes/origin/$_norm_line" "origin/$_norm_line"; do
+        _line_commit=$(git -C "$_rt_repo" rev-parse -q --verify "${_cand}^{commit}" 2>/dev/null | tr -d '\r') && break
+    done
+    [ -n "$_line_commit" ] || scp_fail "cannot resolve release line '$_rt_line' in $_rt_repo"
+
+    _rt_cands=$(mktemp "${TMPDIR:-/tmp}/scp-tags.XXXXXX") || scp_fail "mktemp failed"
+    : > "$_rt_cands"
+
+    for _tag in $(git -C "$_rt_repo" for-each-ref --format='%(refname:short)' refs/tags/ | tr -d '\r'); do
+        scp_is_semver_tag "$_tag" || continue
+        _tcommit=$(git -C "$_rt_repo" rev-parse -q --verify "refs/tags/${_tag}^{commit}" 2>/dev/null | tr -d '\r') || continue
+        git -C "$_rt_repo" merge-base --is-ancestor "$_tcommit" "$_line_commit" 2>/dev/null || continue
+        printf '%s\t%s\n' "$_tag" "$_tcommit" >> "$_rt_cands"
+    done
+
+    _elig_count=$(awk 'NF { c++ } END { print c+0 }' "$_rt_cands")
+    if [ "$_elig_count" -eq 0 ]; then
+        rm -f "$_rt_cands"
+        scp_fail "no eligible SemVer release tag reachable from '$_rt_line'"
+    fi
+
+    # True numeric SemVer selection (final > rc; numeric major.minor.patch.rc).
+    _best=$(awk -F'\t' '
+        {
+            tag = $1; commit = $2
+            s = substr(tag, 2)
+            is_final = 1; rc = 0
+            idx = index(s, "-rc.")
+            if (idx > 0) {
+                is_final = 0
+                rc = substr(s, idx + 4) + 0
+                s = substr(s, 1, idx - 1)
+            }
+            split(s, p, ".")
+            maj = p[1] + 0; min = p[2] + 0; pat = p[3] + 0
+            better = 0
+            if (!have) better = 1
+            else if (maj > bmaj) better = 1
+            else if (maj == bmaj && min > bmin) better = 1
+            else if (maj == bmaj && min == bmin && pat > bpat) better = 1
+            else if (maj == bmaj && min == bmin && pat == bpat && is_final > bfin) better = 1
+            else if (maj == bmaj && min == bmin && pat == bpat && is_final == bfin && rc > brc) better = 1
+            if (better) {
+                have = 1; btag = tag; bcommit = commit
+                bmaj = maj; bmin = min; bpat = pat; bfin = is_final; brc = rc
+            }
+        }
+        END {
+            if (have) printf "%s\t%s\n", btag, bcommit
+        }
+    ' "$_rt_cands")
+    rm -f "$_rt_cands"
+
+    _best_tag=$(printf '%s\n' "$_best" | cut -f1)
+    _best_commit=$(printf '%s\n' "$_best" | cut -f2)
+
+    _status=current
+    _rc=0
+    if [ -n "$_rt_check" ] && [ "$_rt_check" != "$_best_tag" ]; then
+        _status=superseded
+        _rc=1
+    fi
+
+    _emit_rt() {
+        printf 'schema: simple.ci.release_tag.v1\n'
+        printf 'release_line: %s\n' "$_norm_line"
+        printf 'line_commit: %s\n' "$_line_commit"
+        printf 'tag: %s\n' "$_best_tag"
+        printf 'commit: %s\n' "$_best_commit"
+        printf 'status: %s\n' "$_status"
+        if [ -n "$_rt_check" ]; then
+            printf 'checked_tag: %s\n' "$_rt_check"
+        fi
+        printf 'eligible_count: %d\n' "$_elig_count"
+    }
+
+    if [ -n "$_rt_out" ]; then
+        mkdir -p "$(dirname "$_rt_out")"
+        _emit_rt > "$_rt_out"
+    else
+        _emit_rt
+    fi
+    return $_rc
+}
+
+# -------------------------------------------------------------------- main ----
+_cmd=${1:-help}
+[ $# -gt 0 ] && shift
+case "$_cmd" in
+    validate-policy) cmd_validate_policy "$@" ;;
+    plan-pr) cmd_plan_pr "$@" ;;
+    slot-acquire) cmd_slot_acquire "$@" ;;
+    slot-release) cmd_slot_release "$@" ;;
+    slot-reconcile) cmd_slot_reconcile "$@" ;;
+    select-release-tag) cmd_select_release_tag "$@" ;;
+    help|-h|--help)
+        sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+        exit 0
+        ;;
+    *) scp_die "unknown subcommand '$_cmd' (try: help)" ;;
+esac

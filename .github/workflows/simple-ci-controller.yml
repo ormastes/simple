@@ -1,0 +1,149 @@
+name: Simple CI Controller
+# Finite hosted controller for the unified 20-slot Simple CI policy
+# (config/ci/simple_ci_policy.sdn). Runs report-only / dry-run by default and
+# emits SDN plan artifacts without altering or replacing required PR check
+# names (`Code Idiom & Structural Ratchet Gates`, `SPipe Self Review Admission`).
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Planner mode to execute
+        required: false
+        default: validate-policy
+        type: choice
+        options:
+          - validate-policy
+          - plan-pr
+          - select-release-tag
+      base_sha:
+        description: Base commit SHA for plan-pr
+        required: false
+        default: ""
+        type: string
+      head_sha:
+        description: Head commit SHA for plan-pr
+        required: false
+        default: ""
+        type: string
+      release_line:
+        description: Admitted release line (release/*) for select-release-tag
+        required: false
+        default: release/1.0.0
+        type: string
+      check_current_tag:
+        description: Optional tag to verify as newest eligible on release_line
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: Report-only dry-run mode (always true for this controller)
+        required: false
+        default: true
+        type: boolean
+  workflow_call:
+    inputs:
+      mode:
+        required: false
+        default: validate-policy
+        type: string
+      base_sha:
+        required: false
+        default: ""
+        type: string
+      head_sha:
+        required: false
+        default: ""
+        type: string
+      release_line:
+        required: false
+        default: release/1.0.0
+        type: string
+      check_current_tag:
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  plan:
+    name: Simple CI Policy & Plan (dry-run)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Validate unified 20-slot policy
+        run: |
+          mkdir -p build/simple-ci-controller
+          sh scripts/ci/simple-ci-plan.shs validate-policy | tee build/simple-ci-controller/policy-validation.txt
+
+      - name: Generate plan artifact (dry-run)
+        env:
+          CTRL_MODE: ${{ inputs.mode || 'validate-policy' }}
+          CTRL_BASE: ${{ inputs.base_sha || '' }}
+          CTRL_HEAD: ${{ inputs.head_sha || '' }}
+          CTRL_LINE: ${{ inputs.release_line || 'release/1.0.0' }}
+          CTRL_CHECK_TAG: ${{ inputs.check_current_tag || '' }}
+          CTRL_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -eu
+          out_dir="build/simple-ci-controller"
+          mkdir -p "$out_dir"
+          printf 'mode: %s\ndry_run: %s\n' "$CTRL_MODE" "${CTRL_DRY_RUN:-true}" > "$out_dir/controller-summary.sdn"
+          case "$CTRL_MODE" in
+            validate-policy)
+              ;;
+            plan-pr)
+              base="${CTRL_BASE:-HEAD^}"
+              head="${CTRL_HEAD:-HEAD}"
+              sh scripts/ci/simple-ci-plan.shs plan-pr \
+                --base "$base" \
+                --head "$head" \
+                --repo . \
+                --out-sdn "$out_dir/pr-plan.sdn" \
+                --out-json "$out_dir/pr-matrix.json"
+              cat "$out_dir/pr-plan.sdn"
+              ;;
+            select-release-tag)
+              if [ -n "$CTRL_CHECK_TAG" ]; then
+                sh scripts/ci/simple-ci-plan.shs select-release-tag \
+                  --repo . \
+                  --release-line "$CTRL_LINE" \
+                  --check-current "$CTRL_CHECK_TAG" \
+                  --out-sdn "$out_dir/release-tag.sdn"
+              else
+                sh scripts/ci/simple-ci-plan.shs select-release-tag \
+                  --repo . \
+                  --release-line "$CTRL_LINE" \
+                  --out-sdn "$out_dir/release-tag.sdn"
+              fi
+              cat "$out_dir/release-tag.sdn"
+              ;;
+            *)
+              echo "unsupported mode: $CTRL_MODE" >&2
+              exit 2
+              ;;
+          esac
+
+      - name: Upload SDN plan artifact
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: simple-ci-controller-plan
+          path: build/simple-ci-controller
+          retention-days: 14
+          if-no-files-found: warn

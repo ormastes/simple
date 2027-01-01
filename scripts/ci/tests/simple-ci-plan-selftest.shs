@@ -1,0 +1,319 @@
+#!/bin/sh
+# simple-ci-plan-selftest.shs — Self-test for unified Simple CI policy,
+# 20-slot ledger, PR planner/selector, SemVer release-tag selector, and
+# Simply tag-event emitter.
+#
+# Uses scripts/lib/host.shs exclusively (0 raw host constructs).
+set -u
+export LC_ALL=C
+
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+ROOT=$(CDPATH= cd -- "$HERE/../../.." && pwd -P)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$ROOT/scripts/lib/host.shs"
+
+PLAN="$ROOT/scripts/ci/simple-ci-plan.shs"
+EMIT="$ROOT/scripts/ci/emit-simply-tag-event.shs"
+POLICY="$ROOT/config/ci/simple_ci_policy.sdn"
+
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/simple-ci-selftest.XXXXXX") || exit 2
+trap 'rm -rf "$TMP"' EXIT
+
+checks=0
+fails=0
+ok() { checks=$((checks + 1)); printf '  ok   %s\n' "$1"; }
+bad() { checks=$((checks + 1)); fails=$((fails + 1)); printf '  FAIL %s\n' "$1" >&2; }
+
+expect_pass() {
+    _desc=$1; shift
+    if "$@" >/dev/null 2>&1; then ok "$_desc"; else bad "$_desc"; fi
+}
+
+expect_fail() {
+    _desc=$1; shift
+    if "$@" >/dev/null 2>&1; then bad "$_desc (unexpected pass)"; else ok "$_desc"; fi
+}
+
+sdn_get() {
+    awk -v k="$2" '
+        { sub(/\r$/, "") }
+        { line = $0; sub(/^[ \t]+/, "", line) }
+        index(line, k ": ") == 1 { print substr(line, length(k) + 3); exit }
+    ' "$1"
+}
+
+echo "== 1. policy validation"
+expect_pass "valid config/ci/simple_ci_policy.sdn" sh "$PLAN" validate-policy --policy "$POLICY"
+
+cp "$POLICY" "$TMP/bad_budget.sdn"
+host_sed_inplace 's/finalize_sec: 60/finalize_sec: 50/' "$TMP/bad_budget.sdn"
+expect_fail "rejects budget sum mismatch" sh "$PLAN" validate-policy --policy "$TMP/bad_budget.sdn"
+
+awk '
+    /^slot shared_spare_2:/ { skip=1; next }
+    skip && /^[^ \t]/ { skip=0 }
+    !skip { print }
+' "$POLICY" > "$TMP/bad_slots.sdn"
+expect_fail "rejects wrong slot count (19)" sh "$PLAN" validate-policy --policy "$TMP/bad_slots.sdn"
+
+echo "== 2. 20-slot ledger & 5-Mac cap & double-claim refusal"
+LEDGER="$TMP/ledger1"
+FIXED_NONMAC="pr_linux_1 pr_linux_2 pr_linux_3 pr_linux_4 pr_linux_5 pr_linux_6 pr_windows_1 pr_windows_2 main_linux_1 main_linux_2 main_windows_1 release_linux_1 release_linux_2 release_windows_1"
+FIXED_MAC="pr_mac_1 pr_mac_2 main_mac_1 release_mac_1"
+
+for s in $FIXED_NONMAC; do
+    r="ubuntu-24.04"
+    case "$s" in *windows*) r="windows-2025" ;; main_linux_2) r="ubuntu-24.04-arm" ;; esac
+    expect_pass "acquire $s" sh "$PLAN" slot-acquire --ledger "$LEDGER" --slot "$s" --owner "o-$s" --generation 1 --runner "$r"
+done
+for s in $FIXED_MAC; do
+    expect_pass "acquire mac $s" sh "$PLAN" slot-acquire --ledger "$LEDGER" --slot "$s" --owner "o-$s" --generation 1 --runner macos-15 --macos
+done
+
+# 5th Mac on shared_spare_1 must succeed; 6th Mac on shared_spare_2 must be refused!
+expect_pass "acquire 5th Mac on shared_spare_1" \
+    sh "$PLAN" slot-acquire --ledger "$LEDGER" --slot shared_spare_1 --owner "o-sp1" --generation 1 --runner macos-15 --macos
+expect_fail "refuse 6th Mac on shared_spare_2" \
+    sh "$PLAN" slot-acquire --ledger "$LEDGER" --slot shared_spare_2 --owner "o-sp2" --generation 1 --runner macos-15 --macos
+
+# Double claim refused.
+expect_fail "refuse double claim on pr_linux_1" \
+    sh "$PLAN" slot-acquire --ledger "$LEDGER" --slot pr_linux_1 --owner "other" --generation 2 --runner ubuntu-24.04
+
+# Non-macOS fixed slot refuses macOS job.
+LEDGER2="$TMP/ledger2"
+expect_fail "refuse macOS job on pr_linux_1" \
+    sh "$PLAN" slot-acquire --ledger "$LEDGER2" --slot pr_linux_1 --owner "bad" --generation 1 --runner macos-15 --macos
+
+# shared_spare_2 as standard ubuntu-24.04 succeeds -> all 20 slots occupied once!
+expect_pass "acquire shared_spare_2 as ubuntu-24.04" \
+    sh "$PLAN" slot-acquire --ledger "$LEDGER" --slot shared_spare_2 --owner "o-sp2" --generation 1 --runner ubuntu-24.04
+
+sh "$PLAN" slot-reconcile --ledger "$LEDGER" > "$TMP/rec.sdn"
+if [ $? -eq 0 ] && [ "$(sdn_get "$TMP/rec.sdn" total_slots)" = 20 ] && \
+   [ "$(sdn_get "$TMP/rec.sdn" active_total)" = 20 ] && \
+   [ "$(sdn_get "$TMP/rec.sdn" free_total)" = 0 ] && \
+   [ "$(sdn_get "$TMP/rec.sdn" active_mac)" = 5 ] && \
+   [ "$(sdn_get "$TMP/rec.sdn" active_spare_mac)" = 1 ]; then
+    ok "reconcile reports 20 active / 0 free / 5 macOS / 1 spare macOS"
+else
+    bad "reconcile mismatch"
+    cat "$TMP/rec.sdn" >&2
+fi
+
+echo "== 3. generation-fenced release"
+LEDGER3="$TMP/ledger3"
+expect_pass "acquire pr_linux_1 gen=1 owner=job-a" \
+    sh "$PLAN" slot-acquire --ledger "$LEDGER3" --slot pr_linux_1 --owner job-a --generation 1 --runner ubuntu-24.04
+expect_fail "refuse release wrong owner" \
+    sh "$PLAN" slot-release --ledger "$LEDGER3" --slot pr_linux_1 --owner job-b --generation 1
+expect_fail "refuse release stale generation (0)" \
+    sh "$PLAN" slot-release --ledger "$LEDGER3" --slot pr_linux_1 --owner job-a --generation 0
+expect_pass "release valid gen=1 owner=job-a" \
+    sh "$PLAN" slot-release --ledger "$LEDGER3" --slot pr_linux_1 --owner job-a --generation 1
+expect_pass "re-acquire pr_linux_1 gen=2 owner=job-b" \
+    sh "$PLAN" slot-acquire --ledger "$LEDGER3" --slot pr_linux_1 --owner job-b --generation 2 --runner ubuntu-24.04
+expect_fail "delayed stale release gen=1 owner=job-a refused" \
+    sh "$PLAN" slot-release --ledger "$LEDGER3" --slot pr_linux_1 --owner job-a --generation 1
+sh "$PLAN" slot-reconcile --ledger "$LEDGER3" > "$TMP/rec3.sdn"
+if [ "$(sdn_get "$TMP/rec3.sdn" active_total)" = 1 ] && grep -q 'owner=job-b generation=2' "$TMP/rec3.sdn"; then
+    ok "newer lease (job-b, gen=2) remains intact after stale release"
+else
+    bad "newer lease corrupted after stale release"
+fi
+expect_pass "release valid gen=2 owner=job-b" \
+    sh "$PLAN" slot-release --ledger "$LEDGER3" --slot pr_linux_1 --owner job-b --generation 2
+
+echo "== 4. PR planner & 600s UTC cutoff & SOSIX foreign-launch"
+REPO="$TMP/pr-repo"
+mkdir -p "$REPO/src/lib/common" "$REPO/src/runtime/platform" "$REPO/test/03_system/sosix"
+git -C "$REPO" init -q -b main
+git -C "$REPO" config user.email ci@selftest
+git -C "$REPO" config user.name ci-selftest
+echo "init" > "$REPO/README.md"
+echo "win" > "$REPO/src/runtime/platform/windows_old.c"
+git -C "$REPO" add -A
+git -C "$REPO" commit -q -m "base"
+BASE=$(git -C "$REPO" rev-parse HEAD)
+
+# 4a. Portable-only PR -> Linux only
+git -C "$REPO" checkout -q -b pr-portable "$BASE"
+echo "fn f() = 1" > "$REPO/src/lib/common/math.spl"
+git -C "$REPO" add -A; git -C "$REPO" commit -q -m "portable"
+H_PORT=$(git -C "$REPO" rev-parse HEAD)
+sh "$PLAN" plan-pr --repo "$REPO" --base "$BASE" --head "$H_PORT" --now-epoch 1700000000 \
+    --out-sdn "$TMP/plan_port.sdn" --out-json "$TMP/plan_port.json"
+if [ "$(sdn_get "$TMP/plan_port.sdn" linux_jobs)" -gt 0 ] && \
+   [ "$(sdn_get "$TMP/plan_port.sdn" windows_jobs)" -eq 0 ] && \
+   [ "$(sdn_get "$TMP/plan_port.sdn" macos_jobs)" -eq 0 ] && \
+   [ "$(sdn_get "$TMP/plan_port.sdn" deadline_epoch)" -eq 1700000600 ] && \
+   [ "$(sdn_get "$TMP/plan_port.sdn" now_utc)" = "2023-11-14T22:13:20Z" ] && \
+   [ "$(sdn_get "$TMP/plan_port.sdn" deadline_utc)" = "2023-11-14T22:23:20Z" ]; then
+    ok "portable-only PR -> Linux only + exact 600s UTC cutoff"
+else
+    bad "portable-only PR plan wrong"
+    cat "$TMP/plan_port.sdn" >&2
+fi
+
+# 4b. Determinism of dedup key
+sh "$PLAN" plan-pr --repo "$REPO" --base "$BASE" --head "$H_PORT" --now-epoch 1700000000 \
+    --out-sdn "$TMP/plan_port2.sdn"
+if cmp -s "$TMP/plan_port.sdn" "$TMP/plan_port2.sdn"; then
+    ok "plan-pr output & dedup keys are deterministic"
+else
+    bad "plan-pr output non-deterministic"
+fi
+
+# 4c. Windows-only PR
+git -C "$REPO" checkout -q -b pr-win "$BASE"
+echo "win2" > "$REPO/src/runtime/platform/windows_net.c"
+git -C "$REPO" add -A; git -C "$REPO" commit -q -m "win"
+H_WIN=$(git -C "$REPO" rev-parse HEAD)
+sh "$PLAN" plan-pr --repo "$REPO" --base "$BASE" --head "$H_WIN" --out-sdn "$TMP/plan_win.sdn"
+if [ "$(sdn_get "$TMP/plan_win.sdn" windows_jobs)" -eq 1 ] && \
+   [ "$(sdn_get "$TMP/plan_win.sdn" macos_jobs)" -eq 0 ] && \
+   grep -q 'runner: windows-2025' "$TMP/plan_win.sdn"; then
+    ok "Windows-only PR -> windows-2025 job, 0 macOS"
+else
+    bad "Windows-only PR plan wrong"
+    cat "$TMP/plan_win.sdn" >&2
+fi
+
+# 4d. Rename of Windows file still triggers Windows lane (-M)
+git -C "$REPO" checkout -q -b pr-ren "$BASE"
+git -C "$REPO" mv "$REPO/src/runtime/platform/windows_old.c" "$REPO/src/runtime/platform/renamed_file.c"
+git -C "$REPO" commit -q -m "rename win"
+H_REN=$(git -C "$REPO" rev-parse HEAD)
+sh "$PLAN" plan-pr --repo "$REPO" --base "$BASE" --head "$H_REN" --out-sdn "$TMP/plan_ren.sdn"
+if [ "$(sdn_get "$TMP/plan_ren.sdn" windows_jobs)" -eq 1 ]; then
+    ok "renamed Windows file triggers Windows job"
+else
+    bad "renamed Windows file missed Windows job"
+fi
+
+# 4e. macOS-only PR
+git -C "$REPO" checkout -q -b pr-mac "$BASE"
+echo "mac" > "$REPO/src/runtime/platform/macos_mach.c"
+git -C "$REPO" add -A; git -C "$REPO" commit -q -m "mac"
+H_MAC=$(git -C "$REPO" rev-parse HEAD)
+sh "$PLAN" plan-pr --repo "$REPO" --base "$BASE" --head "$H_MAC" --out-sdn "$TMP/plan_mac.sdn"
+if [ "$(sdn_get "$TMP/plan_mac.sdn" macos_jobs)" -eq 1 ] && \
+   [ "$(sdn_get "$TMP/plan_mac.sdn" windows_jobs)" -eq 0 ] && \
+   grep -q 'runner: macos-15' "$TMP/plan_mac.sdn"; then
+    ok "macOS-only PR -> macos-15 job, 0 Windows"
+else
+    bad "macOS-only PR plan wrong"
+    cat "$TMP/plan_mac.sdn" >&2
+fi
+
+# 4f. SOSIX foreign-launch PR
+git -C "$REPO" checkout -q -b pr-sosix "$BASE"
+echo "foreign launch" > "$REPO/test/03_system/sosix/foreign_launch_spec.spl"
+git -C "$REPO" add -A; git -C "$REPO" commit -q -m "sosix"
+H_SOSIX=$(git -C "$REPO" rev-parse HEAD)
+sh "$PLAN" plan-pr --repo "$REPO" --base "$BASE" --head "$H_SOSIX" --out-sdn "$TMP/plan_sosix.sdn" --out-json "$TMP/plan_sosix.json"
+if [ "$(sdn_get "$TMP/plan_sosix.sdn" sosix_foreign_jobs)" -eq 2 ] && \
+   [ "$(sdn_get "$TMP/plan_sosix.sdn" windows_jobs)" -eq 1 ] && \
+   [ "$(sdn_get "$TMP/plan_sosix.sdn" macos_jobs)" -eq 1 ]; then
+    ok "SOSIX foreign-launch PR -> cross-host Windows & macOS jobs"
+else
+    bad "SOSIX foreign-launch plan wrong"
+    cat "$TMP/plan_sosix.sdn" >&2
+fi
+
+if command -v python >/dev/null 2>&1; then
+    if python -c "import json,sys; d=json.load(open(sys.argv[1])); assert len(d['include'])>=3" "$TMP/plan_sosix.json" >/dev/null 2>&1; then
+        ok "matrix JSON valid"
+    else
+        bad "matrix JSON invalid"
+    fi
+fi
+
+echo "== 5. SemVer release-tag selection across two release lines"
+RREPO="$TMP/rel-repo"
+mkdir -p "$RREPO"
+git -C "$RREPO" init -q -b release/1.0.0
+git -C "$RREPO" config user.email rel@selftest
+git -C "$RREPO" config user.name rel-selftest
+
+echo "1.0-rc1" > "$RREPO/v.txt"; git -C "$RREPO" add -A; git -C "$RREPO" commit -q -m "1.0 rc1"
+git -C "$RREPO" tag v1.0.0-rc.1
+echo "1.0-rc2" > "$RREPO/v.txt"; git -C "$RREPO" add -A; git -C "$RREPO" commit -q -m "1.0 rc2"
+git -C "$RREPO" tag -a v1.0.0-rc.2 -m "annotated rc2"
+echo "1.0-rc10" > "$RREPO/v.txt"; git -C "$RREPO" add -A; git -C "$RREPO" commit -q -m "1.0 rc10"
+git -C "$RREPO" tag v1.0.0-rc.10
+echo "excluded" > "$RREPO/v.txt"; git -C "$RREPO" add -A; git -C "$RREPO" commit -q -m "excluded"
+git -C "$RREPO" tag rc-20270101
+git -C "$RREPO" tag tools-v9.9.9
+git -C "$RREPO" tag sdk-9.9.9
+git -C "$RREPO" tag compiler-v9.9.9
+
+# Check RC numeric ordering before final tag.
+sh "$PLAN" select-release-tag --repo "$RREPO" --release-line release/1.0.0 --out-sdn "$TMP/rt_rc.sdn"
+if [ "$(sdn_get "$TMP/rt_rc.sdn" tag)" = "v1.0.0-rc.10" ]; then
+    ok "RC numeric ordering picks v1.0.0-rc.10 over rc.2 and ignores rc-/tools-/sdk-/compiler-"
+else
+    bad "RC ordering wrong: $(sdn_get "$TMP/rt_rc.sdn" tag)"
+fi
+
+# Add final annotated v1.0.0 on release/1.0.0
+echo "1.0-final" > "$RREPO/v.txt"; git -C "$RREPO" add -A; git -C "$RREPO" commit -q -m "1.0 final"
+C_V100=$(git -C "$RREPO" rev-parse HEAD)
+git -C "$RREPO" tag -a v1.0.0 -m "final 1.0.0"
+
+# Branch release/2.0.0 with v2.0.0-rc.1 and v2.0.0
+git -C "$RREPO" checkout -q -b release/2.0.0
+echo "2.0-rc1" > "$RREPO/v.txt"; git -C "$RREPO" add -A; git -C "$RREPO" commit -q -m "2.0 rc1"
+git -C "$RREPO" tag v2.0.0-rc.1
+echo "2.0-final" > "$RREPO/v.txt"; git -C "$RREPO" add -A; git -C "$RREPO" commit -q -m "2.0 final"
+C_V200=$(git -C "$RREPO" rev-parse HEAD)
+git -C "$RREPO" tag -a v2.0.0 -m "final 2.0.0"
+
+sh "$PLAN" select-release-tag --repo "$RREPO" --release-line release/1.0.0 --out-sdn "$TMP/rt1.sdn"
+sh "$PLAN" select-release-tag --repo "$RREPO" --release-line release/2.0.0 --out-sdn "$TMP/rt2.sdn"
+
+if [ "$(sdn_get "$TMP/rt1.sdn" tag)" = "v1.0.0" ] && \
+   [ "$(sdn_get "$TMP/rt1.sdn" commit)" = "$C_V100" ] && \
+   [ "$(sdn_get "$TMP/rt2.sdn" tag)" = "v2.0.0" ] && \
+   [ "$(sdn_get "$TMP/rt2.sdn" commit)" = "$C_V200" ]; then
+    ok "select-release-tag isolates release/1.0.0 (v1.0.0) and release/2.0.0 (v2.0.0) + resolves annotated tags"
+else
+    bad "release line isolation failed"
+    cat "$TMP/rt1.sdn" "$TMP/rt2.sdn" >&2
+fi
+
+expect_pass "check-current accepts v1.0.0" \
+    sh "$PLAN" select-release-tag --repo "$RREPO" --release-line release/1.0.0 --check-current v1.0.0
+expect_fail "check-current rejects superseded v1.0.0-rc.10" \
+    sh "$PLAN" select-release-tag --repo "$RREPO" --release-line release/1.0.0 --check-current v1.0.0-rc.10
+expect_fail "rejects non-release line main" \
+    sh "$PLAN" select-release-tag --repo "$RREPO" --release-line main
+
+echo "== 6. emit-simply-tag-event.shs --dry-run"
+sh "$EMIT" --release-line release/1.0.0 --tag v1.0.0 --commit "$C_V100" \
+    --result-digest abc123 --verify-current-repo "$RREPO" --dry-run > "$TMP/ev.json"
+if [ $? -eq 0 ] && grep -q '"event_type":"simple-ci-release-tag"' "$TMP/ev.json" && \
+   grep -q '"idempotency_key":"[0-9a-f]\{64\}"' "$TMP/ev.json"; then
+    ok "emit-simply-tag-event --dry-run emits canonical JSON + 64-hex idempotency key"
+else
+    bad "emit-simply-tag-event valid case failed"
+    cat "$TMP/ev.json" >&2
+fi
+
+expect_fail "emit rejects superseded tag" \
+    sh "$EMIT" --release-line release/1.0.0 --tag v1.0.0-rc.10 --commit "$C_V100" \
+    --result-digest abc123 --verify-current-repo "$RREPO" --dry-run
+expect_fail "emit rejects rc-* tag" \
+    sh "$EMIT" --release-line release/1.0.0 --tag rc-20270101 --commit "$C_V100" \
+    --result-digest abc123 --dry-run
+expect_fail "emit rejects tools-* tag" \
+    sh "$EMIT" --release-line release/1.0.0 --tag tools-v1.0.0 --commit "$C_V100" \
+    --result-digest abc123 --dry-run
+expect_fail "emit rejects sdk-* tag" \
+    sh "$EMIT" --release-line release/1.0.0 --tag sdk-1.0.0 --commit "$C_V100" \
+    --result-digest abc123 --dry-run
+expect_fail "emit rejects non-40-hex commit" \
+    sh "$EMIT" --release-line release/1.0.0 --tag v1.0.0 --commit deadbeef \
+    --result-digest abc123 --dry-run
+
+echo "== $checks checks, $fails failed"
+[ "$fails" -eq 0 ]

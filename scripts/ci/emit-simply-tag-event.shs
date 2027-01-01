@@ -1,0 +1,151 @@
+#!/bin/sh
+# emit-simply-tag-event.shs — Build and optionally dispatch a canonical
+# `simple-ci-release-tag` repository_dispatch payload to ormastes/simply.
+#
+# Uses scripts/lib/host.shs exclusively for cross-platform hashing.
+#
+# Usage:
+#   sh scripts/ci/emit-simply-tag-event.shs \
+#       --release-line release/1.0.0 \
+#       --tag v1.0.0 \
+#       --commit <40-hex-sha> \
+#       --result-digest <digest> \
+#       [--repo ormastes/simple] \
+#       [--status pass] \
+#       [--verify-current-repo DIR] \
+#       [--dry-run | --dispatch]
+#
+# Exit codes:
+#   0  success (payload printed for --dry-run, dispatched for --dispatch)
+#   1  validation failed (excluded/bad tag, bad commit, superseded tag, dispatch error)
+#   2  usage error
+set -u
+export LC_ALL=C
+
+EST_SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$EST_SCRIPT_DIR/../lib/host.shs"
+
+est_die() { printf 'emit-simply-tag-event: %s\n' "$*" >&2; exit 2; }
+est_fail() { printf 'emit-simply-tag-event: %s\n' "$*" >&2; exit 1; }
+
+est_json_escape() {
+    printf '%s' "$1" | awk '
+        BEGIN { ORS="" }
+        {
+            if (NR > 1) printf "\\n"
+            s = $0
+            gsub(/\\/, "\\\\", s)
+            gsub(/"/, "\\\"", s)
+            gsub(/\t/, "\\t", s)
+            gsub(/\r/, "", s)
+            printf "%s", s
+        }'
+}
+
+est_sha256_str() {
+    _es_tmp=$(mktemp "${TMPDIR:-/tmp}/est-sha.XXXXXX") || return 1
+    printf '%s' "$1" > "$_es_tmp"
+    host_sha256_file "$_es_tmp"
+    _es_rc=$?
+    rm -f "$_es_tmp"
+    return $_es_rc
+}
+
+_repo="ormastes/simple"
+_line=""
+_tag=""
+_commit=""
+_digest=""
+_status="pass"
+_verify_repo=""
+_mode=""
+_gh="${EST_GH:-gh}"
+_target_repo="${EST_SIMPLY_REPO:-ormastes/simply}"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --repo) [ $# -ge 2 ] || est_die "missing --repo"; _repo=$2; shift 2 ;;
+        --release-line) [ $# -ge 2 ] || est_die "missing --release-line"; _line=$2; shift 2 ;;
+        --tag) [ $# -ge 2 ] || est_die "missing --tag"; _tag=$2; shift 2 ;;
+        --commit) [ $# -ge 2 ] || est_die "missing --commit"; _commit=$2; shift 2 ;;
+        --result-digest) [ $# -ge 2 ] || est_die "missing --result-digest"; _digest=$2; shift 2 ;;
+        --status) [ $# -ge 2 ] || est_die "missing --status"; _status=$2; shift 2 ;;
+        --verify-current-repo) [ $# -ge 2 ] || est_die "missing --verify-current-repo"; _verify_repo=$2; shift 2 ;;
+        --dry-run)
+            [ "$_mode" != "dispatch" ] || est_die "cannot combine --dry-run and --dispatch"
+            _mode=dry-run; shift ;;
+        --dispatch)
+            [ "$_mode" != "dry-run" ] || est_die "cannot combine --dry-run and --dispatch"
+            _mode=dispatch; shift ;;
+        help|-h|--help)
+            sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+            exit 0 ;;
+        *) est_die "unknown option: $1" ;;
+    esac
+done
+[ -n "$_mode" ] || _mode=dry-run
+
+[ -n "$_line" ] || est_die "missing required --release-line"
+[ -n "$_tag" ] || est_die "missing required --tag"
+[ -n "$_commit" ] || est_die "missing required --commit"
+[ -n "$_digest" ] || est_die "missing required --result-digest"
+
+# Normalize and validate release line.
+_norm_line=$_line
+case "$_norm_line" in
+    refs/heads/*) _norm_line=${_norm_line#refs/heads/} ;;
+    origin/*) _norm_line=${_norm_line#origin/} ;;
+esac
+case "$_norm_line" in
+    release/*) ;;
+    *) est_fail "release line '$_line' must match release/*" ;;
+esac
+
+# Validate SemVer v* tag and refuse excluded prefixes.
+case "$_tag" in
+    rc-*|tools-*|sdk-*|compiler-*)
+        est_fail "tag '$_tag' has excluded prefix (rc-/tools-/sdk-/compiler-)" ;;
+esac
+printf '%s\n' "$_tag" | awk '
+    /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$/ { ok=1 }
+    END { exit !ok }' || est_fail "tag '$_tag' is not strict SemVer vX.Y.Z[-rc.N]"
+
+# Validate 40-hex commit SHA.
+printf '%s\n' "$_commit" | awk '/^[0-9a-f]{40}$/ { ok=1 } END { exit !ok }' || \
+    est_fail "commit '$_commit' must be 40 lowercase hex characters"
+
+# Validate non-empty digest without whitespace.
+case "$_digest" in
+    *' '*|*'	'*|*'
+'*) est_fail "result-digest must not contain whitespace" ;;
+esac
+
+# Optional freshness gate: verify tag is still newest eligible on release line.
+if [ -n "$_verify_repo" ]; then
+    _planner="$EST_SCRIPT_DIR/simple-ci-plan.shs"
+    [ -f "$_planner" ] || est_fail "missing planner: $_planner"
+    if ! _ver_out=$(sh "$_planner" select-release-tag --repo "$_verify_repo" --release-line "$_norm_line" --check-current "$_tag" 2>&1); then
+        est_fail "tag '$_tag' is not current newest on '$_norm_line': $_ver_out"
+    fi
+fi
+
+_idem_input="${_repo}|${_norm_line}|${_tag}|${_commit}|${_digest}"
+_idem_key=$(est_sha256_str "$_idem_input") || est_fail "failed to compute idempotency key"
+
+_payload=$(printf '{"event_type":"simple-ci-release-tag","client_payload":{"repo":"%s","release_line":"%s","tag":"%s","commit":"%s","result_digest":"%s","status":"%s","idempotency_key":"%s"}}' \
+    "$(est_json_escape "$_repo")" \
+    "$(est_json_escape "$_norm_line")" \
+    "$(est_json_escape "$_tag")" \
+    "$(est_json_escape "$_commit")" \
+    "$(est_json_escape "$_digest")" \
+    "$(est_json_escape "$_status")" \
+    "$(est_json_escape "$_idem_key")")
+
+if [ "$_mode" = "dry-run" ]; then
+    printf '%s\n' "$_payload"
+    exit 0
+fi
+
+printf '%s\n' "$_payload" | "$_gh" api "repos/${_target_repo}/dispatches" --input - || \
+    est_fail "failed to dispatch event to ${_target_repo}"
+printf 'dispatched: %s idempotency_key=%s\n' "$_target_repo" "$_idem_key"
