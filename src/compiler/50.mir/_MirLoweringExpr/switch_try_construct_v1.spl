@@ -1649,6 +1649,12 @@ impl MirLowering:
             if construct_type_param_names.len() > 0:
                 instance_is_generic = true
         var construct_bindings: Dict<text, HirType> = {}
+        # Authoritative bindings from explicit type args or already-lowered
+        # fields; tentative pre-scan bindings (for callback fields lowered
+        # before later value fields) may be refined once the field itself is
+        # lowered (e.g. nested `[[1, 2]]` carries flat `[i64]` before lowering
+        # and full `[[i64]]` after `lower_array_lit`).
+        var authoritative_bindings: Dict<text, HirType> = {}
         # What a stored `T` value of a generic body binds (`T` itself). Kept
         # apart: `construct_bindings` holds instantiated types only.
         var open_bindings: Dict<text, HirType> = {}
@@ -1665,6 +1671,7 @@ impl MirLowering:
                         case HirTypeKind.Error | HirTypeKind.Infer(_, _): ()
                         case _:
                             construct_bindings[construct_type_param_names[explicit_i]] = explicit_arg
+                            authoritative_bindings[construct_type_param_names[explicit_i]] = explicit_arg
                 explicit_i = explicit_i + 1
         if construct_type_param_names.len() > 0:
             var pre_fi = 0
@@ -2142,7 +2149,14 @@ impl MirLowering:
                 if fi < field_hir_types.len():
                     if construct_type_param_names.len() > 0:
                         # Bind before coercion/boxing replaces the value local.
+                        # Authoritative post-lowering field types refine any
+                        # tentative pre-scan binding (e.g. nested `[[1, 2]]`).
                         val chosen_source_hir = self.construct_field_source_hir_type(chosen, v, chosen.span)
+                        authoritative_bindings = self.bind_struct_type_params(field_hir_types[fi], chosen_source_hir, construct_type_param_names, authoritative_bindings)
+                        for tp_auth in construct_type_param_names:
+                            val tp_auth_name: text = tp_auth
+                            if authoritative_bindings.has(tp_auth_name):
+                                construct_bindings[tp_auth_name] = authoritative_bindings[tp_auth_name]
                         construct_bindings = self.bind_struct_type_params(field_hir_types[fi], chosen_source_hir, construct_type_param_names, construct_bindings)
                         open_bindings = self.bind_struct_type_params(field_hir_types[fi], chosen_source_hir, construct_type_param_names, open_bindings, true)
                     v = self.coerce_native_trait_assignment(v, chosen.kind, field_hir_types[fi], chosen.span)
