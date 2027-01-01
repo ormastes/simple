@@ -1,0 +1,80 @@
+# @cover src/lib/nogc_sync_mut/js/wasm/wasm_numeric.spl
+# @cover src/lib/nogc_sync_mut/js/wasm/wasm_numeric_ops.spl
+# Reproducer for wasm_interp_float_oracle_mismatch_2026-12-31:
+# Exact IEEE-754 f64 edge cases from differential review of TODO 584 seed 41 (f41)
+# where wasm_numeric_ops binary f64 arithmetic disagreed with the Python oracle.
+
+use std.spec.*
+use std.nogc_sync_mut.js.wasm.wasm_numeric.{
+    WASM_I64_MIN, wasm_f64_is_nan_bits,
+    wasm_f64_add_bits, wasm_f64_sub_bits, wasm_f64_mul_bits, wasm_f64_div_bits
+}
+use std.nogc_sync_mut.js.wasm.wasm_numeric_ops.{wasm_numeric_binary}
+use std.nogc_sync_mut.js.wasm.wasm_decode.{wasm_decode_module}
+use std.nogc_sync_mut.js.wasm.wasm_exec.{
+    WASM_STATUS_OK, wasm_instance_new, wasm_instance_initialize, wasm_invoke
+}
+
+fn _wasm_bin_f64_module(op: i64) -> [i64]:
+    # (func (export "f") (param f64 f64) (result f64) local.get 0 local.get 1 <op>)
+    [
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x07, 0x01, 0x60, 0x02, 0x7C, 0x7C, 0x01, 0x7C,
+        0x03, 0x02, 0x01, 0x00,
+        0x07, 0x05, 0x01, 0x01, 0x66, 0x00, 0x00,
+        0x0A, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, op, 0x0B
+    ]
+
+fn _run_f64_op(op: i64, a: i64, b: i64) -> i64:
+    val m = wasm_decode_module(_wasm_bin_f64_module(op))
+    expect(m.error).to_equal("")
+    var inst = wasm_instance_new(m)
+    expect(wasm_instance_initialize(inst)).to_equal("")
+    expect(wasm_invoke(inst, 0, [a, b])).to_equal(WASM_STATUS_OK)
+    inst.results[0]
+
+describe "wasm_interp_float_oracle_mismatch_2026-12-31 reproducer":
+    it "matches f41 case 10.1: 1.5 / 4294967295.0 == 0x3df8000000180000":
+        var trap: [text] = [""]
+        val a: i64 = 0x3FF8000000000000 # 1.5
+        val b: i64 = 0x41EFFFFFFFE00000 # 4294967295.0
+        val expected: i64 = 4465319030539419648
+        expect(wasm_f64_div_bits(a, b)).to_equal(expected)
+        expect(wasm_numeric_binary(0xA3, a, b, trap)).to_equal(expected)
+        expect(_run_f64_op(0xA3, a, b)).to_equal(expected)
+
+    it "matches f41 case 5.1: (-2^63 - 2048) + (-2^63 - 2048) == -4327959241903046655":
+        var trap: [text] = [""]
+        val a: i64 = -4332462841530417151 # 0xc3e0000000000001
+        val expected: i64 = -4327959241903046655 # 0xc3f0000000000001
+        expect(wasm_f64_add_bits(a, a)).to_equal(expected)
+        expect(wasm_numeric_binary(0xA0, a, a, trap)).to_equal(expected)
+        expect(_run_f64_op(0xA0, a, a)).to_equal(expected)
+
+    it "matches f41 case 5.2: +inf + +inf == +inf (9218868437227405312)":
+        var trap: [text] = [""]
+        val pos_inf: i64 = 0x7FF0000000000000
+        expect(wasm_f64_add_bits(pos_inf, pos_inf)).to_equal(pos_inf)
+        expect(wasm_numeric_binary(0xA0, pos_inf, pos_inf, trap)).to_equal(pos_inf)
+        expect(_run_f64_op(0xA0, pos_inf, pos_inf)).to_equal(pos_inf)
+
+    it "matches f41 case 4.1: NaN-producing f64 operations produce NaN bits":
+        var trap: [text] = [""]
+        val pos_inf: i64 = 0x7FF0000000000000
+        val zero: i64 = 0
+        expect(wasm_f64_is_nan_bits(wasm_f64_mul_bits(zero, pos_inf))).to_equal(true)
+        expect(wasm_f64_is_nan_bits(wasm_numeric_binary(0xA2, zero, pos_inf, trap))).to_equal(true)
+        expect(wasm_f64_is_nan_bits(wasm_numeric_binary(0xA1, pos_inf, pos_inf, trap))).to_equal(true)
+        expect(wasm_f64_is_nan_bits(wasm_numeric_binary(0xA3, zero, zero, trap))).to_equal(true)
+        expect(wasm_f64_is_nan_bits(_run_f64_op(0xA2, zero, pos_inf))).to_equal(true)
+
+    it "preserves IEEE-754 signed zeros on add, sub, and div":
+        var trap: [text] = [""]
+        val pos_zero: i64 = 0
+        val neg_zero: i64 = WASM_I64_MIN
+        val one: i64 = 0x3FF0000000000000
+        val neg_inf: i64 = WASM_I64_MIN | 0x7FF0000000000000
+        expect(wasm_numeric_binary(0xA0, pos_zero, neg_zero, trap)).to_equal(pos_zero)
+        expect(wasm_numeric_binary(0xA0, neg_zero, neg_zero, trap)).to_equal(neg_zero)
+        expect(wasm_numeric_binary(0xA1, pos_zero, neg_zero, trap)).to_equal(pos_zero)
+        expect(wasm_numeric_binary(0xA3, one, neg_zero, trap)).to_equal(neg_inf)
