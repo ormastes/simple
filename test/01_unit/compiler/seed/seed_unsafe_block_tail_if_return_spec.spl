@@ -1,0 +1,90 @@
+# Focused regression spec for Wave-9 Lane 5 (post-#22895 `descriptor_write.spl:23` E1003 repair):
+# - Pins `val result = unsafe(capabilities: [ffi, raw_ptr]): if ...: ... else: ...` followed by
+#   `result` in `-> i64` (exact pre-#22917 `_io_file_write_checked` shape)
+# - Pins direct tail `unsafe` blocks with `if`/`elif`/`else`, optional `i64?` joins, and `match`
+# - Verifies genuine `nil` / missing-`else` paths inside `unsafe(...)` are still refused with E1003
+
+use std.spec.{describe, it, expect}
+use std.io.{process_run, env_get}
+use std.io_runtime.{file_write, file_delete}
+
+fn simple_binary() -> text:
+    for name in ["SIMPLE_SEED_BIN", "SIMPLE_BIN", "SIMPLE_BINARY", "SIMPLE_RUNTIME", "SIMPLE_TEST_BINARY"]:
+        val path = env_get(name) ?? ""
+        if path != "":
+            return path
+    "bin/simple"
+
+fn run_child_jit(path: text) -> (text, text, i64):
+    process_run(
+        "/bin/sh",
+        ["-c", "SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1 SIMPLE_JIT_STRICT_ALL=1 SIMPLE_RUST_SEED_WARNING=0 SIMPLE_JIT_SCRIPT_ENTRY=1 '{simple_binary()}' run '{path}'"]
+    )
+
+fn checked_write_shape(fd: i64, count: i64, write_all: bool) -> i64:
+    val result = unsafe(capabilities: [ffi, raw_ptr]):
+        if write_all:
+            if fd >= 0: count else: -1
+        else:
+            if fd >= 0: count - 1 else: -2
+    result
+
+fn direct_unsafe_elif(mode: i64) -> i64:
+    unsafe(capabilities: [ffi]):
+        if mode == 0:
+            10
+        elif mode == 1:
+            20
+        else:
+            30
+
+fn unsafe_optional_join(flag: bool, n: i64) -> i64?:
+    val out = unsafe(capabilities: [ffi]):
+        if flag:
+            n
+        else:
+            None
+    out
+
+fn unsafe_tail_match(tag: i64) -> i64:
+    val out = unsafe(capabilities: [ffi]):
+        match tag:
+            case 1: 0x41
+            case 2: 3
+            case _: 0
+    out
+
+describe "Seed unsafe block trailing if/match return typing":
+    it "infers non-nil i64 type for val result = unsafe(...): if/else (descriptor_write shape)":
+        expect(checked_write_shape(3, 12, true)).to_equal(12)
+        expect(checked_write_shape(3, 12, false)).to_equal(11)
+        expect(checked_write_shape(-1, 12, true)).to_equal(-1)
+        expect(checked_write_shape(-1, 12, false)).to_equal(-2)
+
+    it "infers value types for direct unsafe if/elif/else, optional joins, and trailing match":
+        expect(direct_unsafe_elif(0)).to_equal(10)
+        expect(direct_unsafe_elif(1)).to_equal(20)
+        expect(direct_unsafe_elif(9)).to_equal(30)
+        expect(unsafe_optional_join(true, 7) ?? -1).to_equal(7)
+        expect(unsafe_optional_join(false, 7) ?? 5).to_equal(5)
+        expect(unsafe_tail_match(1)).to_equal(65)
+        expect(unsafe_tail_match(2)).to_equal(3)
+
+    it "still refuses genuine nil or missing-else unsafe blocks in non-optional -> i64 with E1003":
+        val nil_path = "/tmp/seed_unsafe_tail_if_nil_e1003_check.spl"
+        val nil_src = "fn bad(c: bool) -> i64:\n    val r = unsafe(capabilities: [ffi]):\n        if c:\n            1\n        else:\n            nil\n    r\n\nfn main():\n    print \"ran\"\n\nmain()\n"
+        expect(file_write(nil_path, nil_src)).to_equal(true)
+        val (out1, err1, code1) = run_child_jit(nil_path)
+        val _d1 = file_delete(nil_path)
+        expect(code1 != 0).to_equal(true)
+        expect(out1.contains("ran")).to_equal(false)
+        expect(out1 + err1).to_contain("E1003")
+
+        val no_else_path = "/tmp/seed_unsafe_tail_if_no_else_e1003_check.spl"
+        val no_else_src = "fn bad2(c: bool) -> i64:\n    val r = unsafe(capabilities: [ffi]):\n        if c:\n            1\n    r\n\nfn main():\n    print \"ran\"\n\nmain()\n"
+        expect(file_write(no_else_path, no_else_src)).to_equal(true)
+        val (out2, err2, code2) = run_child_jit(no_else_path)
+        val _d2 = file_delete(no_else_path)
+        expect(code2 != 0).to_equal(true)
+        expect(out2.contains("ran")).to_equal(false)
+        expect(out2 + err2).to_contain("E1003")

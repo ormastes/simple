@@ -5195,7 +5195,7 @@ pub fn sffi_alias_target(name: &str) -> Option<&'static str> {
         // spelling: its ABI is exactly the registered `(text, i64) -> i64`
         // `rt_env_get_i64` runtime provider.
         "sffi_env_get_i64" => Some("rt_env_get_i64"),
-        "dealloc" | "free" => Some("rt_free"),
+        "dealloc" => Some("rt_free"),
         "len" | "length" => Some("rt_len"),
         "to_text" | "to_string" | "str" => Some("rt_to_string"),
         "to_int" | "to_i64" => Some("rt_string_to_int"),
