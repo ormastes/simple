@@ -56,26 +56,104 @@ fn _visible_pieces(value: text, keep_newlines: bool) -> [text]:
             pieces.push(piece)
     pieces
 
-fn _surviving_cuts(orig: text, shown: text, orig_cuts: [i64]) -> [i64]:
+fn _surviving_cuts_line(orig: text, shown: text, orig_cuts: [i64]) -> [i64]:
     if orig_cuts.len() == 0:
         return []
     if orig == shown:
         return orig_cuts
     val olen = orig.byte_len()
     val slen = shown.byte_len()
-    val min_len = if olen < slen: olen else: slen
-    var pref = 0
-    while pref < min_len and orig.substring(pref, pref + 1) == shown.substring(pref, pref + 1):
-        pref = pref + 1
-    var suff = 0
-    while suff < min_len - pref and orig.substring(olen - 1 - suff, olen - suff) == shown.substring(slen - 1 - suff, slen - suff):
-        suff = suff + 1
+    var oi = 0
+    var si = 0
+    var ci = 0
     var kept: [i64] = []
-    for c in orig_cuts:
-        if c < pref:
-            kept.push(c)
-        elif c > olen - suff:
-            kept.push(slen - (olen - c))
+    while oi < olen and si < slen and ci < orig_cuts.len():
+        val oi_start = oi
+        val si_start = si
+        while oi < olen and si < slen and orig.substring(oi, oi + 1) == shown.substring(si, si + 1):
+            oi = oi + 1
+            si = si + 1
+        while ci < orig_cuts.len() and orig_cuts[ci] < oi_start:
+            ci = ci + 1
+        while ci < orig_cuts.len() and (orig_cuts[ci] < oi or (orig_cuts[ci] == oi and oi < olen)):
+            val c = orig_cuts[ci]
+            val mapped = si_start + (c - oi_start)
+            if (c > oi_start or si_start > 0) and mapped > 0 and mapped < slen and (kept.len() == 0 or kept[kept.len() - 1] != mapped):
+                kept.push(mapped)
+            ci = ci + 1
+        if oi >= olen or si >= slen or ci >= orig_cuts.len():
+            break
+        if shown.substring(si).starts_with("[REDACTED"):
+            val close_idx = shown.index_of("]", si) ?? -1
+            if close_idx < 0:
+                break
+            val si_next = close_idx + 1
+            if si_next >= slen:
+                break
+            val next_mask = shown.index_of("[REDACTED", si_next) ?? slen
+            val anchor = shown.substring(si_next, next_mask)
+            if anchor == "":
+                si = si_next
+                continue
+            if next_mask == slen:
+                val tail_oi = olen - anchor.byte_len()
+                if tail_oi >= oi and orig.substring(tail_oi) == anchor:
+                    oi = tail_oi
+                    si = si_next
+                    continue
+                break
+            val found = orig.index_of(anchor, oi) ?? -1
+            if found < 0:
+                break
+            oi = found
+            si = si_next
+            continue
+        val rem_o = olen - oi
+        val rem_s = slen - si
+        val min_rem = if rem_o < rem_s: rem_o else: rem_s
+        var suff = 0
+        while suff < min_rem and orig.substring(olen - 1 - suff, olen - suff) == shown.substring(slen - 1 - suff, slen - suff):
+            suff = suff + 1
+        while ci < orig_cuts.len():
+            val c = orig_cuts[ci]
+            if c > olen - suff:
+                val mapped = slen - (olen - c)
+                if mapped > 0 and mapped < slen and (kept.len() == 0 or kept[kept.len() - 1] != mapped):
+                    kept.push(mapped)
+            ci = ci + 1
+        break
+    kept
+
+fn _surviving_cuts(orig: text, shown: text, orig_cuts: [i64]) -> [i64]:
+    if orig_cuts.len() == 0:
+        return []
+    if orig == shown:
+        return orig_cuts
+    val orig_lines = orig.split("\n")
+    val shown_lines = shown.split("\n")
+    if orig_lines.len() != shown_lines.len():
+        return _surviving_cuts_line(orig, shown, orig_cuts)
+    var kept: [i64] = []
+    var o_off = 0
+    var s_off = 0
+    var ci = 0
+    var li = 0
+    while li < orig_lines.len() and ci < orig_cuts.len():
+        val o_line = orig_lines[li]
+        val s_line = shown_lines[li]
+        val o_end = o_off + o_line.byte_len()
+        while ci < orig_cuts.len() and orig_cuts[ci] <= o_off:
+            ci = ci + 1
+        var line_cuts: [i64] = []
+        while ci < orig_cuts.len() and orig_cuts[ci] < o_end:
+            line_cuts.push(orig_cuts[ci] - o_off)
+            ci = ci + 1
+        if line_cuts.len() > 0:
+            for mc in _surviving_cuts_line(o_line, s_line, line_cuts):
+                kept.push(s_off + mc)
+        o_off = o_end + 1
+        s_off = s_off + s_line.byte_len() + 1
+        li = li + 1
     kept
 
 fn _mask_pieces(members: [[text]]) -> VisibleBlockV1:
@@ -126,6 +204,10 @@ fn _mask_pieces(members: [[text]]) -> VisibleBlockV1:
     for member in masked:
         shown.push(if spread[shown.len()]: VISIBLE_TEXT_WITHHELD_V1 else: member)
     VisibleBlockV1(members: shown, scans: RedactMaskCount(count: scans))
+
+pub fn visible_clean_v1(value: text) -> text:
+    """Return value with hidden characters removed and newlines preserved, without masking."""
+    _visible_pieces(value, true).join("")
 
 pub fn visible_mask_block_v1(members: [text]) -> VisibleBlockV1:
     """Mask texts that are shown next to each other, in this order. Line breaks stay."""
