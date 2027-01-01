@@ -216,8 +216,12 @@ Template: `.spipe/spipe/doc/00_llm_process/template/feature_skill.md`
 
 - Particles (weakly compressible SPH), flat or 3D. Walls are particles of a wall body, which
   can move and tells the force on it. Rigid bodies of `PhysicsWorld3D` do not take part.
-- Keep `WALL_DAMPING`: without it particles went through the walls, 1 was too little in a
-  coarse 3D tank. It acts along the wall normal only; along the line between two particles
-  it also slowed liquid that slides past.
+- `WALL_DAMPING` keeps particles out of the walls. It acts along the wall normal only; along
+  the line between two particles it also slowed liquid that slides past. Forces must not
+  depend on the unit of length: a tank a thousand times smaller must behave the same, which
+  the spec checks.
+- Measured with 1 cm particles in 0.24 m of water: sloshing period 1.6% short, a tenth of the
+  height lost per period, waves from a paddle a tenth lower than linear theory. With a
+  smoothing length of 1.3 spacings instead of 1.8 all three were much worse.
 - `list_pairs` serves many steps (`LIST_MARGIN`) and never pairs wall with wall.
 - Manual and cases: `test/03_system/engine/physics_3d/liquid3d_manual_spec.spl`.

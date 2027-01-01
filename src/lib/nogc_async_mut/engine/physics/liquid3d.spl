@@ -13,19 +13,27 @@
 use std.common.math.{math_sqrt}
 use std.nogc_async_mut.engine.physics.data.float_array.{float_array}
 
-# Smoothing length in particle spacings; the kernel reaches twice as far.
-val SMOOTHING: f64 = 1.3
+# Smoothing length in particle spacings; the kernel reaches twice as far. With 1.3 a wave
+# lost a fifth of its height per period, with 1.8 a tenth.
+val SMOOTHING: f64 = 1.8
 # Share of the density difference that spreads, after Molteni and Colagrossi
 val SPREAD: f64 = 0.1
 # Sound runs this many times faster than `top_speed`.
 val STIFFNESS: f64 = 10.0
-# Of a wall, as a multiple of `shock_damping`
-val WALL_DAMPING: f64 = 5.0
-val WALL_LAYERS: i64 = 3
+# Of a wall against what comes straight at it, in smoothing lengths times the sound speed
+val WALL_DAMPING: f64 = 1.0
+# As far as the kernel reaches
+val WALL_LAYERS: i64 = 4
 # The list of pairs reaches this many smoothing lengths farther than the kernel, so that it
 # serves until a particle has moved half of that.
 val LIST_MARGIN: f64 = 0.3
 val MAX_LIQUID_CELLS: i64 = 4000000
+val MAX_PARTICLES: i64 = 4000000
+# A liquid this many times denser than at rest is lost.
+val MAX_SQUEEZE: f64 = 1.5
+
+fn liquid_finite(v: f64) -> bool: v - v == 0.0
+fn liquid_size(v: f64) -> bool: v > 1.0e-9 and v < 1.0e9
 
 class Liquid3D:
     spacing: f64
@@ -86,9 +94,11 @@ class Liquid3D:
 
 impl Liquid3D:
     # `top_speed`: the fastest flow expected in m/s, for a column of height H about
-    # sqrt(2 g H). Too low makes the liquid soft, too high takes more steps.
-    static fn create(spacing: f64, density: f64, top_speed: f64, flat: bool) -> Liquid3D:
-        Liquid3D(
+    # sqrt(2 g H). Too low makes the liquid soft, too high takes more steps. None unless all
+    # three are between 1e-9 and 1e9.
+    static fn create(spacing: f64, density: f64, top_speed: f64, flat: bool) -> Liquid3D?:
+        if not liquid_size(spacing) or not liquid_size(density) or not liquid_size(top_speed): return None
+        Some(Liquid3D(
             spacing: spacing, rest_density: density, gravity: 9.81, flat: flat,
             viscosity: 0.0, shock_damping: 0.02, sound: STIFFNESS * top_speed, time: 0.0, steps: 0,
             count: 0, body: [], pos_x: float_array(), pos_y: float_array(), pos_z: float_array(),
@@ -102,7 +112,7 @@ impl Liquid3D:
             cell_start: [], cell_of: [], order: [],
             sorted_x: float_array(), sorted_y: float_array(), sorted_z: float_array(),
             listed_x: float_array(), listed_y: float_array(), listed_z: float_array(), ready: false
-        )
+        ))
 
     # Volume of a particle; in a flat liquid per metre of thickness
     fn cell_volume() -> f64:
@@ -130,17 +140,22 @@ impl Liquid3D:
         self.ready = false
 
     # Fills the block from `low` to `high` with liquid at rest under its own weight.
-    # Returns the number of particles.
+    # Returns the number of particles; 0, with nothing added, for a block that is thinner than
+    # half a spacing, upside down or too big.
     me fill(low: [f64], high: [f64]) -> i64: self.add_block(-1, low, high)
 
-    # A block of wall. Returns its body number, for `move_wall` and `force_on`.
+    # A block of wall, best four spacings thick. Returns its body number, for `move_wall` and
+    # `force_on`, or -1 with nothing added for a block that `fill` would refuse.
     me add_wall(low: [f64], high: [f64]) -> i64:
+        if self.block_count(low, high) == 0: return -1
         val body = self.new_body()
         val _ = self.add_block(body, low, high)
         body
 
-    # An open tank with the given inside. Its floor and sides are one wall body.
+    # An open tank with the given inside. Its floor and sides are one wall body; -1 as for
+    # `add_wall`.
     me add_tank(low: [f64], high: [f64]) -> i64:
+        if self.block_count(low, high) == 0: return -1
         val body = self.new_body()
         val t = WALL_LAYERS.to_f64() * self.spacing
         val front = if self.flat: low[2] else: low[2] - t
@@ -162,7 +177,20 @@ impl Liquid3D:
         self.force_z.push(0.0)
         self.wall_vx.len() - 1
 
+    # Particles that a block takes, 0 if it is not usable
+    fn block_count(low: [f64], high: [f64]) -> i64:
+        if low.len() < 3 or high.len() < 3: return 0
+        var total = 1.0
+        for a in 0..3:
+            if not (a == 2 and self.flat):
+                if not liquid_finite(low[a]) or not liquid_finite(high[a]): return 0
+                val n = (high[a] - low[a]) / self.spacing + 0.5
+                if n < 1.0 or n > MAX_PARTICLES.to_f64(): return 0
+                total = total * n.to_i64().to_f64()
+        if total + self.count.to_f64() > MAX_PARTICLES.to_f64(): 0 else: total.to_i64()
+
     me add_block(body: i64, low: [f64], high: [f64]) -> i64:
+        if self.block_count(low, high) == 0: return 0
         val s = self.spacing
         val nx = ((high[0] - low[0]) / s + 0.5).to_i64()
         val ny = ((high[1] - low[1]) / s + 0.5).to_i64()
@@ -175,14 +203,22 @@ impl Liquid3D:
                 for i in 0..nx: self.add_particle(body, low[0] + (i.to_f64() + 0.5) * s, y, z, p)
         nx * ny * nz
 
-    # Moves a wall body with this velocity from now on.
-    me move_wall(body: i64, vx: f64, vy: f64, vz: f64):
+    # Moves a wall body with this velocity from now on. False, and nothing changed, for a body
+    # that does not exist, a velocity that is not finite, or vz in a flat liquid.
+    me move_wall(body: i64, vx: f64, vy: f64, vz: f64) -> bool:
+        if body < 0 or body >= self.wall_vx.len(): return false
+        if not liquid_finite(vx) or not liquid_finite(vy) or not liquid_finite(vz): return false
+        if self.flat and vz != 0.0: return false
         self.wall_vx[body] = vx
         self.wall_vy[body] = vy
         self.wall_vz[body] = vz
+        true
 
-    # Force of the liquid on a wall body in N; per metre of thickness in a flat liquid
-    fn force_on(body: i64) -> [f64]: [self.force_x[body], self.force_y[body], self.force_z[body]]
+    # Force of the liquid on a wall body in N, per metre of thickness in a flat liquid; empty
+    # for a body that does not exist
+    fn force_on(body: i64) -> [f64]:
+        if body < 0 or body >= self.force_x.len(): return []
+        [self.force_x[body], self.force_y[body], self.force_z[body]]
 
     # Longest stable step in s
     fn longest_step() -> f64:
@@ -198,13 +234,16 @@ impl Liquid3D:
         var dt = 0.5 * h / (self.sound + math_sqrt(fastest))
         val by_force = 0.5 * math_sqrt(h / math_sqrt(hardest))
         if by_force < dt: dt = by_force
-        if self.viscosity > 0.0:
-            val by_friction = 0.125 * h * h / self.viscosity
+        # Friction, with the artificial one as its share of it
+        val thick = self.viscosity + 0.125 * self.shock_damping * h * self.sound
+        if thick > 0.0:
+            val by_friction = 0.125 * h * h / thick
             if by_friction < dt: dt = by_friction
         dt
 
     # Advances by `duration` s in as many stable steps as it takes. False, and nothing more
-    # done, when the liquid is lost: a position is not finite or the particles spread too far.
+    # done, when the liquid is lost: a position is not finite, the particles spread too far, or
+    # it is squeezed to 1.5 times its density because `top_speed` is far too low.
     me advance(duration: f64) -> bool:
         if not (duration > 0.0) or duration - duration != 0.0 or self.count == 0: return duration == 0.0
         if not self.ready:
@@ -240,7 +279,7 @@ impl Liquid3D:
             self.pos_z[i] = self.pos_z[i] + dt * self.vel_z[i]
         if self.list_is_old() and not self.list_pairs(): return false
         self.find_kernels()
-        self.find_density(dt)
+        if not self.find_density(dt): return false
         self.find_forces()
         for i in 0..self.count:
             if self.body[i] < 0:
@@ -394,7 +433,9 @@ impl Liquid3D:
                 self.pair_w[k] = 0.0
                 self.pair_g[k] = 0.0
 
-    me find_density(dt: f64):
+    me find_density(dt: f64) -> bool:
+        val most = MAX_SQUEEZE * self.rest_density
+        var kept = true
         for i in 0..self.count: self.rate[i] = 0.0
         val volume = self.cell_volume()
         val h = SMOOTHING * self.spacing
@@ -417,7 +458,10 @@ impl Liquid3D:
                 self.rate[a] = self.rate[a] + s
                 self.rate[b] = self.rate[b] - s
         for i in 0..self.count:
-            if self.body[i] < 0: self.density[i] = self.density[i] + dt * self.rate[i]
+            if self.body[i] < 0:
+                self.density[i] = self.density[i] + dt * self.rate[i]
+                if not (self.density[i] > 0.0 and self.density[i] < most): kept = false
+        kept
 
     me find_forces():
         val stiff = self.sound * self.sound
@@ -504,7 +548,7 @@ impl Liquid3D:
                 # Towards the wall: against the normal of a, or along that of b
                 if (l == a and speed < 0.0) or (l == b and speed > 0.0):
                     val away = rx * nx + ry * ny + rz * nz
-                    val stop = mass * self.pair_g[k] * shock * WALL_DAMPING * speed * (if away < 0.0: 0.0 - away else: away) / (rx * rx + ry * ry + rz * rz + 0.01 * h * h) / (0.5 * (da + db))
+                    val stop = mass * self.pair_g[k] * WALL_DAMPING * h * self.sound * speed * away * away / (rx * rx + ry * ry + rz * rz + 0.01 * h * h) / (0.5 * (da + db))
                     fx = fx + stop * nx
                     fy = fy + stop * ny
                     fz = fz + stop * nz
@@ -529,7 +573,7 @@ impl Liquid3D:
         self.off_y[a] = self.off_y[a] - g * (self.pos_y[a] - self.pos_y[b])
         self.off_z[a] = self.off_z[a] - g * (self.pos_z[a] - self.pos_z[b])
 
-    # Pressure in Pa at a point, from the liquid within reach of it; 0 outside the liquid
+    # Pressure in Pa at a point, from the liquid within reach of it; 0 where there is none
     fn pressure_at(x: f64, y: f64, z: f64) -> f64:
         val h = SMOOTHING * self.spacing
         var sum = 0.0
