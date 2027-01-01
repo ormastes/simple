@@ -461,6 +461,7 @@ expect(water.rate[21]).to_be_greater_than(0.01)
    - Expected: water.advance(0.1) is false
 - A `top_speed` a hundred times too low
    - Expected: soft.advance(0.5) is false
+   - Expected: soft.advance(0.0) is false
    - Expected: soft.advance(0.5) is false
    - Expected: soft.pos_y[soft.count - 1] equals `where`
 - Tanks: too many wall particles, and a big one with little water
@@ -471,7 +472,7 @@ expect(water.rate[21]).to_be_greater_than(0.01)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 33 lines folded for reproduction.
+Runnable source: 34 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -501,6 +502,7 @@ val soft = Liquid3D.create(0.05, 1000.0, 0.02, true).unwrap()
 val _ = soft.add_tank([0.0, 0.0, 0.0], [0.2, 0.3, 0.0])
 val _ = soft.fill([0.0, 0.0, 0.0], [0.2, 0.2, 0.0])
 expect(soft.advance(0.5)).to_equal(false)
+expect(soft.advance(0.0)).to_equal(false)
 val where = soft.pos_y[soft.count - 1]
 expect(soft.advance(0.5)).to_equal(false)
 expect(soft.pos_y[soft.count - 1]).to_equal(where)
