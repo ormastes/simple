@@ -25,6 +25,130 @@ rr_sha256() {
 
 rr_ncpu() { host_ncpu 2>/dev/null || echo 2; }
 
+# ---------------------------------------------------------------- policy ----
+rr_policy_file() {
+    _pf=${RR_POLICY_FILE:-$(rr_ci policy_file config/ci/simple_ci_policy.sdn)}
+    case "$_pf" in /*) printf '%s\n' "$_pf" ;; *) printf '%s\n' "$RR_ROOT/$_pf" ;; esac
+}
+
+rr_policy_planner() {
+    printf '%s\n' "$RR_ROOT/scripts/ci/simple-ci-plan.shs"
+}
+
+rr_policy_limit() {
+    _pf=$(rr_policy_file)
+    [ -f "$_pf" ] || { printf '%s\n' "${2-}"; return 0; }
+    _lv=$(awk -v sec="$1" -v key="$3" '
+        { sub(/\r$/, "") }
+        /^[ \t]*#/ || /^[ \t]*$/ { next }
+        /^[^ \t]/ { s = $1; sub(/:$/, "", s); next }
+        s == sec {
+            line = $0; sub(/^[ \t]+/, "", line)
+            k = line; sub(/:.*/, "", k)
+            if (k == key) { sub(/^[^:]*:[ \t]*/, "", line); print line; exit }
+        }' "$_pf")
+    if [ -n "$_lv" ]; then printf '%s\n' "$_lv"; else printf '%s\n' "${2-}"; fi
+}
+
+rr_slot_ledger() {
+    _sl=${RR_SLOT_LEDGER:-$(rr_ci slot_ledger "")}
+    [ -n "$_sl" ] || return 1
+    case "$_sl" in /*) printf '%s\n' "$_sl" ;; *) printf '%s\n' "$RR_ROOT/$_sl" ;; esac
+}
+
+rr_policy_check_limits() {
+    _rs=$1
+    _max_std=$(rr_policy_limit limits 20 max_standard_jobs)
+    case "${_max_std:-20}" in ''|*[!0-9]*) _max_std=20 ;; esac
+    if [ "$_rs" -gt "$_max_std" ]; then
+        if [ "${RR_ENFORCE_POLICY:-0}" = 1 ]; then
+            rr_log "policy: remote_slots=$_rs exceeds max_standard_jobs=$_max_std; refusing dispatch (RR_ENFORCE_POLICY=1)"
+            return 1
+        fi
+        rr_log "policy: remote_slots=$_rs exceeds max_standard_jobs=$_max_std; capping to $_max_std"
+    fi
+    return 0
+}
+
+rr_job_strip_slot() { # <job-file> -> atomically removes slot_name/slot_owner/slot_gen
+    _jss_job=$1
+    [ -f "$_jss_job" ] || return 0
+    _jss_tmp="${_jss_job}.strip.$$"
+    awk '!/^(slot_name|slot_owner|slot_gen)=/' "$_jss_job" > "$_jss_tmp" && mv -f "$_jss_tmp" "$_jss_job" || {
+        rm -f "$_jss_tmp"
+        return 1
+    }
+}
+
+rr_slot_next_gen() {
+    _sng_slot=$1
+    _sng_dir="$RR_STATE/slot_gen"
+    mkdir -p "$_sng_dir"
+    _sng_prev=$(cat "$_sng_dir/$_sng_slot" 2>/dev/null || echo 0)
+    case "$_sng_prev" in ''|*[!0-9]*) _sng_prev=0 ;; esac
+    _sng_next=$((_sng_prev + 1))
+    printf '%s\n' "$_sng_next" > "$_sng_dir/$_sng_slot"
+    printf '%s\n' "$_sng_next"
+}
+
+rr_slot_admit() { # <job-file> -> 0 admitted (or ledger unconfigured), 1 refused
+    _sa_job=$1
+    _sa_ledger=$(rr_slot_ledger) || return 0
+    _sa_planner=$(rr_policy_planner)
+    _sa_policy=$(rr_policy_file)
+    [ -f "$_sa_planner" ] && [ -f "$_sa_policy" ] || {
+        rr_log "slot-admit: planner or policy missing; refusing dispatch"
+        return 1
+    }
+    rr_job_strip_slot "$_sa_job" || {
+        rr_log "slot-admit: failed to clear stale slot fields on $_sa_job"
+        return 1
+    }
+    _sa_plat=$(rr_job_get "$_sa_job" platform)
+    _sa_key=$(rr_job_get "$_sa_job" key)
+    _sa_slot=$(rr_cfg platform "$_sa_plat" slot "")
+    _sa_runner=$(rr_cfg platform "$_sa_plat" gh_runner "")
+    if [ -z "$_sa_slot" ]; then
+        case "$_sa_plat" in
+            *windows*) _sa_slot=main_windows_1 ;;
+            *darwin*|*macos*) _sa_slot=main_mac_1 ;;
+            *aarch64*linux*) _sa_slot=main_linux_2 ;;
+            *) _sa_slot=main_linux_1 ;;
+        esac
+    fi
+    [ -n "$_sa_runner" ] || _sa_runner=ubuntu-24.04
+    _sa_owner="rr-$_sa_key"
+    _sa_gen=$(rr_slot_next_gen "$_sa_slot")
+    _sa_mac_flag=""
+    case "$_sa_runner" in macos*) _sa_mac_flag="--macos" ;; esac
+    if sh "$_sa_planner" slot-acquire --policy "$_sa_policy" --ledger "$_sa_ledger" \
+        --slot "$_sa_slot" --owner "$_sa_owner" --generation "$_sa_gen" \
+        --runner "$_sa_runner" $_sa_mac_flag >/dev/null 2>&1; then
+        printf 'slot_name=%s\nslot_owner=%s\nslot_gen=%s\n' "$_sa_slot" "$_sa_owner" "$_sa_gen" >> "$_sa_job"
+        return 0
+    fi
+    rr_log "slot-admit: refused slot=$_sa_slot runner=$_sa_runner owner=$_sa_owner gen=$_sa_gen"
+    return 1
+}
+
+rr_slot_release() { # <job-file> -> releases lease recorded on job (if any)
+    _sr_job=$1
+    _sr_ledger=$(rr_slot_ledger) || return 0
+    _sr_slot=$(rr_job_get "$_sr_job" slot_name)
+    _sr_owner=$(rr_job_get "$_sr_job" slot_owner)
+    _sr_gen=$(rr_job_get "$_sr_job" slot_gen)
+    [ -n "$_sr_slot" ] && [ -n "$_sr_owner" ] && [ -n "$_sr_gen" ] || return 0
+    _sr_planner=$(rr_policy_planner)
+    _sr_policy=$(rr_policy_file)
+    if ! _sr_err=$(sh "$_sr_planner" slot-release --policy "$_sr_policy" --ledger "$_sr_ledger" \
+        --slot "$_sr_slot" --owner "$_sr_owner" --generation "$_sr_gen" 2>&1); then
+        rr_log "slot-release: FAILED slot=$_sr_slot owner=$_sr_owner gen=$_sr_gen: $_sr_err"
+        return 1
+    fi
+    rr_job_strip_slot "$_sr_job" || true
+    return 0
+}
+
 # ---------------------------------------------------------------- config ----
 # SDN subset: top-level `section [name]:` lines, indented `key: value` lines.
 # Parsed once into TSV rows: section<TAB>name<TAB>key<TAB>value.

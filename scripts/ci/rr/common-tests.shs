@@ -3,6 +3,7 @@
 #
 # Usage: sh scripts/ci/rr/common-tests.shs <artifact-dir> <triple> [--run "<wrapper>"|--run none]
 #                                          [--smoke name[,name...]]
+#                                          [--darwin-minos <ver>] [--darwin-link-smoke <compiler>]
 #
 #   1. the artifact directory is non-empty
 #   2. every executable/library has the binary format and CPU of <triple>
@@ -10,6 +11,10 @@
 #   3. a SHA-256 manifest (MANIFEST.sha256) is written next to the files
 #   4. --smoke: each named binary runs `--version` (natively or through the
 #      wrapper, e.g. qemu-aarch64); skipped when the platform cannot run here
+#   5. --darwin-minos <ver>: on Mach-O artifacts, verifies LC_BUILD_VERSION minos <= <ver>
+#      and captures otool -L dependencies
+#   6. --darwin-link-smoke <compiler>: on native Darwin arm64, compiles, links, and
+#      executes a minimal native ARM64 smoke program with MACOSX_DEPLOYMENT_TARGET
 # Exit: 0 pass, 1 fail, 2 usage.
 set -u
 _ct_here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
@@ -18,11 +23,13 @@ _ct_here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 dir=${1:-}; triple=${2:-}
 [ -n "$dir" ] && [ -n "$triple" ] || { echo "usage: $0 <artifact-dir> <triple> [--run W] [--smoke a,b]" >&2; exit 2; }
 shift 2
-run="" smoke=""
+run="" smoke="" darwin_minos="" darwin_link_smoke=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --run) run=$2; shift ;;
         --smoke) smoke=$2; shift ;;
+        --darwin-minos) darwin_minos=$2; shift ;;
+        --darwin-link-smoke) darwin_link_smoke=$2; shift ;;
         *) echo "common-tests: unknown option $1" >&2; exit 2 ;;
     esac; shift
 done
@@ -84,9 +91,59 @@ for f in $(find "$dir" -type f ! -name MANIFEST.sha256 | sort); do
     if [ "$1" != "$want_fmt" ]; then bad "$f: format $1, want $want_fmt for $triple"
     elif [ "$2" != universal ] && [ "$want_arch" != unknown ] && [ "$2" != "$want_arch" ]; then
         bad "$f: cpu $2, want $want_arch for $triple"
-    else ok "$f: $id"; fi
+    else
+        ok "$f: $id"
+        if [ -n "$darwin_minos" ] && [ "$want_fmt" = macho ] && command -v otool >/dev/null 2>&1; then
+            _ct_minos=$(otool -l "$f" 2>/dev/null | awk '
+                $1 == "cmd" && $2 == "LC_BUILD_VERSION" { bv = 1; next }
+                $1 == "cmd" && $2 == "LC_VERSION_MIN_MACOSX" { vm = 1; next }
+                $1 == "cmd" { bv = 0; vm = 0 }
+                (bv && $1 == "minos") || (vm && $1 == "version") { print $2; exit }
+            ')
+            if [ -z "$_ct_minos" ]; then
+                bad "$f: missing Mach-O LC_BUILD_VERSION minos (want <= $darwin_minos)"
+            elif ! awk -v a="$_ct_minos" -v b="$darwin_minos" 'BEGIN {
+                na = split(a, A, "."); nb = split(b, B, "."); m = (na > nb) ? na : nb
+                for (i = 1; i <= m; i++) {
+                    va = (i <= na) ? A[i] + 0 : 0; vb = (i <= nb) ? B[i] + 0 : 0
+                    if (va < vb) exit 0; if (va > vb) exit 1
+                }
+                exit 0
+            }'; then
+                bad "$f: Mach-O minos=$_ct_minos exceeds policy $darwin_minos"
+            else
+                _ct_deps=$(otool -L "$f" 2>/dev/null | awk 'NR > 1 { print $1 }' | paste -sd, - 2>/dev/null || true)
+                ok "$f: minos=$_ct_minos <= $darwin_minos deps=$_ct_deps"
+            fi
+        fi
+    fi
 done
 [ "$nbin" -gt 0 ] || bad "no executables or libraries found in $dir"
+
+if [ -n "$darwin_link_smoke" ]; then
+    if [ "$want_fmt" = macho ] && [ "$(host_os 2>/dev/null || echo unknown)" = macos ] && [ "$(host_arch 2>/dev/null || echo unknown)" = aarch64 ]; then
+        _ls_tmp=$(mktemp -d "${TMPDIR:-/tmp}/rr-darwin-smoke.XXXXXX")
+        _ls_dep=${darwin_minos:-${MACOSX_DEPLOYMENT_TARGET:-15.0}}
+        _ls_sdk=${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)}
+        cat > "$_ls_tmp/smoke.c" <<'EOF'
+#include <stdio.h>
+int main(void) { puts("DARWIN_ARM64_LINK_SMOKE_OK"); return 0; }
+EOF
+        if "$darwin_link_smoke" -arch arm64 ${_ls_sdk:+-isysroot "$_ls_sdk"} -mmacosx-version-min="$_ls_dep" -o "$_ls_tmp/smoke_arm64" "$_ls_tmp/smoke.c" 2>"$_ls_tmp/err.log"; then
+            _ls_out=$("$_ls_tmp/smoke_arm64" 2>&1 || true)
+            if [ "$_ls_out" = "DARWIN_ARM64_LINK_SMOKE_OK" ]; then
+                ok "darwin-link-smoke ($darwin_link_smoke, minos=$_ls_dep): $_ls_out"
+            else
+                bad "darwin-link-smoke unexpected output: $_ls_out"
+            fi
+        else
+            bad "darwin-link-smoke failed: $(head -n 2 "$_ls_tmp/err.log")"
+        fi
+        rm -rf "$_ls_tmp"
+    else
+        echo "skip darwin-link-smoke: not running natively on Darwin arm64"
+    fi
+fi
 
 ( cd "$dir" && find . -type f ! -name MANIFEST.sha256 | sort | while read -r f; do
     printf '%s  %s\n' "$(host_sha256_file "$f")" "$f"
