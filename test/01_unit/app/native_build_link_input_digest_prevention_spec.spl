@@ -1,0 +1,181 @@
+# Prevention spec for native_build_link_input_digest_trusts_size_and_mtime_seconds_2026-12-25
+#
+# Prevents regression to size+mtime-only link-input caching by verifying that
+# replacing >= 64 KiB archives in SIMPLE_LINK_LIBRARY_PATHS or SIMPLE_CARBON_LIBS_DIR
+# with identical byte size and preserved mtime (both in-place overwrite and atomic
+# rename) invalidates the native-build warm receipt key, while unchanged inputs
+# preserve an identical key.
+#
+# Bug: native_build_link_input_digest_trusts_size_and_mtime_seconds_2026-12-25
+
+use std.io_runtime.{
+    dir_create_all, dir_remove_all, file_write, file_rename, getpid
+}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.spec.{describe, it, expect}
+use app.io.env_ops.{env_get, env_set}
+use std.common.crypto.sha256.{sha256_text}
+use app.compiler_entrypoint.source_authority.{CompilerSourceAuthorityV1}
+use compiler.driver.scv.compile_snapshot.{ScvCompileSnapshotV1}
+use app.cli.native_build_warm_receipt.{native_build_warm_receipt_prepare}
+
+val ENV_NAMES = [
+    "SIMPLE_FRONTEND_CACHE", "SIMPLE_HIR_CACHE", "SIMPLE_CACHE", "SIMPLE_PROJECT_ROOT",
+    "SIMPLE_PACKAGE_INDEX_REBUILD_PENDING", "SIMPLE_SCV_SNAPSHOT_ROOT", "SIMPLE_SCV_REVISION_ID",
+    "SIMPLE_SCV_COMMIT_ID", "SIMPLE_SCV_TREE_ID", "SIMPLE_SCV_INVENTORY_DIGEST",
+    "SIMPLE_SCV_SOURCE_INVENTORY_DIGEST", "SIMPLE_SCV_INVENTORY_GENERATION", "SIMPLE_SCV_SOURCE_DRIFTED",
+    "SIMPLE_LINK_LIBRARY_PATHS", "SIMPLE_CARBON_LIBS_DIR", "SIMPLE_CARBON_PREBUILT_PACKS",
+    "SIMPLE_EXECUTION_MODE", "SIMPLE_EVIDENCE_RUN_ID", "SIMPLE_BINARY",
+    "SIMPLE_FRONTEND_CACHE_DIR", "SIMPLE_HIR_CACHE_DIR"
+]
+
+fn save_env() -> [text]:
+    var saved: [text] = []
+    for name in ENV_NAMES:
+        saved.push(env_get(name) ?? "")
+    saved
+
+fn restore_env(saved: [text]):
+    var i = 0
+    while i < ENV_NAMES.len():
+        val _ok = env_set(ENV_NAMES[i], saved[i])
+        i = i + 1
+
+fn setup_fixture(root: text, rev_id: text) -> CompilerSourceAuthorityV1:
+    val _rm = dir_remove_all(root)
+    expect(dir_create_all(root + "/project/src/runtime")).to_equal(true)
+    expect(dir_create_all(root + "/libs")).to_equal(true)
+    expect(dir_create_all(root + "/packs")).to_equal(true)
+    expect(dir_create_all(root + "/scv_snap")).to_equal(true)
+    expect(file_write(root + "/project/src/runtime/runtime.c", "int one(void) { return 1; }\n")).to_equal(true)
+    expect(file_write(root + "/main.spl", "fn main(): 0\n")).to_equal(true)
+    expect(file_write(root + "/simple", "compiler-fixture\n")).to_equal(true)
+    for pair in [
+        ["SIMPLE_FRONTEND_CACHE", "1"],
+        ["SIMPLE_HIR_CACHE", "1"],
+        ["SIMPLE_CACHE", root + "/machine-cache"],
+        ["SIMPLE_PROJECT_ROOT", root + "/project"],
+        ["SIMPLE_PACKAGE_INDEX_REBUILD_PENDING", "0"],
+        ["SIMPLE_LINK_LIBRARY_PATHS", ""],
+        ["SIMPLE_CARBON_LIBS_DIR", ""],
+        ["SIMPLE_CARBON_PREBUILT_PACKS", ""],
+        ["SIMPLE_EXECUTION_MODE", ""],
+        ["SIMPLE_EVIDENCE_RUN_ID", ""],
+        ["SIMPLE_BINARY", root + "/simple"],
+        ["SIMPLE_FRONTEND_CACHE_DIR", ""],
+        ["SIMPLE_HIR_CACHE_DIR", ""]
+    ]:
+        expect(env_set(pair[0], pair[1])).to_equal(true)
+    val snap_root = root + "/scv_snap"
+    val _w = file_write(snap_root + "/SCV_COMPILE_INVENTORY", "")
+    val inv_digest = sha256_text("")
+    val src_inv_digest = sha256_text("source-inv-" + rev_id + "-" + inv_digest)
+    val commit_id = "commit-" + rev_id
+    val tree_id = "tree-" + rev_id
+    val _e1 = env_set("SIMPLE_SCV_SNAPSHOT_ROOT", snap_root)
+    val _e2 = env_set("SIMPLE_SCV_REVISION_ID", rev_id)
+    val _e3 = env_set("SIMPLE_SCV_COMMIT_ID", commit_id)
+    val _e4 = env_set("SIMPLE_SCV_TREE_ID", tree_id)
+    val _e5 = env_set("SIMPLE_SCV_INVENTORY_DIGEST", inv_digest)
+    val _e6 = env_set("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST", src_inv_digest)
+    val _e7 = env_set("SIMPLE_SCV_INVENTORY_GENERATION", "1")
+    val _e8 = env_set("SIMPLE_SCV_SOURCE_DRIFTED", "0")
+    CompilerSourceAuthorityV1(
+        valid: true,
+        reason: "ok",
+        snapshot: ScvCompileSnapshotV1(
+            valid: true,
+            reason: "ok",
+            revision_id: rev_id,
+            commit_id: commit_id,
+            tree_id: tree_id,
+            inventory_digest: inv_digest,
+            inventory_count: 0,
+            snapshot_root: snap_root,
+            provenance_path: "",
+            receipt_path: "",
+            source_drifted: false),
+        source_inventory_digest: src_inv_digest,
+        inventory_generation: 1)
+
+describe "Prevention: native_build_link_input_digest_trusts_size_and_mtime_seconds_2026-12-25":
+    it "invalidates warm key on same-size same-mtime 70 KiB archive overwrite and preserves unchanged key":
+        val saved = save_env()
+        val root = "build/test_tmp/link_digest_prev_1_" + getpid().to_text()
+        val authority = setup_fixture(root, "rev-ld-1")
+        val args = ["--entry-closure", "--source", root, "--entry", root + "/main.spl",
+            "--cache-dir", root + "/cache", "--output", root + "/out"]
+        val lib = root + "/libs/libpayload.a"
+        expect(env_set("SIMPLE_LINK_LIBRARY_PATHS", root + "/libs")).to_equal(true)
+
+        expect(file_write(lib, "x".repeat(70000))).to_equal(true)
+        val (_o1, _e1, t1) = process_run("touch", ["-t", "202001010000", lib])
+        expect(t1).to_equal(0)
+        val r1 = native_build_warm_receipt_prepare(args, root + "/simple", "", Some(authority))
+        expect(r1.eligible).to_equal(true)
+        expect(r1.key.len()).to_equal(64)
+        val r1_repeat = native_build_warm_receipt_prepare(args, root + "/simple", "", Some(authority))
+        expect(r1_repeat.key).to_equal(r1.key)
+
+        expect(file_write(lib, "y".repeat(70000))).to_equal(true)
+        val (_o2, _e2, t2) = process_run("touch", ["-t", "202001010000", lib])
+        expect(t2).to_equal(0)
+        val r2 = native_build_warm_receipt_prepare(args, root + "/simple", "", Some(authority))
+        expect(r2.eligible).to_equal(true)
+        expect(r2.key.len()).to_equal(64)
+        expect(r2.key != r1.key).to_equal(true)
+
+        restore_env(saved)
+        val _rm1 = dir_remove_all(root)
+
+    it "invalidates warm key on atomic rename replacement of a 128 KiB archive with preserved mtime":
+        val saved = save_env()
+        val root = "build/test_tmp/link_digest_prev_2_" + getpid().to_text()
+        val authority = setup_fixture(root, "rev-ld-2")
+        val args = ["--entry-closure", "--source", root, "--entry", root + "/main.spl",
+            "--cache-dir", root + "/cache", "--output", root + "/out"]
+        val lib = root + "/libs/libatomic.a"
+        val staging = root + "/libs/libatomic.tmp"
+        expect(env_set("SIMPLE_LINK_LIBRARY_PATHS", root + "/libs")).to_equal(true)
+
+        expect(file_write(lib, "p".repeat(131072))).to_equal(true)
+        val (_o1, _e1, t1) = process_run("touch", ["-t", "202001010000", lib])
+        expect(t1).to_equal(0)
+        val r1 = native_build_warm_receipt_prepare(args, root + "/simple", "", Some(authority))
+        expect(r1.key.len()).to_equal(64)
+
+        expect(file_write(staging, "q".repeat(131072))).to_equal(true)
+        val (_o2, _e2, t2) = process_run("touch", ["-t", "202001010000", staging])
+        expect(t2).to_equal(0)
+        expect(file_rename(staging, lib)).to_equal(true)
+        val r2 = native_build_warm_receipt_prepare(args, root + "/simple", "", Some(authority))
+        expect(r2.key.len()).to_equal(64)
+        expect(r2.key != r1.key).to_equal(true)
+
+        restore_env(saved)
+        val _rm1 = dir_remove_all(root)
+
+    it "invalidates warm key on same-size same-mtime 70 KiB pack replacement in SIMPLE_CARBON_LIBS_DIR":
+        val saved = save_env()
+        val root = "build/test_tmp/link_digest_prev_3_" + getpid().to_text()
+        val authority = setup_fixture(root, "rev-ld-3")
+        val args = ["--entry-closure", "--source", root, "--entry", root + "/main.spl",
+            "--cache-dir", root + "/cache", "--output", root + "/out"]
+        val pack = root + "/packs/pack.a.lib.sdn"
+        expect(env_set("SIMPLE_CARBON_LIBS_DIR", root + "/packs")).to_equal(true)
+
+        expect(file_write(pack, "m".repeat(70000))).to_equal(true)
+        val (_o1, _e1, t1) = process_run("touch", ["-t", "202001010000", pack])
+        expect(t1).to_equal(0)
+        val r1 = native_build_warm_receipt_prepare(args, root + "/simple", "", Some(authority))
+        expect(r1.key.len()).to_equal(64)
+
+        expect(file_write(pack, "n".repeat(70000))).to_equal(true)
+        val (_o2, _e2, t2) = process_run("touch", ["-t", "202001010000", pack])
+        expect(t2).to_equal(0)
+        val r2 = native_build_warm_receipt_prepare(args, root + "/simple", "", Some(authority))
+        expect(r2.key.len()).to_equal(64)
+        expect(r2.key != r1.key).to_equal(true)
+
+        restore_env(saved)
+        val _rm1 = dir_remove_all(root)
