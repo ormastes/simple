@@ -1562,13 +1562,20 @@ impl Lowerer {
                 ty,
             });
         }
+        self.check_ambiguous_private_global(name, ctx)?;
         self.check_unlisted_selective_global(name, ctx)?;
+        self.ensure_local_use_unflattened_global_materialized(name);
+        self.ensure_local_use_unflattened_callable_materialized(name);
         if let Some((symbol, ty)) = self.resolve_flatten_owned_global(name).and_then(|symbol| {
             // Flattened unit, same-named module global of another module: the
             // bare name is last-write-wins across modules, so resolve it
             // through the owner of the function being lowered (PR #1936 is the
             // interpreter twin). See `module_lowering/flatten_global_owner.rs`.
-            let ty = self.globals.get(&symbol).copied()?;
+            let ty = self
+                .globals
+                .get(&symbol)
+                .or_else(|| self.local_fn_emitted_globals.get(&symbol))
+                .copied()?;
             Some((symbol, ty))
         }) {
             Ok(HirExpr {

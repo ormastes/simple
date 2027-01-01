@@ -1,0 +1,342 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/struct_refill_v2.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_arrays_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/assignments_v1.spl
+"""
+# Step Three struct-store refill and release reproducer spec
+
+Owning bug: doc/08_tracking/bug/native_struct_store_leaks_old_block_2026-12-30.md
+
+Covers all five Step Three owned/field/deep forms in MIR lowering and native LLVM
+execution under `SIMPLE_MEM_HARDEN=1` and `mallopt(M_PERTURB, 165)`:
+1. In-place field refill (`field_struct_refill`) for `self.s = x` (class/struct `me`
+   receiver), `c.s = x` (class local), `holder.s = x` (holder from call), and `self.s = S(..)`.
+2. In-place element refill (`arr_struct_refill`) for `xs[i] = e` and `xs[i] = S(..)`
+   on exclusively-owned local `[Struct]` arrays (typed and inferred) and `#deep`
+   struct `[Struct]` fields.
+3. Element + buffer release (`sarr_elems_free_body`, `emit_fresh_array_release_v1`)
+   for owned `[Struct]` `xs.push(e)` + `xs.clear()`, `xs = [e]` / `xs = []` overwrite,
+   loop-local `val xs = [e]`, unnamed `[e]` / `[e].len()`, and per-call `step_lit(e)` / `step_push(e)`.
+4. Owned local `Dict<K, Struct>` (typed and inferred) in-place `d[k] = e` refill
+   (`dict_struct_refill`), `d.clear()` entry release (`sdict_vals_free_body`), and
+   exit-free (`owned_dict_free_do`).
+5. Deep in-place refill and exit-free (`deep_sarr_shrink_body`, `deep_dict_inplace_refill`,
+   `struct_refill_sarr_free`, `struct_refill_dict_free`) for `[Struct]` and `Dict<K, V>`
+   fields inside `#deep` value structs (`SArr`, `SDict`, `SDictS`).
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_set}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{CompileOptions, CompileMode}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use test.helpers.native_program_run.{native_program_output}
+
+val STEP3_MIR_SOURCE = r"""struct S:
+    a: i64
+    b: i64
+
+struct H:
+    s: S
+    n: i64
+
+struct SArr:
+    items: [S]
+    n: i64
+
+struct SDict:
+    m: Dict<text, i64>
+    n: i64
+
+struct SDictS:
+    m: Dict<text, S>
+    n: i64
+
+class Box:
+    var s: S
+
+impl Box:
+    me set_s(x: S):
+        self.s = x
+
+impl H:
+    me set_s(x: S):
+        self.s = x
+
+fn make_holder() -> H:
+    H(s: S(a: 0, b: 0), n: 1)
+
+fn class_local_store(e: S) -> i64:
+    var b = Box(s: S(a: 1, b: 2))
+    b.s = e
+    b.s.a
+
+fn call_holder_store(e: S) -> i64:
+    var h = make_holder()
+    h.s = e
+    h.s.a
+
+fn array_index_store(e: S) -> i64:
+    var xs: [S] = [S(a: 0, b: 0), S(a: 1, b: 1)]
+    xs[0] = e
+    xs[0].a
+
+fn array_push_and_clear(e: S) -> i64:
+    var xs = []
+    xs.push(e)
+    val v = xs[0].a
+    xs.clear()
+    v
+
+fn dict_store_and_clear(e: S) -> i64:
+    var d: Dict<text, S> = {}
+    var du = {"k": S(a: 0, b: 0)}
+    d["k"] = e
+    du["k"] = e
+    val v = d["k"].a + du["k"].a
+    d.clear()
+    d["k"] = S(a: 9, b: 8)
+    v + d["k"].a
+
+fn deep_sarr_refill(p: SArr) -> i64:
+    var q = SArr(items: [S(a: 0, b: 0)], n: 0)
+    q = p
+    q.items[0].a = 7
+    q.items[0].a + q.n
+
+fn deep_sdict_refill(p: SDict) -> i64:
+    var q = SDict(m: {}, n: 0)
+    q = p
+    q.m["k"] = 5
+    q.m["k"] + q.n
+
+fn deep_sdicts_refill(p: SDictS) -> i64:
+    var q = SDictS(m: {}, n: 0)
+    q = p
+    q.m["k"].a = 9
+    q.m["k"].a + q.n
+
+fn main() -> i64: 0
+"""
+
+fn lower_step3_aot(source: text) -> MirModule:
+    val ast = parse_full_frontend(source, "step3.spl", "step3", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("step3.spl")
+    val hir = hir_lowering.lower_module(ast)
+    var options = CompileOptions.default()
+    options.mode = CompileMode.Aot
+    options.backend = "llvm"
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.use_release_passes(driver_mir_release_passes(options))
+    var closure: Dict<text, HirModule> = {}
+    closure["step3"] = hir
+    mir_lowering.prescan_module_struct_names(closure, "step3")
+    mir_lowering.prescan_literal_lend_closure_v1(closure)
+    mir_lowering.lower_module(hir)
+
+fn step3_has_label(module: MirModule, fn_name: text, needle: text) -> bool:
+    for f in module.functions.values():
+        if f.name == "step3." + fn_name or f.name.ends_with("." + fn_name):
+            for b in f.blocks:
+                if (b.label ?? "").contains(needle):
+                    return true
+    false
+
+val STEP3_MIR = lower_step3_aot(STEP3_MIR_SOURCE)
+
+val STEP3_NATIVE_PROGRAM = r"""struct S:
+    a: i64
+    b: i64
+    c: i64
+    d: i64
+
+struct H:
+    s: S
+    n: i64
+
+struct SArr:
+    items: [S]
+    n: i64
+
+struct SDict:
+    m: Dict<text, i64>
+    n: i64
+
+struct SDictS:
+    m: Dict<text, S>
+    n: i64
+
+class Box:
+    var s: S
+
+impl Box:
+    me set_s(x: S):
+        self.s = x
+
+    me set_fresh(i: i64):
+        self.s = S(a: i, b: 2, c: 3, d: 4)
+
+impl H:
+    me set_s(x: S):
+        self.s = x
+
+fn make_holder() -> H:
+    H(s: S(a: 0, b: 0, c: 0, d: 0), n: 5)
+
+fn step_lit(e: S, i: i64) -> i64:
+    val xs = [e]
+    xs[0].a + i
+
+fn step_push(e: S, i: i64) -> i64:
+    var xs: [S] = []
+    xs.push(e)
+    xs[0].b + i
+
+fn run_field_forms(n: i64) -> i64:
+    var box = Box(s: S(a: 0, b: 0, c: 0, d: 0))
+    var h = H(s: S(a: 0, b: 0, c: 0, d: 0), n: 3)
+    var hc = make_holder()
+    var e = S(a: 1, b: 2, c: 3, d: 4)
+    var t = 0
+    var i = 0
+    while i < n:
+        box.set_s(e)
+        box.s.a = i
+        t = t + box.s.a
+        box.set_fresh(i)
+        t = t + box.s.b
+        h.set_s(e)
+        h.s.a = i + 1
+        t = t + h.s.a
+        hc.s = e
+        hc.s.a = i + 2
+        t = t + hc.s.a
+        i = i + 1
+    t + e.a
+
+fn run_array_forms(n: i64) -> i64:
+    var xs: [S] = [S(a: 0, b: 0, c: 0, d: 0), S(a: 0, b: 0, c: 0, d: 0)]
+    var unann = []
+    var ov: [S] = []
+    var e = S(a: 1, b: 2, c: 3, d: 4)
+    var t = 0
+    var i = 0
+    while i < n:
+        xs[i % 2] = e
+        xs[i % 2].a = i
+        t = t + xs[i % 2].a
+        xs[(i + 1) % 2] = S(a: i, b: 5, c: 6, d: 7)
+        t = t + xs[(i + 1) % 2].b
+        unann.push(e)
+        unann[0].a = i
+        t = t + unann[0].a
+        unann.clear()
+        val loc = [e]
+        loc[0].a = i
+        t = t + loc[0].a
+        ov = [e]
+        ov[0].a = i
+        t = t + ov[0].a
+        if i % 2 == 1:
+            ov = []
+        t = t + [e].len() + step_lit(e, i) + step_push(e, i)
+        i = i + 1
+    t + e.a
+
+fn run_dict_forms(n: i64) -> i64:
+    var d: Dict<text, S> = {}
+    var du = {"k": S(a: 0, b: 0, c: 0, d: 0)}
+    var dc: Dict<text, S> = {}
+    var e = S(a: 1, b: 2, c: 3, d: 4)
+    var t = 0
+    var i = 0
+    while i < n:
+        d["k"] = e
+        d["k"].a = i
+        t = t + d["k"].a + d["k"].b
+        du["k"] = e
+        du["k"].a = i + 1
+        t = t + du["k"].a
+        dc["k"] = S(a: i, b: 3, c: 4, d: 5)
+        t = t + dc["k"].a + dc["k"].b
+        dc.clear()
+        var dl: Dict<text, S> = {}
+        dl["k"] = e
+        t = t + dl["k"].b
+        i = i + 1
+    t + e.a
+
+fn run_deep_forms(n: i64) -> i64:
+    var pa = SArr(items: [S(a: 1, b: 2, c: 3, d: 4)], n: 5)
+    var qa = SArr(items: [S(a: 0, b: 0, c: 0, d: 0)], n: 0)
+    var pd = SDict(m: {"x": 10}, n: 5)
+    var qd = SDict(m: {}, n: 0)
+    var ps = SDictS(m: {"x": S(a: 10, b: 20, c: 30, d: 40)}, n: 5)
+    var qs = SDictS(m: {}, n: 0)
+    var t = 0
+    var i = 0
+    while i < n:
+        qa = pa
+        qa.items[0].a = i
+        qa.items.push(S(a: i, b: 1, c: 1, d: 1))
+        t = t + pa.items[0].a + qa.items[0].a + qa.items[1].a
+        qd = pd
+        qd.m["x"] = i
+        t = t + pd.m["x"] + qd.m["x"]
+        qs = ps
+        qs.m["x"].a = i
+        t = t + ps.m["x"].a + qs.m["x"].a
+        if i % 4 == 3:
+            qs.m["y"] = S(a: 7, b: 8, c: 9, d: 10)
+        i = i + 1
+    t
+
+fn main() -> i64:
+    val n = 2000
+    print "fields: {run_field_forms(n)}"
+    print "arrays: {run_array_forms(n)}"
+    print "dicts: {run_dict_forms(n)}"
+    print "deep: {run_deep_forms(n)}"
+    0
+"""
+
+describe "Step Three struct-store refill and release reproducer":
+    it "emits field_struct_refill for self.s = x, class local c.s = x, and call-holder h.s = x":
+        expect(step3_has_label(STEP3_MIR, "set_s", "field_struct_refill")).to_equal(true)
+        expect(step3_has_label(STEP3_MIR, "class_local_store", "field_struct_refill")).to_equal(true)
+        expect(step3_has_label(STEP3_MIR, "call_holder_store", "field_struct_refill")).to_equal(true)
+
+    it "emits arr_struct_refill for xs[i] = e and sarr_elems_free_body for xs.clear() (including unannotated [])":
+        expect(step3_has_label(STEP3_MIR, "array_index_store", "arr_struct_refill")).to_equal(true)
+        expect(step3_has_label(STEP3_MIR, "array_push_and_clear", "sarr_elems_free_body")).to_equal(true)
+
+    it "emits dict_struct_refill, sdict_vals_free_body, and owned_dict_free_do for owned Dict<K, Struct> (typed and inferred literal)":
+        expect(step3_has_label(STEP3_MIR, "dict_store_and_clear", "dict_struct_refill")).to_equal(true)
+        expect(step3_has_label(STEP3_MIR, "dict_store_and_clear", "sdict_vals_free_body")).to_equal(true)
+        expect(step3_has_label(STEP3_MIR, "dict_store_and_clear", "owned_dict_free_do")).to_equal(true)
+
+    it "emits deep [Struct] and Dict refill + exit-free blocks for SArr, SDict, and SDictS":
+        expect(step3_has_label(STEP3_MIR, "deep_sarr_refill", "deep_sarr_shrink_body")).to_equal(true)
+        expect(step3_has_label(STEP3_MIR, "deep_sarr_refill", "struct_refill_sarr_free")).to_equal(true)
+        expect(step3_has_label(STEP3_MIR, "deep_sdict_refill", "deep_dict_refill_body")).to_equal(true)
+        expect(step3_has_label(STEP3_MIR, "deep_sdict_refill", "struct_refill_dict_free")).to_equal(true)
+        expect(step3_has_label(STEP3_MIR, "deep_sdicts_refill", "deep_dict_inplace_refill")).to_equal(true)
+        expect(step3_has_label(STEP3_MIR, "deep_sdicts_refill", "struct_refill_dict_free")).to_equal(true)
+
+    it "executes all Step Three forms natively with exact sums and zero memory corruption under SIMPLE_MEM_HARDEN=1":
+        env_set("SIMPLE_MEM_HARDEN", "1")
+        val out = native_program_output(STEP3_NATIVE_PROGRAM, "struct_store_step3_repro_native")
+        expect(out).to_contain("fields: 6007001\n")
+        expect(out).to_contain("arrays: 12012001\n")
+        expect(out).to_contain("dicts: 6013001\n")
+        expect(out).to_contain("deep: 8038000\n")

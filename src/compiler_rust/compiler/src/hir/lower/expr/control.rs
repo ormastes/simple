@@ -2183,6 +2183,7 @@ impl Lowerer {
         let saved_local_fn_import_bindings = self.local_fn_import_bindings.clone();
         let saved_local_fn_glob_sources = self.local_fn_glob_sources.clone();
         let saved_local_fn_module_namespaces = self.local_fn_module_namespaces.clone();
+        let saved_local_fn_global_scope = self.local_fn_saved_global_scope.take();
         let unit_scope = self.enter_lambda_unit_scope(params, ctx);
         let body_result = self.lower_expr(body, ctx);
         Self::leave_lambda_unit_scope(unit_scope, ctx);
@@ -2190,6 +2191,8 @@ impl Lowerer {
             Some(expected_ret) => self.lambda_result_value(expr, expected_ret, false, ctx),
             None => Ok(expr),
         });
+        self.restore_local_fn_global_scope(body_result.is_ok());
+        self.local_fn_saved_global_scope = saved_local_fn_global_scope;
         self.local_fn_import_bindings = saved_local_fn_import_bindings;
         self.local_fn_glob_sources = saved_local_fn_glob_sources;
         self.local_fn_module_namespaces = saved_local_fn_module_namespaces;
@@ -3083,61 +3086,16 @@ impl Lowerer {
                     return Ok(self.class_pattern_condition(&subject_ref, &variant, payload, ctx));
                 }
 
-                // Validate the stable enum identity and the OWNING enum's
-                // declared variant index (#6953).
-                let expected_disc: i64 =
-                    self.owner_variant_discriminant(subject_ty, Some(pattern_enum.as_str()), variant, "hir match arm");
-
-                let expected_val = HirExpr {
-                    kind: HirExprKind::Integer(expected_disc),
-                    ty: TypeId::I64,
-                };
-
-                let tag_test = HirExpr {
-                    kind: HirExprKind::BuiltinCall {
-                        name: "rt_enum_check_variant".to_string(),
-                        args: vec![
-                            subject_ref.clone(),
-                            HirExpr {
-                                kind: HirExprKind::Integer(self.enum_runtime_id_for_type(subject_ty)),
-                                ty: TypeId::I64,
-                            },
-                            expected_val,
-                        ],
-                    },
-                    ty: TypeId::BOOL,
-                };
-
-                // Test refutable payload sub-patterns too. Testing only the outer
-                // tag made a nested variant sub-pattern irrefutable — see
-                // `nested_payload_condition`.
-                let nested = match pattern {
-                    Pattern::Enum {
-                        payload: Some(payload_patterns),
-                        name: outer_enum,
-                        ..
-                    } => self.nested_payload_condition(
-                        outer_enum,
-                        variant,
-                        subject_ty,
-                        &subject_ref,
-                        payload_patterns,
-                        ctx,
-                    ),
-                    _ => None,
-                };
-
-                Ok(match nested {
-                    None => tag_test,
-                    Some(nested_test) => HirExpr {
-                        kind: HirExprKind::Binary {
-                            op: BinOp::And,
-                            left: Box::new(tag_test),
-                            right: Box::new(nested_test),
-                        },
-                        ty: TypeId::BOOL,
-                    },
-                })
+                return Ok(self.lower_enum_variant_pattern_condition(
+                    pattern,
+                    pattern_enum.as_str(),
+                    variant,
+                    subject_ty,
+                    &subject_ref,
+                    subject_enum_owns_variant,
+                    "hir match arm",
+                    ctx,
+                ));
             }
             Pattern::MutIdentifier(_) | Pattern::MoveIdentifier(_) | Pattern::Rest => Ok(HirExpr {
                 kind: HirExprKind::Bool(true),
@@ -3176,6 +3134,168 @@ impl Lowerer {
                 let fields = fields.clone();
                 Ok(self.named_struct_pattern_condition(&subject_ref, &name, &fields, ctx))
             }
+        }
+    }
+
+    /// Shared enum-variant arm condition for expression-form and statement-form
+    /// pattern lowering. When matching a non-`Option` variant (`Ok`, `Err`,
+    /// `E.A`, `A`, ...) against an optional (`T?` / `Option<T>`) or erased
+    /// (`ANY`) subject, guard presence (`rt_is_some`) and peel one `Option`
+    /// layer (`rt_unwrap_or_self`) before checking the inner enum's identity,
+    /// discriminant, and payload sub-patterns.
+    ///
+    /// Without this peel, a boxed `Some(Err("bad"))` tested against `case Ok(v):`
+    /// checked the outer `Option` enum (discriminant 0 == `Some` == `Ok`) with
+    /// wildcard/Option enum id, took the `Ok` arm, and then extracted `"bad"` as
+    /// `v` (seed_plain_ok_arm_on_optional_result_takes_err_2026-12-31).
+    pub(crate) fn lower_enum_variant_pattern_condition(
+        &mut self,
+        pattern: &Pattern,
+        pattern_enum: &str,
+        variant: &str,
+        subject_ty: TypeId,
+        subject_ref: &HirExpr,
+        subject_enum_owns_variant: bool,
+        site: &'static str,
+        ctx: &mut FunctionContext,
+    ) -> HirExpr {
+        let subject_is_optional = self.slot_is_builtin_option(subject_ty);
+        let unwrap_optional_subject = (subject_is_optional || subject_ty == TypeId::ANY)
+            && !subject_enum_owns_variant
+            && variant != "Some"
+            && variant != "None"
+            && pattern_enum != "Option";
+        let effective_subject_ty = if unwrap_optional_subject {
+            if subject_is_optional {
+                self.optional_enum_payload_inner(subject_ty)
+                    .or_else(|| self.module.types.optional_inner(subject_ty))
+                    .unwrap_or(TypeId::ANY)
+            } else {
+                subject_ty
+            }
+        } else {
+            subject_ty
+        };
+        let effective_subject_ref = if unwrap_optional_subject {
+            HirExpr {
+                kind: HirExprKind::BuiltinCall {
+                    name: "rt_unwrap_or_self".to_string(),
+                    args: vec![subject_ref.clone()],
+                },
+                ty: effective_subject_ty,
+            }
+        } else {
+            subject_ref.clone()
+        };
+
+        // Validate the stable enum identity and the OWNING enum's
+        // declared variant index (#6953).
+        let expected_disc: i64 =
+            self.owner_variant_discriminant(effective_subject_ty, Some(pattern_enum), variant, site);
+
+        let expected_enum_id = if unwrap_optional_subject {
+            self.enum_runtime_id_for_slot_pattern(effective_subject_ty, pattern_enum, variant)
+        } else {
+            self.enum_runtime_id_for_type(effective_subject_ty)
+        };
+        let expected_val = HirExpr {
+            kind: HirExprKind::Integer(expected_disc),
+            ty: TypeId::I64,
+        };
+
+        let mut tag_test = HirExpr {
+            kind: HirExprKind::BuiltinCall {
+                name: "rt_enum_check_variant".to_string(),
+                args: vec![
+                    effective_subject_ref.clone(),
+                    HirExpr {
+                        kind: HirExprKind::Integer(expected_enum_id),
+                        ty: TypeId::I64,
+                    },
+                    expected_val,
+                ],
+            },
+            ty: TypeId::BOOL,
+        };
+
+        if unwrap_optional_subject {
+            let is_present = HirExpr {
+                kind: HirExprKind::BuiltinCall {
+                    name: "rt_is_some".to_string(),
+                    args: vec![subject_ref.clone()],
+                },
+                ty: TypeId::BOOL,
+            };
+            // `expected_enum_id == 0` is both `RESULT_ENUM_ID` and the wildcard
+            // id in `rt_enum_check_variant`, so exclude an inner `Option`
+            // (`OPTION_ENUM_ID == 1`, e.g. from `Option<Option<T>>`) explicitly
+            // so `Some(Some(x))` / `Some(None)` cannot falsely match `Ok`/`Err`.
+            if expected_enum_id == 0 {
+                let not_inner_option = HirExpr {
+                    kind: HirExprKind::Binary {
+                        op: BinOp::NotEq,
+                        left: Box::new(HirExpr {
+                            kind: HirExprKind::BuiltinCall {
+                                name: "rt_enum_id".to_string(),
+                                args: vec![effective_subject_ref.clone()],
+                            },
+                            ty: TypeId::I64,
+                        }),
+                        right: Box::new(HirExpr {
+                            kind: HirExprKind::Integer(1),
+                            ty: TypeId::I64,
+                        }),
+                    },
+                    ty: TypeId::BOOL,
+                };
+                tag_test = HirExpr {
+                    kind: HirExprKind::Binary {
+                        op: BinOp::And,
+                        left: Box::new(not_inner_option),
+                        right: Box::new(tag_test),
+                    },
+                    ty: TypeId::BOOL,
+                };
+            }
+            tag_test = HirExpr {
+                kind: HirExprKind::Binary {
+                    op: BinOp::And,
+                    left: Box::new(is_present),
+                    right: Box::new(tag_test),
+                },
+                ty: TypeId::BOOL,
+            };
+        }
+
+        // Test refutable payload sub-patterns too. Testing only the outer
+        // tag made a nested variant sub-pattern irrefutable — see
+        // `nested_payload_condition`.
+        let nested = match pattern {
+            Pattern::Enum {
+                payload: Some(payload_patterns),
+                name: outer_enum,
+                ..
+            } => self.nested_payload_condition(
+                outer_enum,
+                variant,
+                effective_subject_ty,
+                &effective_subject_ref,
+                payload_patterns,
+                ctx,
+            ),
+            _ => None,
+        };
+
+        match nested {
+            None => tag_test,
+            Some(nested_test) => HirExpr {
+                kind: HirExprKind::Binary {
+                    op: BinOp::And,
+                    left: Box::new(tag_test),
+                    right: Box::new(nested_test),
+                },
+                ty: TypeId::BOOL,
+            },
         }
     }
 
@@ -4731,6 +4851,12 @@ impl Lowerer {
         if expected_ty != TypeId::ANY {
             let mut base_ty = expected_ty;
             for _ in 0..4 {
+                if variant_name != "Some" && variant_name != "None" {
+                    if let Some(opt_inner) = self.optional_enum_payload_inner(base_ty) {
+                        base_ty = opt_inner;
+                        continue;
+                    }
+                }
                 match self.module.types.get(base_ty) {
                     Some(HirType::Pointer { inner, .. }) => base_ty = *inner,
                     _ => break,
@@ -5509,6 +5635,11 @@ impl Lowerer {
         }
 
         let saved_target = self.expected_target_type.take();
+        let saved_local_map = ctx.local_map.clone();
+        let saved_local_fn_imports = self.local_fn_import_bindings.clone();
+        let saved_local_fn_globs = self.local_fn_glob_sources.clone();
+        let saved_local_fn_namespaces = self.local_fn_module_namespaces.clone();
+        let saved_local_fn_global_scope = self.local_fn_saved_global_scope.take();
         let mut block_stmts = Vec::new();
         let mut result_ty = TypeId::NIL;
         let last_index = statements.len() - 1;
@@ -5575,6 +5706,12 @@ impl Lowerer {
             })
         })();
         self.expected_target_type = saved_target;
+        ctx.local_map = saved_local_map;
+        self.restore_local_fn_global_scope(block_result.is_ok());
+        self.local_fn_saved_global_scope = saved_local_fn_global_scope;
+        self.local_fn_import_bindings = saved_local_fn_imports;
+        self.local_fn_glob_sources = saved_local_fn_globs;
+        self.local_fn_module_namespaces = saved_local_fn_namespaces;
         block_result
     }
 

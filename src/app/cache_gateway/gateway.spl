@@ -17,117 +17,316 @@
 #      and `repository_id` — from the authenticated principal, never from the
 #      request. A client asking for kind "main" while holding a developer
 #      credential is resolved to a policy that cannot write main.
-#   3. The write still goes through C2's `remote_put_action`, which re-checks
-#      `namespace_policy_may_write`. Two independent checks, both server-side.
+#   3. The write still goes through `gateway_store_put_action`, which re-checks
+#      `namespace_policy_may_write` and `cache_trust_may_hold_main`. Two
+#      independent checks, both server-side.
 #
 # CAS digest verification does NOT substitute for provenance: `gateway_put_blob`
 # accepts content-addressed bytes from anyone whose digest matches, and that
 # grants NO action-mapping authority whatsoever. Only `gateway_put_action` /
 # `gateway_promote` mint mappings, and only under an attested role.
 
+use compiler.driver.cache.remote.namespace_policy.{
+    CacheNamespace, NamespacePolicy,
+    NS_MAIN, NS_BRANCH, NS_WORKSPACE, NS_MACHINE,
+    TRUST_WORKSPACE_LOCAL, TRUST_MACHINE_LOCAL,
+    TRUST_TRUSTED_BRANCH_CI, TRUST_TRUSTED_MAIN_CI, TRUST_RELEASE_PINNED,
+    ROLE_DIRTY_DEVELOPER, ROLE_CLEAN_DEVELOPER, ROLE_UNTRUSTED_PR,
+    ROLE_TRUSTED_BRANCH_CI, ROLE_TRUSTED_MAIN_CI, ROLE_RELEASE_CI,
+    cache_trust_may_hold_main,
+    namespace_policy_developer_default,
+    namespace_policy_for_attestation,
+    namespace_policy_may_read,
+    namespace_policy_may_write,
+    namespace_policy_can_ever_write_main,
+    cache_namespace_path
+}
+use compiler.driver.cache.promotion.git_provenance.{GitProvenanceFacts}
 use compiler.driver.cache.promotion.promotion_receipt.{
-    PromotionReceipt, promotion_receipt_digest
+    PromotionReceipt, TrustedBuilder, promotion_receipt_digest
+}
+use compiler.driver.cache.promotion.promotion_gate.{
+    PromotionAttestation, promotion_gate_admit
 }
 use app.cache_gateway.quota.{
-    GatewayQuota, gateway_quota_admit, gateway_quota_record
+    GatewayQuota, gateway_quota_admit, gateway_quota_record, gateway_quota_expiry_for
 }
 use app.cache_gateway.metrics.{
     GatewayMetrics, metrics_record_read, metrics_record_write_reject,
     metrics_record_promotion, metrics_record_quarantine
 }
 use std.common.crypto.sha256.{sha256_text}
+use std.common.crypto.constant_time.{constant_time_compare}
+use std.io_runtime.{
+    file_exists, file_read_nullable, file_delete,
+    dir_create_all, dir_walk, is_dir
+}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 
-val NS_MAIN: text = "main"
-val NS_BRANCH: text = "branch"
-val TRUST_TRUSTED_MAIN_CI: text = "trusted_main_ci"
-val TRUST_TRUSTED_BRANCH_CI: text = "trusted_branch_ci"
-val TRUST_MACHINE_LOCAL: text = "machine_local"
+# ============================================================================
+# Digest & SDN helpers
+# ============================================================================
 
-struct CacheNamespace:
-    kind: text
-    repository_id: text
-    trust: text
-    target_profile: text
-    schema_version: i64
-    branch_identity: text
-    workspace_id: text
+pub fn gateway_is_valid_sha256(value: text) -> bool:
+    if value.byte_len() != 64:
+        return false
+    var i: i64 = 0
+    while i < 64:
+        val b = value.byte_at(i) as i64
+        val is_digit = b >= 48 and b <= 57
+        val is_hex = b >= 97 and b <= 102
+        if not (is_digit or is_hex):
+            return false
+        i = i + 1
+    true
 
-struct NamespacePolicy:
-    role: text
-    read_only: bool
+pub fn gateway_digest_matches_ct(actual: text, expected: text) -> bool:
+    if actual == "" or expected == "":
+        return false
+    constant_time_compare(actual, expected)
+
+fn _gw_parent_dir(path: text) -> text:
+    var last: i64 = -1
+    var i: i64 = 0
+    val n = path.byte_len()
+    while i < n:
+        val b = path.byte_at(i) as i64
+        if b == 47 or b == 92:
+            last = i
+        i = i + 1
+    if last <= 0:
+        return ""
+    path.substring(0, last)
+
+fn _gw_sdn_safe_scalar(value: text) -> bool:
+    if value.contains("\"") or value.contains("\n") or value.contains("\r"):
+        return false
+    true
+
+fn _gw_sdn_unquote(raw: text) -> text:
+    val s = raw.trim()
+    if s.byte_len() >= 2 and s.starts_with("\"") and s.ends_with("\""):
+        return s.substring(1, s.byte_len() - 1)
+    s
+
+fn _gw_sdn_field(body: text, key: text) -> text:
+    val prefix = key + ":"
+    for line in body.split("\n"):
+        val t = line.trim()
+        if t.starts_with(prefix):
+            return _gw_sdn_unquote(t.substring(prefix.byte_len(), t.byte_len()))
+    ""
+
+fn _gw_sdn_i64(body: text, key: text) -> i64:
+    val raw = _gw_sdn_field(body, key)
+    if raw == "":
+        return 0
+    raw.to_i64()
+
+fn _gw_atomic_write_with_parents(path: text, content: text) -> bool:
+    val parent = _gw_parent_dir(path)
+    if parent != "":
+        dir_create_all(parent)
+    file_atomic_write(path, content)
+
+# ============================================================================
+# Local-store remote cache client
+# ============================================================================
 
 struct RemoteActionEntry:
     found: bool
     action_digest: text
     result_manifest_digest: text
     receipt_digest: text
+    created_epoch: i64 = 0
+    expires_epoch: i64 = 0
 
 struct RemoteCacheClient:
     backend: text
     root: text
     policy: NamespacePolicy
 
-struct TrustedBuilder:
-    builder_id: text
-    signing_key: text
-    approved_workflow_digests: [text]
-
-struct PromotionAttestation:
-    kind: text
-
-struct GitProvenanceFacts:
-    repository_url: text
-    repository_id: text
-    remote_authenticated: bool
-    trusted_ref: text
-    origin_main_tip_before_fetch: text
-    origin_main_tip: text
-    fetch_performed: bool
-    fetch_epoch_seconds: i64
-    now_epoch_seconds: i64
-    build_commit: text
-    build_tree: text
-    worktree_clean: bool
-    clean_tree_digest: text
-    is_ancestor_of_main_tip: bool
-    merge_strategy: text
-    rebased_commit: text
-    builder_id: text
-    builder_is_trusted: bool
-    workflow_digest: text
-    workflow_is_approved: bool
-
 struct _RemoteWriteOutcome:
     ok: bool
     reason: text
 
-struct _PromotionGateOutcome:
-    admitted: bool
-    reason: text
-
-fn _namespace_policy_developer_default(user_name: text) -> NamespacePolicy:
-    NamespacePolicy(role: "developer", read_only: true)
-
-fn _namespace_policy_may_write(policy: NamespacePolicy, kind: text) -> bool:
-    false
-
-fn _namespace_policy_can_ever_write_main(policy: NamespacePolicy) -> bool:
-    false
+fn gateway_remote_client_local(root: text, policy: NamespacePolicy) -> RemoteCacheClient:
+    RemoteCacheClient(backend: "local", root: root, policy: policy)
 
 fn _remote_action_entry_missing() -> RemoteActionEntry:
-    RemoteActionEntry(found: false, action_digest: "", result_manifest_digest: "", receipt_digest: "")
+    RemoteActionEntry(
+        found: false,
+        action_digest: "",
+        result_manifest_digest: "",
+        receipt_digest: "",
+        created_epoch: 0,
+        expires_epoch: 0
+    )
 
-fn _remote_get_action(client: RemoteCacheClient, ns: CacheNamespace, action_digest: text) -> RemoteActionEntry:
-    _remote_action_entry_missing()
+fn _remote_action_path(client: RemoteCacheClient, ns: CacheNamespace, action_digest: text) -> text:
+    client.root + "/" + cache_namespace_path(ns) + "/" + action_digest + ".sdn"
 
-fn _remote_put_blob(client: RemoteCacheClient, digest: text, content: text) -> _RemoteWriteOutcome:
-    _RemoteWriteOutcome(ok: false, reason: "remote cache remote_client unavailable")
+fn _remote_blob_path(client: RemoteCacheClient, digest: text) -> text:
+    client.root + "/cas/" + digest
 
-fn _remote_put_action(client: RemoteCacheClient, ns: CacheNamespace, entry: RemoteActionEntry) -> _RemoteWriteOutcome:
-    _RemoteWriteOutcome(ok: false, reason: "remote cache remote_client unavailable")
+fn _encode_action_entry_sdn(entry: RemoteActionEntry) -> text:
+    var out = "cache_action_entry:\n"
+    out = out + "  action_digest: \"" + entry.action_digest + "\"\n"
+    out = out + "  result_manifest_digest: \"" + entry.result_manifest_digest + "\"\n"
+    out = out + "  receipt_digest: \"" + entry.receipt_digest + "\"\n"
+    out = out + "  created_epoch: " + entry.created_epoch.to_text() + "\n"
+    out = out + "  expires_epoch: " + entry.expires_epoch.to_text() + "\n"
+    out
 
-fn _promotion_gate_admit(policy: NamespacePolicy, target: CacheNamespace, facts: GitProvenanceFacts, receipt: PromotionReceipt, builders: [TrustedBuilder], attestation: PromotionAttestation) -> _PromotionGateOutcome:
-    _PromotionGateOutcome(admitted: false, reason: "compiler.driver.cache.promotion.promotion_gate unavailable")
+fn _decode_action_entry_sdn(body: text) -> RemoteActionEntry:
+    if not body.contains("cache_action_entry:"):
+        return _remote_action_entry_missing()
+    val ad = _gw_sdn_field(body, "action_digest")
+    val md = _gw_sdn_field(body, "result_manifest_digest")
+    if ad == "" or md == "":
+        return _remote_action_entry_missing()
+    RemoteActionEntry(
+        found: true,
+        action_digest: ad,
+        result_manifest_digest: md,
+        receipt_digest: _gw_sdn_field(body, "receipt_digest"),
+        created_epoch: _gw_sdn_i64(body, "created_epoch"),
+        expires_epoch: _gw_sdn_i64(body, "expires_epoch")
+    )
+
+fn gateway_store_get_action(client: RemoteCacheClient, ns: CacheNamespace, action_digest: text) -> RemoteActionEntry:
+    if client.root == "" or not gateway_is_valid_sha256(action_digest):
+        return _remote_action_entry_missing()
+    val path = _remote_action_path(client, ns, action_digest)
+    if not file_exists(path):
+        return _remote_action_entry_missing()
+    match file_read_nullable(path):
+        case Some(body):
+            val entry = _decode_action_entry_sdn(body)
+            if not entry.found or entry.action_digest != action_digest:
+                return _remote_action_entry_missing()
+            entry
+        case None:
+            _remote_action_entry_missing()
+
+fn gateway_store_put_blob(client: RemoteCacheClient, digest: text, content: text) -> _RemoteWriteOutcome:
+    if client.root == "":
+        return _RemoteWriteOutcome(ok: false, reason: "gateway store root is empty")
+    if not gateway_is_valid_sha256(digest):
+        return _RemoteWriteOutcome(ok: false, reason: "invalid blob digest")
+    val computed = sha256_text(content)
+    if not gateway_digest_matches_ct(computed, digest):
+        return _RemoteWriteOutcome(ok: false, reason: "digest mismatch")
+    val path = _remote_blob_path(client, digest)
+    if not _gw_atomic_write_with_parents(path, content):
+        return _RemoteWriteOutcome(ok: false, reason: "failed to persist blob " + digest)
+    _RemoteWriteOutcome(ok: true, reason: "ok")
+
+# Defense-in-depth Check 2 of 2: re-checks namespace policy, trust, and
+# receipt presence before persisting any action mapping.
+fn gateway_store_put_action(client: RemoteCacheClient, ns: CacheNamespace, entry: RemoteActionEntry) -> _RemoteWriteOutcome:
+    if client.root == "":
+        return _RemoteWriteOutcome(ok: false, reason: "gateway store root is empty")
+    if not gateway_kind_is_servable(ns.kind):
+        return _RemoteWriteOutcome(ok: false, reason: "namespace kind " + ns.kind + " is not served remotely")
+    if not namespace_policy_may_write(client.policy, ns.kind):
+        return _RemoteWriteOutcome(ok: false, reason: "policy forbids write to " + ns.kind + " as role " + client.policy.role)
+    if ns.kind == NS_MAIN:
+        if not cache_trust_may_hold_main(ns.trust):
+            return _RemoteWriteOutcome(ok: false, reason: "namespace trust " + ns.trust + " may not hold main entries")
+        if entry.receipt_digest == "":
+            return _RemoteWriteOutcome(ok: false, reason: "main mapping requires promotion receipt")
+    if not gateway_is_valid_sha256(entry.action_digest):
+        return _RemoteWriteOutcome(ok: false, reason: "invalid action digest")
+    if entry.result_manifest_digest == "":
+        return _RemoteWriteOutcome(ok: false, reason: "missing result manifest digest")
+    if not _gw_sdn_safe_scalar(entry.action_digest) or not _gw_sdn_safe_scalar(entry.result_manifest_digest) or not _gw_sdn_safe_scalar(entry.receipt_digest):
+        return _RemoteWriteOutcome(ok: false, reason: "unsafe characters in action entry scalar field")
+    val path = _remote_action_path(client, ns, entry.action_digest)
+    val encoded = _encode_action_entry_sdn(entry)
+    if not _gw_atomic_write_with_parents(path, encoded):
+        return _RemoteWriteOutcome(ok: false, reason: "failed to persist action mapping " + entry.action_digest)
+    _RemoteWriteOutcome(ok: true, reason: "ok")
+
+# ============================================================================
+# Branch TTL expiry pruning
+# ============================================================================
+
+struct BranchMappingRecord:
+    path: text
+    action_digest: text
+    created_epoch: i64
+    expires_epoch: i64
+    namespace_kind: text
+
+struct BranchPruneResult:
+    scanned: i64
+    pruned: i64
+    kept: i64
+    errors: i64
+    pruned_paths: [text]
+
+# Pure TTL pruning decision. Only records in NS_BRANCH with a positive
+# expires_epoch <= now are pruned. main and release records are never pruned.
+fn gateway_prune_branch_records(records: [BranchMappingRecord], now: i64) -> BranchPruneResult:
+    var scanned: i64 = 0
+    var pruned: i64 = 0
+    var kept: i64 = 0
+    var pruned_paths: [text] = []
+    for rec in records:
+        scanned = scanned + 1
+        val is_branch = rec.namespace_kind == NS_BRANCH
+        val expired = rec.expires_epoch > 0 and now >= rec.expires_epoch
+        if is_branch and expired:
+            pruned = pruned + 1
+            pruned_paths.push(rec.path)
+        else:
+            kept = kept + 1
+    BranchPruneResult(
+        scanned: scanned,
+        pruned: pruned,
+        kept: kept,
+        errors: 0,
+        pruned_paths: pruned_paths
+    )
+
+# Walks ONLY <root>/actions/branch/ — never touches <root>/actions/main/ or
+# <root>/sets/ — and deletes expired branch mapping `.sdn` files.
+fn gateway_prune_expired_branches(root: text, now: i64) -> BranchPruneResult:
+    if root == "":
+        return BranchPruneResult(scanned: 0, pruned: 0, kept: 0, errors: 1, pruned_paths: [])
+    val branch_root = root + "/actions/branch"
+    if not is_dir(branch_root):
+        return BranchPruneResult(scanned: 0, pruned: 0, kept: 0, errors: 0, pruned_paths: [])
+    var scanned: i64 = 0
+    var pruned: i64 = 0
+    var kept: i64 = 0
+    var errors: i64 = 0
+    var pruned_paths: [text] = []
+    for path in dir_walk(branch_root):
+        if is_dir(path) or not path.ends_with(".sdn"):
+            continue
+        scanned = scanned + 1
+        match file_read_nullable(path):
+            case Some(body):
+                val entry = _decode_action_entry_sdn(body)
+                if entry.found and entry.expires_epoch > 0 and now >= entry.expires_epoch:
+                    if file_delete(path):
+                        pruned = pruned + 1
+                        pruned_paths.push(path)
+                    else:
+                        errors = errors + 1
+                else:
+                    kept = kept + 1
+            case None:
+                errors = errors + 1
+    BranchPruneResult(
+        scanned: scanned,
+        pruned: pruned,
+        kept: kept,
+        errors: errors,
+        pruned_paths: pruned_paths
+    )
 
 # ============================================================================
 # Principals — the gateway's own registry. Never client-supplied.
@@ -162,6 +361,22 @@ fn gateway_principal_developer(token_id: text, secret_digest: text, display_name
         attested_builder_id: "",
         attested_workflow_digest: "",
         workflow_is_approved: false,
+        branch_namespace_enabled: false,
+        repository_id: repository_id,
+        target_profile: target_profile,
+        schema_version: schema_version,
+        branch_identity: ""
+    )
+
+fn gateway_principal_release_ci(token_id: text, secret_digest: text, builder_id: text, workflow_digest: text, workflow_is_approved: bool, repository_id: text, target_profile: text, schema_version: i64) -> GatewayPrincipal:
+    GatewayPrincipal(
+        token_id: token_id,
+        secret_digest: secret_digest,
+        display_name: "release-ci",
+        requested_role: ROLE_RELEASE_CI,
+        attested_builder_id: builder_id,
+        attested_workflow_digest: workflow_digest,
+        workflow_is_approved: workflow_is_approved,
         branch_namespace_enabled: false,
         repository_id: repository_id,
         target_profile: target_profile,
@@ -210,19 +425,32 @@ fn gateway_auth_deny(reason: text) -> GatewayAuth:
     GatewayAuth(
         ok: false,
         reason: reason,
-        policy: _namespace_policy_developer_default("anonymous"),
+        policy: namespace_policy_developer_default("anonymous"),
         principal: gateway_principal_developer("", "", "anonymous", "", "", 0)
     )
 
 # An unauthenticated caller gets the DEVELOPER default policy, which is
 # read_only: true. Failure mode is least privilege, never "no policy".
+# Secret digest verification uses constant-time comparison.
 fn gateway_authenticate(principals: [GatewayPrincipal], token_id: text, presented_secret: text) -> GatewayAuth:
     if token_id == "" or presented_secret == "":
         return gateway_auth_deny("missing credential")
     if val p = gateway_principal_lookup(principals, token_id):
-        if sha256_text(presented_secret) != p.secret_digest:
+        if p.secret_digest == "" or not gateway_is_valid_sha256(p.secret_digest):
+            return gateway_auth_deny("invalid enrolled credential digest")
+        val presented_digest = sha256_text(presented_secret)
+        if not gateway_digest_matches_ct(presented_digest, p.secret_digest):
             return gateway_auth_deny("credential does not match enrolled secret")
-        return gateway_auth_deny("remote cache namespace_policy unavailable")
+        val policy = namespace_policy_for_attestation(
+            requested_role: p.requested_role,
+            user_name: p.display_name,
+            attested_builder_id: p.attested_builder_id,
+            attested_workflow_digest: p.attested_workflow_digest,
+            workflow_is_approved: p.workflow_is_approved,
+            worktree_dirty: false,
+            branch_namespace_enabled: p.branch_namespace_enabled
+        )
+        return GatewayAuth(ok: true, reason: "ok", policy: policy, principal: p)
     gateway_auth_deny("unknown token")
 
 # ============================================================================
@@ -232,9 +460,15 @@ fn gateway_authenticate(principals: [GatewayPrincipal], token_id: text, presente
 # Trust is a function of the resolved ROLE, not of anything the client said.
 fn gateway_trust_for(role: text, kind: text) -> text:
     if kind == NS_MAIN:
-        return TRUST_TRUSTED_MAIN_CI
+        if role == ROLE_RELEASE_CI:
+            return TRUST_RELEASE_PINNED
+        if role == ROLE_TRUSTED_MAIN_CI:
+            return TRUST_TRUSTED_MAIN_CI
+        return TRUST_MACHINE_LOCAL
     if kind == NS_BRANCH:
-        return TRUST_TRUSTED_BRANCH_CI
+        if role == ROLE_TRUSTED_BRANCH_CI:
+            return TRUST_TRUSTED_BRANCH_CI
+        return TRUST_MACHINE_LOCAL
     TRUST_MACHINE_LOCAL
 
 # Builds the namespace the request will actually touch. Every identity field
@@ -291,9 +525,11 @@ fn gateway_get_action(client: RemoteCacheClient, principals: [GatewayPrincipal],
         return gateway_response_denied(auth.reason, quota, metrics)
     if not gateway_kind_is_servable(req.namespace_kind):
         return gateway_response_denied("namespace kind " + req.namespace_kind + " is not served remotely", quota, metrics)
+    if not namespace_policy_may_read(auth.policy, req.namespace_kind):
+        return gateway_response_denied("role " + auth.policy.role + " may not read " + req.namespace_kind, quota, metrics)
     val ns = gateway_resolve_namespace(auth, req.namespace_kind)
     val served = RemoteCacheClient(backend: client.backend, root: client.root, policy: auth.policy)
-    val entry = _remote_get_action(served, ns, req.action_digest)
+    val entry = gateway_store_get_action(served, ns, req.action_digest)
     if not entry.found:
         return gateway_response_miss(quota, metrics_record_read(metrics, req.namespace_kind, false))
     # A main-namespace mapping without a receipt handle is unusable provenance.
@@ -302,10 +538,10 @@ fn gateway_get_action(client: RemoteCacheClient, principals: [GatewayPrincipal],
     if req.namespace_kind == NS_MAIN and entry.receipt_digest == "":
         val m = metrics_record_quarantine(metrics, "main mapping missing receipt: " + req.action_digest, now)
         return gateway_response_denied("mapping quarantined: no promotion receipt", quota, m)
-    # TTL: branch entries expire. The mapping body carries no timestamp, so the
-    # C3 GC lane (`gc_retention.branch_ttl_seconds`) is the single authority for
-    # removing them; the gateway does not second-guess it on the read path.
-    # The GC has no branch expiry step yet, so nothing is removed today.
+    # Branch TTL enforcement on read: expired branch mappings are treated as
+    # misses even before the periodic GC sweep removes them from disk.
+    if req.namespace_kind == NS_BRANCH and entry.expires_epoch > 0 and now >= entry.expires_epoch:
+        return gateway_response_miss(quota, metrics_record_read(metrics, req.namespace_kind, false))
     gateway_response_ok(entry, quota, metrics_record_read(metrics, req.namespace_kind, true))
 
 # ============================================================================
@@ -319,14 +555,17 @@ fn gateway_put_blob(client: RemoteCacheClient, principals: [GatewayPrincipal], q
     val auth = gateway_authenticate(principals, token_id, presented_secret)
     if not auth.ok:
         return gateway_response_denied(auth.reason, quota, metrics)
-    if sha256_text(content) != digest:
+    if not gateway_is_valid_sha256(digest):
+        val m = metrics_record_quarantine(metrics, "invalid blob digest " + digest, now)
+        return gateway_response_denied("invalid blob digest", quota, m)
+    if not gateway_digest_matches_ct(sha256_text(content), digest):
         val m = metrics_record_quarantine(metrics, "blob content does not match claimed digest " + digest, now)
         return gateway_response_denied("digest mismatch", quota, m)
     val decision = gateway_quota_admit(quota, "cas", content.byte_len(), now)
     if not decision.accepted:
         return GatewayResponse(ok: false, status: "quota", reason: decision.reason, entry: _remote_action_entry_missing(), quota: decision.quota, metrics: metrics)
     val served = RemoteCacheClient(backend: client.backend, root: client.root, policy: auth.policy)
-    val res = _remote_put_blob(served, digest, content)
+    val res = gateway_store_put_blob(served, digest, content)
     if not res.ok:
         # BEST-EFFORT: a failed upload is reported, never fatal to a build.
         return GatewayResponse(ok: false, status: "error", reason: res.reason, entry: _remote_action_entry_missing(), quota: decision.quota, metrics: metrics)
@@ -343,10 +582,16 @@ fn gateway_put_action(client: RemoteCacheClient, principals: [GatewayPrincipal],
         return gateway_response_denied(auth.reason, quota, metrics_record_write_reject(metrics, req.namespace_kind))
     if not gateway_kind_is_servable(req.namespace_kind):
         return gateway_response_denied("namespace kind " + req.namespace_kind + " is not served remotely", quota, metrics_record_write_reject(metrics, req.namespace_kind))
-    # Check 1 of 2, here. Check 2 of 2 is inside remote_put_action.
-    if not _namespace_policy_may_write(auth.policy, req.namespace_kind):
+    # Check 1 of 2, here. Check 2 of 2 is inside gateway_store_put_action.
+    if not namespace_policy_may_write(auth.policy, req.namespace_kind):
         return gateway_response_denied(
             "role " + auth.policy.role + " may not write the " + req.namespace_kind + " namespace",
+            quota,
+            metrics_record_write_reject(metrics, req.namespace_kind)
+        )
+    if req.namespace_kind == NS_MAIN and req.receipt_digest == "":
+        return gateway_response_denied(
+            "main mapping requires promotion receipt",
             quota,
             metrics_record_write_reject(metrics, req.namespace_kind)
         )
@@ -359,9 +604,11 @@ fn gateway_put_action(client: RemoteCacheClient, principals: [GatewayPrincipal],
         found: true,
         action_digest: req.action_digest,
         result_manifest_digest: req.result_manifest_digest,
-        receipt_digest: req.receipt_digest
+        receipt_digest: req.receipt_digest,
+        created_epoch: now,
+        expires_epoch: gateway_quota_expiry_for(quota, req.namespace_kind, now)
     )
-    val res = _remote_put_action(served, ns, entry)
+    val res = gateway_store_put_action(served, ns, entry)
     if not res.ok:
         return GatewayResponse(ok: false, status: "error", reason: res.reason, entry: _remote_action_entry_missing(), quota: decision.quota, metrics: metrics_record_write_reject(metrics, req.namespace_kind))
     val q = gateway_quota_record(decision.quota, req.namespace_kind, req.payload_bytes, now)
@@ -372,18 +619,21 @@ fn gateway_put_action(client: RemoteCacheClient, principals: [GatewayPrincipal],
 # ============================================================================
 
 # Mode A publishes mappings the trusted-main job built itself, so this endpoint
-# exists to run C2's gate server-side for the ONE case that reaches it: a
-# main-CI job publishing what it just rebuilt. It never relabels a branch result
-# without the full attestation — that is Mode B and is out of scope here.
+# runs C2's real `promotion_gate_admit` server-side: clean tree, exact commit,
+# fresh fetch, reachability, trusted builder, approved workflow, merge strategy,
+# signed receipt verification, receipt-vs-facts agreement, and attestation flags.
 fn gateway_promote(client: RemoteCacheClient, principals: [GatewayPrincipal], quota: GatewayQuota, metrics: GatewayMetrics, token_id: text, presented_secret: text, source: CacheNamespace, facts: GitProvenanceFacts, receipt: PromotionReceipt, builders: [TrustedBuilder], attestation: PromotionAttestation, now: i64) -> GatewayResponse:
     val auth = gateway_authenticate(principals, token_id, presented_secret)
     if not auth.ok:
         return gateway_response_denied(auth.reason, quota, metrics_record_promotion(metrics, false, auth.reason))
-    if not _namespace_policy_can_ever_write_main(auth.policy):
+    if not namespace_policy_can_ever_write_main(auth.policy):
         val why = "role " + auth.policy.role + " can never hold main"
         return gateway_response_denied(why, quota, metrics_record_promotion(metrics, false, why))
+    if receipt.signature.trim() == "":
+        val why = "unsigned promotion receipt rejected"
+        return gateway_response_denied(why, quota, metrics_record_promotion(metrics, false, why))
     val target = gateway_resolve_namespace(auth, NS_MAIN)
-    val admission = _promotion_gate_admit(auth.policy, target, facts, receipt, builders, attestation)
+    val admission = promotion_gate_admit(auth.policy, target, facts, receipt, builders, attestation)
     if not admission.admitted:
         return gateway_response_denied(admission.reason, quota, metrics_record_promotion(metrics, false, admission.reason))
     val req = GatewayWriteRequest(
@@ -399,3 +649,20 @@ fn gateway_promote(client: RemoteCacheClient, principals: [GatewayPrincipal], qu
     if not out.ok:
         return GatewayResponse(ok: false, status: out.status, reason: out.reason, entry: out.entry, quota: out.quota, metrics: metrics_record_promotion(out.metrics, false, out.reason))
     GatewayResponse(ok: true, status: "ok", reason: "", entry: out.entry, quota: out.quota, metrics: metrics_record_promotion(out.metrics, true, ""))
+
+export CacheNamespace, NamespacePolicy
+export NS_MAIN, NS_BRANCH, NS_WORKSPACE, NS_MACHINE
+export TRUST_WORKSPACE_LOCAL, TRUST_MACHINE_LOCAL
+export TRUST_TRUSTED_BRANCH_CI, TRUST_TRUSTED_MAIN_CI, TRUST_RELEASE_PINNED
+export ROLE_DIRTY_DEVELOPER, ROLE_CLEAN_DEVELOPER, ROLE_UNTRUSTED_PR
+export ROLE_TRUSTED_BRANCH_CI, ROLE_TRUSTED_MAIN_CI, ROLE_RELEASE_CI
+export RemoteActionEntry, RemoteCacheClient
+export BranchMappingRecord, BranchPruneResult
+export GatewayPrincipal, GatewayWriteRequest, GatewayReadRequest, GatewayAuth, GatewayResponse
+export gateway_is_valid_sha256, gateway_digest_matches_ct
+export gateway_remote_client_local, gateway_store_get_action, gateway_store_put_blob, gateway_store_put_action
+export gateway_prune_branch_records, gateway_prune_expired_branches
+export gateway_principal_developer, gateway_principal_release_ci, gateway_principal_lookup
+export gateway_auth_deny, gateway_authenticate
+export gateway_trust_for, gateway_resolve_namespace, gateway_kind_is_servable
+export gateway_get_action, gateway_put_blob, gateway_put_action, gateway_promote

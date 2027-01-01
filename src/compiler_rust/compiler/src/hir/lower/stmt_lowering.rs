@@ -2379,6 +2379,10 @@ impl Lowerer {
         // match/if arm cannot shadow an outer function or import in later
         // code.
         let saved_local_map = ctx.local_map.clone();
+        let saved_local_fn_imports = self.local_fn_import_bindings.clone();
+        let saved_local_fn_globs = self.local_fn_glob_sources.clone();
+        let saved_local_fn_namespaces = self.local_fn_module_namespaces.clone();
+        let saved_local_fn_global_scope = self.local_fn_saved_global_scope.take();
         // Enter block scope for lifetime tracking
         let span = block.statements.first().and_then(|n| match n {
             Node::Let(l) => Some(l.span),
@@ -2388,16 +2392,17 @@ impl Lowerer {
         });
         self.lifetime_context.enter_scope(ScopeKind::Block, span);
 
+        let guarded_depth = ctx.presence_guarded.len();
+        let guarded_places_depth = ctx.presence_guarded_places.len();
+        let block_is_tail = ctx.in_tail_block;
+        let block_res = (|| -> LowerResult<Vec<HirStmt>> {
         let mut stmts = Vec::new();
         // `(position, view slot)` of each narrowing done after an absence
         // guard: its view `let` goes there once the tail is known to use it.
         let mut views = Vec::new();
-        let guarded_depth = ctx.presence_guarded.len();
-        let guarded_places_depth = ctx.presence_guarded_places.len();
         // Owner of the next statement, named by a statement-owner marker
         // (only present in a JIT-synthesized entry `main`, before an imported
         // module's top-level statement). jit_imported_toplevel_statement_reads_entry_import_binding_2026-12-16.
-        let block_is_tail = ctx.in_tail_block;
         let mut statement_owner: Option<String> = None;
         for (index, node) in block.statements.iter().enumerate() {
             if let Some(owner) = crate::interpreter::flatten_statement_owner_marker(node) {
@@ -2543,14 +2548,21 @@ impl Lowerer {
                 stmts.insert(position, stmt);
             }
         }
+        Ok(stmts)
+        })();
 
         ctx.presence_guarded.truncate(guarded_depth);
         ctx.presence_guarded_places.truncate(guarded_places_depth);
         // Exit block scope
         self.lifetime_context.exit_scope();
         ctx.local_map = saved_local_map;
+        self.restore_local_fn_global_scope(block_res.is_ok());
+        self.local_fn_saved_global_scope = saved_local_fn_global_scope;
+        self.local_fn_import_bindings = saved_local_fn_imports;
+        self.local_fn_glob_sources = saved_local_fn_globs;
+        self.local_fn_module_namespaces = saved_local_fn_namespaces;
 
-        Ok(stmts)
+        block_res
     }
 
     /// Lower `node` as code of module `owner`: names and type names resolve
@@ -3648,7 +3660,9 @@ impl Lowerer {
                 }
                 if let ast::ast::Expr::Identifier(name) = assign_target {
                     self.check_implicit_self_field_assignment(name, ctx)?;
+                    self.check_ambiguous_private_global(name, ctx)?;
                     self.check_unlisted_selective_global(name, ctx)?;
+                    self.ensure_local_use_unflattened_global_materialized(name);
 
                     // Implicit local declaration: a PLAIN `n = 5` whose target is a
                     // bare identifier bound to nothing — not a local, not a module
@@ -5042,6 +5056,7 @@ impl Lowerer {
             // imports still need to materialize their symbols before subsequent
             // statements are lowered, then emit no runtime statement.
             Node::UseStmt(use_stmt) => {
+                self.snapshot_local_fn_global_scope();
                 self.load_imported_types_checked(&use_stmt.path, &use_stmt.target)?;
                 self.record_local_fn_use_bindings(&use_stmt.path, &use_stmt.target);
                 Ok(vec![])
@@ -5675,14 +5690,42 @@ impl Lowerer {
                 )
             });
             if destructures {
-                let binding_type_map: std::collections::HashMap<String, TypeId> = bindings.iter().cloned().collect();
-                let subject_ref = HirExpr {
-                    kind: HirExprKind::Local(subject_idx),
-                    ty: subject_ty,
-                };
-                let mut or_binding_stmts = Vec::new();
-                self.bind_subpattern(&subject_ref, arm_pattern, &binding_type_map, ctx, &mut or_binding_stmts);
-                return or_binding_stmts;
+                let mut arms: Vec<(Option<HirExpr>, Vec<HirStmt>)> = Vec::new();
+                for alt in alternatives {
+                    let cond = match self.lower_pattern_condition_stmt(subject_idx, subject_ty, alt, ctx) {
+                        Ok(HirExpr {
+                            kind: HirExprKind::Bool(true),
+                            ..
+                        }) => None,
+                        Ok(c) => Some(c),
+                        Err(_) => Some(HirExpr {
+                            kind: HirExprKind::Bool(false),
+                            ty: TypeId::BOOL,
+                        }),
+                    };
+                    let alt_out = self.build_pattern_binding_stmts(alt, subject_idx, subject_ty, bindings, ctx);
+                    let irrefutable = cond.is_none();
+                    arms.push((cond, alt_out));
+                    if irrefutable {
+                        break;
+                    }
+                }
+                if arms.iter().all(|(_, stmts)| stmts.is_empty()) {
+                    return Vec::new();
+                }
+                let mut chain: Option<Vec<HirStmt>> = None;
+                for (cond, alt_out) in arms.into_iter().rev() {
+                    chain = Some(match cond {
+                        None => alt_out,
+                        Some(condition) => vec![HirStmt::If {
+                            condition,
+                            then_block: alt_out,
+                            else_block: chain,
+                            span: None,
+                        }],
+                    });
+                }
+                return chain.unwrap_or_default();
             }
         }
         let binding_pattern: &Pattern = match arm_pattern {
@@ -5875,6 +5918,36 @@ impl Lowerer {
                 return binding_stmts;
             }
 
+            let subject_is_optional = self.slot_is_builtin_option(subject_ty);
+            let peel_optional_subject = (subject_is_optional || subject_ty == TypeId::ANY)
+                && enum_variant != "Some"
+                && enum_variant != "None"
+                && enum_name != "Option";
+            let peeled_subject_ty = if subject_is_optional {
+                self.optional_enum_payload_inner(subject_ty)
+                    .or_else(|| self.module.types.optional_inner(subject_ty))
+                    .unwrap_or(TypeId::ANY)
+            } else {
+                subject_ty
+            };
+            let peeled_subject_ref = if peel_optional_subject {
+                HirExpr {
+                    kind: HirExprKind::BuiltinCall {
+                        name: "rt_unwrap_or_self".to_string(),
+                        args: vec![HirExpr {
+                            kind: HirExprKind::Local(subject_idx),
+                            ty: subject_ty,
+                        }],
+                    },
+                    ty: peeled_subject_ty,
+                }
+            } else {
+                HirExpr {
+                    kind: HirExprKind::Local(subject_idx),
+                    ty: subject_ty,
+                }
+            };
+
             for (i, p) in payload_patterns.iter().enumerate() {
                 if let Pattern::Identifier(name) | Pattern::MutIdentifier(name) = p {
                     if let Some(local_idx) = ctx.local_map.get(name) {
@@ -5996,8 +6069,6 @@ impl Lowerer {
                             // arm test checks it), so it binds its own payload.
                             // parse_family_strips_option_jit_native_2026-08-02,
                             // seed_jit_any_match_bare_some_arm_takes_user_enum_unit_variant_2026-11-27
-                            let subject_is_optional = self.optional_enum_payload_inner(subject_ty).is_some()
-                                || self.module.types.optional_inner(subject_ty).is_some();
                             let erased_option_some = subject_ty == TypeId::ANY
                                 && enum_variant == "Some"
                                 && payload_patterns.len() == 1
@@ -6073,35 +6144,22 @@ impl Lowerer {
                                     },
                                     ty: payload_expr_ty,
                                 }
-                            } else if subject_is_optional && enum_variant != "Some" && enum_variant != "None" {
-                                // User-enum variant pattern over an optional
-                                // subject (`match <Evt?>: case Evt.Click(x)`).
-                                // The arm test already looks through the Some
-                                // box, but the payload read did not: for a
-                                // boxed `Some(Evt.Click(5))`, `rt_enum_payload`
-                                // returned the inner Evt and bound its pointer
-                                // as `x`. Peel exactly one Option layer first
-                                // (`rt_unwrap_or_self` leaves the raw form and
-                                // user enums untouched). The peeled value is
-                                // typed as the optional's payload so no
-                                // scalar unbox fires on the enum pointer.
-                                let inner_ty = self
-                                    .optional_enum_payload_inner(subject_ty)
-                                    .or_else(|| self.module.types.optional_inner(subject_ty))
-                                    .unwrap_or(TypeId::ANY);
+                            } else if peel_optional_subject {
+                                // User-enum or Result variant pattern over an
+                                // optional (or erased ANY) subject
+                                // (`match <Evt?>: case Evt.Click(x)`,
+                                // `match <Result?>: case Ok(v)`).
+                                // The arm test looks through one Option box via
+                                // `rt_unwrap_or_self`, so peel one Option layer
+                                // here too before `rt_enum_payload` (`rt_unwrap_or_self`
+                                // leaves raw forms, Result, and user enums
+                                // untouched). The peeled value is typed as the
+                                // optional's inner payload so no scalar unbox
+                                // fires on the enum pointer.
                                 HirExpr {
                                     kind: HirExprKind::BuiltinCall {
                                         name: "rt_enum_payload".to_string(),
-                                        args: vec![HirExpr {
-                                            kind: HirExprKind::BuiltinCall {
-                                                name: "rt_unwrap_or_self".to_string(),
-                                                args: vec![HirExpr {
-                                                    kind: HirExprKind::Local(subject_idx),
-                                                    ty: subject_ty,
-                                                }],
-                                            },
-                                            ty: inner_ty,
-                                        }],
+                                        args: vec![peeled_subject_ref.clone()],
                                     },
                                     ty: payload_expr_ty,
                                 }
@@ -6191,10 +6249,7 @@ impl Lowerer {
                         let nested_legacy_expr = HirExpr {
                             kind: HirExprKind::BuiltinCall {
                                 name: "rt_enum_payload".to_string(),
-                                args: vec![HirExpr {
-                                    kind: HirExprKind::Local(subject_idx),
-                                    ty: subject_ty,
-                                }],
+                                args: vec![peeled_subject_ref.clone()],
                             },
                             ty: nested_payload_ty,
                         };
@@ -6298,12 +6353,8 @@ impl Lowerer {
                         // `payload_slot_expr` (single-field variants carry the
                         // value directly, multi-field wrap in an array) so the
                         // `Some` raw-vs-boxed guard applies here too.
-                        let outer_subject_ref = HirExpr {
-                            kind: HirExprKind::Local(subject_idx),
-                            ty: subject_ty,
-                        };
                         let mut slot_expr =
-                            Self::payload_slot_expr(enum_variant, &outer_subject_ref, i, payload_patterns.len());
+                            Self::payload_slot_expr(enum_variant, &peeled_subject_ref, i, payload_patterns.len());
                         if nested_slot_ty != TypeId::ANY {
                             slot_expr.ty = nested_slot_ty;
                         }
@@ -6339,12 +6390,16 @@ impl Lowerer {
                     // the condition side (`nested_payload_condition`) walks, so
                     // the arm cannot be selected on one slot and bound from
                     // another.
-                    let subject_ref = HirExpr {
-                        kind: HirExprKind::Local(subject_idx),
-                        ty: subject_ty,
-                    };
-                    let slot_expr = Self::payload_slot_expr(enum_variant, &subject_ref, i, payload_patterns.len());
-                    let slot_expr = self.or_pattern_payload_slot(slot_expr, enum_name, enum_variant, subject_ty, i, p);
+                    let slot_expr =
+                        Self::payload_slot_expr(enum_variant, &peeled_subject_ref, i, payload_patterns.len());
+                    let slot_expr = self.or_pattern_payload_slot(
+                        slot_expr,
+                        enum_name,
+                        enum_variant,
+                        peeled_subject_ref.ty,
+                        i,
+                        p,
+                    );
                     self.bind_subpattern(&slot_expr, p, &binding_type_map, ctx, &mut binding_stmts);
                 }
             }
@@ -7492,62 +7547,16 @@ impl Lowerer {
                     return Ok(self.class_pattern_condition(&subject_ref, &variant, payload, ctx));
                 }
 
-                // Validate the stable enum identity and the OWNING enum's
-                // declared variant index (#6953).
-                let expected_disc: i64 =
-                    self.owner_variant_discriminant(subject_ty, Some(pattern_enum.as_str()), variant, "hir match statement arm");
-
-                let expected_val = HirExpr {
-                    kind: HirExprKind::Integer(expected_disc),
-                    ty: TypeId::I64,
-                };
-
-                let tag_test = HirExpr {
-                    kind: HirExprKind::BuiltinCall {
-                        name: "rt_enum_check_variant".to_string(),
-                        args: vec![
-                            subject_ref.clone(),
-                            HirExpr {
-                                kind: HirExprKind::Integer(self.enum_runtime_id_for_type(subject_ty)),
-                                ty: TypeId::I64,
-                            },
-                            expected_val,
-                        ],
-                    },
-                    ty: TypeId::BOOL,
-                };
-
-                // Match arms route through THIS statement-form lowering, so the
-                // nested payload sub-pattern test has to be applied here as well
-                // as in the expression-form twin — testing only the outer tag
-                // left a nested variant sub-pattern irrefutable.
-                let nested = match pattern {
-                    Pattern::Enum {
-                        payload: Some(payload_patterns),
-                        name: outer_enum,
-                        ..
-                    } => self.nested_payload_condition(
-                        outer_enum,
-                        variant,
-                        subject_ty,
-                        &subject_ref,
-                        payload_patterns,
-                        ctx,
-                    ),
-                    _ => None,
-                };
-
-                Ok(match nested {
-                    None => tag_test,
-                    Some(nested_test) => HirExpr {
-                        kind: HirExprKind::Binary {
-                            op: BinOp::And,
-                            left: Box::new(tag_test),
-                            right: Box::new(nested_test),
-                        },
-                        ty: TypeId::BOOL,
-                    },
-                })
+                Ok(self.lower_enum_variant_pattern_condition(
+                    pattern,
+                    pattern_enum.as_str(),
+                    variant,
+                    subject_ty,
+                    &subject_ref,
+                    subject_enum_owns_variant,
+                    "hir match statement arm",
+                    ctx,
+                ))
             }
             // Fallback: treat unsupported patterns as a tautology so lowering can proceed.
             // This keeps the pipeline moving for complex patterns not yet handled here.

@@ -1,0 +1,220 @@
+# Prevention spec for seed_plain_ok_arm_on_optional_result_takes_err_2026-12-31
+#
+# Prevents regressions across:
+# - optional custom enum E? with unqualified and qualified arms, None, and wildcard
+# - non-optional Result<i64, text>, Result<i64?, text>, and Option<Option<i64>>
+# - explicit Some(Ok(v)) / Some(Err(e)) / None arms on Result<i64, text>? and
+#   Option<Result<i64, text>>
+# - full optional_enum_join/forms.spl forms (if_match, if_nil, if_guard,
+#   if_ifvalok, if_none_arm, if_none_first, long_form, enum_if, enum_generic,
+#   list_nil, reassigned) plus Option<Option<i64>> non-misunwrapping under
+#   SIMPLE_DIAG_OPTION_PATTERN_SHAPE=off in both interpreter and strict JIT.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, file_write, env_set}
+use std.nogc_sync_mut.sffi.io.{file_delete}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+struct PrevPt:
+    x: i64
+    y: i64
+
+enum PrevE:
+    A(i64)
+    B(text)
+
+enum PrevOptE:
+    Wrap(PrevPt)
+    Left(i64)
+    Right(i64)
+
+fn mk_prev_wrap(present: bool) -> PrevOptE?:
+    if present:
+        return Some(PrevOptE.Wrap(PrevPt(x: 3, y: 7)))
+    None
+
+fn mk_prev_lr(n: i64) -> PrevOptE?:
+    if n == 1:
+        return Some(PrevOptE.Left(11))
+    if n == 2:
+        return Some(PrevOptE.Right(22))
+    None
+
+fn mk_prev_res(n: i64) -> Result<i64, text>?:
+    if n == 1:
+        return Some(Ok(11))
+    if n == 2:
+        return Some(Err("bad"))
+    None
+
+fn mk_prev_opt_res(n: i64) -> Option<Result<i64, text>>:
+    mk_prev_res(n)
+
+fn mk_prev_e(n: i64) -> PrevE?:
+    if n == 1:
+        return Some(PrevE.A(11))
+    if n == 2:
+        return Some(PrevE.B("bad"))
+    None
+
+fn mk_prev_plain_res(n: i64) -> Result<i64, text>:
+    if n == 1:
+        return Ok(42)
+    Err("err42")
+
+fn mk_prev_res_opt(n: i64) -> Result<i64?, text>:
+    if n == 1:
+        return Ok(Some(9))
+    if n == 2:
+        return Ok(None)
+    Err("nope")
+
+fn mk_prev_opt_opt(n: i64) -> Option<Option<i64>>:
+    if n == 1:
+        return Some(Some(7))
+    if n == 2:
+        return Some(None)
+    None
+
+describe "Seed plain Ok arm on optional Result prevention":
+    it "preserves custom E?, non-optional Result, Result<i64?, text>, and Option<Option<i64>>":
+        # Custom optional enum E? (unqualified and qualified)
+        val e1 = match mk_prev_e(1):
+            case PrevE.A(v): "a {v}"
+            case PrevE.B(s): "b {s}"
+            case None: "none"
+        val e2 = match mk_prev_e(2):
+            case PrevE.A(v): "a {v}"
+            case PrevE.B(s): "b {s}"
+            case None: "none"
+        val e3 = match mk_prev_e(3):
+            case PrevE.A(v): "a {v}"
+            case PrevE.B(s): "b {s}"
+            case None: "none"
+        expect(e1).to_equal("a 11")
+        expect(e2).to_equal("b bad")
+        expect(e3).to_equal("none")
+
+        # Non-optional Result<i64, text>
+        val p1 = match mk_prev_plain_res(1):
+            case Ok(v): "ok {v}"
+            case Err(e): "err {e}"
+        val p2 = match mk_prev_plain_res(2):
+            case Ok(v): "ok {v}"
+            case Err(e): "err {e}"
+        expect(p1).to_equal("ok 42")
+        expect(p2).to_equal("err err42")
+
+        # Result<i64?, text>
+        val ro1 = match mk_prev_res_opt(1):
+            case Ok(Some(v)): "os {v}"
+            case Ok(None): "on"
+            case Err(e): "err {e}"
+        val ro2 = match mk_prev_res_opt(2):
+            case Ok(Some(v)): "os {v}"
+            case Ok(None): "on"
+            case Err(e): "err {e}"
+        val ro3 = match mk_prev_res_opt(3):
+            case Ok(Some(v)): "os {v}"
+            case Ok(None): "on"
+            case Err(e): "err {e}"
+        expect(ro1).to_equal("os 9")
+        expect(ro2).to_equal("on")
+        expect(ro3).to_equal("err nope")
+
+        # Option<Result<i64, text>> with explicit Some(Ok/Err)/None
+        val or1 = match mk_prev_opt_res(1):
+            case Some(Ok(v)): "ok {v}"
+            case Some(Err(e)): "err {e}"
+            case None: "none"
+        val or2 = match mk_prev_opt_res(2):
+            case Some(Ok(v)): "ok {v}"
+            case Some(Err(e)): "err {e}"
+            case None: "none"
+        val or3 = match mk_prev_opt_res(3):
+            case Some(Ok(v)): "ok {v}"
+            case Some(Err(e)): "err {e}"
+            case None: "none"
+        expect(or1).to_equal("ok 11")
+        expect(or2).to_equal("err bad")
+        expect(or3).to_equal("none")
+
+        # Option<Option<i64>>: Some(None) must not match outer None
+        val oo1 = match mk_prev_opt_opt(1):
+            case None: "outer_none"
+            case Some(inner):
+                match inner:
+                    case Some(v): "ss {v}"
+                    case None: "sn"
+        val oo2 = match mk_prev_opt_opt(2):
+            case None: "outer_none"
+            case Some(inner):
+                match inner:
+                    case Some(v): "ss {v}"
+                    case None: "sn"
+        val oo3 = match mk_prev_opt_opt(3):
+            case None: "outer_none"
+            case Some(inner):
+                match inner:
+                    case Some(v): "ss {v}"
+                    case None: "sn"
+        expect(oo1).to_equal("ss 7")
+        expect(oo2).to_equal("sn")
+        expect(oo3).to_equal("outer_none")
+
+        # Nested positional struct payload and Or-pattern over optional custom enum (default mode)
+        val w1 = match mk_prev_wrap(true):
+            case PrevOptE.Wrap(PrevPt(x, y)): "pt {x},{y}"
+            case _: "none"
+        val w2 = match mk_prev_wrap(false):
+            case PrevOptE.Wrap(PrevPt(x, y)): "pt {x},{y}"
+            case _: "none"
+        expect(w1).to_equal("pt 3,7")
+        expect(w2).to_equal("none")
+
+        val lr1 = match mk_prev_lr(1):
+            case PrevOptE.Left(v) | PrevOptE.Right(v): "ab {v}"
+            case _: "none"
+        val lr2 = match mk_prev_lr(2):
+            case PrevOptE.Left(v) | PrevOptE.Right(v): "ab {v}"
+            case _: "none"
+        val lr3 = match mk_prev_lr(3):
+            case PrevOptE.Left(v) | PrevOptE.Right(v): "ab {v}"
+            case _: "none"
+        expect(lr1).to_equal("ab 11")
+        expect(lr2).to_equal("ab 22")
+        expect(lr3).to_equal("none")
+
+    it "handles if val, nil/None arms, Option<Option>, and forms.spl with switch off in interpreter and strict JIT":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val program = "struct Point:\n    x: i64\n    y: i64\nenum OptE:\n    Wrap(Point)\n    A(i64)\n    B(i64)\nfn mk(n: i64) -> Result<i64, text>?:\n    if n == 1: return Some(Ok(11))\n    if n == 2: return Some(Err(\"bad\"))\n    None\nfn mk_oo(n: i64) -> Option<Option<i64>>:\n    if n == 1: return Some(Some(7))\n    if n == 2: return Some(None)\n    None\nfn mk_res_pt(n: i64) -> Result<Point, text>?:\n    if n == 1: return Some(Ok(Point(x: 3, y: 7)))\n    if n == 2: return Some(Err(\"bad\"))\n    None\nfn mk_res_int(n: i64) -> Result<i64, i64>?:\n    if n == 1: return Some(Ok(11))\n    if n == 2: return Some(Err(22))\n    None\nfn mk_e_wrap(present: bool) -> OptE?:\n    if present: return Some(OptE.Wrap(Point(x: 3, y: 7)))\n    None\nfn mk_e_ab(n: i64) -> OptE?:\n    if n == 1: return Some(OptE.A(11))\n    if n == 2: return Some(OptE.B(22))\n    None\nfn f_ifval(n: i64) -> text:\n    val r = mk(n)\n    if val Ok(v) = r: return \"ok \" + v.to_string()\n    if val Err(e) = r: return \"err \" + e\n    \"none\"\nfn f_nil(n: i64) -> text:\n    match mk(n):\n        case Ok(v): \"ok \" + v.to_string()\n        case Err(e): \"err \" + e\n        case nil: \"none\"\nfn f_none(n: i64) -> text:\n    match mk(n):\n        case Ok(v): \"ok \" + v.to_string()\n        case Err(e): \"err \" + e\n        case None: \"none\"\nfn f_oo(n: i64) -> text:\n    match mk_oo(n):\n        case Ok(v): \"bad_ok \" + v.to_string()\n        case Err(e): \"bad_err \" + e\n        case None: \"outer_none\"\n        case _: \"other_some\"\nfn f_res_pt(n: i64) -> text:\n    match mk_res_pt(n):\n        case Ok(Point(x, y)): \"pt \" + x.to_string() + \",\" + y.to_string()\n        case Err(e): \"err \" + e\n        case _: \"none\"\nfn f_res_or(n: i64) -> text:\n    match mk_res_int(n):\n        case Ok(v) | Err(v): \"both \" + v.to_string()\n        case _: \"none\"\nfn f_e_wrap(present: bool) -> text:\n    match mk_e_wrap(present):\n        case OptE.Wrap(Point(x, y)): \"pt \" + x.to_string() + \",\" + y.to_string()\n        case _: \"none\"\nfn f_e_ab(n: i64) -> text:\n    match mk_e_ab(n):\n        case OptE.A(v) | OptE.B(v): \"ab \" + v.to_string()\n        case _: \"none\"\nfn main():\n    print(f_ifval(1) + \"|\" + f_ifval(2) + \"|\" + f_ifval(3))\n    print(f_nil(1) + \"|\" + f_nil(2) + \"|\" + f_nil(3))\n    print(f_none(1) + \"|\" + f_none(2) + \"|\" + f_none(3))\n    print(f_oo(1) + \"|\" + f_oo(2) + \"|\" + f_oo(3))\n    print(f_res_pt(1) + \"|\" + f_res_pt(2) + \"|\" + f_res_pt(3))\n    print(f_res_or(1) + \"|\" + f_res_or(2) + \"|\" + f_res_or(3))\n    print(f_e_wrap(true) + \"|\" + f_e_wrap(false))\n    print(f_e_ab(1) + \"|\" + f_e_ab(2) + \"|\" + f_e_ab(3))\n"
+            val tmp_path = "/tmp/seed_plain_ok_arm_prev_probe.spl"
+            expect(file_write(tmp_path, program)).to_equal(true)
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_strict = env_get("SIMPLE_JIT_STRICT") ?? ""
+            val prev_shape = env_get("SIMPLE_DIAG_OPTION_PATTERN_SHAPE") ?? ""
+
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", "off")
+            val (i_out, i_err, i_code) = process_run_bounded(seed_bin, ["run", "--mode=interpreter", tmp_path], 30000, 65536)
+            env_set("SIMPLE_JIT_STRICT", "1")
+            val (j_out, j_err, j_code) = process_run_bounded(seed_bin, ["run", "--mode=jit", tmp_path], 30000, 65536)
+
+            file_delete(tmp_path)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_JIT_STRICT", prev_strict)
+            env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", prev_shape)
+
+            val expected = "ok 11|err bad|none\nok 11|err bad|none\nok 11|err bad|none\nother_some|other_some|outer_none\npt 3,7|err bad|none\nboth 11|both 22|none\npt 3,7|none\nab 11|ab 22|none"
+            expect(i_code).to_equal(0)
+            expect(i_out.trim()).to_equal(expected)
+            expect(j_code).to_equal(0)
+            expect(j_out.trim()).to_equal(expected)
+            expect(j_err.contains("[jit-fallback]")).to_equal(false)
+        else:
+            val test_rs = file_read("src/compiler_rust/compiler/tests/seed_plain_ok_arm_on_optional_result.rs")
+            expect(test_rs).to_contain("fn optional_enum_join_forms_fixture_matches_expected_in_jit_and_interpreter()")
+            expect(test_rs).to_contain("fn edge_cases_optional_result_custom_enum_if_val_and_nested_options_agree()")

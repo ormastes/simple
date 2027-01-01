@@ -1542,6 +1542,7 @@ impl<'a> MirLowerer<'a> {
             if self.receiver_is_array(receiver, receiver_local_ty) {
                 let array = self.lower_expr(receiver)?;
                 let idx_reg = self.lower_expr(index)?;
+                let idx_reg = self.stamp_unsigned_index(index.ty, idx_reg)?;
                 let item_lowered = self.lower_expr(item)?;
                 let receiver_elem_ty = [Some(receiver.ty), receiver_local_ty]
                     .into_iter()

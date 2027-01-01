@@ -1,0 +1,207 @@
+#!/bin/sh
+# Self-test for scripts/ci/windows-msvc-worker.shs and local producer-controller decoupling.
+# Uses scripts/lib/host.shs exclusively (zero raw host constructs).
+set -eu
+
+_st_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+_st_repo=$(CDPATH= cd -- "${_st_dir}/../../.." && pwd -P)
+. "${_st_repo}/scripts/lib/host.shs"
+
+_st_worker="${_st_repo}/scripts/ci/windows-msvc-worker.shs"
+_st_llvm="${LLVM_ROOT:-${SIMPLE_LLVM_WIN_ROOT_23:-/c/dev/tool/clang+llvm-23.1.1-x86_64-pc-windows-msvc}}"
+_st_tmp=$(mktemp -d "${TMPDIR:-/tmp}/win-msvc-worker-selftest.XXXXXX")
+cleanup() {
+  rm -rf "$_st_tmp"
+}
+trap cleanup EXIT INT TERM
+
+fail() {
+  printf 'FAIL: %s\n' "$1" >&2
+  exit 1
+}
+
+assert_contains() {
+  _ac_file=$1
+  _ac_needle=$2
+  _ac_label=$3
+  grep -Fq "$_ac_needle" "$_ac_file" || fail "$_ac_label (missing '$_ac_needle' in $_ac_file)"
+}
+
+# 1. Valid live preflight + receipt + env-file
+_st_pf_work="${_st_tmp}/pf-work"
+_st_pf_receipt="${_st_tmp}/pf.sdn"
+_st_pf_env="${_st_tmp}/pf.env"
+sh "$_st_worker" preflight \
+  --llvm-root "$_st_llvm" \
+  --work-dir "$_st_pf_work" \
+  --receipt "$_st_pf_receipt" \
+  --env-file "$_st_pf_env" \
+  --host-id "selftest-win" \
+  --expected-llvm-version "23.1.1" || fail "valid live preflight failed"
+
+assert_contains "$_st_pf_receipt" 'schema: "simple-ci-windows-msvc-preflight-v1"' "preflight schema"
+assert_contains "$_st_pf_receipt" 'status: "pass"' "preflight status"
+assert_contains "$_st_pf_receipt" 'pe_machine: "0x8664"' "preflight pe_machine"
+assert_contains "$_st_pf_receipt" 'clean_env_smoke: "pass"' "preflight clean_env_smoke"
+if grep -Fq 'windows_sdk_version: "unknown"' "$_st_pf_receipt"; then
+  fail "preflight windows_sdk_version unexpectedly unknown"
+fi
+for _st_hkey in sha256_clang sha256_clang_cl sha256_llvm_ar sha256_lld_link sha256_llvm_c_dll; do
+  grep -Eq "^${_st_hkey}: \"[0-9a-f]{64}\"$" "$_st_pf_receipt" || fail "missing/invalid hash $_st_hkey"
+done
+for _st_ekey in SIMPLE_LLVM_WIN_ROOT_23 SIMPLE_LLVM_ROOT SIMPLE_LLVM_PATH LLVM_SYS_231_PREFIX CC CC_x86_64_pc_windows_msvc LD SIMPLE_WINDOWS_ABI SIMPLE_LINKER_FLAVOR MSYS2_ENV_CONV_EXCL INCLUDE LIB; do
+  grep -Eq "^${_st_ekey}=.+" "$_st_pf_env" || fail "missing/empty env key $_st_ekey"
+done
+
+# 2. Negative preflight cases
+if sh "$_st_worker" preflight --llvm-root "$_st_llvm" --target aarch64-apple-darwin --receipt "${_st_tmp}/bad-target.sdn" >/dev/null 2>&1; then
+  fail "wrong --target unexpectedly succeeded"
+fi
+[ ! -f "${_st_tmp}/bad-target.sdn" ] || fail "wrong --target wrote passing receipt"
+
+if sh "$_st_worker" preflight --llvm-root "${_st_tmp}/no-such-llvm" --receipt "${_st_tmp}/bad-llvm.sdn" >/dev/null 2>&1; then
+  fail "bogus --llvm-root unexpectedly succeeded"
+fi
+[ ! -f "${_st_tmp}/bad-llvm.sdn" ] || fail "bogus --llvm-root wrote passing receipt"
+
+if sh "$_st_worker" preflight --llvm-root "$_st_llvm" --expected-llvm-version 99.0.0 --receipt "${_st_tmp}/bad-ver.sdn" >/dev/null 2>&1; then
+  fail "wrong --expected-llvm-version unexpectedly succeeded"
+fi
+[ ! -f "${_st_tmp}/bad-ver.sdn" ] || fail "wrong --expected-llvm-version wrote passing receipt"
+
+# 3. Local producer-controller cargo without GITHUB_ENV / GITHUB_SHA and without host.shs in cwd
+_st_ctrl_ws="${_st_tmp}/ctrl-ws"
+mkdir -p "${_st_ctrl_ws}/scripts/bootstrap/lib"
+cp "${_st_repo}/scripts/bootstrap/lib/centralized-storage.shs" "${_st_ctrl_ws}/scripts/bootstrap/lib/"
+if [ -f "${_st_repo}/scripts/lib/storage-roots.shs" ]; then
+  mkdir -p "${_st_ctrl_ws}/scripts/lib"
+  cp "${_st_repo}/scripts/lib/storage-roots.shs" "${_st_ctrl_ws}/scripts/lib/"
+fi
+mkdir -p "${_st_ctrl_ws}/scripts/check"
+cp "${_st_repo}/scripts/check/retain-windows-msvc-bootstrap.py" "${_st_ctrl_ws}/scripts/check/"
+(
+  cd "$_st_ctrl_ws"
+  git init -q
+  git config --local user.email selftest@example.invalid
+  git config --local user.name selftest
+  git config --local commit.gpgsign false
+  printf 'fixture\n' > README.txt
+  git add README.txt
+  git commit -qm "fixture"
+  unset GITHUB_ENV GITHUB_SHA SIMPLE_WORKER_ENV_FILE SIMPLE_WORKER_SHA
+  sh "${_st_repo}/scripts/check/windows-msvc-producer-controller.shs" cargo
+) || fail "local producer-controller cargo failed without GITHUB_ENV/GITHUB_SHA or cwd host.shs"
+[ -s "${_st_ctrl_ws}/build/msvc-producer-controller/cargo.env" ] || fail "missing cargo.env"
+[ -s "${_st_ctrl_ws}/build/msvc-producer-controller/cargo-retention-roots.sdn" ] || fail "missing cargo-retention-roots.sdn"
+assert_contains "${_st_ctrl_ws}/build/msvc-producer-controller/cargo.env" "CARGO_TARGET_DIR=" "cargo.env CARGO_TARGET_DIR"
+
+# 4. run-task success
+_st_py=$(command -v python 2>/dev/null || command -v python3 2>/dev/null || :)
+[ -n "$_st_py" ] || fail "python not found"
+_st_py_os=$("$_st_py" -c "import os; print(os.name)" 2>/dev/null | tr -d '\r\n' || :)
+if [ "$_st_py_os" != "nt" ] && [ -x /c/dev/tool/Python312/python.exe ]; then
+  _st_py=/c/dev/tool/Python312/python.exe
+fi
+_st_py_win=$(host_path_native "$_st_py" w)
+
+_st_ok_dir="${_st_tmp}/task-ok"
+_st_ok_receipt="${_st_tmp}/task-ok.sdn"
+sh "$_st_worker" run-task \
+  --task selftest-ok \
+  --out-dir "$_st_ok_dir" \
+  --deadline-sec 15 \
+  --receipt "$_st_ok_receipt" \
+  --tag selftest \
+  -- "$_st_py_win" -c "print('hello-worker-ok')" || fail "run-task success returned non-zero"
+assert_contains "$_st_ok_receipt" 'schema: "simple-ci-windows-msvc-task-receipt-v1"' "run-task ok schema"
+assert_contains "$_st_ok_receipt" 'status: "pass"' "run-task ok status"
+assert_contains "$_st_ok_receipt" 'exit_code: 0' "run-task ok exit_code"
+assert_contains "$_st_ok_receipt" 'reason: "ok"' "run-task ok reason"
+assert_contains "${_st_ok_dir}/task.log" "hello-worker-ok" "run-task ok log"
+
+# 4b. run-task --clean-env success (verifies no duplicate case-folded env keys)
+_st_ce_dir="${_st_tmp}/task-clean-env"
+_st_ce_receipt="${_st_tmp}/task-clean-env.sdn"
+sh "$_st_worker" run-task \
+  --task selftest-clean-env \
+  --out-dir "$_st_ce_dir" \
+  --deadline-sec 15 \
+  --clean-env \
+  --receipt "$_st_ce_receipt" \
+  --tag selftest \
+  -- "$_st_py_win" -c "import os; print('clean-env-ok', sorted(os.environ.keys()))" || fail "run-task --clean-env returned non-zero"
+assert_contains "$_st_ce_receipt" 'status: "pass"' "run-task clean-env status"
+assert_contains "${_st_ce_dir}/task.log" "clean-env-ok" "run-task clean-env log"
+
+# 4c. run-task rejects pre-existing output collision & --deadline-sec 00
+if sh "$_st_worker" run-task --task selftest-collide --out-dir "$_st_ok_dir" --deadline-sec 5 -- "$_st_py_win" -c "print('x')" >/dev/null 2>&1; then
+  fail "run-task unexpectedly allowed colliding --out-dir"
+fi
+if sh "$_st_worker" run-task --task selftest-zero --out-dir "${_st_tmp}/task-zero" --deadline-sec 00 -- "$_st_py_win" -c "print('x')" >/dev/null 2>&1; then
+  fail "run-task unexpectedly accepted --deadline-sec 00"
+fi
+
+# 5. run-task deadline expiry kills parent + child and marks incomplete
+_st_to_dir="${_st_tmp}/task-timeout"
+_st_to_receipt="${_st_tmp}/task-timeout.sdn"
+_st_pid_file="${_st_tmp}/child.pid"
+_st_pid_file_win=$(host_path_native "$_st_pid_file" w)
+_st_helper_py="${_st_tmp}/spawn_sleep.py"
+cat > "$_st_helper_py" <<'PYEOF'
+import subprocess, sys, time
+pid_file = sys.argv[1]
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+with open(pid_file, "w", encoding="utf-8") as f:
+    f.write(str(child.pid))
+    f.flush()
+time.sleep(30)
+PYEOF
+_st_helper_py_win=$(host_path_native "$_st_helper_py" w)
+
+_st_to_rc=0
+sh "$_st_worker" run-task \
+  --task selftest-timeout \
+  --out-dir "$_st_to_dir" \
+  --deadline-sec 2 \
+  --receipt "$_st_to_receipt" \
+  --tag selftest \
+  -- "$_st_py_win" "$_st_helper_py_win" "$_st_pid_file_win" || _st_to_rc=$?
+
+[ "$_st_to_rc" -eq 124 ] || fail "deadline expiry exit expected 124, got $_st_to_rc"
+assert_contains "$_st_to_receipt" 'status: "incomplete"' "timeout status"
+assert_contains "$_st_to_receipt" 'exit_code: 124' "timeout exit_code"
+assert_contains "$_st_to_receipt" 'reason: "deadline_exceeded"' "timeout reason"
+[ -s "$_st_pid_file" ] || fail "child pid file was not written before timeout"
+_st_child_pid=$(tr -d ' \t\r\n' < "$_st_pid_file")
+case "$_st_child_pid" in ''|*[!0-9]*|0) fail "invalid child pid: $_st_child_pid" ;; esac
+
+# Confirm native Windows child PID is dead via Python OpenProcess/GetExitCodeProcess.
+"$_st_py" - "$_st_child_pid" <<'PYEOF' || fail "child PID $_st_child_pid is still alive after deadline expiry"
+import ctypes as ct
+import sys
+import time
+
+pid = int(sys.argv[1])
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+STILL_ACTIVE = 259
+k32 = ct.WinDLL("kernel32", use_last_error=True)
+k32.OpenProcess.restype = ct.c_void_p
+k32.OpenProcess.argtypes = [ct.c_uint32, ct.c_int, ct.c_uint32]
+k32.GetExitCodeProcess.restype = ct.c_int
+k32.GetExitCodeProcess.argtypes = [ct.c_void_p, ct.POINTER(ct.c_uint32)]
+k32.CloseHandle.argtypes = [ct.c_void_p]
+
+for _ in range(20):
+    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+    if not h:
+        sys.exit(0)
+    code = ct.c_uint32(0)
+    ok = k32.GetExitCodeProcess(h, ct.byref(code))
+    k32.CloseHandle(h)
+    if ok and code.value != STILL_ACTIVE:
+        sys.exit(0)
+    time.sleep(0.1)
+sys.exit(1)
+PYEOF
+
+printf 'PASS: windows-msvc-worker-selftest (preflight, negative preflight, local controller cargo, run-task ok, run-task 2s timeout + child dead)\n'

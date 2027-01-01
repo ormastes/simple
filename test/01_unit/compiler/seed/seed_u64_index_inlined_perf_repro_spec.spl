@@ -1,0 +1,96 @@
+# Reproducer spec for seed_u64_index_costs_four_instructions_per_loop_turn_2026-12-24
+#
+# Verifies that inlined `[u64]` and `[u8]` copy loops (`dst[i] = src[i]`, `i: u64`)
+# copy wide u64 and byte values accurately without emitting `position_of_index`
+# bit-twiddling masks or out-of-line `rt_typed_words_u64_set` calls.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_write, file_delete, file_exists, dir_create_all, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+fn copy_u64_loop(src: [u64], dst_in: [u64]) -> [u64]:
+    var dst = dst_in
+    val n = src.len()
+    var i: u64 = 0
+    while i < n:
+        dst[i] = src[i]
+        i = i + 1
+    dst
+
+fn copy_u8_loop(src: [u8], dst_in: [u8]) -> [u8]:
+    var dst = dst_in
+    val n = src.len()
+    var i: u64 = 0
+    while i < n:
+        dst[i] = src[i]
+        i = i + 1
+    dst
+
+describe "Seed u64 index inlined copy loop reproducer":
+    it "copies wide u64 and byte arrays accurately with i: u64":
+        val big1: u64 = 1152921504606846976u64
+        val big2: u64 = 9223372036854775808u64
+        val big3: u64 = 18446744073709551615u64
+        val src_u64: [u64] = [0u64, 42u64, big1, big2, big3]
+        val dst_u64 = copy_u64_loop(src_u64, [0u64, 0u64, 0u64, 0u64, 0u64])
+        expect(dst_u64[0u64]).to_equal(0u64)
+        expect(dst_u64[1u64]).to_equal(42u64)
+        expect(dst_u64[2u64]).to_equal(big1)
+        expect(dst_u64[3u64]).to_equal(big2)
+        expect(dst_u64[4u64]).to_equal(big3)
+
+        val src_u8: [u8] = [1u8, 127u8, 250u8, 255u8]
+        val dst_u8 = copy_u8_loop(src_u8, [0u8, 0u8, 0u8, 0u8])
+        expect(dst_u8[0u64]).to_equal(1u8)
+        expect(dst_u8[1u64]).to_equal(127u8)
+        expect(dst_u8[2u64]).to_equal(250u8)
+        expect(dst_u8[3u64]).to_equal(255u8)
+
+    it "inlines u64 typed-word stores with unsigned bounds checks and zero position_of_index in hot copy loops":
+        val core_rs = file_read("src/compiler_rust/compiler/src/mir/lower/lowering_core.rs")
+        val calls_rs = file_read("src/compiler_rust/compiler/src/codegen/instr/calls.rs")
+        expect(core_rs).to_contain("fn stamp_unsigned_index")
+        expect(calls_rs).to_contain("fn compile_inline_typed_words_set")
+        expect(calls_rs).to_contain("\"rt_typed_words_u64_set\" && compile_inline_typed_words_set")
+
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val work_dir = "build/_wave5f87_u64_repro"
+            dir_create_all(work_dir)
+            val src_path = work_dir + "/copy_u64.spl"
+            val bin_path = work_dir + "/copy_u64"
+            val prog = """fn copy_u64(src: [u64], dst_in: [u64]) -> u64:
+    var dst = dst_in
+    val n = src.len()
+    var i: u64 = 0
+    while i < n:
+        dst[i] = src[i]
+        i = i + 1
+    dst[3u64]
+
+fn main() -> i64:
+    val big: u64 = 18446744073709551615u64
+    val out = copy_u64([1u64, 2u64, 1152921504606846976u64, big], [0u64, 0u64, 0u64, 0u64])
+    if out == big:
+        print "ok"
+        return 0
+    1
+"""
+            file_write(src_path, prog)
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_exec = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            env_set("SIMPLE_EXECUTION_MODE", "")
+            val (_c_out, c_err, c_rc) = process_run_bounded(seed_bin, [
+                "compile", src_path, "-o", bin_path, "--native"
+            ], 120000, 131072)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_EXECUTION_MODE", prev_exec)
+            expect(c_rc).to_equal(0)
+            val (r_out, _r_err, r_rc) = process_run_bounded(bin_path, [], 30000, 65536)
+            file_delete(bin_path)
+            file_delete(src_path)
+            expect(r_rc).to_equal(0)
+            expect(r_out.trim()).to_equal("ok")

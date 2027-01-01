@@ -169,7 +169,7 @@ pub(crate) fn referenced_call_names(functions: &[MirFunction]) -> HashSet<String
                         {
                             names.insert("rt_array_free".to_string());
                         }
-                        if base == "rt_typed_words_u32_set" {
+                        if matches!(base, "rt_typed_words_u32_set" | "rt_typed_words_u64_set") {
                             names.insert("rt_typed_words_byte_write_trap".to_string());
                         }
                         // The JIT's inlined `a[i]` read and the assignment
@@ -210,6 +210,7 @@ pub(crate) fn referenced_call_names(functions: &[MirFunction]) -> HashSet<String
                         if matches!(
                             base,
                             "rt_typed_words_u32_set"
+                                | "rt_typed_words_u64_set"
                                 | "rt_typed_words_u32_push"
                                 | "rt_typed_words_u64_push"
                                 | "rt_typed_words_u32_push_known_at"

@@ -628,6 +628,8 @@ impl MirLowering:
         # fields of whatever local reuses its id in the next one.
         self.generic_instance_field_types = {}
         self.generic_instance_field_struct_names = {}
+        self.path_cow_wb_cloned = {}
+        self.path_cow_wb_depth = {}
         self.runtime_array_locals = {}
         self.runtime_dict_locals = {}
         self.runtime_elem_value_type = {}
@@ -1196,6 +1198,7 @@ impl MirLowering:
         var freed_copy_words: [LocalId] = []
         var freed_copy_sids: [i64] = []
         var freed_copy_inner: [[i64]] = []
+        var freed_copy_actual_inner: [[i64]] = []
         var freed_copy_layouts: [text] = []
         var freed_copy_cloned_containers: [bool] = []
         var entry_copied_param_syms: Dict<i64, bool> = {}
@@ -1522,6 +1525,7 @@ impl MirLowering:
                                 self.builder = word_bldr
                                 freed_copy_sids.push(param_symbol_id)
                                 freed_copy_inner.push(self.rsf_intersect_inner_trees_v1(copy_plan.1, actual_copy_inner))
+                                freed_copy_actual_inner.push(actual_copy_inner)
                                 freed_copy_layouts.push(param_layout)
                                 val plain_copy_frame = not fn_.has_suspension and not fn_.is_async and not self.rsf_fn_has_transient_scope_control_v1(fn_)
                                 val free_cloned_containers = entry_clone_containers and plain_copy_frame and rsf_param_cloned_containers_can_free_on_exit_v1(
@@ -1918,6 +1922,7 @@ impl MirLowering:
             var kept_incoming: [LocalId] = []
             var kept_words: [LocalId] = []
             var kept_inner: [[i64]] = []
+            var kept_actual_inner: [[i64]] = []
             var kept_layouts: [text] = []
             var kept_cloned_containers: [bool] = []
             var fci = 0
@@ -1926,11 +1931,12 @@ impl MirLowering:
                     kept_incoming.push(freed_copy_incoming_words[fci])
                     kept_words.push(freed_copy_words[fci])
                     kept_inner.push(freed_copy_inner[fci])
+                    kept_actual_inner.push(freed_copy_actual_inner[fci])
                     kept_layouts.push(freed_copy_layouts[fci])
                     kept_cloned_containers.push(freed_copy_cloned_containers[fci])
                 fci = fci + 1
             if kept_words.len() > 0 and not fn_is_noalloc:
-                self.emit_param_copy_frees_v1(kept_incoming, kept_words, kept_inner, kept_layouts, kept_cloned_containers)
+                self.emit_param_copy_frees_v1(kept_incoming, kept_words, kept_inner, kept_layouts, kept_cloned_containers, kept_actual_inner)
         if self.struct_refill_plan.len() > 0 and not fn_is_noalloc:
             self.emit_struct_refill_exit_frees_v2()
 
@@ -2184,7 +2190,7 @@ impl MirLowering:
             return MirType.ptr(self.lower_type(element), param.is_mutable)
         self.lower_type(param.type_)
 
-    me emit_param_copy_frees_v1(incoming_words: [LocalId], copy_words: [LocalId], inner_lists: [[i64]], copy_layouts: [text] = [], copy_cloned_containers: [bool] = []):
+    me emit_param_copy_frees_v1(incoming_words: [LocalId], copy_words: [LocalId], inner_lists: [[i64]], copy_layouts: [text] = [], copy_cloned_containers: [bool] = [], copy_actual_inner: [[i64]] = []):
         """Site-J free-on-exit, twin of the seed's emit_param_copy_frees
         (lowering_core.rs). Rewrites every block whose terminator is Ret, so
         early returns and every tail form are covered without per-exit hooks;
@@ -2231,7 +2237,9 @@ impl MirLowering:
                 val containers_cloned = if ci < copy_cloned_containers.len(): copy_cloned_containers[ci] else: true
                 if not rc3_on and containers_cloned and self.m6_value_ownership_enabled_v1() and copy_layout != "":
                     self.builder = b
-                    self.m6_emit_copied_struct_container_field_frees_v1(copy_words[ci], copy_layout)
+                    val has_actual_inner = ci < copy_actual_inner.len()
+                    val actual_inner_tree = if has_actual_inner: copy_actual_inner[ci] else: []
+                    self.m6_emit_copied_struct_container_field_frees_v1(copy_words[ci], copy_layout, actual_inner_tree, has_actual_inner)
                     b = self.builder
                 if inner_lists[ci].len() > 0:
                     self.builder = b
@@ -4084,7 +4092,7 @@ impl MirLowering:
         bdc.switch_to_block(done_blk)
         self.builder = bdc
 
-    me m6_emit_copied_struct_container_field_frees_depth_v1(struct_word: LocalId, layout: text, depth: i64, free_chain: [text]):
+    me m6_emit_copied_struct_container_field_frees_depth_v1(struct_word: LocalId, layout: text, depth: i64, free_chain: [text], copied_inner_tree: [i64] = [], use_copied_tree: bool = false):
         if depth >= 2:
             return
         val eff = self.rsf_effective_struct_layout_v1(layout)
@@ -4113,7 +4121,14 @@ impl MirLowering:
                         self.m6_emit_copied_dict_word_free_v1(dict_w, Some(val_t), depth, free_chain)
                     case HirTypeKind.Named(_, _):
                         if depth == 0:
-                            val sub_layout = self.rsf_value_struct_layout_key_v1(ft)
+                            var sub_cloned = not use_copied_tree
+                            var sub_copied_tree: [i64] = []
+                            if use_copied_tree:
+                                for node in rsf_tree_split_v1(copied_inner_tree):
+                                    if node[0] == fi:
+                                        sub_cloned = true
+                                        sub_copied_tree = rsf_tree_children_v1(node)
+                            val sub_layout = if sub_cloned: self.rsf_value_struct_layout_key_v1(ft) else: ""
                             if sub_layout != "" and not self.layout_is_unit_v1(sub_layout) and not free_chain.contains(sub_layout):
                                 var bs = self.builder
                                 val sub_w = bs.emit_get_field(mir_operand_copy(struct_word), fi, MirType.i64())
@@ -4134,7 +4149,7 @@ impl MirLowering:
                                 for sc in free_chain:
                                     sub_chain.push(sc)
                                 sub_chain.push(sub_layout)
-                                self.m6_emit_copied_struct_container_field_frees_depth_v1(sub_w, sub_layout, depth, sub_chain)
+                                self.m6_emit_copied_struct_container_field_frees_depth_v1(sub_w, sub_layout, depth, sub_chain, sub_copied_tree, use_copied_tree)
                                 var bse = self.builder
                                 bse.terminate_goto(sub_done)
                                 bse.switch_to_block(sub_done)
@@ -4142,11 +4157,12 @@ impl MirLowering:
                     case _: ()
             fi = fi + 1
 
-    me m6_emit_copied_struct_container_field_frees_v1(struct_word: LocalId, layout: text):
+    me m6_emit_copied_struct_container_field_frees_v1(struct_word: LocalId, layout: text, copied_inner_tree: [i64] = [], use_copied_tree: bool = false):
         """Release deep-cloned array/dict container fields (and their deep-cloned
         value-struct elements) of a non-escaping entry-copied value struct right
-        before its inner/outer `rt_free`."""
-        self.m6_emit_copied_struct_container_field_frees_depth_v1(struct_word, layout, 0, [layout])
+        before its inner/outer `rt_free`. Only descends into nested value-struct
+        fields that entry copy actually cloned (`copied_inner_tree`)."""
+        self.m6_emit_copied_struct_container_field_frees_depth_v1(struct_word, layout, 0, [layout], copied_inner_tree, use_copied_tree)
 
     fn run_m6_drop_insertion_for_fn_v1(func: MirFunction) -> MirFunction:
         var class_canon: Dict<i64, bool> = {}
