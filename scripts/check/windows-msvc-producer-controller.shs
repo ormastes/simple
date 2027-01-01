@@ -2,25 +2,37 @@
 # Follow the canonical pin/storage owners; never invent a ladder handoff.
 set -eu
 root=$(pwd -P)
+. "$root/scripts/lib/host.shs"
 target=x86_64-pc-windows-msvc
+env_out="${SIMPLE_WORKER_ENV_FILE:-${GITHUB_ENV:-}}"
+expected_sha="${SIMPLE_WORKER_SHA:-${GITHUB_SHA:-}}"
 case ${1:-} in
   cargo)
     mkdir -p build/msvc-producer-controller
+    cargo_src="${expected_sha:-$(git rev-parse HEAD)}"
+    cargo_m_ws=$(host_path_native "$root" m)
     (
       . "$root/scripts/bootstrap/lib/centralized-storage.shs"
       simple_bootstrap_storage_init "$root"
-      printf 'CARGO_HOME=%s\n' "$(cygpath -m "$CARGO_HOME")"
-      printf 'CARGO_TARGET_DIR=%s\n' "$(cygpath -m "$CARGO_TARGET_DIR")"
+      _c_paths=$(host_path_native_many m "$CARGO_HOME" "$CARGO_TARGET_DIR")
+      _c_home=$(printf '%s\n' "$_c_paths" | sed -n '1p')
+      _c_target=$(printf '%s\n' "$_c_paths" | sed -n '2p')
+      printf 'CARGO_HOME=%s\n' "$_c_home"
+      printf 'CARGO_TARGET_DIR=%s\n' "$_c_target"
     ) > build/msvc-producer-controller/cargo.env
-    cat build/msvc-producer-controller/cargo.env >> "${GITHUB_ENV:?}"
+    if [ -n "$env_out" ]; then
+      cat build/msvc-producer-controller/cargo.env >> "$env_out"
+    fi
     python scripts/check/retain-windows-msvc-bootstrap.py describe \
       --projection build/msvc-producer-controller/cargo.env --scope workspace-cargo-only \
-      --workspace "$(cygpath -m "$root")" --source "${GITHUB_SHA:?}" \
+      --workspace "$cargo_m_ws" --source "$cargo_src" \
       --out build/msvc-producer-controller/cargo-retention-roots.sdn
     ;;
   prepare)
     revision=$(git rev-parse HEAD)
-    [ "$revision" = "${GITHUB_SHA:?}" ] || exit 64
+    if [ -n "$expected_sha" ]; then
+      [ "$revision" = "$expected_sha" ] || exit 64
+    fi
     pinned=$(sh scripts/bootstrap/bootstrap-pin-archive.shs "$root" "$revision" "$root/build/bootstrap/pinned-src" --private-windows-gitlink)
     [ "$(cat "$pinned/.bootstrap-pinned-sha")" = "$revision" ] || exit 64
     [ "$(git -C "$pinned" rev-parse HEAD)" = "$revision" ] || exit 64
@@ -29,31 +41,51 @@ case ${1:-} in
     (
       . "$pinned/scripts/bootstrap/lib/centralized-storage.shs"
       simple_bootstrap_storage_init "$pinned"
-      printf 'pinned_root=%s\n' "$(cygpath -m "$pinned")"
-      printf 'build_root=%s\n' "$(cygpath -m "$SIMPLE_BOOTSTRAP_BUILD_ROOT")"
-      printf 'worktree_storage_root=%s\n' "$(cygpath -m "$SIMPLE_WORKTREE_STORAGE_ROOT")"
-      printf 'evidence_root=%s\n' "$(cygpath -m "$SIMPLE_BOOTSTRAP_EVIDENCE_ROOT")"
-      printf 'storage_receipt=%s\n' "$(cygpath -m "$SIMPLE_BOOTSTRAP_EVIDENCE_ROOT/storage-authority.sdn")"
-      printf 'cargo_target_root=%s\n' "$(cygpath -m "$CARGO_TARGET_DIR")"
-      printf 'bootstrap_cache_root=%s\n' "$(cygpath -m "$SIMPLE_BOOTSTRAP_CACHE_ROOT")"
-      printf 'native_cache_root=%s\n' "$(cygpath -m "$SIMPLE_NATIVE_BUILD_CACHE_DIR")"
+      _p_paths=$(host_path_native_many m \
+        "$pinned" \
+        "$SIMPLE_BOOTSTRAP_BUILD_ROOT" \
+        "$SIMPLE_WORKTREE_STORAGE_ROOT" \
+        "$SIMPLE_BOOTSTRAP_EVIDENCE_ROOT" \
+        "$SIMPLE_BOOTSTRAP_EVIDENCE_ROOT/storage-authority.sdn" \
+        "$CARGO_TARGET_DIR" \
+        "$SIMPLE_BOOTSTRAP_CACHE_ROOT" \
+        "$SIMPLE_NATIVE_BUILD_CACHE_DIR")
+      printf 'pinned_root=%s\n' "$(printf '%s\n' "$_p_paths" | sed -n '1p')"
+      printf 'build_root=%s\n' "$(printf '%s\n' "$_p_paths" | sed -n '2p')"
+      printf 'worktree_storage_root=%s\n' "$(printf '%s\n' "$_p_paths" | sed -n '3p')"
+      printf 'evidence_root=%s\n' "$(printf '%s\n' "$_p_paths" | sed -n '4p')"
+      printf 'storage_receipt=%s\n' "$(printf '%s\n' "$_p_paths" | sed -n '5p')"
+      printf 'cargo_target_root=%s\n' "$(printf '%s\n' "$_p_paths" | sed -n '6p')"
+      printf 'bootstrap_cache_root=%s\n' "$(printf '%s\n' "$_p_paths" | sed -n '7p')"
+      printf 'native_cache_root=%s\n' "$(printf '%s\n' "$_p_paths" | sed -n '8p')"
     ) > build/msvc-producer-controller/projection.env
     # Persist exact failed-matrix discovery roots BEFORE strict execution.
     python scripts/check/retain-windows-msvc-bootstrap.py describe \
       --projection build/msvc-producer-controller/projection.env \
-      --workspace "$(cygpath -m "$root")" --source "$revision" \
+      --workspace "$(host_path_native "$root" m)" --source "$revision" \
       --out build/msvc-producer-controller/retention-roots.sdn
     field() { sed -n "s/^$1=//p" build/msvc-producer-controller/projection.env; }
-    {
-      printf 'MSVC_PINNED_ROOT=%s\n' "$(cygpath -m "$(field pinned_root)")"
-      printf 'MSVC_CANONICAL_BUILD_ROOT=%s\n' "$(cygpath -m "$(field build_root)")"
-      printf 'MSVC_CANONICAL_EVIDENCE_ROOT=%s\n' "$(cygpath -m "$(field evidence_root)")"
-      printf 'MSVC_CANONICAL_STORAGE_ROOT=%s\n' "$(cygpath -m "$(field worktree_storage_root)")"
-      printf 'MSVC_STORAGE_RECEIPT=%s\n' "$(cygpath -m "$(field storage_receipt)")"
-      printf 'MSVC_CARGO_TARGET_ROOT=%s\n' "$(cygpath -m "$(field cargo_target_root)")"
-      printf 'MSVC_BOOTSTRAP_CACHE_ROOT=%s\n' "$(cygpath -m "$(field bootstrap_cache_root)")"
-      printf 'MSVC_NATIVE_CACHE_ROOT=%s\n' "$(cygpath -m "$(field native_cache_root)")"
-    } >> "${GITHUB_ENV:?}"
+    if [ -n "$env_out" ]; then
+      _e_paths=$(host_path_native_many m \
+        "$(field pinned_root)" \
+        "$(field build_root)" \
+        "$(field evidence_root)" \
+        "$(field worktree_storage_root)" \
+        "$(field storage_receipt)" \
+        "$(field cargo_target_root)" \
+        "$(field bootstrap_cache_root)" \
+        "$(field native_cache_root)")
+      {
+        printf 'MSVC_PINNED_ROOT=%s\n' "$(printf '%s\n' "$_e_paths" | sed -n '1p')"
+        printf 'MSVC_CANONICAL_BUILD_ROOT=%s\n' "$(printf '%s\n' "$_e_paths" | sed -n '2p')"
+        printf 'MSVC_CANONICAL_EVIDENCE_ROOT=%s\n' "$(printf '%s\n' "$_e_paths" | sed -n '3p')"
+        printf 'MSVC_CANONICAL_STORAGE_ROOT=%s\n' "$(printf '%s\n' "$_e_paths" | sed -n '4p')"
+        printf 'MSVC_STORAGE_RECEIPT=%s\n' "$(printf '%s\n' "$_e_paths" | sed -n '5p')"
+        printf 'MSVC_CARGO_TARGET_ROOT=%s\n' "$(printf '%s\n' "$_e_paths" | sed -n '6p')"
+        printf 'MSVC_BOOTSTRAP_CACHE_ROOT=%s\n' "$(printf '%s\n' "$_e_paths" | sed -n '7p')"
+        printf 'MSVC_NATIVE_CACHE_ROOT=%s\n' "$(printf '%s\n' "$_e_paths" | sed -n '8p')"
+      } >> "$env_out"
+    fi
     ;;
   build)
     case "${MSVC_SINGLE_UNIT_DIAGNOSTIC:-0}" in 0|1) ;; *) exit 64 ;; esac
@@ -77,8 +109,14 @@ case ${1:-} in
       bash scripts/bootstrap/bootstrap-windows.sh "$@"
     )
     controller=$root/scripts/check/package-windows-msvc-producer.py
-    pinned=$(cygpath -u "${MSVC_PINNED_ROOT:?}")
-    [ "$(cat "$pinned/.bootstrap-pinned-sha")" = "${GITHUB_SHA:?}" ] || exit 64
+    pinned=$(host_path_posix "${MSVC_PINNED_ROOT:?}")
+    pinned_sha=$(cat "$pinned/.bootstrap-pinned-sha")
+    if [ -n "$expected_sha" ]; then
+      [ "$pinned_sha" = "$expected_sha" ] || exit 64
+    else
+      build_src=$(git rev-parse HEAD 2>/dev/null || printf '%s' "$pinned_sha")
+      [ "$pinned_sha" = "$build_src" ] || exit 64
+    fi
     export SIMPLE_BOOTSTRAP_PINNED_ARCHIVE="$pinned"
     export SIMPLE_BOOTSTRAP_HOST_REPO_ROOT="$root"
     export SIMPLE_PROJECT_ROOT="$pinned"
@@ -89,13 +127,13 @@ case ${1:-} in
       # Defense in depth if a valid normal Stage2 receipt was already cached:
       # this invocation is diagnostic and must never enter the P3 planner.
       printf 'schema: "msvc-single-unit-admission-hold-v1"\nstatus: "HELD"\nsource: "%s"\nreason: "explicit-diagnostic-no-p3-continuation"\nmatrix_result: "see-canonical-summary"\n' \
-        "$GITHUB_SHA" > "$root/build/msvc-producer-controller/single-unit-diagnostic-hold.sdn"
+        "${expected_sha:-$pinned_sha}" > "$root/build/msvc-producer-controller/single-unit-diagnostic-hold.sdn"
       echo 'MSVC single-unit diagnostic: formal admission/publication held; P3 planner not invoked' >&2
       exit 95
     fi
     actual=$(python "$controller" --source-root "$MSVC_PINNED_ROOT" \
       --storage-receipt "$MSVC_STORAGE_RECEIPT" --expected-build-root "$MSVC_CANONICAL_BUILD_ROOT" --resolve-storage)
-    output=$(cygpath -u "$actual")
+    output=$(host_path_posix "$actual")
     stage2="$output/stage2/$target/simple.exe"
     [ -x "$stage2" ] || exit 64
     planner="$output/windows-stage3-planner-admission-v2.env"

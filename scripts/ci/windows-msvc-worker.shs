@@ -1,0 +1,677 @@
+#!/bin/sh
+# Shared Windows MSVC CI worker helper (preflight + bounded run-task).
+# POSIX sh + scripts/lib/host.shs only; zero raw host-specific constructs.
+set -eu
+
+_wmv_script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+_wmv_repo_root=$(CDPATH= cd -- "${_wmv_script_dir}/../.." && pwd -P)
+. "${_wmv_repo_root}/scripts/lib/host.shs"
+
+usage() {
+  cat >&2 <<'EOF'
+usage:
+  windows-msvc-worker.shs preflight [options]
+    --llvm-root DIR              Pinned LLVM root (default: env fallback)
+    --work-dir DIR               Scratch dir for PE smoke probe
+    --receipt FILE               Output SDN preflight receipt path
+    --env-file FILE              Optional env file (e.g. GITHUB_ENV) to append
+    --host-id ID                 Host identifier for receipt
+    --target TRIPLE              Target triple (default: x86_64-pc-windows-msvc)
+    --expected-llvm-version VER  Expected LLVM version (default: 23.1.1)
+
+  windows-msvc-worker.shs run-task [options] -- CMD [ARGS...]
+    --task NAME                  Task name (required)
+    --out-dir DIR                Output dir for task.log & collector.env (required)
+    --deadline-sec N             Hard wall-clock deadline seconds (default: 600)
+    --max-bytes N                Bounded combined log bytes (default: 4194304)
+    --receipt FILE               Output SDN task receipt path
+    --lane NAME                  Lane label (default: windows-msvc)
+    --variant NAME               Variant label (default: default)
+    --tag TAG                    Optional build/run tag
+    --clean-env                  Run command under clean minimal env -i
+
+  windows-msvc-worker.shs help
+EOF
+}
+
+sdn_escape() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\r\n' '  '
+}
+
+lower_str() {
+  printf '%s' "$1" | tr 'A-Z' 'a-z'
+}
+
+find_windows_python() {
+  _fwp_cand=""
+  for _fwp_cand in python python3; do
+    _fwp_path=$(command -v "$_fwp_cand" 2>/dev/null || :)
+    [ -n "$_fwp_path" ] || continue
+    _fwp_os=$("$_fwp_path" -c "import os; print(os.name)" 2>/dev/null | tr -d '\r\n' || :)
+    if [ "$_fwp_os" = "nt" ]; then
+      printf '%s\n' "$_fwp_path"
+      return 0
+    fi
+  done
+  for _fwp_cand in \
+    /c/dev/tool/Python312/python.exe \
+    /c/dev/tool/Python311/python.exe \
+    /c/Python312/python.exe; do
+    if [ -x "$_fwp_cand" ]; then
+      _fwp_os=$("$_fwp_cand" -c "import os; print(os.name)" 2>/dev/null | tr -d '\r\n' || :)
+      if [ "$_fwp_os" = "nt" ]; then
+        printf '%s\n' "$_fwp_cand"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+read_source_sha() {
+  _rss_sha=$(git -C "$_wmv_repo_root" rev-parse HEAD 2>/dev/null || :)
+  case "$_rss_sha" in
+    '') printf '%s\n' 'unknown' ;;
+    *) printf '%s\n' "$_rss_sha" ;;
+  esac
+}
+
+atomic_write_text() {
+  _awt_dest=$1
+  _awt_content=$2
+  _awt_dir=$(dirname -- "$_awt_dest")
+  mkdir -p "$_awt_dir"
+  _awt_tmp="${_awt_dest}.tmp.$$"
+  printf '%s' "$_awt_content" > "$_awt_tmp"
+  mv -f "$_awt_tmp" "$_awt_dest"
+}
+
+check_llvm_tool_version() {
+  _cltv_path=$1
+  _cltv_label=$2
+  _cltv_prefix=$3
+  _cltv_ver=$4
+  if [ ! -f "$_cltv_path" ]; then
+    printf 'windows-msvc-worker: missing LLVM tool: %s\n' "$_cltv_path" >&2
+    return 1
+  fi
+  _cltv_out=$("$_cltv_path" --version 2>&1 || :)
+  _cltv_first=$(printf '%s\n' "$_cltv_out" | sed -n '1p' | tr -d '\r')
+  _cltv_want="${_cltv_prefix}${_cltv_ver}"
+  if ! printf '%s\n' "$_cltv_out" | tr -d '\r' | awk -v want="$_cltv_want" '
+    {
+      idx = index($0, want)
+      if (idx > 0) {
+        after = substr($0, idx + length(want), 1)
+        if (after == "" || after ~ /[[:space:]]/) { found = 1; exit 0 }
+      }
+    }
+    END { exit(found ? 0 : 1) }
+  '; then
+    printf 'windows-msvc-worker: %s version mismatch (want %s): %s\n' "$_cltv_label" "$_cltv_want" "$_cltv_first" >&2
+    return 1
+  fi
+  return 0
+}
+
+canon_dir_lower() {
+  _cdl_in=$1
+  _cdl_posix=$(host_path_posix "$_cdl_in" 2>/dev/null || printf '%s' "$_cdl_in")
+  _cdl_real=$(CDPATH= cd -- "$_cdl_posix" 2>/dev/null && pwd -P || :)
+  if [ -z "$_cdl_real" ]; then
+    printf '%s\n' ""
+    return 1
+  fi
+  lower_str "${_cdl_real%/}"
+}
+
+verify_tool_in_llvm_bin() {
+  _vtl_name=$1
+  _vtl_expected_dir_lower=$2
+  _vtl_resolved=$(command -v "$_vtl_name" 2>/dev/null || :)
+  if [ -z "$_vtl_resolved" ]; then
+    printf 'windows-msvc-worker: %s not found on PATH\n' "$_vtl_name" >&2
+    return 1
+  fi
+  _vtl_dir=$(dirname -- "$_vtl_resolved")
+  _vtl_dir_lower=$(canon_dir_lower "$_vtl_dir" || :)
+  if [ "$_vtl_dir_lower" != "$_vtl_expected_dir_lower" ]; then
+    printf 'windows-msvc-worker: %s resolved to %s (expected under %s)\n' "$_vtl_name" "$_vtl_resolved" "$_vtl_expected_dir_lower" >&2
+    return 1
+  fi
+  return 0
+}
+
+check_include_and_lib() {
+  _cil_inc=${INCLUDE:-}
+  _cil_lib=${LIB:-}
+  if [ -z "$_cil_inc" ]; then
+    printf '%s\n' 'windows-msvc-worker: INCLUDE is empty' >&2
+    return 1
+  fi
+  if [ -z "$_cil_lib" ]; then
+    printf '%s\n' 'windows-msvc-worker: LIB is empty' >&2
+    return 1
+  fi
+  _cil_has_vcruntime=0
+  _cil_has_ucrt=0
+  _cil_oifs=$IFS
+  IFS=';'
+  for _cil_entry in $_cil_inc; do
+    IFS=$_cil_oifs
+    [ -n "$_cil_entry" ] || { IFS=';'; continue; }
+    _cil_p=$(host_path_posix "$_cil_entry" 2>/dev/null || printf '%s' "$_cil_entry")
+    [ -f "$_cil_p/vcruntime.h" ] && _cil_has_vcruntime=1
+    if [ -d "$_cil_p/ucrt" ]; then
+      _cil_has_ucrt=1
+    else
+      case "$(lower_str "$_cil_p")" in
+        */ucrt|*/ucrt/)
+          if [ -d "$_cil_p" ] && { [ -f "$_cil_p/corecrt.h" ] || [ -f "$_cil_p/stdio.h" ]; }; then
+            _cil_has_ucrt=1
+          fi
+          ;;
+      esac
+    fi
+    IFS=';'
+  done
+  IFS=$_cil_oifs
+  if [ "$_cil_has_vcruntime" -ne 1 ]; then
+    printf '%s\n' 'windows-msvc-worker: INCLUDE does not contain vcruntime.h' >&2
+    return 1
+  fi
+  if [ "$_cil_has_ucrt" -ne 1 ]; then
+    printf '%s\n' 'windows-msvc-worker: INCLUDE does not contain ucrt headers' >&2
+    return 1
+  fi
+  _cil_has_kernel32=0
+  IFS=';'
+  for _cil_entry in $_cil_lib; do
+    IFS=$_cil_oifs
+    [ -n "$_cil_entry" ] || { IFS=';'; continue; }
+    _cil_p=$(host_path_posix "$_cil_entry" 2>/dev/null || printf '%s' "$_cil_entry")
+    if [ -f "$_cil_p/kernel32.lib" ] || [ -f "$_cil_p/Kernel32.Lib" ]; then
+      _cil_has_kernel32=1
+    fi
+    IFS=';'
+  done
+  IFS=$_cil_oifs
+  if [ "$_cil_has_kernel32" -ne 1 ]; then
+    printf '%s\n' 'windows-msvc-worker: LIB does not contain kernel32.lib' >&2
+    return 1
+  fi
+  return 0
+}
+
+extract_sdk_version() {
+  if [ -n "${WindowsSDKVersion:-}" ]; then
+    printf '%s' "${WindowsSDKVersion%\\}" | tr -d '\r'
+    return 0
+  fi
+  _esv_oifs=$IFS
+  IFS=';'
+  for _esv_entry in ${INCLUDE:-}; do
+    IFS=$_esv_oifs
+    _esv_norm=$(printf '%s' "$_esv_entry" | tr '\\' '/')
+    case "$(lower_str "$_esv_norm")" in
+      */include/*/ucrt|*/include/*/ucrt/)
+        _esv_no_ucrt=${_esv_norm%/}
+        _esv_no_ucrt=${_esv_no_ucrt%/*}
+        _esv_ver=${_esv_no_ucrt##*/}
+        if [ -n "$_esv_ver" ]; then
+          printf '%s' "$_esv_ver"
+          return 0
+        fi
+        ;;
+    esac
+    IFS=';'
+  done
+  IFS=$_esv_oifs
+  printf '%s' 'unknown'
+}
+
+verify_pe_x64() {
+  _vpx_exe=$1
+  _vpx_py=$2
+  if [ -n "$_vpx_py" ]; then
+    _vpx_win=$(host_path_native "$_vpx_exe" w)
+    "$_vpx_py" - "$_vpx_win" <<'PYEOF'
+import struct, sys
+path = sys.argv[1]
+with open(path, "rb") as f:
+    data = f.read()
+if len(data) < 64 or data[:2] != b"MZ":
+    print("bad MZ signature", file=sys.stderr)
+    sys.exit(1)
+pe_off = struct.unpack_from("<I", data, 60)[0]
+if pe_off + 6 > len(data) or data[pe_off:pe_off + 4] != b"PE\x00\x00":
+    print("bad PE signature", file=sys.stderr)
+    sys.exit(1)
+machine = struct.unpack_from("<H", data, pe_off + 4)[0]
+if machine != 0x8664:
+    print(f"unexpected PE machine: 0x{machine:04x}", file=sys.stderr)
+    sys.exit(1)
+print("0x8664")
+PYEOF
+    return $?
+  fi
+  # Pure POSIX od fallback when Python is unavailable.
+  _vpx_mz=$(od -An -tx1 -N2 "$_vpx_exe" | tr -d ' \t\r\n')
+  [ "$_vpx_mz" = "4d5a" ] || { printf 'windows-msvc-worker: bad MZ header: %s\n' "$_vpx_mz" >&2; return 1; }
+  _vpx_off=$(od -An -tu4 -j60 -N4 "$_vpx_exe" | tr -d ' \t\r\n')
+  case "$_vpx_off" in ''|*[!0-9]*) return 1 ;; esac
+  _vpx_sig=$(od -An -tx1 -j"$_vpx_off" -N4 "$_vpx_exe" | tr -d ' \t\r\n')
+  [ "$_vpx_sig" = "50450000" ] || { printf 'windows-msvc-worker: bad PE signature: %s\n' "$_vpx_sig" >&2; return 1; }
+  _vpx_mach_off=$((_vpx_off + 4))
+  _vpx_mach=$(od -An -tx2 -j"$_vpx_mach_off" -N2 "$_vpx_exe" | tr -d ' \t\r\n')
+  [ "$_vpx_mach" = "8664" ] || { printf 'windows-msvc-worker: unexpected PE machine: 0x%s\n' "$_vpx_mach" >&2; return 1; }
+  printf '%s\n' '0x8664'
+}
+
+cmd_preflight() {
+  pf_llvm_root=""
+  pf_work_dir=""
+  pf_receipt=""
+  pf_env_file=""
+  pf_host_id=""
+  pf_target="x86_64-pc-windows-msvc"
+  pf_expected_llvm="23.1.1"
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --llvm-root) [ $# -ge 2 ] || { usage; return 2; }; pf_llvm_root=$2; shift 2 ;;
+      --work-dir) [ $# -ge 2 ] || { usage; return 2; }; pf_work_dir=$2; shift 2 ;;
+      --receipt) [ $# -ge 2 ] || { usage; return 2; }; pf_receipt=$2; shift 2 ;;
+      --env-file) [ $# -ge 2 ] || { usage; return 2; }; pf_env_file=$2; shift 2 ;;
+      --host-id) [ $# -ge 2 ] || { usage; return 2; }; pf_host_id=$2; shift 2 ;;
+      --target) [ $# -ge 2 ] || { usage; return 2; }; pf_target=$2; shift 2 ;;
+      --expected-llvm-version) [ $# -ge 2 ] || { usage; return 2; }; pf_expected_llvm=$2; shift 2 ;;
+      -h|--help) usage; return 0 ;;
+      *) printf 'windows-msvc-worker: unknown preflight option: %s\n' "$1" >&2; usage; return 2 ;;
+    esac
+  done
+
+  if [ "$pf_target" != "x86_64-pc-windows-msvc" ]; then
+    printf 'windows-msvc-worker: unsupported target %s (expected x86_64-pc-windows-msvc)\n' "$pf_target" >&2
+    return 1
+  fi
+
+  pf_host_os=$(host_os) || return $?
+  pf_host_arch=$(host_arch) || return $?
+  if [ "$pf_host_os" != "windows" ] || [ "$pf_host_arch" != "x86_64" ]; then
+    printf 'windows-msvc-worker: requires windows/x86_64 host (got %s/%s)\n' "$pf_host_os" "$pf_host_arch" >&2
+    return 1
+  fi
+
+  if [ -z "$pf_llvm_root" ]; then
+    pf_llvm_root="${LLVM_ROOT:-${SIMPLE_LLVM_ROOT:-${SIMPLE_LLVM_WIN_ROOT_23:-${LLVM_SYS_231_PREFIX:-}}}}"
+  fi
+  if [ -z "$pf_llvm_root" ]; then
+    printf '%s\n' 'windows-msvc-worker: --llvm-root or LLVM_ROOT/SIMPLE_LLVM_ROOT/SIMPLE_LLVM_WIN_ROOT_23/LLVM_SYS_231_PREFIX is required' >&2
+    return 1
+  fi
+  pf_llvm_posix=$(host_path_posix "$pf_llvm_root") || return $?
+  pf_llvm_posix=${pf_llvm_posix%/}
+  if [ ! -d "$pf_llvm_posix/bin" ]; then
+    printf 'windows-msvc-worker: LLVM bin directory not found: %s/bin\n' "$pf_llvm_posix" >&2
+    return 1
+  fi
+  pf_llvm_posix=$(CDPATH= cd -- "$pf_llvm_posix" && pwd -P)
+  pf_llvm_bin="${pf_llvm_posix}/bin"
+  pf_llvm_bin_lower=$(canon_dir_lower "$pf_llvm_bin")
+
+  # Export pinned prefix BEFORE sourcing windows-msvc-bootstrap-env.shs.
+  LLVM_SYS_231_PREFIX="$pf_llvm_posix"
+  SIMPLE_LLVM_WIN_ROOT_23="$pf_llvm_posix"
+  SIMPLE_PROJECT_ROOT="$_wmv_repo_root"
+  export LLVM_SYS_231_PREFIX SIMPLE_LLVM_WIN_ROOT_23 SIMPLE_PROJECT_ROOT
+
+  # Capture native Windows python before PATH rewrite.
+  pf_py=$(find_windows_python 2>/dev/null || :)
+
+  # Source canonical Windows MSVC bootstrap environment.
+  . "${_wmv_repo_root}/scripts/setup/windows-msvc-bootstrap-env.shs"
+
+  # Re-verify pinned LLVM tools and DLL.
+  pf_clang="${pf_llvm_bin}/clang.exe"
+  pf_clang_cl="${pf_llvm_bin}/clang-cl.exe"
+  pf_llvm_ar="${pf_llvm_bin}/llvm-ar.exe"
+  pf_lld_link="${pf_llvm_bin}/lld-link.exe"
+  pf_llvm_c_dll="${pf_llvm_bin}/LLVM-C.dll"
+
+  check_llvm_tool_version "$pf_clang" "clang.exe" "clang version " "$pf_expected_llvm" || return 1
+  check_llvm_tool_version "$pf_clang_cl" "clang-cl.exe" "clang version " "$pf_expected_llvm" || return 1
+  check_llvm_tool_version "$pf_llvm_ar" "llvm-ar.exe" "LLVM version " "$pf_expected_llvm" || return 1
+  check_llvm_tool_version "$pf_lld_link" "lld-link.exe" "LLD " "$pf_expected_llvm" || return 1
+
+  if [ ! -s "$pf_llvm_c_dll" ]; then
+    printf 'windows-msvc-worker: missing or empty LLVM-C.dll: %s\n' "$pf_llvm_c_dll" >&2
+    return 1
+  fi
+
+  if ! command -v rc.exe >/dev/null 2>&1 && ! command -v rc >/dev/null 2>&1; then
+    printf '%s\n' 'windows-msvc-worker: rc.exe not found on PATH' >&2
+    return 1
+  fi
+
+  check_include_and_lib || return 1
+
+  verify_tool_in_llvm_bin "clang-cl" "$pf_llvm_bin_lower" || return 1
+  verify_tool_in_llvm_bin "lld-link" "$pf_llvm_bin_lower" || return 1
+
+  # Batch-hash pinned LLVM binaries.
+  pf_hashes=$(host_sha256_batch "$pf_clang" "$pf_clang_cl" "$pf_llvm_ar" "$pf_lld_link" "$pf_llvm_c_dll") || return 1
+  pf_tab=$(printf '\t')
+  pf_sha_clang=$(printf '%s\n' "$pf_hashes" | awk -F"$pf_tab" 'NR==1 {print $1}')
+  pf_sha_clang_cl=$(printf '%s\n' "$pf_hashes" | awk -F"$pf_tab" 'NR==2 {print $1}')
+  pf_sha_llvm_ar=$(printf '%s\n' "$pf_hashes" | awk -F"$pf_tab" 'NR==3 {print $1}')
+  pf_sha_lld_link=$(printf '%s\n' "$pf_hashes" | awk -F"$pf_tab" 'NR==4 {print $1}')
+  pf_sha_llvm_c_dll=$(printf '%s\n' "$pf_hashes" | awk -F"$pf_tab" 'NR==5 {print $1}')
+
+  if [ -z "$pf_work_dir" ]; then
+    pf_work_dir=$(mktemp -d "${TMPDIR:-/tmp}/win-msvc-preflight.XXXXXX")
+    pf_cleanup_work=1
+  else
+    mkdir -p "$pf_work_dir"
+    pf_work_dir=$(CDPATH= cd -- "$pf_work_dir" && pwd -P)
+    pf_cleanup_work=0
+  fi
+  pf_smoke_src="${pf_work_dir}/pe_smoke.c"
+  pf_smoke_obj="${pf_work_dir}/pe_smoke.obj"
+  pf_smoke_exe="${pf_work_dir}/pe_smoke.exe"
+  rm -f "$pf_smoke_obj" "$pf_smoke_exe"
+  printf 'int main(void) { return 0; }\n' > "$pf_smoke_src"
+
+  pf_m_paths=$(host_path_native_many m "$pf_smoke_src" "$pf_smoke_obj" "$pf_smoke_exe") || return 1
+  pf_m_count=$(printf '%s\n' "$pf_m_paths" | wc -l | tr -d ' \t\r')
+  [ "$pf_m_count" -eq 3 ] || { printf '%s\n' 'windows-msvc-worker: host_path_native_many count mismatch' >&2; return 1; }
+  pf_win_src=$(printf '%s\n' "$pf_m_paths" | sed -n '1p')
+  pf_win_obj=$(printf '%s\n' "$pf_m_paths" | sed -n '2p')
+  pf_win_exe=$(printf '%s\n' "$pf_m_paths" | sed -n '3p')
+
+  MSYS2_ARG_CONV_EXCL='*' "$pf_clang_cl" /nologo /O2 /MD \
+    /Fo"$pf_win_obj" /Fe"$pf_win_exe" "$pf_win_src" \
+    /link /MACHINE:X64 kernel32.lib || {
+    printf '%s\n' 'windows-msvc-worker: pe_smoke compile/link failed' >&2
+    return 1
+  }
+
+  if [ ! -s "$pf_smoke_exe" ]; then
+    printf 'windows-msvc-worker: pe_smoke.exe missing or empty: %s\n' "$pf_smoke_exe" >&2
+    return 1
+  fi
+
+  pf_pe_machine=$(verify_pe_x64 "$pf_smoke_exe" "$pf_py") || return 1
+
+  pf_sysroot_win="${SYSTEMROOT:-${SystemRoot:-${WINDIR:-C:\\Windows}}}"
+  pf_sysroot_win=$(host_path_native "$pf_sysroot_win" w 2>/dev/null || printf '%s' "$pf_sysroot_win")
+  pf_windir_win="${WINDIR:-$pf_sysroot_win}"
+  pf_windir_win=$(host_path_native "$pf_windir_win" w 2>/dev/null || printf '%s' "$pf_windir_win")
+  pf_sys32_win="${pf_sysroot_win%\\}\\System32"
+
+  env -i \
+    "SYSTEMROOT=$pf_sysroot_win" \
+    "SystemRoot=$pf_sysroot_win" \
+    "WINDIR=$pf_windir_win" \
+    "PATH=$pf_sys32_win" \
+    "$pf_smoke_exe" || {
+    printf '%s\n' 'windows-msvc-worker: pe_smoke clean-env execution failed' >&2
+    return 1
+  }
+
+  # Host inventory.
+  [ -n "$pf_host_id" ] || pf_host_id="${COMPUTERNAME:-${HOSTNAME:-unknown}}"
+  pf_ncpu=$(host_ncpu 2>/dev/null || printf '1')
+  pf_mem_total=$(host_mem_total 2>/dev/null || printf '0')
+  pf_mem_free=$(host_mem_free 2>/dev/null || printf '0')
+  pf_disk_free_kib=$(df -Pk "$_wmv_repo_root" 2>/dev/null | awk 'NR==2 {print $4}' || printf '0')
+  case "$pf_disk_free_kib" in ''|*[!0-9]*) pf_disk_free_kib=0 ;; esac
+  pf_source_sha=$(read_source_sha)
+  pf_vc_tools_dir="${VCToolsInstallDir:-unknown}"
+  pf_sdk_version=$(extract_sdk_version)
+
+  if [ -n "$pf_receipt" ]; then
+    pf_receipt_text=$(cat <<EOF
+schema: "simple-ci-windows-msvc-preflight-v1"
+status: "pass"
+host_id: "$(sdn_escape "$pf_host_id")"
+host_os: "$(sdn_escape "$pf_host_os")"
+host_arch: "$(sdn_escape "$pf_host_arch")"
+target: "$(sdn_escape "$pf_target")"
+ncpu: ${pf_ncpu}
+mem_total_mib: ${pf_mem_total}
+mem_free_mib: ${pf_mem_free}
+disk_free_kib: ${pf_disk_free_kib}
+workspace_root: "$(sdn_escape "$_wmv_repo_root")"
+source_sha: "$(sdn_escape "$pf_source_sha")"
+llvm_root: "$(sdn_escape "$pf_llvm_posix")"
+llvm_version: "$(sdn_escape "$pf_expected_llvm")"
+sha256_clang: "${pf_sha_clang}"
+sha256_clang_cl: "${pf_sha_clang_cl}"
+sha256_llvm_ar: "${pf_sha_llvm_ar}"
+sha256_lld_link: "${pf_sha_lld_link}"
+sha256_llvm_c_dll: "${pf_sha_llvm_c_dll}"
+vc_tools_dir: "$(sdn_escape "$pf_vc_tools_dir")"
+windows_sdk_version: "$(sdn_escape "$pf_sdk_version")"
+pe_machine: "${pf_pe_machine}"
+clean_env_smoke: "pass"
+EOF
+)
+    atomic_write_text "$pf_receipt" "${pf_receipt_text}
+"
+  fi
+
+  if [ -n "$pf_env_file" ]; then
+    pf_w_paths=$(host_path_native_many w "$pf_llvm_posix" "$pf_llvm_c_dll" "$pf_clang_cl" "$pf_lld_link") || return 1
+    pf_w_count=$(printf '%s\n' "$pf_w_paths" | wc -l | tr -d ' \t\r')
+    [ "$pf_w_count" -eq 4 ] || { printf '%s\n' 'windows-msvc-worker: host_path_native_many env count mismatch' >&2; return 1; }
+    pf_w_llvm=$(printf '%s\n' "$pf_w_paths" | sed -n '1p')
+    pf_w_dll=$(printf '%s\n' "$pf_w_paths" | sed -n '2p')
+    pf_w_cc=$(printf '%s\n' "$pf_w_paths" | sed -n '3p')
+    pf_w_ld=$(printf '%s\n' "$pf_w_paths" | sed -n '4p')
+    mkdir -p "$(dirname -- "$pf_env_file")"
+    {
+      printf 'SIMPLE_LLVM_WIN_ROOT_23=%s\n' "$pf_w_llvm"
+      printf 'SIMPLE_LLVM_ROOT=%s\n' "$pf_w_llvm"
+      printf 'SIMPLE_LLVM_PATH=%s\n' "$pf_w_dll"
+      printf 'LLVM_SYS_231_PREFIX=%s\n' "$pf_w_llvm"
+      printf 'CC=%s\n' "$pf_w_cc"
+      printf 'CC_x86_64_pc_windows_msvc=%s\n' "$pf_w_cc"
+      printf 'LD=%s\n' "$pf_w_ld"
+      printf 'SIMPLE_WINDOWS_ABI=msvc\n'
+      printf 'SIMPLE_LINKER_FLAVOR=msvc\n'
+      printf 'MSYS2_ENV_CONV_EXCL=CL=\n'
+      [ -n "${INCLUDE:-}" ] && printf 'INCLUDE=%s\n' "$INCLUDE"
+      [ -n "${LIB:-}" ] && printf 'LIB=%s\n' "$LIB"
+    } >> "$pf_env_file"
+  fi
+
+  if [ "$pf_cleanup_work" -eq 1 ]; then
+    rm -rf "$pf_work_dir"
+  fi
+  printf 'PASS: windows-msvc preflight (%s, llvm=%s, pe=%s, clean_env_smoke=pass)\n' "$pf_host_id" "$pf_expected_llvm" "$pf_pe_machine"
+  return 0
+}
+
+kv_field() {
+  _kvf_file=$1
+  _kvf_key=$2
+  [ -f "$_kvf_file" ] || return 0
+  sed -n "s/^${_kvf_key}=//p" "$_kvf_file" | sed -n '$p' | tr -d '\r'
+}
+
+cmd_run_task() {
+  rt_task=""
+  rt_out_dir=""
+  rt_deadline=600
+  rt_max_bytes=4194304
+  rt_receipt=""
+  rt_lane="windows-msvc"
+  rt_variant="default"
+  rt_tag=""
+  rt_clean_env=0
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --task) [ $# -ge 2 ] || { usage; return 2; }; rt_task=$2; shift 2 ;;
+      --out-dir) [ $# -ge 2 ] || { usage; return 2; }; rt_out_dir=$2; shift 2 ;;
+      --deadline-sec) [ $# -ge 2 ] || { usage; return 2; }; rt_deadline=$2; shift 2 ;;
+      --max-bytes) [ $# -ge 2 ] || { usage; return 2; }; rt_max_bytes=$2; shift 2 ;;
+      --receipt) [ $# -ge 2 ] || { usage; return 2; }; rt_receipt=$2; shift 2 ;;
+      --lane) [ $# -ge 2 ] || { usage; return 2; }; rt_lane=$2; shift 2 ;;
+      --variant) [ $# -ge 2 ] || { usage; return 2; }; rt_variant=$2; shift 2 ;;
+      --tag) [ $# -ge 2 ] || { usage; return 2; }; rt_tag=$2; shift 2 ;;
+      --clean-env) rt_clean_env=1; shift ;;
+      --) shift; break ;;
+      -h|--help) usage; return 0 ;;
+      *) printf 'windows-msvc-worker: unknown run-task option: %s\n' "$1" >&2; usage; return 2 ;;
+    esac
+  done
+
+  if [ -z "$rt_task" ] || [ -z "$rt_out_dir" ] || [ $# -eq 0 ]; then
+    printf '%s\n' 'windows-msvc-worker: run-task requires --task, --out-dir, and -- CMD [ARGS...]' >&2
+    usage
+    return 2
+  fi
+  case "$rt_deadline" in ''|*[!0-9]*|0) printf 'windows-msvc-worker: invalid --deadline-sec: %s\n' "$rt_deadline" >&2; return 2 ;; esac
+  case "$rt_max_bytes" in ''|*[!0-9]*|0) printf 'windows-msvc-worker: invalid --max-bytes: %s\n' "$rt_max_bytes" >&2; return 2 ;; esac
+
+  rt_py=$(find_windows_python) || { printf '%s\n' 'windows-msvc-worker: native Windows python not found' >&2; return 1; }
+  rt_helper="${_wmv_repo_root}/scripts/bootstrap/run-process-group-bounded-log-windows.py"
+  if [ ! -f "$rt_helper" ]; then
+    printf 'windows-msvc-worker: collector helper not found: %s\n' "$rt_helper" >&2
+    return 1
+  fi
+  rt_helper_sha=$(host_sha256_file "$rt_helper") || return 1
+
+  mkdir -p "$rt_out_dir"
+  rt_out_dir=$(CDPATH= cd -- "$rt_out_dir" && pwd -P)
+  rt_win_pair=$(host_path_native_many w "$rt_out_dir" "$rt_helper") || return 1
+  rt_out_win=$(printf '%s\n' "$rt_win_pair" | sed -n '1p')
+  rt_helper_win=$(printf '%s\n' "$rt_win_pair" | sed -n '2p')
+
+  rt_cmd_env="inherited"
+  if [ "$rt_clean_env" -eq 1 ]; then
+    rt_cmd_env="clean-prefix"
+    if [ "$#" -ge 2 ] && [ "$1" = "env" ] && [ "$2" = "-i" ]; then
+      :
+    else
+      rt_sysroot="${SYSTEMROOT:-${SystemRoot:-${WINDIR:-C:\\Windows}}}"
+      rt_sysroot=$(host_path_native "$rt_sysroot" w 2>/dev/null || printf '%s' "$rt_sysroot")
+      rt_windir="${WINDIR:-$rt_sysroot}"
+      rt_windir=$(host_path_native "$rt_windir" w 2>/dev/null || printf '%s' "$rt_windir")
+      rt_sys32="${rt_sysroot%\\}\\System32"
+      rt_cmd0=$1
+      shift
+      case "$rt_cmd0" in
+        /*|[A-Za-z]:*) rt_cmd0_win=$(host_path_native "$rt_cmd0" w) ;;
+        *)
+          rt_found=$(command -v "$rt_cmd0" 2>/dev/null || :)
+          [ -n "$rt_found" ] && rt_cmd0_win=$(host_path_native "$rt_found" w) || rt_cmd0_win="$rt_cmd0"
+          ;;
+      esac
+      set -- env -i "SYSTEMROOT=$rt_sysroot" "SystemRoot=$rt_sysroot" "WINDIR=$rt_windir" "PATH=$rt_sys32" "$rt_cmd0_win" "$@"
+    fi
+  fi
+
+  rt_log_file="${rt_out_dir}/task.log"
+  rt_collector_receipt="${rt_out_dir}/collector.env"
+  rt_start=$(date +%s)
+  rt_rc=0
+  "$rt_py" "$rt_helper_win" \
+    --output-parent "$rt_out_win" \
+    --log-leaf task.log \
+    --receipt-leaf collector.env \
+    --helper-sha256 "$rt_helper_sha" \
+    --max-bytes "$rt_max_bytes" \
+    --timeout-seconds "$rt_deadline" \
+    --term-grace-seconds 5 \
+    --command-environment "$rt_cmd_env" \
+    --root-exit-policy terminate-job \
+    -- "$@" || rt_rc=$?
+  rt_end=$(date +%s)
+  rt_elapsed=$((rt_end - rt_start))
+  [ "$rt_elapsed" -ge 0 ] || rt_elapsed=0
+
+  rt_c_status=$(kv_field "$rt_collector_receipt" status)
+  rt_c_reason=$(kv_field "$rt_collector_receipt" reason)
+  rt_c_raw=$(kv_field "$rt_collector_receipt" raw_status)
+  rt_c_native=$(kv_field "$rt_collector_receipt" native_exit_status)
+  rt_c_bound=$(kv_field "$rt_collector_receipt" bound_raw_status)
+  rt_log_sha=$(kv_field "$rt_collector_receipt" log_sha256)
+  if [ -z "$rt_log_sha" ] && [ -f "$rt_log_file" ]; then
+    rt_log_sha=$(host_sha256_file "$rt_log_file" 2>/dev/null || printf 'none')
+  fi
+  [ -n "$rt_log_sha" ] || rt_log_sha="none"
+
+  if [ "$rt_c_reason" = "timeout" ] || [ "$rt_c_raw" = "124" ] || [ "$rt_c_bound" = "124" ] || [ "$rt_rc" -eq 124 ]; then
+    rt_status="incomplete"
+    rt_reason="deadline_exceeded"
+    rt_exit=124
+  elif [ "$rt_c_status" = "complete" ] && [ "$rt_c_native" = "0" ] && [ "$rt_rc" -eq 0 ]; then
+    rt_status="pass"
+    rt_reason="ok"
+    rt_exit=0
+  else
+    rt_status="fail"
+    if [ -n "$rt_c_reason" ]; then
+      rt_reason="$rt_c_reason"
+    elif [ "$rt_c_status" = "aborted" ]; then
+      rt_reason="collector_aborted"
+    else
+      rt_reason="nonzero_exit"
+    fi
+    if [ "$rt_rc" -ne 0 ]; then
+      rt_exit="$rt_rc"
+    elif [ -n "$rt_c_raw" ] && [ "$rt_c_raw" != "0" ]; then
+      rt_exit="$rt_c_raw"
+    else
+      rt_exit=1
+    fi
+  fi
+
+  if [ -n "$rt_receipt" ]; then
+    rt_source_sha=$(read_source_sha)
+    rt_receipt_text=$(cat <<EOF
+schema: "simple-ci-windows-msvc-task-receipt-v1"
+source_sha: "$(sdn_escape "$rt_source_sha")"
+tag: "$(sdn_escape "$rt_tag")"
+lane: "$(sdn_escape "$rt_lane")"
+variant: "$(sdn_escape "$rt_variant")"
+task: "$(sdn_escape "$rt_task")"
+target: "x86_64-pc-windows-msvc"
+status: "${rt_status}"
+exit_code: ${rt_exit}
+reason: "$(sdn_escape "$rt_reason")"
+elapsed_sec: ${rt_elapsed}
+deadline_sec: ${rt_deadline}
+log_file: "$(sdn_escape "$rt_log_file")"
+log_sha256: "$(sdn_escape "$rt_log_sha")"
+collector_receipt: "$(sdn_escape "$rt_collector_receipt")"
+EOF
+)
+    atomic_write_text "$rt_receipt" "${rt_receipt_text}
+"
+  fi
+  return "$rt_exit"
+}
+
+cmd=${1:-}
+case "$cmd" in
+  preflight)
+    shift
+    cmd_preflight "$@"
+    ;;
+  run-task)
+    shift
+    cmd_run_task "$@"
+    ;;
+  help|-h|--help)
+    usage
+    exit 0
+    ;;
+  *)
+    usage
+    exit 2
+    ;;
+esac
