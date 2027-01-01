@@ -1,0 +1,170 @@
+# Prevention spec for seed_array_and_option_parameter_share_caller_storage_2026-12-31
+#
+# Covers neighbouring read-only parameter aliasing shapes:
+# - local uncopied binding / match payload bound before `hit()` and read after
+# - sibling class-ref parameter mutating caller storage with no globals touched
+# - wrapped `[i64]?` (`Option<[i64]>`) parameter
+# - tuple `(ValItem, [i64])` parameter
+# - `Result<ValItem, text>` parameter
+# - indirect callback parameter (`cb: fn()`) mutating caller storage
+# - loop reading parameter elements across a mid-loop mutation
+# - read-before-mutation order returning original values cleanly
+
+use std.spec.{describe, it, expect}
+
+struct ValItem:
+    n: i64
+    tag: i64
+
+class AliasHold:
+    arr: [i64]
+    opt_s: ValItem?
+    opt_arr: [i64]?
+    res_s: Result<ValItem, text>
+
+var _ah = AliasHold(
+    arr: [5, 8, 13],
+    opt_s: Some(ValItem(n: 7, tag: 1)),
+    opt_arr: Some([21, 34]),
+    res_s: Ok(ValItem(n: 55, tag: 2))
+)
+
+fn reset_ah():
+    _ah = AliasHold(
+        arr: [5, 8, 13],
+        opt_s: Some(ValItem(n: 7, tag: 1)),
+        opt_arr: Some([21, 34]),
+        res_s: Ok(ValItem(n: 55, tag: 2))
+    )
+
+fn mutate_ah():
+    _ah.arr[0] = 500
+    _ah.arr[1] = 800
+    _ah.opt_s!.n = 700
+    _ah.opt_arr![0] = 2100
+    match _ah.res_s:
+        case Ok(v):
+            var next = v
+            next.n = 5500
+            _ah.res_s = Ok(next)
+        case Err(_):
+            ()
+
+fn mutate_ah_in_place_only():
+    _ah.arr[0] = 505
+    _ah.arr[1] = 808
+    _ah.opt_s!.n = 707
+    _ah.opt_arr![0] = 2121
+
+class SiblingOnlyHold:
+    arr: [i64]
+    opt_s: ValItem?
+
+    me mutate_and_read(a: [i64], o: ValItem?) -> (i64, i64, i64):
+        self.arr[0] = 901
+        self.opt_s!.n = 902
+        (a[0] + o!.n, self.arr[0], self.opt_s!.n)
+
+fn exercise_sibling_hold() -> (i64, i64, i64):
+    var local_h = SiblingOnlyHold(
+        arr: [11, 22],
+        opt_s: Some(ValItem(n: 33, tag: 9))
+    )
+    local_h.mutate_and_read(local_h.arr, local_h.opt_s)
+
+fn rd_via_local_aliases(a: [i64], o: ValItem?) -> i64:
+    val a_alias = a
+    match o:
+        case Some(item):
+            mutate_ah_in_place_only()
+            a_alias[0] + item.n
+        case None:
+            -1
+
+fn rd_optional_array(oa: [i64]?) -> i64:
+    mutate_ah_in_place_only()
+    if oa.is_some():
+        val xs = oa!
+        xs[0] + xs[1]
+    else:
+        0
+
+fn rd_tuple_param(pair: (ValItem, [i64])) -> i64:
+    mutate_ah_in_place_only()
+    pair.0.n + pair.1[0]
+
+fn rd_result_param(r: Result<ValItem, text>, s_box: [ValItem]) -> i64:
+    s_box[0].n = 9999
+    match r:
+        case Ok(v):
+            v.n
+        case Err(_):
+            -1
+
+fn rd_across_callback(a: [i64], o: ValItem?, cb: fn()) -> i64:
+    cb()
+    a[0] + o!.n
+
+fn sum_param_with_midloop_hit(a: [i64]) -> i64:
+    var total = 0
+    var i = 0
+    while i < a.len():
+        if i == 0:
+            mutate_ah_in_place_only()
+        total = total + a[i]
+        i = i + 1
+    total
+
+fn rd_before_hit(a: [i64], o: ValItem?) -> i64:
+    val snap = a[0] + o!.n
+    mutate_ah_in_place_only()
+    snap
+
+describe "Seed read-only array and wrapped parameter aliasing prevention":
+    it "protects local aliases and match-unwrapped payload bindings across global mutation":
+        reset_ah()
+        val got = rd_via_local_aliases(_ah.arr, _ah.opt_s)
+        expect(got).to_equal(12)
+        expect(_ah.arr[0]).to_equal(505)
+        expect(_ah.opt_s!.n).to_equal(707)
+
+    it "protects read-only array and Option parameters from sibling class-ref writes":
+        val res = exercise_sibling_hold()
+        expect(res.0).to_equal(44)
+        expect(res.1).to_equal(901)
+        expect(res.2).to_equal(902)
+
+    it "protects Option<[i64]> and tuple (ValItem, [i64]) parameters across mutation":
+        reset_ah()
+        val opt_arr_sum = rd_optional_array(_ah.opt_arr)
+        expect(opt_arr_sum).to_equal(55)
+        expect(_ah.opt_arr![0]).to_equal(2121)
+
+        reset_ah()
+        val pair_sum = rd_tuple_param((_ah.opt_s!, _ah.arr))
+        expect(pair_sum).to_equal(12)
+        expect(_ah.arr[0]).to_equal(505)
+
+    it "protects Result<ValItem, text> payload across sibling array-of-struct mutation":
+        var box_items = [ValItem(n: 42, tag: 3)]
+        val r: Result<ValItem, text> = Ok(box_items[0])
+        val got = rd_result_param(r, box_items)
+        expect(got).to_equal(42)
+        expect(box_items[0].n).to_equal(9999)
+
+    it "protects read-only parameters across indirect callback and loop-body mutations":
+        reset_ah()
+        val via_cb = rd_across_callback(_ah.arr, _ah.opt_s, \: mutate_ah_in_place_only())
+        expect(via_cb).to_equal(12)
+
+        reset_ah()
+        val loop_sum = sum_param_with_midloop_hit(_ah.arr)
+        expect(loop_sum).to_equal(26)
+        expect(_ah.arr[0]).to_equal(505)
+        expect(_ah.arr[1]).to_equal(808)
+
+        reset_ah()
+        val before = rd_before_hit(_ah.arr, _ah.opt_s)
+        expect(before).to_equal(12)
+        expect(_ah.arr[0]).to_equal(505)
+        expect(_ah.opt_s!.n).to_equal(707)
