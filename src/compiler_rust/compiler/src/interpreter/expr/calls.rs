@@ -50,7 +50,9 @@ fn enum_variant_value(enum_def: &simple_parser::ast::EnumDef, name: &str, varian
 pub(crate) fn receiver_root_identifier(receiver: &Expr) -> Option<&str> {
     match receiver {
         Expr::Identifier(name) => Some(name.as_str()),
-        Expr::FieldAccess { receiver, .. } | Expr::Index { receiver, .. } => receiver_root_identifier(receiver),
+        Expr::FieldAccess { receiver, .. } | Expr::Index { receiver, .. } | Expr::TupleIndex { receiver, .. } => {
+            receiver_root_identifier(receiver)
+        }
         _ => None,
     }
 }
@@ -331,6 +333,10 @@ pub(super) fn eval_call_expr(
             // Check if receiver is an identifier - if so, we may need to update it
             // after calling a mutating (me) method
             if let Some(root_name) = receiver_root_identifier(receiver) {
+                crate::interpreter::interpreter_module::force_all_lazy_imports_for_private_global(
+                    root_name, env, functions, classes,
+                )?;
+                crate::interpreter::check_ambiguous_private_global(root_name, env)?;
                 refresh_stale_module_global_receiver(env, root_name);
             }
             // Note: globals publication for builtin higher-order methods

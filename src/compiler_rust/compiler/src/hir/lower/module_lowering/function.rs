@@ -1994,7 +1994,10 @@ impl Lowerer {
         let previous_local_fn_imports = std::mem::take(&mut self.local_fn_import_bindings);
         let previous_local_fn_globs = std::mem::take(&mut self.local_fn_glob_sources);
         let previous_local_fn_namespaces = std::mem::take(&mut self.local_fn_module_namespaces);
+        let previous_local_fn_saved_global_scope = self.local_fn_saved_global_scope.take();
         let result = self.lower_function_body(f, owner_type);
+        self.restore_local_fn_global_scope(result.is_ok());
+        self.local_fn_saved_global_scope = previous_local_fn_saved_global_scope;
         self.untyped_empty_array_locals = previous_untyped_empty_arrays;
         self.undeclared_i64_array_locals = previous_undeclared_i64_arrays;
         self.local_fn_import_bindings = previous_local_fn_imports;
