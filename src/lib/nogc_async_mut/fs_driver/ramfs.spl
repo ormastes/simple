@@ -512,6 +512,8 @@ impl FsDriver for RamFsDriver:
         ))
 
     me fn opendir(path: Path) -> Result<DirHandle, FsError>:
+        if not _ramfs_path_valid(path.raw):
+            return Err(FsError.InvalidArg)
         val ino_i64 = self.resolve_path(path.raw)
         if ino_i64 < 0:
             return Err(FsError.NotFound)
@@ -618,11 +620,15 @@ impl FsDriver for RamFsDriver:
                 for ent in d.entries:
                     val child_idx = self.find_inode_idx(ent.ino)
                     var is_dir: bool = false
+                    var child_size: i64 = 0
                     if child_idx >= 0:
-                        match self.inodes[child_idx].inode.kind:
+                        val child_inode = self.inodes[child_idx].inode
+                        match child_inode.kind:
                             case Dir(_): is_dir = true
-                            case _: is_dir = false
-                    result.push(DirEntry(name: ent.name, inode: Inode(id: ent.ino), is_dir: is_dir, size: 0))
+                            case _:
+                                is_dir = false
+                                child_size = child_inode.size as i64
+                    result.push(DirEntry(name: ent.name, inode: Inode(id: ent.ino), is_dir: is_dir, size: child_size))
                 Ok(result)
             case _:
                 Err(FsError.InvalidArg)
@@ -651,16 +657,25 @@ impl FsDriver for RamFsDriver:
         self.inodes.push(InodeEntry(id: new_ino, inode: new_inode))
         val ok = self.add_dir_entry(par_i64 as u64, basename, new_ino)
         if not ok:
+            var kept: [InodeEntry] = []
+            for ie in self.inodes:
+                if ie.id != new_ino:
+                    kept.push(ie)
+            self.inodes = kept
             return Err(FsError.InvalidArg)
         Ok(())
 
     me fn rmdir(path: Path) -> Result<(), FsError>:
         self._check_change()?
         val raw = path.raw
+        if not _ramfs_path_valid(raw):
+            return Err(FsError.InvalidArg)
         val ino_i64 = self.resolve_path(raw)
         if ino_i64 < 0:
             return Err(FsError.NotFound)
         val ino_id = ino_i64 as u64
+        if ino_id == self.root_ino:
+            return Err(FsError.Busy)
         val inode_idx = self.find_inode_idx(ino_id)
         if inode_idx < 0:
             return Err(FsError.NotFound)
@@ -685,25 +700,39 @@ impl FsDriver for RamFsDriver:
     me fn unlink(path: Path) -> Result<(), FsError>:
         self._check_change()?
         val raw = path.raw
+        if not _ramfs_path_valid(raw):
+            return Err(FsError.InvalidArg)
         val ino_i64 = self.resolve_path(raw)
         if ino_i64 < 0:
             return Err(FsError.NotFound)
         val ino_id = ino_i64 as u64
+        if ino_id == self.root_ino:
+            return Err(FsError.Busy)
+        val inode_idx = self.find_inode_idx(ino_id)
+        var is_dir: bool = false
+        if inode_idx >= 0:
+            match self.inodes[inode_idx].inode.kind:
+                case Dir(d):
+                    is_dir = true
+                    if d.entries.len() > 0:
+                        return Err(FsError.Busy)
+                case _: pass_dn
         val (par_i64, basename) = self.parent_and_base(raw)
         if par_i64 >= 0:
             self.remove_dir_entry(par_i64 as u64, basename)
-        # Decrement nlink; remove inode only when nlink reaches 0.
-        val inode_idx = self.find_inode_idx(ino_id)
-        if inode_idx >= 0:
-            val cur_nlink = self.inodes[inode_idx].inode.nlink
-            if cur_nlink <= 1:
+        # Reclaim directory inodes unconditionally (mkdir sets nlink=2 for '.'/parent);
+        # for files/symlinks decrement nlink and remove inode when nlink reaches 0.
+        val inode_idx2 = self.find_inode_idx(ino_id)
+        if inode_idx2 >= 0:
+            val cur_nlink = self.inodes[inode_idx2].inode.nlink
+            if is_dir or cur_nlink <= 1:
                 var new_inodes: [InodeEntry] = []
                 for ie in self.inodes:
                     if ie.id != ino_id:
                         new_inodes.push(ie)
                 self.inodes = new_inodes
             else:
-                self.inodes[inode_idx].inode.nlink = cur_nlink - 1
+                self.inodes[inode_idx2].inode.nlink = cur_nlink - 1
         Ok(())
 
     me fn rename(old: Path, new: Path) -> Result<(), FsError>:
@@ -715,22 +744,100 @@ impl FsDriver for RamFsDriver:
         val ino_i64 = self.resolve_path(old_raw)
         if ino_i64 < 0:
             return Err(FsError.NotFound)
-        if old_raw == new_raw:
-            return Ok(())
+        val ino_id = ino_i64 as u64
+        if ino_id == self.root_ino:
+            return Err(FsError.Busy)
+        val src_idx = self.find_inode_idx(ino_id)
+        if src_idx < 0:
+            return Err(FsError.NotFound)
+        var src_is_dir: bool = false
+        match self.inodes[src_idx].inode.kind:
+            case Dir(_): src_is_dir = true
+            case _: src_is_dir = false
+        val (old_par_i64, old_base) = self.parent_and_base(old_raw)
+        if old_par_i64 < 0:
+            return Err(FsError.InvalidArg)
+        val existing_new = self.resolve_path(new_raw)
+        if existing_new == self.root_ino as i64:
+            return Err(FsError.Busy)
         val (new_par_i64, new_base) = self.parent_and_base(new_raw)
         if new_par_i64 < 0:
             return Err(FsError.NotFound)
-        val ino_id = ino_i64 as u64
-        # Remove old dir entry.
-        val (old_par_i64, old_base) = self.parent_and_base(old_raw)
-        if old_par_i64 >= 0:
-            self.remove_dir_entry(old_par_i64 as u64, old_base)
-        # Remove existing target if any.
-        val existing_new = self.resolve_path(new_raw)
+        val new_par_idx = self.find_inode_idx(new_par_i64 as u64)
+        if new_par_idx < 0:
+            return Err(FsError.NotFound)
+        match self.inodes[new_par_idx].inode.kind:
+            case Dir(_): pass_dn
+            case _: return Err(FsError.InvalidArg)
+        # No-op self-rename (same parent and basename, or same inode).
+        if (old_par_i64 == new_par_i64 and old_base == new_base) or existing_new == ino_i64:
+            return Ok(())
+        # Reject moving a directory into itself or any of its descendants.
+        if src_is_dir:
+            val new_parts = self.split_path_components(new_raw)
+            var walk_ino: u64 = self.root_ino
+            var wi: i32 = 0
+            while wi < new_parts.len() as i32 - 1:
+                val w_idx = self.find_inode_idx(walk_ino)
+                if w_idx < 0:
+                    return Err(FsError.NotFound)
+                match self.inodes[w_idx].inode.kind:
+                    case Dir(d):
+                        var next_found: bool = false
+                        for ent in d.entries:
+                            if ent.name == new_parts[wi]:
+                                walk_ino = ent.ino
+                                next_found = true
+                        if not next_found:
+                            return Err(FsError.NotFound)
+                        if walk_ino == ino_id:
+                            return Err(FsError.InvalidArg)
+                    case _:
+                        return Err(FsError.InvalidArg)
+                wi = wi + 1
+        # Validate target compatibility before mutating any directory entries.
+        var dst_is_dir: bool = false
+        if existing_new >= 0:
+            val dst_idx = self.find_inode_idx(existing_new as u64)
+            if dst_idx < 0:
+                return Err(FsError.NotFound)
+            var dst_non_empty: bool = false
+            match self.inodes[dst_idx].inode.kind:
+                case Dir(d):
+                    dst_is_dir = true
+                    if d.entries.len() > 0:
+                        dst_non_empty = true
+                case _:
+                    dst_is_dir = false
+            if src_is_dir and not dst_is_dir:
+                return Err(FsError.InvalidArg)
+            if not src_is_dir and dst_is_dir:
+                return Err(FsError.InvalidArg)
+            if dst_is_dir and dst_non_empty:
+                return Err(FsError.Busy)
+        # Perform mutation: replace target entry first, rollback if add fails.
         if existing_new >= 0:
             self.remove_dir_entry(new_par_i64 as u64, new_base)
-        # Add new dir entry.
-        self.add_dir_entry(new_par_i64 as u64, new_base, ino_id)
+        val added = self.add_dir_entry(new_par_i64 as u64, new_base, ino_id)
+        if not added:
+            if existing_new >= 0:
+                self.add_dir_entry(new_par_i64 as u64, new_base, existing_new as u64)
+            return Err(FsError.InvalidArg)
+        self.remove_dir_entry(old_par_i64 as u64, old_base)
+        # Reclaim overwritten inode when it has no remaining links.
+        if existing_new >= 0:
+            val dst_ino_id = existing_new as u64
+            val reclaim_idx = self.find_inode_idx(dst_ino_id)
+            if reclaim_idx >= 0:
+                val cur_nlink = self.inodes[reclaim_idx].inode.nlink
+                if dst_is_dir or cur_nlink <= 1:
+                    var new_inodes: [InodeEntry] = []
+                    for ie in self.inodes:
+                        if ie.id != dst_ino_id:
+                            new_inodes.push(ie)
+                    self.inodes = new_inodes
+                else:
+                    self.inodes[reclaim_idx].inode.nlink = cur_nlink - 1
         Ok(())
 
     me fn symlink(target: Path, link: Path) -> Result<(), FsError>:
@@ -815,6 +922,8 @@ impl FsDriver for RamFsDriver:
 
     fn stat_path(path: Path) -> Result<StatInfo, FsError>:
         """Return StatInfo for path by resolving against the RamFS inode table."""
+        if not _ramfs_path_valid(path.raw):
+            return Err(FsError.InvalidArg)
         val ino_i64 = self.resolve_path(path.raw)
         if ino_i64 < 0:
             return Err(FsError.NotFound)
