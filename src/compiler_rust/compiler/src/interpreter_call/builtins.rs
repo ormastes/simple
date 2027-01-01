@@ -212,7 +212,11 @@ pub(super) fn eval_builtin(
                 }
                 None => None,
             };
-            Err(super::super::interpreter_control::assert_failure(message.as_deref(), &value))
+            Err(super::super::interpreter_control::assert_failure(
+                message.as_deref(),
+                &value,
+                condition.span,
+            ))
         }
         "len" => {
             let val = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
@@ -696,7 +700,10 @@ pub(super) fn eval_builtin(
             let val = eval_arg(args, 0, Value::Int(0), env, functions, classes, enums, impl_methods)?;
             match val {
                 Value::Int(n) => Ok(Some(Value::Int(n))),
+                // Same bits as `x as i64`, which compiled code uses here.
+                Value::UInt { value, .. } => Ok(Some(Value::Int(value as i64))),
                 Value::Float(f) => Ok(Some(Value::Int(f as i64))),
+                Value::Float32(f) => Ok(Some(Value::Int(f as i64))),
                 // Task #118: int(text) is a TOTAL function everywhere — it never
                 // errors. Parse the longest leading run of decimal digits (after
                 // optional whitespace + sign) and stop at the first non-digit, so
@@ -724,7 +731,9 @@ pub(super) fn eval_builtin(
             let val = eval_arg(args, 0, Value::Float(0.0), env, functions, classes, enums, impl_methods)?;
             match val {
                 Value::Float(f) => Ok(Some(Value::Float(f))),
+                Value::Float32(f) => Ok(Some(Value::Float(f64::from(f)))),
                 Value::Int(n) => Ok(Some(Value::Float(n as f64))),
+                Value::UInt { value, .. } => Ok(Some(Value::Float(value as f64))),
                 // Total, like native `T(text)` (`rt_string_to_float` +
                 // `rt_value_as_float`) and `text.to_float()`: an unparsable
                 // text is 0.0, not an error

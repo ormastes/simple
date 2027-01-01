@@ -767,6 +767,7 @@ impl Lowerer {
         match item {
             Node::Struct(s) => {
                 self.register_unit_shape(&s.name, Some(&s.fields), &s.methods);
+                self.register_generic_identity_methods(&s.name, &s.generic_params, &s.methods);
                 let struct_type_id = self.register_struct(s)?;
                 // Register struct constructor in globals so it can be used as a value
                 self.globals.insert(s.name.clone(), struct_type_id);
@@ -835,6 +836,7 @@ impl Lowerer {
             }
             Node::Class(c) => {
                 self.register_unit_shape(&c.name, Some(&c.fields), &c.methods);
+                self.register_generic_identity_methods(&c.name, &c.generic_params, &c.methods);
                 let class_type_id = self.register_class(c)?;
                 // Register class constructor in globals so it can be used as a value
                 self.globals.insert(c.name.clone(), class_type_id);
@@ -900,6 +902,7 @@ impl Lowerer {
             Node::Impl(impl_block) => {
                 if let Some(type_name) = Self::impl_target_type_name(&impl_block.target_type) {
                     self.register_unit_shape(&type_name, None, &impl_block.methods);
+                    self.register_generic_identity_methods(&type_name, &[], &impl_block.methods);
                     for method in &impl_block.methods {
                         let ret_ty = self.resolve_type_opt(&method.return_type).unwrap_or(TypeId::ANY);
                         let qualified = format!("{}.{}", type_name, method.name);

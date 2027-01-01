@@ -836,6 +836,28 @@ impl MirLowering:
         b.emit_copy(scope, b.emit_call(rsf_rt_operand_v1("rt_object_unscoped", [word], word), [mir_operand_copy(tagged)], word) ?? zero)
         self.builder = b
 
+    me rsf_adopt_own_copy_v2(own: LocalId, scope: LocalId, copied: LocalId, source: LocalId):
+        """Adopt `copied` unless it is the word of `source`: the copy of an absent value or of a boxed option
+        is the source word itself, and that box still belongs to the place that it was read from."""
+        var b = self.builder
+        val word = MirType.i64()
+        val copied_word = b.emit_bitcast(mir_operand_copy(copied), word)
+        val source_word = b.emit_bitcast(mir_operand_copy(source), word)
+        val zero = b.emit_const_int(0)
+        b.emit_copy(own, zero)
+        b.emit_copy(scope, zero)
+        val is_new = b.emit_binop(MirBinOp.Ne, mir_operand_copy(copied_word), mir_operand_copy(source_word), MirType.bool())
+        val name_block = b.new_block(Some("struct_refill_name"))
+        val done_block = b.new_block(Some("struct_refill_named"))
+        b.terminate_if(mir_operand_copy(is_new), name_block, done_block)
+        b.switch_to_block(name_block)
+        self.builder = b
+        self.rsf_adopt_own_block_v2(own, scope, copied)
+        var b_done = self.builder
+        b_done.terminate_goto(done_block)
+        b_done.switch_to_block(done_block)
+        self.builder = b_done
+
     me start_struct_refill_v2(sid: i64, init_expr: HirExpr, init_local: LocalId, bound_local: LocalId, literal_dest: i64, let_copied: bool):
         """At the `Let` of a planned local: free any previous loop iteration's own block,
         record holder local for field slots, and adopt a provably-fresh initial block."""
@@ -899,7 +921,9 @@ impl MirLowering:
                 else:
                     val fresh_deep_lit = direct_or_word and literal_dest >= 0 and init_local.id == literal_dest and self.rsf_init_deep_fresh_v2(init_expr, layout, 0)
                     adopt = fresh_deep_lit or let_copied
-                if adopt:
+                if let_copied:
+                    self.rsf_adopt_own_copy_v2(own, scope, bound_local, init_local)
+                elif adopt:
                     self.rsf_adopt_own_block_v2(own, scope, bound_local)
             elif slot != "" and bound_local.id >= 0 and not is_deep:
                 # Field slot `h.s`: adopt initial `S(..)` literal inside `H(s: S(..), ...)`!
@@ -1285,10 +1309,9 @@ impl MirLowering:
             b_done.emit_copy(own, zero)
             b_done.emit_copy(scope, zero)
         else:
-            val made_word = b_done.emit_bitcast(mir_operand_copy(copied), word)
-            b_done.emit_copy(own, made_word)
-            val tagged = b_done.emit_binop(MirBinOp.BitOr, mir_operand_copy(made_word), mir_operand_copy(one), word)
-            b_done.emit_copy(scope, b_done.emit_call(rsf_rt_operand_v1("rt_object_unscoped", [word], word), [mir_operand_copy(tagged)], word) ?? zero)
+            self.builder = b_done
+            self.rsf_adopt_own_copy_v2(own, scope, copied, value)
+            b_done = self.builder
         b_done.terminate_goto(done_block)
         b_done.switch_to_block(done_block)
         self.builder = b_done

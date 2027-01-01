@@ -5,7 +5,9 @@
 //! a non-enum, so `v` read nil where the interpreter binds 12.
 use simple_parser::Parser;
 
+/// `main` returns a C `int` (todo 1135); a wider result comes from `result`.
 fn jit_evaluate(source: &str) -> i64 {
+    let entry = if source.contains("fn result() -> i64:") { "result" } else { "main" };
     let ast = Parser::new(source).parse().expect("valid source");
     let mut lowerer = simple_compiler::hir::Lowerer::new();
     lowerer.set_strict_mode(false);
@@ -14,7 +16,7 @@ fn jit_evaluate(source: &str) -> i64 {
     let mir = simple_compiler::mir::lower_to_mir(&hir).expect("MIR lowering");
     let mut jit = simple_compiler::codegen::JitCompiler::new_static().expect("static JIT");
     jit.compile_module(&mir).expect("JIT compilation");
-    unsafe { jit.call_i64_void("main").expect("JIT execution") }
+    unsafe { jit.call_i64_void(entry).expect("JIT execution") }
 }
 
 /// Same, with the project-wide enum table the native-project lane supplies.
@@ -48,7 +50,7 @@ fn jit_some_pattern_binds_raw_optional_through_untyped_parameter() {
 /// seed_jit_any_match_bare_some_arm_takes_user_enum_unit_variant_2026-11-27
 #[test]
 fn jit_some_pattern_on_user_enum_through_untyped_parameter() {
-    let source = "enum Opt:\n    Some(i64)\n    Nope\nfn g(x) -> i64:\n    var r = -9\n    match x:\n        Some(v): r = v\n        Nope: r = -5\n    r\nfn main() -> i64:\n    g(Opt.Some(4)) * 10 + g(Opt.Nope) * -1\n";
+    let source = "enum Opt:\n    Some(i64)\n    Nope\nfn g(x) -> i64:\n    var r = -9\n    match x:\n        Some(v): r = v\n        Opt.Nope: r = -5\n    r\nfn main() -> i64:\n    g(Opt.Some(4)) * 10 + g(Opt.Nope) * -1\n";
     assert_eq!(jit_evaluate(source), 45);
 }
 
@@ -67,13 +69,22 @@ fn jit_some_pattern_binds_raw_text_and_bool_optionals() {
     assert_eq!(jit_evaluate(source), 32);
 }
 
-/// A USER enum named `Option` is an ordinary enum object, so its `Some` arm
-/// through an untyped parameter keeps the plain payload read.
-/// seed_builtin_option_name_heuristic_breaks_user_option_enum_2026-08-16
+/// A program cannot declare an enum named `Option`: the name is a built-in type
+/// (owner decision 2026-11-29,
+/// builtin_type_name_shadowing_is_an_undecided_language_question_2026-08-22).
+/// The refusal names the enum; the same enum under another name keeps the
+/// plain payload read through an untyped parameter
+/// (seed_builtin_option_name_heuristic_breaks_user_option_enum_2026-08-16).
 #[test]
-fn jit_user_enum_named_option_binds_payload_through_untyped_parameter() {
+fn user_enum_named_option_is_refused_and_its_twin_binds_payload() {
     let source = "enum Option:\n    Some(i64)\n    None\nfn g(x) -> i64:\n    match x:\n        Some(v): return v\n        None: return 99\n    -9\nfn main() -> i64:\n    g(Option::Some(42)) * 1000 + g(Option::None)\n";
-    assert_eq!(jit_evaluate(source), 42_099);
+    let ast = Parser::new(source).parse().expect("valid source");
+    let error = simple_compiler::hir::Lowerer::new()
+        .lower_module(&ast)
+        .expect_err("an enum named Option must be refused")
+        .to_string();
+    assert!(error.contains("Option") && error.contains("built-in type name"), "{error}");
+    assert_eq!(jit_evaluate(&source.replace("Option", "Choice")), 42_099);
 }
 
 /// A generic builtin `Option<T>` in the project-wide table (legacy std
@@ -192,7 +203,9 @@ fn jit_bare_none_arm_refuses_result_values_through_untyped_parameter() {
 /// that variant) never match, both `None`s do, on the first and later calls.
 #[test]
 fn jit_bare_none_arm_with_shared_owner_discriminants() {
-    let source = "enum Q1:\n    None\n    A(i64)\nenum Q2:\n    None\n    B(i64)\nenum Col:\n    Red\n    Blue\nfn g(x) -> i64:\n    match x:\n        None: return 1\n        _: return 0\n    -9\nfn main() -> i64:\n    var s = 0\n    var i = 0\n    while i < 3:\n        s = s * 10000 + g(Q1.None) * 1000 + g(Q2.None) * 100 + g(Col.Red) * 10 + g(Q2.B(4))\n        i = i + 1\n    s\n";
+    let source = "enum Q1:\n    None\n    A(i64)\nenum Q2:\n    None\n    B(i64)\nenum Col:\n    Red\n    Blue\nfn g(x) -> i64:\n    match x:\n        None: return 1\n        _: return 0\n    -9\nfn main() -> i64:\n    var s = 0\n    var i = 0\n    while i < 3:\n        s = s * 10000 + g(Q1.None) * 1000 + g(Q2.None) * 100 + g(Col.Red) * 10 + g(Q2.B(4))\n        i = i + 1\n    s\n"
+        .replace("fn main()", "fn result()");
+    let source = source.as_str();
     assert_eq!(jit_evaluate(source), 110_011_001_100);
 }
 

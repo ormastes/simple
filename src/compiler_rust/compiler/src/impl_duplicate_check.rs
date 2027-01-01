@@ -5,9 +5,11 @@
 //! definition registered last.
 
 use std::cell::RefCell;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
-use simple_parser::ast::{FunctionDef, Node, Type};
+use simple_parser::ast::{Attribute, Expr, FunctionDef, Mutability, Node, Pattern, Type};
+use simple_parser::token::Span;
 
 thread_local! {
     static DUPLICATE_FN_CHECK_LEVEL_OVERRIDE: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -197,6 +199,157 @@ pub fn find_duplicate_top_level_function_with_level(items: &[Node], level: &str)
     None
 }
 
+fn flatten_owner_of(attributes: &[Attribute]) -> Option<&str> {
+    attributes
+        .iter()
+        .find_map(|a| a.name.strip_prefix(crate::interpreter::FLATTEN_MODULE_OWNER_ATTR_PREFIX))
+}
+
+fn is_conditional(attributes: &[Attribute]) -> bool {
+    attributes.iter().any(|a| a.name == "cfg" || a.name == "when")
+}
+
+/// `true` when both items are immutable values with one type and one literal.
+fn is_same_literal_value(first: &Node, second: &Node) -> bool {
+    let literal = |item: &Node| -> Option<String> {
+        let (ty, value) = match item {
+            Node::Let(d) if d.mutability == Mutability::Immutable => {
+                let ty = match &d.pattern {
+                    Pattern::Typed { ty, .. } => Some(ty),
+                    _ => d.ty.as_ref(),
+                };
+                (ty, d.value.as_ref()?)
+            }
+            Node::Const(d) => (d.ty.as_ref(), &d.value),
+            _ => return None,
+        };
+        matches!(
+            value,
+            Expr::Integer(_) | Expr::TypedInteger(..) | Expr::Float(_) | Expr::TypedFloat(..) | Expr::Bool(_) | Expr::String(_)
+        )
+        .then(|| format!("{ty:?} {value:?}"))
+    };
+    literal(first).is_some_and(|value| literal(second) == Some(value))
+}
+
+fn single_binding_name(pattern: &Pattern) -> Option<&str> {
+    match pattern {
+        Pattern::Identifier(name) | Pattern::MutIdentifier(name) | Pattern::MoveIdentifier(name) => Some(name.as_str()),
+        Pattern::Typed { pattern, .. } => single_binding_name(pattern),
+        _ => None,
+    }
+}
+
+const SESSION_SOURCE_NAME: &str = "__simple_session_source";
+
+/// The last line of a source that the REPL or a doctest puts together from the
+/// inputs of one session: there a later input may declare a name again.
+pub const SESSION_SOURCE_LINE: &str = "const __simple_session_source = nil\n";
+
+/// Every second top-level struct, class, enum, trait, type alias or module-level
+/// value of one name and kind in one module, rendered as one diagnostic.
+///
+/// Mirrors the pure-Simple frontend (`module_assembly.spl`), including its
+/// wording and its rule that only declarations of the same kind collide.
+/// - `_` and compiler-made names (`__simple_*` markers, `__generic_*`) are skipped.
+/// - Declarations carrying `@cfg`/`@when` are skipped, as for functions.
+/// - A REPL or doctest session ([`SESSION_SOURCE_LINE`]) is not checked.
+/// - In a flattened unit only declarations of the same owner module are compared.
+///   A module flattened twice repeats a declaration at the same span; that is not
+///   a second declaration.
+/// - An immutable value repeated with the same type and the same literal is a
+///   warning here and an error in the pure-Simple frontend: the frozen copy of
+///   `src/os/kernel/arch/x86_32/privilege_abi.spl` has one (`X86_32_KMAP_VA`),
+///   already removed in simple-os. No program can tell the two apart.
+pub fn find_duplicate_top_level_decl(items: &[Node]) -> Option<String> {
+    use crate::interpreter::FLATTEN_GLOBAL_OWNER_MARKER_PREFIX;
+
+    if matches!(items.last(), Some(Node::Const(c)) if c.name == SESSION_SOURCE_NAME) {
+        return None;
+    }
+    const ENTRY: &str = "<entry>";
+    let is_flattened = items
+        .iter()
+        .any(|item| matches!(item, Node::Const(c) if c.name.starts_with("__simple_flatten_")));
+    let mut seen: HashMap<(&str, &str, &str), (Span, &Node)> = HashMap::new();
+    let mut problems: Vec<String> = Vec::new();
+    // Owner named by the marker directly before a flattened global.
+    let mut global_owner: Option<&str> = None;
+    for item in items {
+        let marker_owner = global_owner.take();
+        let (key_kind, label, name, span, owner) = match item {
+            Node::Struct(d) if !is_conditional(&d.attributes) => {
+                ("struct", "struct", d.name.as_str(), d.span, flatten_owner_of(&d.attributes))
+            }
+            Node::Class(d) if !is_conditional(&d.attributes) => {
+                ("class", "class", d.name.as_str(), d.span, flatten_owner_of(&d.attributes))
+            }
+            Node::Enum(d) if !is_conditional(&d.attributes) => {
+                ("enum", "enum", d.name.as_str(), d.span, flatten_owner_of(&d.attributes))
+            }
+            Node::TypeAlias(d) if !is_conditional(&d.attributes) => {
+                ("type alias", "type alias", d.name.as_str(), d.span, flatten_owner_of(&d.attributes))
+            }
+            Node::Trait(d) => {
+                // A trait has no attributes: its methods carry the owner, so the
+                // module of a trait without methods is unknown once flattened.
+                if d.methods.is_empty() && is_flattened {
+                    continue;
+                }
+                let owner = d.methods.iter().find_map(|m| flatten_owner_of(&m.attributes));
+                ("trait", "trait", d.name.as_str(), d.span, owner)
+            }
+            Node::Let(d) => {
+                let Some(name) = single_binding_name(&d.pattern) else { continue };
+                let label = if d.mutability == Mutability::Mutable {
+                    "module-level var"
+                } else {
+                    "module-level val"
+                };
+                ("value", label, name, d.span, marker_owner)
+            }
+            Node::Const(d) => {
+                if let Some(owner) = d.name.strip_prefix(FLATTEN_GLOBAL_OWNER_MARKER_PREFIX) {
+                    global_owner = Some(owner);
+                    continue;
+                }
+                if is_conditional(&d.attributes) {
+                    continue;
+                }
+                ("value", "module-level const", d.name.as_str(), d.span, marker_owner)
+            }
+            Node::Static(d) if !is_conditional(&d.attributes) => {
+                ("value", "module-level static", d.name.as_str(), d.span, marker_owner)
+            }
+            _ => continue,
+        };
+        if name == "_" || name.starts_with("__simple_") || name.starts_with("__generic_") {
+            continue;
+        }
+        match seen.entry((owner.unwrap_or(ENTRY), key_kind, name)) {
+            Entry::Vacant(slot) => {
+                slot.insert((span, item));
+            }
+            Entry::Occupied(first) => {
+                let (first_span, first_item) = *first.get();
+                if first_span == span {
+                    continue;
+                }
+                let message = format!(
+                    "duplicate {label} `{name}`: defined at line {} and again at line {}",
+                    first_span.line, span.line
+                );
+                if is_same_literal_value(first_item, item) {
+                    eprintln!("warning: {message} with the same value; remove one");
+                } else {
+                    problems.push(message);
+                }
+            }
+        }
+    }
+    (!problems.is_empty()).then(|| problems.join("; "))
+}
+
 fn impl_target_base_name(ty: &Type) -> Option<&str> {
     match ty {
         Type::Simple(name) | Type::Generic { name, .. } => Some(name.as_str()),
@@ -270,7 +423,8 @@ pub fn find_unit_me_method(items: &[Node]) -> Option<String> {
 mod tests {
     use super::let_literal_mismatch;
     use super::{
-        find_duplicate_impl_method, find_duplicate_top_level_function_with_level, find_unit_me_method,
+        find_duplicate_impl_method, find_duplicate_top_level_decl, find_duplicate_top_level_function_with_level,
+        find_unit_me_method,
     };
     use simple_parser::Parser;
 
@@ -377,6 +531,93 @@ mod tests {
             .parse()
             .expect("parse method_and_fn");
         assert!(find_duplicate_top_level_function_with_level(&method_and_fn.items, "").is_none());
+    }
+
+    fn decl_check(src: &str) -> Option<String> {
+        find_duplicate_top_level_decl(&Parser::new(src).parse().expect("fixture").items)
+    }
+
+    #[test]
+    fn second_top_level_type_or_value_of_one_name_is_reported() {
+        for (src, want) in [
+            ("struct P:\n    a: i64\nstruct P:\n    a: i64\n    b: i64\n", "duplicate struct `P`: defined at line 1 and again at line 3"),
+            ("class C:\n    a: i64\nclass C:\n    b: i64\n", "duplicate class `C`: defined at line 1 and again at line 3"),
+            ("enum E:\n    A\nenum E:\n    B\n", "duplicate enum `E`: defined at line 1 and again at line 3"),
+            ("trait T:\n    fn x() -> i64\ntrait T:\n    fn y() -> i64\n", "duplicate trait `T`: defined at line 1 and again at line 3"),
+            ("type A = i64\ntype A = text\n", "duplicate type alias `A`: defined at line 1 and again at line 2"),
+            ("val L: i64 = 1\nval L: i64 = 2\n", "duplicate module-level val `L`: defined at line 1 and again at line 2"),
+            ("var N = 1\nvar N = 2\n", "duplicate module-level var `N`: defined at line 1 and again at line 2"),
+            ("val M = 1\nvar M = 2\n", "duplicate module-level var `M`: defined at line 1 and again at line 2"),
+            ("val W: i64 = 1\nval W: u32 = 1\n", "duplicate module-level val `W`: defined at line 1 and again at line 2"),
+            ("var V = 1\nvar V = 1\n", "duplicate module-level var `V`: defined at line 1 and again at line 2"),
+            ("const K = 1\nconst K = 2\n", "duplicate module-level const `K`: defined at line 1 and again at line 2"),
+        ] {
+            assert_eq!(decl_check(src).as_deref(), Some(want), "source: {src}");
+        }
+        let both = decl_check("struct P:\n    a: i64\nstruct P:\n    b: i64\nval L = 1\nval L = 2\n").unwrap();
+        assert!(both.contains("`P`") && both.contains("`L`"), "got: {both}");
+    }
+
+    #[test]
+    fn distinct_scopes_kinds_and_discards_are_not_duplicate_declarations() {
+        for src in [
+            "struct A:\n    x: i64\nstruct B:\n    x: i64\nval a = 1\nval b = 2\n",
+            "val _ = 1\nval _ = 2\n",
+            "val SAME: u32 = 0xFFBFF000\nval SAME: u32 = 0xFFBFF000\n",
+            "var n = 1\nn = 2\nn = 3\n",
+            "val x = 1\nfn f() -> i64:\n    val x = 2\n    val x = 3\n    x\n",
+            "@cfg(x86_64)\nstruct P:\n    a: i64\n@cfg(not(x86_64))\nstruct P:\n    b: i64\n",
+        ] {
+            assert_eq!(decl_check(src), None, "source: {src}");
+        }
+    }
+
+    #[test]
+    fn flattened_declarations_are_compared_per_owner_module() {
+        use crate::interpreter::{FLATTEN_GLOBAL_OWNER_MARKER_PREFIX, FLATTEN_MODULE_OWNER_ATTR_PREFIX};
+        use simple_parser::ast::Node;
+        let owned = |src: &str, owner: &str| -> Vec<Node> {
+            let mut out = Vec::new();
+            for mut item in Parser::new(src).parse().expect("fixture").items {
+                match &mut item {
+                    Node::Struct(d) => {
+                        let attribute = simple_parser::ast::Attribute {
+                            span: d.span,
+                            name: format!("{FLATTEN_MODULE_OWNER_ATTR_PREFIX}{owner}"),
+                            value: None,
+                            args: None,
+                            named_args: None,
+                        };
+                        d.attributes.push(attribute);
+                    }
+                    Node::Let(_) => {
+                        let mut tag = Parser::new("const MARKER = nil\n").parse().expect("marker");
+                        let Node::Const(c) = &mut tag.items[0] else { panic!("const") };
+                        c.name = format!("{FLATTEN_GLOBAL_OWNER_MARKER_PREFIX}{owner}");
+                        out.push(tag.items.remove(0));
+                    }
+                    _ => {}
+                }
+                out.push(item);
+            }
+            out
+        };
+        let decls = "struct P:\n    a: i64\nval L = 1\n";
+        let shifted = "# moved\nstruct P:\n    a: i64\nval L = 1\n";
+        let mut two_modules = owned(decls, "/a.spl");
+        two_modules.extend(owned(shifted, "/b.spl"));
+        two_modules.extend(Parser::new(shifted).parse().expect("entry").items);
+        assert_eq!(find_duplicate_top_level_decl(&two_modules), None);
+
+        let mut flattened_twice = owned(decls, "/a.spl");
+        flattened_twice.extend(owned(decls, "/a.spl"));
+        assert_eq!(find_duplicate_top_level_decl(&flattened_twice), None);
+
+        let mut one_module = owned(decls, "/a.spl");
+        let other_value = shifted.replace("val L = 1", "val L = 2");
+        one_module.extend(owned(&other_value, "/a.spl"));
+        let message = find_duplicate_top_level_decl(&one_module).expect("duplicate inside one owner");
+        assert!(message.contains("struct `P`") && message.contains("val `L`"), "got: {message}");
     }
 
     #[test]

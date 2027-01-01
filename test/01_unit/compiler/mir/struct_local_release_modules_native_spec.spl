@@ -1,0 +1,124 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLoweringStmts/assignments_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+"""
+# The release of a struct local in a program of several modules
+
+Prevention for doc/08_tracking/bug/native_struct_store_leaks_old_block_2026-12-30.md
+
+The struct, the functions that keep a value and the functions with many returns are in
+three modules, so no module sees the bodies of the others. Several live locals end at
+each return. A block that is freed twice or too early changes the sum, because the
+values that were kept are read again after many later allocations. A block that is
+never freed shows as growth.
+"""
+
+# @tag: unit, compiler, native, memory
+
+use std.spec.*
+use test.helpers.native_modules_run.{native_modules_output}
+
+val SHAPES = r"""pub struct S:
+    a: i64
+    b: i64
+    c: i64
+    d: i64
+pub class Shelf:
+    kept: [S]
+    last: S
+pub fn shapes() -> [S]: [S(a: 1, b: 2, c: 3, d: 4), S(a: 5, b: 6, c: 7, d: 8), S(a: 9, b: 10, c: 11, d: 12)]
+pub fn put(shelf: Shelf, s: S):
+    shelf.kept.push(s)
+    shelf.last = s
+pub fn same(s: S) -> S: s
+"""
+
+val WORK = r"""use m.shapes.{S, Shelf, put, same}
+pub fn many_ends(xs: [S], i: i64) -> i64:
+    var f = S(a: i, b: 0, c: 0, d: 0)
+    var g = S(a: i, b: 1, c: 0, d: 0)
+    var h = S(a: i, b: 2, c: 0, d: 0)
+    if i % 7 == 0: return f.a + g.b + h.b
+    f = xs[i % 3]
+    if i % 7 == 1: return f.a + g.b + h.b
+    g = xs[(i + 1) % 3]
+    if i % 7 == 2: return f.a + g.b + h.b
+    h = xs[(i + 2) % 3]
+    if i % 7 == 3: return f.a + g.b + h.b
+    f.a + g.a + h.a
+pub fn checked(xs: [S], i: i64) -> Result<i64, text>:
+    var f = S(a: i, b: 0, c: 0, d: 0)
+    f = xs[i % 3]
+    val n = even(i)?
+    f = xs[(i + 1) % 3]
+    Ok(n + f.b)
+fn even(i: i64) -> Result<i64, text>:
+    if i % 2 == 0: Ok(i) else: Err("odd")
+pub fn leave(shelf: Shelf, xs: [S], i: i64) -> S:
+    var f = S(a: i, b: 0, c: 0, d: 0)
+    var g = S(a: i, b: 0, c: 0, d: 0)
+    f = xs[i % 3]
+    g = xs[(i + 1) % 3]
+    f.a = i
+    g.a = i * 2
+    if i % 3 == 0:
+        put(shelf, g)
+        return f
+    if i % 3 == 1:
+        return same(g)
+    put(shelf, f)
+    f
+"""
+
+val APP = r"""use m.shapes.{S, Shelf, shapes}
+use m.work.{many_ends, checked, leave}
+extern fn rt_process_rss_kib() -> i64
+fn main():
+    val xs = shapes()
+    val shelf = Shelf(kept: [], last: xs[0])
+    var back: [S] = []
+    for i in 0..60: back.push(leave(shelf, xs, i))
+    var t = 0
+    var before = 0
+    for i in 0..1100000:
+        if i == 100000: before = rt_process_rss_kib()
+        t = t + many_ends(xs, i)
+    print(if rt_process_rss_kib() - before < 8000: "flat" else: "grew")
+    print "{t}"
+    var c = 0
+    for i in 0..1000: c = c + (checked(xs, i) ?? 1)
+    var s = 0
+    for k in shelf.kept: s = s + k.a * 3 + k.d
+    for b in back: s = s + b.a * 5 + b.c
+    print "{c} {s} {shelf.kept.len()} {shelf.last.a} {xs[0].a} {xs[1].a} {xs[2].a}"
+"""
+
+# The sums as the language defines them.
+fn many_ends_sum() -> i64:
+    val a = [1, 5, 9]
+    var t = 0
+    for i in 0..1100000:
+        val r = i % 7
+        if r == 0: t = t + i + 3
+        elif r == 1: t = t + a[i % 3] + 3
+        elif r == 2: t = t + a[i % 3] + a[(i + 1) % 3] + 3
+        elif r == 3: t = t + a[i % 3] + a[(i + 1) % 3] + a[(i + 2) % 3] + 2
+        else: t = t + 15
+    t
+
+fn left_sum() -> i64:
+    var s = 0
+    for i in 0..60:
+        val f = i % 3
+        val g = (i + 1) % 3
+        if f == 0: s = s + (i * 2) * 3 + g * 4 + 4 + i * 5 + f * 4 + 3
+        elif f == 1: s = s + (i * 2) * 5 + g * 4 + 3
+        else: s = s + i * 3 + f * 4 + 4 + i * 5 + f * 4 + 3
+    s
+
+describe "struct locals with several returns, in three modules":
+    it "frees each block once and none that another module kept":
+        var c = 0
+        for i in 0..1000: c = c + (if i % 2 == 0: i + ((i + 1) % 3) * 4 + 2 else: 1)
+        expect(native_modules_output(["m.shapes", "m.work", "app"], [SHAPES, WORK, APP], "struct_release_modules")).to_equal(
+            "flat\n{many_ends_sum()}\n{c} {left_sum()} 40 59 1 5 9\n")

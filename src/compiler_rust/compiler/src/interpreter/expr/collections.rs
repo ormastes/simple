@@ -365,6 +365,7 @@ pub(super) fn eval_collection_expr(
                 match opt {
                     Some(e) => {
                         let v = evaluate_expr(e, env, functions, classes, enums, impl_methods)?;
+                        crate::interpreter::interpreter_call::stop_absent_accessor(e, &v, env, functions, classes)?;
                         match v {
                             Value::Int(_) | Value::UInt { .. } => Ok(Some(v)),
                             other => Ok(Some(Value::Int(other.as_int()?))),
@@ -564,6 +565,7 @@ pub(super) fn eval_collection_expr(
             // Option/Result payload before dispatching on the collection kind.
             let recv_val = try_unwrap_option_or_result(&recv_val).unwrap_or(recv_val);
             let idx_val = evaluate_expr(index, env, functions, classes, enums, impl_methods)?;
+            crate::interpreter::interpreter_call::stop_absent_accessor(index, &idx_val, env, functions, classes)?;
 
             // Check if idx_val is a range object for slicing
             if let Value::Object { class, fields } = &idx_val {

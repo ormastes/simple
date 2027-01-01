@@ -499,6 +499,9 @@ impl<'a> Parser<'a> {
             let forwards = std::mem::take(&mut self.trait_alias_forwards);
             expand_trait_alias_forwards(&mut items, &forwards)?;
         }
+        if let Some(error) = crate::assign_before_decl::find(&items) {
+            return Err(error);
+        }
         self.debug_trace(&format!("Finished parse(), {} items", items.len()));
         if std::env::var_os("SIMPLE_TRY_PROBE").is_some() {
             let dump = format!("{:?}", items);
