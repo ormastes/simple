@@ -1,0 +1,273 @@
+# @cover src/compiler/50.mir/_MirLowering/struct_param_read_only_v1.spl
+"""
+# Cross-module imported read-only callees, `stack.push(if ...)`, and builtin `Ok`/`Err`/`Some` elide struct-param copies
+
+Reproducer spec for `struct_param_copied_when_callee_is_imported_2026-12-31`:
+verifies that by-value struct parameter entry container deep-cloning (`rt_dict_new`,
+`rt_dict_keys`, `m6_arrfield_clone`, `arrcopy_body`) is elided across modules when
+a reader calls proven-harmless imported functions and value-struct methods (including
+3-module transitive chains, recursive imported helpers, module-qualified and aliased
+imports, and fresh-struct-returning imported factories), as well as `stack.push(if ...)`
+and explicit builtin `Ok(...)` / `Err(...)` / `Some(...)` wrapper constructors + `?`.
+"""
+
+# @tag: unit, compiler, mir
+
+use std.spec.{describe, it, expect, step}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_definitions.{HirModule}
+use compiler.hir.module_initialization_order.{imported_module_statements_as_initializers}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_data.{MirInstKind, MirOperandKind, MirConstValue, MirModule}
+use test.helpers.native_program_run.{native_program_settings}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val LEAF_SRC = """
+pub fn step_delta(k: i64) -> i64:
+    k + 3
+
+pub fn count_down(k: i64) -> i64:
+    if k <= 0:
+        return 0
+    1 + count_down(k - 1)
+"""
+
+val QTY_SRC = """
+use leaf.{step_delta, count_down}
+
+pub struct Quantity:
+    num: i64
+    den: i64
+
+impl Quantity:
+    pub fn weight() -> i64:
+        self.num + self.den
+
+    pub fn negated_method() -> Quantity:
+        Quantity(num: 0 - self.num, den: self.den)
+
+pub fn bump(k: i64) -> i64:
+    k + 1
+
+pub fn weight_fn(a: Quantity) -> i64:
+    a.num + a.den + step_delta(0)
+
+pub fn negated(a: Quantity) -> Quantity:
+    Quantity(num: 0 - a.num, den: a.den)
+
+pub fn rec_sum(a: Quantity, n: i64) -> i64:
+    a.num + count_down(n)
+
+pub fn checked_neg(a: Quantity, ok_flag: bool) -> Result<Quantity, text>:
+    if ok_flag:
+        Ok(Quantity(num: 0 - a.num, den: a.den))
+    else:
+        Err("neg_disabled")
+"""
+
+val MAIN_SRC = """
+use qty
+use qty.{Quantity, bump, weight_fn, negated, rec_sum, checked_neg}
+use qty.{bump as bump_alias}
+
+struct Scope:
+    at: Dict<text, i64>
+    values: [Quantity]
+
+fn reader_bump(names: Scope, i: i64) -> i64:
+    var stack: [Quantity] = []
+    stack.push(names.values[i])
+    stack[0].num + bump(i)
+
+fn reader_qualified_and_alias(names: Scope, i: i64) -> i64:
+    names.values[i].num + qty.bump(i) + bump_alias(i)
+
+fn reader_weight_local_and_entry(names: Scope, i: i64) -> i64:
+    val local_q = Quantity(num: 5, den: 2)
+    weight_fn(local_q) + weight_fn(names.values[i]) + rec_sum(names.values[i], 2)
+
+fn reader_negated_push(names: Scope, i: i64) -> i64:
+    val a = names.values[i]
+    val r = negated(a)
+    var stack: [Quantity] = []
+    stack.push(Quantity(num: r.num + 1, den: r.den))
+    stack.push(negated(names.values[i]))
+    stack[0].num + stack[1].num
+
+fn reader_imported_methods(names: Scope, i: i64) -> i64:
+    var stack: [Quantity] = []
+    stack.push(names.values[i].negated_method())
+    stack[0].weight() + names.values[i].weight()
+
+fn reader_push_if_fresh(names: Scope, i: i64, flag: bool) -> i64:
+    var stack: [Quantity] = []
+    stack.push(if flag: negated(names.values[i]) else: Quantity(num: 100, den: 1))
+    stack[0].num + bump(i)
+
+fn reader_push_if_place_and_elif(names: Scope, i: i64, mode: i64) -> i64:
+    var stack: [Quantity] = []
+    stack.push(if mode == 0: names.values[i] elif mode == 1: negated(names.values[i]) else: names.values[0])
+    stack[0].num = stack[0].num + 50
+    stack[0].num
+
+fn reader_ok_err_scalar(names: Scope, key: text) -> Result<i64, text>:
+    if not names.at.contains_key(key):
+        return Err("missing")
+    val idx = names.at[key]
+    Ok(names.values[idx].num + bump(idx))
+
+fn reader_some_none_scalar(names: Scope, key: text) -> Option<i64>:
+    if not names.at.contains_key(key):
+        return None
+    val idx = names.at[key]
+    Some(names.values[idx].num + bump(idx))
+
+fn reader_eval_engineering(names: Scope, i: i64, flag: bool) -> Result<Quantity, text>:
+    val q = checked_neg(names.values[i], true)?
+    var stack: [Quantity] = []
+    stack.push(if flag: q else: names.values[i])
+    stack[0].num = stack[0].num + bump(i)
+    Ok(stack[0])
+
+fn main():
+    var names = Scope(at: {}, values: [])
+    names.at["a"] = 0
+    names.at["b"] = 1
+    names.values.push(Quantity(num: 10, den: 3))
+    names.values.push(Quantity(num: 20, den: 4))
+
+    print "bump {reader_bump(names, 1)}"
+    print "qual {reader_qualified_and_alias(names, 1)}"
+    print "weight {reader_weight_local_and_entry(names, 0)}"
+    print "neg_push {reader_negated_push(names, 0)}"
+    print "methods {reader_imported_methods(names, 0)}"
+    print "if_fresh {reader_push_if_fresh(names, 0, true)} {reader_push_if_fresh(names, 0, false)}"
+    print "if_place {reader_push_if_place_and_elif(names, 1, 0)} {reader_push_if_place_and_elif(names, 1, 1)} {reader_push_if_place_and_elif(names, 1, 2)}"
+    val ok1 = match reader_ok_err_scalar(names, "b"):
+        case Ok(v): v
+        case Err(_): -1
+    val err1 = match reader_ok_err_scalar(names, "z"):
+        case Ok(_): "ok"
+        case Err(e): e
+    print "ok_err {ok1} {err1}"
+    val some1 = reader_some_none_scalar(names, "a") ?? -1
+    val none1 = reader_some_none_scalar(names, "z") ?? -9
+    print "some_none {some1} {none1}"
+    val ev_t = match reader_eval_engineering(names, 0, true):
+        case Ok(q): q.num
+        case Err(_): -999
+    val ev_f = match reader_eval_engineering(names, 0, false):
+        case Ok(q): q.num
+        case Err(_): -999
+    print "eval {ev_t} {ev_f}"
+    print "caller {names.values[0].num} {names.values[1].num}"
+"""
+
+var _MAIN_MIR_CACHE: MirModule? = None
+
+fn lowered_main_mir() -> MirModule:
+    if val cached = _MAIN_MIR_CACHE:
+        return cached
+    val names = ["leaf", "qty", "main"]
+    val srcs = [LEAF_SRC, QTY_SRC, MAIN_SRC]
+    var parsed_mods: Dict<text, ParserModule> = {}
+    var files: [SourceFile] = []
+    var i = 0
+    while i < names.len():
+        val mname = names[i]
+        val path = mname + ".spl"
+        val parsed = parse_full_frontend(srcs[i], path, mname, Logger(level: 0))
+        parsed_mods[mname] = if i + 1 < names.len(): imported_module_statements_as_initializers(parsed) else: parsed
+        files.push(SourceFile(path: path, content: srcs[i], module_name: mname))
+        i = i + 1
+    val surfaces = module_surfaces_from_modules(parsed_mods, files).unwrap()
+    var hirs: [HirModule] = []
+    var closure: Dict<text, HirModule> = {}
+    for mname in names:
+        var hl = hirlowering_for_module(mname, surfaces)
+        val hir = hl.lower_module(parsed_mods[mname])
+        hirs.push(hir)
+        closure[mname] = hir
+    val main_hir = hirs[2]
+    var lowering = MirLowering.new(main_hir.symbols)
+    lowering.use_build_settings(native_program_settings(false))
+    for mname in names:
+        lowering.prescan_module_struct_names(closure, mname)
+    lowering.prescan_literal_lend_closure_v1(closure)
+    val mir = lowering.lower_module(main_hir, hirs, true)
+    _MAIN_MIR_CACHE = Some(mir)
+    mir
+
+fn count_mir_calls(mir: MirModule, fn_name: text, callee_name: text) -> i64:
+    var count = -1
+    for mfn in mir.functions.values():
+        if mfn.name == fn_name or mfn.name.ends_with(".{fn_name}") or mfn.name.ends_with("__{fn_name}") or mfn.name.ends_with("::{fn_name}"):
+            count = 0
+            for blk in mfn.blocks:
+                for inst in blk.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, func_op, _):
+                            match func_op.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == callee_name:
+                                        count = count + 1
+                                case _: ()
+                        case _: ()
+    count
+
+fn count_mir_block_prefix(mir: MirModule, fn_name: text, label_prefix: text) -> i64:
+    var count = -1
+    for mfn in mir.functions.values():
+        if mfn.name == fn_name or mfn.name.ends_with(".{fn_name}") or mfn.name.ends_with("__{fn_name}") or mfn.name.ends_with("::{fn_name}"):
+            count = 0
+            for blk in mfn.blocks:
+                if val label = blk.label:
+                    if label.starts_with(label_prefix):
+                        count = count + 1
+    count
+
+describe "imported read-only callees, stack.push(if ...), and builtin Ok/Err/Some elide struct-param copies":
+    it "emits zero entry container deep-copies in MIR across all 10 cross-module and conditional/wrapper reader forms":
+        step("Verify zero rt_dict_new, rt_dict_keys, m6_arrfield_clone, and arrcopy_body in every reader")
+        val mir = lowered_main_mir()
+        for reader in [
+            "reader_bump",
+            "reader_qualified_and_alias",
+            "reader_weight_local_and_entry",
+            "reader_negated_push",
+            "reader_imported_methods",
+            "reader_push_if_fresh",
+            "reader_push_if_place_and_elif",
+            "reader_ok_err_scalar",
+            "reader_some_none_scalar",
+            "reader_eval_engineering"
+        ]:
+            expect("{reader} rt_dict_new={count_mir_calls(mir, reader, "rt_dict_new")}").to_equal("{reader} rt_dict_new=0")
+            expect("{reader} rt_dict_keys={count_mir_calls(mir, reader, "rt_dict_keys")}").to_equal("{reader} rt_dict_keys=0")
+            expect("{reader} m6_arrfield_clone={count_mir_block_prefix(mir, reader, "m6_arrfield_clone")}").to_equal("{reader} m6_arrfield_clone=0")
+            expect("{reader} arrcopy_body={count_mir_block_prefix(mir, reader, "arrcopy_body")}").to_equal("{reader} arrcopy_body=0")
+
+    it "computes exact values and preserves caller struct isolation on native LLVM execution":
+        step("Compile and execute the 3-module program natively via LLVM")
+        val out = native_modules_output(["leaf", "qty", "main"], [LEAF_SRC, QTY_SRC, MAIN_SRC], "struct_param_imported_callee_repro")
+        expect(out).to_equal([
+            "bump 22",
+            "qual 24",
+            "weight 38",
+            "neg_push -19",
+            "methods 6",
+            "if_fresh -9 101",
+            "if_place 70 30 60",
+            "ok_err 22 missing",
+            "some_none 11 -9",
+            "eval -9 11",
+            "caller 10 20",
+            ""
+        ].join("\n"))
