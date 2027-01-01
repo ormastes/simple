@@ -149,6 +149,10 @@ impl MirLowering:
                         return true
                     match de.kind:
                         case HirTypeKind.Char | HirTypeKind.Float(_) | HirTypeKind.Int(_, _) | HirTypeKind.Bool | HirTypeKind.Optional(_): return true
+                        case HirTypeKind.Array(ae, _) | HirTypeKind.Slice(ae):
+                            match ae.kind:
+                                case HirTypeKind.Float(64) | HirTypeKind.Int(64, false) | HirTypeKind.Int(8, false): return true
+                                case _: ()
                         case HirTypeKind.Tuple(_):
                             if self.tuple_needs_slot_types_v1(de):
                                 return true
@@ -847,21 +851,66 @@ impl MirLowering:
             return Some(result)
         None
 
-    me hir_expr_is_static_f64_v1(expr: HirExpr) -> bool:
+    me hir_expr_is_static_f64_v1(expr: HirExpr, depth: i64 = 0) -> bool:
         """True when `expr` is f64 from its own shape: a float literal, an
-        expression HIR typed f64, the negation of one, or `+ - * /` with such
-        an operand (arithmetic with a float operand yields a float)."""
+        expression HIR typed f64, a raw-f64 local/param, a declared-f64 field,
+        a `[f64]` index, a tuple-slot f64 projection, a call returning f64, the
+        negation of one, or `+ - * / %` with such an operand."""
+        if depth > 16:
+            return false
         match expr.kind:
             case HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _):
                 return true
+            case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                val loc = self.find_local(sym.id)
+                if loc.id >= 0 and self.local_is_raw_f64_v1(loc):
+                    return true
+            case HirExprKind.Field(base, field_name, _):
+                if val ft = self.declared_field_hir_type(base, field_name):
+                    match ft.kind:
+                        case HirTypeKind.Float(bits):
+                            if bits == 64:
+                                return true
+                        case _: ()
+            case HirExprKind.Index(base, _):
+                if val bty = self.receiver_declared_type(base):
+                    match bty.kind:
+                        case HirTypeKind.Array(elem_t, _) | HirTypeKind.Slice(elem_t):
+                            match elem_t.kind:
+                                case HirTypeKind.Float(bits):
+                                    if bits == 64:
+                                        return true
+                                case _: ()
+                        case _: ()
+            case HirExprKind.TupleIndex(base, slot):
+                if val bty = self.receiver_declared_type(base):
+                    match bty.kind:
+                        case HirTypeKind.Tuple(elems):
+                            if slot >= 0 and slot < elems.len():
+                                match elems[slot].kind:
+                                    case HirTypeKind.Float(bits):
+                                        if bits == 64:
+                                            return true
+                                    case _: ()
+                        case _: ()
+            case HirExprKind.Call(callee, _, _):
+                match callee.kind:
+                    case HirExprKind.Var(csym) | HirExprKind.NamedVar(csym, _):
+                        if val rty = self.resolved_call_hir_return_type(csym):
+                            match rty.kind:
+                                case HirTypeKind.Float(bits):
+                                    if bits == 64:
+                                        return true
+                                case _: ()
+                    case _: ()
             case HirExprKind.Unary(unary_op, operand):
                 match unary_op:
-                    case HirUnaryOp.Neg: return self.hir_expr_is_static_f64_v1(operand)
+                    case HirUnaryOp.Neg: return self.hir_expr_is_static_f64_v1(operand, depth + 1)
                     case _: ()
             case HirExprKind.Binary(binary_op, left, right):
                 match binary_op:
-                    case HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div:
-                        return self.hir_expr_is_static_f64_v1(left) or self.hir_expr_is_static_f64_v1(right)
+                    case HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod:
+                        return self.hir_expr_is_static_f64_v1(left, depth + 1) or self.hir_expr_is_static_f64_v1(right, depth + 1)
                     case _: ()
             case _: ()
         if expr.has_type_:

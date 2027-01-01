@@ -611,6 +611,185 @@ fn m6_find_single_fresh_local_init_v1(fn_def: HirFunction, sym_id: i64, leaves: 
         return None
     found
 
+fn m6_find_single_fresh_bare_return_local_init_v1(fn_def: HirFunction, sym_id: i64, leaves: [HirExpr]) -> HirExpr?:
+    """If `sym_id` is a non-param local initialized once at top level of
+    `fn_def.body.stmts` with no shadowing/reassignment/capture anywhere in
+    `fn_def.body` and EVERY mention outside its `Let` is a bare return leaf,
+    return its initializer."""
+    for p in fn_def.params:
+        if p.symbol.id == sym_id:
+            return None
+    var found: HirExpr? = None
+    var let_idx: i64 = -1
+    var count: i64 = 0
+    var si = 0
+    while si < fn_def.body.stmts.len():
+        val st = fn_def.body.stmts[si]
+        match st.kind:
+            case HirStmtKind.Let(lsym, _, init):
+                if lsym.id == sym_id:
+                    found = Some(init)
+                    let_idx = si
+                    count = count + 1
+            case _: ()
+        si = si + 1
+    if count != 1 or let_idx < 0:
+        return None
+    if val init_e = found:
+        if rsf_mentioned_v1(HirNode.Expr(init_e), sym_id):
+            return None
+    var work: [HirNode] = []
+    si = 0
+    while si < fn_def.body.stmts.len():
+        if si != let_idx:
+            work.push(HirNode.Stmt(fn_def.body.stmts[si]))
+        si = si + 1
+    if fn_def.body.has:
+        work.push(HirNode.Expr(fn_def.body.value))
+    var total_mentions: i64 = 0
+    var wi = 0
+    while wi < work.len():
+        val node = work[wi]
+        wi = wi + 1
+        var descend = true
+        match node:
+            case HirNode.Stmt(stmt):
+                match stmt.kind:
+                    case HirStmtKind.Let(lsym, _, _):
+                        if lsym.id == sym_id:
+                            return None
+                    case HirStmtKind.Assign(target, _, _):
+                        if rsf_bare_symbol_v1(target) == sym_id:
+                            return None
+                    case _: ()
+            case HirNode.Expr(expr):
+                match expr.kind:
+                    case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                        if sym.id == sym_id:
+                            total_mentions = total_mentions + 1
+                            descend = false
+                    case HirExprKind.For(vsym, _, _, _):
+                        if vsym.id == sym_id:
+                            return None
+                    case HirExprKind.Lambda(_, _, _):
+                        if rsf_mentioned_v1(node, sym_id):
+                            return None
+                        descend = false
+                    case _: ()
+            case _: ()
+        if descend:
+            for child in hir_children_of(node):
+                work.push(child)
+    var leaf_mentions: i64 = 0
+    for leaf in leaves:
+        var cur = leaf
+        var unwrap_steps = 0
+        while unwrap_steps < 4:
+            unwrap_steps = unwrap_steps + 1
+            match cur.kind:
+                case HirExprKind.Block(blk):
+                    if blk.stmts.len() == 0 and blk.has:
+                        cur = blk.value
+                    else:
+                        break
+                case _: break
+        if rsf_bare_symbol_v1(cur) == sym_id:
+            leaf_mentions = leaf_mentions + 1
+    if leaf_mentions <= 0 or total_mentions != leaf_mentions:
+        return None
+    found
+
+fn m6_find_single_fresh_tuple_slot_local_init_v1(fn_def: HirFunction, sym_id: i64, leaves: [HirExpr], slot_idx: i64) -> HirExpr?:
+    """If `sym_id` is a non-param local initialized once at top level of
+    `fn_def.body.stmts` with no shadowing/reassignment/capture and EVERY mention
+    outside its `Let` is strictly at `slot_idx` of a `TupleLit` return leaf
+    (NEVER duplicated into another slot of the same tuple), return its initializer."""
+    for p in fn_def.params:
+        if p.symbol.id == sym_id:
+            return None
+    var found: HirExpr? = None
+    var let_idx: i64 = -1
+    var count: i64 = 0
+    var si = 0
+    while si < fn_def.body.stmts.len():
+        val st = fn_def.body.stmts[si]
+        match st.kind:
+            case HirStmtKind.Let(lsym, _, init):
+                if lsym.id == sym_id:
+                    found = Some(init)
+                    let_idx = si
+                    count = count + 1
+            case _: ()
+        si = si + 1
+    if count != 1 or let_idx < 0:
+        return None
+    if val init_e = found:
+        if rsf_mentioned_v1(HirNode.Expr(init_e), sym_id):
+            return None
+    var work: [HirNode] = []
+    si = 0
+    while si < fn_def.body.stmts.len():
+        if si != let_idx:
+            work.push(HirNode.Stmt(fn_def.body.stmts[si]))
+        si = si + 1
+    if fn_def.body.has:
+        work.push(HirNode.Expr(fn_def.body.value))
+    var total_mentions: i64 = 0
+    var wi = 0
+    while wi < work.len():
+        val node = work[wi]
+        wi = wi + 1
+        var descend = true
+        match node:
+            case HirNode.Stmt(stmt):
+                match stmt.kind:
+                    case HirStmtKind.Let(lsym, _, _):
+                        if lsym.id == sym_id:
+                            return None
+                    case HirStmtKind.Assign(target, _, _):
+                        if rsf_bare_symbol_v1(target) == sym_id:
+                            return None
+                    case _: ()
+            case HirNode.Expr(expr):
+                match expr.kind:
+                    case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                        if sym.id == sym_id:
+                            total_mentions = total_mentions + 1
+                            descend = false
+                    case HirExprKind.For(vsym, _, _, _):
+                        if vsym.id == sym_id:
+                            return None
+                    case HirExprKind.Lambda(_, _, _):
+                        if rsf_mentioned_v1(node, sym_id):
+                            return None
+                        descend = false
+                    case _: ()
+            case _: ()
+        if descend:
+            for child in hir_children_of(node):
+                work.push(child)
+    var slot_mentions: i64 = 0
+    for leaf in leaves:
+        var cur = leaf
+        var unwrap_steps = 0
+        while unwrap_steps < 4:
+            unwrap_steps = unwrap_steps + 1
+            match cur.kind:
+                case HirExprKind.Block(blk):
+                    if blk.stmts.len() == 0 and blk.has:
+                        cur = blk.value
+                    else:
+                        break
+                case _: break
+        match cur.kind:
+            case HirExprKind.TupleLit(elems):
+                if slot_idx >= 0 and slot_idx < elems.len() and rsf_bare_symbol_v1(elems[slot_idx]) == sym_id:
+                    slot_mentions = slot_mentions + 1
+            case _: ()
+    if slot_mentions <= 0 or total_mentions != slot_mentions:
+        return None
+    found
+
 fn m6_trait_param_borrowed_v1(body: HirBlock, target_id: i64) -> bool:
     """True when trait-object parameter `target_id` is only used as a direct
     method-call receiver and never cast (`as`), returned, stored, captured, or
@@ -2106,20 +2285,22 @@ impl MirLowering:
                     case _: false
             case _: false
 
-    fn m6_expr_fresh_call_in_v1(expr: HirExpr, fresh_map: Dict<text, bool>) -> bool:
+    fn m6_expr_direct_or_method_link_v1(expr: HirExpr) -> text:
         match expr.kind:
             case HirExprKind.Call(callee, _, type_args):
                 if type_args.len() > 0:
-                    return false
-                val link = self.rsf_direct_callee_link_v1(callee).replace("::", ".")
-                link != "" and fresh_map.has(link)
+                    return ""
+                self.rsf_direct_callee_link_v1(callee).replace("::", ".")
             case HirExprKind.MethodCall(_, _, _, resolution):
                 match resolution:
                     case StaticMethod(_, method_id) | InstanceMethod(_, method_id):
-                        val link = self.rsf_method_link_norm_v1(method_id)
-                        link != "" and fresh_map.has(link)
-                    case _: false
-            case _: false
+                        self.rsf_method_link_norm_v1(method_id)
+                    case _: ""
+            case _: ""
+
+    fn m6_expr_fresh_call_in_v1(expr: HirExpr, fresh_map: Dict<text, bool>) -> bool:
+        val link = self.m6_expr_direct_or_method_link_v1(expr)
+        link != "" and fresh_map.has(link)
 
     fn m6_def_returns_fresh_record_v1(fn_def: HirFunction, target_sym: i64, fresh_map: Dict<text, bool>) -> bool:
         val leaves_opt = rsf_collect_return_leaves_v1(fn_def.body)
@@ -2616,6 +2797,9 @@ impl MirLowering:
         self.m6_fresh_struct_prim_fields = {}
         self.m6_struct_ctor_copy_params = {}
         self.m6_fresh_tuple_array_slots = {}
+        self.m6_fresh_prim_array_returns = {}
+        self.m6_fresh_text_array_returns = {}
+        self.m6_fresh_tuple_returns = {}
         if not self.m6_release_drops_enabled or self.nogc_strict or self.literal_object_release_blocked:
             return
         for link in self.object_borrow_params.keys():
@@ -3520,6 +3704,526 @@ impl MirLowering:
                         if lm > 0 and tm == lm:
                             val p_idx = non_mut_scalar_arr_params[psym_id]
                             self.m6_struct_ctor_copy_params["{link_name}:{p_idx}"] = true
+
+        # Merge cross-module fresh structs (from `prescan_m6_xmod_fresh_returns_v1`).
+        for xs_link in self.xmod_m6_fresh_structs.keys():
+            if not seen_links.has(xs_link) and not bad_links.has(xs_link) and not self.xmod_m6_fresh_bad.has(xs_link):
+                fresh_su[xs_link] = true
+                self.m6_fresh_unit_returns[xs_link] = true
+
+        # 7. Fresh primitive-array & fresh text-array returns (including static/instance
+        #    methods, single-def fresh locals, and forwarding wrappers, 4-pass fixpoint).
+        var fresh_prim_arr: Dict<text, bool> = {}
+        for fal in self.fresh_array_returns.keys():
+            if self.fresh_array_returns[fal] == "#prim":
+                fresh_prim_arr[fal.replace("::", ".")] = true
+        for xpa in self.xmod_m6_fresh_prim_arrays.keys():
+            if not seen_links.has(xpa) and not bad_links.has(xpa) and not self.xmod_m6_fresh_bad.has(xpa):
+                fresh_prim_arr[xpa] = true
+                self.m6_fresh_prim_array_returns[xpa] = true
+        var fresh_txt_arr: Dict<text, bool> = {}
+        for xta in self.xmod_m6_fresh_text_arrays.keys():
+            if not seen_links.has(xta) and not bad_links.has(xta) and not self.xmod_m6_fresh_bad.has(xta):
+                fresh_txt_arr[xta] = true
+                self.m6_fresh_text_array_returns[xta] = true
+        var grew_arr = true
+        var pass_arr = 0
+        while grew_arr and pass_arr < 4:
+            grew_arr = false
+            pass_arr = pass_arr + 1
+            ei = 0
+            while ei < eligible.len():
+                val fn_def: HirFunction = eligible[ei]
+                val link_name = eligible_links[ei]
+                ei = ei + 1
+                if bad_links.has(link_name):
+                    continue
+                var arr_kind = 0 # 1 = prim, 2 = text
+                match fn_def.return_type.kind:
+                    case HirTypeKind.Array(elem_t, _):
+                        if rsf_type_is_primitive_scalar_v1(elem_t) or elem_t.kind == HirTypeKind.Char:
+                            arr_kind = 1
+                        elif elem_t.kind == HirTypeKind.Str:
+                            arr_kind = 2
+                    case _: ()
+                if arr_kind == 0:
+                    continue
+                if arr_kind == 1 and fresh_prim_arr.has(link_name):
+                    continue
+                if arr_kind == 2 and fresh_txt_arr.has(link_name):
+                    continue
+                val leaves = rsf_collect_return_leaves_v1(fn_def.body) ?? []
+                if leaves.len() == 0:
+                    continue
+                val fn_ptypes = m6_fn_param_types_v1(fn_def)
+                var all_arr_ok = true
+                var any_heap_text_el = false
+                for leaf in leaves:
+                    var eff = leaf
+                    val bsid = rsf_bare_symbol_v1(leaf)
+                    if bsid >= 0:
+                        if val loc_init = m6_find_single_fresh_bare_return_local_init_v1(fn_def, bsid, leaves):
+                            eff = loc_init
+                        else:
+                            all_arr_ok = false
+                            break
+                    if arr_kind == 1:
+                        if not m6_expr_is_fresh_prim_array_v1(eff, 0) and not self.m6_expr_fresh_call_in_v1(eff, fresh_prim_arr):
+                            all_arr_ok = false
+                            break
+                    else:
+                        if self.m6_expr_fresh_call_in_v1(eff, fresh_txt_arr):
+                            any_heap_text_el = true
+                        elif m6_expr_is_fresh_text_array_v1(eff, self.symbols, fn_ptypes, 0):
+                            match eff.kind:
+                                case HirExprKind.ArrayLit(telems, _):
+                                    for tel in telems:
+                                        if not m6_expr_is_plain_str_lit_v1(tel):
+                                            any_heap_text_el = true
+                                case _: ()
+                        else:
+                            all_arr_ok = false
+                            break
+                if all_arr_ok:
+                    if arr_kind == 1:
+                        fresh_prim_arr[link_name] = true
+                        self.m6_fresh_prim_array_returns[link_name] = true
+                        grew_arr = true
+                    elif any_heap_text_el:
+                        fresh_txt_arr[link_name] = true
+                        self.m6_fresh_text_array_returns[link_name] = true
+                        grew_arr = true
+
+        # 8. Fresh tuple returns (including static/instance methods, single-def
+        #    fresh locals, per-slot owned payload descriptors, forwarding wrappers,
+        #    and cross-module prescan merges).
+        var fresh_tups: Dict<text, text> = {}
+        for xtl in self.xmod_m6_fresh_tuples.keys():
+            if not seen_links.has(xtl) and not bad_links.has(xtl) and not self.xmod_m6_fresh_bad.has(xtl):
+                fresh_tups[xtl] = self.xmod_m6_fresh_tuples[xtl]
+                self.m6_fresh_tuple_returns[xtl] = self.xmod_m6_fresh_tuples[xtl]
+        var grew_tup = true
+        var pass_tup = 0
+        while grew_tup and pass_tup < 4:
+            grew_tup = false
+            pass_tup = pass_tup + 1
+            ei = 0
+            while ei < eligible.len():
+                val fn_def: HirFunction = eligible[ei]
+                val link_name = eligible_links[ei]
+                ei = ei + 1
+                if bad_links.has(link_name) or fresh_tups.has(link_name):
+                    continue
+                var ret_elems: [HirType] = []
+                match fn_def.return_type.kind:
+                    case HirTypeKind.Tuple(ts):
+                        if ts.len() > 0:
+                            ret_elems = ts
+                    case _: ()
+                if ret_elems.len() == 0:
+                    continue
+                val leaves = rsf_collect_return_leaves_v1(fn_def.body) ?? []
+                if leaves.len() == 0:
+                    continue
+                var all_tup_fresh = true
+                var lit_leaves: [[HirExpr]] = []
+                var fwd_descs: [text] = []
+                for leaf in leaves:
+                    var eff = leaf
+                    val bsid = rsf_bare_symbol_v1(leaf)
+                    if bsid >= 0:
+                        if val loc_init = m6_find_single_fresh_bare_return_local_init_v1(fn_def, bsid, leaves):
+                            eff = loc_init
+                        else:
+                            all_tup_fresh = false
+                            break
+                    match eff.kind:
+                        case HirExprKind.TupleLit(elems):
+                            if elems.len() == ret_elems.len():
+                                lit_leaves.push(elems)
+                            else:
+                                all_tup_fresh = false
+                                break
+                        case _:
+                            val fl = self.m6_expr_direct_or_method_link_v1(eff)
+                            if fl != "" and fresh_tups.has(fl):
+                                fwd_descs.push(fresh_tups[fl])
+                            else:
+                                all_tup_fresh = false
+                                break
+                if not all_tup_fresh:
+                    continue
+                val fn_ptypes = m6_fn_param_types_v1(fn_def)
+                var slot_tags: [text] = []
+                var si_t = 0
+                while si_t < ret_elems.len():
+                    val sty = ret_elems[si_t]
+                    var want_tag = ""
+                    var rec_sym: i64 = -1
+                    match sty.kind:
+                        case HirTypeKind.Str:
+                            want_tag = "text"
+                        case HirTypeKind.Array(elem_t, _):
+                            var is_packed_prim = false
+                            match elem_t.kind:
+                                case HirTypeKind.Float(64) | HirTypeKind.Bool | HirTypeKind.Char:
+                                    is_packed_prim = true
+                                case HirTypeKind.Int(bits, signed):
+                                    if not signed and (bits == 8 or bits == 64):
+                                        is_packed_prim = true
+                                case _: ()
+                            if is_packed_prim:
+                                want_tag = "arr_prim"
+                            elif rsf_type_is_primitive_scalar_v1(elem_t):
+                                want_tag = "arr_num"
+                            elif elem_t.kind == HirTypeKind.Str:
+                                want_tag = "arr_text"
+                        case _:
+                            if self.m6_hir_type_is_dict_v1(sty):
+                                want_tag = "dict"
+                            else:
+                                val ssym = self.m6_struct_or_unit_sym_v1(sty)
+                                if ssym >= 0:
+                                    want_tag = "rec"
+                                    rec_sym = ssym
+                    if want_tag != "":
+                        var slot_ok = true
+                        var any_heap_text_s = false
+                        val needle = "{si_t}:{want_tag}"
+                        for fdesc in fwd_descs:
+                            var matched_f = false
+                            for part in fdesc.split(";"):
+                                if part == needle:
+                                    matched_f = true
+                            if not matched_f:
+                                slot_ok = false
+                                break
+                            if want_tag == "text":
+                                any_heap_text_s = true
+                        for l_elems in lit_leaves:
+                            if not slot_ok:
+                                break
+                            var seff = l_elems[si_t]
+                            val sbsid = rsf_bare_symbol_v1(seff)
+                            if sbsid >= 0:
+                                if val sloc_init = m6_find_single_fresh_tuple_slot_local_init_v1(fn_def, sbsid, leaves, si_t):
+                                    seff = sloc_init
+                                else:
+                                    slot_ok = false
+                                    break
+                            if want_tag == "text":
+                                if not m6_expr_is_fresh_or_lit_text_v1(seff, self.symbols, fn_ptypes, 0):
+                                    slot_ok = false
+                                elif not m6_expr_is_plain_str_lit_v1(seff):
+                                    any_heap_text_s = true
+                            elif want_tag == "arr_prim" or want_tag == "arr_num":
+                                if not m6_expr_is_fresh_prim_array_v1(seff, 0) and not self.m6_expr_fresh_call_in_v1(seff, fresh_prim_arr):
+                                    slot_ok = false
+                            elif want_tag == "arr_text":
+                                if not m6_expr_is_fresh_text_array_v1(seff, self.symbols, fn_ptypes, 0) and not self.m6_expr_fresh_call_in_v1(seff, fresh_txt_arr):
+                                    slot_ok = false
+                            elif want_tag == "dict":
+                                var d_ok = false
+                                match seff.kind:
+                                    case HirExprKind.DictLit(_, _, _): d_ok = true
+                                    case _:
+                                        if self.m6_expr_fresh_call_in_v1(seff, fresh_dict):
+                                            d_ok = true
+                                if not d_ok:
+                                    slot_ok = false
+                            elif want_tag == "rec":
+                                if not self.m6_expr_is_fresh_record_ctor_v1(seff, rec_sym) and not self.m6_expr_fresh_call_in_v1(seff, fresh_su):
+                                    slot_ok = false
+                        if slot_ok and (want_tag != "text" or any_heap_text_s):
+                            slot_tags.push("{si_t}:{want_tag}")
+                    si_t = si_t + 1
+                val desc = slot_tags.join(";")
+                fresh_tups[link_name] = desc
+                self.m6_fresh_tuple_returns[link_name] = desc
+                grew_tup = true
+
+    me prescan_m6_xmod_fresh_returns_v1(modules: Dict<text, HirModule>):
+        """Cross-module prescan for M6 fresh small-array, text-array, tuple, and
+        value-struct factories across the whole closure (both default and RC=3).
+        Poisons any link defined in >1 module or in a module with `mock_decls`."""
+        if (not self.free_returned_structs and not self.m6_release_drops_enabled) or self.verification_capture_enabled or self.nogc_strict:
+            return
+        val saved_symbols = self.symbols
+        val saved_module_id = self.current_module_id
+        val saved_globals = self.global_symbol_ids
+        val saved_flags_cache = self.rsf_body_flags_cache
+        var seen_links: Dict<text, bool> = {}
+        val mod_keys = modules.keys()
+        var mi = 0
+        while mi < mod_keys.len():
+            val mkey = mod_keys[mi]
+            mi = mi + 1
+            if not modules.has(mkey):
+                continue
+            val xmod: HirModule = modules[mkey]
+            self.symbols = xmod.symbols
+            self.current_module_id = mir_layout_canonical_module_name(xmod.name)
+            self.rsf_body_flags_cache = {}
+            var xglobals: Dict<i64, bool> = {}
+            val cvals = xmod.constants.values()
+            var ci = 0
+            while ci < cvals.len():
+                val c: HirConst = cvals[ci]
+                ci = ci + 1
+                if c.symbol.id >= 0:
+                    xglobals[c.symbol.id] = true
+            self.global_symbol_ids = xglobals
+            val has_mocks = xmod.mock_decls.len() > 0
+            val fn_vals: [HirFunction] = xmod.functions.values()
+            var mod_bad: Dict<text, bool> = {}
+            var mod_seen: Dict<text, bool> = {}
+            var elig: [HirFunction] = []
+            var elig_links: [text] = []
+            var fi = 0
+            while fi < fn_vals.len():
+                val fn_opt: HirFunction? = fn_vals[fi]
+                fi = fi + 1
+                if val fn_def = fn_opt:
+                    val bare = fn_def.name
+                    val link = self.provider_callable_symbol_name(fn_def.symbol, bare).replace("::", ".")
+                    if mod_seen.has(link) or seen_links.has(link) or has_mocks:
+                        mod_bad[link] = true
+                        self.xmod_m6_fresh_bad[link] = true
+                    mod_seen[link] = true
+                    if not has_mocks and not self.hir_function_is_extern(fn_def):
+                        val _ = self.rsf_ensure_body_flags_v1(fn_def)
+                        val any_m = fn_def.is_method or fn_def.is_static
+                        val shape_ok = if fn_def.is_method and not fn_def.is_static:
+                            self.rsf_method_shape_eligible_v1(fn_def)
+                        elif fn_def.is_static:
+                            self.rsf_static_method_shape_eligible_v1(fn_def)
+                        else:
+                            self.rsf_def_shape_eligible_v1(fn_def)
+                        if shape_ok and self.m6_fn_name_ok_v1(bare, any_m) and not self.global_symbol_ids.contains(fn_def.symbol.id):
+                            elig.push(fn_def)
+                            elig_links.push(link)
+                        else:
+                            mod_bad[link] = true
+            for lk in mod_seen.keys():
+                seen_links[lk] = true
+            if has_mocks:
+                continue
+            # Local fixpoint for structs, prim arrays, text arrays, tuples in `xmod`.
+            var x_su: Dict<text, bool> = {}
+            var g1 = true
+            var p1 = 0
+            while g1 and p1 < 3:
+                g1 = false
+                p1 = p1 + 1
+                var ei = 0
+                while ei < elig.len():
+                    val fn_def = elig[ei]
+                    val link = elig_links[ei]
+                    ei = ei + 1
+                    if mod_bad.has(link) or self.xmod_m6_fresh_bad.has(link) or x_su.has(link):
+                        continue
+                    val rsym = self.m6_struct_or_unit_sym_v1(fn_def.return_type)
+                    if rsym >= 0 and self.m6_def_returns_fresh_record_v1(fn_def, rsym, x_su):
+                        x_su[link] = true
+                        self.xmod_m6_fresh_structs[link] = true
+                        g1 = true
+            var x_pa: Dict<text, bool> = {}
+            var x_ta: Dict<text, bool> = {}
+            var g2 = true
+            var p2 = 0
+            while g2 and p2 < 3:
+                g2 = false
+                p2 = p2 + 1
+                var ei = 0
+                while ei < elig.len():
+                    val fn_def = elig[ei]
+                    val link = elig_links[ei]
+                    ei = ei + 1
+                    if mod_bad.has(link) or self.xmod_m6_fresh_bad.has(link):
+                        continue
+                    var ak = 0
+                    match fn_def.return_type.kind:
+                        case HirTypeKind.Array(elem_t, _):
+                            if rsf_type_is_primitive_scalar_v1(elem_t) or elem_t.kind == HirTypeKind.Char:
+                                ak = 1
+                            elif elem_t.kind == HirTypeKind.Str:
+                                ak = 2
+                        case _: ()
+                    if ak == 0 or (ak == 1 and x_pa.has(link)) or (ak == 2 and x_ta.has(link)):
+                        continue
+                    val leaves = rsf_collect_return_leaves_v1(fn_def.body) ?? []
+                    if leaves.len() == 0:
+                        continue
+                    val fn_ptypes = m6_fn_param_types_v1(fn_def)
+                    var ok_a = true
+                    var any_ht = false
+                    for leaf in leaves:
+                        var eff = leaf
+                        val bsid = rsf_bare_symbol_v1(leaf)
+                        if bsid >= 0:
+                            if val li = m6_find_single_fresh_bare_return_local_init_v1(fn_def, bsid, leaves):
+                                eff = li
+                            else:
+                                ok_a = false
+                                break
+                        if ak == 1:
+                            if not m6_expr_is_fresh_prim_array_v1(eff, 0) and not self.m6_expr_fresh_call_in_v1(eff, x_pa):
+                                ok_a = false
+                                break
+                        else:
+                            if self.m6_expr_fresh_call_in_v1(eff, x_ta):
+                                any_ht = true
+                            elif m6_expr_is_fresh_text_array_v1(eff, self.symbols, fn_ptypes, 0):
+                                match eff.kind:
+                                    case HirExprKind.ArrayLit(telems, _):
+                                        for tel in telems:
+                                            if not m6_expr_is_plain_str_lit_v1(tel):
+                                                any_ht = true
+                                    case _: ()
+                            else:
+                                ok_a = false
+                                break
+                    if ok_a:
+                        if ak == 1:
+                            x_pa[link] = true
+                            self.xmod_m6_fresh_prim_arrays[link] = true
+                            g2 = true
+                        elif any_ht:
+                            x_ta[link] = true
+                            self.xmod_m6_fresh_text_arrays[link] = true
+                            g2 = true
+            var x_tp: Dict<text, text> = {}
+            var g3 = true
+            var p3 = 0
+            while g3 and p3 < 3:
+                g3 = false
+                p3 = p3 + 1
+                var ei = 0
+                while ei < elig.len():
+                    val fn_def = elig[ei]
+                    val link = elig_links[ei]
+                    ei = ei + 1
+                    if mod_bad.has(link) or self.xmod_m6_fresh_bad.has(link) or x_tp.has(link):
+                        continue
+                    var ret_elems: [HirType] = []
+                    match fn_def.return_type.kind:
+                        case HirTypeKind.Tuple(ts):
+                            if ts.len() > 0:
+                                ret_elems = ts
+                        case _: ()
+                    if ret_elems.len() == 0:
+                        continue
+                    val leaves = rsf_collect_return_leaves_v1(fn_def.body) ?? []
+                    if leaves.len() == 0:
+                        continue
+                    var ok_t = true
+                    var lit_leaves: [[HirExpr]] = []
+                    var fwd_descs: [text] = []
+                    for leaf in leaves:
+                        var eff = leaf
+                        val bsid = rsf_bare_symbol_v1(leaf)
+                        if bsid >= 0:
+                            if val li = m6_find_single_fresh_bare_return_local_init_v1(fn_def, bsid, leaves):
+                                eff = li
+                            else:
+                                ok_t = false
+                                break
+                        match eff.kind:
+                            case HirExprKind.TupleLit(elems):
+                                if elems.len() == ret_elems.len():
+                                    lit_leaves.push(elems)
+                                else:
+                                    ok_t = false
+                                    break
+                            case _:
+                                val fl = self.m6_expr_direct_or_method_link_v1(eff)
+                                if fl != "" and x_tp.has(fl):
+                                    fwd_descs.push(x_tp[fl])
+                                else:
+                                    ok_t = false
+                                    break
+                    if not ok_t:
+                        continue
+                    val fn_ptypes = m6_fn_param_types_v1(fn_def)
+                    var slot_tags: [text] = []
+                    var si_t = 0
+                    while si_t < ret_elems.len():
+                        val sty = ret_elems[si_t]
+                        var want_tag = ""
+                        var rec_sym: i64 = -1
+                        match sty.kind:
+                            case HirTypeKind.Str:
+                                want_tag = "text"
+                            case HirTypeKind.Array(elem_t, _):
+                                var is_packed_prim = false
+                                match elem_t.kind:
+                                    case HirTypeKind.Float(64) | HirTypeKind.Bool | HirTypeKind.Char:
+                                        is_packed_prim = true
+                                    case HirTypeKind.Int(bits, signed):
+                                        if not signed and (bits == 8 or bits == 64):
+                                            is_packed_prim = true
+                                    case _: ()
+                                if is_packed_prim:
+                                    want_tag = "arr_prim"
+                                elif rsf_type_is_primitive_scalar_v1(elem_t):
+                                    want_tag = "arr_num"
+                                elif elem_t.kind == HirTypeKind.Str:
+                                    want_tag = "arr_text"
+                            case _:
+                                val ssym = self.m6_struct_or_unit_sym_v1(sty)
+                                if ssym >= 0:
+                                    want_tag = "rec"
+                                    rec_sym = ssym
+                        if want_tag != "":
+                            var slot_ok = true
+                            var any_ht_s = false
+                            val needle = "{si_t}:{want_tag}"
+                            for fdesc in fwd_descs:
+                                var matched_f = false
+                                for part in fdesc.split(";"):
+                                    if part == needle:
+                                        matched_f = true
+                                if not matched_f:
+                                    slot_ok = false
+                                    break
+                                if want_tag == "text":
+                                    any_ht_s = true
+                            for l_elems in lit_leaves:
+                                if not slot_ok:
+                                    break
+                                var seff = l_elems[si_t]
+                                val sbsid = rsf_bare_symbol_v1(seff)
+                                if sbsid >= 0:
+                                    if val sli = m6_find_single_fresh_tuple_slot_local_init_v1(fn_def, sbsid, leaves, si_t):
+                                        seff = sli
+                                    else:
+                                        slot_ok = false
+                                        break
+                                if want_tag == "text":
+                                    if not m6_expr_is_fresh_or_lit_text_v1(seff, self.symbols, fn_ptypes, 0):
+                                        slot_ok = false
+                                    elif not m6_expr_is_plain_str_lit_v1(seff):
+                                        any_ht_s = true
+                                elif want_tag == "arr_prim" or want_tag == "arr_num":
+                                    if not m6_expr_is_fresh_prim_array_v1(seff, 0) and not self.m6_expr_fresh_call_in_v1(seff, x_pa):
+                                        slot_ok = false
+                                elif want_tag == "arr_text":
+                                    if not m6_expr_is_fresh_text_array_v1(seff, self.symbols, fn_ptypes, 0) and not self.m6_expr_fresh_call_in_v1(seff, x_ta):
+                                        slot_ok = false
+                                elif want_tag == "rec":
+                                    if not self.m6_expr_is_fresh_record_ctor_v1(seff, rec_sym) and not self.m6_expr_fresh_call_in_v1(seff, x_su):
+                                        slot_ok = false
+                            if slot_ok and (want_tag != "text" or any_ht_s):
+                                slot_tags.push("{si_t}:{want_tag}")
+                        si_t = si_t + 1
+                    val desc = slot_tags.join(";")
+                    x_tp[link] = desc
+                    self.xmod_m6_fresh_tuples[link] = desc
+                    g3 = true
+        self.symbols = saved_symbols
+        self.current_module_id = saved_module_id
+        self.global_symbol_ids = saved_globals
+        self.rsf_body_flags_cache = saved_flags_cache
 
     fn m6_collect_fresh_array_locals_v1(fn_def: HirFunction) -> Dict<i64, bool>:
         """Local symbols in `fn_def` bound once to a fresh array expression and
