@@ -42,10 +42,12 @@ scp_lock_release() {
 scp_lock_acquire() { # <ledger-dir>
     _la_dir="$1/.lock"
     _la_tries=0
+    trap 'scp_lock_release' EXIT
+    trap 'scp_lock_release; exit 130' INT
+    trap 'scp_lock_release; exit 143' TERM
     while [ "$_la_tries" -lt 100 ]; do
         if mkdir "$_la_dir" 2>/dev/null; then
             SCP_LOCK_DIR=$_la_dir
-            trap 'scp_lock_release' EXIT INT TERM
             return 0
         fi
         _la_tries=$((_la_tries + 1))
@@ -87,17 +89,23 @@ scp_sha256_str() { # <string> -> 64-hex lowercase sha256
     return $_hs_rc
 }
 
-scp_json_escape() { # <string> -> JSON-escaped string (without outer quotes)
+scp_json_escape() { # <string> -> portable POSIX JSON-escaped string (without outer quotes)
     printf '%s' "$1" | awk '
         BEGIN { ORS="" }
         {
             if (NR > 1) printf "\\n"
             s = $0
-            gsub(/\\/, "\\\\", s)
-            gsub(/"/, "\\\"", s)
-            gsub(/\t/, "\\t", s)
-            gsub(/\r/, "", s)
-            printf "%s", s
+            n = length(s)
+            for (i = 1; i <= n; i++) {
+                c = substr(s, i, 1)
+                if (c == "\\") printf "\\\\"
+                else if (c == "\"") printf "\\\""
+                else if (c == "\t") printf "\\t"
+                else if (c == "\r") printf "\\r"
+                else if (c == "\b") printf "\\b"
+                else if (c == "\f") printf "\\f"
+                else printf "%s", c
+            }
         }'
 }
 
@@ -107,22 +115,22 @@ scp_policy_tsv() { # <policy-file>
         { sub(/\r$/, "") }
         /^[ \t]*#/ || /^[ \t]*$/ { next }
         /^[^ \t]/ {
-            line = $0
-            sub(/:[ \t]*$/, "", line)
-            n = split(line, a, /[ \t]+/)
-            if (n > 1) {
-                sec = a[1]; name = a[2]
-                next
-            }
             if (index($0, ":") > 0) {
                 k = $0; sub(/:.*/, "", k)
                 v = $0; sub(/^[^:]*:[ \t]*/, "", v)
                 if (v != "") {
                     printf "top\t-\t%s\t%s\n", k, v
                     sec = ""; name = ""
-                } else {
-                    sec = k; name = "-"
+                    next
                 }
+            }
+            line = $0
+            sub(/:[ \t]*$/, "", line)
+            n = split(line, a, /[ \t]+/)
+            if (n > 1) {
+                sec = a[1]; name = a[2]
+            } else {
+                sec = a[1]; name = "-"
             }
             next
         }
@@ -148,18 +156,18 @@ scp_runner_valid() {
     esac
 }
 
-scp_is_semver_tag() { # <tag> -> 0 if strict vX.Y.Z[-rc.N] and not excluded prefix
+scp_is_semver_tag() { # <tag> -> 0 if strict single-line vX.Y.Z[-rc.N] and not excluded prefix
     case "$1" in
         rc-*|tools-*|sdk-*|compiler-*) return 1 ;;
     esac
     printf '%s\n' "$1" | awk '
-        /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$/ { ok=1 }
-        END { exit !ok }'
+        NR == 1 && /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$/ { ok=1 }
+        END { exit (NR == 1 && ok) ? 0 : 1 }'
 }
 
 scp_is_pos_int() {
     case "$1" in
-        ''|*[!0-9]*|0) return 1 ;;
+        ''|*[!0-9]*|0*) return 1 ;;
         *) return 0 ;;
     esac
 }
@@ -167,12 +175,14 @@ scp_is_pos_int() {
 scp_is_nonneg_int() {
     case "$1" in
         ''|*[!0-9]*) return 1 ;;
+        0) return 0 ;;
+        0*) return 1 ;;
         *) return 0 ;;
     esac
 }
 
 scp_is_40hex() {
-    printf '%s\n' "$1" | awk '/^[0-9a-f]{40}$/ { ok=1 } END { exit !ok }'
+    printf '%s\n' "$1" | awk 'NR == 1 && /^[0-9a-f]{40}$/ { ok=1 } END { exit (NR == 1 && ok) ? 0 : 1 }'
 }
 
 scp_required_slots="pr_linux_1 pr_linux_2 pr_linux_3 pr_linux_4 pr_linux_5 pr_linux_6 pr_windows_1 pr_windows_2 pr_mac_1 pr_mac_2 main_linux_1 main_linux_2 main_windows_1 main_mac_1 release_linux_1 release_linux_2 release_windows_1 release_mac_1 shared_spare_1 shared_spare_2"
@@ -254,7 +264,14 @@ cmd_validate_policy() {
         scp_runner_valid "$_sr" || _vp_bad "slot '$_sl' has invalid runner '$_sr'"
         _sm=$(scp_tsv_get "$_vp_tsv" slot "$_sl" macos 0)
         _sp=$(scp_tsv_get "$_vp_tsv" slot "$_sl" spare 0)
-        [ "$_sm" = 1 ] && _fixed_mac=$((_fixed_mac + 1))
+        _sme=$(scp_tsv_get "$_vp_tsv" slot "$_sl" macos_eligible 0)
+        if [ "$_sm" = 1 ]; then
+            _fixed_mac=$((_fixed_mac + 1))
+            [ "$_sme" = 1 ] || _vp_bad "fixed macOS slot '$_sl' must have macos_eligible: 1"
+            case "$_sr" in macos*) ;; *) _vp_bad "fixed macOS slot '$_sl' must have macos* runner (got '$_sr')" ;; esac
+        elif [ "$_sp" != 1 ]; then
+            [ "$_sme" = 0 ] || _vp_bad "fixed non-macOS slot '$_sl' must have macos_eligible: 0"
+        fi
         [ "$_sp" = 1 ] && _spare_cnt=$((_spare_cnt + 1))
         _ser=$(scp_tsv_get "$_vp_tsv" slot "$_sl" eligible_runners)
         if [ -n "$_ser" ]; then
@@ -302,15 +319,18 @@ cmd_plan_pr() {
         _pp_now=$(scp_now_epoch)
     fi
 
-    _base_sha=$(git -C "$_pp_repo" rev-parse -q --verify "${_pp_base}^{commit}" 2>/dev/null | tr -d '\r') || \
+    _raw_base=$(git -C "$_pp_repo" rev-parse -q --verify "${_pp_base}^{commit}" 2>/dev/null) || \
         scp_fail "cannot resolve --base commit: $_pp_base"
-    _head_sha=$(git -C "$_pp_repo" rev-parse -q --verify "${_pp_head}^{commit}" 2>/dev/null | tr -d '\r') || \
+    _base_sha=$(printf '%s' "$_raw_base" | tr -d '\r')
+    _raw_head=$(git -C "$_pp_repo" rev-parse -q --verify "${_pp_head}^{commit}" 2>/dev/null) || \
         scp_fail "cannot resolve --head commit: $_pp_head"
+    _head_sha=$(printf '%s' "$_raw_head" | tr -d '\r')
 
     _pp_tsv=$(mktemp "${TMPDIR:-/tmp}/scp-ppts.XXXXXX") || scp_fail "mktemp failed"
-    _pp_diff=$(mktemp "${TMPDIR:-/tmp}/scp-diff.XXXXXX") || { rm -f "$_pp_tsv"; scp_fail "mktemp failed"; }
-    _pp_paths=$(mktemp "${TMPDIR:-/tmp}/scp-paths.XXXXXX") || { rm -f "$_pp_tsv" "$_pp_diff"; scp_fail "mktemp failed"; }
-    _pp_jobs=$(mktemp "${TMPDIR:-/tmp}/scp-jobs.XXXXXX") || { rm -f "$_pp_tsv" "$_pp_diff" "$_pp_paths"; scp_fail "mktemp failed"; }
+    _pp_diff_raw=$(mktemp "${TMPDIR:-/tmp}/scp-diffraw.XXXXXX") || { rm -f "$_pp_tsv"; scp_fail "mktemp failed"; }
+    _pp_diff=$(mktemp "${TMPDIR:-/tmp}/scp-diff.XXXXXX") || { rm -f "$_pp_tsv" "$_pp_diff_raw"; scp_fail "mktemp failed"; }
+    _pp_paths=$(mktemp "${TMPDIR:-/tmp}/scp-paths.XXXXXX") || { rm -f "$_pp_tsv" "$_pp_diff_raw" "$_pp_diff"; scp_fail "mktemp failed"; }
+    _pp_jobs=$(mktemp "${TMPDIR:-/tmp}/scp-jobs.XXXXXX") || { rm -f "$_pp_tsv" "$_pp_diff_raw" "$_pp_diff" "$_pp_paths"; scp_fail "mktemp failed"; }
     scp_policy_tsv "$_pp_policy" > "$_pp_tsv"
 
     _btot=$(scp_tsv_get "$_pp_tsv" budget - total_sec 600)
@@ -329,11 +349,13 @@ cmd_plan_pr() {
     _graph_end_utc=$(scp_epoch_to_utc "$_graph_end")
     _deadline_utc=$(scp_epoch_to_utc "$_deadline")
 
-    # Single git diff --name-status -M (handles renames & deletions).
-    git -C "$_pp_repo" -c core.quotePath=false diff --name-status -M "$_base_sha" "$_head_sha" | tr -d '\r' > "$_pp_diff" || {
-        rm -f "$_pp_tsv" "$_pp_diff" "$_pp_paths" "$_pp_jobs"
+    # Single git diff --name-status -M (handles renames & deletions); check git exit code before tr.
+    if ! git -C "$_pp_repo" -c core.quotePath=false diff --name-status -M "$_base_sha" "$_head_sha" > "$_pp_diff_raw"; then
+        rm -f "$_pp_tsv" "$_pp_diff_raw" "$_pp_diff" "$_pp_paths" "$_pp_jobs"
         scp_fail "git diff failed between $_base_sha and $_head_sha"
-    }
+    fi
+    tr -d '\r' < "$_pp_diff_raw" > "$_pp_diff"
+    rm -f "$_pp_diff_raw"
 
     # Extract all touched paths (both old and new for R/C renames/copies).
     awk -F'\t' '
@@ -347,7 +369,10 @@ cmd_plan_pr() {
         scp_fail "failed to hash policy file"
     }
     _input_list=$(cat "$_pp_paths")
-    _input_hash=$(scp_sha256_str "$_input_list")
+    _input_hash=$(scp_sha256_str "$_input_list") || {
+        rm -f "$_pp_tsv" "$_pp_diff" "$_pp_paths" "$_pp_jobs"
+        scp_fail "failed to hash input list"
+    }
 
     # Classify paths using awk.
     _cls=$(awk '
@@ -358,25 +383,29 @@ cmd_plan_pr() {
         {
             total++
             p = tolower($0)
-            if (p !~ /\.(md|txt|rst)$/) non_doc = 1
+            is_doc = (p ~ /\.(md|txt|rst)$/)
+            if (!is_doc) non_doc = 1
 
             is_sosix_fl = 0
             if ((p ~ /sosix/ && p ~ /(foreign|launch|cross|win(dows|32|64)?|mac(os)?|darwin)/) ||
                 p ~ /foreign[-_]launch/ ||
                 p ~ /cross[-_]host[-_]launch/) {
                 is_sosix_fl = 1
-                if (p ~ /(windows|win32|win64|msvc)/) sosix_win = 1
-                else if (p ~ /(macos|darwin|apple)/) sosix_mac = 1
-                else sosix_any = 1
+                matched_os = 0
+                if (p ~ /(windows|win32|win64|msvc)/) { sosix_win = 1; matched_os = 1 }
+                if (p ~ /(macos|darwin|apple)/) { sosix_mac = 1; matched_os = 1 }
+                if (!matched_os) sosix_any = 1
             }
 
-            if (p ~ /(^|\/)(windows|win32|win64|msvc|clang[-_]cl|pwsh|winsock|iocp|schannel|pe[-_]coff|ntdll|kernel32)([\/_.-]|$)/ ||
-                p ~ /\.(ps1|bat|cmd|def)$/) {
-                win = 1
-            }
-            if (p ~ /(^|\/)(macos|darwin|apple|cocoa|metal|mach|arm64[-_]darwin|aarch64[-_]apple)([\/_.-]|$)/ ||
-                p ~ /\.(mm|plist)$/) {
-                mac = 1
+            if (!is_doc) {
+                if (p ~ /(^|\/)(windows|win32|win64|msvc|clang[-_]cl|pwsh|winsock|iocp|schannel|pe[-_]coff|ntdll|kernel32)([\/_.-]|$)/ ||
+                    p ~ /\.(ps1|bat|cmd|def)$/) {
+                    win = 1
+                }
+                if (p ~ /(^|\/)(macos|darwin|apple|cocoa|metal|mach|arm64[-_]darwin|aarch64[-_]apple)([\/_.-]|$)/ ||
+                    p ~ /\.(mm|plist)$/) {
+                    mac = 1
+                }
             }
         }
         END {
@@ -393,7 +422,10 @@ cmd_plan_pr() {
 
     _add_job() { # <id> <host> <runner> <variant> <pool> <reason>
         _aj_id=$1 _aj_host=$2 _aj_runner=$3 _aj_var=$4 _aj_pool=$5 _aj_reason=$6
-        _aj_key=$(scp_sha256_str "${_head_sha}|${_base_sha}|${_plan_digest}|${_input_list}|${_aj_host}|${_aj_var}")
+        _aj_key=$(scp_sha256_str "${_head_sha}|${_base_sha}|${_plan_digest}|${_input_list}|${_aj_host}|${_aj_var}") || {
+            rm -f "$_pp_tsv" "$_pp_diff" "$_pp_paths" "$_pp_jobs"
+            scp_fail "failed to hash dedup key for $_aj_id"
+        }
         case "$_seen_keys" in
             *"|$_aj_key|"*) return 0 ;;
         esac
@@ -550,15 +582,32 @@ cmd_slot_acquire() {
     _max_spare_mac=$(scp_tsv_get "$_sa_tsv" limits - max_macos_spare_jobs 1)
     _is_spare=$(scp_tsv_get "$_sa_tsv" slot "$_sa_slot" spare 0)
     _mac_elig=$(scp_tsv_get "$_sa_tsv" slot "$_sa_slot" macos_eligible 0)
+    _slot_is_mac=$(scp_tsv_get "$_sa_tsv" slot "$_sa_slot" macos 0)
+    _slot_elig_runners=$(scp_tsv_get "$_sa_tsv" slot "$_sa_slot" eligible_runners "")
     rm -f "$_sa_tsv"
 
     if [ "$_sa_macos" -eq 1 ] && [ "$_mac_elig" != 1 ]; then
         scp_fail "slot '$_sa_slot' is not eligible for macOS jobs"
     fi
-    case "$_sa_runner" in
-        macos*) ;;
-        *) [ "$_sa_macos" -eq 1 ] && _sa_runner=macos-15 ;;
-    esac
+    if [ "$_slot_is_mac" = 1 ] && [ "$_sa_macos" -ne 1 ]; then
+        scp_fail "fixed macOS slot '$_sa_slot' requires a macOS runner (got '$_sa_runner')"
+    fi
+    if [ "$_is_spare" != 1 ]; then
+        if [ "$_sa_runner" != "$_slot_runner" ]; then
+            scp_fail "fixed slot '$_sa_slot' expects runner '$_slot_runner' (got '$_sa_runner')"
+        fi
+    elif [ -n "$_slot_elig_runners" ]; then
+        case " $_slot_elig_runners " in
+            *" $_sa_runner "*) ;;
+            *) scp_fail "runner '$_sa_runner' is not eligible for spare slot '$_sa_slot'" ;;
+        esac
+    fi
+    if [ "$_sa_macos" -eq 1 ]; then
+        case "$_sa_runner" in
+            macos*) ;;
+            *) scp_fail "--macos requires a macOS runner (got '$_sa_runner')" ;;
+        esac
+    fi
 
     mkdir -p "$_sa_ledger/leases"
     scp_lock_acquire "$_sa_ledger"
@@ -680,6 +729,9 @@ cmd_slot_reconcile() {
     _active_total=0 _active_mac=0 _active_spare_mac=0 _violations=0
     _seen_slots="|"
 
+    mkdir -p "$_sc_ledger/leases"
+    scp_lock_acquire "$_sc_ledger"
+
     if [ -d "$_sc_ledger/leases" ]; then
         for _lf in "$_sc_ledger/leases"/*.sdn; do
             [ -f "$_lf" ] || continue
@@ -728,6 +780,7 @@ cmd_slot_reconcile() {
             printf 'slot %s: free\n' "$_sl"
         fi
     done
+    scp_lock_release
     [ "$_violations" -eq 0 ]
 }
 
@@ -761,19 +814,30 @@ cmd_select_release_tag() {
 
     _line_commit=""
     for _cand in "$_rt_line" "refs/heads/$_norm_line" "refs/remotes/origin/$_norm_line" "origin/$_norm_line"; do
-        _line_commit=$(git -C "$_rt_repo" rev-parse -q --verify "${_cand}^{commit}" 2>/dev/null | tr -d '\r') && break
+        if _raw_lc=$(git -C "$_rt_repo" rev-parse -q --verify "${_cand}^{commit}" 2>/dev/null); then
+            _line_commit=$(printf '%s' "$_raw_lc" | tr -d '\r')
+            break
+        fi
     done
     [ -n "$_line_commit" ] || scp_fail "cannot resolve release line '$_rt_line' in $_rt_repo"
 
-    _rt_cands=$(mktemp "${TMPDIR:-/tmp}/scp-tags.XXXXXX") || scp_fail "mktemp failed"
+    _rt_tags_raw=$(mktemp "${TMPDIR:-/tmp}/scp-tagsraw.XXXXXX") || scp_fail "mktemp failed"
+    _rt_cands=$(mktemp "${TMPDIR:-/tmp}/scp-tags.XXXXXX") || { rm -f "$_rt_tags_raw"; scp_fail "mktemp failed"; }
     : > "$_rt_cands"
 
-    for _tag in $(git -C "$_rt_repo" for-each-ref --format='%(refname:short)' refs/tags/ | tr -d '\r'); do
+    if ! git -C "$_rt_repo" for-each-ref --format='%(refname:short)' refs/tags/ > "$_rt_tags_raw"; then
+        rm -f "$_rt_tags_raw" "$_rt_cands"
+        scp_fail "failed to list tags in $_rt_repo"
+    fi
+
+    for _tag in $(tr -d '\r' < "$_rt_tags_raw"); do
         scp_is_semver_tag "$_tag" || continue
-        _tcommit=$(git -C "$_rt_repo" rev-parse -q --verify "refs/tags/${_tag}^{commit}" 2>/dev/null | tr -d '\r') || continue
+        _raw_tc=$(git -C "$_rt_repo" rev-parse -q --verify "refs/tags/${_tag}^{commit}" 2>/dev/null) || continue
+        _tcommit=$(printf '%s' "$_raw_tc" | tr -d '\r')
         git -C "$_rt_repo" merge-base --is-ancestor "$_tcommit" "$_line_commit" 2>/dev/null || continue
         printf '%s\t%s\n' "$_tag" "$_tcommit" >> "$_rt_cands"
     done
+    rm -f "$_rt_tags_raw"
 
     _elig_count=$(awk 'NF { c++ } END { print c+0 }' "$_rt_cands")
     if [ "$_elig_count" -eq 0 ]; then

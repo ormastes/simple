@@ -348,7 +348,12 @@ rr_gh_runners_busy() {
     [ "$prq" -gt 0 ] && { rr_log "yield: $prq PR run(s) waiting for runners; not dispatching"; return 0; }
     maxq=$(rr_ci gh_max_queued 0)
     yield_non_pr=$(rr_ci gh_yield_to_non_pr 0)
-    case "${maxq:-0}" in ''|*[!0-9]*) maxq=0 ;; esac
+    case "${maxq:-}" in
+        ''|*[!0-9]*)
+            rr_log "yield: invalid gh_max_queued '$maxq'; not dispatching"
+            return 0
+            ;;
+    esac
     if [ "$maxq" -gt 0 ] || [ "$yield_non_pr" = 1 ]; then
         nonprq=$($RR_GH run list --status queued --limit 100 --json event \
             --jq '[.[] | select(.event != "pull_request" and .event != "pull_request_target")] | length' 2>/dev/null) || {
@@ -380,6 +385,7 @@ rr_remote_poll_once() {
     while [ "$inflight" -lt "$slots" ]; do
         job=$(rr_claim gh gh) || break
         if ! rr_slot_admit "$job"; then
+            rr_job_strip_slot "$job" || true
             mv "$job" "$RR_STATE/queue/gh/" 2>/dev/null
             break
         fi
@@ -390,7 +396,8 @@ rr_remote_poll_once() {
             inflight=$((inflight + 1))
         else
             rr_log "gh dispatch failed (see logs/gh-dispatch.log); will retry"
-            rr_slot_release "$job"
+            rr_slot_release "$job" || true
+            rr_job_strip_slot "$job" || true
             mv "$job" "$RR_STATE/queue/gh/" 2>/dev/null
             break
         fi
@@ -695,7 +702,11 @@ rr_start() {
     local n i lane
     if [ -n "$(ls "$RR_STATE/pids" 2>/dev/null)" ]; then rr_die "already running (pids in $RR_STATE/pids); run stop first"; fi
     rm -f "$RR_STATE/stop"
-    # Recover from an unclean stop: running jobs go back to the scheduler.
+    # Recover from an unclean stop: release any recorded slot leases and return running jobs to the scheduler.
+    for _stale_job in "$RR_STATE"/running/gh/*.job; do
+        [ -f "$_stale_job" ] || continue
+        rr_slot_release "$_stale_job" || true
+    done
     rm -rf "$RR_STATE/running" "$RR_STATE/claims" "$RR_STATE/queue"
     mkdir -p "$RR_STATE/running" "$RR_STATE/claims" "$RR_STATE/queue"
     rr_mirror_init

@@ -39,6 +39,7 @@ rr_policy_limit() {
     _pf=$(rr_policy_file)
     [ -f "$_pf" ] || { printf '%s\n' "${2-}"; return 0; }
     _lv=$(awk -v sec="$1" -v key="$3" '
+        { sub(/\r$/, "") }
         /^[ \t]*#/ || /^[ \t]*$/ { next }
         /^[^ \t]/ { s = $1; sub(/:$/, "", s); next }
         s == sec {
@@ -60,12 +61,23 @@ rr_policy_check_limits() {
     _max_std=$(rr_policy_limit limits 20 max_standard_jobs)
     case "${_max_std:-20}" in ''|*[!0-9]*) _max_std=20 ;; esac
     if [ "$_rs" -gt "$_max_std" ]; then
-        rr_log "policy: remote_slots=$_rs exceeds max_standard_jobs=$_max_std; capping to $_max_std"
         if [ "${RR_ENFORCE_POLICY:-0}" = 1 ]; then
+            rr_log "policy: remote_slots=$_rs exceeds max_standard_jobs=$_max_std; refusing dispatch (RR_ENFORCE_POLICY=1)"
             return 1
         fi
+        rr_log "policy: remote_slots=$_rs exceeds max_standard_jobs=$_max_std; capping to $_max_std"
     fi
     return 0
+}
+
+rr_job_strip_slot() { # <job-file> -> atomically removes slot_name/slot_owner/slot_gen
+    _jss_job=$1
+    [ -f "$_jss_job" ] || return 0
+    _jss_tmp="${_jss_job}.strip.$$"
+    awk '!/^(slot_name|slot_owner|slot_gen)=/' "$_jss_job" > "$_jss_tmp" && mv -f "$_jss_tmp" "$_jss_job" || {
+        rm -f "$_jss_tmp"
+        return 1
+    }
 }
 
 rr_slot_next_gen() {
@@ -86,6 +98,10 @@ rr_slot_admit() { # <job-file> -> 0 admitted (or ledger unconfigured), 1 refused
     _sa_policy=$(rr_policy_file)
     [ -f "$_sa_planner" ] && [ -f "$_sa_policy" ] || {
         rr_log "slot-admit: planner or policy missing; refusing dispatch"
+        return 1
+    }
+    rr_job_strip_slot "$_sa_job" || {
+        rr_log "slot-admit: failed to clear stale slot fields on $_sa_job"
         return 1
     }
     _sa_plat=$(rr_job_get "$_sa_job" platform)
@@ -124,8 +140,12 @@ rr_slot_release() { # <job-file> -> releases lease recorded on job (if any)
     [ -n "$_sr_slot" ] && [ -n "$_sr_owner" ] && [ -n "$_sr_gen" ] || return 0
     _sr_planner=$(rr_policy_planner)
     _sr_policy=$(rr_policy_file)
-    sh "$_sr_planner" slot-release --policy "$_sr_policy" --ledger "$_sr_ledger" \
-        --slot "$_sr_slot" --owner "$_sr_owner" --generation "$_sr_gen" >/dev/null 2>&1 || true
+    if ! _sr_err=$(sh "$_sr_planner" slot-release --policy "$_sr_policy" --ledger "$_sr_ledger" \
+        --slot "$_sr_slot" --owner "$_sr_owner" --generation "$_sr_gen" 2>&1); then
+        rr_log "slot-release: FAILED slot=$_sr_slot owner=$_sr_owner gen=$_sr_gen: $_sr_err"
+        return 1
+    fi
+    rr_job_strip_slot "$_sr_job" || true
     return 0
 }
 

@@ -55,6 +55,10 @@ awk '
 ' "$POLICY" > "$TMP/bad_slots.sdn"
 expect_fail "rejects wrong slot count (19)" sh "$PLAN" validate-policy --policy "$TMP/bad_slots.sdn"
 
+cat "$POLICY" > "$TMP/dup_slot.sdn"
+printf '\nslot pr_linux_1:\n    pool: pr_required\n    os: linux\n    runner: ubuntu-24.04\n    profile: fast\n    macos: 0\n    spare: 0\n    macos_eligible: 0\n' >> "$TMP/dup_slot.sdn"
+expect_fail "rejects duplicate slot names" sh "$PLAN" validate-policy --policy "$TMP/dup_slot.sdn"
+
 echo "== 2. 20-slot ledger & 5-Mac cap & double-claim refusal"
 LEDGER="$TMP/ledger1"
 FIXED_NONMAC="pr_linux_1 pr_linux_2 pr_linux_3 pr_linux_4 pr_linux_5 pr_linux_6 pr_windows_1 pr_windows_2 main_linux_1 main_linux_2 main_windows_1 release_linux_1 release_linux_2 release_windows_1"
@@ -79,10 +83,14 @@ expect_fail "refuse 6th Mac on shared_spare_2" \
 expect_fail "refuse double claim on pr_linux_1" \
     sh "$PLAN" slot-acquire --ledger "$LEDGER" --slot pr_linux_1 --owner "other" --generation 2 --runner ubuntu-24.04
 
-# Non-macOS fixed slot refuses macOS job.
+# Non-macOS fixed slot refuses macOS job; fixed Mac slot refuses non-Mac runner; no silent runner rewrite.
 LEDGER2="$TMP/ledger2"
 expect_fail "refuse macOS job on pr_linux_1" \
     sh "$PLAN" slot-acquire --ledger "$LEDGER2" --slot pr_linux_1 --owner "bad" --generation 1 --runner macos-15 --macos
+expect_fail "refuse non-macOS runner on fixed pr_mac_1" \
+    sh "$PLAN" slot-acquire --ledger "$LEDGER2" --slot pr_mac_1 --owner "bad" --generation 1 --runner ubuntu-24.04
+expect_fail "refuse mismatched --runner ubuntu-24.04 --macos on shared_spare_1" \
+    sh "$PLAN" slot-acquire --ledger "$LEDGER2" --slot shared_spare_1 --owner "bad" --generation 1 --runner ubuntu-24.04 --macos
 
 # shared_spare_2 as standard ubuntu-24.04 succeeds -> all 20 slots occupied once!
 expect_pass "acquire shared_spare_2 as ubuntu-24.04" \
@@ -220,8 +228,43 @@ else
     cat "$TMP/plan_sosix.sdn" >&2
 fi
 
-if command -v python >/dev/null 2>&1; then
-    if python -c "import json,sys; d=json.load(open(sys.argv[1])); assert len(d['include'])>=3" "$TMP/plan_sosix.json" >/dev/null 2>&1; then
+# 4g. Deleted-only Windows file triggers Windows lane
+git -C "$REPO" checkout -q -b pr-delwin "$BASE"
+git -C "$REPO" rm -q "$REPO/src/runtime/platform/windows_old.c"
+git -C "$REPO" commit -q -m "delete win"
+H_DEL=$(git -C "$REPO" rev-parse HEAD)
+sh "$PLAN" plan-pr --repo "$REPO" --base "$BASE" --head "$H_DEL" --out-sdn "$TMP/plan_del.sdn"
+if [ "$(sdn_get "$TMP/plan_del.sdn" windows_jobs)" -eq 1 ]; then
+    ok "deleted Windows file triggers Windows job"
+else
+    bad "deleted Windows file missed Windows job"
+fi
+
+# 4h. Doc-only PR mentioning macOS does NOT trigger macOS native lane
+git -C "$REPO" checkout -q -b pr-docmac "$BASE"
+mkdir -p "$REPO/doc"
+echo "# macOS notes" > "$REPO/doc/macos_guide.md"
+git -C "$REPO" add -A; git -C "$REPO" commit -q -m "doc macos"
+H_DOC=$(git -C "$REPO" rev-parse HEAD)
+sh "$PLAN" plan-pr --repo "$REPO" --base "$BASE" --head "$H_DOC" --out-sdn "$TMP/plan_doc.sdn"
+if [ "$(sdn_get "$TMP/plan_doc.sdn" windows_jobs)" -eq 0 ] && \
+   [ "$(sdn_get "$TMP/plan_doc.sdn" macos_jobs)" -eq 0 ] && \
+   [ "$(sdn_get "$TMP/plan_doc.sdn" linux_jobs)" -eq 1 ]; then
+    ok "doc-only macOS guide -> Linux lint only (0 Windows/macOS jobs)"
+else
+    bad "doc-only macOS guide misrouted"
+    cat "$TMP/plan_doc.sdn" >&2
+fi
+
+# 4i. Failing invalid ref exits non-zero
+expect_fail "plan-pr rejects unresolvable head ref" \
+    sh "$PLAN" plan-pr --repo "$REPO" --base "$BASE" --head "no-such-ref"
+
+PYBIN=""
+command -v python3 >/dev/null 2>&1 && PYBIN=python3
+[ -n "$PYBIN" ] || { command -v python >/dev/null 2>&1 && PYBIN=python; }
+if [ -n "$PYBIN" ]; then
+    if "$PYBIN" -c "import json,sys; d=json.load(open(sys.argv[1])); assert len(d['include'])>=3" "$TMP/plan_sosix.json" >/dev/null 2>&1; then
         ok "matrix JSON valid"
     else
         bad "matrix JSON invalid"
@@ -288,32 +331,110 @@ expect_fail "check-current rejects superseded v1.0.0-rc.10" \
 expect_fail "rejects non-release line main" \
     sh "$PLAN" select-release-tag --repo "$RREPO" --release-line main
 
-echo "== 6. emit-simply-tag-event.shs --dry-run"
-sh "$EMIT" --release-line release/1.0.0 --tag v1.0.0 --commit "$C_V100" \
-    --result-digest abc123 --verify-current-repo "$RREPO" --dry-run > "$TMP/ev.json"
-if [ $? -eq 0 ] && grep -q '"event_type":"simple-ci-release-tag"' "$TMP/ev.json" && \
-   grep -q '"idempotency_key":"[0-9a-f]\{64\}"' "$TMP/ev.json"; then
-    ok "emit-simply-tag-event --dry-run emits canonical JSON + 64-hex idempotency key"
+# Remote-only refs/remotes/origin/release/1.0.0 fallback (tests git exit status is not masked by tr)
+RCLONE="$TMP/rel-clone"
+git clone -q --branch release/2.0.0 "$RREPO" "$RCLONE"
+sh "$PLAN" select-release-tag --repo "$RCLONE" --release-line release/1.0.0 --out-sdn "$TMP/rt_remote.sdn"
+if [ "$(sdn_get "$TMP/rt_remote.sdn" tag)" = "v1.0.0" ] && \
+   [ "$(sdn_get "$TMP/rt_remote.sdn" commit)" = "$C_V100" ]; then
+    ok "select-release-tag resolves remote-only refs/remotes/origin/release/1.0.0"
 else
-    bad "emit-simply-tag-event valid case failed"
+    bad "remote-only release line lookup failed"
+    cat "$TMP/rt_remote.sdn" >&2
+fi
+
+echo "== 6. emit-simply-tag-event.shs --dry-run (CI-D client_payload.payload envelope)"
+DIGEST_HEX="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+DIGEST_PRE="sha256:${DIGEST_HEX}"
+WRONG_COMMIT="ffffffffffffffffffffffffffffffffffffffff"
+
+sh "$EMIT" --release-line release/1.0.0 --tag v1.0.0 --commit "$C_V100" \
+    --result-digest "$DIGEST_PRE" --run-ids "12345,manual-1" \
+    --platforms "linux-x86_64,windows-x86_64,macos-arm64" --profiles "release" \
+    --artifact-links "https://github.com/ormastes/simple/actions/runs/12345" \
+    --verify-current-repo "$RREPO" --dry-run > "$TMP/ev.json"
+_ev_rc=$?
+if [ "$_ev_rc" -eq 0 ] && [ -n "$PYBIN" ] && "$PYBIN" -c '
+import hashlib, json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d["event_type"] == "simple-ci-release-tag"
+assert list(d["client_payload"].keys()) == ["payload"], d["client_payload"].keys()
+p = d["client_payload"]["payload"]
+assert p["event"] == "simple-ci-release-tag"
+assert p["repository"] == "ormastes/simple"
+assert p["repository_id"] == 1175797696
+assert p["release_line"] == "release/1.0.0"
+assert p["tag"] == "v1.0.0"
+assert p["commit"] == sys.argv[2]
+assert p["result_digest"] == sys.argv[3]
+assert p["run_ids"] == [12345, "manual-1"]
+assert p["artifact_links"] == ["https://github.com/ormastes/simple/actions/runs/12345"]
+want_key = hashlib.sha256(f"ormastes/simple|release/1.0.0|v1.0.0|{sys.argv[2]}|{sys.argv[3]}".encode()).hexdigest()
+assert p["idempotency_key"] == want_key, (p["idempotency_key"], want_key)
+req_keys = {"event","repository","repository_id","release_line","tag","commit","result_digest","idempotency_key","run_ids","platforms","profiles","signing_state","artifact_links","check_counts","durations","recorded_at"}
+assert set(p.keys()) == req_keys, set(p.keys()) ^ req_keys
+' "$TMP/ev.json" "$C_V100" "$DIGEST_PRE" >/dev/null 2>&1; then
+    ok "emit-simply-tag-event emits exact CI-D client_payload.payload envelope + literal digest key"
+else
+    bad "emit-simply-tag-event CI-D envelope check failed"
     cat "$TMP/ev.json" >&2
 fi
 
 expect_fail "emit rejects superseded tag" \
     sh "$EMIT" --release-line release/1.0.0 --tag v1.0.0-rc.10 --commit "$C_V100" \
-    --result-digest abc123 --verify-current-repo "$RREPO" --dry-run
+    --result-digest "$DIGEST_HEX" --verify-current-repo "$RREPO" --dry-run
+expect_fail "emit rejects commit mismatch against --verify-current-repo" \
+    sh "$EMIT" --release-line release/1.0.0 --tag v1.0.0 --commit "$WRONG_COMMIT" \
+    --result-digest "$DIGEST_HEX" --verify-current-repo "$RREPO" --dry-run
 expect_fail "emit rejects rc-* tag" \
     sh "$EMIT" --release-line release/1.0.0 --tag rc-20270101 --commit "$C_V100" \
-    --result-digest abc123 --dry-run
+    --result-digest "$DIGEST_HEX" --dry-run
 expect_fail "emit rejects tools-* tag" \
     sh "$EMIT" --release-line release/1.0.0 --tag tools-v1.0.0 --commit "$C_V100" \
-    --result-digest abc123 --dry-run
+    --result-digest "$DIGEST_HEX" --dry-run
 expect_fail "emit rejects sdk-* tag" \
     sh "$EMIT" --release-line release/1.0.0 --tag sdk-1.0.0 --commit "$C_V100" \
-    --result-digest abc123 --dry-run
+    --result-digest "$DIGEST_HEX" --dry-run
+expect_fail "emit rejects compiler-* tag" \
+    sh "$EMIT" --release-line release/1.0.0 --tag compiler-v1.0.0 --commit "$C_V100" \
+    --result-digest "$DIGEST_HEX" --dry-run
 expect_fail "emit rejects non-40-hex commit" \
     sh "$EMIT" --release-line release/1.0.0 --tag v1.0.0 --commit deadbeef \
-    --result-digest abc123 --dry-run
+    --result-digest "$DIGEST_HEX" --dry-run
+expect_fail "emit rejects non-sha256 result-digest" \
+    sh "$EMIT" --release-line release/1.0.0 --tag v1.0.0 --commit "$C_V100" \
+    --result-digest not-a-digest --dry-run
+expect_fail "emit rejects http:// artifact link" \
+    sh "$EMIT" --release-line release/1.0.0 --tag v1.0.0 --commit "$C_V100" \
+    --result-digest "$DIGEST_HEX" --artifact-links "http://insecure.example/a" --dry-run
+expect_fail "emit rejects pipe in signing_state" \
+    sh "$EMIT" --release-line release/1.0.0 --tag v1.0.0 --commit "$C_V100" \
+    --result-digest "$DIGEST_HEX" --signing-state "bad|state" --dry-run
+expect_fail "emit rejects backslash in signing_state" \
+    sh "$EMIT" --release-line release/1.0.0 --tag v1.0.0 --commit "$C_V100" \
+    --result-digest "$DIGEST_HEX" --signing-state 'bad\state' --dry-run
+
+echo "== 7. rr slot-admit/release retry strips stale slot_gen (no lease leak)"
+RR_SCRIPT_DIR="$ROOT/scripts/ci/rr"
+RR_ROOT="$ROOT"
+RR_STATE="$TMP/rr_retry_state"
+RR_CONFIG="$ROOT/config/ci/round_robin.sdn"
+RR_SLOT_LEDGER="$TMP/rr_retry_ledger"
+export RR_STATE RR_CONFIG RR_SLOT_LEDGER
+mkdir -p "$RR_STATE/queue/gh" "$RR_STATE/running/gh" "$RR_STATE/logs" "$RR_STATE/claims"
+. "$ROOT/scripts/ci/rr/lib.shs"
+rr_cfg_load
+rr_job_get() { sed -n "s/^$2=//p" "$1" | awk 'NR==1{print;exit}'; }
+_rjob="$RR_STATE/running/gh/retry.job"
+printf 'queue=gh\nkind=build\nbranch=main\nsha=%s\ntarget=compiler\nplatform=x86_64-pc-windows-msvc\nkey=cccccccccccccccccccccccc\n' "$C_V100" > "$_rjob"
+rr_slot_admit "$_rjob" && rr_slot_release "$_rjob" && rr_slot_admit "$_rjob" && rr_slot_release "$_rjob"
+sh "$PLAN" slot-reconcile --ledger "$RR_SLOT_LEDGER" > "$TMP/rr_rec.sdn"
+if [ "$(sdn_get "$TMP/rr_rec.sdn" active_total)" = 0 ] && [ "$(grep -c '^slot_gen=' "$_rjob" || true)" -eq 0 ]; then
+    ok "rr dispatch-failure-retry strips stale slot_gen and leaves 0 leaked leases"
+else
+    bad "rr retry leaked slot lease or kept stale slot_gen"
+    cat "$TMP/rr_rec.sdn" "$_rjob" >&2
+fi
 
 echo "== $checks checks, $fails failed"
 [ "$fails" -eq 0 ]
