@@ -1,0 +1,252 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/80.driver/driver_streaming_surface_policy.spl
+# @cover src/compiler/80.driver/driver_phase_gates.spl
+# @cover src/compiler/80.driver/driver_mir_shard_hir_residency_v1.spl
+# @cover src/compiler/80.driver/driver_hir_pipeline_lowering.spl
+"""
+Prevention spec for check_of_compiler_file_needs_over_8_gb_2026-12-31:
+1. Target diagnostics remain accurate with streaming + interface-only
+   dependency residency active:
+   - syntax error in target fails Phase 2 with diagnostic
+   - unknown type / symbol error in target fails Phase 3 with diagnostic
+   - cross-module type mismatch against an interface-only dependency's
+     signature fails enforcing typecheck cleanly
+2. Multi-target `CompileMode.Check` retains full bodies for ALL explicit target
+   files while dropping ordinary bodies for shared non-target dependencies.
+3. SCV snapshot path rewriting still identifies target files via
+   `driver_check_source_is_target_v1`.
+4. Non-eligible Check configurations (snapshot root, explain-MIR, coverage,
+   MC/DC on, VHDL, empty input_files, SIMPLE_CHECK_STREAMING_HIR=0) preserve
+   the retained route.
+"""
+
+use std.spec.*
+use std.io_runtime.{env_get_opt}
+use std.nogc_sync_mut.io.env_ops.{env_set}
+use compiler.common.driver_core_types.{
+    CompileMode, SourceFile, driver_core_compile_options_default
+}
+use compiler.driver.driver.{CompilerDriver}
+use compiler.driver.driver_types.{CompileContext}
+use compiler.driver.driver_phase_gates.{
+    driver_streaming_surface_route,
+    driver_check_source_is_target_v1
+}
+use compiler.driver.driver_mir_shard_hir_residency_v1.{
+    CHECK_INTERFACE_HIR_ENV_V1,
+    check_mode_hir_residency_full_modules_v1,
+    check_mode_hir_residency_interface_modules_v1,
+    check_mode_hir_residency_bodies_dropped_v1
+}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_definitions.{HirFunction}
+
+val SHARED_DEP_SRC: text = "pub struct Metric:\n    score: i64\n\npub fn compute_score(x: i64) -> i64:\n    val doubled = x + x\n    doubled + 1\n"
+val TARGET_A_SRC: text = "use prev.shared.\{Metric, compute_score\}\n\npub fn run_a(v: i64) -> i64:\n    val m = Metric(score: compute_score(v))\n    m.score\n"
+val TARGET_B_SRC: text = "use prev.shared.\{compute_score\}\n\npub fn run_b(v: i64) -> i64:\n    compute_score(v) + 10\n"
+val TARGET_SYNTAX_ERR_SRC: text = "use prev.shared.\{compute_score\}\n\npub fn broken_syntax(x: i64 -> i64:\n    compute_score(x)\n"
+val TARGET_UNKNOWN_TYPE_SRC: text = "use prev.shared.\{compute_score\}\n\npub fn broken_type(x: NonExistentCrossType) -> i64:\n    compute_score(1)\n"
+val TARGET_TYPE_MISMATCH_SRC: text = "use prev.shared.\{compute_score\}\n\npub fn wrong_return(x: i64) -> bool:\n    compute_score(x)\n"
+
+fn _fn_body_is_empty(function: HirFunction) -> bool:
+    function.body.stmts.len() == 0 and not function.body.has
+
+fn _find_fn(module: HirModule, name: text) -> HirFunction?:
+    for key in module.functions.keys():
+        val f: HirFunction = module.functions[key]
+        if f.name == name:
+            return Some(f)
+    None
+
+fn _make_driver(targets: [text], paths: [text], mods: [text], contents: [text]) -> CompilerDriver:
+    var opts = driver_core_compile_options_default()
+    opts.mode = CompileMode.Check
+    opts.cli_mode_text = "check"
+    opts.input_files = targets
+    var driver = CompilerDriver.create(opts)
+    var srcs: [SourceFile] = []
+    var ids: [text] = []
+    var i = 0
+    while i < paths.len():
+        srcs.push(SourceFile(path: paths[i], content: contents[i], module_name: mods[i]))
+        ids.push("id-{i}")
+        i = i + 1
+    driver.ctx.sources = srcs
+    driver.ctx.source_paths_owner = paths
+    driver.ctx.source_authored_paths_owner = paths
+    driver.ctx.source_contents_owner = contents
+    driver.ctx.source_module_names_owner = mods
+    driver.ctx.source_identities_owner = ids
+    driver
+
+describe "single-file and multi-target check streaming HIR guardrails (prevention)":
+    it "reports syntax errors in the target file on the streaming Check route":
+        val old_stream = env_get_opt("SIMPLE_CHECK_STREAMING_HIR") ?? ""
+        val old_tldr = env_get_opt("SIMPLE_TLDR_IMPORTS") ?? ""
+        env_set("SIMPLE_CHECK_STREAMING_HIR", "")
+        env_set("SIMPLE_TLDR_IMPORTS", "")
+
+        var driver = _make_driver(
+            ["build/check_prev/syntax_err.spl"],
+            ["build/check_prev/syntax_err.spl", "build/check_prev/shared.spl"],
+            ["prev.syntax_err", "prev.shared"],
+            [TARGET_SYNTAX_ERR_SRC, SHARED_DEP_SRC])
+        val parse_ok = driver.parse_all_committing_impl()
+
+        env_set("SIMPLE_CHECK_STREAMING_HIR", old_stream)
+        env_set("SIMPLE_TLDR_IMPORTS", old_tldr)
+
+        expect(parse_ok).to_equal(false)
+        expect(driver.ctx.error_count_value).to_be_greater_than(0)
+
+    it "reports unknown declared types in the target file with dependency bodies dropped":
+        val old_stream = env_get_opt("SIMPLE_CHECK_STREAMING_HIR") ?? ""
+        val old_iface = env_get_opt(CHECK_INTERFACE_HIR_ENV_V1) ?? ""
+        val old_tldr = env_get_opt("SIMPLE_TLDR_IMPORTS") ?? ""
+        env_set("SIMPLE_CHECK_STREAMING_HIR", "")
+        env_set(CHECK_INTERFACE_HIR_ENV_V1, "")
+        env_set("SIMPLE_TLDR_IMPORTS", "")
+
+        var driver = _make_driver(
+            ["build/check_prev/unknown_type.spl"],
+            ["build/check_prev/unknown_type.spl", "build/check_prev/shared.spl"],
+            ["prev.unknown_type", "prev.shared"],
+            [TARGET_UNKNOWN_TYPE_SRC, SHARED_DEP_SRC])
+        expect(driver.parse_all_committing_impl()).to_equal(true)
+        val hir_ok = driver.lower_and_check_streaming_surfaces_impl()
+
+        env_set("SIMPLE_CHECK_STREAMING_HIR", old_stream)
+        env_set(CHECK_INTERFACE_HIR_ENV_V1, old_iface)
+        env_set("SIMPLE_TLDR_IMPORTS", old_tldr)
+
+        expect(hir_ok).to_equal(false)
+        expect(driver.ctx.error_count_value).to_be_greater_than(0)
+
+    it "catches cross-module return type mismatch against an interface-only dependency":
+        val old_stream = env_get_opt("SIMPLE_CHECK_STREAMING_HIR") ?? ""
+        val old_iface = env_get_opt(CHECK_INTERFACE_HIR_ENV_V1) ?? ""
+        val old_tldr = env_get_opt("SIMPLE_TLDR_IMPORTS") ?? ""
+        val old_tc_prof = env_get_opt("SIMPLE_TYPECHECK_PROFILE") ?? ""
+        env_set("SIMPLE_CHECK_STREAMING_HIR", "")
+        env_set(CHECK_INTERFACE_HIR_ENV_V1, "")
+        env_set("SIMPLE_TLDR_IMPORTS", "")
+        env_set("SIMPLE_TYPECHECK_PROFILE", "critical")
+
+        var driver = _make_driver(
+            ["build/check_prev/type_mismatch.spl"],
+            ["build/check_prev/type_mismatch.spl", "build/check_prev/shared.spl"],
+            ["prev.type_mismatch", "prev.shared"],
+            [TARGET_TYPE_MISMATCH_SRC, SHARED_DEP_SRC])
+        expect(driver.parse_all_committing_impl()).to_equal(true)
+        val hir_ok = driver.lower_and_check_streaming_surfaces_impl()
+
+        env_set("SIMPLE_CHECK_STREAMING_HIR", old_stream)
+        env_set(CHECK_INTERFACE_HIR_ENV_V1, old_iface)
+        env_set("SIMPLE_TLDR_IMPORTS", old_tldr)
+        env_set("SIMPLE_TYPECHECK_PROFILE", old_tc_prof)
+
+        expect(hir_ok).to_equal(false)
+        expect(driver.ctx.error_count_value).to_be_greater_than(0)
+        expect(check_mode_hir_residency_interface_modules_v1()).to_equal(["prev.shared"])
+
+    it "retains full bodies for all explicit targets in multi-target check while dropping shared deps":
+        val old_stream = env_get_opt("SIMPLE_CHECK_STREAMING_HIR") ?? ""
+        val old_iface = env_get_opt(CHECK_INTERFACE_HIR_ENV_V1) ?? ""
+        val old_tldr = env_get_opt("SIMPLE_TLDR_IMPORTS") ?? ""
+        env_set("SIMPLE_CHECK_STREAMING_HIR", "")
+        env_set(CHECK_INTERFACE_HIR_ENV_V1, "")
+        env_set("SIMPLE_TLDR_IMPORTS", "")
+
+        var driver = _make_driver(
+            ["build/check_prev/target_a.spl", "build/check_prev/target_b.spl"],
+            ["build/check_prev/target_a.spl", "build/check_prev/target_b.spl", "build/check_prev/shared.spl"],
+            ["prev.target_a", "prev.target_b", "prev.shared"],
+            [TARGET_A_SRC, TARGET_B_SRC, SHARED_DEP_SRC])
+        expect(driver.parse_all_committing_impl()).to_equal(true)
+        val hir_ok = driver.lower_and_check_streaming_surfaces_impl()
+
+        env_set("SIMPLE_CHECK_STREAMING_HIR", old_stream)
+        env_set(CHECK_INTERFACE_HIR_ENV_V1, old_iface)
+        env_set("SIMPLE_TLDR_IMPORTS", old_tldr)
+
+        expect(hir_ok).to_equal(true)
+        expect(check_mode_hir_residency_full_modules_v1()).to_equal(["prev.target_a", "prev.target_b"])
+        expect(check_mode_hir_residency_interface_modules_v1()).to_equal(["prev.shared"])
+        expect(check_mode_hir_residency_bodies_dropped_v1()).to_be_greater_than(0)
+
+        val fn_a = _find_fn(driver.ctx.hir_modules["prev.target_a"], "run_a")
+        val fn_b = _find_fn(driver.ctx.hir_modules["prev.target_b"], "run_b")
+        val fn_dep = _find_fn(driver.ctx.hir_modules["prev.shared"], "compute_score")
+        expect(fn_a.is_some()).to_equal(true)
+        expect(fn_b.is_some()).to_equal(true)
+        expect(fn_dep.is_some()).to_equal(true)
+        expect(_fn_body_is_empty(fn_a.unwrap())).to_equal(false)
+        expect(_fn_body_is_empty(fn_b.unwrap())).to_equal(false)
+        expect(_fn_body_is_empty(fn_dep.unwrap())).to_equal(true)
+
+    it "matches SCV-rewritten snapshot paths to relative check input targets":
+        val scv_target = "/repo/build/scv/snapshots/scv-rev/src/compiler/20.hir/hir_lowering/statements.spl"
+        val scv_dep = "/repo/build/scv/snapshots/scv-rev/src/compiler/20.hir/hir_lowering/types.spl"
+        val inputs = ["src/compiler/20.hir/hir_lowering/statements.spl"]
+        expect(driver_check_source_is_target_v1(inputs, scv_target, "", "", false)).to_equal(true)
+        expect(driver_check_source_is_target_v1(inputs, scv_dep, "", "", false)).to_equal(false)
+
+    it "preserves retained route for snapshot-rooted, explain-MIR, coverage, MC/DC, VHDL, empty-input, and opt-out Check":
+        val old_stream = env_get_opt("SIMPLE_CHECK_STREAMING_HIR") ?? ""
+        val old_tldr = env_get_opt("SIMPLE_TLDR_IMPORTS") ?? ""
+        val old_unit = env_get_opt("SIMPLE_FILE_WORKER_UNIT") ?? ""
+        env_set("SIMPLE_CHECK_STREAMING_HIR", "")
+        env_set("SIMPLE_TLDR_IMPORTS", "")
+        env_set("SIMPLE_FILE_WORKER_UNIT", "")
+
+        # Empty inputs
+        var opts_empty = driver_core_compile_options_default()
+        opts_empty.mode = CompileMode.Check
+        expect(driver_streaming_surface_route(CompileContext.create(opts_empty))).to_equal(0)
+
+        # Snapshot root (TLDR cold oracle)
+        var opts_snap = driver_core_compile_options_default()
+        opts_snap.mode = CompileMode.Check
+        opts_snap.input_files = ["src/a.spl"]
+        opts_snap.native_source_snapshot_root = "/tmp/snap"
+        expect(driver_streaming_surface_route(CompileContext.create(opts_snap))).to_equal(0)
+
+        # explain-MIR
+        var opts_mir = driver_core_compile_options_default()
+        opts_mir.mode = CompileMode.Check
+        opts_mir.input_files = ["src/a.spl"]
+        var ctx_mir = CompileContext.create(opts_mir)
+        ctx_mir.config["collection-plan-explain-mir"] = "1"
+        expect(driver_streaming_surface_route(ctx_mir)).to_equal(0)
+
+        # Coverage / MC/DC / VHDL
+        var opts_cov = driver_core_compile_options_default()
+        opts_cov.mode = CompileMode.Check
+        opts_cov.input_files = ["src/a.spl"]
+        var ctx_cov = CompileContext.create(opts_cov)
+        ctx_cov.config["coverage"] = "true"
+        expect(driver_streaming_surface_route(ctx_cov)).to_equal(0)
+
+        var opts_mcdc = driver_core_compile_options_default()
+        opts_mcdc.mode = CompileMode.Check
+        opts_mcdc.input_files = ["src/a.spl"]
+        var ctx_mcdc = CompileContext.create(opts_mcdc)
+        ctx_mcdc.config["mcdc_mode"] = "on"
+        expect(driver_streaming_surface_route(ctx_mcdc)).to_equal(0)
+
+        var opts_vhdl = driver_core_compile_options_default()
+        opts_vhdl.mode = CompileMode.Check
+        opts_vhdl.input_files = ["src/a.spl"]
+        opts_vhdl.backend = "vhdl"
+        expect(driver_streaming_surface_route(CompileContext.create(opts_vhdl))).to_equal(0)
+
+        # Explicit opt-out
+        env_set("SIMPLE_CHECK_STREAMING_HIR", "0")
+        var opts_optout = driver_core_compile_options_default()
+        opts_optout.mode = CompileMode.Check
+        opts_optout.input_files = ["src/a.spl"]
+        expect(driver_streaming_surface_route(CompileContext.create(opts_optout))).to_equal(0)
+
+        env_set("SIMPLE_CHECK_STREAMING_HIR", old_stream)
+        env_set("SIMPLE_TLDR_IMPORTS", old_tldr)
+        env_set("SIMPLE_FILE_WORKER_UNIT", old_unit)
