@@ -1,0 +1,650 @@
+# Covers: src/compiler/50.mir/array_move/mir_m6_ownership_v1.spl
+# Covers: src/compiler/50.mir/_MirLowering/returned_struct_free_objects_v1.spl
+# Covers: src/compiler/50.mir/_MirLoweringExpr/calls_erased_payload_v1.spl
+# Covers: src/compiler/50.mir/_MirLoweringExpr/switch_enum_match_flat_v1.spl
+"""
+Prevention spec for `native_matched_result_never_freed_2026-12-31`:
+verifies zero UAF and zero double-free under `SIMPLE_MEM_HARDEN=1` and
+`SIMPLE_ARRAY_FREE_QUARANTINE=1` across aliasing, escaping payloads, live local
+re-matches, early exits, nested matches, static literals, class references,
+RT_NIL/0 unit singletons, borrowed parameters, owned struct fields, generic
+helpers, NullCoalesce on TypeParam/Result, identity-returning text methods and
+user `.to_text()`, tail-expression local escapes, `M6_DROP_OPTION_BOX_IF_NE`
+escapes, and `SIMPLE_NATIVE_TEXT_RC=3` tuple/Result composition.
+"""
+
+use std.spec.{describe, it, expect}
+use std.env.variables.{env_get, env_has, env_set, env_unset}
+use std.io_runtime.{cwd_process, host_os, process_run_timeout}
+use test.helpers.native_program_run.{native_program_build}
+
+fn peak_rss_kb(stderr_text: text) -> i64:
+    val linux_marker = "Maximum resident set size (kbytes):"
+    if stderr_text.contains(linux_marker):
+        return stderr_text.split(linux_marker)[1].split("\n")[0].trim().to_int() ?? -1
+    val bsd_marker = "maximum resident set size"
+    for line in stderr_text.split("\n"):
+        if line.contains(bsd_marker):
+            val trimmed = line.trim()
+            val num_str = trimmed.split(" ")[0].trim()
+            val raw = num_str.to_int() ?? -1
+            if raw > 0:
+                return if host_os() == "macos": raw / 1024 else: raw
+    -1
+
+val PREVENTION_SRC = """
+struct BoxVal:
+    a: i64
+    b: i64
+
+struct Holder:
+    xs: [i64]
+    label: text
+
+class Counter:
+    count: i64
+
+    me bump(d: i64):
+        self.count = self.count + d
+
+class Named:
+    name: text
+
+    fn to_text() -> text:
+        self.name
+
+class Sink:
+    kept_texts: [text]
+    kept_tags: [i64]
+
+struct SneakyLen:
+    tag: i64
+    sink: Sink
+
+    fn len() -> i64:
+        self.sink.kept_tags.push(self.tag)
+        self.tag
+
+struct RecOut:
+    token: text
+    code: i64
+
+struct PairText:
+    a: text
+    b: text
+
+fn build_rec(token: text, live_src: text) -> RecOut:
+    RecOut(token: live_src, code: token.len())
+
+fn try_rec_named(live_src: text, n: i64) -> Result<RecOut, i64>:
+    if n % 2 == 1:
+        return Ok(build_rec(token: "pfx_" + n.to_text(), live_src: live_src))
+    Err(n)
+
+fn try_rec_pos(live_src: text, n: i64) -> Result<RecOut, i64>:
+    if n % 2 == 1:
+        return Ok(build_rec("pfx_" + n.to_text(), live_src))
+    Err(n)
+
+fn mk_spread_pos(base: PairText, n: i64) -> Result<PairText, i64>:
+    if n % 2 == 1:
+        return Ok(PairText(..base, "fresh_" + n.to_text()))
+    Err(n)
+
+fn mk_trim1_start(s: text, n: i64) -> Result<text, i64>:
+    if n % 2 == 1:
+        return Ok(s.trim_start("--"))
+    Err(n)
+
+fn mk_trim1_end(s: text, n: i64) -> Result<text, i64>:
+    if n % 2 == 1:
+        return Ok(s.trim_end("--"))
+    Err(n)
+
+fn mk_num(n: i64) -> Result<f64, i64>:
+    if n % 2 == 1:
+        return Ok(2.5)
+    Err(n)
+
+fn mk_i64_edge(n: i64) -> Result<i64, i64>:
+    val m = n % 4
+    if m == 0:
+        return Ok(0)
+    if m == 1:
+        return Ok(3)
+    if m == 2:
+        return Err(0)
+    Err(3)
+
+fn mk_text(n: i64) -> Result<text, text>:
+    if n % 2 == 1:
+        return Ok("ok_" + n.to_text())
+    Err("err_" + n.to_text())
+
+fn mk_mixed_lit_text(n: i64) -> Result<text, text>:
+    val m = n % 4
+    if m == 0:
+        return Ok("ok")
+    if m == 1:
+        return Ok("ok_" + n.to_text())
+    if m == 2:
+        return Err("err")
+    Err("err_" + n.to_text())
+
+fn mk_struct_list(n: i64) -> Result<BoxVal, [i64]>:
+    if n % 2 == 1:
+        return Ok(BoxVal(a: n, b: n + 10))
+    Err([n, n + 1, n + 2])
+
+fn mk_holder(n: i64) -> Result<Holder, i64>:
+    if n % 2 == 1:
+        return Ok(Holder(xs: [n, n + 100], label: "lbl_" + n.to_text()))
+    Err(n)
+
+fn wrap_class(c: Counter, n: i64) -> Result<Counter, i64>:
+    if n % 2 == 1:
+        return Ok(c)
+    Err(n)
+
+fn wrap_param_text(s: text, n: i64) -> Result<text, i64>:
+    if n % 2 == 1:
+        return Ok(s)
+    Err(n)
+
+fn extract_text(r: Result<text, text>) -> text:
+    match r:
+        case Ok(s): s
+        case Err(e): e
+
+fn keep_result(r: Result<text, text>) -> Result<text, text>:
+    r
+
+fn unwrap_or_zero<T>(r: Result<T, i64>) -> i64:
+    match r:
+        case Ok(_): 1
+        case Err(e): e
+
+fn coalesce_tp<T>(x: T, fb: Result<text, text>) -> Result<text, text>:
+    x ?? fb
+
+fn mk_replace_text(s: text, n: i64) -> Result<text, i64>:
+    if n % 2 == 1:
+        return Ok(s.replace("-", "_"))
+    Err(n)
+
+fn mk_repeat1_text(s: text, n: i64) -> Result<text, i64>:
+    if n % 2 == 1:
+        return Ok(s.repeat(1))
+    Err(n)
+
+fn mk_named_text(o: Named, n: i64) -> Result<text, i64>:
+    if n % 2 == 1:
+        return Ok(o.to_text())
+    Err(n)
+
+fn mk_tail_stmt_leak(sink: Sink, n: i64) -> Result<text, text>:
+    val s = "tail_" + n.to_text()
+    if n > 0:
+        sink.kept_texts.push(s)
+        Ok(s)
+    else:
+        Err("none_" + n.to_text())
+
+fn extract_ok_generic<T>(r: Result<T, i64>, fb: T) -> T:
+    match r:
+        case Ok(v): v
+        case Err(_): fb
+
+fn mk_sneaky(sink: Sink, n: i64) -> Result<SneakyLen, i64>:
+    if n % 2 == 1:
+        return Ok(SneakyLen(tag: n, sink: sink))
+    Err(n)
+
+fn check_sneaky(r: Result<SneakyLen, i64>) -> i64:
+    match r:
+        case Ok(sl): sl.len()
+        case Err(e): e
+
+fn early_return_text(n: i64) -> text:
+    for i in 0..n:
+        match (Some(mk_text(i)), 1).0:
+            case Ok(s):
+                if i == 7:
+                    return s
+            case Err(e):
+                if i == 8:
+                    return e
+            case _: ()
+    "none"
+
+fn early_return_list(n: i64) -> [i64]:
+    for i in 0..n:
+        match mk_struct_list(i):
+            case Ok(_): ()
+            case Err(xs):
+                if i == 6:
+                    return xs
+    []
+
+fn warm_enum_intern_table():
+    var acc: i64 = 0
+    for i in 0..20000:
+        match mk_num(i):
+            case Ok(_): acc = acc + 1
+            case Err(e): acc = acc + (e % 3)
+
+fn churn_heap():
+    var acc: i64 = 0
+    for i in 0..5000:
+        match (Some(mk_text(i)), 1).0:
+            case Ok(s): acc = acc + s.len()
+            case Err(e): acc = acc + e.len()
+            case _: ()
+        match (Some(mk_struct_list(i)), 1).0:
+            case Ok(b): acc = acc + b.a
+            case Err(xs): acc = acc + xs.len()
+            case _: ()
+
+extern fn native_program_case() -> i64
+
+fn main() -> i64:
+    val c = native_program_case()
+    if c == 0:
+        # 1. Live local matched TWICE (plain Result<text, text>, Result<BoxVal, [i64]>, and Some(Result))
+        var ok_sum: i64 = 0
+        for i in 0..2000:
+            val r1 = mk_text(i)
+            match r1:
+                case Ok(s): ok_sum = ok_sum + s.len()
+                case Err(e): ok_sum = ok_sum + e.len()
+            match r1:
+                case Ok(s): ok_sum = ok_sum + s.len()
+                case Err(e): ok_sum = ok_sum + e.len()
+            val r2 = mk_struct_list(i)
+            match r2:
+                case Ok(b): ok_sum = ok_sum + b.a
+                case Err(xs): ok_sum = ok_sum + xs.len()
+            match r2:
+                case Ok(b): ok_sum = ok_sum + b.b
+                case Err(xs): ok_sum = ok_sum + xs[0]
+            val opt = Some(mk_text(i))
+            match opt:
+                case Ok(s): ok_sum = ok_sum + s.len()
+                case Err(e): ok_sum = ok_sum + e.len()
+                case _: ()
+            match opt:
+                case Ok(s): ok_sum = ok_sum + s.len()
+                case Err(e): ok_sum = ok_sum + e.len()
+                case _: ()
+        print "case0:{ok_sum}"
+    elif c == 1:
+        # 2. Escaping payloads out of match: expression result, assignment, push into list, and return
+        var kept_texts: [text] = []
+        var kept_structs: [BoxVal] = []
+        var kept_lists: [[i64]] = []
+        var last_t: text = ""
+        for i in 0..200:
+            val s = match (Some(mk_text(i)), 1).0:
+                case Ok(t): t
+                case Err(e): e
+                case _: "miss"
+            kept_texts.push(s)
+            last_t = s
+            match mk_struct_list(i):
+                case Ok(b): kept_structs.push(b)
+                case Err(xs): kept_lists.push(xs)
+        val r_ok = early_return_text(20)
+        val r_list = early_return_list(20)
+        churn_heap()
+        val check = kept_texts[0] + "|" + kept_texts[1] + "|" + kept_texts[199] + "|" + last_t + "|" + r_ok + "|" + kept_structs[0].a.to_text() + "," + kept_structs[99].b.to_text() + "|" + kept_lists[0][2].to_text() + "," + r_list[0].to_text() + "," + r_list[2].to_text()
+        print "case1:{check}"
+    elif c == 2:
+        # 3. Independent variant escape (Ok escapes while Err is freed, and vice versa) + owned struct field escape
+        var ok_only: [BoxVal] = []
+        var err_only: [[i64]] = []
+        var kept_field_xs: [[i64]] = []
+        var kept_field_lbl: [text] = []
+        var acc: i64 = 0
+        for i in 0..200:
+            match mk_struct_list(i):
+                case Ok(b): ok_only.push(b)
+                case Err(xs): acc = acc + xs.len()
+            match mk_struct_list(i):
+                case Ok(b): acc = acc + b.a
+                case Err(xs): err_only.push(xs)
+            match mk_holder(i):
+                case Ok(h):
+                    kept_field_xs.push(h.xs)
+                    kept_field_lbl.push(h.label)
+                case Err(e):
+                    acc = acc + e
+        churn_heap()
+        print "case2:{ok_only[50].a},{err_only[50][1]},{kept_field_xs[50][1]},{kept_field_lbl[50]},{acc}"
+    elif c == 3:
+        # 4. Early break/continue, None vs Some(Ok) vs Some(Err) vs Some(Some(Ok)), nested match
+        var sum: i64 = 0
+        for i in 0..1000:
+            val opt: Result<text, text>? = if i % 3 == 0: None else: Some(mk_text(i))
+            match (opt, 1).0:
+                case Ok(s):
+                    if i == 503:
+                        break
+                    if i % 5 == 0:
+                        continue
+                    match mk_struct_list(i):
+                        case Ok(b): sum = sum + s.len() + b.a
+                        case Err(xs): sum = sum + s.len() + xs.len()
+                case Err(e):
+                    sum = sum + e.len()
+                case _:
+                    sum = sum + 1
+        var nested_opt_sum: i64 = 0
+        for i in 0..1000:
+            match (Some(Some(mk_num(i))), 1).0:
+                case Ok(_): nested_opt_sum = nested_opt_sum + 1
+                case Err(e): nested_opt_sum = nested_opt_sum + (e % 3)
+                case _: nested_opt_sum = nested_opt_sum + 9
+        print "case3:{sum},{nested_opt_sum}"
+    elif c == 4:
+        # 5. Static string literals mixed with heap strings + RT_NIL(3)/0 singletons + Class reference preservation
+        var lit_sum: i64 = 0
+        for i in 0..10000:
+            match (Some(mk_mixed_lit_text(i)), 1).0:
+                case Ok(s): lit_sum = lit_sum + s.len()
+                case Err(e): lit_sum = lit_sum + e.len()
+                case _: ()
+            match (Some(mk_i64_edge(i)), 1).0:
+                case Ok(v): lit_sum = lit_sum + v
+                case Err(e): lit_sum = lit_sum + e
+                case _: ()
+        val ctr = Counter(count: 10)
+        for i in 0..5000:
+            match (Some(wrap_class(ctr, i)), 1).0:
+                case Ok(obj): obj.bump(1)
+                case Err(_): ()
+                case _: ()
+        churn_heap()
+        print "case4:{lit_sum},{ctr.count}"
+    elif c == 5:
+        # 6. Borrowed param text, box-only callee extract_text, non-borrowing callee keep_result, and live local across generic unwrap_or_zero
+        val owned_s = "alive_" + 42.to_text()
+        var psum: i64 = 0
+        for i in 0..2000:
+            match wrap_param_text(owned_s, i):
+                case Ok(s): psum = psum + s.len()
+                case Err(e): psum = psum + (e % 3)
+        var ext_kept: [text] = []
+        var res_kept: [Result<text, text>] = []
+        for i in 0..100:
+            ext_kept.push(extract_text(mk_text(i)))
+            res_kept.push(keep_result(mk_text(i)))
+        var gen_live: i64 = 0
+        for i in 0..2000:
+            val r = mk_num(i)
+            gen_live = gen_live + unwrap_or_zero(r)
+            match r:
+                case Ok(_): gen_live = gen_live + 10
+                case Err(e): gen_live = gen_live + (e % 5)
+        churn_heap()
+        var kept_check = ""
+        match res_kept[1]:
+            case Ok(s): kept_check = s
+            case Err(e): kept_check = e
+        print "case5:{owned_s}|{psum}|{ext_kept[0]}|{ext_kept[99]}|{kept_check}|{gen_live}"
+    elif c == 6:
+        # 7. NullCoalesce on TypeParam must NOT free returned Result box (P0-1)
+        warm_enum_intern_table()
+        val fb: Result<text, text> = Err("fallback")
+        var kept_tp: [Result<text, text>] = []
+        for i in 0..50:
+            kept_tp.push(coalesce_tp(mk_text(2 * i + 1), fb))
+        churn_heap()
+        var t0 = ""
+        match kept_tp[1]:
+            case Ok(s): t0 = s
+            case Err(e): t0 = e
+        var t49 = ""
+        match kept_tp[49]:
+            case Ok(s): t49 = s
+            case Err(e): t49 = e
+        print "case6:{t0}|{t49}"
+    elif c == 7:
+        # 8. Identity-returning string methods (replace, repeat(1)) and user Named.to_text() must NOT free receiver string (P0-2)
+        warm_enum_intern_table()
+        val s_norep = "plain_alpha_" + 12345.to_text()
+        val s_rep1 = "repeat_one_" + 67890.to_text()
+        val named = Named(name: "named_field_" + 54321.to_text())
+        var acc: i64 = 0
+        for i in 0..200:
+            match mk_replace_text(s_norep, i):
+                case Ok(s): acc = acc + s.len()
+                case Err(e): acc = acc + (e % 3)
+            match mk_repeat1_text(s_rep1, i):
+                case Ok(s): acc = acc + s.len()
+                case Err(e): acc = acc + (e % 3)
+            match mk_named_text(named, i):
+                case Ok(s): acc = acc + s.len()
+                case Err(e): acc = acc + (e % 3)
+        churn_heap()
+        print "case7:{s_norep}|{s_rep1}|{named.name}|{acc}"
+    elif c == 8:
+        # 9. Tail-expression local escape before Ok(s) must NOT free s out from under sink.kept_texts (P0-3)
+        warm_enum_intern_table()
+        val sink = Sink(kept_texts: [], kept_tags: [])
+        var acc: i64 = 0
+        for i in 1..101:
+            match mk_tail_stmt_leak(sink, i):
+                case Ok(s): acc = acc + s.len()
+                case Err(e): acc = acc + e.len()
+        churn_heap()
+        print "case8:{sink.kept_texts.len()}|{sink.kept_texts[0]}|{sink.kept_texts[99]}|{acc}"
+    elif c == 9:
+        # 10. M6_DROP_OPTION_BOX_IF_NE payload escape via #box_only# callee + custom .len() method (P1-4)
+        warm_enum_intern_table()
+        val sink = Sink(kept_texts: [], kept_tags: [])
+        var kept_nums: [f64] = []
+        var sneaky_sum: i64 = 0
+        for i in 0..100:
+            val f: f64 = extract_ok_generic(mk_num(2 * i + 1), 0.0)
+            kept_nums.push(f)
+            sneaky_sum = sneaky_sum + check_sneaky(mk_sneaky(sink, i))
+        churn_heap()
+        val f_ok = if kept_nums[0] == 2.5 and kept_nums[99] == 2.5: 1 else: 0
+        print "case9:{f_ok}|{sink.kept_tags.len()}|{sink.kept_tags[49]}|{sneaky_sum}"
+    elif c == 10:
+        # 11. 1-arg trim_start/trim_end, non-ctor fresh_su helper (named + positional), and paren-form struct spread must NOT free caller strings (P0-A, P0-B, Pass-4 spread)
+        warm_enum_intern_table()
+        val s_ts = "keep_trim_start_" + 11111.to_text()
+        val s_te = "keep_trim_end_" + 22222.to_text()
+        val live_src = "live_rec_src_" + 33333.to_text()
+        val base_pair = PairText(a: "base_a_" + 44444.to_text(), b: "base_b_" + 55555.to_text())
+        var acc: i64 = 0
+        for i in 0..200:
+            match mk_trim1_start(s_ts, i):
+                case Ok(s): acc = acc + s.len()
+                case Err(e): acc = acc + (e % 3)
+            match mk_trim1_end(s_te, i):
+                case Ok(s): acc = acc + s.len()
+                case Err(e): acc = acc + (e % 3)
+            match try_rec_named(live_src, i):
+                case Ok(r): acc = acc + r.token.len() + r.code
+                case Err(e): acc = acc + (e % 3)
+            match try_rec_pos(live_src, i):
+                case Ok(r): acc = acc + r.token.len() + r.code
+                case Err(e): acc = acc + (e % 3)
+            match mk_spread_pos(base_pair, i):
+                case Ok(p): acc = acc + p.a.len() + p.b.len()
+                case Err(e): acc = acc + (e % 3)
+        churn_heap()
+        print "case10:{s_ts}|{s_te}|{live_src}|{base_pair.a}|{base_pair.b}|{acc}"
+    0
+"""
+
+val RC3_PREVENTION_SRC = """
+struct BoxVal:
+    a: i64
+    b: i64
+
+struct Holder:
+    xs: [i64]
+    label: text
+
+fn mk_num(n: i64) -> Result<f64, i64>:
+    if n % 2 == 1:
+        return Ok(2.5)
+    Err(n)
+
+fn mk_struct_list(n: i64) -> Result<BoxVal, [i64]>:
+    if n % 2 == 1:
+        return Ok(BoxVal(a: n, b: n + 1))
+    Err([n, n + 1, n + 2])
+
+fn mk_holder_list(n: i64) -> Result<Holder, [i64]>:
+    if n % 2 == 1:
+        return Ok(Holder(xs: [n, n + 1], label: "h_" + n.to_text()))
+    Err([n, n + 2, n + 4])
+
+fn mk_rc3_victim(n: i64) -> Result<Holder, i64>:
+    if n % 2 == 1:
+        return Ok(Holder(xs: [n, n + 1], label: "rc3_vic_" + n.to_text()))
+    Err(n)
+
+fn run_rc3_loop_uaf() -> text:
+    var acc: i64 = 0
+    for i in 0..20000:
+        match mk_num(i):
+            case Ok(_): acc = acc + 1
+            case Err(e): acc = acc + (e % 3)
+    var kept: text = ""
+    for i in 10000..10200:
+        match mk_rc3_victim(i):
+            case Ok(h):
+                val lbl = h.label
+                acc = acc + lbl.len() + h.xs.len()
+                if i == 10001:
+                    kept = lbl
+            case Err(e):
+                acc = acc + (e % 3)
+    for i in 0..5000:
+        match mk_rc3_victim(i):
+            case Ok(h):
+                val s = h.label
+                val extra = "x_" + i.to_text()
+                acc = acc + s.len() + extra.len() + h.xs.len()
+            case Err(e):
+                acc = acc + (e % 3)
+        match mk_holder_list(i):
+            case Ok(h): acc = acc + h.xs.len() + h.label.len()
+            case Err(xs): acc = acc + xs.len()
+    "rc3_victim:[" + kept + "]"
+
+extern fn native_program_case() -> i64
+
+fn main() -> i64:
+    val c = native_program_case()
+    var acc: i64 = 0
+    if c == 0:
+        for i in 0..100000:
+            val t = (mk_num(i), "tup_rc_" + i.to_text())
+            match t.0:
+                case Ok(_): acc = acc + t.1.len()
+                case Err(e): acc = acc + (e % 3)
+    elif c == 1:
+        for i in 0..100000:
+            match mk_struct_list(i):
+                case Ok(b): acc = acc + b.a
+                case Err(xs): acc = acc + xs.len()
+    elif c == 2:
+        for i in 0..100000:
+            match mk_holder_list(i):
+                case Ok(h): acc = acc + h.xs.len() + h.label.len()
+                case Err(xs): acc = acc + xs.len()
+    elif c == 3:
+        print run_rc3_loop_uaf()
+        return 0
+    print "rc3_{c}:{acc}"
+    0
+"""
+
+fn run_hardened(exe: text, case_id: i64) -> (i64, text, text):
+    val (out, err, rc) = process_run_timeout("env", ["SIMPLE_MEM_HARDEN=1", "SIMPLE_ARRAY_FREE_QUARANTINE=1", exe, case_id.to_text()], 60000)
+    (rc, out.trim(), err)
+
+fn run_hardened_timed(exe: text, case_id: i64, label: text, expected: text, limit_kb: i64):
+    val time_flag = if host_os() == "macos" or host_os() == "freebsd": "-l" else: "-v"
+    val (out, err, rc) = process_run_timeout("env", ["SIMPLE_MEM_HARDEN=1", "SIMPLE_ARRAY_FREE_QUARANTINE=1", "/usr/bin/time", time_flag, exe, case_id.to_text()], 60000)
+    expect(rc).to_equal(0)
+    expect(out.trim()).to_equal(expected)
+    val peak = peak_rss_kb(err)
+    print "[rc3 {label}] peak_rss_kb={peak} limit_kb={limit_kb}"
+    expect(peak).to_be_greater_than(0)
+    expect(peak).to_be_less_than(limit_kb)
+
+describe "native matched Result memory safety under SIMPLE_MEM_HARDEN=1 (prevention)":
+    it "has zero UAF and zero double-free across aliasing, escaping payloads, early exits, literals, classes, generics, and adversarial edge cases":
+        val prog_name = "native_matched_result_prevention_v1"
+        expect(native_program_build(PREVENTION_SRC, prog_name)).to_equal("")
+        val exe = cwd_process() + "/build/test/native_program_run/" + prog_name + "/main.exe"
+
+        val (rc0, out0, err0) = run_hardened(exe, 0)
+        expect(rc0).to_equal(0)
+        expect(out0).to_equal("case0:3067560")
+
+        val (rc1, out1, err1) = run_hardened(exe, 1)
+        expect(rc1).to_equal(0)
+        expect(out1).to_equal("case1:err_0|ok_1|ok_199|ok_199|ok_7|1,209|2,6,8")
+
+        val (rc2, out2, err2) = run_hardened(exe, 2)
+        expect(rc2).to_equal(0)
+        expect(out2).to_equal("case2:101,101,201,lbl_101,20200")
+
+        val (rc3, out3, err3) = run_hardened(exe, 3)
+        expect(rc3).to_equal(0)
+        expect(out3).to_equal("case3:35752,1000")
+
+        val (rc4, out4, err4) = run_hardened(exe, 4)
+        expect(rc4).to_equal(0)
+        expect(out4).to_equal("case4:64445,2510")
+
+        val (rc5, out5, err5) = run_hardened(exe, 5)
+        expect(rc5).to_equal(0)
+        expect(out5).to_equal("case5:alive_42|8999|err_0|ok_99|ok_1|1012000")
+
+        val (rc6, out6, err6) = run_hardened(exe, 6)
+        expect(rc6).to_equal(0)
+        expect(out6).to_equal("case6:ok_3|ok_99")
+
+        val (rc7, out7, err7) = run_hardened(exe, 7)
+        expect(rc7).to_equal(0)
+        expect(out7).to_equal("case7:plain_alpha_12345|repeat_one_67890|named_field_54321|5297")
+
+        val (rc8, out8, err8) = run_hardened(exe, 8)
+        expect(rc8).to_equal(0)
+        expect(out8).to_equal("case8:100|tail_1|tail_100|692")
+
+        val (rc9, out9, err9) = run_hardened(exe, 9)
+        expect(rc9).to_equal(0)
+        expect(out9).to_equal("case9:1|50|99|4950")
+
+        val (rc10, out10, err10) = run_hardened(exe, 10)
+        expect(rc10).to_equal(0)
+        expect(out10).to_equal("case10:keep_trim_start_11111|keep_trim_end_22222|live_rec_src_33333|base_a_44444|base_b_55555|11430")
+
+    it "composes cleanly with SIMPLE_NATIVE_TEXT_RC=3 for tuple text slots and Result<Struct, [i64]>":
+        val had_rc = env_has("SIMPLE_NATIVE_TEXT_RC")
+        val prev_rc = env_get("SIMPLE_NATIVE_TEXT_RC") ?? ""
+        val _s = env_set("SIMPLE_NATIVE_TEXT_RC", "3")
+        val prog_name = "native_matched_result_prevention_rc3_v1"
+        val build_err = native_program_build(RC3_PREVENTION_SRC, prog_name)
+        if had_rc:
+            val _r = env_set("SIMPLE_NATIVE_TEXT_RC", prev_rc)
+        else:
+            val _r = env_unset("SIMPLE_NATIVE_TEXT_RC")
+        expect(build_err).to_equal("")
+        val exe = cwd_process() + "/build/test/native_program_run/" + prog_name + "/main.exe"
+        run_hardened_timed(exe, 0, "tuple_text_100k", "rc3_0:644445", 20480)
+        run_hardened_timed(exe, 1, "struct_list_100k", "rc3_1:2500150000", 20480)
+        run_hardened_timed(exe, 2, "holder_list_100k", "rc3_2:594445", 20480)
+        val (rc3_uaf, out3_uaf, err3_uaf) = run_hardened(exe, 3)
+        expect(rc3_uaf).to_equal(0)
+        expect(out3_uaf).to_equal("rc3_victim:[rc3_vic_10001]")

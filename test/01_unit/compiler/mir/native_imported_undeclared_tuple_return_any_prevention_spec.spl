@@ -1,0 +1,72 @@
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_callable_types.spl
+# @cover src/compiler/20.hir/hir_lowering/module_surface_declarations.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/tuple_projection_types.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: cross-module undeclared tuple returns with `any`, `[any]`, destructuring, and list storage
+
+Prevention spec for `native_imported_undeclared_tuple_return_any_2026-12-31`:
+Verifies that allowing explicitly typed `any` and `[any]` members in undeclared
+tuple return inference across module surfaces:
+- reads both `.0` (text) and `.1` (`any` / `[any]`) without printing raw
+  addresses or double-shifted integers;
+- works across destructuring (`val (tag, v) = wrap(...)`), nested tuples,
+  aliased/glob/re-export imports, and storing tuples into `[any]` lists;
+- keeps `("null", nil)` dynamic (no regression on untyped `nil` elements).
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val M1_SRC = r"""pub fn wrap(v: any):
+    ("w", v)
+
+pub fn list(v: [any]):
+    ("l", v)
+
+pub fn nested(v: any, n: i64):
+    (("n", v), n)
+
+pub fn pair_null(tag: text):
+    (tag, nil)
+"""
+
+val FACADE_SRC = r"""export use m1.{wrap, list, nested, pair_null}
+"""
+
+val MAIN_SRC = r"""use m1.{wrap, list as list_fn}
+use facade.{nested, pair_null}
+
+fn kind_of(v: any) -> text:
+    v.0
+
+fn main():
+    val a = wrap(7)
+    val a_str = wrap("ok")
+    val b = list_fn([1, 2])
+    val (wt, wv) = wrap(9)
+    val (lt, lv) = list_fn([3, 4])
+    val np = nested("deep", 5)
+    print "idx:{a.0}:{a.1}|{a_str.0}:{a_str.1}|{b.0}:{b.1}"
+    print "destr:{wt}:{wv}|{lt}:{lv}"
+    print "nested:{np.0.0}:{np.0.1}:{np.1}"
+    val items: [any] = [wrap(11), list_fn([6]), pair_null("null")]
+    var tags = ""
+    for item in items:
+        tags = tags + kind_of(item) + " "
+    print "any:{tags.trim()}"
+"""
+
+describe "Imported undeclared tuple return with any / [any] (prevention, native)":
+    if host_os() != "linux":
+        skip("reads .0/.1, destructures, nests, re-exports, and stores tuples in [any] natively", "the link line uses Linux linker flags")
+    else:
+        it "reads .0/.1, destructures, nests, re-exports, and stores tuples in [any] natively":
+            step("Compile and execute m1 + facade + main natively")
+            val expected = "idx:w:7|w:ok|l:[1, 2]\n" +
+                "destr:w:9|l:[3, 4]\n" +
+                "nested:n:deep:5\n" +
+                "any:w l null\n"
+            expect(native_modules_output(["m1", "facade", "main"], [M1_SRC, FACADE_SRC, MAIN_SRC], "imported_undeclared_tuple_any_prev")).to_equal(expected)

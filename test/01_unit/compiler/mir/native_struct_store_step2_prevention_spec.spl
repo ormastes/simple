@@ -17,6 +17,7 @@ false aliasing) under `SIMPLE_MEM_HARDEN=1` and `mallopt(M_PERTURB, 165)`:
 - returning `#deep` nested struct and struct-with-list keeps inner struct / list live
 - aliased, captured, and passed-to-callee locals stand down from refill
 - `#deep` structs whose nested struct or list is replaced or read as a whole stand down
+- a list that `reverse()`, `sort()` or `push()` returned from a list field stays its own list
 - class fields stay reference-shared
 - transient memory scopes with `#deep` structs never double-free
 """
@@ -112,6 +113,32 @@ fn class_field_shared(e: S) -> i64:
     k.s = e
     k.s.a = 9
     alias.s.a
+
+fn list_reverse_kept(e: SL) -> i64:
+    var f = SL(xs: [3, 1, 2], n: 1)
+    val a = f.xs.reverse()
+    f = e
+    a[0]
+
+fn list_sort_returned(e: SL) -> [i64]:
+    var f = SL(xs: [3, 1, 2], n: 1)
+    f = e
+    f.xs.sort()
+
+fn list_push_in_if_returned(e: SL, k: i64) -> [i64]:
+    var f = SL(xs: [3, 1, 2], n: 1)
+    f = e
+    if k > 0: f.xs.push(k) else: f.xs.clear()
+
+fn list_results_dropped(e: SL) -> i64:
+    var f = SL(xs: [3, 1, 2], n: 1)
+    var t = 0
+    for i in 0..3:
+        f = e
+        f.xs.reverse()
+        t = t + f.xs.len()
+        if i > 0: f.xs.push(i)
+    t
 
 fn main() -> i64: 0
 """
@@ -313,3 +340,61 @@ describe "Step Two struct-store soundness under SIMPLE_MEM_HARDEN=1":
     it "survives early returns, returned locals/holders/optionals/deep structs, loop-local lets, class sharing, and transient scopes":
         val _ = env_set("SIMPLE_MEM_HARDEN", "1")
         expect(native_program_output(PREVENTION_NATIVE_PROGRAM, "struct_store_step2_prevention")).to_equal(PREVENTION_NATIVE_EXPECTED)
+
+val LIST_RESULT_PROGRAM = r"""struct L:
+    xs: [i64]
+    ts: [text]
+    n: i64
+
+fn kept(e: L) -> text:
+    var f = L(xs: [3, 1, 2], ts: ["aa-{e.n}"], n: 1)
+    val a = f.xs.reverse()
+    val t = f.ts.reverse()
+    f = e
+    "{a.len()} {a[0]} {t.len()} {t[0]} {f.xs.len()}"
+
+fn sorted_kept(e: L) -> text:
+    var f = L(xs: [3, 1, 2], ts: [], n: 1)
+    val a = f.xs.sort()
+    f = e
+    "{a.len()} {a[0]} {f.xs[0]}"
+
+fn reversed(e: L) -> [i64]:
+    var f = L(xs: [3, 1, 2], ts: [], n: 1)
+    f = e
+    f.xs.reverse()
+
+fn sorted_returned(e: L) -> [i64]:
+    var f = L(xs: [3, 1, 2], ts: [], n: 1)
+    f = e
+    f.xs.sort()
+
+fn pushed(e: L) -> [i64]:
+    var f = L(xs: [3, 1, 2], ts: [], n: 1)
+    f = e
+    f.xs.push(6)
+
+fn main() -> i64:
+    val e = L(xs: [7, 10, 9, 8], ts: ["bb-{1}", "cc-{2}"], n: 4)
+    print kept(e)
+    print sorted_kept(e)
+    val r = reversed(e)
+    val s = sorted_returned(e)
+    val p = pushed(e)
+    val z = [100, 200, 300]
+    print "{r.len()} {r[0]} {s.len()} {s[3]} {p.len()} {p[4]} {z.len()} {e.xs.len()} {e.xs[0]}"
+    0
+"""
+
+describe "Step Two struct-store refill and list methods that answer the list itself":
+    it "refuses deep refill when the result of reverse, sort, push or clear is kept or returned":
+        for name in ["list_reverse_kept", "list_sort_returned", "list_push_in_if_returned"]:
+            expect(prev_has_label(PREV_MIR, name, "struct_deep_refill")).to_equal(false)
+            expect(prev_has_label(PREV_MIR, name, "struct_refill_exit_free")).to_equal(false)
+
+    it "still refills when the statement or the loop body drops the result":
+        expect(prev_has_label(PREV_MIR, "list_results_dropped", "struct_deep_refill")).to_equal(true)
+
+    it "keeps a list that `reverse()` returned apart from the struct field":
+        val _ = env_set("SIMPLE_MEM_HARDEN", "1")
+        expect(native_program_output(LIST_RESULT_PROGRAM, "struct_store_step2_list_result")).to_equal("3 2 1 aa-4 4\n3 1 7\n4 8 4 10 5 6 3 4 7\n")

@@ -1,0 +1,129 @@
+# Prevention spec for own_some_none_enum_in_optional_of_unknown_type_2026-12-31.
+#
+# Verifies qualified user `Some`/`None`/`Ok`/`Err` enum matching across
+# untyped/typed optional subjects, bare user enums, Option.None vs nil, and
+# controls with unqualified Option `Some`/`None` arms on both native and
+# self-hosted HIR interpreter.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_set}
+use test.helpers.native_program_run.{native_program_output}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+val PREVENTION_BODY = """
+enum Pick:
+    Some(value: i64)
+    None
+
+enum Own:
+    Some(i64)
+    None
+    Ok(i64)
+    Err(text)
+
+fn give_nil(k: i64) -> Pick?:
+    if k == 0: return nil
+    if k == 1: return Pick.None
+    Pick.Some(value: k)
+
+fn give_none(k: i64) -> Pick?:
+    if k == 0: return None
+    if k == 1: return Some(Pick.None)
+    Some(Pick.Some(value: k))
+
+fn give_own(k: i64) -> Own?:
+    if k == 0: return None
+    if k == 1: return Some(Own.Some(10))
+    if k == 2: return Some(Own.None)
+    if k == 3: return Some(Own.Ok(20))
+    Some(Own.Err("boom"))
+
+fn give_int_opt(k: i64) -> i64?:
+    if k == 0: return None
+    Some(k)
+
+fn untyped_pick(x) -> text:
+    match x:
+        case Pick.Some(v): "some {v}"
+        case Pick.None: "none"
+        case _: "other"
+
+fn typed_pick(x: Pick?) -> text:
+    match x:
+        case Pick.Some(v): "some {v}"
+        case Pick.None: "none"
+        case _: "other"
+
+fn untyped_own(x) -> text:
+    match x:
+        case Own.Some(v): "os {v}"
+        case Own.None: "on"
+        case Own.Ok(v): "ok {v}"
+        case Own.Err(e): "oe {e}"
+        case _: "absent"
+
+fn typed_option_control(x: i64?) -> text:
+    match x:
+        case Some(v): "opt {v}"
+        case None: "empty"
+
+fn run_all() -> text:
+    var s = ""
+    s = s + "nil:" + untyped_pick(give_nil(0)) + "|" + untyped_pick(give_nil(1)) + "|" + untyped_pick(give_nil(2)) + "\n"
+    s = s + "none:" + untyped_pick(give_none(0)) + "|" + untyped_pick(give_none(1)) + "|" + untyped_pick(give_none(2)) + "\n"
+    s = s + "bare:" + untyped_pick(Pick.None) + "|" + untyped_pick(Pick.Some(value: 7)) + "\n"
+    s = s + "typed:" + typed_pick(give_none(0)) + "|" + typed_pick(give_none(1)) + "|" + typed_pick(give_none(2)) + "\n"
+    s = s + "own:" + untyped_own(give_own(0)) + "|" + untyped_own(give_own(1)) + "|" + untyped_own(give_own(2)) + "|" + untyped_own(give_own(3)) + "|" + untyped_own(give_own(4)) + "\n"
+    s = s + "ctrl:" + typed_option_control(give_int_opt(0)) + "|" + typed_option_control(give_int_opt(9))
+    s
+"""
+
+val EXPECTED = "nil:other|none|some 2\nnone:other|none|some 2\nbare:none|some 7\ntyped:other|none|some 2\nown:absent|os 10|on|ok 20|oe boom\nctrl:empty|opt 9"
+
+fn run_interp_output(source: text) -> text:
+    val module = parse_full_frontend(source, "own_some_none_prev.spl", "own_some_none_prev", Logger(level: 0))
+    var lowering = HirLowering.with_filename("own_some_none_prev.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "no text"
+        case Err(e): "error: " + e.message
+
+describe "own_some_none_enum_in_optional_of_unknown_type_2026-12-31 prevention":
+    it "handles qualified user Some/None/Ok/Err and unqualified Option arms natively":
+        val _ = env_set("SIMPLE_MEM_HARDEN", "1")
+        val src = PREVENTION_BODY + "\nfn main() -> i64:\n    print run_all()\n    0\n"
+        val out = native_program_output(src, "own_some_none_optional_untyped_prevention")
+        expect(out).to_equal(EXPECTED + "\n")
+
+    it "matches the same prevention matrix in the self-hosted HIR interpreter":
+        val src = PREVENTION_BODY + "\nfn main() -> text: run_all()\n"
+        expect(run_interp_output(src)).to_equal(EXPECTED)
+
+    it "keeps unqualified Some/None closed on an untyped optional control both natively and in the interpreter":
+        val ctrl_body = """
+enum Tag:
+    A
+    B
+
+fn give_opt(k: i64) -> Tag?:
+    if k == 0: return None
+    Some(Tag.A)
+
+fn untyped_opt(x) -> text:
+    match x:
+        case Some(_): "some"
+        case None: "none"
+
+fn run_ctrl() -> text:
+    "{untyped_opt(give_opt(0))} | {untyped_opt(give_opt(1))}"
+"""
+        val _ = env_set("SIMPLE_MEM_HARDEN", "1")
+        val native_out = native_program_output(ctrl_body + "\nfn main() -> i64:\n    print run_ctrl()\n    0\n", "own_some_none_opt_ctrl_prevention")
+        expect(native_out).to_equal("none | some\n")
+        expect(run_interp_output(ctrl_body + "\nfn main() -> text: run_ctrl()\n")).to_equal("none | some")

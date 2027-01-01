@@ -12,11 +12,14 @@ use std.nogc_sync_mut.js.types.js_bigint.{js_bigint_from_i64, js_bigint_to_i64_w
 use std.nogc_sync_mut.js.wasm.wasm_module.*
 use std.nogc_sync_mut.js.wasm.wasm_decode.{wasm_decode_module, wasm_hex_to_bytes}
 use std.nogc_sync_mut.js.wasm.wasm_exec.*
+use std.nogc_sync_mut.js.wasm.wasm_jir_tier.{WasmJirTier, wasm_tier_invoke}
 use std.nogc_sync_mut.js.wasm.wasm_numeric.{wasm_wrap32, wasm_f64, wasm_f64_bits, wasm_f32_to_f64, wasm_f64_to_f32_bits, wasm_trunc_f64}
 
 class WasmEngineStore:
     instance_ids: [i64]
     instances: [WasmInstance]
+    # native tier of each instance, same index
+    tiers: [WasmJirTier]
     rejected_ids: [i64]
     rejected_reasons: [text]
     export_fn_ids: [i64]
@@ -33,6 +36,7 @@ class WasmEngineStore:
         WasmEngineStore(
             instance_ids: [],
             instances: [],
+            tiers: [],
             rejected_ids: [],
             rejected_reasons: [],
             export_fn_ids: [],
@@ -202,28 +206,50 @@ class WasmEngineStore:
     me add(instance_id: i64, inst: WasmInstance) -> i64:
         self.instance_ids.push(instance_id)
         self.instances.push(inst)
+        self.tiers.push(WasmJirTier.create(false))
         self.last_slot = self.instance_ids.len() - 1
         self.last_slot
+
+    # wasm_invoke for the instance in `slot`, with its native tier in front.
+    me invoke(slot: i64, mut inst: WasmInstance, func_index: i64, args: [i64]) -> i64:
+        if slot < 0 or slot >= self.tiers.len():
+            return wasm_invoke(inst, func_index, args)
+        var tier = self.tiers[slot]
+        val status = wasm_tier_invoke(tier, inst, func_index, args)
+        self.tiers[slot] = tier
+        status
+
+    # Release the native code of every instance.
+    me close_tiers():
+        for slot in 0..self.tiers.len():
+            var tier = self.tiers[slot]
+            tier.close("wasm-jir-closed")
+            self.tiers[slot] = tier
 
     # Drop entries whose JS owner object id is in `freed`, returning how many
     # instantiated WasmInstance stores were reclaimed.
     me sweep_freed(freed: [bool]) -> i64:
         var keep_ids: [i64] = []
         var keep_instances: [WasmInstance] = []
+        var keep_tiers: [WasmJirTier] = []
         var removed = 0
         var i = 0
         while i < self.instance_ids.len():
             val oid = self.instance_ids[i]
             val is_dead = oid < 0 or (oid < freed.len() and freed[oid])
+            var tier = self.tiers[i]
             if is_dead:
+                tier.close("wasm-jir-closed")
                 removed = removed + 1
             else:
                 keep_ids.push(oid)
                 keep_instances.push(self.instances[i])
+                keep_tiers.push(tier)
             i = i + 1
         if removed > 0:
             self.instance_ids = keep_ids
             self.instances = keep_instances
+            self.tiers = keep_tiers
             self.last_slot = -1
         var keep_rej_ids: [i64] = []
         var keep_rej_reasons: [text] = []

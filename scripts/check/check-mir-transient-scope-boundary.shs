@@ -332,8 +332,10 @@ scan_tree() {
         'bootstrap_mir_store_discard_pending()' \
         'val aborted = reverse_reference_module_abort_v1(token)' \
         'val ended = transient_array_scope_end_v1()' \
+        'bootstrap_fn_registries_discard_delta_v1()' \
         'mir_lambda_lift_counters_discard_if_dirty_v1()' \
         'mir_no_mangle_leaf_owners_discard_if_dirty_v1()' \
+        'mir_value_call_lists_discard_unpromoted_v1()' \
         'aborted and ended')
     _checked=$((_checked + 1))
     _abort_valid=0
@@ -346,14 +348,59 @@ scan_tree() {
     # A sibling branch cannot supply cleanup. An attempted end in the `if`
     # condition dominates both its failure branch and subsequent publication.
     # Comments and diagnostic lines cannot manufacture cleanup evidence.
+    #
+    # One return has no cleanup of its own: the block entered when the
+    # per-function checkpoint call failed. The scope is already closed there,
+    # because every failing path of the checkpoint methods ends it (or never
+    # opened it) before it reports the failure; ending it twice would be wrong.
+    # So the block counts as closed only after that call, only under its own
+    # condition, and only while the three methods below still hold that
+    # promise. Any other return still needs its own cleanup.
+    _checkpoint_valid=$(awk -v abort_valid="${_abort_valid}" '
+        /^    (me|fn) / {
+            name = $2; sub(/\(.*/, "", name); split("", closed)
+            previous_depth = 4; previous = ""
+            watched = (name == "checkpoint_fn_transient_scope_v1" ||
+                name == "reopen_fn_transient_scope_v1" ||
+                name == "lower_module_emit_checkpointed_v1")
+            next
+        }
+        !watched { next }
+        /"""/ { if (gsub(/"""/, "\"\"\"") == 1) doc = !doc; next }
+        doc || /^[[:space:]]*(#|$)/ { next }
+        {
+            line = $0; sub(/^[[:space:]]*/, "", line)
+            depth = length($0) - length(line)
+            if (depth > previous_depth) closed[depth] = closed[previous_depth]
+            if (previous ~ /^if not transient_array_scope_begin_v1\(\):$/ && name ~ /^reopen/) closed[depth] = 1
+            if (name ~ /^lower/ && previous ~ /^if not (cp_ok|final_ok|self\.reopen_fn_transient_scope_v1\(\)):$/) closed[depth] = 1
+            if (line ~ /^if not transient_array_scope_end_v1\(\):/ ||
+                line ~ /^val [A-Za-z_0-9]+ = transient_array_scope_end_v1\(\)$/ ||
+                (abort_valid && line ~ /^val [A-Za-z_0-9]+ = mir_abort_reverse_reference_scope_v1\(_mir_fn_checkpoint_reverse_token_v1\)$/)) closed[depth] = 1
+            if (line ~ /^return (false|\(persisted_fns, false\))$/) {
+                failing[name] = 1
+                if (!closed[depth]) bad = 1
+            }
+            previous_depth = depth; previous = line
+        }
+        END {
+            print (!bad && failing["checkpoint_fn_transient_scope_v1"] &&
+                failing["reopen_fn_transient_scope_v1"] &&
+                failing["lower_module_emit_checkpointed_v1"]) ? 1 : 0
+        }
+    ' "${_lower}")
     _checked=$((_checked + 1))
-    _unpaired=$(printf '%s\n' "${_body}" | awk -v abort_valid="${_abort_valid}" '
+    _unpaired=$(printf '%s\n' "${_body}" | awk -v abort_valid="${_abort_valid}" -v checkpoint_valid="${_checkpoint_valid}" '
         /"""/ { doc = !doc; next }
         doc || /^[[:space:]]*(#|$)/ { next }
         {
             line = $0; sub(/^[[:space:]]*/, "", line)
             depth = length($0) - length(line)
             if (depth > previous_depth) closed[depth] = closed[previous_depth]
+            if (checkpoint_failed && depth > previous_depth) closed[depth] = 1
+            checkpoint_failed = (checkpoint_valid && checkpoint_called &&
+                line == "if not emit_ok or _mir_fn_checkpoint_failed_v1:")
+            if (line ~ /^emit_ok = self\.lower_module_emit_checkpointed_v1\(/) checkpoint_called = 1
             if (line ~ /^if not transient_array_scope_begin_v1\(\):/) started = 1
             if (line ~ /^if not transient_array_scope_end_v1\(\):/ ||
                 line ~ /^val [A-Za-z_0-9]+ = transient_array_scope_end_v1\(\)$/ ||
@@ -684,8 +731,10 @@ fn mir_abort_reverse_reference_scope_v1(token: i64) -> bool:
     bootstrap_mir_store_discard_pending()
     val aborted = reverse_reference_module_abort_v1(token)
     val ended = transient_array_scope_end_v1()
+    bootstrap_fn_registries_discard_delta_v1()
     mir_lambda_lift_counters_discard_if_dirty_v1()
     mir_no_mangle_leaf_owners_discard_if_dirty_v1()
+    mir_value_call_lists_discard_unpromoted_v1()
     aborted and ended
 
 impl MirLowering:
@@ -733,6 +782,59 @@ EOF
     printf '    exact_extern_signatures: Dict<i64, MirSignature> = {}\n' >> "${_tmp}/newheap/${TYPES_REL}"
     sed 's/            val _e2 = mir_abort_reverse_reference_scope_v1(reverse_token)/            if false:\
                 val _e2 = mir_abort_reverse_reference_scope_v1(reverse_token)/' "${_tmp}/modern/${LOWER_REL}" > "${_tmp}/sibling_cleanup/${LOWER_REL}"
+
+    # A failed per-function checkpoint has already ended the scope, so its
+    # return needs no cleanup. Only that one: the same return without the call,
+    # under another condition, next to another unpaired return, or after a
+    # checkpoint method that stopped closing the scope must still fail.
+    cp -R "${_tmp}/modern" "${_tmp}/checkpoint"
+    sed '/^        val lowered = self.lower_module(module)$/a\
+        var emit_ok = true\
+        emit_ok = self.lower_module_emit_checkpointed_v1(\
+            1)\
+        if not emit_ok or _mir_fn_checkpoint_failed_v1:\
+            _mir_fn_checkpoint_failed_v1 = false\
+            return Err("checkpoint failed")' "${_tmp}/modern/${LOWER_REL}" > "${_tmp}/checkpoint/${LOWER_REL}"
+    cat >> "${_tmp}/checkpoint/${LOWER_REL}" <<'EOF2'
+
+    me checkpoint_fn_transient_scope_v1(persisted_fns: [MirFunction]) -> ([MirFunction], bool):
+        if not transient_array_scope_pause_v1():
+            val _aborted = mir_abort_reverse_reference_scope_v1(_mir_fn_checkpoint_reverse_token_v1)
+            return (persisted_fns, false)
+        if not transient_array_scope_end_v1():
+            return (persisted_fns, false)
+        (persisted_fns, true)
+
+    me reopen_fn_transient_scope_v1() -> bool:
+        """Open the next scope."""
+        if not transient_array_scope_begin_v1():
+            return false
+        if reverse_reference_module_begin_v1() < 0:
+            val _ended = transient_array_scope_end_v1()
+            return false
+        true
+
+    me lower_module_emit_checkpointed_v1(count: i64) -> bool:
+        val (next_persisted, cp_ok) = self.checkpoint_fn_transient_scope_v1([])
+        if not cp_ok:
+            return false
+        if not self.reopen_fn_transient_scope_v1():
+            return false
+        true
+EOF2
+    for _shape in checkpoint_no_call checkpoint_other_condition checkpoint_other_return checkpoint_after_block checkpoint_leaks checkpoint_reopen_leaks checkpoint_emit_leaks; do
+        cp -R "${_tmp}/checkpoint" "${_tmp}/${_shape}"
+    done
+    sed '/^        emit_ok = self.lower_module_emit_checkpointed_v1($/,/^            1)$/d' "${_tmp}/checkpoint/${LOWER_REL}" > "${_tmp}/checkpoint_no_call/${LOWER_REL}"
+    sed 's/^        if not emit_ok or _mir_fn_checkpoint_failed_v1:$/        if module.name == "":/' "${_tmp}/checkpoint/${LOWER_REL}" > "${_tmp}/checkpoint_other_condition/${LOWER_REL}"
+    sed '/^            return Err("checkpoint failed")$/a\
+        if module.name == "":\
+            return Err("other")' "${_tmp}/checkpoint/${LOWER_REL}" > "${_tmp}/checkpoint_other_return/${LOWER_REL}"
+    sed '/^            return Err("checkpoint failed")$/a\
+        return Err("other")' "${_tmp}/checkpoint/${LOWER_REL}" > "${_tmp}/checkpoint_after_block/${LOWER_REL}"
+    sed '/_aborted = mir_abort_reverse_reference_scope_v1(_mir_fn_checkpoint_reverse_token_v1)$/d' "${_tmp}/checkpoint/${LOWER_REL}" > "${_tmp}/checkpoint_leaks/${LOWER_REL}"
+    sed '/^            val _ended = transient_array_scope_end_v1()$/d' "${_tmp}/checkpoint/${LOWER_REL}" > "${_tmp}/checkpoint_reopen_leaks/${LOWER_REL}"
+    sed 's/^        if not cp_ok:$/        if count == 0:/' "${_tmp}/checkpoint/${LOWER_REL}" > "${_tmp}/checkpoint_emit_leaks/${LOWER_REL}"
 
     # Class children may outlive the scope through an older RTI owner. Every
     # declared child is mandatory, while repeating one valid root is harmless.
@@ -823,6 +925,14 @@ EOF
     for _shape in modern_unpaired broken_abort multiarg_direct multiarg_fallback newheap sibling_cleanup; do
         _expect "${_shape}" fail
     done
+    _expect checkpoint pass
+    for _shape in checkpoint_no_call checkpoint_other_condition checkpoint_other_return checkpoint_after_block checkpoint_leaks checkpoint_reopen_leaks checkpoint_emit_leaks; do
+        _expect "${_shape}" fail
+        case "$(scan_tree "${_tmp}/${_shape}")" in
+            *unpaired-error-returns=*) ;;
+            *) _st_fail="${_st_fail}${_st_fail:+; }fixture-${_shape}-wrong-reason" ;;
+        esac
+    done
     _expect canon_guard pass
     for _shape in canon_no_record canon_extra_root canon_wrong_guard canon_missing_touch canon_no_counter; do
         _expect "${_shape}" fail
@@ -848,7 +958,7 @@ done
 # Selftest is unconditional and fatal, exactly like the sibling guards.
 selftest
 if [ "${SELFTEST_ONLY}" = "1" ]; then
-    echo "PASS — 44 selftest fixture(s) checked, scanner rejects unscoped lowering, copied roots, invalid cleanup/SFFI forwarding, and incomplete owner inventories"
+    echo "PASS — 52 selftest fixture(s) checked, scanner rejects unscoped lowering, copied roots, invalid cleanup/SFFI forwarding, and incomplete owner inventories"
     exit 0
 fi
 

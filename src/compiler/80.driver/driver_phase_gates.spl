@@ -21,6 +21,7 @@ use compiler.driver.driver_streaming_surface_policy.{
     driver_streaming_surface_route_values,
     driver_low_memory_streaming_requested_values,
     driver_file_worker_streaming_route_values,
+    driver_check_streaming_surface_requested_values,
     driver_streaming_entry_ready_values
 }
 use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_unit_active_v1}
@@ -116,6 +117,18 @@ pub fn driver_streaming_surface_route(ctx: CompileContext) -> i64:
         if (ctx.config["mcdc_mode"] ?? "off") != "off": return -4
         if ctx.options.backend == "vhdl": return -5
         return 1
+    # Plain `simple check` uses streaming surfaces so imported dependency ASTs
+    # die per file instead of remaining resident alongside HIR in no-GC memory.
+    if driver_check_streaming_surface_requested_values(
+            ctx.options.mode == CompileMode.Check,
+            ctx.options.input_files.len() > 0,
+            ctx.options.native_source_snapshot_root != "",
+            ctx.config.contains_key("collection-plan-explain-mir"),
+            ctx.config.contains_key("coverage"),
+            (ctx.config["mcdc_mode"] ?? "off") == "off",
+            ctx.options.backend == "vhdl",
+            driver_env_get_opt("SIMPLE_CHECK_STREAMING_HIR") ?? ""):
+        return 1
     val requested = driver_streaming_surface_requested_values(
         driver_env_get_opt("SIMPLE_STAGE3_STREAMING_SURFACES") ?? "",
         driver_env_get_opt("SIMPLE_BOOTSTRAP_STAGE4") ?? "",
@@ -150,6 +163,31 @@ pub fn driver_streaming_surface_route(ctx: CompileContext) -> i64:
 
 fn driver_streaming_surface_enabled(ctx: CompileContext) -> bool:
     driver_streaming_surface_route(ctx) == 1
+
+# Match a source row against explicit `CompileMode.Check` target files so
+# target files keep full HIR bodies while imported dependencies can project to
+# interface-only HIR.
+@allow(primitive_api) # reason: path-matching predicate over driver input_files and source row path strings
+pub fn driver_check_source_is_target_v1(
+    input_files: [text],
+    source_path: text,
+    authored_path: text,
+    canonical_path: text,
+    is_entry: bool
+) -> bool:
+    if input_files.len() == 0:
+        return is_entry
+    for target in input_files:
+        if target == "": continue
+        if driver_paths_match_entry(source_path, target):
+            return true
+        if authored_path != "" and driver_paths_match_entry(authored_path, target):
+            return true
+        if canonical_path != "" and driver_paths_match_entry(canonical_path, target):
+            return true
+    if input_files.len() == 1 and is_entry:
+        return true
+    false
 
 
 fn bootstrap_last_fixed_input(options: CompileOptions) -> text:

@@ -1,0 +1,57 @@
+# @cover src/compiler/50.mir/_MirLowering/module_lowering.spl
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/typed_slots_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: module-level char globals vs text globals, pub visibility, unicode, and runtime init
+
+Prevention spec for `native_module_char_variable_does_not_build_2026-12-31`:
+Verifies that folding single-scalar `char` module variables to `i32` code points
+handles:
+- `var x: char`, `val y: char`, `pub var px: char`, `pub val py: char`, and
+  untyped `var u = 'c'` side by side;
+- non-ASCII Unicode scalar code points (`'α'`) and runtime-initialized `var r: char = pick_char(true)`;
+- multi-char and 1-char `text` globals (`var s1: text = "c"`, `var sm: text = "hello"`,
+  `pub val ps: text = "hi"`) without regressing string global lowering or mutation.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val PREVENTION_SRC = r"""var mc: char = 'c'
+val vc: char = 'v'
+pub var pmc: char = 'p'
+pub val pvc: char = 'q'
+var uc: char = 'α'
+var rc: char = pick_char(true)
+var s1: text = "c"
+var sm: text = "hello"
+pub val ps: text = "hi"
+var untyped_c = 'k'
+
+fn pick_char(flag: bool) -> char:
+    if flag: 'm' else: 'n'
+
+fn bump():
+    mc = 'd'
+    pmc = 'r'
+    rc = pick_char(false)
+    s1 = "x"
+    sm = sm + "!"
+
+fn main():
+    print "before:{mc}|{vc}|{pmc}|{pvc}|{uc}|{rc}|{s1}|{sm}|{ps}|{untyped_c}"
+    bump()
+    print "after:{mc}|{pmc}|{rc}|{s1}|{sm}|eq={mc == 'd'}|peq={pmc == 'r'}|veq={vc == 'v'}"
+"""
+
+describe "Module-level char globals and text global non-regression (prevention, native)":
+    if host_os() != "linux":
+        skip("builds and runs char and text module globals cleanly", "the link line uses Linux linker flags")
+    else:
+        it "builds and runs char and text module globals cleanly":
+            step("Compile and execute private/pub var/val char, unicode char, runtime-init char, and text globals natively")
+            val expected = "before:c|v|p|q|α|m|c|hello|hi|k\nafter:d|r|n|x|hello!|eq=true|peq=true|veq=true\n"
+            expect(native_program_output(PREVENTION_SRC, "module_char_var_prevention")).to_equal(expected)
