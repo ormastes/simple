@@ -72,7 +72,10 @@ Loss recovery follows RFC 9002: a packet is lost when one sent three later has a
 ACK, or 9/8 of a round trip after it was sent, and its frames go into a new packet.
 Without news the oldest two are repeated, each time after twice the wait. A NewReno
 window limits what is sent. Call `quic_check_timeout` after `quic_timeout_millis`,
-then send what `quic_get_outgoing_bytes` returns.
+then send what `quic_get_outgoing_bytes` returns. A server leaves out a packet number
+now and then and ends the connection when the peer acknowledges it. Frames of a stream
+that the peer gave up are not sent again, and more than 500 control frames without an
+ACK end the connection.
 
 The interpreter needs seconds for the cipher of a packet. Specs of whole exchanges
 run a program of `test/fixtures/http3` as compiled code.
@@ -84,14 +87,18 @@ which `h3_server_respond` needs with the stream. The clients take turns, one dat
 each. A client that has not finished its handshake is left after 10 seconds.
 
 Bodies are bytes (`[u8]`) both ways. `h3_server_respond` returns an error when the
-client gets no answer, for example when more than 4 MiB would wait for it. A request
+client gets no answer, for example when more than 4 MiB would wait for it. It returns
+Ok when the send buffer of the socket is full: the next calls of `h3_server_process`
+send the packets. The server keeps a request until it has an answer. A request
 that does not reach the application gets a status: 400 when it is malformed, 413 when it
-is longer than 1 MiB, 503 when the incomplete requests of its connection would have more
-than 4 MiB. When all connections together have 32 MiB waiting, each may have 512 KiB, for
-requests and again for answers, so each of the two stays below 64 MiB.
+is longer than 1 MiB, 503 when the requests of its connection without an answer would
+have more than 4 MiB. When all connections together have 32 MiB waiting, or those of one
+address 8 MiB, each of them may have 512 KiB, for requests and again for answers, so each
+of the two stays below 64 MiB. A client that takes less than 16 KiB of what waits for it
+in 30 seconds is left with H3_EXCESSIVE_LOAD.
 
 Do not put `H3Server` or `QuicServer` in front of clients, and do not advertise H3.
-Missing are key updates, a change of the client's address, certificates other than
-Ed25519, which browsers do not take, and memory that a compiled program gives back when
+No browser can connect: the server has only Ed25519 certificates, and browsers do not
+take them. Missing are also key updates, a change of the client's address, and memory that a compiled program gives back when
 a client leaves. The list is kept in the tracking row
 `http3_server_is_not_complete_2026-12-26`. Use the HTTP/1.1 and HTTP/2 servers.
