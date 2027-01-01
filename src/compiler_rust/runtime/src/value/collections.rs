@@ -2196,6 +2196,38 @@ pub extern "C" fn rt_byte_array_new_len(len: u64) -> RuntimeValue {
     array
 }
 
+/// Allocate a fresh byte-packed `[u8]` array initialized from `bytes`.
+pub(crate) fn array_new_from_packed_bytes(bytes: &[u8]) -> RuntimeValue {
+    let array = rt_byte_array_new_len(bytes.len() as u64);
+    if array.is_nil() || bytes.is_empty() {
+        return array;
+    }
+    if let Some(ptr) = get_typed_ptr_mut_packed::<RuntimeArray>(array, HeapObjectType::Array) {
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), (*ptr).data as *mut u8, bytes.len());
+        }
+    }
+    array
+}
+
+/// Allocate a fresh word-packed (`[u64]` / `[i64]` / `[f64]`) array initialized
+/// from raw 64-bit `words` and inherited `LAZY_WORDS`/`F64_PACKED` flags.
+pub(crate) fn array_new_from_packed_u64(words: &[u64], flags: u8) -> RuntimeValue {
+    let array = array_new_uninit_u64_like(words.len() as u64, flags);
+    if array.is_nil() {
+        return array;
+    }
+    if let Some(ptr) = get_typed_ptr_mut_packed::<RuntimeArray>(array, HeapObjectType::Array) {
+        unsafe {
+            if !words.is_empty() {
+                std::ptr::copy_nonoverlapping(words.as_ptr(), (*ptr).data as *mut u64, words.len());
+            }
+            (*ptr).len = words.len() as u64;
+        }
+    }
+    array
+}
+
 /// Construct a packed `[u8]` array directly from an even-length ASCII hex string.
 /// Used by MIR lowering for large constant byte-array literals (e.g. SPIR-V blobs)
 /// so Cranelift compiles 2 instructions instead of tens of thousands of per-byte pushes.

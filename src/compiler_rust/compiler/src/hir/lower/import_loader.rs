@@ -3207,7 +3207,11 @@ impl Lowerer {
         }
     }
 
-    fn resolve_imported_global_decl(&mut self, item: &Node, prior_items: &[Node]) -> Option<(String, TypeId, bool)> {
+    pub(super) fn resolve_imported_global_decl(
+        &mut self,
+        item: &Node,
+        prior_items: &[Node],
+    ) -> Option<(String, TypeId, bool)> {
         match item {
             Node::Static(static_stmt) => {
                 let ty = if let Some(ref t) = static_stmt.ty {

@@ -2379,6 +2379,10 @@ impl Lowerer {
         // match/if arm cannot shadow an outer function or import in later
         // code.
         let saved_local_map = ctx.local_map.clone();
+        let saved_local_fn_imports = self.local_fn_import_bindings.clone();
+        let saved_local_fn_globs = self.local_fn_glob_sources.clone();
+        let saved_local_fn_namespaces = self.local_fn_module_namespaces.clone();
+        let saved_local_fn_global_scope = self.local_fn_saved_global_scope.take();
         // Enter block scope for lifetime tracking
         let span = block.statements.first().and_then(|n| match n {
             Node::Let(l) => Some(l.span),
@@ -2388,16 +2392,17 @@ impl Lowerer {
         });
         self.lifetime_context.enter_scope(ScopeKind::Block, span);
 
+        let guarded_depth = ctx.presence_guarded.len();
+        let guarded_places_depth = ctx.presence_guarded_places.len();
+        let block_is_tail = ctx.in_tail_block;
+        let block_res = (|| -> LowerResult<Vec<HirStmt>> {
         let mut stmts = Vec::new();
         // `(position, view slot)` of each narrowing done after an absence
         // guard: its view `let` goes there once the tail is known to use it.
         let mut views = Vec::new();
-        let guarded_depth = ctx.presence_guarded.len();
-        let guarded_places_depth = ctx.presence_guarded_places.len();
         // Owner of the next statement, named by a statement-owner marker
         // (only present in a JIT-synthesized entry `main`, before an imported
         // module's top-level statement). jit_imported_toplevel_statement_reads_entry_import_binding_2026-12-16.
-        let block_is_tail = ctx.in_tail_block;
         let mut statement_owner: Option<String> = None;
         for (index, node) in block.statements.iter().enumerate() {
             if let Some(owner) = crate::interpreter::flatten_statement_owner_marker(node) {
@@ -2543,14 +2548,21 @@ impl Lowerer {
                 stmts.insert(position, stmt);
             }
         }
+        Ok(stmts)
+        })();
 
         ctx.presence_guarded.truncate(guarded_depth);
         ctx.presence_guarded_places.truncate(guarded_places_depth);
         // Exit block scope
         self.lifetime_context.exit_scope();
         ctx.local_map = saved_local_map;
+        self.restore_local_fn_global_scope(block_res.is_ok());
+        self.local_fn_saved_global_scope = saved_local_fn_global_scope;
+        self.local_fn_import_bindings = saved_local_fn_imports;
+        self.local_fn_glob_sources = saved_local_fn_globs;
+        self.local_fn_module_namespaces = saved_local_fn_namespaces;
 
-        Ok(stmts)
+        block_res
     }
 
     /// Lower `node` as code of module `owner`: names and type names resolve
@@ -3020,7 +3032,7 @@ impl Lowerer {
     /// guarded field place (`if self.v.?: return self.v`): the place key is
     /// tracked in `presence_guarded_places` (TODO 1222). Checked on the AST
     /// expression because a lowered field access no longer carries its name.
-    fn guarded_return_place(&self, expr: &Expr, ctx: &FunctionContext) -> bool {
+    pub(in crate::hir::lower) fn guarded_return_place(&self, expr: &Expr, ctx: &FunctionContext) -> bool {
         field_place_key(expr).is_some_and(|key| ctx.presence_guarded_places.iter().any(|place| *place == key))
     }
 
@@ -3648,7 +3660,9 @@ impl Lowerer {
                 }
                 if let ast::ast::Expr::Identifier(name) = assign_target {
                     self.check_implicit_self_field_assignment(name, ctx)?;
+                    self.check_ambiguous_private_global(name, ctx)?;
                     self.check_unlisted_selective_global(name, ctx)?;
+                    self.ensure_local_use_unflattened_global_materialized(name);
 
                     // Implicit local declaration: a PLAIN `n = 5` whose target is a
                     // bare identifier bound to nothing — not a local, not a module
@@ -4132,13 +4146,7 @@ impl Lowerer {
                     // seed_lowering_error_names_entry_file_not_defining_module_2026-11-26
                     self.reject_array_element_mismatch(ctx.return_type, &expr, "the return value")
                         .and_then(|()| self.reject_closure_early_return_mismatch(ctx.return_type, &expr, "the return value", ctx))
-                        .and_then(|()| {
-                            if self.is_single_char_literal_for_char(ctx.return_type, &expr) {
-                                Ok(())
-                            } else {
-                                self.validate_declared_return_type(ctx.return_type, expr.ty)
-                            }
-                        })
+                        .and_then(|()| self.validate_declared_return_expr(ctx.return_type, &expr, ctx))
                         .and_then(|()| {
                             if self.guarded_return_place(v, ctx) {
                                 Ok(())
@@ -4171,6 +4179,7 @@ impl Lowerer {
                         }
                     }
 
+                    let expr = self.coerce_return_float_value(expr, ctx.return_type, ctx);
                     Some(expr)
                 } else {
                     None
@@ -5042,6 +5051,7 @@ impl Lowerer {
             // imports still need to materialize their symbols before subsequent
             // statements are lowered, then emit no runtime statement.
             Node::UseStmt(use_stmt) => {
+                self.snapshot_local_fn_global_scope();
                 self.load_imported_types_checked(&use_stmt.path, &use_stmt.target)?;
                 self.record_local_fn_use_bindings(&use_stmt.path, &use_stmt.target);
                 Ok(vec![])

@@ -70,10 +70,23 @@ fn rt_free_calls(mir: MirModule, mir_function_name: text) -> i64:
                         case _: ()
     count
 
+fn ret_block_count(mir: MirModule, mir_function_name: text) -> i64:
+    var count = -1
+    for function in mir.functions.values():
+        if function.name == mir_function_name or function.name.ends_with(".{mir_function_name}") or function.name.ends_with("__{mir_function_name}"):
+            count = 0
+            for block in function.blocks:
+                match block.terminator:
+                    case MirTerminator.Ret(_): count = count + 1
+                    case _: ()
+    count
+
 describe "struct parameter copy free on exit":
     it "frees the copy on every return path of a non-escaping callee":
-        step("Early return plus the implicit tail: outer + scalar-read inner on each (#13963 twin)")
-        expect(rt_free_calls(free_mir(true), "non_escaping")).to_equal(4)
+        step("Early return plus implicit tail route through one shared cleanup epilogue (outer + scalar-read inner)")
+        val mir = free_mir(true)
+        expect(rt_free_calls(mir, "non_escaping")).to_equal(2)
+        expect(ret_block_count(mir, "non_escaping")).to_equal(1)
 
     it "frees the copy (outer + inner) of a callee that writes a scalar field of the parameter":
         expect(rt_free_calls(free_mir(true), "mutates")).to_equal(2)
@@ -154,8 +167,11 @@ describe "entry copy lent to a copying parameter (#13963 twin)":
 
     it "frees a lent copy on every return":
         val mir = lend_fixture()
-        expect(rt_free_calls(mir, "rec")).to_equal(4)
-        expect(rt_free_calls(mir, "early")).to_equal(6)
+        # Both returns share one param-copy cleanup epilogue (outer + inner = 2; early adds 2 for dropped relay).
+        expect(rt_free_calls(mir, "rec")).to_equal(2)
+        expect(ret_block_count(mir, "rec")).to_equal(1)
+        expect(rt_free_calls(mir, "early")).to_equal(4)
+        expect(ret_block_count(mir, "early")).to_equal(1)
 
     it "keeps an inner block that a field read hands out":
         val mir = lend_fixture()

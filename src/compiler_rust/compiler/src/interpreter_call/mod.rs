@@ -2775,6 +2775,15 @@ pub(crate) fn evaluate_call(
     let _clear_expected_target = crate::interpreter::push_expected_target_type(None);
 
     if let Expr::Identifier(name) = callee_expr {
+        if name.starts_with('_') && name.len() > 1 {
+            let owner = crate::interpreter::lexical_exec_owner(env);
+            if candidate_declared_by(&owner, name, functions).is_none() {
+                crate::interpreter::interpreter_module::force_all_lazy_imports_for_private_global(
+                    name, env, functions, classes,
+                )?;
+                crate::interpreter::check_ambiguous_private_global(name, env)?;
+            }
+        }
         use crate::perf_counters::{self as pc, phase_end, phase_start};
         pc::bump(&pc::EVALCALL_IDENT_CALLS, 1);
         let t = phase_start();

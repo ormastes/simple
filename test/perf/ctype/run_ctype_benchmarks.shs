@@ -6,7 +6,12 @@
 #
 # Env knobs:
 #   SIMPLE_BIN                    (default: bin/simple)
+#   SIMPLE_INTERP_BIN             (default: $SIMPLE_BIN — override for interpreter/JIT baseline)
 #   CC                            (default: gcc)
+#   SIMPLE_CTYPE_BENCH_BACKEND    (default: cranelift — set to llvm for Stage-2 LLVM LTO build)
+#   SIMPLE_CTYPE_BENCH_LTO        (default: full — used when backend=llvm)
+#   SIMPLE_CTYPE_BENCH_LINKER     (default: lld — used when backend=llvm)
+#   SIMPLE_CTYPE_BENCH_OPT        (default: aggressive — used when backend=llvm)
 #   SIMPLE_CTYPE_BENCH_SAMPLES    (default: 1)
 #   SIMPLE_CTYPE_BENCH_MIN_RATIO  (default: 0.50 — minimum simple_native/c ratio)
 #   SIMPLE_CTYPE_BENCH_ENFORCE    (default: 0 — set to 1 to require native build and ratio floor)
@@ -17,7 +22,12 @@ ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 BENCH_DIR="$ROOT/test/05_perf/ctype"
 BUILD_DIR="$ROOT/build/perf/ctype"
 SIMPLE_BIN="${SIMPLE_BIN:-$ROOT/bin/simple}"
+SIMPLE_INTERP_BIN="${SIMPLE_INTERP_BIN:-$SIMPLE_BIN}"
 CC="${CC:-gcc}"
+BACKEND="${SIMPLE_CTYPE_BENCH_BACKEND:-cranelift}"
+LTO_MODE="${SIMPLE_CTYPE_BENCH_LTO:-full}"
+LINKER_NAME="${SIMPLE_CTYPE_BENCH_LINKER:-lld}"
+OPT_LEVEL="${SIMPLE_CTYPE_BENCH_OPT:-aggressive}"
 SAMPLES="${SIMPLE_CTYPE_BENCH_SAMPLES:-1}"
 MIN_RATIO="${SIMPLE_CTYPE_BENCH_MIN_RATIO:-0.50}"
 ENFORCE="${SIMPLE_CTYPE_BENCH_ENFORCE:-0}"
@@ -77,7 +87,7 @@ echo "[ctypebench] C reference done."
 
 # ---- Simple interpreter ----
 echo "[ctypebench] running Simple interpreter..."
-run_samples simple_interp "$SIMPLE_BIN" run "$BENCH_DIR/bench_ctype.spl"
+run_samples simple_interp "$SIMPLE_INTERP_BIN" run "$BENCH_DIR/bench_ctype.spl"
 echo "[ctypebench] Simple interpreter done."
 
 # ---- Simple native (optional) ----
@@ -85,18 +95,39 @@ native_ok=0
 compile_log="$BUILD_DIR/native_compile.log"
 native_bin="$BUILD_DIR/bench_ctype_native$EXE_SUFFIX"
 native_build_args=()
-if [ "$CLEAN" = "1" ]; then
-    native_build_args+=(--clean)
+if [ "$BACKEND" = "llvm" ]; then
+    llvm_cache="$BUILD_DIR/llvm_cache"
+    if [ "$CLEAN" = "1" ]; then
+        rm -rf "$llvm_cache"
+    fi
+    native_build_args+=(
+        --cache-dir "$llvm_cache"
+        --entry "$BENCH_DIR/bench_ctype.spl"
+        --source "$ROOT/src/lib"
+        --entry-closure
+        --backend llvm
+        --release
+        "--opt-level=$OPT_LEVEL"
+        --lto "$LTO_MODE"
+        --linker "$LINKER_NAME"
+        --threads 1
+        -o "$native_bin"
+    )
+else
+    if [ "$CLEAN" = "1" ]; then
+        native_build_args+=(--clean)
+    fi
+    native_build_args+=(
+        --entry "$BENCH_DIR/bench_ctype.spl"
+        --source "$ROOT/src/lib"
+        --entry-closure
+        --backend "$BACKEND"
+        --runtime-bundle core-c-bootstrap
+        -o "$native_bin"
+    )
 fi
 
-if "$SIMPLE_BIN" native-build \
-    "${native_build_args[@]}" \
-    --entry "$BENCH_DIR/bench_ctype.spl" \
-    --source "$ROOT/src/lib" \
-    --entry-closure \
-    --backend cranelift \
-    --runtime-bundle core-c-bootstrap \
-    -o "$native_bin" >"$compile_log" 2>&1; then
+if "$SIMPLE_BIN" native-build "${native_build_args[@]}" >"$compile_log" 2>&1; then
     run_samples simple_native "$native_bin"
     native_ok=1
     echo "[ctypebench] Simple native done."

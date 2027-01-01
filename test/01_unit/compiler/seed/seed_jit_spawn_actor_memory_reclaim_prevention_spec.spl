@@ -1,0 +1,144 @@
+# Prevention spec for seed_jit_spawn_actor_memory_never_freed_2026-12-31
+#
+# Prevents regressions across non-trivial actor lifecycle paths in the seed
+# strict JIT:
+# 1. Detached/fire-and-forget spawns that exit without `join` stay RSS-bounded.
+# 2. Concurrent batches of actors reclaim cleanly and remain safe on double-join.
+# 3. Repeated burst-then-drain cycles do not retain scheduler map capacity or
+#    leaked channel buffers across waves.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_exists, file_write, file_delete, env_set, getpid}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+var SAMP_RUNS: i64 = 0
+
+fn samp_seed_bin() -> text:
+    var b = env_get("SIMPLE_SEED_BIN") ?? ""
+    if b == "":
+        b = env_get("SIMPLE_BINARY") ?? ""
+    if b == "" or not file_exists(b):
+        return ""
+    val prev = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+    env_set("SIMPLE_RUST_SEED_WARNING", "1")
+    val (out, err, _code) = process_run_bounded(b, ["--version"], 30000, 4096)
+    env_set("SIMPLE_RUST_SEED_WARNING", prev)
+    if (out + err).contains("bootstrap seed"): b else: ""
+
+fn samp_run_jit(bin: text, prog: text) -> text:
+    SAMP_RUNS = SAMP_RUNS + 1
+    val path = "/tmp/seed_jit_spawn_actor_prev_{getpid()}_{SAMP_RUNS}.spl"
+    file_write(path, prog)
+    val (out, err, code) = process_run_bounded("/usr/bin/env", [
+        "SIMPLE_RUST_SEED_WARNING=0",
+        "SIMPLE_EXECUTION_MODE=jit",
+        "SIMPLE_JIT_STRICT=1",
+        bin, "run", path
+    ], 120000, 65536)
+    file_delete(path)
+    if code != 0:
+        return "rc={code} {err.trim()}"
+    out.trim()
+
+val SAMP_RSS_HELPER: text = "use std.io_runtime.{{file_read}}\n" +
+    "fn parse_kb(line: text) -> i64:\n" +
+    "    var n: i64 = 0\n" +
+    "    var started = false\n" +
+    "    for ch in line:\n" +
+    "        if ch >= \"0\" and ch <= \"9\":\n" +
+    "            started = true\n" +
+    "            n = n * 10 + (ch.to_i64() ?? 0)\n" +
+    "        elif started:\n" +
+    "            break\n" +
+    "    n\n" +
+    "fn read_vmrss_kb() -> i64:\n" +
+    "    val content = file_read(\"/proc/self/status\") ?? \"\"\n" +
+    "    for line in content.split(\"\\n\"):\n" +
+    "        if line.starts_with(\"VmRSS:\"):\n" +
+    "            return parse_kb(line)\n" +
+    "    -1\n"
+
+describe "seed JIT spawn actor memory reclamation prevention":
+    it "keeps RSS bounded across 2000 detached spawns that exit without join":
+        val bin = samp_seed_bin()
+        if bin == "":
+            print("no seed binary: set SIMPLE_SEED_BIN to run this case")
+            return
+        val prog = SAMP_RSS_HELPER +
+            "use std.nogc_sync_mut.concurrent.channel.{{Channel, channel_new}}\n" +
+            "fn notify(ch: Channel, v: i64):\n" +
+            "    ch.send(v)\n" +
+            "fn main():\n" +
+            "    val ch = channel_new()\n" +
+            "    val before = read_vmrss_kb()\n" +
+            "    var sum: i64 = 0\n" +
+            "    for i in 0..2000:\n" +
+            "        spawn notify(ch, i)\n" +
+            "        val v: i64? = ch.recv()\n" +
+            "        sum = sum + (v ?? 0)\n" +
+            "    val after = read_vmrss_kb()\n" +
+            "    val growth = after - before\n" +
+            "    val ok = before > 0 and after > 0 and sum == 1999000 and growth < 20480\n" +
+            "    print(\"ok={{ok}} sum={{sum}} growth_kb={{growth}}\")\n"
+        val out = samp_run_jit(bin, prog)
+        expect(out).to_contain("ok=true")
+        expect(out).to_contain("sum=1999000")
+
+    it "handles concurrent batches and double-join safely after reclamation":
+        val bin = samp_seed_bin()
+        if bin == "":
+            print("no seed binary: set SIMPLE_SEED_BIN to run this case")
+            return
+        val prog = "use std.nogc_sync_mut.concurrent.channel.{{Channel, channel_new}}\n" +
+            "fn send_val(ch: Channel, v: i64):\n" +
+            "    ch.send(v)\n" +
+            "fn main():\n" +
+            "    val ch = channel_new()\n" +
+            "    var handles = []\n" +
+            "    for i in 0..32:\n" +
+            "        handles.push(spawn send_val(ch, i + 1))\n" +
+            "    var sum = 0\n" +
+            "    for _ in 0..32:\n" +
+            "        val v: i64? = ch.recv()\n" +
+            "        sum = sum + (v ?? 0)\n" +
+            "    var first_joins = 0\n" +
+            "    var second_joins = 0\n" +
+            "    for h in handles:\n" +
+            "        first_joins = first_joins + join(h)\n" +
+            "        second_joins = second_joins + join(h)\n" +
+            "    print(\"sum={{sum}} first={{first_joins}} second={{second_joins}}\")\n"
+        val out = samp_run_jit(bin, prog)
+        expect(out).to_equal("sum=528 first=32 second=32")
+
+    it "reclaims memory across repeated concurrent spawn-join waves":
+        val bin = samp_seed_bin()
+        if bin == "":
+            print("no seed binary: set SIMPLE_SEED_BIN to run this case")
+            return
+        val prog = SAMP_RSS_HELPER +
+            "use std.nogc_sync_mut.concurrent.channel.{{Channel, channel_new}}\n" +
+            "fn echo(ch: Channel, v: i64):\n" +
+            "    ch.send(v * 2)\n" +
+            "fn main():\n" +
+            "    val ch = channel_new()\n" +
+            "    val before = read_vmrss_kb()\n" +
+            "    var total: i64 = 0\n" +
+            "    var joins = 0\n" +
+            "    for w in 0..50:\n" +
+            "        var batch = []\n" +
+            "        for i in 0..16:\n" +
+            "            batch.push(spawn echo(ch, i))\n" +
+            "        for _ in 0..16:\n" +
+            "            val v: i64? = ch.recv()\n" +
+            "            total = total + (v ?? 0)\n" +
+            "        for h in batch:\n" +
+            "            joins = joins + join(h)\n" +
+            "    val after = read_vmrss_kb()\n" +
+            "    val growth = after - before\n" +
+            "    val ok = before > 0 and after > 0 and joins == 800 and total == 12000 and growth < 20480\n" +
+            "    print(\"ok={{ok}} joins={{joins}} total={{total}} growth_kb={{growth}}\")\n"
+        val out = samp_run_jit(bin, prog)
+        expect(out).to_contain("ok=true")
+        expect(out).to_contain("joins=800")
+        expect(out).to_contain("total=12000")

@@ -31,6 +31,7 @@ pub(crate) use interpreter_state::{
     debug_call_stack_snapshot, field_access_debug_enabled, note_enum_payload_function, note_enum_payload_function_opt,
 };
 pub use interpreter_state::{
+    AMBIGUOUS_PRIVATE_GLOBAL_MARKER,
     UNLISTED_SELECTIVE_IMPORT_TAG,
     flatten_statement_owner_marker,
     tag_flattened_statement_carrier,
@@ -82,6 +83,8 @@ pub(crate) use interpreter_state::{
     owned_global, owned_global_present, owner_has_globals, steal_owned_global, set_owned_global, seed_owner_globals, is_flattened_owner, FLATTENED_OWNERS,
     reset_owned_globals_from_initial, owner_bindings, owner_glob_sources, record_owner_binding, record_owner_binding_layer, record_owner_glob_binding,
     record_selective_import_source, lexical_exec_owner, is_bound_imported_global, check_unlisted_selective_global,
+    record_owner_explicit_source, global_declarers_from,
+    ambiguous_private_global_message, is_ambiguous_private_global_error, check_ambiguous_private_global,
     reset_eval_unit_functions, note_eval_unit_function, note_active_eval_owner, is_active_eval_owner,
     GENERIC_TYPE_BINDINGS, GenericTypeBindingsGuard, PendingCallGenerics, PendingCallGenericsGuard,
     push_method_call_generics, push_method_call_generics_with_method, take_pending_call_generics,
@@ -138,7 +141,8 @@ pub(crate) use node_exec::{
     block_enum_uninitialized, block_enum_uninitialized_error, block_enum_uninitialized_named, block_enum_visible,
     check_pattern_uninitialized_block_enum, exec_block_enum_decl, is_enum_static, BLOCK_ENUMS, block_enum_static,
     block_enum_static_named, block_enum_masked_named,
-    exec_augmented_assignment, exec_node, fixed_array_zero_element, mark_local_let, record_let_declared_width,
+    exec_augmented_assignment, exec_local_use_stmt, exec_node, fixed_array_zero_element, mark_local_let,
+    record_let_declared_width,
     sync_module_global_write,
     noinit_named_type_default_decl as node_exec_noinit_named_type_default_decl,
 };
@@ -147,8 +151,11 @@ pub(crate) use node_exec::{
 mod block_exec;
 pub(crate) use block_exec::{
     assert_dirty_names_invariant, capture_block_enum_cell, capture_node_scope_shadows, exec_block, exec_block_fn,
-    exec_block_fn_with_target, exec_macro_emit_block, exec_unsafe_block, bind_block_scope_shadows, restore_block_enum_state,
-    restore_block_enums_entry, restore_block_scope_shadows, save_block_enum_state,
+    exec_block_fn_with_target, exec_macro_emit_block, exec_unsafe_block, bind_block_scope_shadows,
+    capture_scoped_user_shadow, restore_block_enum_state, restore_block_enums_entry, restore_block_scope_shadows,
+    restore_block_use_scope, restore_scoped_user_shadow, restore_scoped_user_shadows, save_block_enum_state,
+    ScopedUserShadow,
+    save_block_use_scope,
 };
 
 // Public API

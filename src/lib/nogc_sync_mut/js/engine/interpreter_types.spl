@@ -81,6 +81,9 @@ class EnvironmentStack:
     # env_captured[i] is true when a closure, bound function, or coroutine
     # references env i or one of its descendants. Lockstep with frames.
     env_captured: [bool]
+    # True once a `with` statement ran; a frame that is a `with` scope binds
+    # its object as "%with".
+    has_with: bool
     next_id: i64
     free_frames: [Environment]
     # Parameter names of a sloppy-mode call with simple parameters, keyed by
@@ -95,13 +98,13 @@ class EnvironmentStack:
 fn env_stack_new() -> EnvironmentStack:
     # Interpreter entry: frame 0 is the pre-created global the JsInterpreter
     # addresses as env 0 from birth.
-    EnvironmentStack(frames: [env_new()], env_parent_ids: [-1], env_is_block: [false], env_captured: [false], next_id: 1, free_frames: [], mapped_params: {}, global_lexical: {}, global_const: {})
+    EnvironmentStack(frames: [env_new()], env_parent_ids: [-1], env_is_block: [false], env_captured: [false], has_with: false, next_id: 1, free_frames: [], mapped_params: {}, global_lexical: {}, global_const: {})
 
 impl EnvironmentStack:
     static fn new() -> EnvironmentStack:
         # Standalone entry (specs, fixtures): an empty stack; the first
         # create_env(-1) allocates the root env as id 0.
-        EnvironmentStack(frames: [], env_parent_ids: [], env_is_block: [], env_captured: [], next_id: 0, free_frames: [], mapped_params: {}, global_lexical: {}, global_const: {})
+        EnvironmentStack(frames: [], env_parent_ids: [], env_is_block: [], env_captured: [], has_with: false, next_id: 0, free_frames: [], mapped_params: {}, global_lexical: {}, global_const: {})
 
     fn clone() -> EnvironmentStack:
         var cloned_frames: [Environment] = []
@@ -130,7 +133,7 @@ impl EnvironmentStack:
         var cloned_const: Dict<text, bool> = {}
         for ck in self.global_const.keys():
             cloned_const[ck] = self.global_const[ck]
-        EnvironmentStack(frames: cloned_frames, env_parent_ids: cloned_parents, env_is_block: cloned_blocks, env_captured: cloned_captured, next_id: self.next_id, free_frames: [], mapped_params: self.mapped_params, global_lexical: cloned_lex, global_const: cloned_const)
+        EnvironmentStack(frames: cloned_frames, env_parent_ids: cloned_parents, env_is_block: cloned_blocks, env_captured: cloned_captured, has_with: self.has_with, next_id: self.next_id, free_frames: [], mapped_params: self.mapped_params, global_lexical: cloned_lex, global_const: cloned_const)
 
     me _take_frame() -> Environment:
         if self.free_frames.len() > 0:
@@ -294,9 +297,9 @@ impl EnvironmentStack:
         -1
 
     # Bind the created `arguments` object in `env` and drop the pending values.
-    me bind_arguments(env: i64, value: JsValue):
+    me bind_arguments(env: i64, name: text, value: JsValue):
         var frame = self.frames[env]
-        frame.bindings["arguments"] = value
+        frame.bindings[name] = value
         if frame.pending_args.len() > 16:
             frame.pending_args = []
         elif frame.pending_args.len() > 0:
@@ -329,6 +332,19 @@ impl EnvironmentStack:
                 frame.has_pending_args = false
                 self.free_frames.push(frame)
         self.next_id = self.frames.len()
+
+    # The frames from `env` outward that are `with` scopes, stopping at the
+    # first frame that binds `name` itself.
+    me with_scopes(env: i64, name: text) -> [i64]:
+        var found: [i64] = []
+        var current = env
+        while current > 0 and current < self.frames.len():
+            if self.frames[current].bindings.has("%with"):
+                found.push(current)
+            elif self.frames[current].bindings.has(name):
+                return found
+            current = self.env_parent_ids[current]
+        found
 
     # Walk the parent chain from `env` looking for an existing binding.
     # Returns the env id holding the binding, or -1 if none in the chain.
@@ -496,6 +512,7 @@ fn _stmt_uses_arguments(stmt: JsStatement) -> bool:
         JsStatement.If(cond, then_body, else_body):
             _expr_uses_arguments(cond) or _stmts_use_arguments(then_body) or _stmts_use_arguments(else_body)
         JsStatement.While(cond, body): _expr_uses_arguments(cond) or _stmts_use_arguments(body)
+        JsStatement.With(object, body): _expr_uses_arguments(object) or _stmts_use_arguments(body)
         JsStatement.DoWhile(cond, body): _expr_uses_arguments(cond) or _stmts_use_arguments(body)
         JsStatement.For(init, cond, update, body):
             if val Some(init_stmt) = init:
@@ -539,6 +556,12 @@ fn _stmts_use_arguments(stmts: [JsStatement]) -> bool:
         i = i + 1
     false
 
+fn _has_rest_param(params: [text]) -> bool:
+    for p in params:
+        if p.starts_with("__simple_rest_"):
+            return true
+    false
+
 class JsFunction:
     name: text
     params: [text]
@@ -551,7 +574,8 @@ class JsFunction:
         JsFunction.make(name, params, body, closure_env, false)
 
     static fn make(name: text, params: [text], body: [JsStatement], closure_env: i64, is_arrow: bool) -> JsFunction:
-        val needs_args = if is_arrow: false else: _stmts_use_arguments(body)
+        # An arrow keeps its call's values only for a rest parameter.
+        val needs_args = if is_arrow: _has_rest_param(params) else: _stmts_use_arguments(body)
         JsFunction(name: name, params: params, body: body, closure_env: closure_env, is_arrow: is_arrow, uses_arguments: needs_args)
 
 class NativeIdMapping:

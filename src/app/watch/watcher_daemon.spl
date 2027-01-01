@@ -25,15 +25,20 @@ use compiler.driver.shb.shb_cache.{
 use app.watch.watcher.{
     FileSnapshot, collect_multi_snapshot, diff_snapshots
 }
+use app.watch.watcher_stop_protocol.{
+    WATCHER_STOP_REQUEST_KIND, WatcherStopOutcome,
+    watcher_lock_generation_from_record,
+    watcher_stop_guard_acquire, watcher_stop_guard_release,
+    watcher_stop_handle_request, watcher_stop_request_daemon,
+    watcher_stop_outcome_is_stopped
+}
 
 # Local adapter type — bridges the watcher_daemon API to app.watch.watcher
 struct FileChangeEvent:
     path: text
     event_type: text
 use std.daemon_sdk.daemon.{DaemonRunner, daemon_runner_start}
-use std.daemon_sdk.types.{DaemonConfig, DaemonRequest, DaemonResponse, daemon_request_new, daemon_response_new}
-use std.daemon_sdk.client.{daemon_submit, daemon_poll_result}
-use std.daemon_sdk.protocol.{daemon_request_path_for}
+use std.daemon_sdk.types.{DaemonConfig, DaemonRequest, DaemonResponse, daemon_response_new}
 # NOTE: module scope, not function scope. A function-body-scoped
 # `use <path>.{name}` is a silent no-op for symbol resolution.
 # See doc/08_tracking/bug/block_scoped_use_no_op_symbol_resolution_2026-08-18.md
@@ -42,7 +47,7 @@ use compiler.driver.watcher.watcher_client.{smf_generate_and_record_v1}
 use compiler.driver.watcher.smf_manifest.{SmfManifestEntry}
 use compiler.driver.watcher.smf_manifest.{load_smf_manifest_default_checked, smf_manifest_find}
 
-use std.io_runtime.{file_delete, mkdir_p, time_now_unix_micros}
+use std.io_runtime.{mkdir_p, time_now_unix_micros}
 # ============================================================================
 # Watcher Daemon
 # ============================================================================
@@ -92,14 +97,19 @@ impl WatcherDaemon:
             self.process_file_changes(changes)
             self.file_snapshot = current_snapshot
 
-        # Delegate request processing to DaemonRunner
+        # Delegate request processing to DaemonRunner under stop_guard so a
+        # client cannot withdraw a stop request after read_daemon_requests()
+        # has already loaded it into memory.
+        val stop_guard = watcher_stop_guard_acquire(self.config.lock_path, 5)
         val daemon = self
         self.runner.run_poll_cycle(\request: daemon.handle_daemon_request(request))
 
         self.state.cycle_count = self.state.cycle_count + 1
         if self.stop_requested:
             self.shutdown()
+            watcher_stop_guard_release(stop_guard)
             return
+        watcher_stop_guard_release(stop_guard)
         self.running = self.runner.is_running()
         self.state.status = WATCHER_STATE_IDLE
 
@@ -108,11 +118,12 @@ impl WatcherDaemon:
     me handle_daemon_request(req: DaemonRequest) -> DaemonResponse:
         # daemon_stop of the daemon SDK sends kind -1. The runner still has to
         # publish the answer, so the stop itself waits for the end of the cycle.
-        if req.kind == -1:
-            # One sent before this daemon started was meant for another.
-            if req.timestamp >= self.started_at:
+        if req.kind == WATCHER_STOP_REQUEST_KIND:
+            val daemon_gen = watcher_lock_generation_from_record(self.runner.lock_receipt.record)
+            val decision = watcher_stop_handle_request(req, daemon_gen, self.started_at)
+            if decision.accepted:
                 self.stop_requested = true
-            return daemon_response_new(req.id, 0)
+            return decision.response
         val wr = daemon_request_to_watcher(req)
         match wr.kind:
             case WatcherRequestKind.Shb:
@@ -227,19 +238,15 @@ fn watcher_daemon_start(config: WatcherConfig) -> WatcherDaemon:
         started_at: started_at
     )
 
-# Asks the daemon that holds the lock to stop. False when it does not answer
-# in time: it is busy, or the lock names a process that is no daemon. The
-# request is then withdrawn, so that no later daemon finds it.
-fn watcher_daemon_stop(config: WatcherConfig, timeout_ms: i64) -> bool:
+# Asks the daemon that holds the lock to stop and returns the detailed outcome.
+fn watcher_daemon_stop_outcome(config: WatcherConfig, timeout_ms: i64) -> WatcherStopOutcome:
     val client = watcher_config_to_daemon(config)
-    val request_id = daemon_submit(daemon_request_new(-1), client)
-    if request_id == "":
-        return false
-    if daemon_poll_result(request_id, client, timeout_ms).request_id != "":
-        return true
-    val _ = file_delete(daemon_request_path_for(request_id, client.request_dir))
-    # It may have answered just before that.
-    daemon_poll_result(request_id, client, 0).request_id != ""
+    watcher_stop_request_daemon(client, timeout_ms)
+
+# Asks the daemon that holds the lock to stop. False when it does not answer
+# in time, when the request is rejected as stale, or when no daemon is running.
+fn watcher_daemon_stop(config: WatcherConfig, timeout_ms: i64) -> bool:
+    watcher_stop_outcome_is_stopped(watcher_daemon_stop_outcome(config, timeout_ms))
 
 fn watcher_daemon_shutdown(daemon: WatcherDaemon):
     daemon.shutdown()
