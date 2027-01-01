@@ -1,0 +1,82 @@
+"""Command line options and tokens of `incident-report`.
+
+A token never comes from an argument: every user of the host can read the
+arguments of a process. No error repeats a value.
+"""
+
+use std.common.redaction.secret_mask_v1.{secret_mask_text_v1}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.file_ops.{file_mode_bits_opt, file_read_regular_no_follow_bounded}
+
+const _TOKEN_FILE_MAX_BYTES: i64 = 1024
+# Read, write and execute for the group and for others.
+const _SHARED_MODE_BITS: i64 = 63
+const _SWITCHES: [text] = ["--plaintext-behind-tls-proxy"]
+
+fn _options_of(command: text) -> [text]:
+    match command:
+        case "serve": ["--spool", "--port", "--bind", "--plaintext-behind-tls-proxy", "--token-file", "--read-token-file"]
+        case "send": ["--spool", "--outbox", "--server", "--token-file"]
+        case "queue": ["--spool", "--outbox", "--repo", "--occurrence", "--bug", "--state", "--regression-test"]
+        case "work": ["--outbox", "--repo", "--publish", "--approve", "--token-file"]
+        case _: []
+
+pub fn incident_options_check_v1(argv: [text]) -> Result<(), text>:
+    """Refuse an unknown, repeated or incomplete option, and a token argument."""
+    val known = _options_of(argv[0])
+    if known.len() == 0:
+        return Err("unknown command; use serve, send, queue or work")
+    var seen: [text] = []
+    var i = 1
+    while i < argv.len():
+        val name = argv[i].split("=")[0]
+        if name == "--token" or name == "--read-token":
+            return Err("{name} is refused: other users can read the arguments of a process; use {name}-file or the environment")
+        if not name.starts_with("--"):
+            return Err("argument {i} is not an option")
+        if not known.contains(argv[i]):
+            return Err("unknown option {secret_mask_text_v1(name)}")
+        if seen.contains(name):
+            return Err("{name} is given twice")
+        seen.push(name)
+        if not _SWITCHES.contains(name):
+            i = i + 1
+            if i >= argv.len() or argv[i].starts_with("--"):
+                return Err("{name} needs a value")
+        i = i + 1
+    Ok(())
+
+pub fn incident_option_v1(argv: [text], name: text, fallback: text) -> text:
+    var i = 0
+    while i + 1 < argv.len():
+        if argv[i] == name:
+            return argv[i + 1]
+        i = i + 1
+    fallback
+
+pub fn incident_token_v1(env_name: text, token_file: text) -> Result<text, text>:
+    """The token in `token_file`, or in the environment when no file is given."""
+    if token_file == "":
+        return Ok(env_get(env_name))
+    val mode = match file_mode_bits_opt(token_file):
+        case Some(bits): bits
+        case None: return Err("cannot read the permissions of the token file")
+    if (mode & _SHARED_MODE_BITS) != 0:
+        return Err("the token file must be readable by its owner only (chmod 600)")
+    val content = match file_read_regular_no_follow_bounded(token_file, _TOKEN_FILE_MAX_BYTES):
+        case Ok(found): found
+        case Err(_): return Err("the token file must be a regular file of at most {_TOKEN_FILE_MAX_BYTES} bytes")
+    val token = if content.ends_with("\n"): content.substring(0, content.byte_len() - 1) else: content
+    if token == "":
+        return Err("the token file is empty")
+    Ok(token)
+
+# What is wrong with a token of the incident server; empty when nothing is.
+pub fn incident_token_error_v1(name: text, token: text) -> text:
+    if token.byte_len() < 32 or token.byte_len() > 256:
+        return "{name} must hold 32..256 bytes"
+    if token.contains(" ") or token.trim() != token or token.split("\n").len() > 1 or token.contains("\t"):
+        return "{name} must not hold white space"
+    if secret_mask_text_v1(token) != token:
+        return "{name} has the shape of a provider credential"
+    ""
