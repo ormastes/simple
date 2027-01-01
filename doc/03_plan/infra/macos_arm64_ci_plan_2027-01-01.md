@@ -4,7 +4,7 @@ Date: 2027-01-01 (KST)
 Target Branch: `release/1.0.0`
 Protected Policy Config: `config/ci/macos_arm64_ci.sdn`
 Shared Entry Point: `scripts/ci/macos-arm64-ci.shs`
-Workflows: `.github/workflows/macos-arm64-ci.yml`, `.github/workflows/macos-arm64-p4-ci.yml`, `.github/workflows/platform-wide-rc.yml`, `.github/workflows/rr-remote-build.yml`
+Workflows: `.github/workflows/macos-arm64-ci.yml`, `.github/workflows/macos-arm64-p4-ci.yml`, `.github/workflows/platform-wide-rc.yml`, `.github/workflows/rr-remote-build.yml`, `.github/workflows/sdk-release.yml`
 
 ---
 
@@ -47,3 +47,32 @@ Executed on local Apple Silicon Mac Studio (`worker_id: mac-studio-m5max`):
 1. Live GitHub Actions `macos-15` execution of `.github/workflows/macos-arm64-ci.yml` (measuring live 10-minute PR budget & cold/warm cache restore times).
 2. Live hosted `macos-15` vs local Mac Studio `compare-receipts` check on the same protected commit SHA & warm input set.
 3. Live SCI/KMS `sci-sign-v1` endpoint and Apple Developer ID signing/notarization secrets provisioning before enabling automatic release promotion.
+
+---
+
+## 6. macOS Developer SDK Assembly, Qualification & `.pkg` Promotion (`.github/workflows/sdk-release.yml`)
+
+*Merged from `macos_sdk_ci_plan_2027-01-01.md` into the shared macOS CI plan so SDK assembly reuses the same `macos-15` policy (`policy_deployment_target: 15.0`), `release_mac_1` slot discipline, `release_1`/`release_2` cache sets, and Apple Developer ID signing/notarization path instead of introducing a duplicate workflow.*
+
+### 6.1 Deliverables (`config/release/downloads_contract_v1.sdn`, `simple-downloads-v1`)
+
+- **Stable (CI-blocking):** `darwin-arm64` (`aarch64-apple-darwin`, Mach-O, hosted `macos-15` — measured live at Apple M1 Virtual, 3 cores, **7.0 GiB RAM**, `macos-15.8.3`, `MacOSX15.5.sdk`, `minos=15.0` in run `#53086888796`)
+- **Experimental (non-blocking):** `darwin-x86_64` (`x86_64-apple-darwin`, Mach-O, `macos-15-intel`)
+- **Per-platform artifacts:** `simple-sdk-<version>-<platform>.spk` (+ `.sha256`), `simple-sdk-<version>-<platform>.pkg` (+ `.sha256`), `simple-spm-<version>-<platform>.pkg` (+ `.sha256`), `qualification_summary.sdn` (all 6 gates: `identity_cli`, `spm_install`, `scv_build_runner`, `native_interp_loader`, `test_runner_sspec`, `artifact_compat`), and immutable `simple-downloads-v1.sdn` + `simple-downloads-index-v1.sdn` entries with read-back SHA-256 verification.
+
+### 6.2 Audited Gaps in `.github/workflows/sdk-release.yml` (Baseline `release/1.0.0`)
+
+| # | Gap | Exact Location / Evidence | Required Fix |
+|---|---|---|---|
+| G1 | `darwin-arm64` excluded from `compiler-smoke` pre-flight | `sdk-release.yml:321-330, 391-395` (`# macOS is not covered`) | Add `"darwin-arm64": "macos-15"` to `SMOKE_JSON` runners + `aarch64-apple-darwin` triple + `DEVELOPER_DIR` / `minos=15.0` setup before `scripts/release/compiler-native-smoke.shs`. |
+| G2 | No `rc`-channel cold compiler fallback for `darwin-arm64` | `sdk-release.yml:628-645, 920-995` (only `windows-x86_64-msvc` has cold fallback; `rc-1.0.0-rc.89` lacks darwin assets) | Allow `channel=rc` fallback to build Stage 2 `aarch64-apple-darwin` from `target_commit` under the **7.0 GiB `macos-15` RAM cap** (`file -> obj`, `SIMPLE_FILE_WORKER_BATCH=4`, `threads=1..2`, serialized linking `SIMPLE_RELEASE_LINK_JOBS=1`, `SIMPLE_RELEASE_LINK_THREADS=1`), or dispatch via `release_mac_1` local Mac Studio overflow; keep `channel=stable` fail-closed on an admitted non-seed `darwin-arm64` SPK. |
+| G3 | `darwin-x86_64` triple bug & runner mismatch | `sdk-release.yml:241, 256-258, 569, 1057` | Fix line 569 `TRIPLE="x86_64-apple-darwin"` (currently wrong `aarch64-apple-darwin`) and run `darwin-x86_64` qualification on `macos-15-intel` (matching `release.yml:104`, keeping `tier=experimental`, `may_fail=true`). |
+| G4 | Missing `darwin-arm64` tools RC & uncached `macos-15` builds | `tools-1.0.0-rc.92` lacks `simple-tools-*-darwin-arm64.tar.gz`; `sdk-release.yml:1084` sets `threads=3` on 7.0 GiB VM | Publish `simple-tools-<ver>-darwin-arm64.tar.gz` (+ `.sha256`) from tools RC, reuse `release_1`/`release_2` cache sets + Homebrew LLVM cache, and clamp `macos-15` to `threads=2` + `batch=4` + serialized 1-thread linking (`SIMPLE_LINK_THREADS=1`). |
+| G5 | `.pkg` verification gap & Windows-only flag naming | `sdk-release.yml:1945-1975, 2277-2285` | Add `pkgutil --expand-full` + installed binary smoke (`simple --version`, `spm --version`, Mach-O `arm64`, `minos <= 15.0`) on `macos-15`; introduce `skip_unsigned_installers_on_stable` (keeping `skip_unsigned_msi_on_stable` alias) and share Section 3's Apple Developer ID signing/notarization (`MACOS_TEAM_ID`, `MACOS_INSTALLER_IDENTITY`, `MACOS_NOTARY_PROFILE`, `productsign` + `notarytool` + `stapler` + `spctl --assess`). |
+| G6 | No scheduled `release/1.0.0` macOS SDK verification hook | `sdk-release.yml` is `workflow_dispatch`-only defaulting to `linux-x86_64` | Wire scheduled/on-demand `darwin-arm64` dry-run SDK assembly (`publish=false`, `channel=rc`, `variant=release`) into the `release_mac_1` cadence (respecting the Free-plan 5-macOS / 20-global slot budget in Section 2). |
+
+### 6.3 SDK Rollout Order (Integrated with `mac ci build` Cutovers 1–4)
+
+1. **SDK-1 (`.github/workflows/sdk-release.yml`):** Fix `darwin-x86_64` triple/runner (G3), add `darwin-arm64` to `compiler-smoke` (G1), clamp `macos-15` 7.0 GiB build knobs (`file -> obj`, `threads=2`, `batch=4`, `SIMPLE_RELEASE_LINK_{JOBS,THREADS}=1`) + LLVM/tools caching (G4), and add `rc` cold compiler fallback (G2).
+2. **SDK-2 (`.pkg` & tools RC):** Publish `simple-tools-*-darwin-arm64.tar.gz` (G4), add `pkgutil --expand-full` + `minos <= 15.0` binary smoke and `skip_unsigned_installers_on_stable` (G5).
+3. **SDK-3 (Live `release_mac_1` SDK dry-run & promotion):** Run live `sdk-release.yml` dry-run (`platforms=darwin-arm64`, `channel=rc`, `publish=false`) on `release/1.0.0` verifying all 6 `downloads_contract_v1.sdn` gates + `.pkg` smoke + `validate-downloads-manifest.shs`; promote signed/notarized `darwin-arm64` `.spk` + `.pkg` once Section 5 Gate 3 Apple Developer ID secrets are provisioned.
