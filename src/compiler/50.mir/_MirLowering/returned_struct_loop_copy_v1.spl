@@ -41,6 +41,51 @@ fn rsf_mentioned_in_block_v1(body: HirBlock, sym_id: i64) -> bool:
             return true
     false
 
+fn rsf_pair_slot_v1(expr: HirExpr, pair_id: i64) -> i64:
+    """N of `pair.N` / `pair[N]`, else -1."""
+    if pair_id < 0:
+        return -1
+    match expr.kind:
+        case HirExprKind.TupleIndex(base, position):
+            if rsf_bare_symbol_v1(base) == pair_id: position else: -1
+        case HirExprKind.Index(base, position):
+            match position.kind:
+                case HirExprKind.IntLit(value, _): if rsf_bare_symbol_v1(base) == pair_id: value else: -1
+                case _: -1
+        case _: -1
+
+fn rsf_pairs_stay_v1(body: HirBlock, pair_id: i64, list_id: i64) -> bool:
+    """True when nothing in `body` keeps a pair of an `xs.zip(ys)` / `xs.enumerate()` list: every mention of the
+    loop variable `pair_id` is `pair.N`, and every mention of the list `list_id` (-1 = it has no name) after its
+    one `Let` is `list.len()` or a `for p in list` that keeps this rule for `p`. A lambda may keep either: refused."""
+    if (pair_id < 0 and list_id < 0) or rsf_body_has_lambda_v1(body):
+        return false
+    var pair_reads: i64 = 0
+    var list_reads: i64 = 0
+    var work: [HirNode] = hir_children_of_block(body)
+    var index = 0
+    while index < work.len():
+        val node: HirNode = work[index]
+        index = index + 1
+        match node:
+            case HirNode.Expr(expr):
+                if rsf_pair_slot_v1(expr, pair_id) >= 0: pair_reads = pair_reads + 1
+                match expr.kind:
+                    case HirExprKind.MethodCall(receiver, method, args, _):
+                        if list_id >= 0 and method == "len" and args.len() == 0 and rsf_bare_symbol_v1(receiver) == list_id:
+                            list_reads = list_reads + 1
+                    case HirExprKind.For(var_, iter, loop_body, _):
+                        if list_id >= 0 and rsf_bare_symbol_v1(iter) == list_id:
+                            if not rsf_pairs_stay_v1(loop_body, var_.id, -1):
+                                return false
+                            list_reads = list_reads + 1
+                    case _: ()
+            case _: ()
+        for child in hir_children_of(node):
+            work.push(child)
+    (pair_id < 0 or rsf_count_symbol_mentions_block_v1(body, pair_id) == pair_reads) and
+        (list_id < 0 or rsf_count_symbol_mentions_block_v1(body, list_id) == list_reads + 1)
+
 fn rsf_loop_list_root_v1(expr: HirExpr) -> i64:
     """The variable that a looped-over place starts from, also through an index or an unwrap; else -1."""
     match expr.kind:
@@ -165,6 +210,105 @@ impl MirLowering:
             return rsf_mentioned_in_block_v1(body, root)
         rsf_block_may_change_place_v1(body, list, root, {}, {}) or rsf_block_hands_out_place_v1(body, list)
 
+    me frees_pairs_after_loop_v1(pairs: LocalId, body: HirBlock, pair: SymbolId) -> bool:
+        """`for pair in xs.zip(ys)` / `xs.enumerate()`: the list `pairs` and its pairs end with the loop."""
+        pairs.id == self.last_pair_list and self.packed_f64_lane_target_v1() and rsf_pairs_stay_v1(body, pair.id, -1)
+
+    fn list_symbol_v1(list: HirExpr) -> i64:
+        rsf_bare_symbol_v1(list)
+
+    me pair_list_slots_borrowable_v1(list_id: i64, init: HirExpr) -> bool:
+        """`val pairs = xs.zip(ys)` / `xs.enumerate()`, released by this function: true when its pairs can hold the
+        structs of the lists themselves. Nothing in the function changes the lists, and a struct in a pair is only
+        read down to a number or bool (`p.0.a`), or bound to a name (which copies it)."""
+        if (self.array_release_syms.get(list_id) ?? 0) != 9:
+            return false
+        var lists: [HirExpr] = []
+        match init.kind:
+            case HirExprKind.MethodCall(receiver, _, args, _):
+                lists.push(receiver)
+                if args.len() == 1: lists.push(args[0].value)
+            case _: return false
+        val layouts = self.pair_slot_layouts_v1(lists)
+        if layouts.len() != 2:
+            return false
+        if val fn_ = self.active_return_hir_fn:
+            # Only a `Let` of the function's own statement list: what runs after it is then what follows it.
+            var at = 0
+            while at < fn_.body.stmts.len():
+                val stmt = fn_.body.stmts[at]
+                at = at + 1
+                match stmt.kind:
+                    case HirStmtKind.Let(symbol, _, _):
+                        if symbol.id == list_id:
+                            break
+                    case _: ()
+                if at == fn_.body.stmts.len():
+                    return false
+            val rest = HirBlock(stmts: fn_.body.stmts[at:], has: fn_.body.has, value: fn_.body.value, span: fn_.body.span)
+            for list in lists:
+                # Only a list with a name of its own: one behind a field may belong to an object that has another name.
+                if rsf_bare_symbol_v1(list) < 0 or self.for_body_may_change_list_v1(rest, list):
+                    return false
+            return self.rsf_pair_slots_only_read_v1(rest, list_id, -1, layouts)
+        false
+
+    me pair_slot_layouts_v1(lists: [HirExpr]) -> [text]:
+        """The value struct in each slot of the pairs of `xs.zip(ys)` (`[xs, ys]`) or `xs.enumerate()` (`[xs]`);
+        "" = another element. Empty when a list's type is not known."""
+        var layouts: [text] = if lists.len() == 1: [""] else: []
+        if val fn_ = self.active_return_hir_fn:
+            for list in lists:
+                if val list_type = self.rsf_place_expr_type_v1(fn_, list):
+                    layouts.push(self.rsf_array_value_elem_layout_v1(list_type))
+                else:
+                    return []
+            return layouts
+        []
+
+    me rsf_pair_slots_only_read_v1(body: HirBlock, list_id: i64, pair_id: i64, layouts: [text]) -> bool:
+        var work: [HirNode] = hir_children_of_block(body)
+        var index = 0
+        while index < work.len():
+            val node: HirNode = work[index]
+            index = index + 1
+            var descend = true
+            match node:
+                case HirNode.Stmt(stmt):
+                    match stmt.kind:
+                        case HirStmtKind.Let(_, _, bound):
+                            if rsf_pair_slot_v1(bound, pair_id) >= 0: descend = false
+                        case HirStmtKind.Assign(target, _, _):
+                            # `p.0.a = 5` writes to the pair, never to the list.
+                            if pair_id >= 0 and rsf_mentioned_v1(HirNode.Expr(target), pair_id): return false
+                        case _: ()
+                case HirNode.Expr(expr):
+                    val slot = rsf_pair_slot_v1(expr, pair_id)
+                    if slot >= 0 and (slot >= layouts.len() or layouts[slot] != ""):
+                        return false
+                    match expr.kind:
+                        case HirExprKind.Field(base, _, _):
+                            var root: HirExpr = base
+                            var walking = true
+                            while walking:
+                                match root.kind:
+                                    case HirExprKind.Field(inner, _, _): root = inner
+                                    case _: walking = false
+                            val read = rsf_pair_slot_v1(root, pair_id)
+                            if read >= 0 and read < layouts.len() and layouts[read] != "":
+                                if not self.rsf_field_chain_ends_scalar_v1(expr, layouts[read]):
+                                    return false
+                                descend = false
+                        case HirExprKind.For(var_, iter, loop_body, _):
+                            if pair_id < 0 and rsf_bare_symbol_v1(iter) == list_id and not self.rsf_pair_slots_only_read_v1(loop_body, list_id, var_.id, layouts):
+                                return false
+                        case _: ()
+                case _: ()
+            if descend:
+                for child in hir_children_of(node):
+                    work.push(child)
+        true
+
     me for_tuple_slot_copy_elidable_v1(body: HirBlock, loop_var_id: i64, lists: [HirExpr]) -> bool:
         """`for (a, b) in xs.zip(ys)` / `xs.enumerate()` / `d`: true when the tuple is only
         taken apart at the top of `body` (each struct is copied, or proven read-only, there)
@@ -194,7 +338,7 @@ impl MirLowering:
                 return false
         true
 
-    me rsf_collect_for_destructure_elidable_syms_v1(body: HirBlock, loop_var_id: i64, collection_sym_id: i64) -> [i64]:
+    me rsf_collect_for_destructure_elidable_syms_v1(body: HirBlock, loop_var_id: i64, collection_sym_id: i64, slot_layouts: [text] = []) -> [i64]:
         """Return destructured value-struct binding symbol IDs from leading
         `Let(sym, ty, __elem[idx])` statements in `body` (emitted by HIR for
         `for (i, p) in ps.enumerate()` and `for (k, v) in d`) whose per-iteration
@@ -222,6 +366,10 @@ impl MirLowering:
                                     if val sym_info = self.symbols.get_symbol_raw(sym.id):
                                         if val sym_ty = sym_info.type_:
                                             elem_layout = self.rsf_value_struct_layout_key_v1(sym_ty)
+                                if elem_layout == "":
+                                    # HIR gives the names of `for (a, b) in xs.zip(ys)` no type.
+                                    val slot = rsf_pair_slot_v1(init_expr, loop_var_id)
+                                    if slot < slot_layouts.len(): elem_layout = slot_layouts[slot]
                                 if elem_layout != "":
                                     candidate_syms.push(sym.id)
                                     candidate_layouts.push(elem_layout)
