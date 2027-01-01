@@ -1,0 +1,769 @@
+# Simple CI server controller and CLI command dispatcher.
+#
+# Reuses:
+#   - `std.common.contracts.orchestration.ci_v1` (`PipelineV1`, `JobV1`, decode)
+#   - `app.ci.pipeline_runner` (`run_pipeline`, `RunReceiptV1`, `JobReceiptV1`)
+#   - `app.ci.slot_ledger_v1` (20-slot ledger + policy validation)
+#   - `app.ci.check_plan_v1` (CheckPlanV1, 600s budget, routing, SemVer selector)
+#   - `app.ci.execution_receipt_v1` (ExecutionReceiptV1, KMS verifier, Simply event)
+#
+# Defines NO second Job/Pipeline type and NO second scheduler.
+# Exit codes: 0 = ok, 1 = rejected/fail/superseded, 2 = usage error.
+
+use app.io.mod.{read_file_text_result, file_atomic_write, file_lock, file_unlock, file_exists, current_time_unix, eprint}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.contracts.orchestration.resource_v1.{ObjectMetaV1, PodSpecV1, ContainerV1, ResourcesV1}
+use std.common.contracts.orchestration.ci_v1.{JobV1, PipelineJobV1, PipelineV1,
+    RUN_POLICY_ON_SUCCESS, decode_pipeline, decode_job}
+use app.ci.pipeline_runner.{run_pipeline, RunReceiptV1,
+    ENGINE_PODMAN, ENGINE_DOCKER, VERDICT_PASS}
+use app.ci.slot_ledger_v1.{
+    Generation, EpochSec, MacClass, SlotLedgerV1,
+    parse_pos_int_checked_v1, parse_nonneg_int_checked_v1,
+    new_default_slot_ledger_v1, acquire_slot_v1, release_slot_v1,
+    reconcile_slot_ledger_v1, encode_slot_ledger_sdn_v1, decode_slot_ledger_sdn_v1,
+    encode_slot_reconcile_sdn_v1, validate_simple_ci_policy_sdn_v1
+}
+use app.ci.check_plan_v1.{
+    TagCurrentStatus, epoch_to_utc_iso_v1, is_valid_commit_sha40_v1,
+    plan_pr_checks_v1, encode_check_plan_sdn_v1,
+    select_release_tag_from_pairs_v1, encode_release_tag_selection_sdn_v1
+}
+use app.ci.execution_receipt_v1.{
+    RepositoryId, SigningOp, GenerationState, ProofStatus, KmsSignRequestV1,
+    DEFAULT_SIMPLE_REPO_V1, DEFAULT_SIMPLE_REPO_ID_V1,
+    SIGNING_STATE_UNSIGNED, KMS_PROTOCOL_V1,
+    wrap_execution_receipt_v1, encode_execution_receipt_sdn_v1,
+    decode_execution_receipt_sdn_v1,
+    verify_kms_sign_request_v1, build_simply_tag_event_v1,
+    encode_simply_tag_event_json_v1
+}
+
+pub const EXIT_OK_V1 = 0
+pub const EXIT_REJECTED_V1 = 1
+pub const EXIT_USAGE_V1 = 2
+
+pub const DEFAULT_POLICY_PATH_V1 = "config/ci/simple_ci_policy.sdn"
+
+pub struct CliExitCode:
+    value: i64
+
+pub struct CliResultV1:
+    exit_code: CliExitCode
+    stdout: text
+    stderr: text
+
+fn ok_res(out: text) -> CliResultV1:
+    CliResultV1(exit_code: CliExitCode(value: EXIT_OK_V1), stdout: out, stderr: "")
+
+fn fail_res(err: text) -> CliResultV1:
+    CliResultV1(exit_code: CliExitCode(value: EXIT_REJECTED_V1), stdout: "", stderr: "simple-ci: " + err + "\n")
+
+fn usage_res(err: text) -> CliResultV1:
+    CliResultV1(exit_code: CliExitCode(value: EXIT_USAGE_V1), stdout: "", stderr: "simple-ci usage: " + err + "\n")
+
+fn usage_text() -> text:
+    "Usage: simple-ci <command> [options]\n" +
+    "Commands:\n" +
+    "  validate-policy   [--policy FILE]\n" +
+    "  plan-pr           --base SHA --head SHA --paths p1,p2 [--policy FILE] [--pipeline FILE] [--templates f1,f2] [--advisory a1,a2] [--now-epoch N]\n" +
+    "  slot-status       --ledger FILE\n" +
+    "  slot-acquire      --ledger FILE --slot NAME --owner ID --generation N --runner R [--macos] [--now-epoch N]\n" +
+    "  slot-release      --ledger FILE --slot NAME --owner ID --generation N\n" +
+    "  select-tag        --release-line REF --candidates tag@40hex,tag@40hex [--check-current TAG]\n" +
+    "  verify-receipt    --op Submit|Lookup --request-id ID --project P --grant-id G --generation N --expected-generation N --generation-state active|stale|revoked --command CMD [--command-arg ARG] --expected-digest D --proof-status present|missing [--proof-ref REF] (--receipt-file FILE | --unsigned-digest D --slot S --workflow W --source-sha SHA --run-id R --pipeline P --verdict V [--tag TAG] [--signing-state S] [--signed-digest D])\n" +
+    "  emit-simply-event --release-line REF --tag TAG --commit SHA --result-digest D [--repo owner/name] [--repository-id N] [--run-ids ids] [--platforms p] [--profiles p] [--signing-state s] [--artifact-links urls] [--check-counts json] [--durations json] [--recorded-at ts]\n" +
+    "  run-pipeline      --pipeline FILE --templates f1,f2 --run-id ID [--engine podman|docker] [--state-root DIR] [--grant-id ID] [--slot NAME] [--generation N] [--workflow NAME] [--source-sha SHA]\n"
+
+fn parse_pos_int_arg(raw: text) -> Result<i64, text>:
+    val c = parse_pos_int_checked_v1(raw)?
+    Ok(c.value)
+
+fn parse_nonneg_int_arg(raw: text) -> Result<i64, text>:
+    val c = parse_nonneg_int_checked_v1(raw)?
+    Ok(c.value)
+
+fn split_csv(raw: text) -> [text]:
+    if raw.trim() == "":
+        return []
+    var out: [text] = []
+    for part in raw.split(","):
+        val p = part.trim()
+        if p != "":
+            out.push(p)
+    out
+
+fn read_text_file(path: text) -> Result<text, text>:
+    if not file_exists(path):
+        return Err("file not found: " + path)
+    read_file_text_result(path)
+
+fn default_stub_pipeline() -> (PipelineV1, Dict<text, JobV1>):
+    val empty_res = ResourcesV1(
+        cpu_request_millis: 100, cpu_limit_millis: 1000,
+        memory_request_bytes: 67108864, memory_limit_bytes: 536870912
+    )
+    val ctr = ContainerV1(
+        name: "check", image: "", artifact_set_ref: "",
+        command: ["true"], args: [], ports: [], resources: empty_res
+    )
+    val job = JobV1(
+        meta: ObjectMetaV1(name: "ci-default-check", ns: "ci", labels: {}),
+        backoff_limit: 0,
+        template: PodSpecV1(
+            os_name: "linux", runtime_class: "native-process",
+            network_profile: "none", containers: [ctr]
+        )
+    )
+    val pipe = PipelineV1(
+        meta: ObjectMetaV1(name: "simple-ci-default", ns: "ci", labels: {}),
+        jobs: [PipelineJobV1(
+            name: "check", job_template_ref: "ci-default-check",
+            run_after: [], run_policy: RUN_POLICY_ON_SUCCESS
+        )]
+    )
+    var tmpls: Dict<text, JobV1> = {}
+    tmpls["ci-default-check"] = job
+    (pipe, tmpls)
+
+fn load_pipeline_and_templates(pipeline_path: text, template_csv: text) -> Result<(PipelineV1, Dict<text, JobV1>), text>:
+    val psrc = read_text_file(pipeline_path)?
+    val pipe = match decode_pipeline(psrc):
+        case Ok(p): p
+        case Err(r): return Err("invalid pipeline (" + r.kind + " at " + r.path + "): " + r.message)
+    var templates: Dict<text, JobV1> = {}
+    val tfiles = split_csv(template_csv)
+    if tfiles.len() == 0:
+        return Err("at least one job template file is required via --templates")
+    for tf in tfiles:
+        val jsrc = read_text_file(tf)?
+        match decode_job(jsrc):
+            case Ok(job): templates[job.meta.name] = job
+            case Err(r): return Err("invalid job template '" + tf + "' (" + r.kind + " at " + r.path + "): " + r.message)
+    Ok((pipe, templates))
+
+# ---- command handlers ----
+
+fn cmd_validate_policy(args: [text]) -> CliResultV1:
+    var policy_path = DEFAULT_POLICY_PATH_V1
+    var i = 0
+    while i < args.len():
+        val a = args[i]
+        if a == "--policy":
+            if i + 1 >= args.len(): return usage_res("missing value for --policy")
+            policy_path = args[i + 1]
+            i = i + 2
+        else:
+            return usage_res("validate-policy: unknown option " + a)
+    val content = match read_text_file(policy_path):
+        case Ok(c): c
+        case Err(e): return fail_res(e)
+    match validate_simple_ci_policy_sdn_v1(content):
+        case Ok(s):
+            ok_res("PASS — " + s.schema + " valid (" + s.total_slots.value.to_text() + " slots, " +
+                   s.fixed_mac_slots.value.to_text() + " fixed macOS + " + s.max_macos_spare_jobs.value.to_text() +
+                   " spare = " + s.max_macos_jobs.value.to_text() + " max, " +
+                   s.max_standard_jobs.value.to_text() + " max standard, budget " +
+                   s.budget_total_sec.value.to_text() + "s)\n")
+        case Err(e): fail_res("policy validation failed: " + e)
+
+fn cmd_plan_pr(args: [text]) -> CliResultV1:
+    var base_sha = ""
+    var head_sha = ""
+    var paths_csv = ""
+    var policy_path = DEFAULT_POLICY_PATH_V1
+    var pipeline_path = ""
+    var templates_csv = ""
+    var advisory_csv = ""
+    var now_raw = ""
+    var i = 0
+    while i < args.len():
+        val a = args[i]
+        if a == "--base":
+            if i + 1 >= args.len(): return usage_res("missing value for --base")
+            base_sha = args[i + 1]; i = i + 2
+        elif a == "--head":
+            if i + 1 >= args.len(): return usage_res("missing value for --head")
+            head_sha = args[i + 1]; i = i + 2
+        elif a == "--paths":
+            if i + 1 >= args.len(): return usage_res("missing value for --paths")
+            paths_csv = args[i + 1]; i = i + 2
+        elif a == "--policy":
+            if i + 1 >= args.len(): return usage_res("missing value for --policy")
+            policy_path = args[i + 1]; i = i + 2
+        elif a == "--pipeline":
+            if i + 1 >= args.len(): return usage_res("missing value for --pipeline")
+            pipeline_path = args[i + 1]; i = i + 2
+        elif a == "--templates":
+            if i + 1 >= args.len(): return usage_res("missing value for --templates")
+            templates_csv = args[i + 1]; i = i + 2
+        elif a == "--advisory":
+            if i + 1 >= args.len(): return usage_res("missing value for --advisory")
+            advisory_csv = args[i + 1]; i = i + 2
+        elif a == "--now-epoch":
+            if i + 1 >= args.len(): return usage_res("missing value for --now-epoch")
+            now_raw = args[i + 1]; i = i + 2
+        else:
+            return usage_res("plan-pr: unknown option " + a)
+
+    if base_sha == "" or head_sha == "":
+        return usage_res("plan-pr requires --base and --head")
+    if templates_csv != "" and pipeline_path == "":
+        return usage_res("--templates requires --pipeline")
+    val now_epoch = if now_raw != "":
+        match parse_nonneg_int_arg(now_raw):
+            case Ok(v): EpochSec(value: v)
+            case Err(e): return usage_res("--now-epoch: " + e)
+    else:
+        EpochSec(value: current_time_unix())
+
+    val policy_digest = if file_exists(policy_path):
+        match read_text_file(policy_path):
+            case Ok(c):
+                match validate_simple_ci_policy_sdn_v1(c):
+                    case Ok(_): sha256_text(c)
+                    case Err(e): return fail_res("invalid policy: " + e)
+            case Err(e): return fail_res(e)
+    else:
+        return fail_res("policy file not found: " + policy_path)
+
+    val pair = if pipeline_path != "":
+        match load_pipeline_and_templates(pipeline_path, templates_csv):
+            case Ok(pt): pt
+            case Err(e): return fail_res(e)
+    else:
+        default_stub_pipeline()
+
+    match plan_pr_checks_v1(pair.0, pair.1, base_sha, head_sha,
+                            split_csv(paths_csv), policy_digest,
+                            split_csv(advisory_csv), now_epoch):
+        case Ok(plan): ok_res(encode_check_plan_sdn_v1(plan))
+        case Err(e): fail_res(e)
+
+fn load_or_new_ledger(ledger_path: text) -> Result<SlotLedgerV1, text>:
+    if not file_exists(ledger_path):
+        return Ok(new_default_slot_ledger_v1())
+    val raw = read_text_file(ledger_path)?
+    decode_slot_ledger_sdn_v1(raw)
+
+fn cmd_slot_status(args: [text]) -> CliResultV1:
+    var ledger_path = ""
+    var i = 0
+    while i < args.len():
+        val a = args[i]
+        if a == "--ledger":
+            if i + 1 >= args.len(): return usage_res("missing value for --ledger")
+            ledger_path = args[i + 1]; i = i + 2
+        else:
+            return usage_res("slot-status: unknown option " + a)
+    if ledger_path == "":
+        return usage_res("slot-status requires --ledger")
+    val ledger = match load_or_new_ledger(ledger_path):
+        case Ok(l): l
+        case Err(e): return fail_res(e)
+    val rec = reconcile_slot_ledger_v1(ledger)
+    val out = encode_slot_reconcile_sdn_v1(rec)
+    if rec.violations.len() > 0:
+        return CliResultV1(exit_code: CliExitCode(value: EXIT_REJECTED_V1), stdout: out, stderr: "simple-ci: ledger invariant violated\n")
+    ok_res(out)
+
+fn cmd_slot_acquire(args: [text]) -> CliResultV1:
+    var ledger_path = ""
+    var slot_name = ""
+    var owner = ""
+    var gen_raw = ""
+    var runner = ""
+    var mac_cls = MacClass.Standard
+    var now_raw = ""
+    var i = 0
+    while i < args.len():
+        val a = args[i]
+        if a == "--ledger":
+            if i + 1 >= args.len(): return usage_res("missing value for --ledger")
+            ledger_path = args[i + 1]; i = i + 2
+        elif a == "--slot":
+            if i + 1 >= args.len(): return usage_res("missing value for --slot")
+            slot_name = args[i + 1]; i = i + 2
+        elif a == "--owner":
+            if i + 1 >= args.len(): return usage_res("missing value for --owner")
+            owner = args[i + 1]; i = i + 2
+        elif a == "--generation":
+            if i + 1 >= args.len(): return usage_res("missing value for --generation")
+            gen_raw = args[i + 1]; i = i + 2
+        elif a == "--runner":
+            if i + 1 >= args.len(): return usage_res("missing value for --runner")
+            runner = args[i + 1]; i = i + 2
+        elif a == "--macos":
+            mac_cls = MacClass.Macos; i = i + 1
+        elif a == "--now-epoch":
+            if i + 1 >= args.len(): return usage_res("missing value for --now-epoch")
+            now_raw = args[i + 1]; i = i + 2
+        else:
+            return usage_res("slot-acquire: unknown option " + a)
+    if ledger_path == "" or slot_name == "" or owner == "" or gen_raw == "" or runner == "":
+        return usage_res("slot-acquire requires --ledger --slot --owner --generation --runner")
+    val gen_val = match parse_pos_int_arg(gen_raw):
+        case Ok(v): v
+        case Err(e): return usage_res("--generation: " + e)
+    val now_epoch = if now_raw != "":
+        match parse_nonneg_int_arg(now_raw):
+            case Ok(v): EpochSec(value: v)
+            case Err(e): return usage_res("--now-epoch: " + e)
+    else:
+        EpochSec(value: current_time_unix())
+    val lock_fd = file_lock(ledger_path + ".lock", 10)
+    if lock_fd < 0:
+        return fail_res("failed to acquire ledger lock: " + ledger_path + ".lock")
+    val ledger = match load_or_new_ledger(ledger_path):
+        case Ok(l): l
+        case Err(e):
+            file_unlock(lock_fd)
+            return fail_res(e)
+    val next = match acquire_slot_v1(ledger, slot_name, owner, Generation(value: gen_val), runner, mac_cls, now_epoch):
+        case Ok(l): l
+        case Err(e):
+            file_unlock(lock_fd)
+            return fail_res(e)
+    val encoded = encode_slot_ledger_sdn_v1(next)
+    val wrote = file_atomic_write(ledger_path, encoded)
+    file_unlock(lock_fd)
+    if not wrote:
+        return fail_res("failed to atomically write ledger: " + ledger_path)
+    val rec = reconcile_slot_ledger_v1(next)
+    ok_res("status: acquired\nslot: " + slot_name + "\nowner: " + owner +
+           "\ngeneration: " + gen_val.to_text() + "\nrunner: " + runner +
+           "\nactive_total: " + rec.active_total.value.to_text() +
+           "\nactive_mac: " + rec.active_mac.value.to_text() + "\n")
+
+fn cmd_slot_release(args: [text]) -> CliResultV1:
+    var ledger_path = ""
+    var slot_name = ""
+    var owner = ""
+    var gen_raw = ""
+    var i = 0
+    while i < args.len():
+        val a = args[i]
+        if a == "--ledger":
+            if i + 1 >= args.len(): return usage_res("missing value for --ledger")
+            ledger_path = args[i + 1]; i = i + 2
+        elif a == "--slot":
+            if i + 1 >= args.len(): return usage_res("missing value for --slot")
+            slot_name = args[i + 1]; i = i + 2
+        elif a == "--owner":
+            if i + 1 >= args.len(): return usage_res("missing value for --owner")
+            owner = args[i + 1]; i = i + 2
+        elif a == "--generation":
+            if i + 1 >= args.len(): return usage_res("missing value for --generation")
+            gen_raw = args[i + 1]; i = i + 2
+        else:
+            return usage_res("slot-release: unknown option " + a)
+    if ledger_path == "" or slot_name == "" or owner == "" or gen_raw == "":
+        return usage_res("slot-release requires --ledger --slot --owner --generation")
+    val gen_val = match parse_pos_int_arg(gen_raw):
+        case Ok(v): v
+        case Err(e): return usage_res("--generation: " + e)
+    val lock_fd = file_lock(ledger_path + ".lock", 10)
+    if lock_fd < 0:
+        return fail_res("failed to acquire ledger lock: " + ledger_path + ".lock")
+    val ledger = match load_or_new_ledger(ledger_path):
+        case Ok(l): l
+        case Err(e):
+            file_unlock(lock_fd)
+            return fail_res(e)
+    val next = match release_slot_v1(ledger, slot_name, owner, Generation(value: gen_val)):
+        case Ok(l): l
+        case Err(e):
+            file_unlock(lock_fd)
+            return fail_res(e)
+    val encoded = encode_slot_ledger_sdn_v1(next)
+    val wrote = file_atomic_write(ledger_path, encoded)
+    file_unlock(lock_fd)
+    if not wrote:
+        return fail_res("failed to atomically write ledger: " + ledger_path)
+    ok_res("status: released\nslot: " + slot_name + "\nowner: " + owner + "\ngeneration: " + gen_val.to_text() + "\n")
+
+fn cmd_select_tag(args: [text]) -> CliResultV1:
+    var release_line = ""
+    var candidates_csv = ""
+    var check_current = ""
+    var i = 0
+    while i < args.len():
+        val a = args[i]
+        if a == "--release-line":
+            if i + 1 >= args.len(): return usage_res("missing value for --release-line")
+            release_line = args[i + 1]; i = i + 2
+        elif a == "--candidates":
+            if i + 1 >= args.len(): return usage_res("missing value for --candidates")
+            candidates_csv = args[i + 1]; i = i + 2
+        elif a == "--check-current":
+            if i + 1 >= args.len(): return usage_res("missing value for --check-current")
+            check_current = args[i + 1]; i = i + 2
+        else:
+            return usage_res("select-tag: unknown option " + a)
+    if release_line == "" or candidates_csv == "":
+        return usage_res("select-tag requires --release-line and --candidates")
+    var pairs: [(text, text)] = []
+    for item in split_csv(candidates_csv):
+        val at = item.index_of("@")
+        if at <= 0:
+            return usage_res("each candidate must be tag@<40-hex-commit>: " + item)
+        val sha = item.substring(at + 1)
+        match is_valid_commit_sha40_v1(sha):
+            case Ok(_): pass
+            case Err(e): return fail_res(e)
+        pairs.push((item.substring(0, at), sha))
+    match select_release_tag_from_pairs_v1(release_line, pairs, check_current):
+        case Ok(sel):
+            val out = encode_release_tag_selection_sdn_v1(sel)
+            match sel.status:
+                case TagCurrentStatus.Current: ok_res(out)
+                case TagCurrentStatus.Superseded:
+                    CliResultV1(exit_code: CliExitCode(value: EXIT_REJECTED_V1), stdout: out, stderr: "")
+        case Err(e): fail_res(e)
+
+fn cmd_verify_receipt(args: [text]) -> CliResultV1:
+    var op_raw = "Submit"
+    var request_id = ""
+    var project = ""
+    var grant_id = ""
+    var gen_raw = ""
+    var exp_gen_raw = ""
+    var gen_state_raw = ""
+    var receipt_file = ""
+    var command = ""
+    var command_args: [text] = []
+    var expected_digest = ""
+    var unsigned_digest = ""
+    var signed_digest = ""
+    var signing_state = SIGNING_STATE_UNSIGNED
+    var slot_name = ""
+    var workflow = ""
+    var source_sha = ""
+    var tag = ""
+    var run_id = ""
+    var pipeline = ""
+    var verdict = ""
+    var proof_status_raw = "missing"
+    var proof_ref = ""
+    var i = 0
+    while i < args.len():
+        val a = args[i]
+        if a == "--op":
+            if i + 1 >= args.len(): return usage_res("missing --op")
+            op_raw = args[i + 1]; i = i + 2
+        elif a == "--request-id":
+            if i + 1 >= args.len(): return usage_res("missing --request-id")
+            request_id = args[i + 1]; i = i + 2
+        elif a == "--project":
+            if i + 1 >= args.len(): return usage_res("missing --project")
+            project = args[i + 1]; i = i + 2
+        elif a == "--grant-id":
+            if i + 1 >= args.len(): return usage_res("missing --grant-id")
+            grant_id = args[i + 1]; i = i + 2
+        elif a == "--generation":
+            if i + 1 >= args.len(): return usage_res("missing --generation")
+            gen_raw = args[i + 1]; i = i + 2
+        elif a == "--expected-generation":
+            if i + 1 >= args.len(): return usage_res("missing --expected-generation")
+            exp_gen_raw = args[i + 1]; i = i + 2
+        elif a == "--generation-state":
+            if i + 1 >= args.len(): return usage_res("missing --generation-state")
+            gen_state_raw = args[i + 1]; i = i + 2
+        elif a == "--receipt-file":
+            if i + 1 >= args.len(): return usage_res("missing --receipt-file")
+            receipt_file = args[i + 1]; i = i + 2
+        elif a == "--command":
+            if i + 1 >= args.len(): return usage_res("missing --command")
+            command = args[i + 1]; i = i + 2
+        elif a == "--command-arg":
+            if i + 1 >= args.len(): return usage_res("missing --command-arg")
+            command_args.push(args[i + 1]); i = i + 2
+        elif a == "--expected-digest":
+            if i + 1 >= args.len(): return usage_res("missing --expected-digest")
+            expected_digest = args[i + 1]; i = i + 2
+        elif a == "--unsigned-digest":
+            if i + 1 >= args.len(): return usage_res("missing --unsigned-digest")
+            unsigned_digest = args[i + 1]; i = i + 2
+        elif a == "--signed-digest":
+            if i + 1 >= args.len(): return usage_res("missing --signed-digest")
+            signed_digest = args[i + 1]; i = i + 2
+        elif a == "--signing-state":
+            if i + 1 >= args.len(): return usage_res("missing --signing-state")
+            signing_state = args[i + 1]; i = i + 2
+        elif a == "--slot":
+            if i + 1 >= args.len(): return usage_res("missing --slot")
+            slot_name = args[i + 1]; i = i + 2
+        elif a == "--workflow":
+            if i + 1 >= args.len(): return usage_res("missing --workflow")
+            workflow = args[i + 1]; i = i + 2
+        elif a == "--source-sha":
+            if i + 1 >= args.len(): return usage_res("missing --source-sha")
+            source_sha = args[i + 1]; i = i + 2
+        elif a == "--tag":
+            if i + 1 >= args.len(): return usage_res("missing --tag")
+            tag = args[i + 1]; i = i + 2
+        elif a == "--run-id":
+            if i + 1 >= args.len(): return usage_res("missing --run-id")
+            run_id = args[i + 1]; i = i + 2
+        elif a == "--pipeline":
+            if i + 1 >= args.len(): return usage_res("missing --pipeline")
+            pipeline = args[i + 1]; i = i + 2
+        elif a == "--verdict":
+            if i + 1 >= args.len(): return usage_res("missing --verdict")
+            verdict = args[i + 1]; i = i + 2
+        elif a == "--proof-status":
+            if i + 1 >= args.len(): return usage_res("missing --proof-status")
+            proof_status_raw = args[i + 1]; i = i + 2
+        elif a == "--proof-ref":
+            if i + 1 >= args.len(): return usage_res("missing --proof-ref")
+            proof_ref = args[i + 1]; i = i + 2
+        else:
+            return usage_res("verify-receipt: unknown option " + a)
+
+    val op = if op_raw == "Submit": SigningOp.Submit
+             elif op_raw == "Lookup": SigningOp.Lookup
+             else: return usage_res("--op must be Submit or Lookup")
+    val gen_val = match parse_pos_int_arg(gen_raw):
+        case Ok(v): v
+        case Err(e): return usage_res("--generation: " + e)
+    val exp_gen_val = match parse_pos_int_arg(exp_gen_raw):
+        case Ok(v): v
+        case Err(e): return usage_res("--expected-generation: " + e)
+    if gen_state_raw == "":
+        return usage_res("verify-receipt requires --generation-state active|stale|revoked")
+    val gen_state = if gen_state_raw == "active": GenerationState.Active
+                    elif gen_state_raw == "stale": GenerationState.Stale
+                    elif gen_state_raw == "revoked": GenerationState.Revoked
+                    else: return usage_res("--generation-state must be active, stale, or revoked")
+    val proof_status = if proof_status_raw == "present": ProofStatus.Present
+                       elif proof_status_raw == "missing": ProofStatus.Missing
+                       else: return usage_res("--proof-status must be present or missing")
+
+    val exec_rec = if receipt_file != "":
+        val raw_rec = match read_text_file(receipt_file):
+            case Ok(c): c
+            case Err(e): return fail_res(e)
+        match decode_execution_receipt_sdn_v1(raw_rec):
+            case Ok(er): er
+            case Err(e): return fail_res(e)
+    else:
+        val run_rec = RunReceiptV1(run_id: run_id, pipeline: pipeline, verdict: verdict, jobs: [])
+        var built = match wrap_execution_receipt_v1(
+            run_rec, grant_id, slot_name, Generation(value: gen_val),
+            workflow, source_sha, tag, signed_digest, signing_state
+        ):
+            case Ok(er): er
+            case Err(e): return fail_res(e)
+        built.unsigned_digest = unsigned_digest
+        built
+    val req = KmsSignRequestV1(
+        op: op,
+        protocol_version: KMS_PROTOCOL_V1,
+        request_id: request_id,
+        command: command,
+        command_args: command_args,
+        project: project,
+        grant_id: grant_id,
+        generation: Generation(value: gen_val),
+        generation_state: gen_state,
+        expected_digest: expected_digest,
+        receipt: exec_rec,
+        required_proof_status: proof_status,
+        proof_ref: proof_ref
+    )
+    match verify_kms_sign_request_v1(req, Generation(value: exp_gen_val)):
+        case Ok(resp):
+            ok_res("status: verified\nrequest_id: " + resp.request_id +
+                   "\nrequest_digest: " + resp.request_digest +
+                   "\nresult_digest: " + resp.result_digest +
+                   "\naudit_ref: " + resp.audit_ref +
+                   "\nsigning_state: " + resp.signing_state + "\n")
+        case Err(e): fail_res(e)
+
+fn cmd_emit_simply_event(args: [text]) -> CliResultV1:
+    var repo = DEFAULT_SIMPLE_REPO_V1
+    var repo_id_raw = DEFAULT_SIMPLE_REPO_ID_V1.to_text()
+    var release_line = ""
+    var tag = ""
+    var commit = ""
+    var digest = ""
+    var run_ids_csv = "manual"
+    var platforms_csv = "linux-x86_64"
+    var profiles_csv = "release"
+    var signing_state = SIGNING_STATE_UNSIGNED
+    var artifact_links_csv = ""
+    var check_counts = "{\"passed\":1}"
+    var durations = "{\"total_sec\":0}"
+    var recorded_at = ""
+    var i = 0
+    while i < args.len():
+        val a = args[i]
+        if a == "--repo":
+            if i + 1 >= args.len(): return usage_res("missing --repo")
+            repo = args[i + 1]; i = i + 2
+        elif a == "--repository-id":
+            if i + 1 >= args.len(): return usage_res("missing --repository-id")
+            repo_id_raw = args[i + 1]; i = i + 2
+        elif a == "--release-line":
+            if i + 1 >= args.len(): return usage_res("missing --release-line")
+            release_line = args[i + 1]; i = i + 2
+        elif a == "--tag":
+            if i + 1 >= args.len(): return usage_res("missing --tag")
+            tag = args[i + 1]; i = i + 2
+        elif a == "--commit":
+            if i + 1 >= args.len(): return usage_res("missing --commit")
+            commit = args[i + 1]; i = i + 2
+        elif a == "--result-digest":
+            if i + 1 >= args.len(): return usage_res("missing --result-digest")
+            digest = args[i + 1]; i = i + 2
+        elif a == "--run-ids":
+            if i + 1 >= args.len(): return usage_res("missing --run-ids")
+            run_ids_csv = args[i + 1]; i = i + 2
+        elif a == "--platforms":
+            if i + 1 >= args.len(): return usage_res("missing --platforms")
+            platforms_csv = args[i + 1]; i = i + 2
+        elif a == "--profiles":
+            if i + 1 >= args.len(): return usage_res("missing --profiles")
+            profiles_csv = args[i + 1]; i = i + 2
+        elif a == "--signing-state":
+            if i + 1 >= args.len(): return usage_res("missing --signing-state")
+            signing_state = args[i + 1]; i = i + 2
+        elif a == "--artifact-links":
+            if i + 1 >= args.len(): return usage_res("missing --artifact-links")
+            artifact_links_csv = args[i + 1]; i = i + 2
+        elif a == "--check-counts":
+            if i + 1 >= args.len(): return usage_res("missing --check-counts")
+            check_counts = args[i + 1]; i = i + 2
+        elif a == "--durations":
+            if i + 1 >= args.len(): return usage_res("missing --durations")
+            durations = args[i + 1]; i = i + 2
+        elif a == "--recorded-at":
+            if i + 1 >= args.len(): return usage_res("missing --recorded-at")
+            recorded_at = args[i + 1]; i = i + 2
+        else:
+            return usage_res("emit-simply-event: unknown option " + a)
+    if release_line == "" or tag == "" or commit == "" or digest == "":
+        return usage_res("emit-simply-event requires --release-line --tag --commit --result-digest")
+    val repo_id_val = match parse_pos_int_arg(repo_id_raw):
+        case Ok(v): v
+        case Err(e): return usage_res("--repository-id: " + e)
+    val final_recorded_at = if recorded_at != "": recorded_at else: epoch_to_utc_iso_v1(EpochSec(value: current_time_unix()))
+    match build_simply_tag_event_v1(
+        repo, RepositoryId(value: repo_id_val), release_line, tag, commit, digest,
+        split_csv(run_ids_csv), split_csv(platforms_csv), split_csv(profiles_csv),
+        signing_state, split_csv(artifact_links_csv), check_counts, durations, final_recorded_at
+    ):
+        case Ok(ev): ok_res(encode_simply_tag_event_json_v1(ev) + "\n")
+        case Err(e): fail_res(e)
+
+fn cmd_run_pipeline(args: [text]) -> CliResultV1:
+    var pipeline_path = ""
+    var templates_csv = ""
+    var run_id = ""
+    var engine = ENGINE_PODMAN
+    var state_root = ""
+    var grant_id = "local-advisory"
+    var slot_name = "pr_linux_1"
+    var gen_raw = "1"
+    var workflow = "ci-local"
+    var source_sha = "0000000000000000000000000000000000000000"
+    var i = 0
+    while i < args.len():
+        val a = args[i]
+        if a == "--pipeline":
+            if i + 1 >= args.len(): return usage_res("missing --pipeline")
+            pipeline_path = args[i + 1]; i = i + 2
+        elif a == "--templates":
+            if i + 1 >= args.len(): return usage_res("missing --templates")
+            templates_csv = args[i + 1]; i = i + 2
+        elif a == "--run-id":
+            if i + 1 >= args.len(): return usage_res("missing --run-id")
+            run_id = args[i + 1]; i = i + 2
+        elif a == "--engine":
+            if i + 1 >= args.len(): return usage_res("missing --engine")
+            engine = args[i + 1]; i = i + 2
+        elif a == "--state-root":
+            if i + 1 >= args.len(): return usage_res("missing --state-root")
+            state_root = args[i + 1]; i = i + 2
+        elif a == "--grant-id":
+            if i + 1 >= args.len(): return usage_res("missing --grant-id")
+            grant_id = args[i + 1]; i = i + 2
+        elif a == "--slot":
+            if i + 1 >= args.len(): return usage_res("missing --slot")
+            slot_name = args[i + 1]; i = i + 2
+        elif a == "--generation":
+            if i + 1 >= args.len(): return usage_res("missing --generation")
+            gen_raw = args[i + 1]; i = i + 2
+        elif a == "--workflow":
+            if i + 1 >= args.len(): return usage_res("missing --workflow")
+            workflow = args[i + 1]; i = i + 2
+        elif a == "--source-sha":
+            if i + 1 >= args.len(): return usage_res("missing --source-sha")
+            source_sha = args[i + 1]; i = i + 2
+        else:
+            return usage_res("run-pipeline: unknown option " + a)
+    if pipeline_path == "" or templates_csv == "" or run_id == "":
+        return usage_res("run-pipeline requires --pipeline --templates --run-id")
+    if engine != ENGINE_PODMAN and engine != ENGINE_DOCKER:
+        return usage_res("--engine must be podman or docker")
+    val gen_val = match parse_pos_int_arg(gen_raw):
+        case Ok(v): v
+        case Err(e): return usage_res("--generation: " + e)
+    val pair = match load_pipeline_and_templates(pipeline_path, templates_csv):
+        case Ok(pt): pt
+        case Err(e): return fail_res(e)
+    # Delegate execution directly to the single existing scheduler/runner.
+    val receipt = match run_pipeline(pair.0, pair.1, run_id, engine, state_root):
+        case Ok(r): r
+        case Err(rej): return fail_res("pipeline rejected (" + rej.kind + " at " + rej.path + "): " + rej.message)
+    val wrapped = match wrap_execution_receipt_v1(
+        receipt, grant_id, slot_name, Generation(value: gen_val),
+        workflow, source_sha, "", "", SIGNING_STATE_UNSIGNED
+    ):
+        case Ok(w): w
+        case Err(e): return fail_res(e)
+    val out = encode_execution_receipt_sdn_v1(wrapped)
+    if receipt.verdict == VERDICT_PASS:
+        return ok_res(out)
+    CliResultV1(exit_code: CliExitCode(value: EXIT_REJECTED_V1), stdout: out, stderr: "")
+
+pub fn dispatch_ci_server_v1(args: [text]) -> CliResultV1:
+    if args.len() == 0:
+        return ok_res(usage_text())
+    val cmd = args[0]
+    var rest: [text] = []
+    var i = 1
+    while i < args.len():
+        rest.push(args[i])
+        i = i + 1
+    if cmd == "help" or cmd == "--help" or cmd == "-h":
+        return ok_res(usage_text())
+    if cmd == "validate-policy":
+        return cmd_validate_policy(rest)
+    if cmd == "plan-pr":
+        return cmd_plan_pr(rest)
+    if cmd == "slot-status":
+        return cmd_slot_status(rest)
+    if cmd == "slot-acquire":
+        return cmd_slot_acquire(rest)
+    if cmd == "slot-release":
+        return cmd_slot_release(rest)
+    if cmd == "select-tag":
+        return cmd_select_tag(rest)
+    if cmd == "verify-receipt":
+        return cmd_verify_receipt(rest)
+    if cmd == "emit-simply-event":
+        return cmd_emit_simply_event(rest)
+    if cmd == "run-pipeline":
+        return cmd_run_pipeline(rest)
+    usage_res("unknown subcommand '" + cmd + "' (try: help)")
+
+pub fn ci_server_main_v1(args: [text]) -> CliExitCode:
+    val res = dispatch_ci_server_v1(args)
+    if res.stdout != "":
+        val out_body = if res.stdout.ends_with("\n"): res.stdout.substring(0, res.stdout.byte_len() - 1) else: res.stdout
+        print out_body
+    if res.stderr != "":
+        val err_body = if res.stderr.ends_with("\n"): res.stderr.substring(0, res.stderr.byte_len() - 1) else: res.stderr
+        eprint(err_body)
+    res.exit_code

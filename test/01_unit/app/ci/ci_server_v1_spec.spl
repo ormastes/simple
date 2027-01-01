@@ -1,0 +1,506 @@
+# Unit specification for Simple CI server software (v1).
+#
+# Covers:
+#   - 20 unique named slots, account limits (20/5/1), priority order
+#   - Generation-fenced acquire/release & invariant reconciliation
+#   - Canonical SDN encode/decode round-trip and corrupt/duplicate rejection
+#   - CheckPlanV1 wrapping PipelineV1 canonical digest & required/advisory checks
+#   - Fast PR 600s budget & shared UTC cutoff calculation
+#   - Single-diff routing (portable Linux-only, Win/Mac/SOSIX native, doc-only exclusion)
+#   - Dedup key sensitivity via sha256_text
+#   - True numeric SemVer tag selection, exclusion prefixes, release-line isolation
+#   - ExecutionReceiptV1 + KMS/SCI fail-closed verifier (10_kms.md)
+#   - SimplyTagEventV1 envelope & idempotency contract (ormastes/simply#51)
+#   - Server CLI subcommand dispatch & exit codes (0/1/2)
+
+use std.spec.*
+use std.common.contracts.orchestration.resource_v1.{ObjectMetaV1, PodSpecV1, ContainerV1, ResourcesV1}
+use std.common.contracts.orchestration.ci_v1.{JobV1, PipelineJobV1, PipelineV1, RUN_POLICY_ON_SUCCESS}
+use std.common.crypto.sha256.{sha256_text}
+use app.ci.pipeline_runner.{RunReceiptV1, JobReceiptV1, VERDICT_PASS, VERDICT_FAIL}
+use app.ci.slot_ledger_v1.*
+use app.ci.check_plan_v1.*
+use app.ci.execution_receipt_v1.*
+use app.ci.server_v1.{dispatch_ci_server_v1, EXIT_OK_V1, EXIT_REJECTED_V1, EXIT_USAGE_V1}
+use app.io.mod.{file_read, file_exists}
+
+fn sample_pipeline() -> (PipelineV1, Dict<text, JobV1>):
+    val res = ResourcesV1(
+        cpu_request_millis: 100, cpu_limit_millis: 500,
+        memory_request_bytes: 1048576, memory_limit_bytes: 67108864
+    )
+    val ctr = ContainerV1(
+        name: "lint", image: "", artifact_set_ref: "",
+        command: ["echo"], args: ["ok"], ports: [], resources: res
+    )
+    val job = JobV1(
+        meta: ObjectMetaV1(name: "job-lint", ns: "ci", labels: {}),
+        backoff_limit: 0,
+        template: PodSpecV1(
+            os_name: "linux", runtime_class: "native-process",
+            network_profile: "none", containers: [ctr]
+        )
+    )
+    val pipe = PipelineV1(
+        meta: ObjectMetaV1(name: "pr-fast", ns: "ci", labels: {}),
+        jobs: [PipelineJobV1(
+            name: "lint", job_template_ref: "job-lint",
+            run_after: [], run_policy: RUN_POLICY_ON_SUCCESS
+        )]
+    )
+    var tmpls: Dict<text, JobV1> = {}
+    tmpls["job-lint"] = job
+    (pipe, tmpls)
+
+fn sample_run_receipt(verdict: text) -> RunReceiptV1:
+    val jr = JobReceiptV1(
+        job_name: "lint", attempt: 1, runtime_class: "native-process",
+        verdict: verdict, reason: "done", exit_code: if verdict == VERDICT_PASS: 0 else: 1,
+        stdout: "ok", node_boot_id: "boot-1", native_id: "",
+        provider_generation: 1, operation_id: "op-1", runtime_state_dir: ""
+    )
+    RunReceiptV1(run_id: "run-42", pipeline: "pr-fast", verdict: verdict, jobs: [jr])
+
+fn sample_commit_a() -> text:
+    "0123456789abcdef0123456789abcdef01234567"
+
+fn sample_commit_b() -> text:
+    "fedcba9876543210fedcba9876543210fedcba98"
+
+fn has_planned_job(plan: CheckPlanV1, job_id: text) -> bool:
+    for j in plan.jobs:
+        if j.id == job_id:
+            return true
+    false
+
+describe "SlotLedgerV1":
+    it "exposes 20 unique named slots, 20/5/1 limits, and pr_required > release_tag > main_rr":
+        val ledger = new_default_slot_ledger_v1()
+        val rec = reconcile_slot_ledger_v1(ledger)
+        expect(rec.total_slots.value).to_equal(20)
+        expect(rec.active_total.value).to_equal(0)
+        expect(rec.free_total.value).to_equal(20)
+        expect(rec.max_standard_jobs.value).to_equal(20)
+        expect(rec.max_macos_jobs.value).to_equal(5)
+        expect(rec.free_mac.value).to_equal(5)
+        expect(rec.violations.len()).to_equal(0)
+
+        val prio = default_priority_order_v1()
+        expect(prio.len()).to_equal(3)
+        expect(prio[0]).to_equal(PRIORITY_PR_REQUIRED)
+        expect(prio[1]).to_equal(PRIORITY_RELEASE_TAG)
+        expect(prio[2]).to_equal(PRIORITY_MAIN_RR)
+        expect(priority_rank_v1(PRIORITY_PR_REQUIRED).value).to_be_less_than(priority_rank_v1(PRIORITY_RELEASE_TAG).value)
+        expect(priority_rank_v1(PRIORITY_RELEASE_TAG).value).to_be_less_than(priority_rank_v1(PRIORITY_MAIN_RR).value)
+
+    it "enforces 5-Mac cap (4 fixed + 1 spare) and refuses 6th macOS job":
+        var ledger = new_default_slot_ledger_v1()
+        val ep = EpochSec(value: 1700000000)
+        ledger = acquire_slot_v1(ledger, "pr_mac_1", "o1", Generation(value: 1), RUNNER_MACOS_15, MacClass.Macos, ep).unwrap()
+        ledger = acquire_slot_v1(ledger, "pr_mac_2", "o2", Generation(value: 1), RUNNER_MACOS_15, MacClass.Macos, ep).unwrap()
+        ledger = acquire_slot_v1(ledger, "main_mac_1", "o3", Generation(value: 1), RUNNER_MACOS_15, MacClass.Macos, ep).unwrap()
+        ledger = acquire_slot_v1(ledger, "release_mac_1", "o4", Generation(value: 1), RUNNER_MACOS_15, MacClass.Macos, ep).unwrap()
+        ledger = acquire_slot_v1(ledger, "shared_spare_1", "o5", Generation(value: 1), RUNNER_MACOS_15, MacClass.Macos, ep).unwrap()
+
+        val rec = reconcile_slot_ledger_v1(ledger)
+        expect(rec.active_mac.value).to_equal(5)
+        expect(rec.active_spare_mac.value).to_equal(1)
+        expect(rec.free_mac.value).to_equal(0)
+        expect(rec.violations.len()).to_equal(0)
+
+        val sixth = acquire_slot_v1(ledger, "shared_spare_2", "o6", Generation(value: 1), RUNNER_MACOS_15, MacClass.Macos, ep)
+        expect(sixth.is_err()).to_be(true)
+
+    it "refuses double-claim, wrong runner on fixed slot, stale-gen release, and wrong-owner release":
+        var ledger = new_default_slot_ledger_v1()
+        val ep = EpochSec(value: 1700000000)
+        ledger = acquire_slot_v1(ledger, "pr_linux_1", "worker-a", Generation(value: 3), RUNNER_UBUNTU_X64, MacClass.Standard, ep).unwrap()
+
+        val dbl = acquire_slot_v1(ledger, "pr_linux_1", "worker-b", Generation(value: 4), RUNNER_UBUNTU_X64, MacClass.Standard, ep)
+        expect(dbl.is_err()).to_be(true)
+
+        val wrong_runner = acquire_slot_v1(ledger, "pr_windows_1", "worker-c", Generation(value: 1), RUNNER_UBUNTU_X64, MacClass.Standard, ep)
+        expect(wrong_runner.is_err()).to_be(true)
+
+        val mac_on_linux = acquire_slot_v1(ledger, "pr_linux_2", "worker-d", Generation(value: 1), RUNNER_MACOS_15, MacClass.Macos, ep)
+        expect(mac_on_linux.is_err()).to_be(true)
+
+        val stale = release_slot_v1(ledger, "pr_linux_1", "worker-a", Generation(value: 2))
+        expect(stale.is_err()).to_be(true)
+
+        val wrong_owner = release_slot_v1(ledger, "pr_linux_1", "worker-x", Generation(value: 3))
+        expect(wrong_owner.is_err()).to_be(true)
+
+        ledger = release_slot_v1(ledger, "pr_linux_1", "worker-a", Generation(value: 3)).unwrap()
+        val rec = reconcile_slot_ledger_v1(ledger)
+        expect(rec.active_total.value).to_equal(0)
+        expect(rec.free_total.value).to_equal(20)
+
+    it "round-trips canonical SDN and rejects corrupt or duplicate entries":
+        var ledger = new_default_slot_ledger_v1()
+        ledger = acquire_slot_v1(ledger, "pr_linux_1", "owner-1", Generation(value: 7), RUNNER_UBUNTU_X64, MacClass.Standard, EpochSec(value: 1700000010)).unwrap()
+        val sdn = encode_slot_ledger_sdn_v1(ledger)
+        expect(sdn).to_contain("schema: simple.ci.slot_ledger.v1")
+        expect(sdn).to_contain("pr_linux_1:")
+
+        val decoded = decode_slot_ledger_sdn_v1(sdn).unwrap()
+        val rec = reconcile_slot_ledger_v1(decoded)
+        expect(rec.active_total.value).to_equal(1)
+        expect(rec.violations.len()).to_equal(0)
+
+        val dup_sdn = sdn +
+            "    pr_linux_1:\n" +
+            "        owner: owner-2\n" +
+            "        generation: 8\n" +
+            "        runner: ubuntu-24.04\n" +
+            "        macos: 0\n" +
+            "        acquired_epoch: 1700000020\n"
+        expect(decode_slot_ledger_sdn_v1(dup_sdn).is_err()).to_be(true)
+
+        val bad_gen_sdn = sdn.replace("generation: 7", "generation: abc")
+        expect(decode_slot_ledger_sdn_v1(bad_gen_sdn).is_err()).to_be(true)
+
+        val truncated_sdn = "schema: simple.ci.slot_ledger.v1\n"
+        expect(decode_slot_ledger_sdn_v1(truncated_sdn).is_err()).to_be(true)
+
+    it "validates config/ci/simple_ci_policy.sdn when present":
+        val path = "config/ci/simple_ci_policy.sdn"
+        if file_exists(path):
+            val raw = file_read(path)
+            val summary = validate_simple_ci_policy_sdn_v1(raw).unwrap()
+            expect(summary.total_slots.value).to_equal(20)
+            expect(summary.fixed_mac_slots.value).to_equal(4)
+            expect(summary.max_macos_jobs.value).to_equal(5)
+            expect(summary.budget_total_sec.value).to_equal(600)
+            expect(summary.required_checks).to_contain(REQUIRED_CHECK_IDIOM_GATE_V1)
+            expect(summary.required_checks).to_contain(REQUIRED_CHECK_SPIPE_ADMISSION_V1)
+
+            val tampered = raw.replace("SPipe Self Review Admission", "Renamed Check")
+            expect(validate_simple_ci_policy_sdn_v1(tampered).is_err()).to_be(true)
+
+            val bad_flag = raw.replace("macos: 1", "macos: 2")
+            expect(validate_simple_ci_policy_sdn_v1(bad_flag).is_err()).to_be(true)
+
+            val moved_runner = raw.replace("slot pr_windows_1:\n    pool: pr_required\n    os: windows\n    runner: windows-2025", "slot pr_windows_1:\n    pool: pr_required\n    os: windows\n    runner: ubuntu-24.04")
+            expect(validate_simple_ci_policy_sdn_v1(moved_runner).is_err()).to_be(true)
+
+describe "CheckPlanV1":
+    it "computes 600s fast PR budget and shared UTC cutoff":
+        val budget = default_fast_pr_budget_v1(EpochSec(value: 1700000000)).unwrap()
+        expect(budget.total_sec.value).to_equal(600)
+        expect(budget.plan_sec.value).to_equal(45)
+        expect(budget.lint_sec.value).to_equal(75)
+        expect(budget.graph_longest_path_sec.value).to_equal(420)
+        expect(budget.finalize_sec.value).to_equal(60)
+        expect(budget.deadline_epoch.value).to_equal(1700000600)
+        expect(budget.now_utc).to_equal("2023-11-14T22:13:20Z")
+        expect(budget.deadline_utc).to_equal("2023-11-14T22:23:20Z")
+
+    it "routes portable to Linux only, excludes doc-only from native jobs, and routes Win/Mac/SOSIX":
+        val pt = sample_pipeline()
+        val pd = sha256_text("policy-v1")
+        val ep = EpochSec(value: 1700000000)
+
+        val portable = plan_pr_checks_v1(
+            pt.0, pt.1, sample_commit_a(), sample_commit_b(),
+            ["src/lib/common/foo.spl"], pd, ["perf-shadow"], ep
+        ).unwrap()
+        expect(has_planned_job(portable, "linux-lint")).to_be(true)
+        expect(has_planned_job(portable, "linux-common")).to_be(true)
+        expect(has_planned_job(portable, "windows-msvc-native")).to_be(false)
+        expect(has_planned_job(portable, "macos-arm64-native")).to_be(false)
+        expect(portable.required_checks).to_contain(REQUIRED_CHECK_IDIOM_GATE_V1)
+        expect(portable.required_checks).to_contain(REQUIRED_CHECK_SPIPE_ADMISSION_V1)
+        expect(portable.advisory_checks).to_contain("perf-shadow")
+        expect(portable.pipeline_digest.byte_len()).to_equal(64)
+
+        val doc_only = plan_pr_checks_v1(
+            pt.0, pt.1, sample_commit_a(), sample_commit_b(),
+            ["doc/windows/msvc_notes.md", "doc/macos/sosix_foreign_launch.rst"], pd, [], ep
+        ).unwrap()
+        expect(has_planned_job(doc_only, "linux-lint")).to_be(true)
+        expect(has_planned_job(doc_only, "linux-common")).to_be(false)
+        expect(has_planned_job(doc_only, "windows-msvc-native")).to_be(false)
+        expect(has_planned_job(doc_only, "macos-arm64-native")).to_be(false)
+        expect(has_planned_job(doc_only, "sosix-foreign-windows")).to_be(false)
+        expect(has_planned_job(doc_only, "sosix-foreign-macos")).to_be(false)
+
+        val native = plan_pr_checks_v1(
+            pt.0, pt.1, sample_commit_a(), sample_commit_b(),
+            ["src/os/windows/iocp.spl", "src/os/macos/metal.mm", "src/sosix/foreign_launch.spl"], pd, [], ep
+        ).unwrap()
+        expect(has_planned_job(native, "windows-msvc-native")).to_be(true)
+        expect(has_planned_job(native, "macos-arm64-native")).to_be(true)
+        expect(has_planned_job(native, "sosix-foreign-windows")).to_be(true)
+        expect(has_planned_job(native, "sosix-foreign-macos")).to_be(true)
+
+    it "computes order-independent and input-sensitive dedup keys via sha256":
+        val k1 = job_dedup_key_v1("head1", "base1", "plan1", ["b.spl", "a.spl"], HOST_LINUX_X64, "common")
+        val k2 = job_dedup_key_v1("head1", "base1", "plan1", ["a.spl", "b.spl", "a.spl"], HOST_LINUX_X64, "common")
+        val k_head = job_dedup_key_v1("head2", "base1", "plan1", ["a.spl", "b.spl"], HOST_LINUX_X64, "common")
+        val k_host = job_dedup_key_v1("head1", "base1", "plan1", ["a.spl", "b.spl"], HOST_WINDOWS_MSVC, "common")
+        val k_var = job_dedup_key_v1("head1", "base1", "plan1", ["a.spl", "b.spl"], HOST_LINUX_X64, "lint")
+        expect(k1.byte_len()).to_equal(64)
+        expect(k1).to_equal(k2)
+        expect(k1 == k_head).to_be(false)
+        expect(k1 == k_host).to_be(false)
+        expect(k1 == k_var).to_be(false)
+
+    it "selects newest SemVer tag numerically, excludes non-release prefixes, and detects superseded":
+        val t_rc2 = parse_semver_tag_v1("v1.0.0-rc.2", sample_commit_a()).unwrap()
+        val t_rc10 = parse_semver_tag_v1("v1.0.0-rc.10", sample_commit_a()).unwrap()
+        val t_final = parse_semver_tag_v1("v1.0.0", sample_commit_b()).unwrap()
+        expect(compare_semver_tag_v1(t_rc10, t_rc2).value).to_be_greater_than(0)
+        expect(compare_semver_tag_v1(t_final, t_rc10).value).to_be_greater_than(0)
+
+        expect(parse_semver_tag_v1("rc-1.0.0-rc.92", sample_commit_a()).is_err()).to_be(true)
+        expect(parse_semver_tag_v1("tools-1.0.0", sample_commit_a()).is_err()).to_be(true)
+        expect(parse_semver_tag_v1("sdk-1.0.0", sample_commit_a()).is_err()).to_be(true)
+        expect(parse_semver_tag_v1("compiler-1.0.0", sample_commit_a()).is_err()).to_be(true)
+
+        val pairs = [
+            ("v1.2.0", sample_commit_a()),
+            ("v1.10.0-rc.1", sample_commit_a()),
+            ("v1.10.0", sample_commit_b()),
+            ("rc-9.9.9", sample_commit_a()),
+            ("tools-9.9.9", sample_commit_a()),
+            ("sdk-9.9.9", sample_commit_a()),
+            ("compiler-9.9.9", sample_commit_a())
+        ]
+        val cur = select_release_tag_from_pairs_v1("release/1.0.0", pairs, "v1.10.0").unwrap()
+        expect(cur.selected.tag).to_equal("v1.10.0")
+        expect(cur.eligible_count.value).to_equal(3)
+        val cur_is_current = match cur.status:
+            case TagCurrentStatus.Current: true
+            case TagCurrentStatus.Superseded: false
+        expect(cur_is_current).to_be(true)
+
+        val sup = select_release_tag_from_pairs_v1("release/1.0.0", pairs, "v1.2.0").unwrap()
+        val sup_is_superseded = match sup.status:
+            case TagCurrentStatus.Current: false
+            case TagCurrentStatus.Superseded: true
+        expect(sup_is_superseded).to_be(true)
+
+        expect(select_release_tag_from_pairs_v1("main", pairs, "").is_err()).to_be(true)
+        expect(select_release_tag_from_pairs_v1("release/1.0.0", [("v1.0.0", "not-a-sha")], "").is_err()).to_be(true)
+
+describe "ExecutionReceiptV1 & KMS verifier":
+    it "accepts valid Submit/Lookup requests including genuine FAIL verdicts":
+        val pass_rec = wrap_execution_receipt_v1(
+            sample_run_receipt(VERDICT_PASS), "grant-1", "pr_linux_1", Generation(value: 5),
+            "ci-pr", sample_commit_a(), "", "", SIGNING_STATE_ADVISORY_1A
+        ).unwrap()
+        val req = KmsSignRequestV1(
+            op: SigningOp.Submit, protocol_version: KMS_PROTOCOL_V1, request_id: "req-1",
+            command: SCI_SIGN_COMMAND_V1, command_args: [], project: "ormastes/simple",
+            grant_id: "grant-1", generation: Generation(value: 5), generation_state: GenerationState.Active,
+            expected_digest: "sha256:" + pass_rec.unsigned_digest, receipt: pass_rec,
+            required_proof_status: ProofStatus.Present, proof_ref: "proof://run-42"
+        )
+        val resp = verify_kms_sign_request_v1(req, Generation(value: 5)).unwrap()
+        expect(resp.result_digest).to_equal("sha256:" + pass_rec.unsigned_digest)
+        expect(resp.audit_ref).to_start_with("audit:")
+
+        val fail_rec = wrap_execution_receipt_v1(
+            sample_run_receipt(VERDICT_FAIL), "grant-1", "pr_linux_1", Generation(value: 5),
+            "ci-pr", sample_commit_a(), "", "", SIGNING_STATE_ADVISORY_1A
+        ).unwrap()
+        val fail_req = KmsSignRequestV1(
+            op: SigningOp.Lookup, protocol_version: KMS_PROTOCOL_V1, request_id: "req-2",
+            command: SCI_SIGN_COMMAND_V1, command_args: [], project: "ormastes/simple",
+            grant_id: "grant-1", generation: Generation(value: 5), generation_state: GenerationState.Active,
+            expected_digest: fail_rec.unsigned_digest, receipt: fail_rec,
+            required_proof_status: ProofStatus.Present, proof_ref: "proof://run-42"
+        )
+        expect(verify_kms_sign_request_v1(fail_req, Generation(value: 5)).is_ok()).to_be(true)
+
+    it "fails closed on empty/mismatched digest, revoked/stale gen, bad cmd, extra args, or missing proof":
+        val rec = wrap_execution_receipt_v1(
+            sample_run_receipt(VERDICT_PASS), "grant-1", "pr_linux_1", Generation(value: 5),
+            "ci-pr", sample_commit_a(), "", "", SIGNING_STATE_ADVISORY_1A
+        ).unwrap()
+        val base_exp = "sha256:" + rec.unsigned_digest
+
+        val r_empty_digest = KmsSignRequestV1(
+            op: SigningOp.Submit, protocol_version: KMS_PROTOCOL_V1, request_id: "r1",
+            command: SCI_SIGN_COMMAND_V1, command_args: [], project: "ormastes/simple",
+            grant_id: "grant-1", generation: Generation(value: 5), generation_state: GenerationState.Active,
+            expected_digest: "", receipt: rec,
+            required_proof_status: ProofStatus.Present, proof_ref: "proof://1"
+        )
+        expect(verify_kms_sign_request_v1(r_empty_digest, Generation(value: 5)).is_err()).to_be(true)
+
+        val r_mismatch = KmsSignRequestV1(
+            op: SigningOp.Submit, protocol_version: KMS_PROTOCOL_V1, request_id: "r2",
+            command: SCI_SIGN_COMMAND_V1, command_args: [], project: "ormastes/simple",
+            grant_id: "grant-1", generation: Generation(value: 5), generation_state: GenerationState.Active,
+            expected_digest: sha256_text("other"), receipt: rec,
+            required_proof_status: ProofStatus.Present, proof_ref: "proof://1"
+        )
+        expect(verify_kms_sign_request_v1(r_mismatch, Generation(value: 5)).is_err()).to_be(true)
+
+        val r_revoked = KmsSignRequestV1(
+            op: SigningOp.Submit, protocol_version: KMS_PROTOCOL_V1, request_id: "r3",
+            command: SCI_SIGN_COMMAND_V1, command_args: [], project: "ormastes/simple",
+            grant_id: "grant-1", generation: Generation(value: 5), generation_state: GenerationState.Revoked,
+            expected_digest: base_exp, receipt: rec,
+            required_proof_status: ProofStatus.Present, proof_ref: "proof://1"
+        )
+        expect(verify_kms_sign_request_v1(r_revoked, Generation(value: 5)).is_err()).to_be(true)
+
+        val r_stale = KmsSignRequestV1(
+            op: SigningOp.Submit, protocol_version: KMS_PROTOCOL_V1, request_id: "r4",
+            command: SCI_SIGN_COMMAND_V1, command_args: [], project: "ormastes/simple",
+            grant_id: "grant-1", generation: Generation(value: 4), generation_state: GenerationState.Active,
+            expected_digest: base_exp, receipt: rec,
+            required_proof_status: ProofStatus.Present, proof_ref: "proof://1"
+        )
+        expect(verify_kms_sign_request_v1(r_stale, Generation(value: 5)).is_err()).to_be(true)
+
+        val r_bad_cmd = KmsSignRequestV1(
+            op: SigningOp.Submit, protocol_version: KMS_PROTOCOL_V1, request_id: "r5",
+            command: "/bin/sh", command_args: [], project: "ormastes/simple",
+            grant_id: "grant-1", generation: Generation(value: 5), generation_state: GenerationState.Active,
+            expected_digest: base_exp, receipt: rec,
+            required_proof_status: ProofStatus.Present, proof_ref: "proof://1"
+        )
+        expect(verify_kms_sign_request_v1(r_bad_cmd, Generation(value: 5)).is_err()).to_be(true)
+
+        val r_extra_args = KmsSignRequestV1(
+            op: SigningOp.Submit, protocol_version: KMS_PROTOCOL_V1, request_id: "r6",
+            command: SCI_SIGN_COMMAND_V1, command_args: ["--force"], project: "ormastes/simple",
+            grant_id: "grant-1", generation: Generation(value: 5), generation_state: GenerationState.Active,
+            expected_digest: base_exp, receipt: rec,
+            required_proof_status: ProofStatus.Present, proof_ref: "proof://1"
+        )
+        expect(verify_kms_sign_request_v1(r_extra_args, Generation(value: 5)).is_err()).to_be(true)
+
+        val r_missing_proof = KmsSignRequestV1(
+            op: SigningOp.Submit, protocol_version: KMS_PROTOCOL_V1, request_id: "r7",
+            command: SCI_SIGN_COMMAND_V1, command_args: [], project: "ormastes/simple",
+            grant_id: "grant-1", generation: Generation(value: 5), generation_state: GenerationState.Active,
+            expected_digest: base_exp, receipt: rec,
+            required_proof_status: ProofStatus.Missing, proof_ref: ""
+        )
+        expect(verify_kms_sign_request_v1(r_missing_proof, Generation(value: 5)).is_err()).to_be(true)
+
+        val r_bad_proto = KmsSignRequestV1(
+            op: SigningOp.Submit, protocol_version: "bogus.v0", request_id: "r8",
+            command: SCI_SIGN_COMMAND_V1, command_args: [], project: "ormastes/simple",
+            grant_id: "grant-1", generation: Generation(value: 5), generation_state: GenerationState.Active,
+            expected_digest: base_exp, receipt: rec,
+            required_proof_status: ProofStatus.Present, proof_ref: "proof://1"
+        )
+        expect(verify_kms_sign_request_v1(r_bad_proto, Generation(value: 5)).is_err()).to_be(true)
+
+        expect(validate_signing_state_v1("central").is_err()).to_be(true)
+        expect(validate_signing_state_v1("signed").is_err()).to_be(true)
+
+        val roundtrip = decode_execution_receipt_sdn_v1(encode_execution_receipt_sdn_v1(rec)).unwrap()
+        expect(roundtrip.unsigned_digest).to_equal(rec.unsigned_digest)
+        expect(roundtrip.run_receipt.jobs.len()).to_equal(1)
+
+        val req_sub = KmsSignRequestV1(
+            op: SigningOp.Submit, protocol_version: KMS_PROTOCOL_V1, request_id: "req-idem",
+            command: SCI_SIGN_COMMAND_V1, command_args: [], project: "ormastes/simple",
+            grant_id: "grant-1", generation: Generation(value: 5), generation_state: GenerationState.Active,
+            expected_digest: base_exp, receipt: roundtrip,
+            required_proof_status: ProofStatus.Present, proof_ref: "proof://1"
+        )
+        val req_lkp = KmsSignRequestV1(
+            op: SigningOp.Lookup, protocol_version: KMS_PROTOCOL_V1, request_id: "req-idem",
+            command: SCI_SIGN_COMMAND_V1, command_args: [], project: "ormastes/simple",
+            grant_id: "grant-1", generation: Generation(value: 5), generation_state: GenerationState.Active,
+            expected_digest: base_exp, receipt: roundtrip,
+            required_proof_status: ProofStatus.Present, proof_ref: "proof://1"
+        )
+        expect(verify_kms_sign_request_v1(req_sub, Generation(value: 5)).unwrap().request_digest).to_equal(
+            verify_kms_sign_request_v1(req_lkp, Generation(value: 5)).unwrap().request_digest
+        )
+
+describe "SimplyTagEventV1":
+    it "matches ormastes/simply#51 client_payload.payload envelope and literal result_digest key":
+        val raw_hex = sha256_text("release-result")
+        val prefixed = "sha256:" + raw_hex
+        val ev_pref = build_simply_tag_event_v1(
+            "ormastes/simple", RepositoryId(value: 1175797696),
+            "release/1.0.0", "v1.0.0", sample_commit_a(), prefixed,
+            ["12345", "manual"], ["linux-x86_64", "windows-x86_64"], ["release"],
+            "unsigned", ["https://github.com/ormastes/simple/releases/tag/v1.0.0"],
+            "{\"passed\":1}", "{\"total_sec\":12}", "2027-01-01T00:00:00Z"
+        ).unwrap()
+        val ev_raw = build_simply_tag_event_v1(
+            "ormastes/simple", RepositoryId(value: 1175797696),
+            "release/1.0.0", "v1.0.0", sample_commit_a(), raw_hex,
+            ["12345", "manual"], ["linux-x86_64", "windows-x86_64"], ["release"],
+            "unsigned", [], "{\"passed\":1}", "{\"total_sec\":12}", "2027-01-01T00:00:00Z"
+        ).unwrap()
+        expect(ev_pref.idempotency_key).to_equal(sha256_text("ormastes/simple|release/1.0.0|v1.0.0|" + sample_commit_a() + "|" + prefixed))
+        expect(ev_pref.idempotency_key == ev_raw.idempotency_key).to_be(false)
+
+        val json = encode_simply_tag_event_json_v1(ev_pref)
+        expect(json).to_start_with("{\"event_type\":\"simple-ci-release-tag\",\"client_payload\":{\"payload\":{")
+        expect(json).to_end_with("}}")
+        expect(json).to_contain("\"result_digest\":\"" + prefixed + "\"")
+        expect(json).to_contain("\"run_ids\":[12345,\"manual\"]")
+
+    it "rejects non-https URLs, forbidden chars, and excluded/non-SemVer tags":
+        val digest = sha256_text("d")
+        expect(validate_https_url_v1("http://example.com/a").is_err()).to_be(true)
+        expect(validate_https_url_v1("https://example.com:99999/a").is_err()).to_be(true)
+        expect(validate_https_url_v1("https://example.com/a|b").is_err()).to_be(true)
+        expect(validate_https_url_v1("https://example.com/a\\b").is_err()).to_be(true)
+        expect(validate_https_url_v1("https://example.com/a\nb").is_err()).to_be(true)
+        expect(validate_safe_str_v1("field", "bad|pipe").is_err()).to_be(true)
+        expect(validate_safe_str_v1("field", "bad\\slash").is_err()).to_be(true)
+
+        val injected = build_simply_tag_event_v1(
+            "ormastes/simple", RepositoryId(value: 1175797696),
+            "release/1.0.0", "v1.0.0", sample_commit_a(), digest,
+            ["1"], ["linux-x86_64"], ["release"], "unsigned", [],
+            "{},\"signing_state\":\"signed\",\"x\":{}", "{\"total_sec\":0}", "2027-01-01T00:00:00Z"
+        )
+        expect(injected.is_err()).to_be(true)
+
+        for bad_tag in ["rc-1.0.0-rc.92", "tools-1.0.0", "sdk-1.0.0", "compiler-1.0.0", "1.0.0", "v1.0"]:
+            val r = build_simply_tag_event_v1(
+                "ormastes/simple", RepositoryId(value: 1175797696),
+                "release/1.0.0", bad_tag, sample_commit_a(), digest,
+                ["1"], ["linux-x86_64"], ["release"], "unsigned", [],
+                "{\"passed\":1}", "{\"total_sec\":0}", "2027-01-01T00:00:00Z"
+            )
+            expect(r.is_err()).to_be(true)
+
+describe "CLI server dispatcher":
+    it "returns 0/1/2 exit codes cleanly across subcommands":
+        expect(dispatch_ci_server_v1(["help"]).exit_code.value).to_equal(EXIT_OK_V1)
+        expect(dispatch_ci_server_v1(["no-such-cmd"]).exit_code.value).to_equal(EXIT_USAGE_V1)
+
+        val sel_ok = dispatch_ci_server_v1([
+            "select-tag", "--release-line", "release/1.0.0",
+            "--candidates", "v1.0.0-rc.2@" + sample_commit_a() + ",v1.0.0@" + sample_commit_b(),
+            "--check-current", "v1.0.0"
+        ])
+        expect(sel_ok.exit_code.value).to_equal(EXIT_OK_V1)
+        expect(sel_ok.stdout).to_contain("status: current")
+
+        val sel_sup = dispatch_ci_server_v1([
+            "select-tag", "--release-line", "release/1.0.0",
+            "--candidates", "v1.0.0-rc.2@" + sample_commit_a() + ",v1.0.0@" + sample_commit_b(),
+            "--check-current", "v1.0.0-rc.2"
+        ])
+        expect(sel_sup.exit_code.value).to_equal(EXIT_REJECTED_V1)
+        expect(sel_sup.stdout).to_contain("status: superseded")
+
+        val ev_bad = dispatch_ci_server_v1([
+            "emit-simply-event", "--release-line", "release/1.0.0",
+            "--tag", "rc-1.0.0-rc.92", "--commit", sample_commit_a(),
+            "--result-digest", sha256_text("x")
+        ])
+        expect(ev_bad.exit_code.value).to_equal(EXIT_REJECTED_V1)
+
+        val sel_missing_sha = dispatch_ci_server_v1([
+            "select-tag", "--release-line", "release/1.0.0",
+            "--candidates", "v1.0.0"
+        ])
+        expect(sel_missing_sha.exit_code.value).to_equal(EXIT_USAGE_V1)
