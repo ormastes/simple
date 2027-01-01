@@ -3166,13 +3166,35 @@ impl Lowerer {
         // it (an ordinary call: MIR refuses a non-callable element, and the
         // fn-value argument check applies). It used to be a runtime method
         // dispatch on `Tuple.f`, which exists on neither engine.
-        let labeled_field = match self.module.types.get(receiver_hir.ty) {
-            Some(HirType::LabeledTuple(fields)) => fields
-                .iter()
-                .enumerate()
-                .find(|(_, (label, _))| label == method)
-                .map(|(i, (_, ty))| (i, *ty)),
-            _ => None,
+        let is_builtin_tuple_method = matches!(
+            method,
+            "len"
+                | "length"
+                | "is_empty"
+                | "get"
+                | "first"
+                | "last"
+                | "to_array"
+                | "has"
+                | "contains"
+                | "index_of"
+                | "rev"
+                | "reverse"
+                | "map"
+                | "zip"
+                | "enumerate"
+        );
+        let labeled_field = if is_builtin_tuple_method {
+            None
+        } else {
+            match self.module.types.get(receiver_hir.ty) {
+                Some(HirType::LabeledTuple(fields)) => fields
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (label, _))| label == method)
+                    .map(|(i, (_, ty))| (i, *ty)),
+                _ => None,
+            }
         };
         if let Some((index, field_ty)) = labeled_field {
             let ret_ty = match self.module.types.get(field_ty) {

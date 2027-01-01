@@ -1569,12 +1569,12 @@ fn evaluate_method_call_inner(
         // callable field of an object -- once no builtin tuple method took
         // the name, the same order as HIR lowering.
         Value::LabeledTuple { labels, values } => {
+            if let Some(result) =
+                collections::handle_tuple_methods(values, method, args, env, functions, classes, enums, impl_methods)?
+            {
+                return Ok(result);
+            }
             if let Some(index) = labels.iter().position(|label| label == method) {
-                if let Some(result) =
-                    collections::handle_tuple_methods(values, method, args, env, functions, classes, enums, impl_methods)?
-                {
-                    return Ok(result);
-                }
                 if let Some(element) = values.get(index) {
                     if let Some(result) =
                         call_callable_field(element, args, env, functions, classes, enums, impl_methods)?
@@ -2373,7 +2373,7 @@ fn evaluate_method_call_inner(
             | Value::FrozenByteArray(_)
             | Value::FixedSizeArray { .. } => &["array", "Array"],
             Value::Dict(_) | Value::FrozenDict(_) => &["dict", "Dict"],
-            Value::Tuple(_) => &["tuple", "Tuple"],
+            Value::Tuple(_) | Value::LabeledTuple { .. } => &["tuple", "Tuple"],
             _ => &[],
         };
 
