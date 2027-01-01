@@ -1,0 +1,81 @@
+# The loop copy and the memory scopes: opened in a round, ended in the next one, opened by the caller.
+struct In:
+    a: i64
+struct P:
+    id: i64
+    w: i64
+    inner: In
+extern fn rt_transient_array_scope_begin() -> bool
+extern fn rt_transient_array_scope_end() -> bool
+fn weigh(p: P) -> i64:
+    p.w + p.id + p.inner.a
+fn build(id: i64) -> P:
+    P(id: id, w: id + 1, inner: In(a: id * 2))
+fn make(n: i64) -> [P]:
+    var out: [P] = []
+    for i in 0..n: out.push(build(i))
+    out
+fn continue_first(ps: [P]) -> i64:
+    var s = 0
+    for p in ps:
+        p.w = p.w + 10
+        if p.id == 1: continue
+        s = s + weigh(p) + weigh(p)
+    s
+fn both_open(ps: [P]) -> i64:
+    var s = 0
+    for a in ps:
+        a.w = a.w + 1
+        for b in ps:
+            b.w = b.w + 2
+            if b.id == 1: continue
+            if b.id > a.id: break
+            if a.id == 3 and b.id == 2: return s + weigh(a) + weigh(b)
+            s = s + weigh(a) * weigh(b)
+    s
+fn open_one():
+    val _ = rt_transient_array_scope_begin()
+fn open_two(): open_one()
+fn close_one():
+    val _ = rt_transient_array_scope_end()
+fn close_two(): close_one()
+fn scope_in_round(ps: [P]) -> i64:
+    var s = 0
+    for p in ps:
+        p.w = p.w + 1
+        open_two()
+        s = s + weigh(p)
+        close_two()
+    s
+fn scope_ends_in_next_round(ps: [P]) -> i64:
+    var s = 0
+    var n = 0
+    for p in ps:
+        n = n + 1
+        p.w = p.w + 1
+        s = s + weigh(p)
+        if n % 2 == 0: close_two()
+        if n % 2 == 1: open_two()
+    if n % 2 == 1: close_one()
+    s
+fn scope_of_caller(ps: [P]) -> i64:
+    open_one()
+    val s = both_open(ps) + continue_first(ps)
+    close_two()
+    s
+
+extern fn native_program_case() -> i64
+
+fn run(kind: i64, ps: [P]) -> i64:
+    if kind == 0: scope_in_round(ps)
+    elif kind == 1: scope_ends_in_next_round(ps)
+    else: scope_of_caller(ps)
+
+fn main() -> i64:
+    val ps = make(5)
+    val kind = native_program_case()
+    val first = run(kind, ps)
+    for round in 0..200:
+        if run(kind, ps) != first: print "round {round} differs"
+    print "{kind} {first} {run(kind, ps)}"
+    0
