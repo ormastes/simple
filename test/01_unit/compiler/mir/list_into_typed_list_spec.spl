@@ -46,7 +46,16 @@ val LT_UNKNOWN = [
     ("result of a trait method", "trait G:\n    fn mk() -> list\nfn f(g: G) -> [text]: g.mk()\n"),
     ("field", "fn f(g: A) -> i64:\n    val h = H(xs: g.mk())\n    h.xs.len()\n"),
     ("binding", "fn f(g: A) -> i64:\n    val r: [text] = g.mk()\n    r.len()\n"),
-    ("assignment", "fn f(g: A) -> i64:\n    var r: [text] = [\"a\"]\n    r = g.mk()\n    r.len()\n")
+    ("assignment", "fn f(g: A) -> i64:\n    var r: [text] = [\"a\"]\n    r = g.mk()\n    cat(r)\n"),
+    ("branch-overwritten var list", "fn f(g: A, c: bool, words: [text]) -> i64:\n    var d: list = [1, 2]\n    if c:\n        d = [1, 2]\n    else:\n        d = words\n    cat(d)\n"),
+    ("branch-pushed empty var list", "fn f(g: A, c: bool) -> i64:\n    var d: list = []\n    if c:\n        d = g.mk()\n    else:\n        d.push(\"a\")\n    cat(d)\n"),
+    ("loop-mutated var list", "fn f(n: i64) -> i64:\n    var d: list = [\"a\", \"b\"]\n    var t = 0\n    for i in 0..n:\n        t = t + cat(d)\n        d.push(1)\n    t\n")
+]
+
+val LT_OPTIONAL_I64 = [
+    ("optional [i64] binding", "fn f(g: A) -> [i64]?:\n    val r: [i64]? = g.mk()\n    r\n"),
+    ("optional [i64] tail result", "fn f(g: A) -> [i64]?: g.mk()\n"),
+    ("optional [i64] return", "fn f(g: A) -> [i64]?:\n    return g.mk()\n")
 ]
 
 val LT_DIFFERS = [
@@ -60,25 +69,36 @@ val LT_DIFFERS = [
 val LT_ACCEPTED = [
     ("integers, which are checked at run time", "fn f(g: A) -> i64: sum(g.mk())\n"),
     ("a known kind", "fn f() -> i64:\n    val d: list = [1, 2]\n    var e: list = []\n    e.push(3)\n    e.push(4)\n    val b: [i64] = d\n    sum(b) + sum(e)\n"),
+    ("diverging branch assigning texts to var list", "fn f(c: bool, words: [text]) -> i64:\n    var d: list = [1, 2]\n    if c:\n        d = words\n        return 0\n    sum(d)\n"),
+    ("diverging branch pushing texts to empty var list", "fn f(c: bool) -> i64:\n    var d: list = []\n    if c:\n        d.push(\"a\")\n        return 0\n    sum(d)\n"),
     ("a list slot", "fn f(xs: list) -> list:\n    val l = L(xs: xs)\n    val n = any_of(l.xs)\n    xs\n"),
     ("a typed list into a list", "fn f(p: [f64]) -> i64:\n    var h: list = [1.5]\n    h = p\n    any_of(h) + any_of(p)\n"),
     ("chars for texts", "fn n(xs: [text]) -> i64: xs.len()\nfn f() -> i64:\n    val d: list = ['a', 'b']\n    n(d)\n"),
     ("a generic parameter", "fn first_of<T>(xs: [T]) -> i64: xs.len()\nfn f(xs: list) -> i64: first_of(xs)\n"),
+    ("a nested generic parameter", "fn nested_of<T>(xs: [[T]]) -> i64: xs.len()\nfn f(xs: list) -> i64: nested_of(xs)\n"),
     ("keys and maps", "fn n(xs: [text]) -> i64: xs.len()\nfn f(d: Dict<text, bool>, r: [text]) -> i64: n(d.keys()) + n(r.map(\\x: x + \"!\"))\n"),
     ("a variable whose type was inferred", "fn put(b: list, v: i64) -> list:\n    b[0] = v\n    b\nfn f() -> i64:\n    var s = []\n    s.push(0)\n    s = put(s, 1)\n    any_of(s)\n")
 ]
 
+val LT_WARN_TEXT = "W-LIST-TO-TYPED-LIST: a `list` is used as `[text]` and the kind of its elements is not checked; declare it `[text]` where it is made or received (this becomes an error)\n"
+val LT_WARN_I64 = "W-LIST-TO-TYPED-LIST: a `list` is used as `[i64]` and the kind of its elements is not checked; declare it `[i64]` where it is made or received (this becomes an error)\n"
+
 describe "a `list` for a typed list slot":
     for c in LT_UNKNOWN:
-        it "is a warning when nothing shows its kind: {c.0}":
+        it "is a single warning when nothing shows its kind: {c.0}":
             step("lower a `list` into a `[text]` slot")
             val got = lt_messages(c.1)
-            expect(got).to_start_with("W-LIST-TO-TYPED-LIST: a `list` is used as `[text]`")
-            expect(got).to_contain("declare it `[text]`")
+            expect(got).to_equal(LT_WARN_TEXT)
+    for c in LT_OPTIONAL_I64:
+        it "warns for an optional `[i64]?` slot without runtime check: {c.0}":
+            step("lower a `list` into an `[i64]?` slot")
+            val got = lt_messages(c.1)
+            expect(got).to_equal(LT_WARN_I64)
     for c in LT_DIFFERS:
-        it "is an error when it holds another kind: {c.0}":
+        it "is a single error when it holds another kind: {c.0}":
             step("lower a `list` with a known kind into a slot of another kind")
             val got = lt_messages(c.1)
+            expect(got.trim().split("\n").len()).to_equal(1)
             expect(got).to_start_with("E-LIST-TO-TYPED-LIST")
             expect(got).to_contain(c.2)
     for c in LT_ACCEPTED:

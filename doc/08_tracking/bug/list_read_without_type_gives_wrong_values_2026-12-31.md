@@ -27,8 +27,8 @@ anywhere in the body: `var r = v[0]`, then `r = t.get(0) ?? []`, then `r` gave t
 A function that returns a number, assigns only numbers and does nothing but read (`len`, an index, arithmetic, loops,
 conditions) makes no copy. Any call, literal of a list, or store in the function brings the copy back.
 
-A `val` is copied too when its place can change later: after `val v = self.rows[0]` or `val v = ys[0]` with `var ys`,
-a store `self.rows[0][0] = 50` changed `v` (50 instead of 3). It still shares the list when nothing changes it:
+A `val` is copied too when its place can change later: after `val v = self.rows[0]` or `val v = xs[0]`,
+a store `self.rows[0][0] = 50` or `xs[0][0] = 50` changed `v` (50 instead of 3). It still shares the list when nothing changes it:
 1,000,000 reads in a loop take 151 MB and 0.47 s, as before.
 Spec: `test/01_unit/compiler/mir/list_read_into_val_native_spec.spl`.
 
@@ -56,7 +56,7 @@ A variable that was declared `list` counts by its declaration, not by the kind r
 A list with elements of the right kind is read right there, and library code does that. So:
 
 - The code shows another kind (a literal or pushes in the same function): `E-LIST-TO-TYPED-LIST`, an error, also for `[i64]`.
-- Nothing shows the kind: `W-LIST-TO-TYPED-LIST` names the type to declare. Not for `[i64]`, where each element is checked at run time.
+- Nothing shows the kind: `W-LIST-TO-TYPED-LIST` names the type to declare. Not for plain `[i64]` (`[i64]?` still warns), where each element is checked at run time.
   `SIMPLE_MIR_VERIFY_LEVELS=W-LIST-TO-TYPED-LIST=error` makes it an error; it is to become one everywhere.
 
 Slots: argument, declared variable, field in a constructor, result, `return`, assignment to a declared variable,

@@ -36,7 +36,7 @@ use compiler.mir._MirLoweringExpr.mixed_array_literal_v1.*
 use compiler.hir.custom_primitive_symbol_v1.{custom_primitive_bound_or_key_v1}
 use compiler.mir._MirLoweringExpr.result_tuple_payload.*
 use compiler.hir.hir_exists_places_v1.*
-use compiler.hir.generated.hir_children.{HirNode, hir_children_of, hir_children_of_block}
+use compiler.hir.generated.hir_children.{HirNode, hir_children_of, hir_children_of_block, hir_children_of_if_arm, hir_children_of_match_arm}
 use compiler.mir.mir_data.*
 use compiler.mir.mir_instruction_support.{MirBinOp}
 use compiler.mir._MirLowering.module_lowering.{mir_layout_canonical_module_name}
@@ -1851,9 +1851,79 @@ impl MirLowering:
         """`var w = xs[0]` always, `val w = xs[0]` when the place can change later."""
         if self.any_word_is_fresh_v1(init.kind) or self.function_only_reads_lists_v1(): return false
         if self.symbol_is_reassignable(symbol_id): return true
-        val source = place_root_symbol_v1(init)
-        if source >= 0 and not self.symbol_is_reassignable(source) and not self.mut_param_syms.contains(source): return false
         not self.array_move_let_skips_copy(symbol_id, init)
+
+    fn has_active_typed_declared_list_v1() -> bool:
+        if self.inferred_array_elem_state.len() == 0:
+            return false
+        for slot in 0..self.local_symbol_values.len():
+            val id = self.local_symbol_values[slot].id
+            if self.inferred_array_elem_state.contains(id) and self.inferred_array_elem_state[id] >= 3:
+                return true
+        false
+
+    me invalidate_declared_lists_in_nodes_v1(roots: [HirNode]):
+        """A declared `list` changed inside a branch or loop cannot keep a single-init
+        element type across control flow."""
+        if not self.has_active_typed_declared_list_v1():
+            return
+        var mutated: Dict<i64, bool> = {}
+        var open: [HirNode] = roots
+        var at = 0
+        while at < open.len():
+            val node = open[at]
+            at = at + 1
+            match node:
+                case HirNode.Type_(_): continue
+                case HirNode.Stmt(stmt):
+                    match stmt.kind:
+                        case HirStmtKind.Assign(target, _, _):
+                            val sym = place_root_symbol_v1(target)
+                            if sym >= 0: mutated[sym] = true
+                        case _: ()
+                case HirNode.Expr(expr):
+                    match expr.kind:
+                        case HirExprKind.MethodCall(receiver, method, _, _):
+                            if method != "len" and method != "is_empty" and method != "get" and method != "first" and method != "last" and method != "contains" and method != "index_of" and method != "iter" and method != "enumerate":
+                                val sym = place_root_symbol_v1(receiver)
+                                if sym >= 0: mutated[sym] = true
+                        case _: ()
+                case _: ()
+            for child in hir_children_of(node):
+                open.push(child)
+        for slot in 0..self.local_symbol_values.len():
+            val local = self.local_symbol_values[slot]
+            val sym = self.local_symbol_ids[slot]
+            if mutated.contains(sym) and self.inferred_array_elem_state.contains(local.id) and self.inferred_array_elem_state[local.id] >= 3:
+                self.read_as_list_of_any_v1(local)
+
+    me invalidate_declared_lists_in_block_v1(block: HirBlock):
+        if not self.has_active_typed_declared_list_v1():
+            return
+        self.invalidate_declared_lists_in_nodes_v1(hir_children_of_block(block))
+
+    me invalidate_declared_lists_in_expr_v1(expr: HirExpr):
+        if not self.has_active_typed_declared_list_v1():
+            return
+        self.invalidate_declared_lists_in_nodes_v1([HirNode.Expr(expr)])
+
+    me invalidate_declared_lists_in_if_arms_v1(arms: [HirIfArm], else_: HirBlock?):
+        if not self.has_active_typed_declared_list_v1():
+            return
+        var roots: [HirNode] = []
+        for arm in arms:
+            for n in hir_children_of_if_arm(arm): roots.push(n)
+        if val eb = else_:
+            for n in hir_children_of_block(eb): roots.push(n)
+        self.invalidate_declared_lists_in_nodes_v1(roots)
+
+    me invalidate_declared_lists_in_match_arms_v1(arms: [HirMatchArm]):
+        if not self.has_active_typed_declared_list_v1():
+            return
+        var roots: [HirNode] = []
+        for arm in arms:
+            for n in hir_children_of_match_arm(arm): roots.push(n)
+        self.invalidate_declared_lists_in_nodes_v1(roots)
 
     fn any_word_is_fresh_v1(value: HirExprKind) -> bool:
         """No other place holds the list that `value` gives. Every other form counts

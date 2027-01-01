@@ -206,10 +206,11 @@ impl MirLowering:
 
     me note_declared_list_literal_v1(local: LocalId, init: HirExpr, declared: HirType):
         """`var d: list = [1, 2]` has the type its elements show until a store of
-        another kind (state 3 of `inferred_array_elem_state`, 4 when it starts empty)."""
+        another kind or a branch/loop mutation (state 3 of `inferred_array_elem_state`,
+        4 when it starts empty)."""
         if self.hir_is_untyped_list_v1(declared):
             match init.kind:
-                case HirExprKind.ArrayLit(elements, _): 
+                case HirExprKind.ArrayLit(elements, _):
                     self.inferred_array_elem_state[local.id] = if elements.len() == 0: 4 else: 3
                     if val shown = self.local_mir_type_of(local):
                         match shown.kind:
@@ -217,15 +218,26 @@ impl MirLowering:
                                 # `[u64]` promises raw words to every store and read; these are tagged.
                                 if element.kind == MirTypeKind.U64: self.read_as_list_of_any_v1(local)
                             case _: ()
-                case _: ()
+                case _:
+                    if not self.local_is_untyped_list_v1(local.id):
+                        self.inferred_array_elem_state[local.id] = 3
+
+    fn symbol_is_declared_list_v1(symbol_id: i64) -> bool:
+        if symbol_id < 0: return false
+        if val declared = self.symbols.get_symbol_type_raw(symbol_id):
+            return self.hir_is_untyped_list_v1(declared)
+        false
 
     fn declared_list_target_v1(target: HirExpr) -> LocalId?:
-        """The local of a variable that was declared `list` with a literal."""
+        """The local of a variable that was declared `list`."""
         var symbol_id = -1
         match target.kind:
             case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _): symbol_id = symbol.id
             case _: ()
+        if symbol_id < 0: return None
         if val local = self.find_local(symbol_id):
+            if self.symbol_is_declared_list_v1(symbol_id):
+                return Some(local)
             if self.inferred_array_elem_state.contains(local.id):
                 val state = self.inferred_array_elem_state[local.id]
                 if state >= 3 or (state == 2 and self.local_is_untyped_list_v1(local.id)):
@@ -658,20 +670,14 @@ impl MirLowering:
         self.builder = b_go
 
     fn local_list_may_hold_other_kinds_v1(list: LocalId) -> bool:
-        """A `list`. A variable that was declared `list` counts by its declaration: the
-        kind recorded for it is the one stored last in the text of the program, which
-        may be in a branch that did not run."""
+        """A `list` or any array whose elements are not known to be unpacked `i64` words."""
         for slot in 0..self.local_symbol_values.len():
             if self.local_symbol_values[slot].id == list.id:
-                if val declared = self.symbols.get_symbol_type_raw(self.local_symbol_ids[slot]):
-                    if self.hir_is_untyped_list_v1(declared): return true
+                if self.symbol_is_declared_list_v1(self.local_symbol_ids[slot]): return true
         if val known = self.find_local_hir_type(list.id):
             match known.kind:
                 case HirTypeKind.Array(element, _):
-                    return match element.kind:
-                        case HirTypeKind.Any | HirTypeKind.Str | HirTypeKind.Float(_) | HirTypeKind.Bool: true
-                        case HirTypeKind.Int(width, signed): width == 8 and not signed
-                        case _: false
+                    return element.kind != HirTypeKind.Int(64, true)
                 case _: ()
         false
 
