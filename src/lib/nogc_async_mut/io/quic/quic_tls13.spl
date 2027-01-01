@@ -120,6 +120,8 @@ class QuicTls13Step:
     handshake_complete: bool
     peer_idle_timeout_ms: i64
     error: text
+    # The TLS alert that goes with an error: 40 is handshake_failure.
+    alert: i64 = 40
 
 class QuicTls13Machine:
     cfg: QuicTls13Config
@@ -525,10 +527,15 @@ fn _qtls_server_on_ch(machine: QuicTls13Machine, body: [u8], raw: [u8]) -> (Quic
     if sv.is_none() or sv.body.len() < 3 or not _qtls_contains_u16(sv.body, 1, sv.body.len(), QTLS_VER_13):
         return _qtls_fail(m, "client does not offer TLS 1.3")
     val sa = _qtls_find_ext(exts, QTLS_EXT_SIG_ALGS)
+    if sa.is_none():
+        # RFC 8446 4.2.3: the server has only certificates to show who it is.
+        val (failed, step) = _qtls_fail(m, "ClientHello missing signature_algorithms")
+        step.alert = 109
+        return (failed, step)
     var chosen: i64 = 0
-    while sa.is_some() and chosen < m.server_keys.len() and not _qtls_contains_u16(sa.body, 2, sa.body.len(), m.server_keys[chosen].scheme):
+    while chosen < m.server_keys.len() and not _qtls_contains_u16(sa.body, 2, sa.body.len(), m.server_keys[chosen].scheme):
         chosen = chosen + 1
-    if sa.is_none() or chosen == m.server_keys.len():
+    if chosen == m.server_keys.len():
         return _qtls_fail(m, "client does not offer the signature algorithm of any certificate")
     val alpn = _qtls_find_ext(exts, QTLS_EXT_ALPN)
     if alpn.is_none() or not _qtls_alpn_contains(alpn.body, m.cfg.alpn):

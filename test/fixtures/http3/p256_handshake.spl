@@ -4,14 +4,14 @@
 
 use std.common.string_core.{text_to_bytes}
 use std.io.quic.quic_cert_verify.{QuicUnixTime, quic_build_ed25519_cert_fixture, quic_ecdsa_signature_from_der, quic_server_key, quic_server_sign, quic_signature_holds}
-use std.io.quic.quic_crypto.{QuicEncryptionLevel}
+use std.io.quic.quic_crypto.{QuicCryptoState, QuicEncryptionLevel}
 use std.io.quic.quic_tls13.{
     QuicTlsIdentity, QuicTls13Config, QuicTls13Machine, QuicTls13Step,
     quic_tls13_client_start, quic_tls13_server_new, quic_tls13_on_handshake_msg
 }
 use std.io.quic.quic_udp_transport.{QuicUdpTransport}
 use std.io.quic.h3_stream.{H3_FRAME_HEADERS, h3_encode_frame, QpackCodec}
-use nogc_async_mut.quic.quic_connection.{quic_config_server_tls}
+use nogc_async_mut.quic.quic_connection.{_qfac_frames_in, _qfac_payload, _qfac_session, quic_config_server_tls}
 use nogc_async_mut.quic.h3_server.{H3Server, H3ServerState, h3_server_new, h3_server_process, h3_server_respond, h3_server_close}
 use test.fixtures.http3.p256_identity.{P256_LEAF, P256_ROOT, P256_NUMBER, P256_POINT, of_hex, p256_pkcs8, p256_sec1}
 
@@ -66,6 +66,38 @@ fn choice(name: text, identities: [QuicTlsIdentity], first: i64, second: i64):
     val of = if sent == of_hex(P256_LEAF): "the P-256 certificate" elif sent == ED25519[0]: "the Ed25519 certificate" else: "another certificate"
     val verify = flight.outbound[3].raw_msg
     print "{name}: {of}, algorithm {verify[4].to_i64() * 256 + verify[5].to_i64()}"
+
+# What the server sends back, without packets, when the ClientHello offers these
+# algorithms (-1: in an extension that no one knows): a CONNECTION_CLOSE frame.
+fn farewell(name: text, scheme: i64):
+    val (_, start) = quic_tls13_client_start(config([], [ED25519[1]]))
+    var hello = offering(start.outbound[0].raw_msg, 0x0804, if scheme < 0: 0x0403 else: scheme)
+    if scheme < 0:
+        for i in 0..hello.len() - 9:
+            if hello.slice(i, i + 8) == [0u8, 13u8, 0u8, 6u8, 0u8, 4u8, 8u8, 4u8]:
+                hello[i] = 0x1au8
+                hello[i + 1] = 0x1au8
+    val cfg = config([of_p256(), of_ed25519()], [])
+    var session = _qfac_session(cfg, CID, QuicCryptoState.create(), quic_tls13_server_new(cfg).unwrap())
+    session.peer_validated = true
+    session.crypto.initial_largest_pn = 0
+    _qfac_frames_in(session, session.initial, [6u8, 0u8, (64 + hello.len() / 256).to_u8(), (hello.len() % 256).to_u8()] + hello)
+    print "{name}: {_qfac_payload(session, session.initial).0.map(\b: "{b.to_i64()}").join(" ")}"
+
+# A key with one byte changed is taken, when that byte says nothing about the key, or
+# refused with a text that is always the same.
+fn damaged(name: text, identity: QuicTlsIdentity):
+    var taken = 0
+    var texts: [text] = []
+    for at in 0..identity.private_key_der_or_seed.len():
+        for bits in [1, 128, 255]:
+            var key = identity.private_key_der_or_seed.slice(0, identity.private_key_der_or_seed.len())
+            key[at] = (key[at].to_i64() ^ bits).to_u8()
+            match quic_tls13_server_new(config([QuicTlsIdentity(cert_chain: identity.cert_chain, private_key_der_or_seed: key)], [])):
+                case Ok(_): taken = taken + 1
+                case Err(reason):
+                    if not texts.contains(reason): texts.push(reason)
+    print "{name}: {taken} of {3 * identity.private_key_der_or_seed.len()} taken; {texts.join(" / ")}"
 
 # A handshake between our client and our server; <change> alters CertificateVerify.
 fn exchange(name: text, identity: QuicTlsIdentity, root: [u8], change: fn([u8]) -> [u8]):
@@ -166,6 +198,12 @@ fn main():
     choice("both, ed25519 first here", [of_ed25519(), of_p256()], 0x0403, 0x0807)
     choice("neither", [of_p256(), of_ed25519()], 0x0804, 0x0503)
     choice("p-256 only", [of_p256()], 0x0804, 0x0807)
+    farewell("no algorithm in common", 0x0503)
+    farewell("no signature_algorithms", -1)
+    damaged("PKCS#8", of_p256())
+    damaged("SEC1", QuicTlsIdentity(cert_chain: [of_hex(P256_LEAF)], private_key_der_or_seed: p256_sec1(P256_NUMBER)))
+    damaged("Ed25519", QuicTlsIdentity(cert_chain: [ED25519[0]], private_key_der_or_seed: of_hex("302e020100300506032b657004220420") + SEED))
+    damaged("Ed25519 alone", of_ed25519())
     match quic_tls13_server_new(config([of_ed25519(), QuicTlsIdentity(cert_chain: [of_hex(P256_LEAF)], private_key_der_or_seed: SEED)], [])):
         case Ok(_): print "taken"
         case Err(_): print "the second key is checked too"
