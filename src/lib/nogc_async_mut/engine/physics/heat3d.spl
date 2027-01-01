@@ -42,7 +42,8 @@ class HeatGrid3D:
     # Part of the new temperature in the flow of a step. 0.5 is accurate to second order;
     # 1.0 does not ring when a long step follows a sudden change.
     implicit_part: f64
-    # Largest remaining imbalance of a solve, relative to the heat flows at its start
+    # Largest remaining imbalance of a solve, relative to the heat flows at its start;
+    # from 1e-14 to 0.001
     tolerance: f64
     # Iterations of the last solve
     iterations: i64
@@ -51,7 +52,9 @@ class HeatGrid3D:
     link_y: [f64]
     link_z: [f64]
     wall: [f64]
+    # Of the equations: diagonal, and one over it
     diagonal: [f64]
+    scale: [f64]
     change: [f64]
     rest: [f64]
     direction: [f64]
@@ -83,7 +86,7 @@ fn heat_grid3d(nx: i64, ny: i64, nz: i64, hx: f64, hy: f64, hz: f64, conductivit
         film: heat_numbers(6, 0.0), ambient: heat_numbers(6, 0.0), flux: heat_numbers(6, 0.0),
         implicit_part: 0.5, tolerance: 1.0e-10, iterations: 0,
         link_x: heat_numbers(n, 0.0), link_y: heat_numbers(n, 0.0), link_z: heat_numbers(n, 0.0),
-        wall: heat_numbers(n, 0.0), diagonal: heat_numbers(n, 0.0), change: heat_numbers(n, 0.0),
+        wall: heat_numbers(n, 0.0), diagonal: heat_numbers(n, 0.0), scale: heat_numbers(n, 0.0), change: heat_numbers(n, 0.0),
         rest: heat_numbers(n, 0.0), direction: heat_numbers(n, 0.0), image: heat_numbers(n, 0.0)
     ))
 
@@ -91,17 +94,23 @@ impl HeatGrid3D:
     fn index(i: i64, j: i64, k: i64) -> i64:
         i + self.nx * (j + self.ny * k)
 
-    me hold_side(side: i64, temperature: f64):
+    # The three ways to treat a side answer false for a number that is not a side.
+    me hold_side(side: i64, temperature: f64) -> bool:
         self.cool_side(side, HELD_FILM, temperature)
 
     # Film coefficient in W/(m2 K) towards surroundings at `ambient`.
-    me cool_side(side: i64, film: f64, ambient: f64):
+    me cool_side(side: i64, film: f64, ambient: f64) -> bool:
+        if side < 0 or side > 5: return false
         self.film[side] = film
         self.ambient[side] = ambient
+        true
 
-    # Heat in W/m2 into the block, besides that through the film.
-    me heat_side(side: i64, flux: f64):
+    # Heat in W/m2 that is given to the surface. With a film a part of it leaves through
+    # the film again; a held side takes all of it.
+    me heat_side(side: i64, flux: f64) -> bool:
+        if side < 0 or side > 5: return false
         self.flux[side] = flux
+        true
 
     # Heat in joules, counted from temperature 0.
     fn stored_heat() -> f64:
@@ -113,10 +122,15 @@ impl HeatGrid3D:
     # Watts that now enter the block through a side; negative when it loses heat.
     fn side_heat(side: i64) -> f64:
         var sum = 0.0
+        if side < 0 or side > 5: return sum
         for c in 0..self.temperature.len():
-            if self.touches(side, c):
-                sum = sum + self.flux[side] * self.side_area(side) + self.side_link(side, c) * (self.ambient[side] - self.temperature[c])
+            if self.touches(side, c): sum = sum + self.side_gain(side, c, self.side_link(side, c))
         sum
+
+    # Watts from a side into cell `c`. A flux on a film acts like warmer surroundings.
+    fn side_gain(side: i64, c: i64, link: f64) -> f64:
+        if link <= 0.0: return self.flux[side] * self.side_area(side)
+        link * (self.ambient[side] + self.flux[side] / self.film[side] - self.temperature[c])
 
     fn touches(side: i64, c: i64) -> bool:
         if side == HEAT_X_LOW: return c % self.nx == 0
@@ -143,7 +157,11 @@ impl HeatGrid3D:
         area / (0.5 * h / self.conductivity[a] + 0.5 * h / self.conductivity[b])
 
     fn is_valid() -> bool:
-        if not (self.implicit_part >= 0.5 and self.implicit_part <= 1.0) or not heat_positive(self.tolerance): return false
+        if not (self.implicit_part >= 0.5 and self.implicit_part <= 1.0): return false
+        if not (self.tolerance >= 1.0e-14 and self.tolerance <= 0.001): return false
+        val n = self.nx * self.ny * self.nz
+        if self.temperature.len() != n or self.conductivity.len() != n or self.capacity.len() != n or self.source.len() != n:
+            return false
         for s in 0..6:
             if not (self.film[s] >= 0.0) or not heat_finite(self.film[s]) or not heat_finite(self.ambient[s]) or not heat_finite(self.flux[s]):
                 return false
@@ -165,7 +183,7 @@ impl HeatGrid3D:
                     if self.touches(s, c):
                         val link = self.side_link(s, c)
                         self.wall[c] = self.wall[c] + link
-                        self.rest[c] = self.rest[c] + self.flux[s] * self.side_area(s) + link * (self.ambient[s] - self.temperature[c])
+                        self.rest[c] = self.rest[c] + self.side_gain(s, c, link)
         var c = 0
         for k in 0..self.nz:
             for j in 0..self.ny:
@@ -204,52 +222,64 @@ impl HeatGrid3D:
         if not anchored: return false
         self.solve(0.0, 1.0)
 
+    # Warms all cells by the same amount, such that the heat of the whole block balances.
+    # A nearly insulated block needs this: its level hardly shows in any one cell.
+    me balance(anchor: f64, inertia: f64, part: f64):
+        var sum = 0.0
+        for left in self.rest: sum = sum + left
+        val shift = sum / anchor
+        for c in 0..self.rest.len():
+            self.change[c] = self.change[c] + shift
+            self.rest[c] = self.rest[c] - shift * (inertia * self.capacity[c] + part * self.wall[c])
+
     # Conjugate gradients, scaled by the diagonal, for the change of temperature x in
     # inertia * capacity * x + part * (heat that x conducts away) = rest.
     me solve(inertia: f64, part: f64) -> bool:
         val n = self.temperature.len()
         val row = self.nx
         val layer = self.nx * self.ny
-        for c in 0..n: self.diagonal[c] = inertia * self.capacity[c] + part * self.wall[c]
-        for c in 0..n:
-            # Links at the far sides are zero.
-            if self.link_x[c] > 0.0:
-                self.diagonal[c] = self.diagonal[c] + part * self.link_x[c]
-                self.diagonal[c + 1] = self.diagonal[c + 1] + part * self.link_x[c]
-            if self.link_y[c] > 0.0:
-                self.diagonal[c] = self.diagonal[c] + part * self.link_y[c]
-                self.diagonal[c + row] = self.diagonal[c + row] + part * self.link_y[c]
-            if self.link_z[c] > 0.0:
-                self.diagonal[c] = self.diagonal[c] + part * self.link_z[c]
-                self.diagonal[c + layer] = self.diagonal[c + layer] + part * self.link_z[c]
         var size = 0.0
+        var anchor = 0.0
+        for c in 0..n:
+            size = size + self.rest[c] * self.rest[c]
+            val own = inertia * self.capacity[c] + part * self.wall[c]
+            anchor = anchor + own
+            self.change[c] = 0.0
+            # Links beyond the far sides are zero.
+            self.link_x[c] = part * self.link_x[c]
+            self.link_y[c] = part * self.link_y[c]
+            self.link_z[c] = part * self.link_z[c]
+            var sum = own + self.link_x[c] + self.link_y[c] + self.link_z[c]
+            if c >= 1: sum = sum + self.link_x[c - 1]
+            if c >= row: sum = sum + self.link_y[c - row]
+            if c >= layer: sum = sum + self.link_z[c - layer]
+            self.diagonal[c] = sum
+            self.scale[c] = 1.0 / sum
+        val goal = math_sqrt(size) * self.tolerance
+        self.balance(anchor, inertia, part)
+        size = 0.0
         var weight = 0.0
         for c in 0..n:
-            self.change[c] = 0.0
-            self.direction[c] = self.rest[c] / self.diagonal[c]
-            size = size + self.rest[c] * self.rest[c]
-            weight = weight + self.rest[c] * self.direction[c]
-        val goal = math_sqrt(size) * self.tolerance
+            val left = self.rest[c]
+            self.direction[c] = left * self.scale[c]
+            size = size + left * left
+            weight = weight + left * left * self.scale[c]
         self.iterations = 0
         while math_sqrt(size) > goal:
             if self.iterations >= 10 * n + 100: return false
             self.iterations = self.iterations + 1
-            for c in 0..n: self.image[c] = self.diagonal[c] * self.direction[c]
+            var bend = 0.0
             for c in 0..n:
                 val here = self.direction[c]
-                var sum = 0.0
-                if self.link_x[c] > 0.0:
-                    sum = sum + self.link_x[c] * self.direction[c + 1]
-                    self.image[c + 1] = self.image[c + 1] - part * self.link_x[c] * here
-                if self.link_y[c] > 0.0:
-                    sum = sum + self.link_y[c] * self.direction[c + row]
-                    self.image[c + row] = self.image[c + row] - part * self.link_y[c] * here
-                if self.link_z[c] > 0.0:
-                    sum = sum + self.link_z[c] * self.direction[c + layer]
-                    self.image[c + layer] = self.image[c + layer] - part * self.link_z[c] * here
-                self.image[c] = self.image[c] - part * sum
-            var bend = 0.0
-            for c in 0..n: bend = bend + self.direction[c] * self.image[c]
+                var sum = self.diagonal[c] * here
+                if c + 1 < n: sum = sum - self.link_x[c] * self.direction[c + 1]
+                if c >= 1: sum = sum - self.link_x[c - 1] * self.direction[c - 1]
+                if c + row < n: sum = sum - self.link_y[c] * self.direction[c + row]
+                if c >= row: sum = sum - self.link_y[c - row] * self.direction[c - row]
+                if c + layer < n: sum = sum - self.link_z[c] * self.direction[c + layer]
+                if c >= layer: sum = sum - self.link_z[c - layer] * self.direction[c - layer]
+                self.image[c] = sum
+                bend = bend + here * sum
             val along = weight / bend
             val before = weight
             size = 0.0
@@ -259,11 +289,13 @@ impl HeatGrid3D:
                 val left = self.rest[c] - along * self.image[c]
                 self.rest[c] = left
                 size = size + left * left
-                weight = weight + left * left / self.diagonal[c]
+                weight = weight + left * left * self.scale[c]
             val turn = weight / before
-            for c in 0..n: self.direction[c] = self.rest[c] / self.diagonal[c] + turn * self.direction[c]
-        # Overflow ends the loop with a number that is not finite.
-        if not heat_finite(size): return false
+            for c in 0..n: self.direction[c] = self.rest[c] * self.scale[c] + turn * self.direction[c]
+        self.balance(anchor, inertia, part)
+        # After an overflow the numbers are not finite.
+        for x in self.change:
+            if not heat_finite(x): return false
         for c in 0..n: self.temperature[c] = self.temperature[c] + self.change[c]
         true
 

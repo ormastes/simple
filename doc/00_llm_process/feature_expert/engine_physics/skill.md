@@ -127,7 +127,8 @@ hardening — physics items in the phased plan below.
 
 - `heat3d.spl`, `HeatGrid3D`: conduction in a block of box cells (finite volumes), each
   cell with its own conductivity, capacity and source; per side a held temperature, a film
-  coefficient or a flux. `step(dt)` is implicit and second order, `settle()` gives the
+  coefficient or a flux. `step(dt)` is implicit, second order with
+  `implicit_part` 0.5, `settle()` gives the
   final state; both use conjugate gradients and answer false without changing anything.
 - Independent of `PhysicsWorld3D`. No radiation, contact resistance, flow or
   temperature-dependent material.

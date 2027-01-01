@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 6 | 6 | 0 | 0 |
+| 9 | 9 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -63,7 +63,7 @@ to 1.0, which is calmer but less accurate.
 
 #### finds the heat loss of a wall of two layers
 
-- Build 0.1 m of steel-like and 0.1 m of wood-like material, one square metre
+- Build 0.1 m of steel and 0.1 m of stone, one square metre
 - Hold one face at 100 degrees and cool the other in air of 20 degrees
    - Expected: wall.settle() is true
 - Compare heat flow and temperatures with the sum of resistances
@@ -80,7 +80,7 @@ Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 # @req REQ-PHYSICS3D-HEAT-001
-step("Build 0.1 m of steel-like and 0.1 m of wood-like material, one square metre")
+step("Build 0.1 m of steel and 0.1 m of stone, one square metre")
 var wall = heat_grid3d(10, 1, 1, 0.02, 1.0, 1.0, 50.0, 1000.0, 20.0).unwrap()
 for i in 5..10: wall.conductivity[i] = 2.0
 step("Hold one face at 100 degrees and cool the other in air of 20 degrees")
@@ -96,6 +96,76 @@ for i in 0..10:
     val x = (i.to_f64() + 0.5) * 0.02
     val exact = if x < 0.1: 100.0 - q * x / 50.0 else: 100.0 - q * (0.002 + (x - 0.1) / 2.0)
     expect(math_abs(wall.temperature[i] - exact) < 0.00001).to_equal(true)
+```
+
+</details>
+
+#### heats a surface that air cools
+
+- Shine 500 W/m2 on foam that is insulated behind, in air of 20 degrees
+   - Expected: foam.settle() is true
+- Hold the back at 20 degrees and read the heat that reaches it
+   - Expected: foam.settle() is true
+   - Expected: math_abs(foam.side_heat(HEAT_X_LOW) + 0.3 * 500.0 / 10.3) < 0.000001 is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 14 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-PHYSICS3D-HEAT-007
+step("Shine 500 W/m2 on foam that is insulated behind, in air of 20 degrees")
+# oracle: all of it leaves through the film, 500 / 10 = 50 degrees above the air
+for cells in [1, 2, 8]:
+    var foam = heat_grid3d(cells, 1, 1, 0.1 / cells.to_f64(), 1.0, 1.0, 0.03, 30000.0, 20.0).unwrap()
+    foam.cool_side(HEAT_X_HIGH, 10.0, 20.0)
+    foam.heat_side(HEAT_X_HIGH, 500.0)
+    expect(foam.settle()).to_equal(true)
+    for t in foam.temperature: expect(math_abs(t - 70.0) < 0.000001).to_equal(true)
+    step("Hold the back at 20 degrees and read the heat that reaches it")
+    # oracle: surface s with 500 = 10 (s - 20) + 0.3 (s - 20)
+    foam.hold_side(HEAT_X_LOW, 20.0)
+    expect(foam.settle()).to_equal(true)
+    expect(math_abs(foam.side_heat(HEAT_X_LOW) + 0.3 * 500.0 / 10.3) < 0.000001).to_equal(true)
+```
+
+</details>
+
+#### finds the level of a block that hardly loses heat
+
+- Settle uneven copper with a film of 0.001 on one side
+   - Expected: copper.settle() is true
+- Insulate it and take a step of a day
+   - Expected: copper.step(86400.0) is true
+   - Expected: math_abs(copper.stored_heat() - stored) < 0.000001 is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 16 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-PHYSICS3D-HEAT-008
+step("Settle uneven copper with a film of 0.001 on one side")
+var copper = heat_grid3d(8, 8, 8, 0.001, 0.001, 0.001, 400.0, 3400000.0, 20.0).unwrap()
+for c in 0..512: copper.temperature[c] = 20.0 + (c * 7 % 13).to_f64() * 50.0
+copper.cool_side(HEAT_X_LOW, 0.001, 20.0)
+expect(copper.settle()).to_equal(true)
+# oracle: nothing heats it, so it ends at the temperature of the air
+for t in copper.temperature: expect(math_abs(t - 20.0) < 0.0001).to_equal(true)
+step("Insulate it and take a step of a day")
+for c in 0..512: copper.temperature[c] = 20.0 + (c * 7 % 13).to_f64() * 50.0
+copper.cool_side(HEAT_X_LOW, 0.0, 0.0)
+copper.implicit_part = 1.0
+val stored = copper.stored_heat()
+expect(copper.step(86400.0)).to_equal(true)
+# oracle: no joule is made; 0.5 cm3 of copper store 1.7 J per degree
+expect(math_abs(copper.stored_heat() - stored) < 0.000001).to_equal(true)
 ```
 
 </details>
@@ -163,6 +233,10 @@ expect(fine < 0.001).to_equal(true)
 
 #### treats the three axes alike
 
+- Hold the two ends of each axis at 10 and 30 degrees
+   - Expected: bar.hold_side(2 * axis, 10.0) is true
+   - Expected: bar.hold_side(2 * axis + 1, 30.0) is true
+   - Expected: bar.settle() is true
 - Let the arch fade along each axis alone, then along all three
    - Expected: math_abs(arch_error(1, 8, 1, 4) - along_x) < 0.000000001 is true
    - Expected: math_abs(arch_error(1, 1, 8, 4) - along_x) < 0.000000001 is true
@@ -172,11 +246,19 @@ expect(fine < 0.001).to_equal(true)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 9 lines folded for reproduction.
+Runnable source: 17 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 # @req REQ-PHYSICS3D-HEAT-004
+step("Hold the two ends of each axis at 10 and 30 degrees")
+for axis in 0..3:
+    var bar = heat_grid3d(if axis == 0: 4 else: 1, if axis == 1: 4 else: 1, if axis == 2: 4 else: 1, 0.1, 0.1, 0.1, 1.0, 1.0, 0.0).unwrap()
+    expect(bar.hold_side(2 * axis, 10.0)).to_equal(true)
+    expect(bar.hold_side(2 * axis + 1, 30.0)).to_equal(true)
+    expect(bar.settle()).to_equal(true)
+    # oracle: a straight line from 10 to 30 through the four centres
+    for c in 0..4: expect(math_abs(bar.temperature[c] - (12.5 + 5.0 * c.to_f64())) < 0.000001).to_equal(true)
 step("Let the arch fade along each axis alone, then along all three")
 val along_x = arch_error(8, 1, 1, 4)
 expect(math_abs(arch_error(1, 8, 1, 4) - along_x) < 0.000000001).to_equal(true)
@@ -248,13 +330,23 @@ expect(math_abs(leaving + 420.0) < 0.00001).to_equal(true)
    - Expected: block.step(0.0) is false
    - Expected: block.step(0.0 / 0.0) is false
    - Expected: block.step(1.0) is false
+   - Expected: block.step(1.0) is false
+   - Expected: block.step(1.0) is false
+   - Expected: block.step(1.0) is false
    - Expected: block.temperature equals `[30.0, 30.0, 30.0, 30.0]`
+- Name a side that does not exist, and lose a cell
+   - Expected: block.hold_side(0 - 1, 5.0) is false
+   - Expected: block.cool_side(6, 5.0, 5.0) is false
+   - Expected: block.heat_side(6, 5.0) is false
+   - Expected: block.side_heat(6) equals `0.0`
+   - Expected: block.step(1.0) is true
+   - Expected: block.step(1.0) is false
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 14 lines folded for reproduction.
+Runnable source: 32 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -271,7 +363,58 @@ expect(block.step(0.0)).to_equal(false)
 expect(block.step(0.0 / 0.0)).to_equal(false)
 block.conductivity[2] = 0.0 - 1.0
 expect(block.step(1.0)).to_equal(false)
+block.conductivity[2] = 1.0
+block.source[1] = 1.0 / 0.0
+expect(block.step(1.0)).to_equal(false)
+block.source[1] = 0.0
+block.film[HEAT_Y_LOW] = 0.0 - 1.0
+expect(block.step(1.0)).to_equal(false)
+block.film[HEAT_Y_LOW] = 0.0
+block.tolerance = 1.0
+expect(block.step(1.0)).to_equal(false)
+block.tolerance = 0.0000000001
 expect(block.temperature).to_equal([30.0, 30.0, 30.0, 30.0])
+step("Name a side that does not exist, and lose a cell")
+expect(block.hold_side(0 - 1, 5.0)).to_equal(false)
+expect(block.cool_side(6, 5.0, 5.0)).to_equal(false)
+expect(block.heat_side(6, 5.0)).to_equal(false)
+expect(block.side_heat(6)).to_equal(0.0)
+expect(block.step(1.0)).to_equal(true)
+block.capacity = [1000.0, 1000.0, 1000.0]
+expect(block.step(1.0)).to_equal(false)
+```
+
+</details>
+
+#### steps in the calmer way when asked
+
+- Cool one cell by a film for one long step, both ways
+   - Expected: cell.step(200.0) is true
+   - Expected: math_abs(cell.temperature[0] - 100.0 / 3.0) < 0.000001 is true
+   - Expected: cell.step(200.0) is true
+   - Expected: math_abs(cell.temperature[0]) < 0.000001 is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 13 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-PHYSICS3D-HEAT-009
+step("Cool one cell by a film for one long step, both ways")
+# Thin and conductive: 1 W/K of film against 100 J/K of capacity, 200 s
+var cell = heat_grid3d(1, 1, 1, 0.001, 1.0, 1.0, 1000000000.0, 100000.0, 100.0).unwrap()
+cell.cool_side(HEAT_X_LOW, 1.0, 0.0)
+cell.implicit_part = 1.0
+expect(cell.step(200.0)).to_equal(true)
+# oracle: fully implicit 1 / (1 + 2); half implicit (1 - 1) / (1 + 1)
+expect(math_abs(cell.temperature[0] - 100.0 / 3.0) < 0.000001).to_equal(true)
+cell.temperature[0] = 100.0
+cell.implicit_part = 0.5
+expect(cell.step(200.0)).to_equal(true)
+expect(math_abs(cell.temperature[0]) < 0.000001).to_equal(true)
 ```
 
 </details>
@@ -280,8 +423,8 @@ expect(block.temperature).to_equal([30.0, 30.0, 30.0, 30.0])
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 6 |
-| Active scenarios | 6 |
+| Total scenarios | 9 |
+| Active scenarios | 9 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
