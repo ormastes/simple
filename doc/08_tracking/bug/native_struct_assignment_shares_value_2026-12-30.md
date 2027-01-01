@@ -2,7 +2,7 @@
 
 - **Id:** native_struct_assignment_shares_value_2026-12-30
 - **Severity:** P1: a wrong value without any message
-- **Status:** open (Open 1 fixed and Stage-2 verified; Open 2: the hosted Cranelift JIT copies now but does not free the copies, the HIR-JIT, baremetal and wasm still share; Open 3 fixed in source for ahead-of-time builds and verified via `native_program_output`, Stage-2 rebuild proof pending)
+- **Status:** open (Open 1 fixed and Stage-2 verified; Open 2: the hosted Cranelift JIT copies now but does not free the copies, the HIR-JIT, baremetal and wasm still share; Open 3 fixed in source and verified natively on admitted and post-#22867 Stage-2 LLVM)
 
 rc.89 (Linux, `compile --format=native`) shared the struct in every form below: a later change through one name showed in the
 other. ADR-009 and `doc/07_guide/quick_reference/syntax_quick_reference.md` say that a struct is copied on bind, store and
@@ -16,7 +16,7 @@ read-back.
 | fresh value (`f = make()`, `push(make())`, `[make()]`), class (`s = r`, `[r]`) | no copy, as intended (`lit_class=two` natively verified) |
 | pointer-identity carrier (`promote_and_release_transient_owner_roots([q])`) | no copy, as intended (MIR lowering spec) |
 | array literal `[q]`, `q` named once in it | **fixed in source (Open 1)**; pre-fix Stage-2 LLVM (`6092edd06d1c694e8d178b9288e4bdf03f578e97`) printed `lit_local=two:z` (shared); native proof pending rebuild from this tip |
-| option field: `h.s = e` and `Opt(s: e)` with `s: B?` | **fixed in source (Open 3)**; verified via `native_program_output` on Linux x86_64 LLVM (`field 4 option field 4 option local 4`, `option field in a literal 4`); Stage-2 rebuild proof pending |
+| option field: `h.s = e`, `h.s = Some(e)`, `Opt(s: e)` and `Opt(s: Some(e))` with `s: B?` | **fixed in source & Stage-2 LLVM verified (Open 3)**; verified natively on `linux_aarch64` admitted Stage-2 (`4f6d7d8dc066`) and post-`#22867` Stage-2 (`a65b0c0e065cd`) under `SIMPLE_MEM_HARDEN=1 MALLOC_PERTURB_=165` |
 
 The earlier copies came with f31da591256 (2026-12-27), which rc.89 does not contain.
 Stage-2 LLVM native probe (pre-edit binary `sha256: d431057fd662765258af06769c15ea9d96dfc078616d4f344b93b167669d4d81`,
@@ -201,7 +201,8 @@ Cranelift, x86_64. No cause is established and nothing is repaired yet.
 
 - **Root cause:** `ensure_option_handle` ran before value-struct copy materialization in both `lower_assign_with_fixed_place_v1` (`assignments_v1.spl`, field store) and `lower_struct_construct` (`switch_try_construct_v1.spl`, struct literal), wrapping the source struct pointer in an Option handle and marking it in `option_value_locals`, which caused `m6_materialize_stored_record_v1` / Site F to skip copying.
 - **Fix:** Materialize value-struct (and `Option<Struct>` place) copies BEFORE `ensure_option_handle` in `assignments_v1.spl` and `switch_try_construct_v1.spl`, and add `copy_optional_struct_handle_v1` + an `Optional` arm in `m6_deep_clone_struct_field_value_v1` (`value_copy_resources_v1.spl`). Classes stay shared by reference, `None`/`nil` stay absent, and recursive `Option<Self>` structs stop on `copy_chain`.
-- **Verification:** `test/01_unit/compiler/mir/native_struct_option_field_copy_repro_spec.spl` (2/2 PASS), `test/01_unit/compiler/mir/native_struct_option_field_copy_prevention_spec.spl` (1/1 PASS), `test/01_unit/compiler/mir/struct_store_copies_lowering_spec.spl` (7/7 PASS). Stage-2 rebuild proof pending; Open 2 (JIT/baremetal/wasm) remains open.
+- **Verification:** `test/01_unit/compiler/mir/native_struct_option_field_copy_repro_spec.spl` (2/2 PASS), `test/01_unit/compiler/mir/native_struct_option_field_copy_prevention_spec.spl` (1/1 PASS), `test/01_unit/compiler/mir/struct_store_copies_lowering_spec.spl` (7/7 PASS).
+- **2027-01-01 Stage-2 LLVM verification (Wave 9 Lane 2, `linux_aarch64`):** Replayed all four Open 3 forms (`h.s = e`, `h.s = Some(e)`, `Opt(s: g)`, `Opt(s: Some(g))`) plus nested `Inner`, `Option` local `o: B?`, holder copy, `None`/`nil`, `RefBox` class sharing, recursive `Node?`, and generic `Wrap<B>` natively under `SIMPLE_MEM_HARDEN=1 MALLOC_PERTURB_=165` on both admitted Stage-2 (`4f6d7d8dc066`, `c2defb59...`, `1,248 kB`, `0:00.00`) and rebuilt post-`#22867` Stage-2 (`a65b0c0e065cd`, `65cf3dbf...`, `1,260 kB`, `0:00.00`): `open3_assign=field:4 opt_field:4:10 opt_some:4:10 opt_local:4`, `open3_ctor=opt_lit:5:20 opt_some_lit:5:20`, `open3_prev=6:6:6 true:true:true:true 9:9:9 11 7` (`BUILD_RC=0`, `RUN_RC=0`). Open 2 (JIT/baremetal/wasm) and Open 4 remain open (`doc/08_tracking/evidence/rel100_w9_stage2_p1_closures_2027-01-01.md`).
 
 ## Open 4: a copy of an optional name, and the second level of a recursive struct
 
