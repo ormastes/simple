@@ -404,7 +404,11 @@ fn expr_attr_active_refresh() -> ():
     var active = 0
     if expr_attr_any_active():
         active = 1
-    expr_attr_active = [active]
+    unsafe:
+        if expr_attr_active == nil or expr_attr_active.len() == 0:
+            expr_attr_active = [active]
+        else:
+            expr_attr_active[0] = active
 
 # Config entry points. They live here, not in the switch module, so the cached
 # flag can never be stale: apply, then refresh.
@@ -468,6 +472,10 @@ fn expr_extra_load(values: [i64]) -> ():
         expr_extra = values
     expr_attr_active_refresh()
 
+fn expr_extra_sync_from_owner() -> ():
+    val _rebuilt = expr_attr_extra_rebuild(expr_extra)
+    expr_attr_active_refresh()
+
 fn expr_s_val_get(idx: i64) -> text:
     if expr_attr_active[0] != 0 and expr_attr_s_val_read_routed():
         return expr_attr_s_val_read(idx)
@@ -493,6 +501,10 @@ fn expr_s_val_dense() -> [text]:
 fn expr_s_val_load(values: [text]) -> ():
     if not expr_attr_s_val_rebuild(values):
         expr_s_val = values
+    expr_attr_active_refresh()
+
+fn expr_s_val_sync_from_owner() -> ():
+    val _rebuilt = expr_attr_s_val_rebuild(expr_s_val)
     expr_attr_active_refresh()
 
 # `op` is the `i_val` slot of BINARY (7), UNARY (8) and COMPOUND_ASSIGN (24) nodes.
@@ -545,6 +557,17 @@ fn expr_i_val_load(values: [i64]) -> ():
     while i < values.len():
         if expr_is_op_tag(i):
             expr_int_raw_set(i, values[i])
+        i = i + 1
+
+fn expr_i_val_sync_from_owner() -> ():
+    val op_stored = expr_attr_op_rebuild_begin()
+    expr_attr_active_refresh()
+    if not op_stored:
+        return
+    var i = 0
+    while i < expr_i_val.len():
+        if expr_is_op_tag(i):
+            expr_int_raw_set(i, expr_i_val[i])
         i = i + 1
 
 pub fn expr_owner_extra(idx: i64) -> i64: expr_extra_get(idx)
@@ -1519,16 +1542,22 @@ pub fn flat_expr_pools_restore(r: FlatPoolReader) -> bool:
     expr_empty_i64 = flat_pool_dec_i64_into(expr_empty_i64, r)
     expr_empty_text = flat_pool_dec_text_into(expr_empty_text, r)
     expr_env_mirror_high_slot = flat_pool_dec_i64_into(expr_env_mirror_high_slot, r)
-    expr_extra_load(flat_pool_dec_i64_into(expr_extra, r))
+    # Decode in place and sync without calling expr_*_load: under value
+    # semantics, `pool = values` inside *_load copies into the active transient
+    # parse scope, replacing the process-lifetime owner so expr_reset()'s
+    # .clear() fails after driver_end_transient_parse_scope().
+    expr_extra = flat_pool_dec_i64_into(expr_extra, r)
+    expr_extra_sync_from_owner()
     expr_f_val = flat_pool_dec_text_into(expr_f_val, r)
     expr_i_val = flat_pool_dec_i64_into(expr_i_val, r)
     expr_left = flat_pool_dec_i64_into(expr_left, r)
     expr_right = flat_pool_dec_i64_into(expr_right, r)
-    expr_s_val_load(flat_pool_dec_text_into(expr_s_val, r))
+    expr_s_val = flat_pool_dec_text_into(expr_s_val, r)
+    expr_s_val_sync_from_owner()
     expr_span = flat_pool_dec_i64_into(expr_span, r)
     expr_stmts = flat_pool_dec_i64_list_into(expr_stmts, r)
     expr_tag = flat_pool_dec_i64_into(expr_tag, r)
-    expr_i_val_load(expr_i_val)
+    expr_i_val_sync_from_owner()
     if not r.ok:
         return false
     flat_expr_pools_valid_v1()
