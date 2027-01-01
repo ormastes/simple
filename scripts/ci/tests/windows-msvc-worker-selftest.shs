@@ -62,21 +62,23 @@ fi
 if sh "$_st_worker" preflight --llvm-root "${_st_tmp}/no-such-llvm" --receipt "${_st_tmp}/bad-llvm.sdn" >/dev/null 2>&1; then
   fail "bogus --llvm-root unexpectedly succeeded"
 fi
+[ ! -f "${_st_tmp}/bad-llvm.sdn" ] || fail "bogus --llvm-root wrote passing receipt"
 
 if sh "$_st_worker" preflight --llvm-root "$_st_llvm" --expected-llvm-version 99.0.0 --receipt "${_st_tmp}/bad-ver.sdn" >/dev/null 2>&1; then
   fail "wrong --expected-llvm-version unexpectedly succeeded"
 fi
+[ ! -f "${_st_tmp}/bad-ver.sdn" ] || fail "wrong --expected-llvm-version wrote passing receipt"
 
-# 3. Local producer-controller cargo without GITHUB_ENV / GITHUB_SHA
+# 3. Local producer-controller cargo without GITHUB_ENV / GITHUB_SHA and without host.shs in cwd
 _st_ctrl_ws="${_st_tmp}/ctrl-ws"
-mkdir -p "${_st_ctrl_ws}/scripts/check" "${_st_ctrl_ws}/scripts/lib" "${_st_ctrl_ws}/scripts/bootstrap/lib"
-cp "${_st_repo}/scripts/check/windows-msvc-producer-controller.shs" "${_st_ctrl_ws}/scripts/check/"
-cp "${_st_repo}/scripts/check/retain-windows-msvc-bootstrap.py" "${_st_ctrl_ws}/scripts/check/"
-cp "${_st_repo}/scripts/lib/host.shs" "${_st_ctrl_ws}/scripts/lib/"
+mkdir -p "${_st_ctrl_ws}/scripts/bootstrap/lib"
 cp "${_st_repo}/scripts/bootstrap/lib/centralized-storage.shs" "${_st_ctrl_ws}/scripts/bootstrap/lib/"
 if [ -f "${_st_repo}/scripts/lib/storage-roots.shs" ]; then
+  mkdir -p "${_st_ctrl_ws}/scripts/lib"
   cp "${_st_repo}/scripts/lib/storage-roots.shs" "${_st_ctrl_ws}/scripts/lib/"
 fi
+mkdir -p "${_st_ctrl_ws}/scripts/check"
+cp "${_st_repo}/scripts/check/retain-windows-msvc-bootstrap.py" "${_st_ctrl_ws}/scripts/check/"
 (
   cd "$_st_ctrl_ws"
   git init -q
@@ -87,8 +89,8 @@ fi
   git add README.txt
   git commit -qm "fixture"
   unset GITHUB_ENV GITHUB_SHA SIMPLE_WORKER_ENV_FILE SIMPLE_WORKER_SHA
-  sh scripts/check/windows-msvc-producer-controller.shs cargo
-) || fail "local producer-controller cargo failed without GITHUB_ENV/GITHUB_SHA"
+  sh "${_st_repo}/scripts/check/windows-msvc-producer-controller.shs" cargo
+) || fail "local producer-controller cargo failed without GITHUB_ENV/GITHUB_SHA or cwd host.shs"
 [ -s "${_st_ctrl_ws}/build/msvc-producer-controller/cargo.env" ] || fail "missing cargo.env"
 [ -s "${_st_ctrl_ws}/build/msvc-producer-controller/cargo-retention-roots.sdn" ] || fail "missing cargo-retention-roots.sdn"
 assert_contains "${_st_ctrl_ws}/build/msvc-producer-controller/cargo.env" "CARGO_TARGET_DIR=" "cargo.env CARGO_TARGET_DIR"
@@ -116,6 +118,28 @@ assert_contains "$_st_ok_receipt" 'status: "pass"' "run-task ok status"
 assert_contains "$_st_ok_receipt" 'exit_code: 0' "run-task ok exit_code"
 assert_contains "$_st_ok_receipt" 'reason: "ok"' "run-task ok reason"
 assert_contains "${_st_ok_dir}/task.log" "hello-worker-ok" "run-task ok log"
+
+# 4b. run-task --clean-env success (verifies no duplicate case-folded env keys)
+_st_ce_dir="${_st_tmp}/task-clean-env"
+_st_ce_receipt="${_st_tmp}/task-clean-env.sdn"
+sh "$_st_worker" run-task \
+  --task selftest-clean-env \
+  --out-dir "$_st_ce_dir" \
+  --deadline-sec 15 \
+  --clean-env \
+  --receipt "$_st_ce_receipt" \
+  --tag selftest \
+  -- "$_st_py_win" -c "import os; print('clean-env-ok', sorted(os.environ.keys()))" || fail "run-task --clean-env returned non-zero"
+assert_contains "$_st_ce_receipt" 'status: "pass"' "run-task clean-env status"
+assert_contains "${_st_ce_dir}/task.log" "clean-env-ok" "run-task clean-env log"
+
+# 4c. run-task rejects pre-existing output collision & --deadline-sec 00
+if sh "$_st_worker" run-task --task selftest-collide --out-dir "$_st_ok_dir" --deadline-sec 5 -- "$_st_py_win" -c "print('x')" >/dev/null 2>&1; then
+  fail "run-task unexpectedly allowed colliding --out-dir"
+fi
+if sh "$_st_worker" run-task --task selftest-zero --out-dir "${_st_tmp}/task-zero" --deadline-sec 00 -- "$_st_py_win" -c "print('x')" >/dev/null 2>&1; then
+  fail "run-task unexpectedly accepted --deadline-sec 00"
+fi
 
 # 5. run-task deadline expiry kills parent + child and marks incomplete
 _st_to_dir="${_st_tmp}/task-timeout"

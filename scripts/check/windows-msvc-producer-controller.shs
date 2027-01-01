@@ -2,10 +2,20 @@
 # Follow the canonical pin/storage owners; never invent a ladder handoff.
 set -eu
 root=$(pwd -P)
-. "$root/scripts/lib/host.shs"
+_ctrl_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+_ctrl_repo=$(CDPATH= cd -- "$_ctrl_dir/../.." && pwd -P)
+. "$_ctrl_repo/scripts/lib/host.shs"
 target=x86_64-pc-windows-msvc
 env_out="${SIMPLE_WORKER_ENV_FILE:-${GITHUB_ENV:-}}"
 expected_sha="${SIMPLE_WORKER_SHA:-${GITHUB_SHA:-}}"
+_ctrl_m_lines() {
+  _cml_expected=$1
+  shift
+  _cml_out=$(host_path_native_many m "$@") || return $?
+  _cml_got=$(printf '%s\n' "$_cml_out" | wc -l | tr -d ' \t\r')
+  [ "$_cml_got" -eq "$_cml_expected" ] || { printf 'windows-msvc-producer-controller: host_path_native_many count mismatch (%s != %s)\n' "$_cml_got" "$_cml_expected" >&2; exit 64; }
+  printf '%s\n' "$_cml_out"
+}
 case ${1:-} in
   cargo)
     mkdir -p build/msvc-producer-controller
@@ -14,7 +24,7 @@ case ${1:-} in
     (
       . "$root/scripts/bootstrap/lib/centralized-storage.shs"
       simple_bootstrap_storage_init "$root"
-      _c_paths=$(host_path_native_many m "$CARGO_HOME" "$CARGO_TARGET_DIR")
+      _c_paths=$(_ctrl_m_lines 2 "$CARGO_HOME" "$CARGO_TARGET_DIR")
       _c_home=$(printf '%s\n' "$_c_paths" | sed -n '1p')
       _c_target=$(printf '%s\n' "$_c_paths" | sed -n '2p')
       printf 'CARGO_HOME=%s\n' "$_c_home"
@@ -41,7 +51,7 @@ case ${1:-} in
     (
       . "$pinned/scripts/bootstrap/lib/centralized-storage.shs"
       simple_bootstrap_storage_init "$pinned"
-      _p_paths=$(host_path_native_many m \
+      _p_paths=$(_ctrl_m_lines 8 \
         "$pinned" \
         "$SIMPLE_BOOTSTRAP_BUILD_ROOT" \
         "$SIMPLE_WORKTREE_STORAGE_ROOT" \
@@ -66,7 +76,7 @@ case ${1:-} in
       --out build/msvc-producer-controller/retention-roots.sdn
     field() { sed -n "s/^$1=//p" build/msvc-producer-controller/projection.env; }
     if [ -n "$env_out" ]; then
-      _e_paths=$(host_path_native_many m \
+      _e_paths=$(_ctrl_m_lines 8 \
         "$(field pinned_root)" \
         "$(field build_root)" \
         "$(field evidence_root)" \
@@ -111,11 +121,12 @@ case ${1:-} in
     controller=$root/scripts/check/package-windows-msvc-producer.py
     pinned=$(host_path_posix "${MSVC_PINNED_ROOT:?}")
     pinned_sha=$(cat "$pinned/.bootstrap-pinned-sha")
+    [ -n "$pinned_sha" ] || exit 64
     if [ -n "$expected_sha" ]; then
       [ "$pinned_sha" = "$expected_sha" ] || exit 64
     else
-      build_src=$(git rev-parse HEAD 2>/dev/null || printf '%s' "$pinned_sha")
-      [ "$pinned_sha" = "$build_src" ] || exit 64
+      build_src=$(git rev-parse HEAD) || exit 64
+      [ -n "$build_src" ] && [ "$pinned_sha" = "$build_src" ] || exit 64
     fi
     export SIMPLE_BOOTSTRAP_PINNED_ARCHIVE="$pinned"
     export SIMPLE_BOOTSTRAP_HOST_REPO_ROOT="$root"
