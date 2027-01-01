@@ -1,0 +1,236 @@
+# @req REQ-BUG-NATIVE-SPEC-MATCHER-AGGREGATE-EQ
+# @cover src/compiler/20.hir/hir_lowering/module_surface_types.spl
+# @cover src/compiler/20.hir/hir_lowering/module_surface_declarations.spl
+# @cover src/compiler/80.driver/driver_surface_call_origin_rows_v1.spl
+#
+# Unit spec for extensible ModuleSurface callee summary flags and flat scalar
+# SurfaceCalleeSummaryRowsV1 capture (including full-source vs TLDR parity).
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.core.parser.{parser_has_errors}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.module_surface.{
+    module_surfaces_from_modules,
+    MODULE_SURFACE_CALLEE_ENTRY_COPY_SHAPE_V1
+}
+use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface, ModuleSurfaceCallable, ModuleSurfacesByName}
+use compiler.hir.hir_lowering.module_surface_declarations.{module_surface_from_module}
+use compiler.hir.hir_lowering.module_surface_from_tldr_v1.{module_surface_from_tldr_v1}
+use compiler.driver.cache.tldr_summary_v1.{tldr_summary_produce_v1, tldr_summary_entries_v1}
+use compiler.driver.driver_surface_call_origin_rows_v1.{surface_callee_summary_rows_capture_v1}
+
+fn build_surface(mod_name: text, src: text) -> ModuleSurface:
+    val path = mod_name.replace(".", "/") + ".spl"
+    val ast = parse_full_frontend(src, path, mod_name, Logger(level: 0))
+    val file = SourceFile(path: path, module_name: mod_name, content: src)
+    module_surface_from_module(ast, file, 0).unwrap()
+
+fn callable_flags(surface: ModuleSurface, name: text) -> i64:
+    for c in surface.callable_values:
+        if c.name == name:
+            return c.callee_summary_flags_v1
+    -1
+
+fn impl_method_flags(surface: ModuleSurface, owner_name: text, method_name: text) -> i64:
+    for imp in surface.impls:
+        if imp.methods.contains_key(method_name):
+            val m: ModuleSurfaceCallable = imp.methods[method_name]
+            return m.callee_summary_flags_v1
+    -1
+
+val SHAPE_SOURCE = """
+struct BoxRec:
+    n: i64
+
+class ClsRec:
+    n: i64
+
+enum KindRec:
+    A
+    B
+
+struct GenRec<T>:
+    v: T
+
+trait ShowIt:
+    fn show_val(b: BoxRec) -> i64
+
+pub fn plain_fn(b: BoxRec) -> i64:
+    b.n
+
+extern fn ext_fn(b: BoxRec) -> i64
+
+async fn async_fn(b: BoxRec) -> i64:
+    b.n
+
+const fn const_fn(b: BoxRec) -> i64:
+    b.n
+
+@gpu_kernel
+fn kern_fn(b: BoxRec) -> i64:
+    b.n
+
+fn gen_fn<T>(x: T) -> i64:
+    0
+
+@export("C")
+fn export_fn(b: BoxRec) -> i64:
+    b.n
+
+@naked
+fn naked_fn(b: BoxRec) -> i64:
+    b.n
+
+@noreturn
+fn noreturn_fn(b: BoxRec) -> i64:
+    b.n
+
+@interrupt
+fn interrupt_fn(b: BoxRec) -> i64:
+    b.n
+
+@hardware
+fn hw_fn(b: BoxRec) -> i64:
+    b.n
+
+impl BoxRec:
+    fn ok_method(other: BoxRec) -> i64:
+        self.n + other.n
+
+impl ShowIt for BoxRec:
+    fn show_val(b: BoxRec) -> i64:
+        b.n
+
+impl<T> GenRec<T>:
+    fn gen_method(b: BoxRec) -> i64:
+        b.n
+"""
+
+val PARITY_SOURCE = """
+struct Style:
+    fg: i64
+    bold: bool
+
+pub fn plain_style(s: Style) -> i64:
+    s.fg
+
+pub extern fn ext_style(s: Style) -> i64
+
+@export("C")
+pub fn exp_style(s: Style) -> i64:
+    s.fg
+
+impl Style:
+    fn combine(other: Style) -> i64:
+        self.fg + other.fg
+"""
+
+val ASYNC_ONLY_SOURCE = """
+struct Style:
+    fg: i64
+
+pub async fn async_style(s: Style) -> i64:
+    s.fg
+"""
+
+describe "ModuleSurface callee_summary_flags_v1":
+    it "sets entry-copy shape flag only on eligible plain callables and inherent methods":
+        val s = build_surface("test.shape_mod", SHAPE_SOURCE)
+        expect(parser_has_errors()).to_equal(false)
+        expect(callable_flags(s, "plain_fn")).to_equal(MODULE_SURFACE_CALLEE_ENTRY_COPY_SHAPE_V1)
+        expect(callable_flags(s, "ext_fn")).to_equal(0)
+        expect(callable_flags(s, "async_fn")).to_equal(0)
+        expect(callable_flags(s, "const_fn")).to_equal(0)
+        expect(callable_flags(s, "kern_fn")).to_equal(0)
+        expect(callable_flags(s, "gen_fn")).to_equal(0)
+        expect(callable_flags(s, "export_fn")).to_equal(0)
+        expect(callable_flags(s, "naked_fn")).to_equal(0)
+        expect(callable_flags(s, "noreturn_fn")).to_equal(0)
+        expect(callable_flags(s, "interrupt_fn")).to_equal(0)
+        expect(callable_flags(s, "hw_fn")).to_equal(0)
+        expect(impl_method_flags(s, "BoxRec", "ok_method")).to_equal(MODULE_SURFACE_CALLEE_ENTRY_COPY_SHAPE_V1)
+        expect(impl_method_flags(s, "BoxRec", "show_val")).to_equal(0)
+        expect(impl_method_flags(s, "GenRec", "gen_method")).to_equal(0)
+
+    it "matches between full-source ModuleSurface and TLDR stub ModuleSurface":
+        val full = build_surface("test.parity_mod", PARITY_SOURCE)
+        val entries = tldr_summary_entries_v1("test.parity_mod", PARITY_SOURCE)
+        val tldr_opt = module_surface_from_tldr_v1("test.parity_mod", entries)
+        expect(tldr_opt.is_some()).to_equal(true)
+        val tldr = tldr_opt.unwrap()
+        expect(callable_flags(tldr, "plain_style")).to_equal(callable_flags(full, "plain_style"))
+        expect(callable_flags(tldr, "ext_style")).to_equal(callable_flags(full, "ext_style"))
+        expect(callable_flags(tldr, "exp_style")).to_equal(callable_flags(full, "exp_style"))
+        expect(impl_method_flags(tldr, "Style", "combine")).to_equal(impl_method_flags(full, "Style", "combine"))
+        val async_entries = tldr_summary_entries_v1("test.async_mod", ASYNC_ONLY_SOURCE)
+        expect(module_surface_from_tldr_v1("test.async_mod", async_entries).is_none()).to_equal(true)
+
+    it "captures eligible summary rows and skips nogc_strict, mock, class, enum, and mut params":
+        val s_ok = """
+struct St:
+    n: i64
+
+class Cl:
+    n: i64
+
+enum En:
+    One
+
+pub fn take_struct(s: St) -> i64:
+    s.n
+
+pub fn take_mut(mut s: St) -> i64:
+    s.n = 1
+    s.n
+
+pub fn take_class(c: Cl) -> i64:
+    c.n
+
+pub fn take_enum(e: En) -> i64:
+    0
+"""
+        val s_mock = """
+struct St:
+    n: i64
+
+pub fn mocked_take(s: St) -> i64:
+    s.n
+"""
+        val s_strict = """
+struct St:
+    n: i64
+
+pub fn strict_take(s: St) -> i64:
+    s.n
+"""
+        val mod_ok = parse_full_frontend(s_ok, "test/ok_mod.spl", "test.ok_mod", Logger(level: 0))
+        val mod_mock = parse_full_frontend(s_mock, "test/mock_mod.spl", "test.mock_mod", Logger(level: 0))
+        val mod_strict = parse_full_frontend(s_strict, "test/strict_mod.spl", "test.strict_mod", Logger(level: 0))
+        var mods = {}
+        mods["test.ok_mod"] = mod_ok
+        mods["test.mock_mod"] = mod_mock
+        mods["test.strict_mod"] = mod_strict
+        val files = [
+            SourceFile(path: "test/ok_mod.spl", module_name: "test.ok_mod", content: s_ok),
+            SourceFile(path: "test/mock_mod.spl", module_name: "test.mock_mod", content: s_mock),
+            SourceFile(path: "test/strict_mod.spl", module_name: "test.strict_mod", content: s_strict)
+        ]
+        var surfaces: ModuleSurfacesByName = module_surfaces_from_modules(mods, files).unwrap()
+        val mock_surf_idx = surfaces.index_by_name["test.mock_mod"]
+        val strict_surf_idx = surfaces.index_by_name["test.strict_mod"]
+        var mock_surf: ModuleSurface = surfaces.surfaces[mock_surf_idx]
+        mock_surf.has_mock_decls_v1 = true
+        surfaces.surfaces[mock_surf_idx] = mock_surf
+        var strict_surf: ModuleSurface = surfaces.surfaces[strict_surf_idx]
+        strict_surf.nogc_strict = true
+        surfaces.surfaces[strict_surf_idx] = strict_surf
+        expect(surfaces.surfaces[mock_surf_idx].has_mock_decls_v1).to_equal(true)
+        val rows = surface_callee_summary_rows_capture_v1(surfaces)
+        expect(rows.names).to_contain("take_struct")
+        expect(rows.names.contains("take_mut")).to_equal(false)
+        expect(rows.names.contains("take_class")).to_equal(false)
+        expect(rows.names.contains("take_enum")).to_equal(false)
+        expect(rows.names.contains("mocked_take")).to_equal(false)
+        expect(rows.names.contains("strict_take")).to_equal(false)
