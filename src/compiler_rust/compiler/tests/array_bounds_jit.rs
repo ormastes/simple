@@ -40,6 +40,9 @@ fn bare_lookup_and_typed_option_have_distinct_display() {
 fn render(value: i64?) -> text:
     "{value}"
 
+fn render_debug(value: i64?) -> text:
+    "{value:?}"
+
 fn main() -> i64:
     val xs: [i64] = [10, 20, 30]
     if "{xs.get(9)}" != "nil": return 1
@@ -49,8 +52,11 @@ fn main() -> i64:
     if "{ys.get(2)}" != "3": return 4
     val empty: [i64] = []
     if "{empty.get(0)}" != "nil": return 5
-    if render(xs.get(9)) != "Option::None": return 6
-    if render(ys.get(2)) != "Option::Some(3)": return 7
+    # Owner decision 2026-12-05: `{x}` renders `T?` bare, `{x:?}` renders Option::Some/None.
+    if render(xs.get(9)) != "nil": return 6
+    if render(ys.get(2)) != "3": return 7
+    if render_debug(xs.get(9)) != "Option::None": return 9
+    if render_debug(ys.get(2)) != "Option::Some(3)": return 10
     if "{ys.at(2)} {ys.at(3)}" != "3 nil": return 8
     return 0
 "#,
