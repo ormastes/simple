@@ -1,0 +1,232 @@
+# An HTTP/3 server between clients and senders that disturb it. Run by
+# h3_server_loopback_spec.spl as compiled code.
+
+use std.common.string_core.{text_to_bytes}
+use std.io_runtime.{file_read}
+use std.io.quic.h3_stream.{H3_FRAME_HEADERS, h3_encode_frame, QpackCodec}
+use std.io.quic.quic_cert_verify.{QuicUnixTime, quic_build_ed25519_cert_fixture}
+use std.io.quic.quic_crypto.{derive_initial_secrets}
+use std.io.quic.quic_frames.{quic_wire_frame}
+use std.io.quic.quic_packet.{QuicPacketType, QuicUnprotectResult, protect_quic_long_packet, protect_quic_short_packet, quic_varint_encode, unprotect_quic_packet}
+use std.io.quic.quic_udp_socket.{QuicUdpSocket, UdpResult}
+use std.nogc_sync_mut.time_prim.{thread_sleep, time_now_monotonic_ms}
+use nogc_async_mut.quic.quic_connection.{
+    _QSESS, QuicConfig, QuicConnection, quic_config_client_tls, quic_config_server_tls, quic_connect,
+    quic_feed_udp_bytes, quic_get_outgoing_bytes, quic_stream_send_bytes
+}
+use nogc_async_mut.quic.h3_server.{H3Server, H3ServerEvent, H3ServerState, h3_server_new, h3_server_process, h3_server_respond, h3_server_close}
+
+val CID: [u8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+val NOW = QuicUnixTime(seconds: 1735689600)
+
+fn filled(value: i64) -> [u8]:
+    var out: [u8] = []
+    for _ in 0..32: out.push(value as u8)
+    out
+
+fn state_of(server: H3Server) -> text:
+    match server.state:
+        case Listening: if server.quic.handle > 0: "handshake" else: "listening"
+        case Connected: "connected"
+        case Draining: "draining"
+        case Closed: "closed"
+
+# What this process holds, in KB; 0 where the system does not tell.
+fn memory() -> i64:
+    for line in file_read("/proc/self/status").split("\n"):
+        if line.starts_with("VmRSS:"): return line.replace("VmRSS:", "").replace("kB", "").trim().to_i64()
+    0
+
+fn listed(events: [H3ServerEvent]) -> text:
+    events.map(\event: match event:
+        case Request(request): "request {request.stream_id}"
+        case Data(data): "data {data.data}"
+        case Finished(done): "finished {done.stream_id}").join(" ")
+
+fn send(socket: QuicUdpSocket, client: QuicConnection, address: text):
+    for packet in quic_get_outgoing_bytes(client).packets: socket.send_to(packet, address)
+
+# What came to this client. Returns the CONNECTION_CLOSE frame in it, or nothing.
+fn receive(socket: QuicUdpSocket, client: QuicConnection) -> text:
+    var last = ""
+    while true:
+        match socket.recv_from(65535):
+            case Received(data, _):
+                val s = _QSESS[client.handle]
+                if s.established:
+                    match unprotect_quic_packet(data, 0, 8, s.crypto.server_app_keys, s.crypto.app_largest_pn):
+                        case Err(_): pass
+                        case Ok(opened):
+                            var pos: i64 = 0
+                            while pos >= 0 and pos < opened.payload.len():
+                                val frame = quic_wire_frame(opened.payload, pos)
+                                if frame.kind == 0x1c or frame.kind == 0x1d: last = "{frame.kind}/{frame.id}"
+                                pos = frame.next
+                quic_feed_udp_bytes(client, data)
+            case _: return last
+    last
+
+fn connected(server: H3Server, socket: QuicUdpSocket, config: QuicConfig) -> QuicConnection:
+    val address = "127.0.0.1:{server.port}"
+    val client = quic_connect("localhost", "0a02030405060708", config)
+    val start = time_now_monotonic_ms()
+    send(socket, client, address)
+    while state_of(h3_server_process(server).0) != "connected" and time_now_monotonic_ms() - start < 5000:
+        receive(socket, client)
+        send(socket, client, address)
+    receive(socket, client)
+    client
+
+fn main():
+    val chain = quic_build_ed25519_cert_fixture(filled(17), filled(34), "localhost",
+        QuicUnixTime(seconds: 1704067200), QuicUnixTime(seconds: 1893456000))
+    val config = quic_config_client_tls("localhost", "h3", [chain[1]], NOW)
+    var server = h3_server_new("127.0.0.1", 0, quic_config_server_tls("h3", [chain[0]], filled(34), NOW))
+    val address = "127.0.0.1:{server.port}"
+    val stranger = QuicUdpSocket.bind("127.0.0.1:0").unwrap()
+    val socket = QuicUdpSocket.bind("127.0.0.1:0").unwrap()
+    stranger.set_read_timeout(20)
+    socket.set_read_timeout(20)
+    val keys = derive_initial_secrets(CID).0
+
+    # A PING begins a connection; its CONNECTION_CLOSE ends that and nothing else.
+    val ping = protect_quic_long_packet(QuicPacketType.Initial, CID, CID, [], 0, [1u8], keys, 1200)
+    val bye = protect_quic_long_packet(QuicPacketType.Initial, CID, CID, [], 1, [0x1cu8, 0u8, 0u8, 0u8], keys, 1200)
+    for packet in [ping, bye]:
+        stranger.send_to(packet, address)
+        server = h3_server_process(server).0
+        print state_of(server)
+
+    # A stranger that goes no further gives way after a second, not before.
+    stranger.send_to(ping, address)
+    server = h3_server_process(server).0
+    var client = quic_connect("localhost", "0a02030405060708", config)
+    val hello = quic_get_outgoing_bytes(client).packets[0]
+    for wait in [0, 1000]:
+        thread_sleep(wait)
+        socket.send_to(hello, address)
+        server = h3_server_process(server).0
+        receive(socket, client)
+        print "after {wait} ms: client {if client.handle > 0 and _QSESS[client.handle].established: "answered" else: "waits"}"
+    send(socket, client, address)
+    server = h3_server_process(server).0
+    print state_of(server)
+
+    # A stranger without any connection id of the server, and then with it, from another address.
+    val before = _QSESS[server.quic.handle].bytes_received
+    quic_stream_send_bytes(client, 0, h3_encode_frame(H3_FRAME_HEADERS, QpackCodec.create().encode_headers([
+        (":method", "GET"), (":path", "/"), (":scheme", "https"), (":authority", "localhost")])), true)
+    val request = quic_get_outgoing_bytes(client).packets[0]
+    stranger.send_to(request, address)
+    print "another address: [{listed(h3_server_process(server).1)}], {_QSESS[server.quic.handle].bytes_received - before} bytes counted"
+    socket.send_to(request, address)
+    print "its own: [{listed(h3_server_process(server).1)}]"
+
+    # An answer that is not sent leaves the request open for another one.
+    val long = h3_server_respond(server, 0, 200, [], "x".repeat(4194304))
+    print "long: {if long.is_err(): long.unwrap_err() else: "sent"}"
+    print "short: {h3_server_respond(server, 0, 200, [], "x").is_ok()}, again: {h3_server_respond(server, 0, 200, [], "x").unwrap_err()}"
+
+    # Stream 6 is an extension: nothing of it is SETTINGS. The control stream comes in pieces.
+    for piece in [(6, [33u8]), (6, [4u8, 1u8, 0xffu8]), (2, [0u8]), (2, [4u8, 2u8]), (2, [6u8, 1u8])]:
+        quic_stream_send_bytes(client, piece.0, piece.1, false)
+        send(socket, client, address)
+        server = h3_server_process(server).0
+        receive(socket, client)
+    print "settings in pieces: {state_of(server)}"
+
+    # A request and the end of the connection in one datagram: 1-RTT packets have no
+    # length, so both are frames of one packet.
+    val s = _QSESS[client.handle]
+    val asked = h3_encode_frame(H3_FRAME_HEADERS, QpackCodec.create().encode_headers([
+        (":method", "GET"), (":path", "/"), (":scheme", "https"), (":authority", "localhost")]))
+    # STREAM with a length and the end, for stream 4.
+    val frames: [u8] = [0x0bu8, 4u8] + quic_varint_encode(asked.len()) + asked + [0x1du8, 0u8, 0u8]
+    socket.send_to(protect_quic_short_packet(CID.slice(0, 0) + s.remote_cid, s.crypto.app_pn, frames, s.crypto.client_app_keys), address)
+    val (ended, events) = h3_server_process(server)
+    print "with a close: [{listed(events)}], {state_of(ended)}"
+
+    # What ends a connection with an error of HTTP/3, and leaves the server.
+    for one in [("bad SETTINGS", 2, [0u8, 4u8, 1u8, 0xffu8], false), ("no SETTINGS", 2, [0u8, 7u8, 1u8, 0u8], false),
+        ("control stream ends", 2, [0u8, 4u8, 0u8], true), ("push stream", 2, [1u8], false),
+        ("QPACK stream ends", 2, [2u8], true), ("type in two bytes", 2, [0x40u8, 0u8, 4u8, 1u8, 0xffu8], false), ("server closes", 2, [], false)]:
+        client = connected(server, socket, config)
+        if one.2.len() == 0:
+            server = h3_server_close(server)
+        else:
+            quic_stream_send_bytes(client, one.1, one.2, one.3)
+            send(socket, client, address)
+            server = h3_server_process(server).0
+        print "{one.0}: {receive(socket, client)}, {state_of(server)}"
+
+    # A client that is slow with its last Handshake packet is waited for, whatever
+    # strangers send meanwhile: a PING, CONNECTION_CLOSE, a broken ClientHello.
+    val broken = protect_quic_long_packet(QuicPacketType.Initial, CID, CID, [], 0, [6u8, 0u8, 5u8, 1u8, 0u8, 0u8, 1u8, 0u8], keys, 1200)
+    val leaving = protect_quic_long_packet(QuicPacketType.Initial, CID, CID, [], 0, [0x1cu8, 0u8, 0u8, 0u8], keys, 1200)
+    val nothing: [u8] = []
+    for one in [("1100 ms", 1100, nothing), ("3000 ms", 3000, nothing), ("lost once", 1100, nothing),
+        ("PING", 1100, ping), ("close", 1100, leaving), ("broken", 1100, broken)]:
+        server = h3_server_new("127.0.0.1", 0, quic_config_server_tls("h3", [chain[0]], filled(34), NOW))
+        val port = "127.0.0.1:{server.port}"
+        client = quic_connect("localhost", "0a02030405060708", config)
+        # Not the socket of the case before, where repeats may wait.
+        val own = QuicUdpSocket.bind("127.0.0.1:0").unwrap()
+        own.set_read_timeout(20)
+        send(own, client, port)
+        server = h3_server_process(server).0
+        receive(own, client)
+        val finished = quic_get_outgoing_bytes(client).packets[0]
+        if one.0 == "lost once":
+            # Damaged on its way: the server cannot read it.
+            var damaged = finished.slice(0, finished.len())
+            damaged[damaged.len() - 1] = (damaged[damaged.len() - 1].to_i64() ^ 1) as u8
+            own.send_to(damaged, port)
+            server = h3_server_process(server).0
+        thread_sleep(one.1)
+        if one.2.len() > 0:
+            stranger.send_to(one.2, port)
+            server = h3_server_process(server).0
+        val began = state_of(server)
+        own.send_to(finished, port)
+        server = h3_server_process(server).0
+        print "slow, {one.0}: {began}, {state_of(server)}"
+        h3_server_close(server)
+
+    # 20 packets of strangers are tried in a second; then a client has to come again.
+    val wrong = protect_quic_long_packet(QuicPacketType.Initial, CID, CID, [], 0, [1u8], derive_initial_secrets(CID).1, 1200)
+    for count in [19, 20]:
+        server = h3_server_new("127.0.0.1", 0, quic_config_server_tls("h3", [chain[0]], filled(34), NOW))
+        val port = "127.0.0.1:{server.port}"
+        val before = memory()
+        for _ in 0..count:
+            stranger.send_to(wrong, port)
+            server = h3_server_process(server).0
+        val own = QuicUdpSocket.bind("127.0.0.1:0").unwrap()
+        client = quic_connect("localhost", "0a02030405060708", config)
+        val first = quic_get_outgoing_bytes(client).packets[0]
+        var states: [text] = []
+        for wait in [0, 1000]:
+            thread_sleep(wait)
+            own.send_to(first, port)
+            server = h3_server_process(server).0
+            states.push(state_of(server))
+        print "{count} strangers: {states.join(", ")}, little memory {memory() - before < 32768}"
+        h3_server_close(server)
+
+    # A silent client is left after the idle time, one that does not finish its
+    # handshake after 10 seconds, whatever the idle time is.
+    for one in [("idle", 1500), ("handshake", 30000)]:
+        var limited = quic_config_server_tls("h3", [chain[0]], filled(34), NOW)
+        limited.max_idle_timeout = one.1
+        server = h3_server_new("127.0.0.1", 0, limited)
+        if one.0 == "idle": connected(server, socket, config)
+        else: stranger.send_to(ping, "127.0.0.1:{server.port}")
+        val start = time_now_monotonic_ms()
+        server = h3_server_process(server).0
+        val began = state_of(server)
+        while server.quic.handle > 0 and time_now_monotonic_ms() - start < 20000: server = h3_server_process(server).0
+        val took = time_now_monotonic_ms() - start
+        print "{one.0}: {began}, {state_of(server)}, in time {took >= (if one.0 == "idle": 1000 else: 9900) and took < 20000}"
+        h3_server_close(server)
+
+main()

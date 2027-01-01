@@ -1,0 +1,76 @@
+# An HTTP/3 server whose answer is lost on its way, and then a client that goes
+# silent. Run by h3_server_loopback_spec.spl as compiled code.
+
+use std.common.string_core.{text_to_bytes}
+use std.io.quic.h3_stream.{H3_FRAME_HEADERS, h3_encode_frame, QpackCodec}
+use std.io.quic.quic_cert_verify.{QuicUnixTime, quic_build_ed25519_cert_fixture}
+use std.io.quic.quic_udp_socket.{QuicUdpSocket, UdpResult}
+use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms}
+use nogc_async_mut.quic.quic_connection.{
+    QuicConnection, quic_config_client_tls, quic_config_server_tls, quic_connect,
+    quic_feed_udp_bytes, quic_get_outgoing_bytes, quic_stream_send_bytes, quic_take_stream_events
+}
+use nogc_async_mut.quic.h3_server.{H3ServerEvent, h3_server_new, h3_server_process, h3_server_respond}
+
+fn filled(value: i64) -> [u8]:
+    var out: [u8] = []
+    for _ in 0..32: out.push(value as u8)
+    out
+
+# The datagrams that wait at this socket.
+fn waiting(socket: QuicUdpSocket) -> [[u8]]:
+    var out: [[u8]] = []
+    while true:
+        match socket.recv_from(65535):
+            case Received(data, _): out.push(data)
+            case _: return out
+    out
+
+fn main():
+    val now = QuicUnixTime(seconds: 1735689600)
+    val chain = quic_build_ed25519_cert_fixture(filled(17), filled(34), "localhost",
+        QuicUnixTime(seconds: 1704067200), QuicUnixTime(seconds: 1893456000))
+    var config = quic_config_server_tls("h3", [chain[0]], filled(34), now)
+    config.max_idle_timeout = 3000
+    var server = h3_server_new("127.0.0.1", 0, config)
+    val address = "127.0.0.1:{server.port}"
+    val socket = QuicUdpSocket.bind("127.0.0.1:0").unwrap()
+    socket.set_read_timeout(20)
+    var client = quic_connect("localhost", "0102030405060708", quic_config_client_tls("localhost", "h3", [chain[1]], now))
+    val request = h3_encode_frame(H3_FRAME_HEADERS, QpackCodec.create().encode_headers([
+        (":method", "GET"), (":path", "/"), (":scheme", "https"), (":authority", "localhost")]))
+    var asked = false
+    var answered = false
+    var dropped = 0
+    var last_sent: i64 = 0
+    var got = ""
+    val start = time_now_monotonic_ms()
+    while got == "" and time_now_monotonic_ms() - start < 20000:
+        for packet in quic_get_outgoing_bytes(client).packets:
+            last_sent = time_now_monotonic_ms()
+            socket.send_to(packet, address)
+        val (next, events) = h3_server_process(server)
+        server = next
+        for event in events:
+            match event:
+                case Request(asking):
+                    # What came before the answer is delivered, the answer is not.
+                    for packet in waiting(socket): client = quic_feed_udp_bytes(client, packet)
+                    server = h3_server_respond(server, asking.stream_id, 200, [], "hello").unwrap()
+                    dropped = waiting(socket).len()
+                    answered = true
+                case _: pass
+        for packet in waiting(socket): client = quic_feed_udp_bytes(client, packet)
+        if client.established and not asked:
+            asked = quic_stream_send_bytes(client, 0, request, true) > 0
+        for event in quic_take_stream_events(client).1:
+            if event.stream_id == 0: got = got + event.data.map(\b: "{b.to_i64()}").join(" ")
+    print "answered {answered}, datagrams lost {dropped}, then the client got {got}"
+
+    # The client says nothing more. The idle time of 3000 ms runs from its last packet.
+    val silent = time_now_monotonic_ms()
+    while server.quic.handle > 0 and time_now_monotonic_ms() - silent < 10000:
+        server = h3_server_process(server).0
+    print "left {server.quic.handle == 0}, not before the idle time {time_now_monotonic_ms() - last_sent >= 3000}"
+
+main()

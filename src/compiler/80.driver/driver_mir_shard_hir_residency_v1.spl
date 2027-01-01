@@ -935,3 +935,91 @@ pub fn mir_shard_hir_residency_abort_context_v1() -> text:
     val suffix = if held.len() > 8: " (+{held.len() - 8} more)" else: ""
     val held_joined = preview.join(", ")
     "{counters} held_full=[{held_joined}{suffix}]"
+
+# ===== CompileMode.Check non-target dependency HIR residency ================
+#
+# Plain `simple check <file.spl>` loads the target file and its entire
+# transitive import closure (e.g. 368 modules for compiler files), then stops
+# after Phase 3 without ever lowering to MIR. Keeping full HIR function bodies
+# for all non-target imported dependencies exhausted >8 GB in the no-GC runtime
+# (bug check_of_compiler_file_needs_over_8_gb_2026-12-31).
+#
+# Non-target imported dependencies project to interface-only HIR (bodies
+# dropped, dead-weight & unused foreign-callable symbol replicas pruned) inside
+# their per-file transient scope BEFORE promotion, while explicit Check targets
+# keep full HIR bodies and run every semantic/typecheck/safety/hardening pass.
+# State is per-Check-run and completely separate from MIR-shard/unit arms.
+
+pub const CHECK_INTERFACE_HIR_ENV_V1: text = "SIMPLE_CHECK_INTERFACE_HIR"
+
+# "" when `CompileMode.Check` may project non-target imported dependencies to
+# interface-only HIR inside their per-file transient scope; otherwise a named
+# refusal. Default ON when unset or "1"; "0" disables.
+@allow(primitive_api) # reason: driver-internal check residency arm predicate over raw env and mode flags
+pub fn check_mode_hir_residency_refusal_v1(
+    raw_flag: text,
+    is_check_mode: bool,
+    target_count: i64,
+    explain_mir: bool,
+    hir_shard_mode: bool
+) -> text:
+    if raw_flag == "0": return "flag-off"
+    if raw_flag != "" and raw_flag != "1": return "flag-invalid"
+    if not is_check_mode: return "not-check-mode"
+    if target_count <= 0: return "no-targets"
+    if explain_mir: return "explain-mir"
+    if hir_shard_mode: return "hir-shard-mode"
+    ""
+
+@allow(primitive_api) # reason: driver-internal check residency row predicate over boolean flags
+pub fn check_mode_row_interface_only_v1(armed: bool, is_target: bool) -> bool:
+    armed and not is_target
+
+var _check_res_armed: bool = false
+var _check_res_kind: Dict<text, text> = {}
+var _check_res_module: Dict<text, text> = {}
+var _check_res_bodies_dropped: i64 = 0
+
+@allow(primitive_api) # reason: per-run check residency telemetry reset taking armed boolean
+pub fn check_mode_hir_residency_reset_v1(armed: bool = false):
+    _check_res_armed = armed
+    _check_res_kind = {}
+    _check_res_module = {}
+    _check_res_bodies_dropped = 0
+
+@allow(primitive_api) # reason: scalar telemetry accessor for check residency arm state
+pub fn check_mode_hir_residency_armed_v1() -> bool:
+    _check_res_armed
+
+@allow(primitive_api) # reason: per-module check residency telemetry recorder over path/module/kind/count
+pub fn check_mode_hir_residency_note_v1(path: text, module_name: text, kind: text, bodies_dropped: i64):
+    _check_res_kind[path] = kind
+    _check_res_module[path] = module_name
+    if bodies_dropped > 0:
+        _check_res_bodies_dropped = _check_res_bodies_dropped + bodies_dropped
+
+fn _check_res_modules_of_kind(kind: text) -> [text]:
+    var names: [text] = []
+    for path in _check_res_kind.keys():
+        if _check_res_kind[path] == kind and _check_res_module.contains_key(path):
+            names.push(_check_res_module[path])
+    names.sort()
+    names
+
+@allow(primitive_api) # reason: telemetry projection returning sorted full-body check target module names
+pub fn check_mode_hir_residency_full_modules_v1() -> [text]:
+    _check_res_modules_of_kind("full")
+
+@allow(primitive_api) # reason: telemetry projection returning sorted interface-only check dependency module names
+pub fn check_mode_hir_residency_interface_modules_v1() -> [text]:
+    _check_res_modules_of_kind("interface")
+
+@allow(primitive_api) # reason: scalar telemetry count of non-target dependency bodies dropped in check mode
+pub fn check_mode_hir_residency_bodies_dropped_v1() -> i64:
+    _check_res_bodies_dropped
+
+@allow(primitive_api) # reason: compact telemetry summary line for check-mode HIR residency
+pub fn check_mode_hir_residency_counters_v1() -> text:
+    val iface_count = _check_res_modules_of_kind("interface").len()
+    val full_count = _check_res_modules_of_kind("full").len()
+    "hir_interface_only={iface_count} hir_full={full_count} bodies_dropped={_check_res_bodies_dropped}"

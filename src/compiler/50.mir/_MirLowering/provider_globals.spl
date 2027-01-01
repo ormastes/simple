@@ -577,7 +577,7 @@ impl MirLowering:
                 self.global_symbol_ids[imported_id] = true
                 self.global_statics_by_id[imported_id] = declaration
                 match semantic_type.kind:
-                    case HirTypeKind.Dict(_, _):
+                    case HirTypeKind.Dict(_, _) | HirTypeKind.Function(_, _, _):
                         self.register_global_dict_symbol_type_v1(imported_id, semantic_type)
                     case _: ()
                 if needs_initialization:
@@ -618,3 +618,60 @@ impl MirLowering:
         for key in demanded.keys():
             if not found.has(key):
                 self.error_fatal("missing provider declaration for imported global '{key}'", None)
+
+    me register_imported_untyped_callable_returns_v1(module: HirModule, providers: [HirModule]):
+        """Populate `self.fn_return_types` for imported non-generic callables
+        whose surface symbol carries no `type_` (declared without `->`), using
+        the provider module's own lowered `HirFunction.return_type`."""
+        self.fn_return_types = {}
+        val consumer_owner = self.canonical_module_owner_v1(module.name)
+        var wanted_by_key: Dict<text, [i64]> = {}
+        var wanted_owners: Dict<text, bool> = {}
+        for raw_sid in module.symbols.symbols.keys():
+            val sid: i64 = raw_sid
+            val sym: HirSymbol = module.symbols.symbols[sid]
+            match sym.kind:
+                case SymbolKind.Function | SymbolKind.Method: ()
+                case _: continue
+            if sym.type_.? or sym.generic_param_count > 0:
+                continue
+            val raw_owner = sym.defining_module ?? ""
+            if raw_owner == "":
+                continue
+            val owner = self.canonical_module_owner_v1(raw_owner)
+            if owner == "" or owner == consumer_owner:
+                continue
+            val key = mir_provider_callable_key(owner, sym.name)
+            var ids = if wanted_by_key.has(key): wanted_by_key[key] else: []
+            ids.push(sid)
+            wanted_by_key[key] = ids
+            wanted_owners[owner] = true
+        if wanted_by_key.len() == 0:
+            return
+        for raw_provider in providers:
+            val provider: HirModule = raw_provider
+            val provider_owner = self.canonical_module_owner_v1(provider.name)
+            if not wanted_owners.has(provider_owner):
+                continue
+            for raw_fn_key in provider.functions.keys():
+                val fn_: HirFunction = provider.functions[raw_fn_key]
+                if fn_ == None or fn_.type_params.len() > 0:
+                    continue
+                val display = provider.symbols.symbol_display_name(fn_.symbol, fn_.name)
+                val key_display = mir_provider_callable_key(provider_owner, display)
+                val key_name = mir_provider_callable_key(provider_owner, fn_.name)
+                var matched_ids: [i64] = []
+                if wanted_by_key.has(key_display):
+                    for mid in wanted_by_key[key_display]:
+                        matched_ids.push(mid)
+                if key_name != key_display and wanted_by_key.has(key_name):
+                    for mid in wanted_by_key[key_name]:
+                        matched_ids.push(mid)
+                if matched_ids.len() == 0:
+                    continue
+                val relocated = self.relocate_provider_type(fn_.return_type, provider.symbols)
+                match relocated.kind:
+                    case HirTypeKind.Infer(_, _) | HirTypeKind.Error: continue
+                    case _: ()
+                for mid in matched_ids:
+                    self.fn_return_types[mid] = relocated

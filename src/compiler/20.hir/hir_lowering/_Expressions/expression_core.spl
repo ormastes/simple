@@ -1069,6 +1069,10 @@ impl HirLowering:
                             case HirTypeKind.Function(_, returned, _):
                                 return self.named_owner_for_hir_type(returned)
                             case _: ()
+                    else:
+                        val fn_ret_key = "#fn_ret#" + callee_symbol.id.to_text()
+                        if self.class_method_return_types_by_name.has(fn_ret_key):
+                            return self.named_owner_for_hir_type(self.class_method_return_types_by_name[fn_ret_key])
             case HirExprKind.MethodCall(_, _, _, mc_res):
                 val mc_method_id = match mc_res:
                     case MethodResolution.StaticMethod(_, mid): mid
@@ -1572,6 +1576,9 @@ impl HirLowering:
                         return None
                     return Some(substituted)
                 if val fn_sym = self.symbols.get_symbol_raw(callee_symbol.id):
+                    if fn_sym.kind == SymbolKind.Function and fn_sym.generic_param_count == 0 and fn_sym.type_.is_none():
+                        if self.class_method_return_types_by_name.has(ret_key):
+                            return Some(self.class_method_return_types_by_name[ret_key])
                     if fn_sym.kind == SymbolKind.Function and fn_sym.generic_param_count > 0:
                         if val fn_sig = fn_sym.type_:
                             val tp_names = if self.struct_type_param_names_by_name.has(tp_key): self.struct_type_param_names_by_name[tp_key] else: []
@@ -2485,7 +2492,13 @@ impl HirLowering:
                     # `Enum.Variant` is never hijacked by a same-module symbol.
                     val fld_base_sym = _hir_expr_symbol_or_invalid(fld_lowered_base.kind)
                     if fld_base_sym.is_valid():
-                        if not self.symbols.symbol_is_type_declaration_scalar_raw(fld_base_sym.id):
+                        if self.symbols.symbol_is_type_declaration_scalar_raw(fld_base_sym.id):
+                            if val static_method_sym = self.symbols.lookup_method_in_type_raw(fld_base_sym.id, fld_name_t):
+                                if val static_sym_info = self.symbols.get_symbol_raw(static_method_sym.id):
+                                    if static_sym_info.kind == SymbolKind.Function and static_sym_info.generic_param_count == 0 and self.owner_type_param_names_raw(fld_base_sym.id).len() == 0:
+                                        val static_callable_name = self.symbols.symbol_display_name(static_method_sym, fld_name_t)
+                                        return HirExpr(kind: _hir_callable_named_var_payload(static_method_sym, static_callable_name), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: e.span), span: e.span)
+                        else:
                             if val fld_base_symbol = self.symbols.get_symbol_raw(fld_base_sym.id):
                                 if val module_name = fld_base_symbol.defining_module:
                                     val module_callable = self.module_member_callable_v1(fld_base_symbol, module_name, fld_name_t)
@@ -2529,11 +2542,6 @@ impl HirLowering:
                         if val fld_tuple_found = fld_tuple_elem_type:
                             fld_tuple_has_type = true
                             fld_tuple_type = HirType(kind: fld_tuple_found.kind, span: e.span)
-                        # The index literal carries the BASE's span: MIR
-                        # (index_is_tuple_positional) reads that as "positional
-                        # `t.N`", so an `Any` receiver keeps the native tuple
-                        # word read instead of rt_index_get. A source `x[N]`
-                        # literal always has its own token span.
                         return HirExpr(
                             kind: HirExprKind.Index(fld_lowered_base, HirExpr(kind: HirExprKind.IntLit(fld_tuple_idx, None), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: e.span), span: fld_lowered_base.span)),
                             has_type_: fld_tuple_has_type,

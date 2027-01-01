@@ -214,8 +214,8 @@ and `bootstrap-from-scratch.sh` without breaking existing hash-sealed contracts:
 - **Optional Phase 6 & Phase 7 (`phase6.shs`, `phase7.shs`):** Advisory lanes that exit
   `75` with a `SKIP: <reason>` line recorded in `summary.sdn` when prerequisites are absent.
   `phase6.shs` (`--with-p6`) runs `scripts/check/check-cranelift-aot-aggregates.shs` against
-  the P4 release compiler; `phase7.shs` (`--with-p7`) always prints
-  `SKIP: pure-Simple linker not implemented (todo 804)`.
+  the P4 release compiler; `phase7.shs` (`--with-p7`) prints
+  `SKIP: <reason>` without a phase-4 compiler (todo 804: the full relink has no live receipt yet).
 - **Protected script policy:** `phase3.shs`, `phase4.shs`, and `phase5.shs` all carry the
   top-12 `PROTECTED BOOTSTRAP SCRIPT` banner and are guarded in CI by
   `scripts/check/check-protected-bootstrap-user-permission.shs` (`allow-protected-bootstrap-change`).

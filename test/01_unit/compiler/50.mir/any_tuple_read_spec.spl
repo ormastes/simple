@@ -1,0 +1,160 @@
+# @req REQ-BUG-NATIVE-SPEC-MATCHER-AGGREGATE-EQ
+# @cover src/compiler/50.mir/_MirLoweringExpr/tuple_dict_key_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_index_return_match_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_option_handles_v1.spl
+#
+# A tuple in an `any` is a runtime tuple: every place that puts one in boxes it,
+# and every place that takes one out reads that layout. Each program is compiled
+# and run with SIMPLE_BOOTSTRAP unset and with SIMPLE_BOOTSTRAP=1.
+# Bug: doc/08_tracking/bug/any_tuple_readers_use_native_layout_2026-12-30.md
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get_opt, env_set_process, env_remove_process}
+use test.helpers.native_program_run.{native_program_output}
+
+val READ_SRC = r"""
+# positional reads of every member kind; prints: ab 42 | 2305843009213693952 2.5 true | nested 7 | 9 | 20 | 3 | 5 | true
+struct Pt:
+    x: i64
+    y: i64
+fn t0(v: any) -> text: v.0
+fn i1(v: any) -> i64: v.1
+fn f1(v: any) -> f64: v.1
+fn b1(v: any) -> bool: v.1
+fn n1(v: any) -> i64:
+    val inner: any = v.1
+    inner.1
+fn l1(v: any) -> i64:
+    val xs: [i64] = v.1
+    xs[1]
+fn d1(v: any) -> i64:
+    val d: {text: i64} = v.1
+    d["k"]
+fn s1(v: any) -> i64:
+    val p: Pt = v.1
+    p.y
+fn a1(v: any) -> any: v.1
+fn main():
+    print "1 {t0(("ab", 42))} {i1(("ab", 42))}"
+    print "2 {i1(("a", 2305843009213693952))} {i1(("a", -9))}"
+    print "3 {f1(("a", 2.5))} {b1(("a", true))} {b1(("a", false))}"
+    print "4 {n1(("a", ("b", 7)))}"
+    print "5 {l1(("a", [8, 9]))}"
+    print "6 {d1(("a", {"k": 20}))}"
+    print "7 {s1(("a", Pt(x: 1, y: 3)))}"
+    print "8 {a1(("a", 5))} {a1(("a", "z"))} {a1(("a", 1.5))}"
+    print "9 {b1((1, true))} {i1((true, 6))}"
+"""
+val READ_WANT = """1 ab 42
+2 2305843009213693952 -9
+3 2.5 true false
+4 7
+5 9
+6 20
+7 3
+8 5 z 1.5
+9 true 6
+"""
+
+val OUT_SRC = r"""
+# where an any enters a tuple place
+struct Hold:
+    p: (text, i64)
+fn give(v: any) -> (text, i64): v
+fn give2(v: any) -> (text, i64):
+    return v
+fn take(p: (text, i64)) -> text: "{p.0}{p.1}"
+fn des(v: any) -> text:
+    val (a, b) = v
+    "{a}{b}"
+fn asg(v: any) -> text:
+    var p: (text, i64) = ("", 0)
+    p = v
+    "{p.0}{p.1}"
+fn cst(v: any) -> text:
+    val p = v as (text, i64)
+    "{p.0}{p.1}"
+fn lp(vs: [any]) -> text:
+    var out = ""
+    for e in vs:
+        val p: (text, i64) = e
+        out = out + p.0 + "{p.1}{e.1}"
+    out
+fn lp2(vs: [any]) -> text:
+    var out = ""
+    for (k, n) in vs:
+        out = out + "{k}{n}"
+    out
+fn lst(v: any) -> text:
+    var ps: [(text, i64)] = []
+    ps.push(v)
+    val qs: [(text, i64)] = [v]
+    "{ps[0].0}{ps[0].1}{qs[0].1}"
+fn opt(v: any?) -> text:
+    if val w = v:
+        val p: (text, i64) = w
+        return "{p.0}{p.1}"
+    "none"
+fn opt2(v: any?) -> text:
+    val w: any = v ?? nil
+    if w == nil: return "none"
+    val p: (text, i64) = w
+    "{p.0}{p.1}"
+fn main():
+    val v: any = ("a", 2)
+    val g = give(v)
+    print "1 {g.0}{g.1}"
+    val h = give2(v)
+    print "2 {h.0}{h.1}"
+    print "3 {take(v)}"
+    print "4 {des(v)}"
+    print "5 {asg(v)}"
+    print "6 {cst(v)}"
+    print "7 {lp([v, ("b", 3)])}"
+    print "8 {lp2([v, ("b", 3)])}"
+    print "9 {lst(v)}"
+    print "10 {opt(v)} {opt(nil)} {opt(("c", 4))}"
+    print "11 {opt2(v)} {opt2(nil)} {opt2(("c", 4))}"
+    val k = Hold(p: v)
+    print "12 {k.p.0}{k.p.1}"
+"""
+val OUT_WANT = """1 a2
+2 a2
+3 a2
+4 a2
+5 a2
+6 a2
+7 a22b33
+8 a2b3
+9 a22
+10 a2 none c4
+11 a2 none c4
+12 a2
+"""
+
+fn restore(name: text, before: text?):
+    if val old = before: env_set_process(name, old) else: env_remove_process(name)
+
+fn output_in_mode(source: text, name: text, bootstrap: bool) -> text:
+    val mode = env_get_opt("SIMPLE_BOOTSTRAP")
+    val unit = env_get_opt("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE")
+    if bootstrap: env_set_process("SIMPLE_BOOTSTRAP", "1") else: env_remove_process("SIMPLE_BOOTSTRAP")
+    # As in a worker of native-build --entry-closure.
+    env_set_process("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE", "1")
+    val printed = native_program_output(source, name)
+    restore("SIMPLE_BOOTSTRAP", mode)
+    restore("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE", unit)
+    printed
+
+describe "a tuple in an any, compiled":
+    it "reads the members of an any by position":
+        expect(output_in_mode(READ_SRC, "any_tuple_read_0", false)).to_equal(READ_WANT)
+
+    it "reads the members of an any by position with SIMPLE_BOOTSTRAP=1":
+        expect(output_in_mode(READ_SRC, "any_tuple_read_1", true)).to_equal(READ_WANT)
+
+    it "takes a tuple out of an any at every place":
+        expect(output_in_mode(OUT_SRC, "any_tuple_out_0", false)).to_equal(OUT_WANT)
+
+    it "takes a tuple out of an any at every place with SIMPLE_BOOTSTRAP=1":
+        expect(output_in_mode(OUT_SRC, "any_tuple_out_1", true)).to_equal(OUT_WANT)

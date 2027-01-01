@@ -156,6 +156,17 @@ pub fn next_server_uni_stream_id(current: i64) -> i64:
 # QuicStream — mutable stream with buffers
 # ============================================================================
 
+# Every second packet of a window of 256 KiB can be missing.
+val QUIC_MAX_GAPS: i64 = 128
+
+fn _stream_join(mut pieces: [(i64, [u8])], offset: i64, data: [u8]):
+    """Add a piece at the end; one that follows on the last becomes part of it."""
+    val last = pieces.len() - 1
+    if last >= 0 and pieces[last].0 + pieces[last].1.len() == offset:
+        pieces[last] = (pieces[last].0, pieces[last].1 + data)
+    else:
+        pieces.push((offset, data))
+
 class QuicStream:
     """One QUIC stream: state, buffers, flow control.
 
@@ -170,6 +181,18 @@ class QuicStream:
     recv_offset: i64
     send_offset: i64
     flow_control_limit: i64
+    # Data behind a gap: offset and bytes, in order, without overlaps.
+    ahead: [(i64, [u8])]
+    # Where the data seen so far ends, and where the stream ends (-1: not known).
+    recv_end: i64
+    final_size: i64
+    # RESET_STREAM has been sent.
+    send_reset: bool
+    # Where the unsent part of send_buffer starts, how far the peer lets this side
+    # send, and whether the end of the stream follows the buffer.
+    send_at: i64
+    send_limit: i64
+    send_fin: bool
 
     static fn create(stream_id: i64, flow_limit: i64) -> QuicStream:
         """Create a new stream in Open state with empty buffers."""
@@ -180,7 +203,14 @@ class QuicStream:
             send_buffer: [],
             recv_offset: 0,
             send_offset: 0,
-            flow_control_limit: flow_limit
+            flow_control_limit: flow_limit,
+            ahead: [],
+            recv_end: 0,
+            final_size: -1,
+            send_reset: false,
+            send_at: 0,
+            send_limit: 0,
+            send_fin: false
         )
 
     me enqueue_send(data: [u8]):
@@ -193,23 +223,53 @@ class QuicStream:
             i = i + 1
 
     me receive_data(data: [u8], offset: i64) -> [u8]:
-        """Take the data at this stream offset and return the part that is new.
-
-        Data behind a gap is not taken; it is taken when it comes again in order.
-        """
+        """Take the data at this stream offset and return the bytes that can be read
+        now. Data behind a gap waits; with QUIC_MAX_GAPS gaps it is dropped."""
         var fresh: [u8] = []
-        if offset >= 0 and offset <= self.recv_offset and not self.remote_finished():
-            var i = self.recv_offset - offset
-            while i < data.len():
-                fresh.push(data[i])
-                self.recv_buffer.push(data[i])
-                i = i + 1
-            self.recv_offset = self.recv_offset + fresh.len()
+        if offset < 0 or data.len() == 0 or self.remote_finished():
+            return fresh
+        if offset + data.len() > self.recv_end:
+            self.recv_end = offset + data.len()
+        if offset > self.recv_offset:
+            if self.ahead.len() < QUIC_MAX_GAPS:
+                self._keep(data, offset)
+            return fresh
+        self._read(fresh, data, offset)
+        while self.ahead.len() > 0 and self.ahead[0].0 <= self.recv_offset:
+            self._read(fresh, self.ahead[0].1, self.ahead[0].0)
+            self.ahead = self.ahead.slice(1, self.ahead.len())
         fresh
 
+    me _read(mut fresh: [u8], data: [u8], offset: i64):
+        var i = self.recv_offset - offset
+        while i < data.len():
+            fresh.push(data[i])
+            self.recv_buffer.push(data[i])
+            self.recv_offset = self.recv_offset + 1
+            i = i + 1
+
+    me _keep(data: [u8], offset: i64):
+        """Put the parts that are new between the pieces that wait."""
+        var out: [(i64, [u8])] = []
+        var start = offset
+        var rest = data
+        for piece in self.ahead:
+            val before = piece.0 - start
+            if before > 0 and rest.len() > 0:
+                _stream_join(out, start, rest.slice(0, if before < rest.len(): before else: rest.len()))
+            _stream_join(out, piece.0, piece.1)
+            val covered = piece.0 + piece.1.len() - start
+            if covered > 0:
+                start = start + covered
+                rest = if covered < rest.len(): rest.slice(covered, rest.len()) else: []
+        if rest.len() > 0:
+            _stream_join(out, start, rest)
+        self.ahead = out
+
     me receive_fin(final_size: i64) -> bool:
-        """The peer ends the stream at this offset. True once: when everything
-        before it is here."""
+        """The peer ends the stream at this offset, or -1 when that is not known.
+        True once: when everything before it is here."""
+        self.final_size = final_size
         if self.recv_offset != final_size or self.remote_finished():
             return false
         self.apply_event(StreamEvent.RemoteFinished)
@@ -219,6 +279,13 @@ class QuicStream:
         """True once the peer has ended its side."""
         match self.state:
             case HalfClosedRemote: true
+            case Closed: true
+            case _: false
+
+    fn local_finished() -> bool:
+        """True once this side has ended its side."""
+        match self.state:
+            case HalfClosedLocal: true
             case Closed: true
             case _: false
 

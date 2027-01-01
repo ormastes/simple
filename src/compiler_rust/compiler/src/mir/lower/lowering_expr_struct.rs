@@ -24,7 +24,13 @@ impl<'a> MirLowerer<'a> {
                 .and_then(|ft| self.type_registry.and_then(|tr| tr.get_array_element(ft)))
                 .is_some();
             let reg = match (&field.kind, decl_ty) {
+                (HirExprKind::Array(elems), Some(ft)) if self.is_f64_lane_literal(elems, ft) => {
+                    self.lower_f64_lane_literal(elems)?
+                }
                 (HirExprKind::Array(elems), Some(ft)) if decl_is_array => self.lower_array_expr(elems, ft)?,
+                (HirExprKind::ArrayRepeat { value, count }, Some(ft)) if self.is_f64_lane_repeat(value, ft) => {
+                    self.lower_f64_array_repeat_expr(value, count, ft)?
+                }
                 (HirExprKind::ArrayRepeat { value, count }, Some(ft)) if decl_is_array => {
                     self.lower_array_repeat_expr(value, count, ft)?
                 }
