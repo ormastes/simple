@@ -1,0 +1,467 @@
+#![allow(primitive_api)] # Raw WebAssembly bytes, value slots and step counts
+# Purpose and audience: parity of the WebAssembly native tier with the
+# interpreter, for engineers changing the producer, the tier or the seed's JIR.
+# @tag:in-development
+# Tracks: TODO 584 - native code needs a seed whose jit_jir.rs lowers memory
+# opcodes. An older seed refuses the module with E-JIR-020 and every call stays
+# in the interpreter: results agree, the native call counts here do not. The tag
+# comes off when the deployed seed is replaced.
+# @cover src/lib/nogc_sync_mut/js/wasm/wasm_jir_tier.spl
+# @cover src/lib/nogc_sync_mut/js/wasm/wasm_jir_lower.spl
+# @req REQ-SSPEC-LIB
+# design: doc/05_design/compiler/jit/shared_hotspot_execution_service.md (section 8.7)
+
+"""
+WebAssembly Native Tier Parity Specification
+
+Two instances of one module get the same call sequence, one through
+`wasm_invoke`, one through `wasm_tier_invoke`. After every call the status,
+results, trap text, step count, globals, dirty range and memory must agree.
+Counters prove which calls ran natively and which were discarded.
+
+Run: `simple test test/01_unit/lib/nogc_sync_mut/js/wasm/wasm_jir_tier_spec.spl`.
+"""
+
+use std.spec.step
+use std.spec.*
+use std.nogc_sync_mut.js.wasm.wasm_module.*
+use std.nogc_sync_mut.js.wasm.wasm_decode.{wasm_decode_module}
+use std.nogc_sync_mut.js.wasm.wasm_engine_store.{WasmEngineStore}
+use std.nogc_sync_mut.js.wasm.wasm_exec.*
+use std.nogc_sync_mut.js.wasm.wasm_jir_tier.*
+
+val I32: i64 = 0x7F
+val I64: i64 = 0x7E
+val F64: i64 = 0x7C
+val MIN32: i64 = -2147483648
+val MIN64: i64 = -9223372036854775807 - 1
+
+struct Body:
+    params: [i64]
+    results: [i64]
+    locals: [i64]      # one local each
+    code: [i64]        # without the final end
+
+fn body(params: [i64], results: [i64], locals: [i64], code: [i64]) -> Body:
+    Body(params: params, results: results, locals: locals, code: code)
+
+fn leb(value: i64) -> [i64]:
+    var out: [i64] = []
+    var rest = value
+    while rest > 127:
+        out.push(((rest & 127) | 128))
+        rest = rest >> 7
+    out.push(rest)
+    out
+
+fn sleb(value: i64) -> [i64]:
+    var out: [i64] = []
+    var rest = value
+    while rest < -64 or rest > 63:
+        out.push(((rest & 127) | 128))
+        rest = rest >> 7
+    out.push(rest & 127)
+    out
+
+fn joined(parts: [[i64]]) -> [i64]:
+    var out: [i64] = []
+    for part in parts:
+        for byte in part:
+            out.push(byte)
+    out
+
+fn section(id: i64, payload: [i64]) -> [i64]:
+    joined([[id], leb(payload.len()), payload])
+
+# A module that exports every function as "f". `pages` < 0: no memory.
+# `globals`: value types, all mutable, initialised to zero.
+fn module_of(bodies: [Body], pages: i64, globals: [i64]) -> WasmModule:
+    var types = leb(bodies.len())
+    var functions = leb(bodies.len())
+    var exports = leb(bodies.len())
+    var code = leb(bodies.len())
+    for index in 0..bodies.len():
+        val one = bodies[index]
+        types = joined([types, [0x60], leb(one.params.len()), one.params, leb(one.results.len()), one.results])
+        functions = joined([functions, leb(index)])
+        exports = joined([exports, [1, 0x66, 0], leb(index)])
+        var text_bytes = leb(one.locals.len())
+        for kind in one.locals:
+            text_bytes = joined([text_bytes, [1, kind]])
+        text_bytes = joined([text_bytes, one.code, [0x0B]])
+        code = joined([code, leb(text_bytes.len()), text_bytes])
+    var out = joined([[0, 0x61, 0x73, 0x6D, 1, 0, 0, 0], section(1, types), section(3, functions)])
+    if pages >= 0: out = joined([out, section(5, joined([[1, 0], leb(pages)]))])
+    if globals.len() > 0:
+        var payload = leb(globals.len())
+        for kind in globals:
+            val zero = if kind == 0x7C: [0x44, 0, 0, 0, 0, 0, 0, 0, 0, 0x0B] elif kind == 0x7E: [0x42, 0, 0x0B] elif kind == 0x7D: [0x43, 0, 0, 0, 0, 0x0B] else: [0x41, 0, 0x0B]
+            payload = joined([payload, [kind, 1], zero])
+        out = joined([out, section(6, payload)])
+    wasm_decode_module(joined([out, section(7, exports), section(10, code)]))
+
+class Pair:
+    plain: WasmInstance
+    tiered: WasmInstance
+    tier: WasmJirTier
+
+fn pair_of(m: WasmModule) -> Pair:
+    expect(m.error).to_equal("")
+    var plain = wasm_instance_new(m)
+    var tiered = wasm_instance_new(m)
+    expect(wasm_instance_initialize(plain)).to_equal("")
+    expect(wasm_instance_initialize(tiered)).to_equal("")
+    var tier = WasmJirTier.create(true)
+    tier.max_bailouts = 1000000
+    Pair(plain: plain, tiered: tiered, tier: tier)
+
+fn difference(a: WasmInstance, b: WasmInstance) -> text:
+    if a.trap != b.trap: return "trap {a.trap} / {b.trap}"
+    if a.trap == "" and "{a.results}" != "{b.results}": return "results {a.results} / {b.results}"
+    if a.steps != b.steps: return "steps {a.steps} / {b.steps}"
+    if "{a.globals}" != "{b.globals}": return "globals {a.globals} / {b.globals}"
+    if a.dirty_lo != b.dirty_lo or a.dirty_hi != b.dirty_hi: return "dirty {a.dirty_lo}..{a.dirty_hi} / {b.dirty_lo}..{b.dirty_hi}"
+    # every byte either instance wrote since the last call
+    if a.dirty_lo >= 0:
+        for at in a.dirty_lo..a.dirty_hi:
+            if a.memory[at] != b.memory[at]: return "byte {at}"
+        for at in (a.dirty_lo >> 3)..((a.dirty_hi + 7) >> 3):
+            if a.mem_words[at] != b.mem_words[at]: return "word {at}"
+    ""
+
+# Calls both; "" when they agree, with the trap as the second result.
+fn call_both(mut p: Pair, func: i64, args: [i64]) -> (text, text):
+    val want = wasm_invoke(p.plain, func, args)
+    val got = wasm_tier_invoke(p.tier, p.tiered, func, args)
+    if want != got: return ("status {want} / {got} for {func} {args}", "")
+    val diff = difference(p.plain, p.tiered)
+    if diff != "": return ("{diff} for {func} {args}", "")
+    ("", p.plain.trap)
+
+# Expects agreement and exactly this outcome: a result, or a trap text.
+fn same_outcome(mut p: Pair, func: i64, args: [i64], outcome: text):
+    val (diff, trap) = call_both(p, func, args)
+    expect(diff).to_equal("")
+    if trap != "": expect(trap).to_equal(outcome)
+    else: expect("{p.tiered.results}").to_equal(outcome)
+
+# One function per opcode over (kind, kind) or (kind).
+fn operators(ops: [i64], kinds: [i64], result: i64) -> [Body]:
+    var out: [Body] = []
+    for op in ops:
+        out.push(body(kinds, [result], [], if kinds.len() == 2: [0x20, 0, 0x20, 1, op] else: [0x20, 0, op]))
+    out
+
+# Every operator over every operand tuple. Returns [agreeing calls, traps].
+fn sweep(bodies: [Body], values: [i64]) -> [i64]:
+    var p = pair_of(module_of(bodies, -1, []))
+    var agreed = 0
+    var traps = 0
+    for func in 0..bodies.len():
+        for a in values:
+            var tuples: [[i64]] = [[a]]
+            if bodies[func].params.len() == 2:
+                tuples = []
+                for b in values:
+                    tuples.push([a, b])
+            for args in tuples:
+                val (diff, trap) = call_both(p, func, args)
+                if diff != "":
+                    expect(diff).to_equal("")
+                    return [-1, traps]
+                agreed = agreed + 1
+                if trap != "": traps = traps + 1
+    expect(p.tier.native_calls).to_equal(agreed - traps)
+    expect(p.tier.bailouts).to_equal(traps)
+    p.tier.close("done")
+    [agreed, traps]
+
+describe "WebAssembly native tier: numbers":
+    it "agrees on i32 operators, wraparound and division traps included":
+        # @req REQ-SSPEC-LIB
+        val ops = operators([0x6A, 0x6B, 0x6C, 0x6D, 0x6E, 0x6F, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78,
+            0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, 0x4E, 0x4F], [I32, I32], I32)
+        # 25 operators, 6 * 6 pairs; 4 divisions by zero for 6 dividends, one MIN / -1
+        expect(sweep(ops, [0, 1, -1, 33, MIN32, 2147483647])).to_equal([900, 25])
+
+    it "agrees on i64 operators":
+        # @req REQ-SSPEC-LIB
+        val arithmetic = operators([0x7C, 0x7D, 0x7E, 0x7F, 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8A], [I64, I64], I64)
+        expect(sweep(arithmetic, [0, 1, -1, 65, MIN64, 9223372036854775807])).to_equal([540, 25])
+        val compares = operators([0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A], [I64, I64], I32)
+        expect(sweep(compares, [0, 1, -1, MIN64])).to_equal([160, 0])
+
+    it "agrees on tests, width changes and sign extension":
+        # @req REQ-SSPEC-LIB
+        val from32 = operators([0x45, 0xC0, 0xC1], [I32], I32)
+        expect(sweep(from32, [0, 127, 128, 255, 32768, 65535, -1, MIN32])).to_equal([24, 0])
+        val widen = operators([0xAC, 0xAD], [I32], I64)
+        expect(sweep(widen, [0, 1, -1, MIN32])).to_equal([8, 0])
+        val from64 = operators([0xC2, 0xC3, 0xC4], [I64], I64)
+        expect(sweep(from64, [128, 32768, 2147483648, 4294967295, -1, MIN64])).to_equal([18, 0])
+        val narrow = operators([0xA7, 0x50], [I64], I32)
+        expect(sweep(narrow, [0, 4294967296, 2147483648, -1])).to_equal([8, 0])
+        step("exact values")
+        var p = pair_of(module_of(joined_bodies(from32, joined_bodies(widen, narrow)), -1, []))
+        same_outcome(p, 1, [128], "[-128]")
+        same_outcome(p, 3, [-1], "[-1]")
+        same_outcome(p, 4, [-1], "[4294967295]")
+        same_outcome(p, 5, [2147483648], "[-2147483648]")
+        p.tier.close("done")
+
+    it "agrees on f64 operators and traps on conversions out of range":
+        # @req REQ-SSPEC-LIB
+        # 0, -0, 1.5, -2147483648.9, 1e300, infinity, NaN
+        val doubles = [0, MIN64, 4609434218613702656, -4476578029604385587, 9094988921128908188, 9218868437227405312, 9221120237041090560]
+        # 11 operators, 7 * 7 pairs
+        expect(sweep(joined_bodies(operators([0xA0, 0xA1, 0xA2, 0xA3], [F64, F64], F64), operators([0x61, 0x62, 0x63, 0x64, 0x65, 0x66], [F64, F64], I32)), doubles)[0]).to_equal(490)
+        expect(sweep(operators([0x99, 0x9A], [F64], F64), doubles)).to_equal([14, 0])
+        expect(sweep(operators([0xBD], [F64], I64), doubles)).to_equal([7, 0])
+        expect(sweep(operators([0xB7, 0xB8], [I32], F64), [0, 1, -1, MIN32])).to_equal([8, 0])
+        expect(sweep(operators([0xB9, 0xBA, 0xBF], [I64], F64), [0, 9007199254740993, -1, MIN64])).to_equal([12, 0])
+        step("the last value in range and the first one out of it")
+        var p = pair_of(module_of(joined_bodies(operators([0xAA, 0xAB], [F64], I32), operators([0xB0], [F64], I64)), -1, []))
+        same_outcome(p, 0, [-4476578029604385587], "[-2147483648]")          # -2147483648.9
+        same_outcome(p, 0, [-4476578029604175872], "integer overflow")        # -2147483649.0
+        same_outcome(p, 0, [4746794007248502784], "integer overflow")         # 2147483648.0
+        same_outcome(p, 1, [4751297606874824704], "[-1]")                     # 4294967295.5
+        same_outcome(p, 1, [4751297606875873280], "integer overflow")         # 4294967296.0
+        same_outcome(p, 1, [-4616189618054758400], "integer overflow")        # -1.0
+        same_outcome(p, 2, [-4332462841530417152], "[-9223372036854775808]")
+        same_outcome(p, 2, [4890909195324358656], "integer overflow")
+        same_outcome(p, 2, [9221120237041090560], "invalid conversion to integer")
+        expect(p.tier.native_calls).to_equal(3)
+        expect(p.tier.bailouts).to_equal(6)
+        expect(p.tier.last_bailout).to_equal("jir trap 258")
+        p.tier.close("done")
+
+fn joined_bodies(left: [Body], right: [Body]) -> [Body]:
+    var out: [Body] = []
+    for one in left:
+        out.push(one)
+    for one in right:
+        out.push(one)
+    out
+
+describe "WebAssembly native tier: control and calls":
+    it "agrees on loops, tables, block values and early returns":
+        # @req REQ-SSPEC-LIB
+        var p = pair_of(module_of([
+            # sum of n..1, and n itself through a returned `if`
+            body([I32], [I32], [I32], [
+                0x20, 0, 0x45, 0x04, 0x40, 0x41, 7, 0x0F, 0x0B,
+                0x03, 0x40, 0x20, 1, 0x20, 0, 0x6A, 0x21, 1, 0x20, 0, 0x41, 1, 0x6B, 0x22, 0, 0x0D, 0, 0x0B, 0x20, 1]),
+            # br_table: 10, 20, default 30
+            body([I32], [I32], [], [
+                0x02, 0x40, 0x02, 0x40, 0x02, 0x40, 0x20, 0, 0x0E, 2, 0, 1, 2, 0x0B, 0x41, 10, 0x0F, 0x0B, 0x41, 20, 0x0F, 0x0B, 0x41, 30]),
+            # a branch that carries a value over two operands left below it
+            body([I32], [I32], [], [
+                0x41, 5, 0x02, I32, 0x41, 1, 0x41, 2, 0x41, 9, 0x20, 0, 0x0D, 0, 0x6A, 0x6A, 0x0B, 0x6A]),
+            # an operand read from a local before the local changes
+            body([I32, I32], [I32], [], [
+                0x20, 0, 0x41, 3, 0x21, 0, 0x20, 0, 0x6B, 0x20, 1, 0x20, 0, 0x22, 1, 0x1A, 0x6C]),
+            # select
+            body([I32], [I64], [], [0x42, 11, 0x42, 22, 0x20, 0, 0x1B])], -1, []))
+        same_outcome(p, 0, [100], "[5050]")
+        same_outcome(p, 0, [0], "[7]")
+        same_outcome(p, 1, [0], "[10]")
+        same_outcome(p, 1, [1], "[20]")
+        same_outcome(p, 1, [2], "[30]")
+        same_outcome(p, 1, [-1], "[30]")
+        same_outcome(p, 2, [1], "[14]")
+        same_outcome(p, 2, [0], "[17]")
+        same_outcome(p, 3, [10, 4], "[28]")
+        same_outcome(p, 4, [1], "[11]")
+        same_outcome(p, 4, [0], "[22]")
+        expect(p.tier.native_calls).to_equal(11)
+        # evidence from the generated prologue, not from the host's counter
+        expect(p.tier.native_entries(1)).to_equal(4)
+        p.tier.close("done")
+
+    it "agrees on recursion, on i64 callees and at the call depth limit":
+        # @req REQ-SSPEC-LIB
+        var p = pair_of(module_of([
+            # fib
+            body([I32], [I32], [], [0x20, 0, 0x41, 2, 0x48, 0x04, I32, 0x20, 0, 0x05, 0x20, 0, 0x41, 1, 0x6B, 0x10, 0, 0x20, 0, 0x41, 2, 0x6B, 0x10, 0, 0x6A, 0x0B]),
+            # factorial in i64
+            body([I64], [I64], [], [0x20, 0, 0x50, 0x04, I64, 0x42, 1, 0x05, 0x20, 0, 0x20, 0, 0x42, 1, 0x7D, 0x10, 1, 0x7E, 0x0B]),
+            # its low half: an i32 function over an i64 callee
+            body([I64], [I32], [], [0x20, 0, 0x10, 1, 0xA7]),
+            # depth n
+            body([I32], [], [], [0x20, 0, 0x04, 0x40, 0x20, 0, 0x41, 1, 0x6B, 0x10, 3, 0x0B])], -1, []))
+        same_outcome(p, 0, [12], "[144]")
+        same_outcome(p, 1, [20], "[2432902008176640000]")
+        same_outcome(p, 2, [20], "[-2102132736]")
+        same_outcome(p, 3, [12000], "[]")
+        expect(p.tier.native_calls).to_equal(4)
+        same_outcome(p, 3, [12001], "call stack exhausted")
+        expect(p.tier.native_calls).to_equal(4)
+        expect(p.tier.last_bailout).to_equal("jir trap 259")
+        p.tier.close("done")
+
+    it "stops at the same step as the interpreter":
+        # @req REQ-SSPEC-LIB
+        val m = module_of([
+            body([I32], [I32], [], [0x03, 0x40, 0x20, 0, 0x41, 1, 0x6B, 0x22, 0, 0x0D, 0, 0x0B, 0x20, 0]),
+            body([], [], [], [0x03, 0x40, 0x0C, 0, 0x0B])], -1, [])
+        var p = pair_of(m)
+        same_outcome(p, 0, [50], "[0]")
+        # 5 a round, then local.get and return
+        expect(p.tiered.steps).to_equal(252)
+        for budget in [251, 252, 253]:
+            p.plain.max_steps = budget
+            p.tiered.max_steps = budget
+            same_outcome(p, 0, [50], if budget < 252: "step budget exceeded" else: "[0]")
+        expect(p.tier.native_calls).to_equal(3)
+        expect(p.tier.last_bailout).to_equal("wasm-jir-step-budget")
+        step("a loop that never ends")
+        same_outcome(p, 1, [], "step budget exceeded")
+        expect(p.tier.last_bailout).to_contain("step limit")
+        p.tier.close("done")
+
+    it "traps on unreachable":
+        # @req REQ-SSPEC-LIB
+        var p = pair_of(module_of([body([I32], [I32], [], [0x20, 0, 0x04, 0x40, 0x00, 0x0B, 0x41, 4])], -1, []))
+        same_outcome(p, 0, [0], "[4]")
+        same_outcome(p, 0, [1], "unreachable")
+        expect(p.tier.last_bailout).to_equal("jir trap 257")
+        p.tier.close("done")
+
+# i32 address, i64 value -> stores 8 bytes at 16, then the value at the address
+fn two_stores() -> Body:
+    body([I32, I64], [], [], [0x41, 16, 0x20, 1, 0x37, 0, 0, 0x20, 0, 0x20, 1, 0x37, 0, 0])
+
+fn load64() -> Body:
+    body([I32], [I64], [], [0x20, 0, 0x29, 0, 0])
+
+describe "WebAssembly native tier: memory and globals":
+    it "agrees on every width at the start and the end of memory":
+        # @req REQ-SSPEC-LIB
+        var bodies: [Body] = [load64()]
+        for op in [0x28, 0x2C, 0x2D, 0x2E, 0x2F]:
+            bodies.push(body([I32], [I32], [], [0x20, 0, op, 0, 0]))
+        for op in [0x30, 0x31, 0x32, 0x33, 0x34, 0x35]:
+            bodies.push(body([I32], [I64], [], [0x20, 0, op, 0, 0]))
+        val loads = bodies.len()
+        for op in [0x36, 0x3A, 0x3B]:
+            bodies.push(body([I32, I32], [], [], [0x20, 0, 0x20, 1, op, 0, 0]))
+        for op in [0x37, 0x3C, 0x3D, 0x3E]:
+            bodies.push(body([I32, I64], [], [], [0x20, 0, 0x20, 1, op, 0, 0]))
+        var p = pair_of(module_of(bodies, 1, []))
+        for address in [3, 65528]:
+            for store in loads..bodies.len():
+                val (stored, _t) = call_both(p, store, [address, -2121141256 + store])
+                expect(stored).to_equal("")
+                for load in 0..loads:
+                    val (loaded, _u) = call_both(p, load, [address])
+                    expect(loaded).to_equal("")
+        # 2 addresses, 7 stores with 12 loads each
+        expect(p.tier.native_calls).to_equal(182)
+        expect(p.tier.bailouts).to_equal(0)
+        p.tier.close("done")
+
+    it "leaves the interpreter's memory behind an out-of-bounds trap":
+        # @req REQ-SSPEC-LIB
+        var p = pair_of(module_of([two_stores(), load64(),
+            body([I32], [I32], [], [0x20, 0, 0x28, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F])], 1, []))
+        same_outcome(p, 0, [24, 5], "[]")
+        expect(p.tier.native_calls).to_equal(1)
+        same_outcome(p, 0, [65529, 77], "out of bounds memory access")
+        expect(p.tier.last_bailout).to_equal("jir trap 256")
+        # the first store happened, the second did not
+        expect(p.tiered.mem_words[2]).to_equal(77)
+        expect(p.tiered.mem_words[8191]).to_equal(0)
+        step("native code sees that state")
+        same_outcome(p, 1, [16], "[77]")
+        same_outcome(p, 1, [24], "[5]")
+        expect(p.tier.native_calls).to_equal(3)
+        step("address plus offset does not wrap, and can not reach the mailbox")
+        same_outcome(p, 2, [1], "out of bounds memory access")
+        same_outcome(p, 2, [-1], "out of bounds memory access")
+        same_outcome(p, 1, [-65536], "out of bounds memory access")
+        p.tier.close("done")
+
+    it "sees interpreter writes and embedder writes":
+        # @req REQ-SSPEC-LIB
+        var p = pair_of(module_of([two_stores(), load64()], 1, []))
+        expect(p.plain.write_byte(40, 9)).to_equal(true)
+        expect(p.tiered.write_byte(40, 9)).to_equal(true)
+        same_outcome(p, 1, [40], "[9]")
+        expect(p.tiered.write_byte(65535, 1)).to_equal(true)
+        expect(p.plain.write_byte(65535, 1)).to_equal(true)
+        same_outcome(p, 1, [65528], "[72057594037927936]")
+        expect(wasm_invoke(p.tiered, 0, [48, 6])).to_equal(WASM_STATUS_OK)
+        expect(wasm_invoke(p.plain, 0, [48, 6])).to_equal(WASM_STATUS_OK)
+        same_outcome(p, 1, [48], "[6]")
+        expect(p.tier.native_calls).to_equal(3)
+        p.tier.close("done")
+
+    it "carries globals of each type both ways":
+        # @req REQ-SSPEC-LIB
+        var p = pair_of(module_of([
+            # g0 += argument; g1 = g0 as i64; g2 = g0 as f64
+            body([I32], [I32], [], [0x23, 0, 0x20, 0, 0x6A, 0x24, 0, 0x23, 0, 0xAC, 0x24, 1, 0x23, 0, 0xB7, 0x24, 2, 0x23, 0])], -1, [I32, I64, F64]))
+        same_outcome(p, 0, [-3], "[-3]")
+        expect(p.tiered.globals).to_equal([-3, -3, -4609434218613702656])
+        p.plain.globals[0] = MIN32
+        p.tiered.globals[0] = MIN32
+        same_outcome(p, 0, [-1], "[2147483647]")
+        expect(p.tier.native_calls).to_equal(2)
+        p.tier.close("done")
+
+    it "returns to the interpreter for good once the memory has grown":
+        # @req REQ-SSPEC-LIB
+        val m = module_of([body([], [I32], [], [0x3F, 0]), body([I32], [I32], [], [0x20, 0, 0x40, 0]), load64()], 1, [])
+        step("growth by guest code")
+        var p = pair_of(m)
+        same_outcome(p, 0, [], "[1]")
+        same_outcome(p, 1, [1], "[1]")
+        expect(p.tier.native_calls).to_equal(1)
+        expect(p.tier.refusal(1)).to_equal("wasm-jir-memory-grow")
+        same_outcome(p, 0, [], "[2]")
+        same_outcome(p, 2, [65536], "[0]")
+        expect(p.tier.native_calls).to_equal(1)
+        expect(p.tier.refusal(0)).to_equal("wasm-jir-memory-grown")
+        step("growth by the embedder")
+        var q = pair_of(m)
+        same_outcome(q, 0, [], "[1]")
+        expect(q.plain.grow_memory(2)).to_equal(1)
+        expect(q.tiered.grow_memory(2)).to_equal(1)
+        same_outcome(q, 0, [], "[3]")
+        expect(q.tier.native_calls).to_equal(1)
+        expect(q.tier.refusal(0)).to_equal("wasm-jir-memory-grown")
+
+describe "WebAssembly native tier: policy":
+    it "closes after three discarded calls":
+        # @req REQ-SSPEC-LIB
+        var p = pair_of(module_of(operators([0x6D], [I32, I32], I32), -1, []))
+        p.tier.max_bailouts = 3
+        for _round in 0..5:
+            same_outcome(p, 0, [1, 0], "integer divide by zero")
+        expect(p.tier.bailouts).to_equal(3)
+        same_outcome(p, 0, [6, 2], "[3]")
+        expect(p.tier.native_calls).to_equal(0)
+        expect(p.tier.refusal(0)).to_equal("wasm-jir-bailout-limit: jir trap 1")
+
+    it "goes native only when a call saves more than the crossing costs, through the engine store":
+        # @req REQ-SSPEC-LIB
+        val m = module_of([body([I32], [I32], [], [0x03, 0x40, 0x20, 0, 0x41, 1, 0x6B, 0x22, 0, 0x0D, 0, 0x0B, 0x20, 0])], -1, [])
+        var store = WasmEngineStore.create()
+        var inst = wasm_instance_new(m)
+        val slot = store.add(4, inst)
+        step("a crossing of ten seconds is never worth it")
+        store.tiers[slot].host_call_us = 10000000
+        for _call in 0..3:
+            expect(store.invoke(slot, inst, 0, [20000])).to_equal(WASM_STATUS_OK)
+        expect(store.tiers[slot].lowerings).to_equal(0)
+        step("one of a microsecond is")
+        store.tiers[slot].host_call_us = 1
+        for _call in 0..3:
+            expect(store.invoke(slot, inst, 0, [20000])).to_equal(WASM_STATUS_OK)
+            expect(inst.results).to_equal([0])
+            expect(inst.steps).to_equal(100002)
+        # the second of the three reaches the call threshold
+        expect(store.tiers[slot].native_entries(0)).to_equal(2)
+        step("a collected instance takes its native code with it")
+        expect(store.sweep_freed([false, false, false, false, true])).to_equal(1)
+        expect(store.tiers.len()).to_equal(0)

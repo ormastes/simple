@@ -1,0 +1,171 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/80.driver/driver_streaming_surface_policy.spl
+# @cover src/compiler/80.driver/driver_phase_gates.spl
+# @cover src/compiler/80.driver/driver_mir_shard_hir_residency_v1.spl
+# @cover src/compiler/80.driver/driver_hir_pipeline_lowering.spl
+"""
+Reproducer for check_of_compiler_file_needs_over_8_gb_2026-12-31:
+Plain `simple check <file.spl>` on a target with imported dependencies must:
+1. Activate the streaming surface route in Phase 2 so dependency ASTs die per
+   file (`ctx.modules` stays empty).
+2. Arm Check-mode dependency HIR residency in Phase 3 so non-target imported
+   dependencies drop ordinary function bodies inside their per-file transient
+   scope before promotion, while keeping full bodies on the target file and
+   preserving all public types, traits, generics, and signatures on dependencies.
+"""
+
+use std.spec.*
+use std.io_runtime.{env_get_opt}
+use std.nogc_sync_mut.io.env_ops.{env_set}
+use compiler.common.driver_core_types.{
+    CompileMode, CompileOptions, SourceFile, driver_core_compile_options_default
+}
+use compiler.driver.driver.{CompilerDriver}
+use compiler.driver.driver_types.{CompileContext}
+use compiler.driver.driver_phase_gates.{
+    driver_streaming_surface_route,
+    driver_check_source_is_target_v1
+}
+use compiler.driver.driver_streaming_surface_policy.{
+    driver_check_streaming_surface_requested_values
+}
+use compiler.driver.driver_mir_shard_hir_residency_v1.{
+    CHECK_INTERFACE_HIR_ENV_V1,
+    check_mode_hir_residency_refusal_v1,
+    check_mode_row_interface_only_v1,
+    check_mode_hir_residency_armed_v1,
+    check_mode_hir_residency_full_modules_v1,
+    check_mode_hir_residency_interface_modules_v1,
+    check_mode_hir_residency_bodies_dropped_v1,
+    check_mode_hir_residency_counters_v1,
+    hir_residency_any_armed_v1
+}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_definitions.{HirFunction}
+
+val DEP_LEAF_SRC: text = "pub struct Vec2:\n    x: i64\n    y: i64\n\npub const UNIT_STEP: i64 = 3\n\npub fn make_vec(x: i64, y: i64) -> Vec2:\n    val sx = x + UNIT_STEP\n    val sy = y + UNIT_STEP\n    Vec2(x: sx, y: sy)\n\npub fn id_val<T>(v: T) -> T:\n    v\n"
+val DEP_MID_SRC: text = "use repro.leaf.\{Vec2, make_vec\}\n\npub fn sum_vec(v: Vec2) -> i64:\n    val total = v.x + v.y\n    total\n\npub fn build_sum(a: i64, b: i64) -> i64:\n    val v = make_vec(a, b)\n    sum_vec(v)\n"
+val TARGET_SRC: text = "use repro.leaf.\{Vec2, UNIT_STEP, id_val\}\nuse repro.mid.\{build_sum\}\n\npub fn target_entry(n: i64) -> i64:\n    val base = build_sum(n, UNIT_STEP)\n    id_val(base)\n"
+
+fn _fn_body_is_empty(function: HirFunction) -> bool:
+    function.body.stmts.len() == 0 and not function.body.has
+
+fn _find_fn(module: HirModule, name: text) -> HirFunction?:
+    for key in module.functions.keys():
+        val f: HirFunction = module.functions[key]
+        if f.name == name:
+            return Some(f)
+    None
+
+fn _make_check_driver(targets: [text]) -> CompilerDriver:
+    var opts = driver_core_compile_options_default()
+    opts.mode = CompileMode.Check
+    opts.cli_mode_text = "check"
+    opts.input_files = targets
+    var driver = CompilerDriver.create(opts)
+    val paths = [
+        "build/check_repro/target.spl",
+        "build/check_repro/mid.spl",
+        "build/check_repro/leaf.spl"
+    ]
+    val mods = ["repro.target", "repro.mid", "repro.leaf"]
+    val contents = [TARGET_SRC, DEP_MID_SRC, DEP_LEAF_SRC]
+    driver.ctx.sources = [
+        SourceFile(path: paths[0], content: contents[0], module_name: mods[0]),
+        SourceFile(path: paths[1], content: contents[1], module_name: mods[1]),
+        SourceFile(path: paths[2], content: contents[2], module_name: mods[2])
+    ]
+    driver.ctx.source_paths_owner = paths
+    driver.ctx.source_authored_paths_owner = paths
+    driver.ctx.source_contents_owner = contents
+    driver.ctx.source_module_names_owner = mods
+    driver.ctx.source_identities_owner = ["id-target", "id-mid", "id-leaf"]
+    driver
+
+describe "single-file check streaming HIR residency (reproducer)":
+    it "activates streaming surface route for plain CompileMode.Check with input files":
+        val old_opt_out = env_get_opt("SIMPLE_CHECK_STREAMING_HIR") ?? ""
+        val old_tldr = env_get_opt("SIMPLE_TLDR_IMPORTS") ?? ""
+        env_set("SIMPLE_CHECK_STREAMING_HIR", "")
+        env_set("SIMPLE_TLDR_IMPORTS", "")
+
+        var opts = driver_core_compile_options_default()
+        opts.mode = CompileMode.Check
+        opts.input_files = ["src/compiler/20.hir/hir_lowering/statements.spl"]
+        val ctx = CompileContext.create(opts)
+        val route = driver_streaming_surface_route(ctx)
+
+        env_set("SIMPLE_CHECK_STREAMING_HIR", old_opt_out)
+        env_set("SIMPLE_TLDR_IMPORTS", old_tldr)
+
+        expect(route).to_equal(1)
+        expect(driver_check_streaming_surface_requested_values(
+            true, true, false, false, false, true, false, "")).to_equal(true)
+
+    it "arms Check-mode non-target HIR residency by default and classifies targets vs deps":
+        expect(check_mode_hir_residency_refusal_v1("", true, 1, false, false)).to_equal("")
+        expect(check_mode_hir_residency_refusal_v1("1", true, 2, false, false)).to_equal("")
+        expect(check_mode_hir_residency_refusal_v1("0", true, 1, false, false)).to_equal("flag-off")
+        expect(check_mode_hir_residency_refusal_v1("", false, 1, false, false)).to_equal("not-check-mode")
+        expect(check_mode_hir_residency_refusal_v1("", true, 0, false, false)).to_equal("no-targets")
+        expect(check_mode_hir_residency_refusal_v1("", true, 1, true, false)).to_equal("explain-mir")
+        expect(check_mode_hir_residency_refusal_v1("", true, 1, false, true)).to_equal("hir-shard-mode")
+        expect(check_mode_row_interface_only_v1(true, true)).to_equal(false)
+        expect(check_mode_row_interface_only_v1(true, false)).to_equal(true)
+        expect(check_mode_row_interface_only_v1(false, false)).to_equal(false)
+
+    it "drops ordinary bodies for imported dependencies while keeping full target bodies":
+        val old_stream = env_get_opt("SIMPLE_CHECK_STREAMING_HIR") ?? ""
+        val old_iface = env_get_opt(CHECK_INTERFACE_HIR_ENV_V1) ?? ""
+        val old_tldr = env_get_opt("SIMPLE_TLDR_IMPORTS") ?? ""
+        env_set("SIMPLE_CHECK_STREAMING_HIR", "")
+        env_set(CHECK_INTERFACE_HIR_ENV_V1, "")
+        env_set("SIMPLE_TLDR_IMPORTS", "")
+
+        var driver = _make_check_driver(["build/check_repro/target.spl"])
+        expect(driver_streaming_surface_route(driver.ctx)).to_equal(1)
+
+        val parse_ok = driver.parse_all_committing_impl()
+        expect(parse_ok).to_equal(true)
+        expect(driver.ctx.modules.keys().len()).to_equal(0)
+        expect(driver.streaming_surface_owner_ready).to_equal(true)
+
+        val hir_ok = driver.lower_and_check_streaming_surfaces_impl()
+
+        env_set("SIMPLE_CHECK_STREAMING_HIR", old_stream)
+        env_set(CHECK_INTERFACE_HIR_ENV_V1, old_iface)
+        env_set("SIMPLE_TLDR_IMPORTS", old_tldr)
+
+        expect(hir_ok).to_equal(true)
+        expect(check_mode_hir_residency_armed_v1()).to_equal(true)
+        expect(hir_residency_any_armed_v1()).to_equal(false)
+        expect(check_mode_hir_residency_full_modules_v1()).to_equal(["repro.target"])
+        expect(check_mode_hir_residency_interface_modules_v1()).to_equal(["repro.leaf", "repro.mid"])
+        expect(check_mode_hir_residency_bodies_dropped_v1()).to_be_greater_than(2)
+        expect(check_mode_hir_residency_counters_v1()).to_contain("hir_interface_only=2 hir_full=1")
+
+        # Target retains full function body.
+        val target_hir = driver.ctx.hir_modules["repro.target"]
+        val target_fn = _find_fn(target_hir, "target_entry")
+        expect(target_fn.is_some()).to_equal(true)
+        expect(_fn_body_is_empty(target_fn.unwrap())).to_equal(false)
+
+        # Imported dependencies drop ordinary function bodies while keeping
+        # public structs, constants, generic templates, and callable signatures.
+        val leaf_hir = driver.ctx.hir_modules["repro.leaf"]
+        expect(leaf_hir.structs.keys().len()).to_be_greater_than(0)
+        expect(leaf_hir.constants.keys().len()).to_be_greater_than(0)
+        val make_vec_fn = _find_fn(leaf_hir, "make_vec")
+        expect(make_vec_fn.is_some()).to_equal(true)
+        expect(_fn_body_is_empty(make_vec_fn.unwrap())).to_equal(true)
+        val id_val_fn = _find_fn(leaf_hir, "id_val")
+        expect(id_val_fn.is_some()).to_equal(true)
+        expect(_fn_body_is_empty(id_val_fn.unwrap())).to_equal(false)
+
+        val mid_hir = driver.ctx.hir_modules["repro.mid"]
+        val sum_vec_fn = _find_fn(mid_hir, "sum_vec")
+        val build_sum_fn = _find_fn(mid_hir, "build_sum")
+        expect(sum_vec_fn.is_some()).to_equal(true)
+        expect(build_sum_fn.is_some()).to_equal(true)
+        expect(_fn_body_is_empty(sum_vec_fn.unwrap())).to_equal(true)
+        expect(_fn_body_is_empty(build_sum_fn.unwrap())).to_equal(true)

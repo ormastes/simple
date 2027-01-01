@@ -1,0 +1,188 @@
+# @timeout_secs 300
+# Lost packets of a QUIC connection, and how much is sent at once (RFC 9002).
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, process_run_timeout}
+use std.io.quic.quic_cert_verify.{QuicUnixTime}
+use std.io.quic.quic_crypto.{QuicCryptoState, QuicPacketKeys}
+use std.io.quic.quic_frames.{quic_wire_frame}
+use std.io.quic.quic_tls13.{QuicPeerLimits, QuicTls13Config}
+use nogc_async_mut.quic.quic_connection.{
+    _QuicLiveSess, _qfac_deadline, _qfac_drop_space, _qfac_frames_in, _qfac_payload, _qfac_session, _qfac_stream_out, _qfac_tick, _qfac_use_limits
+}
+
+val NO_KEYS = QuicPacketKeys(aead_key: [], iv: [], hp_key: [])
+
+# A session whose frames are read without packets, at 1000 ms of its clock.
+fn session(is_server: bool) -> _QuicLiveSess:
+    val cfg = QuicTls13Config(
+        is_server: is_server, server_name: "", alpn: "h3", cert_chain: [], private_key_der_or_seed: [], trust_anchors: [],
+        now: QuicUnixTime(seconds: 1735689600), local_cid: [1u8], expected_peer_cid: [], max_idle_timeout_ms: 0, initial_max_data: 0,
+        initial_max_stream_data: 0, initial_max_streams_bidi: 0, initial_max_streams_uni: 0, require_client_cert: false)
+    var s = _qfac_session(cfg, [9u8], QuicCryptoState.create(), None)
+    s.crypto.server_app_keys = NO_KEYS
+    s.crypto.client_app_keys = NO_KEYS
+    _qfac_use_limits(s, QuicPeerLimits(max_data: 1048576, stream_data_of_peer: 65536, stream_data_of_own: 65536, stream_data_uni: 65536, streams_bidi: 100, streams_uni: 100))
+    s.established = true
+    s.peer_validated = true
+    s.now_ms = 1000
+    s
+
+# Queue data for this many frames of 1024 bytes, each with bytes of its own.
+fn queue(s: _QuicLiveSess, first: i64, count: i64):
+    for i in first..first + count:
+        var data: [u8] = []
+        for _ in 0..1024: data.push(i as u8)
+        _qfac_stream_out(s, 3, data, false)
+
+# Packet number and what it carries, for each packet that can be sent now.
+fn sent(s: _QuicLiveSess) -> text:
+    var out: [text] = []
+    while out.len() < 50:
+        val payload = _qfac_payload(s, s.app).0
+        if payload.len() == 0:
+            break
+        var frames: [text] = []
+        var pos: i64 = 0
+        while pos >= 0 and pos < payload.len():
+            val frame = quic_wire_frame(payload, pos)
+            frames.push(if frame.data.len() > 0: "{frame.data[0].to_i64()}" else: "type {frame.kind}")
+            pos = frame.next
+        out.push("{s.crypto.app_pn}:" + frames.join("+"))
+        s.crypto.app_pn = s.crypto.app_pn + 1
+    out.join(" ")
+
+# An ACK of the packets first to last, at this time.
+fn acknowledge(s: _QuicLiveSess, first: i64, last: i64, now_ms: i64):
+    s.now_ms = now_ms
+    _qfac_frames_in(s, s.app, [2u8, last as u8, 0u8, 0u8, (last - first) as u8])
+
+describe "a packet without an ACK":
+    it "is sent again when one sent three later has arrived, in a new packet":
+        var s = session(true)
+        queue(s, 1, 5)
+        expect(sent(s)).to_equal("0:1 1:2 2:3 3:4 4:5")
+        acknowledge(s, 2, 2, 1040)
+        # Packet 0 is 2 behind and waits; the round trip took 40 ms.
+        expect(sent(s)).to_equal("")
+        expect(s.rtt_ms).to_equal(40)
+        acknowledge(s, 3, 3, 1041)
+        expect(sent(s)).to_equal("5:1")
+        expect(s.app.sent.map(\p: "{p.number}").join(" ")).to_equal("1 4 5")
+
+    it "is sent again 9/8 of a round trip after it was sent, if a later one has arrived":
+        var s = session(true)
+        queue(s, 1, 2)
+        expect(sent(s)).to_equal("0:1 1:2")
+        acknowledge(s, 1, 1, 1080)
+        expect(_qfac_deadline(s)).to_equal(1091)
+        _qfac_tick(s, 1090)
+        expect(sent(s)).to_equal("")
+        _qfac_tick(s, 1091)
+        expect(sent(s)).to_equal("2:1")
+
+    it "is repeated without news after 1024 ms, then 2048 and 4096":
+        var s = session(true)
+        queue(s, 1, 3)
+        expect(sent(s)).to_equal("0:1 1:2 2:3")
+        # Three times 333 ms, and 25 for an ACK that waits.
+        expect(_qfac_deadline(s)).to_equal(2024)
+        _qfac_tick(s, 2023)
+        expect(sent(s)).to_equal("")
+        _qfac_tick(s, 2024)
+        expect(sent(s)).to_equal("3:1 4:2")
+        expect(_qfac_deadline(s)).to_equal(4072)
+        _qfac_tick(s, 4072)
+        expect(sent(s)).to_equal("5:1 6:2")
+        expect(_qfac_deadline(s)).to_equal(8168)
+        acknowledge(s, 0, 6, 4100)
+        expect(s.in_flight).to_equal(0)
+        expect(s.timeouts).to_equal(0)
+        expect(_qfac_deadline(s)).to_equal(0)
+
+    it "is not repeated when only an ACK was in it":
+        var s = session(true)
+        _qfac_frames_in(s, s.app, [1u8])
+        s.crypto.app_largest_pn = 0
+        s.crypto.app_pn_mask = 1
+        expect(sent(s)).to_equal("0:type 2")
+        expect(_qfac_deadline(s)).to_equal(0)
+        expect(s.in_flight).to_equal(0)
+
+    it "is forgotten with the keys of its space":
+        var s = session(true)
+        s.app.sent = []
+        s.handshake.unsent = [[6u8, 0u8, 1u8, 9u8]]
+        s.crypto.server_handshake_keys = NO_KEYS
+        expect(_qfac_payload(s, s.handshake).0.len()).to_equal(4)
+        expect(s.in_flight).to_equal(74)
+        _qfac_drop_space(s, s.handshake)
+        expect(s.in_flight).to_equal(0)
+        expect(s.crypto.server_handshake_keys.is_none()).to_equal(true)
+        expect(_qfac_deadline(s)).to_equal(0)
+
+    it "leaves a client that waits for the handshake with a PING":
+        var s = session(false)
+        s.established = false
+        s.peer_validated = false
+        s.crypto.client_initial_keys = NO_KEYS
+        s.initial.last_sent_ms = 1000
+        expect(_qfac_deadline(s)).to_equal(1999)
+        _qfac_tick(s, 1999)
+        expect("{s.initial.unsent[0].map(\b: b.to_i64())} {s.handshake.unsent.len()}").to_equal("[1] 0")
+
+describe "the window for packets without an ACK":
+    it "starts at 12000 bytes, doubles with each round trip and halves at a loss":
+        var s = session(true)
+        queue(s, 1, 40)
+        # 1098 bytes for packet 0 and 1100 for each other one; an eleventh could pass 12000.
+        expect(sent(s)).to_equal("0:1 1:2 2:3 3:4 4:5 5:6 6:7 7:8 8:9 9:10")
+        expect(s.in_flight).to_equal(10998)
+        acknowledge(s, 0, 9, 1050)
+        expect(s.window).to_equal(22998)
+        sent(s)
+        # Packets 10 to 12 are lost with one ACK: that is one loss.
+        acknowledge(s, 15, 15, 1100)
+        expect(s.window).to_equal((22998 + 1100) / 2)
+        expect(s.slow_start_end).to_equal(12049)
+
+    it "is not used up by an ACK, and goes to 2400 bytes at the third timeout":
+        var s = session(true)
+        queue(s, 1, 20)
+        sent(s)
+        s.crypto.app_largest_pn = 0
+        s.crypto.app_pn_mask = 1
+        _qfac_frames_in(s, s.app, [1u8])
+        expect(sent(s)).to_equal("10:type 2")
+        _qfac_tick(s, 2024)
+        _qfac_tick(s, 4072)
+        expect(s.window).to_equal(12000)
+        _qfac_tick(s, 8168)
+        expect(s.window).to_equal(2400)
+        # Two packets although the window is full.
+        expect(sent(s).split(" ").len()).to_equal(2)
+
+    it "does not grow while it is not used":
+        var s = session(true)
+        queue(s, 1, 1)
+        sent(s)
+        acknowledge(s, 0, 0, 1050)
+        expect(s.window).to_equal(12000)
+
+    it "ends an idle connection":
+        var s = session(true)
+        s.idle_deadline_ms = 5000
+        _qfac_tick(s, 4999)
+        expect(s.closed).to_equal(false)
+        _qfac_tick(s, 5000)
+        expect(s.closed).to_equal(true)
+
+describe "two ends that lose a third of the packets":
+    it "finish the handshake and a request, and each byte arrives once":
+        val compiler = env_get("SIMPLE_BINARY") ?? "bin/simple"
+        val (out, err, code) = process_run_timeout("env", ["SIMPLE_EXECUTION_MODE=jit", compiler, "run", "test/fixtures/http3/lossy_exchange.spl"], 120000)
+        expect("{code} {out.trim()}{if code == 0: "" else: err}").to_equal(
+            "0 established: client true, server true\n" +
+            "server got 3000 bytes, all right true, end true\n" +
+            "client got 100000 bytes, all right true, end true\n" +
+            "lost packets: true, nothing left to repeat: true, still open: true")
