@@ -1,0 +1,29 @@
+#!/bin/sh
+set -eu
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/compile-smoke-test.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT INT TERM
+cat > "$tmp/runtime" <<'RUNTIME'
+#!/bin/sh
+if [ "$1" != compile ]; then
+    echo 42
+    exit 0
+fi
+case "$MODE" in
+    progress) echo '[build] phase=smf_package state=complete' ;;
+    empty) echo 'Compiled empty'; : > "$4"; exit 0 ;;
+    failed) echo 'Compiled partial'; echo partial > "$4"; exit 1 ;;
+esac
+echo artifact > "$4"
+RUNTIME
+chmod +x "$tmp/runtime"
+
+for mode in progress quiet empty failed; do
+    if MODE="$mode" sh scripts/check/check-core-runtime-smoke.shs "$tmp/runtime" > "$tmp/output"; then
+        case "$mode" in empty|failed) echo "unexpected success for $mode"; exit 1 ;; esac
+        grep -qx 'core_runtime_smoke=true' "$tmp/output"
+    else
+        case "$mode" in progress|quiet) echo "unexpected failure for $mode"; exit 1 ;; esac
+        grep -qx 'core_compile_smoke=false' "$tmp/output"
+    fi
+done
