@@ -1,8 +1,8 @@
 # Contact velocity solver of PhysicsWorld3D (sequential impulses).
 #
-# Bodies do not move while velocities are solved, so levers, effective masses and the
-# turn that an impulse gives each body are worked out once per substep (`prepare`) and
-# only read by the iterations. All of it lives in objects that are kept from substep to
+# Bodies hardly move within a substep, so levers, effective masses and the turn that an
+# impulse gives each body are worked out once per substep (`prepare`) and only read by
+# the iterations. All of it lives in objects that are kept from substep to
 # substep: in a native build a small array or tuple costs a few hundred nanoseconds
 # and is not given back, a field access takes about one.
 
@@ -12,8 +12,9 @@ use std.nogc_async_mut.engine.physics.data.constraint3d.{ContactConstraint3DSoA}
 # Speed below which a contact does not bounce, in m/s.
 val BOUNCE_SPEED: f64 = 1.0
 
-# Fastest that overlapping bodies are pushed apart, in metres per second.
-val PUSH_OUT_SPEED: f64 = 4.0
+# The springs of `solve_soft` take back at most this much depth beyond the slop, in
+# metres. Stacks rest within it; the world moves deeper bodies apart directly.
+val SPRING_REACH: f64 = 0.01
 
 # Velocity of a body with its inverse mass and world-space inverse inertia.
 class BodyMotion3D:
@@ -260,6 +261,11 @@ class ContactSolver3D:
     # only has to correct them.
     me warm_start(mut bodies: SolverBodyStore3D, count: i64):
         var i = 0
+        # Gravity may have acted since `prepare`.
+        while i < bodies.body_count:
+            self.motions[i].read_velocity(bodies, i)
+            i = i + 1
+        i = 0
         while i < count:
             val row = self.rows[i]
             if row.normal.impulse != 0.0: row.normal.push(row.a, row.b, row.normal.impulse)
@@ -307,11 +313,11 @@ class ContactSolver3D:
     me solve_soft(mut bodies: SolverBodyStore3D, mut contacts: ContactConstraint3DSoA, iterations: i64, dt: f64, slop: f64):
         # A quarter of the step rate: stiffer springs start to shake, softer ones let tall
         # towers buckle.
-        val omega = 6.283185307179586 * 0.25 / dt
-        val a1 = 20.0 + dt * omega
-        val a2 = dt * omega * a1
+        val turn = 6.283185307179586 * 0.25
+        val a1 = 20.0 + turn
+        val a2 = turn * a1
         val keep = 1.0 / (1.0 + a2)
-        val rate = omega / a1
+        val rate = turn / (a1 * dt)
         var i = 0
         while i < bodies.body_count:
             self.motions[i].read_velocity(bodies, i)
@@ -324,9 +330,12 @@ class ContactSolver3D:
                 val normal = row.normal
                 if normal.response > 0.0:
                     val old = normal.impulse
-                    var out = (contacts.penetration[i] - slop) * rate
-                    if out > PUSH_OUT_SPEED: out = PUSH_OUT_SPEED
-                    var next = old - a2 * keep * (normal.speed(row.a, row.b) + row.bounce - out) / normal.response - keep * old
+                    var depth = contacts.penetration[i] - slop
+                    if depth > SPRING_REACH: depth = SPRING_REACH
+                    # A bounce already takes the bodies apart.
+                    var out = depth * rate
+                    if row.bounce < 0.0 and out < 0.0 - row.bounce: out = 0.0 - row.bounce
+                    var next = old - a2 * keep * (normal.speed(row.a, row.b) - out) / normal.response - keep * old
                     if next < 0.0: next = 0.0
                     normal.impulse = next
                     normal.push(row.a, row.b, next - old)
@@ -348,4 +357,4 @@ class ContactSolver3D:
             bodies.ang_vel_z[i] = motion.wz
             i = i + 1
 
-export ContactSolver3D
+export ContactSolver3D, SPRING_REACH
