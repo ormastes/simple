@@ -1,0 +1,295 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_collection_literals_v1.spl 5%
+#
+# native_optional_tuple_member_remaining_places_2026-12-31: a plain value for an optional
+# member of a tuple was stored as its raw word. The word of 3 is the word of nil.
+
+use std.spec.{describe, it, expect}
+use test.helpers.native_program_run.{native_program_output}
+
+val HEAD = r"""
+struct Rec:
+    n: i64
+    s: text
+
+fn si(v: i64?) -> text:
+    if val x = v: "{x}" else: "nil"
+
+fn sf(v: f64?) -> text:
+    if val x = v: "{x}" else: "nil"
+
+fn sb(v: bool?) -> text:
+    if val x = v: "{x}" else: "nil"
+
+fn st(v: text?) -> text:
+    if val x = v: x else: "nil"
+
+fn sr(v: Rec?) -> text:
+    if val x = v: "{x.n}{x.s}" else: "nil"
+
+"""
+
+fn printed(name: text, body: text) -> text:
+    native_program_output(HEAD + body, "tuple_optional_" + name)
+
+describe "a plain value for an optional member of a tuple":
+    it "is present in a literal with a written type":
+        expect(printed("local", "fn main():\n    val t: (i64?, i64?, text?) = (nil, 3, \"t\")\n    print(si(t.0) + \" \" + si(t.1) + \" \" + st(t.2))\n    val u: (f64?, bool?, Rec?) = (1.5, false, Rec(n: 3, s: \"r\"))\n    print(sf(u.0) + \" \" + sb(u.1) + \" \" + sr(u.2))\n    val w: (f64?, bool?, Rec?) = (nil, nil, nil)\n    print(sf(w.0) + \" \" + sb(w.1) + \" \" + sr(w.2))\n")).to_equal("nil 3 t\n1.5 false 3r\nnil nil nil\n")
+
+    it "is present beside a plain member":
+        expect(printed("beside", "fn main():\n    val t: (i64, i64?) = (1, 3)\n    val u: (text, bool?) = (\"a\", true)\n    val w: (i64, f64?) = (1, 2)\n    print(si(t.0) + \" \" + si(t.1) + \" \" + u.0 + \" \" + sb(u.1) + \" \" + sf(w.1))\n")).to_equal("1 3 a true 2.0\n")
+
+    it "is present when a variable or a call gives it":
+        expect(printed("values", "fn three() -> i64:\n    3\n\nfn maybe(n: i64) -> i64?:\n    if n > 0: Some(n) else: nil\n\nfn main():\n    val n: i64 = 3\n    val o: i64? = 3\n    val t: (i64?, i64?, i64?) = (n, three(), o)\n    val u: (i64?, i64?, i64?) = (maybe(3), maybe(0), Some(3))\n    print(si(t.0) + \" \" + si(t.1) + \" \" + si(t.2) + \" \" + si(u.0) + \" \" + si(u.1) + \" \" + si(u.2))\n")).to_equal("3 3 3 3 nil 3\n")
+
+    it "is present as an argument, a result, a field and a list element":
+        expect(printed("places", "struct Box:\n    p: (i64?, text?)\n\nfn give() -> (i64?, text?):\n    (3, \"g\")\n\nfn early(n: i64) -> (i64?, bool?):\n    if n > 1: return (3, true)\n    (nil, nil)\n\nfn take(p: (i64?, text?)) -> text:\n    si(p.0) + st(p.1)\n\nfn main():\n    val g = give()\n    val e = early(2)\n    val b = Box(p: (3, \"b\"))\n    val xs: [(i64?, text?)] = [(3, \"x\"), (nil, nil)]\n    print(si(g.0) + st(g.1) + \" \" + si(e.0) + sb(e.1) + \" \" + take((3, \"a\")) + \" \" + take(b.p) + \" \" + take(xs[0]) + \" \" + take(xs[1]))\n")).to_equal("3g 3true 3a 3b 3x nilnil\n")
+
+    it "is present in a tuple of a tuple, and after an if":
+        expect(printed("nested", "fn main():\n    val t: ((i64?, text?), i64?) = ((3, \"n\"), 3)\n    val (a, b) = t\n    print(si(a.0) + st(a.1) + \" \" + si(b))\n    val c = t.1 != nil\n    val u: (i64?, i64?) = if c: (3, 4) else: (nil, nil)\n    print(si(u.0) + \" \" + si(u.1))\n")).to_equal("3n 3\n3 4\n")
+
+    it "is present in the branches of an if and of a match, and compares with nil":
+        val branches = r"""
+fn pick(n: i64) -> (i64?, text?):
+    if n > 0: (3, "p") else: (nil, nil)
+
+fn sel(n: i64) -> (i64?, text?):
+    match n:
+        case 1: (3, "m")
+        case _: (nil, "o")
+
+fn main():
+    val p = pick(1)
+    val s = sel(1)
+    val none = pick(0)
+    print(si(p.0) + st(p.1) + " " + si(s.0) + st(s.1) + " " + si(none.0) + st(none.1))
+    print("{p.0 == nil} {none.0 == nil} {p.0 ?? -1} {none.0 ?? -1}")
+"""
+        expect(printed("branches", branches)).to_equal("3p 3m nilnil\nfalse true 3 -1\n")
+
+    it "is present in a variable filled by a match on a text, a bool or a tuple":
+        val matches = r"""
+fn show(p: (i64?, text?)) -> text:
+    si(p.0) + st(p.1)
+
+fn main():
+    for s in ["a", "b", "c"]:
+        val t: (i64?, text?) = match s:
+            case "a": (3, "m")
+            case "b": (nil, "n")
+            case _: (5, nil)
+        print(show(t))
+    for b in [true, false]:
+        val t: (i64?, text?) = match b:
+            case true: (3, "t")
+            case false: (nil, nil)
+        print(show(t))
+    for i in [1, 2]:
+        val t: (i64?, text?) = match (i, 2):
+            case (1, n): (3, "u")
+            case _: (nil, "z")
+        print(show(t))
+"""
+        expect(printed("matches", matches)).to_equal("3m\nniln\n5nil\n3t\nnilnil\n3u\nnilz\n")
+
+    it "is the same dictionary key as a literal and as a variable":
+        val keys = r"""
+fn main():
+    var d: Dict<(i64?, text), i64> = {}
+    d[(4, "a")] = 7
+    d[(3, "a")] = 8
+    val k: (i64?, text) = (4, "a")
+    val three: (i64?, text) = (3, "a")
+    val late: (i64?, text) = (5, "b")
+    d[late] = 9
+    print("{d.get(k) ?? -1} {d.contains(k)} {d.get(three) ?? -1} {d.get((5, "b")) ?? -1} {d.len()}")
+    for q in d.keys():
+        print(si(q.0) + q.1)
+"""
+        expect(printed("keys", keys)).to_equal("7 true 8 9 3\n4a\n3a\n5b\n")
+
+    it "is the number itself in an any":
+        val anys = r"""
+fn main():
+    val t: (f64?, i64?, f64?) = (1.5, 3, nil)
+    val a: any = t.0
+    val b: any = t.1
+    val c: any = t.2
+    val xs: [any] = [t.0, t.1]
+    val m: Dict<text, any> = {"x": t.0, "y": t.1}
+    var d: Dict<text, any> = {}
+    d["x"] = t.0
+    d["y"] = t.1
+    print("{d["x"]} {d["y"]}")
+    print("{a} {b} {c == nil} {xs[0]} {xs[1]} {m["x"]} {m["y"]}")
+"""
+        expect(printed("anys", anys)).to_equal("1.5 3\n1.5 3 true 1.5 3 1.5 3\n")
+
+val UNTYPED = r"""
+struct Row:
+    v: VT?
+
+fn mk(b: bool) -> VT?:
+    if b: Some(ONE) else: nil
+
+fn typed(d: Dict<text, VT?>) -> text:
+    var s = SH(d["a"]) + SH(d["b"])
+    for v in d.values(): s = s + "," + SH(v)
+    for (k, v) in d: s = s + "," + k + SH(v)
+    s
+
+fn listed(xs: [VT?]) -> text:
+    var s = ""
+    for x in xs: s = s + SH(x) + ","
+    s
+
+fn main():
+    val t: (VT?, text) = (ONE, "m")
+    val d = {"a": mk(true), "b": mk(false)}
+    var s = SH(d["a"]) + SH(d["b"])
+    for v in d.values(): s = s + "," + SH(v)
+    for (k, v) in d: s = s + "," + k + SH(v)
+    print(s)
+    print(typed(d))
+    val e = {"a": t.0, "b": mk(false)}
+    print(typed(e))
+    val xs = [mk(true), mk(false), t.0]
+    print(listed(xs) + SH(xs[0]) + SH(xs[2]))
+    val r = Row(v: t.0)
+    val q = Row(v: mk(true))
+    val rows = {"a": r.v, "b": q.v}
+    print(SH(r.v) + SH(q.v) + " " + typed(rows) + " " + listed([r.v, q.v]))
+"""
+
+fn untyped(name: text, type_: text, show: text, one: text) -> text:
+    printed("untyped_" + name, UNTYPED.replace("VT", type_).replace("SH", show).replace("ONE", one))
+
+fn untyped_wanted(one: text) -> text:
+    val pair = one + "nil," + one + ",nil,a" + one + ",bnil\n"
+    val twice = one + one + "," + one + "," + one + ",a" + one + ",b" + one
+    pair + pair + pair + one + ",nil," + one + "," + one + one + "\n" + one + one + " " + twice + " " + one + "," + one + ",\n"
+
+describe "an optional in a dictionary, list or field without a written type":
+    it "reads back through values, pairs and a typed parameter for i64?":
+        expect(untyped("i64", "i64", "si", "3")).to_equal(untyped_wanted("3"))
+
+    it "reads back through values, pairs and a typed parameter for f64?":
+        expect(untyped("f64", "f64", "sf", "1.5")).to_equal(untyped_wanted("1.5"))
+
+    it "reads back through values, pairs and a typed parameter for bool?":
+        expect(untyped("bool", "bool", "sb", "false")).to_equal(untyped_wanted("false"))
+
+    it "makes plain values and nil beside it optional too, as in a list":
+        val mixed = r"""
+fn mk(b: bool) -> i64?:
+    if b: Some(3) else: nil
+
+fn typed(d: Dict<text, i64?>) -> text:
+    var s = si(d["a"]) + si(d["b"])
+    for (k, v) in d: s = s + "," + k + si(v)
+    s
+
+fn main():
+    val t: (i64?, text) = (3, "m")
+    val m = {"a": t.0, "b": 1}
+    print("{m["a"]} {m["b"]} " + typed(m))
+    val n = {"b": 1, "a": mk(true)}
+    val o = {"a": t.0, "b": nil}
+    print(typed(n) + " " + typed(o))
+"""
+        expect(printed("mixed", mixed)).to_equal("3 1 31,a3,b1\n31,b1,a3 3nil,a3,bnil\n")
+
+    it "unwraps or tags a tuple member into Dict<text, i64>, Dict<text, any> and Dict<text, T>":
+        val plain_dicts = r"""
+struct Holder:
+    d: Dict<text, i64>
+
+fn pairs_i64(d: Dict<text, i64>) -> text:
+    var s = "{d["a"]}{d["b"]}"
+    for v in d.values(): s = s + ",{v}"
+    for (k, v) in d: s = s + "," + k + "{v}"
+    s
+
+fn pairs_any(d: Dict<text, any>) -> text:
+    var s = "{d["a"]}{d["b"]}"
+    for v in d.values(): s = s + ",{v}"
+    for (k, v) in d: s = s + "," + k + "{v}"
+    s
+
+fn ret_tail(t: (i64?, text)) -> Dict<text, i64>:
+    {"a": t.0, "b": 1}
+
+fn ret_early(t: (i64?, text)) -> Dict<text, i64>:
+    if t.1 != "": return {"a": t.0, "b": 1}
+    {"a": 0, "b": 0}
+
+fn first<T>(d: Dict<text, T>) -> T:
+    for (k, v) in d:
+        return v
+    d["a"]
+
+fn first_get<T>(d: Dict<text, T>) -> T:
+    d["a"]
+
+fn main():
+    val t: (i64?, text) = (3, "m")
+    val as_val: Dict<text, i64> = {"a": t.0, "b": 1}
+    val h = Holder(d: {"a": t.0, "b": 1})
+    print(pairs_i64({"a": t.0, "b": 1}))
+    print(pairs_i64(as_val))
+    print(pairs_i64(ret_tail(t)))
+    print(pairs_i64(ret_early(t)))
+    print(pairs_i64(h.d))
+    val m = {"a": t.0, "b": 1}
+    print(pairs_i64(m))
+    print(pairs_any(m))
+    print("{first(m)} {first_get(m)} {first({"a": t.0, "b": 1})}")
+"""
+        val wanted_pairs = "31,3,1,a3,b1\n"
+        expect(printed("plain_dicts", plain_dicts)).to_equal(wanted_pairs + wanted_pairs + wanted_pairs + wanted_pairs + wanted_pairs + wanted_pairs + wanted_pairs + "3 3 3\n")
+
+    it "gives its plain value beside a list, in an empty dictionary, and with an integer beside f64?":
+        val heterog = r"""
+fn typed_f64(d: Dict<text, f64?>) -> text:
+    var s = sf(d["a"]) + "," + sf(d["b"])
+    for (k, v) in d: s = s + "," + k + sf(v)
+    s
+
+fn main():
+    val t: (i64?, text) = (3, "m")
+    val beside = {"a": t.0, "b": [1, 2]}
+    print("{beside["a"]}")
+    var d = {}
+    d["a"] = t.0
+    d["b"] = 1
+    var d2 = {}
+    d2.set("a", t.0)
+    d2.set("b", 1)
+    print("{d["a"]} {d["b"]} {d2["a"]} {d2["b"]}")
+    val uf: (f64?, text) = (1.5, "m")
+    val beside_f = {"a": uf.0, "b": [1, 2]}
+    var df = {}
+    df["a"] = uf.0
+    val joined_f = {"a": 1, "b": uf.0}
+    val plain_tup: (i64, text) = (t.0, "x")
+    print("{beside_f["a"]} {df["a"]} " + typed_f64(joined_f) + " {plain_tup.0}{plain_tup.1}")
+"""
+        expect(printed("heterog", heterog)).to_equal("3\n3 1 3 1\n1.5 1.5 1.0,1.5,a1.0,b1.5 3x\n")
+
+    it "flattens text? tuple members in untyped dict stores and mixed literals":
+        val text_opt = r"""
+fn show_any(d: Dict<text, any>) -> text:
+    "{d["n"]},{d["s"]}"
+
+fn main():
+    val ts: (text?, i64) = ("hi", 1)
+    val ti: (i64?, text) = (3, "m")
+    var d = {}
+    d["a"] = "ok"
+    d["b"] = ts.0
+    var d2 = {}
+    d2["a"] = "ok"
+    d2.set("b", ts.0)
+    val m = {"n": ti.0, "s": ts.0}
+    print("{d["a"]},{d["b"]} {d2["a"]},{d2["b"]} " + show_any(m))
+"""
+        expect(printed("text_opt_dict", text_opt)).to_equal("ok,hi ok,hi 3,hi\n")

@@ -1562,13 +1562,20 @@ impl Lowerer {
                 ty,
             });
         }
+        self.check_ambiguous_private_global(name, ctx)?;
         self.check_unlisted_selective_global(name, ctx)?;
+        self.ensure_local_use_unflattened_global_materialized(name);
+        self.ensure_local_use_unflattened_callable_materialized(name);
         if let Some((symbol, ty)) = self.resolve_flatten_owned_global(name).and_then(|symbol| {
             // Flattened unit, same-named module global of another module: the
             // bare name is last-write-wins across modules, so resolve it
             // through the owner of the function being lowered (PR #1936 is the
             // interpreter twin). See `module_lowering/flatten_global_owner.rs`.
-            let ty = self.globals.get(&symbol).copied()?;
+            let ty = self
+                .globals
+                .get(&symbol)
+                .or_else(|| self.local_fn_emitted_globals.get(&symbol))
+                .copied()?;
             Some((symbol, ty))
         }) {
             Ok(HirExpr {
@@ -3159,13 +3166,35 @@ impl Lowerer {
         // it (an ordinary call: MIR refuses a non-callable element, and the
         // fn-value argument check applies). It used to be a runtime method
         // dispatch on `Tuple.f`, which exists on neither engine.
-        let labeled_field = match self.module.types.get(receiver_hir.ty) {
-            Some(HirType::LabeledTuple(fields)) => fields
-                .iter()
-                .enumerate()
-                .find(|(_, (label, _))| label == method)
-                .map(|(i, (_, ty))| (i, *ty)),
-            _ => None,
+        let is_builtin_tuple_method = matches!(
+            method,
+            "len"
+                | "length"
+                | "is_empty"
+                | "get"
+                | "first"
+                | "last"
+                | "to_array"
+                | "has"
+                | "contains"
+                | "index_of"
+                | "rev"
+                | "reverse"
+                | "map"
+                | "zip"
+                | "enumerate"
+        );
+        let labeled_field = if is_builtin_tuple_method {
+            None
+        } else {
+            match self.module.types.get(receiver_hir.ty) {
+                Some(HirType::LabeledTuple(fields)) => fields
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (label, _))| label == method)
+                    .map(|(i, (_, ty))| (i, *ty)),
+                _ => None,
+            }
         };
         if let Some((index, field_ty)) = labeled_field {
             let ret_ty = match self.module.types.get(field_ty) {

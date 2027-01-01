@@ -224,6 +224,7 @@ pub fn lower_with_context_lenient_project_hint_and_duplicate_structs(
     let mut lowerer = Lowerer::with_module_resolver(module_resolver, current_file.to_path_buf());
     lowerer.set_strict_mode(false);
     lowerer.set_lenient_types(true);
+    lowerer.set_jit_single_unit(true);
     lowerer.set_duplicate_global_struct_defs(std::sync::Arc::new(duplicate_struct_defs));
     // This is the JIT run lane: product code must fail closed on a private fn
     // of another directory here too. The caller drains the findings with

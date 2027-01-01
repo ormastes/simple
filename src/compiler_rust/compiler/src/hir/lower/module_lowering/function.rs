@@ -336,12 +336,6 @@ impl Lowerer {
         if is_numeric_type(expected) && is_numeric_type(found) {
             return !is_float_into_int(expected, found);
         }
-        // Truthiness: the seed itself coerces numeric tails in `-> bool`
-        // functions (coerce_exists_tail_in_place), and the interpreter
-        // accepts any numeric where a predicate is declared.
-        if expected == TypeId::BOOL && is_numeric_type(found) {
-            return true;
-        }
         match (
             self.module.types.get(expected),
             self.module.types.get(found),
@@ -1237,14 +1231,560 @@ impl Lowerer {
             && matches!(&expr.kind, HirExprKind::String(s) if s.chars().count() == 1)
     }
 
+    /// Payload of a declared `T?` (shared-pointer form) or `Option<T>` enum.
+    pub(in crate::hir::lower) fn optional_declared_payload(&self, ty: TypeId) -> Option<TypeId> {
+        self.option_payload(ty).or_else(|| self.option_enum_payload(ty))
+    }
+
+    fn is_none_global_name(name: &str) -> bool {
+        matches!(name, "None" | "Option::None" | "Option.None" | "Option_dot_None")
+    }
+
+    fn is_some_global_name(name: &str) -> bool {
+        matches!(name, "Some" | "Option::Some" | "Option.Some" | "Option_dot_Some")
+    }
+
+    fn is_synthetic_result_projection(expr: &HirExpr) -> bool {
+        matches!(
+            &expr.kind,
+            HirExprKind::If {
+                condition,
+                then_branch,
+                else_branch: Some(else_branch),
+            } if matches!(&condition.kind, HirExprKind::BuiltinCall { name, .. } if name == "rt_enum_check_variant")
+                && matches!(&then_branch.kind, HirExprKind::BuiltinCall { name, .. } if name == "rt_enum_payload")
+                && matches!(else_branch.kind, HirExprKind::Nil)
+        )
+    }
+
+    /// True when some value path of `expr` yields a written `nil` / `None`,
+    /// ignoring `x.?` existence tests when flowing into a `bool` return slot
+    /// and synthetic `Result.ok`/`Result.err` payload projections.
+    fn expr_has_nil_return_path(expr: &HirExpr, bool_slot: bool) -> bool {
+        if (bool_slot && super::super::expr::control::hir_is_existence_test(expr))
+            || Self::is_synthetic_result_projection(expr)
+        {
+            return false;
+        }
+        match &expr.kind {
+            HirExprKind::Nil => true,
+            HirExprKind::Local(_) => expr.ty == TypeId::NIL,
+            HirExprKind::Global(name) => expr.ty == TypeId::NIL || Self::is_none_global_name(name),
+            HirExprKind::Call { func, args }
+                if args.is_empty()
+                    && matches!(&func.kind, HirExprKind::Global(n) if Self::is_none_global_name(n)) =>
+            {
+                true
+            }
+            HirExprKind::LetIn { body, .. } => Self::expr_has_nil_return_path(body, bool_slot),
+            HirExprKind::If {
+                then_branch,
+                else_branch: Some(else_branch),
+                ..
+            } => {
+                Self::expr_has_nil_return_path(then_branch, bool_slot)
+                    || Self::expr_has_nil_return_path(else_branch, bool_slot)
+            }
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                Self::stmts_have_nil_return_path(stmts, bool_slot)
+            }
+            _ => false,
+        }
+    }
+
+    fn stmts_have_nil_return_path(stmts: &[HirStmt], bool_slot: bool) -> bool {
+        match stmts.last() {
+            Some(HirStmt::Expr(tail)) => Self::expr_has_nil_return_path(tail, bool_slot),
+            Some(HirStmt::If {
+                then_block,
+                else_block: Some(else_block),
+                ..
+            }) => {
+                Self::stmts_have_nil_return_path(then_block, bool_slot)
+                    || Self::stmts_have_nil_return_path(else_block, bool_slot)
+            }
+            _ => false,
+        }
+    }
+
+    fn expr_is_option_or_nil_ctor(expr: &HirExpr) -> bool {
+        match &expr.kind {
+            HirExprKind::Nil => true,
+            HirExprKind::Local(_) => expr.ty == TypeId::NIL,
+            HirExprKind::Global(name) => expr.ty == TypeId::NIL || Self::is_none_global_name(name),
+            HirExprKind::Call { func, args } => match &func.kind {
+                HirExprKind::Global(name) if args.is_empty() => Self::is_none_global_name(name),
+                HirExprKind::Global(name) if args.len() == 1 => Self::is_some_global_name(name),
+                _ => false,
+            },
+            HirExprKind::LetIn { body, .. } => Self::expr_is_option_or_nil_ctor(body),
+            HirExprKind::If {
+                then_branch,
+                else_branch: Some(else_branch),
+                ..
+            } => {
+                Self::expr_is_option_or_nil_ctor(then_branch)
+                    || Self::expr_is_option_or_nil_ctor(else_branch)
+            }
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                Self::stmts_have_option_or_nil_ctor(stmts)
+            }
+            _ => false,
+        }
+    }
+
+    fn stmts_have_option_or_nil_ctor(stmts: &[HirStmt]) -> bool {
+        match stmts.last() {
+            Some(HirStmt::Expr(tail)) => Self::expr_is_option_or_nil_ctor(tail),
+            Some(HirStmt::If {
+                then_block,
+                else_block: Some(else_block),
+                ..
+            }) => {
+                Self::stmts_have_option_or_nil_ctor(then_block)
+                    || Self::stmts_have_option_or_nil_ctor(else_block)
+            }
+            _ => false,
+        }
+    }
+
+    fn is_float_or_optional_float(&self, expected: TypeId) -> bool {
+        matches!(expected, TypeId::F32 | TypeId::F64)
+            || matches!(self.optional_declared_payload(expected), Some(TypeId::F32 | TypeId::F64))
+    }
+
+    fn stmts_tail_has_type(stmts: &[HirStmt], target: TypeId) -> bool {
+        match stmts.last() {
+            Some(HirStmt::Expr(e)) => e.ty == target,
+            Some(HirStmt::If {
+                then_block,
+                else_block: Some(else_block),
+                ..
+            }) => Self::stmts_tail_has_type(then_block, target) || Self::stmts_tail_has_type(else_block, target),
+            _ => false,
+        }
+    }
+
+    fn updated_coerced_float_ty(
+        &self,
+        current_ty: TypeId,
+        expected: TypeId,
+        has_inner_float: bool,
+        has_expected_opt: bool,
+    ) -> TypeId {
+        if matches!(expected, TypeId::F32 | TypeId::F64) {
+            return if has_inner_float { expected } else { current_ty };
+        }
+        let Some(inner_float @ (TypeId::F32 | TypeId::F64)) = self.optional_declared_payload(expected) else {
+            return current_ty;
+        };
+        if has_expected_opt {
+            return expected;
+        }
+        if let Some(opt_inner) = self.optional_declared_payload(current_ty) {
+            if is_numeric_type(opt_inner) && opt_inner != inner_float {
+                return expected;
+            }
+        }
+        if is_numeric_type(current_ty) && has_inner_float {
+            return inner_float;
+        }
+        if current_ty == TypeId::NIL && has_inner_float {
+            return expected;
+        }
+        current_ty
+    }
+
+    /// Convert an integer or mismatched-width float return expression to a
+    /// declared `f32`/`f64` (or `f32?`/`f64?`) return type, recursing through
+    /// `LetIn`, `If`, `Block`, and `UnsafeBlock` (including trailing `HirStmt::If`).
+    pub(in crate::hir::lower) fn coerce_return_float_value(
+        &self,
+        expr: HirExpr,
+        expected: TypeId,
+        ctx: &FunctionContext,
+    ) -> HirExpr {
+        if !self.is_float_or_optional_float(expected) {
+            return expr;
+        }
+        let raw_float_target = matches!(expected, TypeId::F32 | TypeId::F64).then_some(expected);
+        let inner_float = raw_float_target
+            .or_else(|| self.optional_declared_payload(expected))
+            .unwrap_or(expected);
+        let opt_expected = raw_float_target.is_none().then_some(expected);
+        let HirExpr { kind, mut ty } = expr;
+        match kind {
+            HirExprKind::Cast { expr: inner, target }
+                if raw_float_target == Some(target)
+                    && matches!(
+                        inner.kind,
+                        HirExprKind::Block(_)
+                            | HirExprKind::UnsafeBlock { .. }
+                            | HirExprKind::If { .. }
+                            | HirExprKind::LetIn { .. }
+                    ) =>
+            {
+                let coerced = self.coerce_return_float_value(*inner, expected, ctx);
+                if coerced.ty == target {
+                    coerced
+                } else {
+                    HirExpr {
+                        kind: HirExprKind::Cast {
+                            expr: Box::new(coerced),
+                            target,
+                        },
+                        ty: target,
+                    }
+                }
+            }
+            HirExprKind::LetIn { local_idx, value, body } => {
+                let body = Box::new(self.coerce_return_float_value(*body, expected, ctx));
+                ty = self.updated_coerced_float_ty(
+                    ty,
+                    expected,
+                    body.ty == inner_float,
+                    opt_expected == Some(body.ty),
+                );
+                HirExpr {
+                    kind: HirExprKind::LetIn { local_idx, value, body },
+                    ty,
+                }
+            }
+            HirExprKind::If {
+                condition,
+                then_branch,
+                else_branch: Some(else_branch),
+            } => {
+                let then_branch = Box::new(self.coerce_return_float_value(*then_branch, expected, ctx));
+                let else_branch = Box::new(self.coerce_return_float_value(*else_branch, expected, ctx));
+                ty = self.updated_coerced_float_ty(
+                    ty,
+                    expected,
+                    then_branch.ty == inner_float || else_branch.ty == inner_float,
+                    opt_expected.is_some_and(|opt| then_branch.ty == opt || else_branch.ty == opt),
+                );
+                HirExpr {
+                    kind: HirExprKind::If {
+                        condition,
+                        then_branch,
+                        else_branch: Some(else_branch),
+                    },
+                    ty,
+                }
+            }
+            HirExprKind::Block(mut stmts) => {
+                self.coerce_return_float_tail(&mut stmts, expected, ctx);
+                ty = self.updated_coerced_float_ty(
+                    ty,
+                    expected,
+                    Self::stmts_tail_has_type(&stmts, inner_float),
+                    opt_expected.is_some_and(|opt| Self::stmts_tail_has_type(&stmts, opt)),
+                );
+                HirExpr {
+                    kind: HirExprKind::Block(stmts),
+                    ty,
+                }
+            }
+            HirExprKind::UnsafeBlock {
+                mut statements,
+                capabilities,
+            } => {
+                self.coerce_return_float_tail(&mut statements, expected, ctx);
+                ty = self.updated_coerced_float_ty(
+                    ty,
+                    expected,
+                    Self::stmts_tail_has_type(&statements, inner_float),
+                    opt_expected.is_some_and(|opt| Self::stmts_tail_has_type(&statements, opt)),
+                );
+                HirExpr {
+                    kind: HirExprKind::UnsafeBlock {
+                        statements,
+                        capabilities,
+                    },
+                    ty,
+                }
+            }
+            other => {
+                let leaf = HirExpr { kind: other, ty };
+                if self.is_erased_runtime_value_expr(&leaf, Some(ctx))
+                    || self.suffix_guessed_return_types.contains(&leaf.ty)
+                {
+                    return leaf;
+                }
+                self.coerce_numeric_for_float_slot(leaf, expected)
+            }
+        }
+    }
+
+    fn coerce_return_float_tail(&self, body: &mut [HirStmt], expected: TypeId, ctx: &FunctionContext) {
+        match body.last_mut() {
+            Some(HirStmt::Expr(expr)) => {
+                let value = std::mem::replace(
+                    expr,
+                    HirExpr {
+                        kind: HirExprKind::Nil,
+                        ty: TypeId::NIL,
+                    },
+                );
+                *expr = self.coerce_return_float_value(value, expected, ctx);
+            }
+            Some(HirStmt::If {
+                then_block,
+                else_block: Some(else_block),
+                ..
+            }) => {
+                self.coerce_return_float_tail(then_block, expected, ctx);
+                self.coerce_return_float_tail(else_block, expected, ctx);
+            }
+            _ => {}
+        }
+    }
+
+    fn validate_bool_return_expr(&self, expr: &HirExpr, ctx: &FunctionContext) -> LowerResult<()> {
+        if super::super::expr::control::hir_expr_definitely_returns(expr)
+            || super::super::expr::control::hir_is_existence_test(expr)
+            || Self::is_synthetic_result_projection(expr)
+        {
+            return Ok(());
+        }
+        match &expr.kind {
+            HirExprKind::LetIn { body, .. } => self.validate_bool_return_expr(body, ctx),
+            HirExprKind::If {
+                then_branch,
+                else_branch: Some(else_branch),
+                ..
+            } => {
+                self.validate_bool_return_expr(then_branch, ctx)?;
+                self.validate_bool_return_expr(else_branch, ctx)
+            }
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                self.validate_bool_return_stmts(stmts, ctx)
+            }
+            _ => {
+                if is_numeric_type(expr.ty)
+                    && !self.suffix_guessed_return_types.contains(&expr.ty)
+                    && !self.is_erased_runtime_value_expr(expr, Some(ctx))
+                {
+                    let func = self.current_function_name.as_deref().unwrap_or("");
+                    return Err(LowerError::Unsupported(format!(
+                        "{LOWERING_TYPE_ERROR_TAG} type mismatch: `{func}` is declared to return `bool` but returns `{}`; compare explicitly (e.g. `!= 0`)",
+                        self.scalar_type_name(expr.ty)
+                    )));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn validate_bool_return_stmts(&self, stmts: &[HirStmt], ctx: &FunctionContext) -> LowerResult<()> {
+        match stmts.last() {
+            Some(HirStmt::Expr(tail)) => self.validate_bool_return_expr(tail, ctx),
+            Some(HirStmt::If {
+                then_block,
+                else_block: Some(else_block),
+                ..
+            }) => {
+                self.validate_bool_return_stmts(then_block, ctx)?;
+                self.validate_bool_return_stmts(else_block, ctx)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn validate_optional_payload_type(
+        &self,
+        expected: TypeId,
+        expected_payload: TypeId,
+        value: &HirExpr,
+        wrapped_in_some: bool,
+        ctx: &FunctionContext,
+    ) -> LowerResult<()> {
+        let found = value.ty;
+        if wrapped_in_some {
+            if !self.is_option_type(expected_payload) {
+                let nested_option = (!self.suffix_guessed_return_types.contains(&found)
+                    && self.is_option_type(found))
+                    || Self::expr_is_option_or_nil_ctor(value);
+                if nested_option {
+                    let func = self.current_function_name.as_deref().unwrap_or("");
+                    let want = self.signature_type_name(expected_payload);
+                    return Err(LowerError::Unsupported(format!(
+                        "{LOWERING_TYPE_ERROR_TAG} type mismatch: `{func}` is declared to return `{want}?` but wraps an optional or `nil` inside `Some(...)`"
+                    )));
+                }
+            } else if let Some(inner_expected) = self.optional_declared_payload(expected_payload) {
+                if !matches!(inner_expected, TypeId::ANY | TypeId::VOID | TypeId::NIL) {
+                    return self.validate_optional_return_payload(expected_payload, inner_expected, value, ctx);
+                }
+            }
+        }
+        if matches!(found, TypeId::ANY | TypeId::VOID | TypeId::NIL)
+            || self.suffix_guessed_return_types.contains(&found)
+            || self.is_erased_runtime_value_expr(value, Some(ctx))
+            || self.is_single_char_literal_for_char(expected_payload, value)
+        {
+            return Ok(());
+        }
+        let actual_payload = if self.is_option_type(found) {
+            match self.optional_declared_payload(found) {
+                Some(inner) if !matches!(inner, TypeId::ANY | TypeId::VOID | TypeId::NIL) => inner,
+                _ => return Ok(()),
+            }
+        } else {
+            found
+        };
+        if self.hir_types_compatible(expected_payload, actual_payload) {
+            return Ok(());
+        }
+        if is_float_into_int(expected_payload, actual_payload) && self.guessed_float_in_function.get() {
+            return Ok(());
+        }
+        self.reject_scalar_for_struct_slot(expected, value, "the return value", Some(ctx))?;
+
+        let both_plain = match (
+            self.module.types.get(expected_payload),
+            self.module.types.get(actual_payload),
+        ) {
+            (Some(expected_ty), Some(found_ty)) => {
+                Self::hir_type_is_plain(expected_ty) && Self::hir_type_is_plain(found_ty)
+            }
+            _ => false,
+        };
+        if both_plain {
+            let func = self.current_function_name.as_deref().unwrap_or("");
+            let want = self.signature_type_name(expected_payload);
+            let got = if self.is_option_type(value.ty) {
+                format!("{}?", self.signature_type_name(actual_payload))
+            } else {
+                self.signature_type_name(value.ty)
+            };
+            return Err(LowerError::Unsupported(format!(
+                "{LOWERING_TYPE_ERROR_TAG} type mismatch: `{func}` is declared to return `{want}?` but returns `{got}`"
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_optional_return_stmts(
+        &self,
+        expected: TypeId,
+        expected_payload: TypeId,
+        stmts: &[HirStmt],
+        ctx: &FunctionContext,
+    ) -> LowerResult<()> {
+        match stmts.last() {
+            Some(HirStmt::Expr(tail)) => {
+                self.validate_optional_return_payload(expected, expected_payload, tail, ctx)
+            }
+            Some(HirStmt::If {
+                then_block,
+                else_block: Some(else_block),
+                ..
+            }) => {
+                self.validate_optional_return_stmts(expected, expected_payload, then_block, ctx)?;
+                self.validate_optional_return_stmts(expected, expected_payload, else_block, ctx)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn validate_optional_return_payload(
+        &self,
+        expected: TypeId,
+        expected_payload: TypeId,
+        expr: &HirExpr,
+        ctx: &FunctionContext,
+    ) -> LowerResult<()> {
+        if super::super::expr::control::hir_expr_definitely_returns(expr)
+            || matches!(expr.kind, HirExprKind::Nil)
+        {
+            return Ok(());
+        }
+        match &expr.kind {
+            HirExprKind::Global(n) if Self::is_none_global_name(n) => Ok(()),
+            HirExprKind::Call { func, args }
+                if args.is_empty()
+                    && matches!(&func.kind, HirExprKind::Global(n) if Self::is_none_global_name(n)) =>
+            {
+                Ok(())
+            }
+            HirExprKind::Call { func, args }
+                if args.len() == 1
+                    && matches!(&func.kind, HirExprKind::Global(n) if Self::is_some_global_name(n)) =>
+            {
+                self.validate_optional_payload_type(expected, expected_payload, &args[0], true, ctx)
+            }
+            HirExprKind::If {
+                then_branch,
+                else_branch: Some(else_branch),
+                ..
+            } => {
+                self.validate_optional_return_payload(expected, expected_payload, then_branch, ctx)?;
+                self.validate_optional_return_payload(expected, expected_payload, else_branch, ctx)
+            }
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                self.validate_optional_return_stmts(expected, expected_payload, stmts, ctx)
+            }
+            HirExprKind::LetIn { body, .. } => {
+                self.validate_optional_return_payload(expected, expected_payload, body, ctx)
+            }
+            _ => self.validate_optional_payload_type(expected, expected_payload, expr, false, ctx),
+        }
+    }
+
+    /// Validate a named function's explicit or implicit return expression
+    /// against its declared return type (`seed_named_function_result_not_converted_or_refused_2026-12-31`).
+    pub(crate) fn validate_declared_return_expr(
+        &self,
+        expected: TypeId,
+        expr: &HirExpr,
+        ctx: &FunctionContext,
+    ) -> LowerResult<()> {
+        if matches!(expected, TypeId::ANY | TypeId::VOID | TypeId::NIL) {
+            return Ok(());
+        }
+        if super::super::expr::control::hir_expr_definitely_returns(expr) {
+            return Ok(());
+        }
+
+        let func = self.current_function_name.as_deref().unwrap_or("");
+        let allows_nil = self.is_option_type(expected)
+            || matches!(
+                self.module.types.get(expected),
+                Some(HirType::Pointer {
+                    kind: PointerKind::RawConst | PointerKind::RawMut,
+                    ..
+                })
+            );
+        if !allows_nil && Self::expr_has_nil_return_path(expr, expected == TypeId::BOOL) {
+            let want = self.signature_type_name(expected);
+            return Err(LowerError::Unsupported(format!(
+                "{LOWERING_TYPE_ERROR_TAG} type mismatch: `{func}` is declared to return `{want}` but returns `nil`; declare `-> {want}?` or return a value"
+            )));
+        }
+
+        if expected == TypeId::BOOL {
+            self.validate_bool_return_expr(expr, ctx)?;
+        }
+
+        if let Some(expected_payload) = self.optional_declared_payload(expected) {
+            if !matches!(expected_payload, TypeId::ANY | TypeId::VOID | TypeId::NIL) {
+                self.validate_optional_return_payload(expected, expected_payload, expr, ctx)?;
+            }
+        }
+
+        if self.is_single_char_literal_for_char(expected, expr) {
+            return Ok(());
+        }
+        self.validate_declared_return_type(expected, expr.ty)
+    }
+
     fn validate_implicit_return_type(&self, body: &[HirStmt], expected: TypeId, ctx: &FunctionContext) -> LowerResult<()> {
         match body.last() {
             Some(HirStmt::Expr(expr)) => {
                 self.reject_array_element_mismatch(expected, expr, "the return value")?;
                 self.reject_closure_early_return_mismatch(expected, expr, "the return value", ctx)?;
-                if !self.is_single_char_literal_for_char(expected, expr) {
-                    self.validate_declared_return_type(expected, expr.ty)?;
-                }
+                self.validate_declared_return_expr(expected, expr, ctx)?;
                 self.reject_out_of_range_return_literal(expected, expr)
             }
             Some(HirStmt::If {
@@ -1994,7 +2534,10 @@ impl Lowerer {
         let previous_local_fn_imports = std::mem::take(&mut self.local_fn_import_bindings);
         let previous_local_fn_globs = std::mem::take(&mut self.local_fn_glob_sources);
         let previous_local_fn_namespaces = std::mem::take(&mut self.local_fn_module_namespaces);
+        let previous_local_fn_saved_global_scope = self.local_fn_saved_global_scope.take();
         let result = self.lower_function_body(f, owner_type);
+        self.restore_local_fn_global_scope(result.is_ok());
+        self.local_fn_saved_global_scope = previous_local_fn_saved_global_scope;
         self.untyped_empty_array_locals = previous_untyped_empty_arrays;
         self.undeclared_i64_array_locals = previous_undeclared_i64_arrays;
         self.local_fn_import_bindings = previous_local_fn_imports;
@@ -2411,6 +2954,7 @@ impl Lowerer {
                 );
                 return Err(error);
             }
+            self.coerce_return_float_tail(&mut body, return_type, &ctx);
         }
 
         // Detect suspension operators in function body for async/sync validation.

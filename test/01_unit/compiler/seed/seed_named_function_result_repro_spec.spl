@@ -1,0 +1,57 @@
+# Reproducer spec for seed_named_function_result_not_converted_or_refused_2026-12-31.
+#
+# Exact 4 cases from the bug report on the seed JIT:
+# 1. `fn f(x: i64) -> f64: x` converts integer 3 to 3.0 (not bitcast 1.5e-323).
+# 2. `fn f() -> i64: nil` is refused at compile time with E1003 (not 3).
+# 3. `fn f(x: i64) -> bool: x` is refused at compile time with E1003 (not false/2).
+# 4. `fn f() -> i64?: "bad"` is refused at compile time with E1003 (not Option::Some(bad)).
+
+use std.spec.{describe, it, expect}
+use std.io.{process_run, env_get}
+use std.io_runtime.{file_write}
+
+fn simple_binary() -> text:
+    for name in ["SIMPLE_SEED_BIN", "SIMPLE_BIN", "SIMPLE_BINARY", "SIMPLE_RUNTIME", "SIMPLE_TEST_BINARY"]:
+        val path = env_get(name) ?? ""
+        if path != "":
+            return path
+    "bin/simple"
+
+fn run_child(mode: text, path: text) -> (text, text, i64):
+    process_run("/bin/sh", ["-c", "{mode} SIMPLE_RUST_SEED_WARNING=0 SIMPLE_JIT_SCRIPT_ENTRY=1 '{simple_binary()}' run '{path}'"])
+
+val STRICT_JIT = "SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1 SIMPLE_JIT_STRICT_ALL=1"
+val DEFAULT_JIT = "SIMPLE_EXECUTION_MODE=jit"
+
+fn assert_refused_e1003(name: text, body: text):
+    val path = "build/seed_named_fn_result_repro_{name}.spl"
+    expect(file_write(path, "{body}\nfn main():\n    print \"ran\"\n\nmain()\n")).to_equal(true)
+    val (s_out, s_err, s_code) = run_child(STRICT_JIT, path)
+    expect(s_code != 0).to_equal(true)
+    expect(s_out.contains("ran")).to_equal(false)
+    expect(s_out + s_err).to_contain("E1003")
+    val (d_out, d_err, d_code) = run_child(DEFAULT_JIT, path)
+    expect(d_code != 0).to_equal(true)
+    expect(d_out.contains("ran")).to_equal(false)
+    expect(d_out + d_err).to_contain("E1003")
+
+describe "Seed named function result reproducer":
+    it "converts integer tail to f64 in both interpreter and strict JIT":
+        val path = "build/seed_named_fn_result_repro_case1.spl"
+        val src = "fn f(x: i64) -> f64:\n    x\n\nfn main():\n    val r = f(3)\n    print r\n    print r == 3.0\n\nmain()\n"
+        expect(file_write(path, src)).to_equal(true)
+        val (i_out, _, i_code) = run_child("SIMPLE_EXECUTION_MODE=interpret", path)
+        expect(i_code).to_equal(0)
+        expect(i_out).to_contain("3.0\ntrue")
+        val (j_out, _, j_code) = run_child(STRICT_JIT, path)
+        expect(j_code).to_equal(0)
+        expect(j_out).to_contain("3.0\ntrue")
+
+    it "refuses nil for non-optional i64 declared result with E1003":
+        assert_refused_e1003("case2_nil_i64", "fn f() -> i64:\n    nil\n")
+
+    it "refuses integer for bool declared result with E1003":
+        assert_refused_e1003("case3_num_bool", "fn f(x: i64) -> bool:\n    x\n")
+
+    it "refuses wrong payload text for i64? declared result with E1003":
+        assert_refused_e1003("case4_wrong_opt", "fn f() -> i64?:\n    \"bad\"\n")

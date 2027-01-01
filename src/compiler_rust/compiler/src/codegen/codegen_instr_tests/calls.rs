@@ -1318,6 +1318,67 @@ fn codegen_inline_typed_words_u32_set_does_not_emit_runtime_symbol() {
 }
 
 #[test]
+fn codegen_inline_typed_words_u64_set_does_not_emit_runtime_symbol() {
+    let set_obj = aot_object("inline_typed_words_u64_set_bool", |f| {
+        let array = f.new_vreg();
+        let index = f.new_vreg();
+        let u64_index = f.new_vreg();
+        let value = f.new_vreg();
+        let dest = f.new_vreg();
+        let ret = f.new_vreg();
+        let block = f.block_mut(BlockId(0)).unwrap();
+        block.instructions.push(MirInst::ConstInt { dest: array, value: 0 });
+        block.instructions.push(MirInst::ConstInt { dest: index, value: 0 });
+        block.instructions.push(MirInst::Cast {
+            dest: u64_index,
+            source: index,
+            from_ty: TypeId::U64,
+            to_ty: TypeId::U64,
+        });
+        block.instructions.push(MirInst::ConstInt {
+            dest: value,
+            value: 0x1020_3040_5060_7080,
+        });
+        block.instructions.push(MirInst::Call {
+            dest: Some(dest),
+            target: crate::mir::CallTarget::from_name("rt_typed_words_u64_set"),
+            args: vec![array, u64_index, value],
+        });
+        block.instructions.push(MirInst::ConstInt { dest: ret, value: 0 });
+        ret
+    });
+    assert!(!object_relocates_to_symbol(&set_obj, "rt_typed_words_u64_set"));
+    assert!(!object_relocates_to_symbol(&set_obj, "rt_trap_index_oob"));
+
+    let assign_obj = aot_object("inline_typed_words_u64_set_assign", |f| {
+        let array = f.new_vreg();
+        let index = f.new_vreg();
+        let u64_index = f.new_vreg();
+        let value = f.new_vreg();
+        let ret = f.new_vreg();
+        let block = f.block_mut(BlockId(0)).unwrap();
+        block.instructions.push(MirInst::ConstInt { dest: array, value: 0 });
+        block.instructions.push(MirInst::ConstInt { dest: index, value: -1 });
+        block.instructions.push(MirInst::Cast {
+            dest: u64_index,
+            source: index,
+            from_ty: TypeId::U64,
+            to_ty: TypeId::U64,
+        });
+        block.instructions.push(MirInst::ConstInt { dest: value, value: 42 });
+        block.instructions.push(MirInst::Call {
+            dest: None,
+            target: crate::mir::CallTarget::from_name("rt_typed_words_u64_set"),
+            args: vec![array, u64_index, value],
+        });
+        block.instructions.push(MirInst::ConstInt { dest: ret, value: 0 });
+        ret
+    });
+    assert!(!object_relocates_to_symbol(&assign_obj, "rt_typed_words_u64_set"));
+    assert!(object_relocates_to_symbol(&assign_obj, "rt_trap_index_oob"));
+}
+
+#[test]
 fn codegen_inline_typed_bytes_u8_push_compiles_with_grow_fallback() {
     assert!(aot_compiles("inline_typed_bytes_u8_push", |f| {
         let array = f.new_vreg();

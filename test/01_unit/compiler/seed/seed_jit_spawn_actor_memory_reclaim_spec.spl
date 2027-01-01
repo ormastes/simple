@@ -1,0 +1,136 @@
+# Repro and prevention spec for seed_jit_spawn_actor_memory_never_freed_2026-12-31
+#
+# Verifies that sequential `spawn` + `join` (8,000 iterations), detached `spawn`
+# actors that finish on their own without `join` (2,000 iterations), and
+# concurrent batches + double-join stay memory-bounded in the seed strict JIT
+# instead of leaking ~34 KB/spawn (joined) or ~134 KB/spawn (detached).
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_exists, file_write, file_delete, env_set, getpid}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+var SAM_RUNS: i64 = 0
+
+fn sam_seed_bin() -> text:
+    var b = env_get("SIMPLE_SEED_BIN") ?? ""
+    if b == "":
+        b = env_get("SIMPLE_BINARY") ?? ""
+    if b == "" or not file_exists(b):
+        return ""
+    val prev = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+    env_set("SIMPLE_RUST_SEED_WARNING", "1")
+    val (out, err, _code) = process_run_bounded(b, ["--version"], 30000, 4096)
+    env_set("SIMPLE_RUST_SEED_WARNING", prev)
+    if (out + err).contains("bootstrap seed"): b else: ""
+
+fn sam_run_jit(bin: text, prog: text) -> text:
+    SAM_RUNS = SAM_RUNS + 1
+    val path = "/tmp/seed_jit_spawn_actor_mem_{getpid()}_{SAM_RUNS}.spl"
+    file_write(path, prog)
+    val (out, err, code) = process_run_bounded("/usr/bin/env", [
+        "SIMPLE_RUST_SEED_WARNING=0",
+        "SIMPLE_EXECUTION_MODE=jit",
+        "SIMPLE_JIT_STRICT=1",
+        bin, "run", path
+    ], 120000, 65536)
+    file_delete(path)
+    if code != 0:
+        return "rc={code} {err.trim()}"
+    out.trim()
+
+val SAM_RSS_HELPER: text = "use std.io_runtime.{{file_read}}\n" +
+    "fn parse_kb(line: text) -> i64:\n" +
+    "    var n: i64 = 0\n" +
+    "    var started = false\n" +
+    "    for ch in line:\n" +
+    "        if ch >= \"0\" and ch <= \"9\":\n" +
+    "            started = true\n" +
+    "            n = n * 10 + (ch.to_i64() ?? 0)\n" +
+    "        elif started:\n" +
+    "            break\n" +
+    "    n\n" +
+    "fn read_vmrss_kb() -> i64:\n" +
+    "    val content = file_read(\"/proc/self/status\") ?? \"\"\n" +
+    "    for line in content.split(\"\\n\"):\n" +
+    "        if line.starts_with(\"VmRSS:\"):\n" +
+    "            return parse_kb(line)\n" +
+    "    -1\n"
+
+describe "seed JIT spawn actor memory reclamation":
+    it "keeps RSS bounded across 8000 sequential spawn and join calls":
+        val bin = sam_seed_bin()
+        if bin == "":
+            print("no seed binary: set SIMPLE_SEED_BIN to run this case")
+            return
+        val prog = SAM_RSS_HELPER +
+            "var LAST = 0\n" +
+            "fn work(x: i64) -> i64:\n" +
+            "    LAST = x\n" +
+            "    x + 1\n" +
+            "fn main():\n" +
+            "    val before = read_vmrss_kb()\n" +
+            "    var joined = 0\n" +
+            "    for i in 0..8000:\n" +
+            "        val h = spawn work(i)\n" +
+            "        val j = join(h)\n" +
+            "        joined = joined + j\n" +
+            "    val after = read_vmrss_kb()\n" +
+            "    val growth = after - before\n" +
+            "    val ok = before > 0 and after > 0 and joined == 8000 and LAST == 7999 and growth < 20480\n" +
+            "    print(\"ok={{ok}} joined={{joined}} last={{LAST}} growth_kb={{growth}}\")\n"
+        val out = sam_run_jit(bin, prog)
+        expect(out).to_contain("ok=true")
+        expect(out).to_contain("joined=8000")
+        expect(out).to_contain("last=7999")
+
+    it "keeps RSS bounded across 2000 detached spawns that exit without join":
+        val bin = sam_seed_bin()
+        if bin == "":
+            print("no seed binary: set SIMPLE_SEED_BIN to run this case")
+            return
+        val prog = SAM_RSS_HELPER +
+            "use std.nogc_sync_mut.concurrent.channel.{{Channel, channel_new}}\n" +
+            "fn notify(ch: Channel, v: i64):\n" +
+            "    ch.send(v)\n" +
+            "fn main():\n" +
+            "    val ch = channel_new()\n" +
+            "    val before = read_vmrss_kb()\n" +
+            "    var sum: i64 = 0\n" +
+            "    for i in 0..2000:\n" +
+            "        spawn notify(ch, i)\n" +
+            "        val v: i64? = ch.recv()\n" +
+            "        sum = sum + (v ?? 0)\n" +
+            "    val after = read_vmrss_kb()\n" +
+            "    val growth = after - before\n" +
+            "    val ok = before > 0 and after > 0 and sum == 1999000 and growth < 20480\n" +
+            "    print(\"ok={{ok}} sum={{sum}} growth_kb={{growth}}\")\n"
+        val out = sam_run_jit(bin, prog)
+        expect(out).to_contain("ok=true")
+        expect(out).to_contain("sum=1999000")
+
+    it "handles concurrent spawns and double-join safely after reclamation":
+        val bin = sam_seed_bin()
+        if bin == "":
+            print("no seed binary: set SIMPLE_SEED_BIN to run this case")
+            return
+        val prog = "use std.nogc_sync_mut.concurrent.channel.{{Channel, channel_new}}\n" +
+            "fn send_val(ch: Channel, v: i64):\n" +
+            "    ch.send(v)\n" +
+            "fn main():\n" +
+            "    val ch = channel_new()\n" +
+            "    var handles = []\n" +
+            "    for i in 0..32:\n" +
+            "        handles.push(spawn send_val(ch, i + 1))\n" +
+            "    var sum = 0\n" +
+            "    for _ in 0..32:\n" +
+            "        val v: i64? = ch.recv()\n" +
+            "        sum = sum + (v ?? 0)\n" +
+            "    var first_joins = 0\n" +
+            "    var second_joins = 0\n" +
+            "    for h in handles:\n" +
+            "        first_joins = first_joins + join(h)\n" +
+            "        second_joins = second_joins + join(h)\n" +
+            "    print(\"sum={{sum}} first={{first_joins}} second={{second_joins}}\")\n"
+        val out = sam_run_jit(bin, prog)
+        expect(out).to_equal("sum=528 first=32 second=32")

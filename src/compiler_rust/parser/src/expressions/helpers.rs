@@ -291,7 +291,9 @@ impl<'a> Parser<'a> {
                     self.expect(&TokenKind::Indent)?;
                 }
 
+                let in_enclosing_brackets = self.lexer.has_enclosing_forced_brackets();
                 let mut statements = Vec::new();
+                let mut ended_on_enclosing_delimiter = false;
                 // A then-arm may be followed by a same-line trailing `else:`
                 // / `elif ...:` at the arm's own column (no Dedent in between)
                 // — e.g. `if c:\n    "a" else: "b"`. The self-hosted grammar
@@ -314,6 +316,16 @@ impl<'a> Parser<'a> {
                     {
                         break;
                     }
+                    if in_enclosing_brackets
+                        && !statements.is_empty()
+                        && matches!(
+                            self.current.kind,
+                            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace | TokenKind::Comma
+                        )
+                    {
+                        ended_on_enclosing_delimiter = true;
+                        break;
+                    }
 
                     statements.push(self.parse_item()?);
 
@@ -334,6 +346,8 @@ impl<'a> Parser<'a> {
 
                 if self.check(&TokenKind::Dedent) {
                     self.advance();
+                } else if ended_on_enclosing_delimiter {
+                    self.lexer.pop_indent();
                 }
 
                 // Equal-column shape: the terminating Dedent just consumed
@@ -427,13 +441,25 @@ impl<'a> Parser<'a> {
                     self.advance(); // consume Newline
                     self.expect(&TokenKind::Indent)?;
 
+                    let in_enclosing_brackets = self.lexer.has_enclosing_forced_brackets();
                     let mut statements = Vec::new();
+                    let mut ended_on_enclosing_delimiter = false;
                     while !self.check(&TokenKind::Dedent) && !self.is_at_end() {
                         // Skip empty lines
                         while self.check(&TokenKind::Newline) {
                             self.advance();
                         }
                         if self.check(&TokenKind::Dedent) || self.is_at_end() {
+                            break;
+                        }
+                        if in_enclosing_brackets
+                            && !statements.is_empty()
+                            && matches!(
+                                self.current.kind,
+                                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace | TokenKind::Comma
+                            )
+                        {
+                            ended_on_enclosing_delimiter = true;
                             break;
                         }
 
@@ -447,6 +473,8 @@ impl<'a> Parser<'a> {
 
                     if self.check(&TokenKind::Dedent) {
                         self.advance();
+                    } else if ended_on_enclosing_delimiter {
+                        self.lexer.pop_indent();
                     }
 
                     Expr::DoBlock(statements)

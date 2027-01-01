@@ -735,3 +735,72 @@ pub(crate) fn force_lazy_import_bound_here(
     }
     Ok(())
 }
+
+/// Before checking ambiguity or reading/writing a non-local `_`-prefixed
+/// private global, force ALL pending `use lazy` imports owned by the executing
+/// module that could bind `name` (named imports providing `name` AND wildcard
+/// `use lazy m.*`), without early-stopping after the first wildcard. When a
+/// single owner binds `name` after forcing, alias `name` into `env` via
+/// `bind_global` + `refresh_globals` so writes reach the owning module's store.
+pub(crate) fn force_all_lazy_imports_for_private_global(
+    name: &str,
+    env: &mut crate::value::Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+) -> Result<(), CompileError> {
+    if !name.starts_with('_')
+        || name.len() <= 1
+        || pending_lazy_import_count() == 0
+        || (env.is_local(name) && env.has_overlay_entry(name))
+    {
+        return Ok(());
+    }
+    let owner = crate::interpreter::lexical_exec_owner(env);
+    let mut forced_any = false;
+    while let Some(claimed) = claim(|entry| {
+        entry.owned_by(&owner)
+            && (entry.glob || (entry.binds_by_name() && entry.provides.iter().any(|provided| provided == name)))
+    }) {
+        match claimed {
+            Claim::Failed(err) => return Err(err),
+            Claim::Load(index, claimed) => run_claim(index, claimed, env, functions, classes)?,
+        }
+        forced_any = true;
+    }
+    if forced_any && !env.is_local(name) && env.global_binding(name).is_none() {
+        if let Some((source_owner, source_name)) = crate::interpreter::owner_bindings(&owner)
+            .and_then(|bindings| bindings.get(name).map(std::borrow::Cow::into_owned))
+        {
+            if let Some(live) = crate::interpreter::owned_global(&source_owner, &source_name) {
+                env.bind_global(name.to_string(), source_owner, source_name);
+                env.refresh_globals([(name.to_string(), live)]);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Force all pending `use lazy` imports owned by `lexical_exec_owner(env)` that
+/// could provide `name` (either a `use lazy m.*` glob or a named import listing
+/// `name`), regardless of whether `name` starts with `_`.
+pub(crate) fn force_all_lazy_imports_for_name(
+    name: &str,
+    env: &mut crate::value::Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+) -> Result<(), CompileError> {
+    if pending_lazy_import_count() == 0 {
+        return Ok(());
+    }
+    let owner = crate::interpreter::lexical_exec_owner(env);
+    while let Some(claimed) = claim(|entry| {
+        entry.owned_by(&owner)
+            && (entry.glob || (entry.binds_by_name() && entry.provides.iter().any(|provided| provided == name)))
+    }) {
+        match claimed {
+            Claim::Failed(err) => return Err(err),
+            Claim::Load(index, claimed) => run_claim(index, claimed, env, functions, classes)?,
+        }
+    }
+    Ok(())
+}

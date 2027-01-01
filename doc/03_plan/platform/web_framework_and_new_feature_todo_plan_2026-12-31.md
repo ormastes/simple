@@ -37,7 +37,7 @@ Seen on 2026-12-31 (Rust seed of `be92862981`, sources of this base): the second
 ### F0. Measure (first, blocks the rest)
 
 - Find the cause of the second-session panic above, in the engine or in the probe program, and fix it.
-- Run every `js/libs/*_in_development_spec.spl` and `web_platform/effects/gui_effects_in_development_spec.spl`; record result, time and memory.
+- Run every `js/libs/*_in_development_spec.spl` and `web_platform/effects/css_effects_sanity_spec.spl`; record result, time and memory.
 - Add a platform probe spec: one example per API in section 3.2, expected values from Chrome.
 - Make one library load cheap enough to iterate on. BrowserSession compiles 815 modules today (TODO 710 note).
 
