@@ -1,0 +1,1604 @@
+# Coinductive callee and struct-method harmlessness / fresh-isolated-struct-return
+# audit across the active module and resident unpruned whole-closure providers,
+# split from struct_param_read_only_v1.spl to keep every _MirLowering module bounded
+# (<= 3,000 lines and <= 120 functions).
+
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.hir.generated.hir_children.{HirNode}
+use compiler.mir.mir_instruction_support.{MirCallOrigin}
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.{mir_lower_env_get}
+use compiler.mir._MirLowering.returned_struct_free_v1.*
+use compiler.mir._MirLowering.struct_param_read_only_v1.*
+
+fn rsf_xmod_env_disallows_provider_bodies_v1() -> bool:
+    if (mir_lower_env_get("SIMPLE_MIR_SHARD") ?? "") != "":
+        return true
+    if (mir_lower_env_get("SIMPLE_MIR_SHARD_QUEUE") ?? "") != "":
+        return true
+    if (mir_lower_env_get("SIMPLE_MIR_SHARD_ONLY_PATHS") ?? "") != "":
+        return true
+    if (mir_lower_env_get("SIMPLE_FILE_WORKER_UNIT") ?? "") == "1":
+        return true
+    if (mir_lower_env_get("SIMPLE_FILE_WORKER_REUSE") ?? "") != "":
+        return true
+    if (mir_lower_env_get("SIMPLE_FILE_WORKER_INC_DIR") ?? "") != "":
+        return true
+    if (mir_lower_env_get("SIMPLE_FILE_WORKER_QUEUE") ?? "") != "":
+        return true
+    if (mir_lower_env_get("SIMPLE_FILE_WORKER_HIR_QUEUE") ?? "") != "":
+        return true
+    if (mir_lower_env_get("SIMPLE_HIR_SHARD") ?? "") != "":
+        return true
+    if (mir_lower_env_get("SIMPLE_HIR_SHARD_QUEUE") ?? "") != "":
+        return true
+    if (mir_lower_env_get("SIMPLE_NATIVE_PRELOWER_CACHE") ?? "") == "1":
+        return true
+    if (mir_lower_env_get("SIMPLE_LIBRARY_UNIT_OWN_PATHS") ?? "") != "":
+        return true
+    false
+
+fn rsf_resolved_fn_hir_type_v1(ty_opt: HirType?) -> HirType?:
+    if val ty = ty_opt:
+        match ty.kind:
+            case HirTypeKind.Function(cparams, cret, _):
+                if rsf_hir_type_is_resolved_v1(cret):
+                    for cp in cparams:
+                        if not rsf_hir_type_is_resolved_v1(cp):
+                            return None
+                    return Some(ty)
+            case _: ()
+    None
+
+impl MirLowering:
+    me rsf_cross_module_body_audit_allowed_v1() -> bool:
+        """True ONLY in whole-closure single-unit compilation where every module is lowered
+        together without per-unit `.o` reuse (`SIMPLE_FILE_WORKER_REUSE`) or sharded `.o`
+        emission (`native_mir_shard.spl`). Separate-unit / shard / incremental / archive /
+        FPT2 / surface-summary modes fail closed so emitted `.o` code never depends on
+        another module's private `HirFunction.body` or worker co-batching."""
+        if self.mir_unit_scoped or self.declaration_repository.? or self.has_frozen_provider_port_v1() or self.surface_fn_param_rows_v1.len() > 0:
+            return false
+        if self.rsf_xmod_body_audit_state == 0:
+            self.rsf_xmod_body_audit_state = if rsf_xmod_env_disallows_provider_bodies_v1(): -1 else: 1
+        self.rsf_xmod_body_audit_state == 1
+
+    me rsf_ensure_module_fn_index_v1():
+        if self.rsf_module_fn_index.len() > 0:
+            return
+        var by_name: Dict<text, i64> = {}
+        var i = 0
+        while i < self.lower_emit_fn_values.len():
+            val draw: HirFunction? = self.lower_emit_fn_values[i]
+            if val fn_def = draw:
+                if fn_def.is_method:
+                    if not fn_def.is_static:
+                        if self.rsf_module_fn_index.contains_key(fn_def.symbol.id):
+                            self.rsf_module_fn_index[fn_def.symbol.id] = -1
+                        else:
+                            self.rsf_module_fn_index[fn_def.symbol.id] = i
+                else:
+                    if by_name.contains_key(fn_def.name):
+                        self.rsf_module_fn_index[by_name[fn_def.name]] = -1
+                        self.rsf_module_fn_index[fn_def.symbol.id] = -1
+                    else:
+                        by_name[fn_def.name] = fn_def.symbol.id
+                        self.rsf_module_fn_index[fn_def.symbol.id] = i
+            i = i + 1
+
+    me rsf_module_function_v1(sid: i64) -> HirFunction?:
+        """The free function of the module being lowered with symbol `sid`; None when it is not of
+        this module (its body may change without this module being compiled again) or shares its name."""
+        self.rsf_ensure_module_fn_index_v1()
+        if not self.rsf_module_fn_index.contains_key(sid):
+            return None
+        val at: i64 = self.rsf_module_fn_index[sid]
+        if at < 0 or at >= self.lower_emit_fn_values.len():
+            return None
+        val found: HirFunction? = self.lower_emit_fn_values[at]
+        if val fn_def = found:
+            if fn_def.symbol.id == sid and not fn_def.is_method:
+                return Some(fn_def)
+        None
+
+    me rsf_module_method_v1(sid: i64) -> HirFunction?:
+        """The non-static instance method of the module being lowered with symbol `sid`."""
+        self.rsf_ensure_module_fn_index_v1()
+        if not self.rsf_module_fn_index.contains_key(sid):
+            return None
+        val at: i64 = self.rsf_module_fn_index[sid]
+        if at < 0 or at >= self.lower_emit_fn_values.len():
+            return None
+        val found: HirFunction? = self.lower_emit_fn_values[at]
+        if val fn_def = found:
+            if fn_def.symbol.id == sid and fn_def.is_method and not fn_def.is_static:
+                return Some(fn_def)
+        None
+
+    fn rsf_fn_def_shape_eligible_v1(fn_def: HirFunction, allow_method: bool, require_body: bool) -> bool:
+        if self.literal_object_release_blocked:
+            return false
+        if require_body and fn_def.body.stmts.len() == 0 and not fn_def.body.has:
+            return false
+        if fn_def.is_extern or fn_def.extern_link_name != "" or fn_def.is_static or fn_def.is_mutable or fn_def.is_async or fn_def.has_suspension or fn_def.is_gpu_kernel or fn_def.is_generic_template:
+            return false
+        if fn_def.type_params.len() != 0 or fn_def.cfg.len() != 0 or fn_def.cold.?:
+            return false
+        if fn_def.is_method:
+            if not allow_method or not rsf_instance_method_name_eligible_v1(fn_def.name):
+                return false
+            if fn_def.params.len() == 0 or fn_def.params[0].name != "self":
+                return false
+        else:
+            if not rsf_name_eligible_v1(fn_def.name):
+                return false
+        for p in fn_def.params:
+            if p.is_mutable:
+                return false
+        true
+
+    fn rsf_fn_def_is_harmless_eligible_in_ctx_v1(fn_def: HirFunction, allow_method: bool, globals: Dict<i64, bool>, require_body: bool) -> bool:
+        if globals.contains_key(fn_def.symbol.id):
+            return false
+        self.rsf_fn_def_shape_eligible_v1(fn_def, allow_method, require_body)
+
+    fn rsf_fn_def_is_harmless_eligible_in_provider_v1(prov_idx: i64, fn_def: HirFunction, allow_method: bool) -> bool:
+        """Fast eligibility check BEFORE constructing full provider layout context."""
+        if not self.rsf_fn_def_shape_eligible_v1(fn_def, allow_method, true):
+            return false
+        for hc in self.provider_method_modules[prov_idx].constants.values():
+            if hc.symbol.id == fn_def.symbol.id:
+                return false
+        true
+
+    fn rsf_fn_def_is_harmless_eligible_v1(fn_def: HirFunction, allow_method: bool) -> bool:
+        self.rsf_fn_def_is_harmless_eligible_in_ctx_v1(fn_def, allow_method, self.global_symbol_ids, false)
+
+    fn rsf_owner_canon_v1(raw_owner: text) -> text:
+        if raw_owner == "":
+            return rsf_canon_mod_v1(self.current_module_id)
+        if self.current_module_id != "" and self.current_module_path != "":
+            if raw_owner == self.current_module_path:
+                return rsf_canon_mod_v1(self.current_module_id)
+            if self.current_module_path_owner != "" and rsf_canon_mod_v1(raw_owner) == self.current_module_path_owner:
+                return rsf_canon_mod_v1(self.current_module_id)
+        rsf_canon_mod_v1(raw_owner)
+
+    fn rsf_find_unique_provider_index_v1(raw_owner: text) -> i64:
+        """Unique unmocked provider index in `provider_method_modules` for `raw_owner`,
+        `-1` when not present or same-module, `-2` when duplicated or mocked."""
+        if self.provider_method_modules.len() == 0 or raw_owner == "":
+            return -1
+        val canon = self.rsf_owner_canon_v1(raw_owner)
+        val cur_canon = rsf_canon_mod_v1(self.current_module_id)
+        if canon == "" or canon == cur_canon:
+            return -1
+        var found: i64 = -1
+        var pi: i64 = 0
+        while pi < self.provider_method_modules.len():
+            if self.provider_method_modules[pi].name != self.provider_method_consumer:
+                val pcanon = self.rsf_owner_canon_v1(self.provider_method_modules[pi].name)
+                if pcanon == canon:
+                    if found >= 0 or self.provider_method_modules[pi].mock_decls.len() > 0 or self.provider_method_modules[pi].nogc_strict:
+                        return -2
+                    found = pi
+            pi = pi + 1
+        found
+
+    fn rsf_translate_hir_type_between_tables_v1(
+        ty: HirType,
+        src_canon: text,
+        src_symbols: SymbolTable,
+        dst_canon: text,
+        dst_symbols: SymbolTable,
+        depth: i64 = 0
+    ) -> HirType?:
+        """Translate a concrete non-generic `HirType` from `src_symbols` into `dst_symbols`
+        by matching nominal declarations on `(canonical_defining_module, kind, name)`."""
+        if depth > 10:
+            return None
+        match ty.kind:
+            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Unit:
+                return Some(ty)
+            case HirTypeKind.Array(inner, sz):
+                if val ri = self.rsf_translate_hir_type_between_tables_v1(inner, src_canon, src_symbols, dst_canon, dst_symbols, depth + 1):
+                    return Some(HirType(kind: HirTypeKind.Array(ri, sz), span: ty.span))
+                return None
+            case HirTypeKind.Slice(inner):
+                if val ri = self.rsf_translate_hir_type_between_tables_v1(inner, src_canon, src_symbols, dst_canon, dst_symbols, depth + 1):
+                    return Some(HirType(kind: HirTypeKind.Slice(ri), span: ty.span))
+                return None
+            case HirTypeKind.Optional(inner):
+                if val ri = self.rsf_translate_hir_type_between_tables_v1(inner, src_canon, src_symbols, dst_canon, dst_symbols, depth + 1):
+                    return Some(HirType(kind: HirTypeKind.Optional(ri), span: ty.span))
+                return None
+            case HirTypeKind.Dict(k, v):
+                if val rk = self.rsf_translate_hir_type_between_tables_v1(k, src_canon, src_symbols, dst_canon, dst_symbols, depth + 1):
+                    if val rv = self.rsf_translate_hir_type_between_tables_v1(v, src_canon, src_symbols, dst_canon, dst_symbols, depth + 1):
+                        return Some(HirType(kind: HirTypeKind.Dict(rk, rv), span: ty.span))
+                return None
+            case HirTypeKind.Result(o, e):
+                if val ro = self.rsf_translate_hir_type_between_tables_v1(o, src_canon, src_symbols, dst_canon, dst_symbols, depth + 1):
+                    if val re = self.rsf_translate_hir_type_between_tables_v1(e, src_canon, src_symbols, dst_canon, dst_symbols, depth + 1):
+                        return Some(HirType(kind: HirTypeKind.Result(ro, re), span: ty.span))
+                return None
+            case HirTypeKind.Tuple(elems):
+                var out_elems: [HirType] = []
+                for el in elems:
+                    if val rel = self.rsf_translate_hir_type_between_tables_v1(el, src_canon, src_symbols, dst_canon, dst_symbols, depth + 1):
+                        out_elems.push(rel)
+                    else:
+                        return None
+                return Some(HirType(kind: HirTypeKind.Tuple(out_elems), span: ty.span))
+            case HirTypeKind.Named(src_sym, targs):
+                if targs.len() != 0:
+                    return None
+                val src_info_opt = src_symbols.get_symbol_raw(src_sym.id)
+                if not src_info_opt.?:
+                    return None
+                val src_info = src_info_opt.unwrap()
+                match src_info.kind:
+                    case SymbolKind.Struct | SymbolKind.Class | SymbolKind.Enum: ()
+                    case _: return None
+                if src_info.generic_param_count != 0:
+                    return None
+                val raw_src_dm = src_info.defining_module ?? ""
+                val leaf_canon = if raw_src_dm != "": self.rsf_owner_canon_v1(raw_src_dm) else: src_canon
+                if leaf_canon == "":
+                    return None
+                val qhit = dst_symbols.lookup_qualified_type_raw(leaf_canon, src_info.name)
+                if qhit >= 0:
+                    if val qinfo = dst_symbols.get_symbol_raw(qhit):
+                        if qinfo.kind == src_info.kind and qinfo.generic_param_count == 0:
+                            return Some(HirType(kind: HirTypeKind.Named(SymbolId(id: qhit), []), span: ty.span))
+                var matched_id: i64 = -1
+                for dst_info in dst_symbols.symbols.values():
+                    if dst_info.kind == src_info.kind and dst_info.name == src_info.name and dst_info.generic_param_count == 0:
+                        val raw_dst_dm = dst_info.defining_module ?? ""
+                        val dst_owner = if raw_dst_dm != "": self.rsf_owner_canon_v1(raw_dst_dm) else: dst_canon
+                        if dst_owner == leaf_canon:
+                            if matched_id >= 0 and matched_id != dst_info.id.id:
+                                return None
+                            matched_id = dst_info.id.id
+                if matched_id >= 0:
+                    return Some(HirType(kind: HirTypeKind.Named(SymbolId(id: matched_id), []), span: ty.span))
+                None
+            case _:
+                None
+
+    me rsf_demand_struct_layouts_in_type_v1(ty: HirType, depth: i64 = 0):
+        if depth > 10:
+            return
+        match ty.kind:
+            case HirTypeKind.Named(sym, targs):
+                if val info = self.symbols.get_symbol_raw(sym.id):
+                    if info.kind == SymbolKind.Struct and (info.defining_module ?? "") != "":
+                        self.provider_layout_demand_v1(info.name)
+                for ta in targs:
+                    self.rsf_demand_struct_layouts_in_type_v1(ta, depth + 1)
+            case HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner) | HirTypeKind.Optional(inner):
+                self.rsf_demand_struct_layouts_in_type_v1(inner, depth + 1)
+            case HirTypeKind.Dict(k, v):
+                self.rsf_demand_struct_layouts_in_type_v1(k, depth + 1)
+                self.rsf_demand_struct_layouts_in_type_v1(v, depth + 1)
+            case HirTypeKind.Result(o, e):
+                self.rsf_demand_struct_layouts_in_type_v1(o, depth + 1)
+                self.rsf_demand_struct_layouts_in_type_v1(e, depth + 1)
+            case HirTypeKind.Tuple(elems):
+                for el in elems:
+                    self.rsf_demand_struct_layouts_in_type_v1(el, depth + 1)
+            case HirTypeKind.Function(params, ret, _):
+                for pt in params:
+                    self.rsf_demand_struct_layouts_in_type_v1(pt, depth + 1)
+                self.rsf_demand_struct_layouts_in_type_v1(ret, depth + 1)
+            case _: ()
+
+    me rsf_translate_fn_sig_to_caller_v1(
+        callee_fn: HirFunction,
+        self_ty_in_caller: HirType?,
+        target_canon: text,
+        target_symbols: SymbolTable,
+        caller_mod_idx: i64,
+        caller_canon: text,
+        caller_symbols: SymbolTable,
+        caller_sym_info: HirSymbol?
+    ) -> HirType?:
+        """Produce `HirTypeKind.Function(params, ret, [])` in `caller_symbols` for `callee_fn`."""
+        if not self_ty_in_caller.?:
+            if val cinfo = caller_sym_info:
+                if val cty = rsf_resolved_fn_hir_type_v1(cinfo.type_):
+                    match cty.kind:
+                        case HirTypeKind.Function(cparams, _, _):
+                            if cparams.len() == callee_fn.params.len():
+                                if caller_mod_idx == -1:
+                                    self.rsf_demand_struct_layouts_in_type_v1(cty, 0)
+                                return Some(cty)
+                        case _: ()
+        var out_params: [HirType] = []
+        var pi: i64 = 0
+        if val sty = self_ty_in_caller:
+            out_params.push(sty)
+            pi = 1
+        while pi < callee_fn.params.len():
+            val pty = callee_fn.params[pi].type_
+            pi = pi + 1
+            val mapped_opt = self.rsf_translate_hir_type_between_tables_v1(pty, target_canon, target_symbols, caller_canon, caller_symbols, 0)
+            if not mapped_opt.?:
+                return None
+            out_params.push(mapped_opt.unwrap())
+        val ret_mapped_opt = self.rsf_translate_hir_type_between_tables_v1(callee_fn.return_type, target_canon, target_symbols, caller_canon, caller_symbols, 0)
+        if not ret_mapped_opt.?:
+            return None
+        val sig = HirType(kind: HirTypeKind.Function(out_params, ret_mapped_opt.unwrap(), []), span: callee_fn.span)
+        if caller_mod_idx == -1:
+            self.rsf_demand_struct_layouts_in_type_v1(sig, 0)
+        Some(sig)
+
+    me rsf_lookup_unique_fn_in_provider_v1(prov_idx: i64, expected_link: text, fallback_bare_name: text, want_method: bool) -> HirFunction?:
+        """Find a unique non-static function or instance method in `provider_method_modules[prov_idx]`
+        whose body has NOT been stripped by `hir_module_interface_only_v1`."""
+        if prov_idx < 0 or prov_idx >= self.provider_method_modules.len():
+            return None
+        if self.provider_method_modules[prov_idx].mock_decls.len() > 0 or self.provider_method_modules[prov_idx].nogc_strict:
+            return None
+        val prov_links = self.provider_links_at_v1(prov_idx)
+        val pcanon = self.rsf_owner_canon_v1(self.provider_method_modules[prov_idx].name)
+        val fn_vals: [HirFunction] = self.provider_method_modules[prov_idx].functions.values()
+        var matched: HirFunction? = None
+        var fi: i64 = 0
+        while fi < fn_vals.len():
+            val fn_def: HirFunction = fn_vals[fi]
+            fi = fi + 1
+            if want_method:
+                if not fn_def.is_method or fn_def.is_static:
+                    continue
+            else:
+                if fn_def.is_method or fn_def.is_static:
+                    continue
+            val fn_link = if prov_links.has(fn_def.symbol.id):
+                prov_links[fn_def.symbol.id].replace("::", ".")
+            elif not want_method:
+                "{pcanon}.{fn_def.name}".replace("::", ".")
+            else:
+                ""
+            val is_hit = if expected_link != "":
+                fn_link == expected_link or (not want_method and "{pcanon}.{fn_def.name}".replace("::", ".") == expected_link)
+            elif not want_method and fallback_bare_name != "":
+                fn_def.name == fallback_bare_name
+            else:
+                false
+            if is_hit:
+                if val prev = matched:
+                    if prev.symbol.id != fn_def.symbol.id:
+                        return None
+                else:
+                    matched = Some(fn_def)
+        if val found = matched:
+            if found.body.stmts.len() == 0 and not found.body.has:
+                return None
+            return Some(found)
+        None
+
+    fn rsf_lookup_same_provider_free_fn_v1(prov_idx: i64, sid: i64) -> HirFunction?:
+        if prov_idx < 0 or prov_idx >= self.provider_method_modules.len():
+            return None
+        val fn_vals: [HirFunction] = self.provider_method_modules[prov_idx].functions.values()
+        var found_opt: HirFunction? = None
+        var name_count: i64 = 0
+        var target_name = ""
+        var fi: i64 = 0
+        while fi < fn_vals.len():
+            val fn_def: HirFunction = fn_vals[fi]
+            fi = fi + 1
+            if not fn_def.is_method and not fn_def.is_static and fn_def.symbol.id == sid:
+                found_opt = Some(fn_def)
+                target_name = fn_def.name
+                break
+        if not found_opt.?:
+            return None
+        val found = found_opt.unwrap()
+        if found.body.stmts.len() == 0 and not found.body.has:
+            return None
+        fi = 0
+        while fi < fn_vals.len():
+            val fn_def: HirFunction = fn_vals[fi]
+            fi = fi + 1
+            if not fn_def.is_method and not fn_def.is_static and fn_def.name == target_name:
+                name_count = name_count + 1
+                if name_count > 1:
+                    return None
+        Some(found)
+
+    fn rsf_build_provider_struct_layouts_v1(prov_idx: i64, pcanon: text, psymbols: SymbolTable) -> (Dict<text, [text]>, Dict<text, [HirType]>):
+        """Build unrelocated `struct_field_order` and `struct_field_hir_type` tables in
+        `psymbols` space for `provider_method_modules[prov_idx]` (including structs
+        imported from other resident providers)."""
+        var f_order: Dict<text, [text]> = {}
+        var f_types: Dict<text, [HirType]> = {}
+        var bare_counts: Dict<text, i64> = {}
+        val sdefs: [HirStruct] = self.provider_method_modules[prov_idx].structs.values()
+        var si: i64 = 0
+        while si < sdefs.len():
+            val sdef: HirStruct = sdefs[si]
+            si = si + 1
+            bare_counts[sdef.name] = (bare_counts.get(sdef.name) ?? 0) + 1
+        si = 0
+        while si < sdefs.len():
+            val sdef: HirStruct = sdefs[si]
+            si = si + 1
+            if sdef.type_params.len() > 0 or sdef.is_generic_template:
+                continue
+            var names: [text] = []
+            var types: [HirType] = []
+            for fld in sdef.fields:
+                names.push(fld.name)
+                types.push(fld.type_)
+            val qkey = "{pcanon}::{sdef.name}"
+            f_order[qkey] = names
+            f_types[qkey] = types
+            val raw_mod = self.provider_method_modules[prov_idx].name
+            if raw_mod != "" and raw_mod != pcanon:
+                val rkey = "{raw_mod}::{sdef.name}"
+                f_order[rkey] = names
+                f_types[rkey] = types
+            if (bare_counts.get(sdef.name) ?? 0) == 1:
+                f_order[sdef.name] = names
+                f_types[sdef.name] = types
+        var dm_to_p2: Dict<text, i64> = {}
+        for psym in psymbols.symbols.values():
+            if psym.kind == SymbolKind.Struct and psym.generic_param_count == 0:
+                val raw_dm = psym.defining_module ?? ""
+                if raw_dm != "":
+                    val p2_idx = if dm_to_p2.contains_key(raw_dm):
+                        dm_to_p2[raw_dm]
+                    else:
+                        val looked_up = self.rsf_find_unique_provider_index_v1(raw_dm)
+                        dm_to_p2[raw_dm] = looked_up
+                        looked_up
+                    if p2_idx >= 0 and p2_idx != prov_idx:
+                        val p2_canon = self.rsf_owner_canon_v1(self.provider_method_modules[p2_idx].name)
+                        val q2 = "{p2_canon}::{psym.name}"
+                        if not f_order.contains_key(q2):
+                            val p2_syms: SymbolTable = self.provider_method_modules[p2_idx].symbols
+                            val sdefs2: [HirStruct] = self.provider_method_modules[p2_idx].structs.values()
+                            var s2i: i64 = 0
+                            while s2i < sdefs2.len():
+                                val sdef2: HirStruct = sdefs2[s2i]
+                                s2i = s2i + 1
+                                if sdef2.name == psym.name and sdef2.type_params.len() == 0 and not sdef2.is_generic_template:
+                                    var n2: [text] = []
+                                    var t2: [HirType] = []
+                                    var ok2 = true
+                                    for fld2 in sdef2.fields:
+                                        if val mapped_ft = self.rsf_translate_hir_type_between_tables_v1(fld2.type_, p2_canon, p2_syms, pcanon, psymbols, 0):
+                                            n2.push(fld2.name)
+                                            t2.push(mapped_ft)
+                                        else:
+                                            ok2 = false
+                                    if ok2:
+                                        f_order[q2] = n2
+                                        f_types[q2] = t2
+                                        val raw2_key = "{raw_dm}::{psym.name}"
+                                        if raw2_key != q2:
+                                            f_order[raw2_key] = n2
+                                            f_types[raw2_key] = t2
+        (f_order, f_types)
+
+    me rsf_resolve_struct_method_sym_v1(
+        recv_ty: HirType,
+        method_name: text,
+        resolution: MethodResolution,
+        param_layout_key: text,
+        allow_xmod_bodies: bool
+    ) -> (i64, text, i64, i64, HirFunction?):
+        """Resolve a non-mutating instance method on a concrete non-generic value `Struct` uniquely
+        (either in the active module or in a resident unpruned provider module).
+        Returns:
+          - `(msid, owner_layout, owner_sym_id, -1, Some(local_fn))` for active-module method
+          - `(msid, owner_layout, owner_sym_id, -2, None)` for cached-positive imported method
+          - `(msid, owner_layout, owner_sym_id, prov_idx, Some(prov_fn))` for uncached imported method
+          - `(msid, "", -1, -1, None)` when `msid >= 0` was resolved in consumer symbols but refused
+          - `(-1, "", -1, -1, None)` when unresolved/refused without a consumer method symbol."""
+        val res_ok = match resolution:
+            case MethodResolution.Unresolved | MethodResolution.InstanceMethod(_, _): true
+            case _: false
+        if not res_ok:
+            return (-1, "", -1, -1, None)
+        match recv_ty.kind:
+            case HirTypeKind.Named(rsym, rargs):
+                if rargs.len() != 0 or self.bitfield_map.has(rsym.id):
+                    return (-1, "", -1, -1, None)
+                val rinfo_opt = self.symbols.get_symbol_raw(rsym.id)
+                if not rinfo_opt.?:
+                    return (-1, "", -1, -1, None)
+                val rinfo = rinfo_opt.unwrap()
+                if rinfo.kind != SymbolKind.Struct or rinfo.generic_param_count != 0:
+                    return (-1, "", -1, -1, None)
+                val raw_rdm = rinfo.defining_module ?? ""
+                if rsf_struct_layout_key_v1(rinfo, param_layout_key, self.struct_field_order, self.struct_field_hir_type) == "" and raw_rdm != "":
+                    self.provider_layout_demand_v1(rinfo.name)
+                val owner_layout = rsf_struct_layout_key_v1(rinfo, param_layout_key, self.struct_field_order, self.struct_field_hir_type)
+                if owner_layout == "" or self.class_type_names.contains(owner_layout) or self.class_type_names.contains(rinfo.name):
+                    return (-1, "", -1, -1, None)
+                if self.mir_layout_or_runtime_key_is_enum(owner_layout) or self.struct_field_order_conflict_warned.contains(owner_layout):
+                    return (-1, "", -1, -1, None)
+                # Reject function-typed struct fields sharing `method_name`.
+                for fname in self.struct_field_order[owner_layout]:
+                    if fname == method_name:
+                        return (-1, "", -1, -1, None)
+                var msid: i64 = -1
+                match resolution:
+                    case MethodResolution.InstanceMethod(_, mid):
+                        msid = mid.id
+                    case MethodResolution.Unresolved:
+                        var mkey = self.struct_owner_method_key(owner_layout, method_name)
+                        self.provider_method_materialize_v1(mkey)
+                        if owner_layout == rinfo.name and raw_rdm == "":
+                            val bare_key = self.struct_owner_method_key(rinfo.name, method_name)
+                            if bare_key != mkey:
+                                self.provider_method_materialize_v1(bare_key)
+                            if not self.struct_method_syms.contains(mkey) and not self.struct_field_order_conflict_warned.contains(rinfo.name):
+                                if self.struct_method_syms.contains(bare_key):
+                                    mkey = bare_key
+                        if (self.struct_method_ambiguous.get(mkey) ?? false) or (self.struct_trait_method_ambiguous.get(mkey) ?? false):
+                            return (-1, "", -1, -1, None)
+                        if self.struct_method_syms.contains(mkey):
+                            val ms: SymbolId = self.struct_method_syms[mkey]
+                            msid = ms.id
+                    case _:
+                        return (-1, "", -1, -1, None)
+                if msid < 0:
+                    return (-1, "", -1, -1, None)
+                val local_mfn_opt = self.rsf_module_method_v1(msid)
+                if val local_mfn = local_mfn_opt:
+                    if not self.rsf_fn_def_is_harmless_eligible_v1(local_mfn, true):
+                        return (msid, "", -1, -1, None)
+                    return (msid, owner_layout, rsym.id, -1, Some(local_mfn))
+                if not allow_xmod_bodies:
+                    return (msid, "", -1, -1, None)
+                if self.rsf_harmless_fns.contains_key(msid):
+                    val mcached = self.rsf_harmless_fns[msid]
+                    if mcached == 0:
+                        return (msid, "", -1, -1, None)
+                    if self.rsf_harmless_fn_sigs.contains_key(msid):
+                        return (msid, owner_layout, rsym.id, -2, None)
+                val minfo_opt = self.symbols.get_symbol_raw(msid)
+                if not minfo_opt.?:
+                    return (msid, "", -1, -1, None)
+                val minfo = minfo_opt.unwrap()
+                val raw_mdm = minfo.defining_module ?? ""
+                if raw_mdm == "" or minfo.generic_param_count != 0:
+                    return (msid, "", -1, -1, None)
+                if self.provider_callable_call_origin_v1(SymbolId(id: msid)) == MirCallOrigin.Foreign:
+                    return (msid, "", -1, -1, None)
+                val prov_idx = self.rsf_find_unique_provider_index_v1(raw_mdm)
+                if prov_idx < 0:
+                    return (msid, "", -1, -1, None)
+                val expected_link = self.provider_callable_symbol_name(SymbolId(id: msid), minfo.name).replace("::", ".")
+                val prov_mfn_opt = self.rsf_lookup_unique_fn_in_provider_v1(prov_idx, expected_link, "", true)
+                if not prov_mfn_opt.?:
+                    return (msid, "", -1, -1, None)
+                val prov_mfn = prov_mfn_opt.unwrap()
+                if not self.rsf_fn_def_is_harmless_eligible_in_provider_v1(prov_idx, prov_mfn, true):
+                    return (msid, "", -1, -1, None)
+                (msid, owner_layout, rsym.id, prov_idx, Some(prov_mfn))
+            case _:
+                (-1, "", -1, -1, None)
+
+    me rsf_resolve_struct_method_in_provider_v1(
+        prov_idx: i64,
+        pcanon: text,
+        psymbols: SymbolTable,
+        pbitfields: Dict<i64, bool>,
+        pclasses: Dict<text, bool>,
+        penums: Dict<text, bool>,
+        pfield_order: Dict<text, [text]>,
+        pfield_hir_type: Dict<text, [HirType]>,
+        pglobals: Dict<i64, bool>,
+        recv_ty: HirType,
+        method_name: text,
+        resolution: MethodResolution,
+        cur_layout: text
+    ) -> (i64, text, i64, HirFunction?):
+        """Resolve an instance method on a value `Struct` inside `provider_method_modules[prov_idx]`."""
+        val res_ok = match resolution:
+            case MethodResolution.Unresolved | MethodResolution.InstanceMethod(_, _): true
+            case _: false
+        if not res_ok:
+            return (-1, "", -1, None)
+        match recv_ty.kind:
+            case HirTypeKind.Named(rsym, rargs):
+                if rargs.len() != 0 or pbitfields.contains_key(rsym.id):
+                    return (-1, "", -1, None)
+                val rinfo_opt = psymbols.get_symbol_raw(rsym.id)
+                if not rinfo_opt.?:
+                    return (-1, "", -1, None)
+                val rinfo = rinfo_opt.unwrap()
+                if rinfo.kind != SymbolKind.Struct or rinfo.generic_param_count != 0:
+                    return (-1, "", -1, None)
+                val owner_layout = rsf_struct_layout_key_v1(rinfo, cur_layout, pfield_order, pfield_hir_type)
+                if owner_layout == "" or pclasses.contains_key(owner_layout) or pclasses.contains_key(rinfo.name) or penums.contains_key(owner_layout) or penums.contains_key(rinfo.name):
+                    return (-1, "", -1, None)
+                for fname in pfield_order[owner_layout]:
+                    if fname == method_name:
+                        return (-1, "", -1, None)
+                val q_amb = "{owner_layout.replace(\"::\", \".\")}::{method_name}"
+                val b_amb = "{rinfo.name}::{method_name}"
+                if (self.provider_session_trait_ambiguous_keys.get(q_amb) ?? false) or (self.provider_session_trait_ambiguous_keys.get(b_amb) ?? false):
+                    return (-1, "", -1, None)
+                val fn_vals: [HirFunction] = self.provider_method_modules[prov_idx].functions.values()
+                var matched: HirFunction? = None
+                match resolution:
+                    case MethodResolution.InstanceMethod(_, mid):
+                        var fi: i64 = 0
+                        while fi < fn_vals.len():
+                            val fn_def: HirFunction = fn_vals[fi]
+                            fi = fi + 1
+                            if fn_def.symbol.id == mid.id and fn_def.is_method and not fn_def.is_static:
+                                matched = Some(fn_def)
+                                break
+                    case MethodResolution.Unresolved:
+                        val raw_rdm = rinfo.defining_module ?? ""
+                        if raw_rdm != "" and self.rsf_owner_canon_v1(raw_rdm) != pcanon:
+                            return (-1, "", -1, None)
+                        val dot_suffix = ".{rinfo.name}.{method_name}"
+                        val col_suffix = "{rinfo.name}::{method_name}"
+                        val plain_dot = "{rinfo.name}.{method_name}"
+                        var fi: i64 = 0
+                        while fi < fn_vals.len():
+                            val fn_def: HirFunction = fn_vals[fi]
+                            fi = fi + 1
+                            if fn_def.is_method and not fn_def.is_static and fn_def.name == method_name:
+                                if val sinfo = psymbols.get_symbol_raw(fn_def.symbol.id):
+                                    val sname = sinfo.name
+                                    if sname == col_suffix or sname == plain_dot or sname.ends_with(dot_suffix) or sname.ends_with("::" + col_suffix):
+                                        if val prev = matched:
+                                            if prev.symbol.id != fn_def.symbol.id:
+                                                return (-1, "", -1, None)
+                                        else:
+                                            matched = Some(fn_def)
+                    case _:
+                        return (-1, "", -1, None)
+                if val mfn = matched:
+                    if not self.rsf_fn_def_is_harmless_eligible_in_ctx_v1(mfn, true, pglobals, true):
+                        return (-1, "", -1, None)
+                    return (mfn.symbol.id, owner_layout, rsym.id, Some(mfn))
+                (-1, "", -1, None)
+            case _:
+                (-1, "", -1, None)
+
+    fn rsf_value_struct_return_type_ok_in_ctx_v1(
+        ty: HirType,
+        symbols: SymbolTable,
+        bitfields: Dict<i64, bool>,
+        classes: Dict<text, bool>,
+        enums: Dict<text, bool>,
+        field_order: Dict<text, [text]>,
+        field_hir_type: Dict<text, [HirType]>,
+        is_consumer: bool
+    ) -> bool:
+        match ty.kind:
+            case HirTypeKind.Named(rsym, rargs):
+                if rargs.len() != 0 or bitfields.contains_key(rsym.id):
+                    return false
+                val rinfo_opt = symbols.get_symbol_raw(rsym.id)
+                if not rinfo_opt.?:
+                    return false
+                val rinfo = rinfo_opt.unwrap()
+                if rinfo.kind != SymbolKind.Struct or rinfo.generic_param_count != 0:
+                    return false
+                val ret_layout = rsf_struct_layout_key_v1(rinfo, "", field_order, field_hir_type)
+                if ret_layout == "" or classes.contains_key(ret_layout) or classes.contains_key(rinfo.name) or enums.contains_key(ret_layout) or enums.contains_key(rinfo.name):
+                    return false
+                if is_consumer and (self.mir_layout_or_runtime_key_is_enum(ret_layout) or self.struct_field_order_conflict_warned.contains(ret_layout)):
+                    return false
+                rsf_hir_type_cannot_hold_class_or_dyn_v1(ty, symbols, "", field_order, field_hir_type, 0, [])
+            case _:
+                false
+
+    fn rsf_fn_returns_isolated_struct_in_ctx_v1(
+        fn_def: HirFunction,
+        self_ty_opt: HirType?,
+        symbols: SymbolTable,
+        globals: Dict<i64, bool>,
+        bitfields: Dict<i64, bool>,
+        classes: Dict<text, bool>,
+        enums: Dict<text, bool>,
+        field_order: Dict<text, [text]>,
+        field_hir_type: Dict<text, [HirType]>,
+        types: Dict<i64, HirType>,
+        fresh_structs: Dict<i64, bool>,
+        method_syms: Dict<text, i64>,
+        is_consumer: bool
+    ) -> bool:
+        """True when `fn_def` returns a concrete non-generic value `Struct` (or `Option<Struct>`
+        / `Result<Struct, PureErr>`) that cannot hold classes/traits, and every return leaf
+        produces a fresh frame-isolated value disjoint from ALL parameters and globals."""
+        val ret_ty = fn_def.return_type
+        var wrap_mode: i64 = -1
+        if self.rsf_value_struct_return_type_ok_in_ctx_v1(ret_ty, symbols, bitfields, classes, enums, field_order, field_hir_type, is_consumer):
+            wrap_mode = 0
+        else:
+            match ret_ty.kind:
+                case HirTypeKind.Optional(opt_inner):
+                    if self.rsf_value_struct_return_type_ok_in_ctx_v1(opt_inner, symbols, bitfields, classes, enums, field_order, field_hir_type, is_consumer):
+                        wrap_mode = 1
+                case HirTypeKind.Result(ok_ty, err_ty):
+                    if rsf_hir_type_is_pure_immutable_v1(err_ty) and self.rsf_value_struct_return_type_ok_in_ctx_v1(ok_ty, symbols, bitfields, classes, enums, field_order, field_hir_type, is_consumer):
+                        wrap_mode = 2
+                case _: ()
+        if wrap_mode < 0:
+            return false
+        val leaves_opt = rsf_collect_return_leaves_v1(fn_def.body)
+        if not leaves_opt.?:
+            return false
+        val leaves = leaves_opt.unwrap()
+        if leaves.len() == 0:
+            return false
+        val (all_nodes, ok_flat) = rsf_flatten_block_nodes_v1(fn_def.body, RSF_HARMLESS_NODE_LIMIT_V1)
+        if not ok_flat:
+            return false
+        var seed_types: Dict<i64, HirType> = {}
+        for k in types.keys():
+            seed_types[k] = types[k]
+        if val sty = self_ty_opt:
+            if fn_def.params.len() > 0:
+                seed_types[fn_def.params[0].symbol.id] = sty
+        val (reassigned_syms, let_counts, inferred_sym_types) = rsf_infer_local_types_v1(
+            all_nodes, fn_def.params, RSF_NO_PARAM_V1, "", symbols,
+            field_order, field_hir_type, seed_types, method_syms)
+        var param_alias_ids: [i64] = []
+        for p in fn_def.params:
+            param_alias_ids.push(p.symbol.id)
+        var a_changed = true
+        while a_changed:
+            a_changed = false
+            var ai = 0
+            while ai < all_nodes.len():
+                val anode = all_nodes[ai]
+                ai = ai + 1
+                match anode:
+                    case HirNode.Stmt(stmt):
+                        match stmt.kind:
+                            case HirStmtKind.Let(let_sym, _, init):
+                                if not rsf_ids_contains_v1(param_alias_ids, let_sym.id):
+                                    if rsf_expr_mentions_mutable_alias_v1(init, param_alias_ids, RSF_NO_PARAM_V1, "", symbols, field_order, field_hir_type, inferred_sym_types, method_syms):
+                                        param_alias_ids.push(let_sym.id)
+                                        a_changed = true
+                            case _: ()
+                    case HirNode.Expr(expr):
+                        match expr.kind:
+                            case HirExprKind.For(var_sym, iterable, _, _):
+                                if not rsf_ids_contains_v1(param_alias_ids, var_sym.id):
+                                    if rsf_node_mentions_any_v1(HirNode.Expr(iterable), param_alias_ids):
+                                        param_alias_ids.push(var_sym.id)
+                                        a_changed = true
+                            case _: ()
+                    case _: ()
+        val iso_locals = rsf_collect_isolated_locals_v1(
+            all_nodes, reassigned_syms, let_counts, param_alias_ids, RSF_NO_PARAM_V1, "",
+            symbols, field_order, field_hir_type,
+            inferred_sym_types, fresh_structs, method_syms, globals)
+        for leaf in leaves:
+            if rsf_expr_is_none_lit_v1(leaf, symbols):
+                if wrap_mode != 1:
+                    return false
+            elif not rsf_expr_produces_isolated_value_v1(leaf, iso_locals, param_alias_ids, RSF_NO_PARAM_V1, "", symbols, field_order, field_hir_type, inferred_sym_types, 0, fresh_structs, method_syms):
+                return false
+        true
+
+    fn rsf_fn_returns_isolated_struct_v1(
+        fn_def: HirFunction,
+        self_ty_opt: HirType?,
+        types: Dict<i64, HirType>,
+        fresh_structs: Dict<i64, bool>,
+        method_syms: Dict<text, i64>
+    ) -> bool:
+        self.rsf_fn_returns_isolated_struct_in_ctx_v1(
+            fn_def, self_ty_opt, self.symbols, self.global_symbol_ids, self.bitfield_map,
+            self.class_type_names, {}, self.struct_field_order, self.struct_field_hir_type,
+            types, fresh_structs, method_syms, true)
+
+    me rsf_cache_negative_consumer_sid_v1(root_in_cycle: bool, consumer_sid: i64):
+        if not root_in_cycle and consumer_sid >= 0:
+            self.rsf_harmless_fns[consumer_sid] = 0
+
+    me rsf_harmless_callees_for_fn_v1(root_fn: HirFunction, target_id: i64, param_layout_key: text) -> RsfHarmlessCalleesV1:
+        """Coinductively audit the transitive call/struct-method closure of `root_fn`
+        across both the active module and (when single-unit whole-closure compilation is
+        active) resident unpruned provider modules.
+        Accepts self-recursion and mutually recursive SCCs when every member of the
+        closed group is eligible and passes `rsf_param_is_container_read_only_v1`.
+        Also identifies callees/methods proven to return fresh isolated value structs
+        (or `Option<Struct>` / `Result<Struct, PureErr>`)."""
+        val refused = rsf_harmless_empty_v1(0)
+        val limited = rsf_harmless_empty_v1(-1)
+        val allow_xmod_bodies = self.rsf_cross_module_body_audit_allowed_v1()
+        for rp in root_fn.params:
+            self.rsf_demand_struct_layouts_in_type_v1(rp.type_, 0)
+        self.rsf_demand_struct_layouts_in_type_v1(root_fn.return_type, 0)
+
+        val root_canon = self.rsf_owner_canon_v1(self.current_module_id)
+        var ctx_mod_idxs: [i64] = [-1]
+        var ctx_canon_mods: [text] = [root_canon]
+        var ctx_symbols: [SymbolTable] = [self.symbols]
+        var ctx_globals: [Dict<i64, bool>] = [self.global_symbol_ids]
+        var ctx_bitfields: [Dict<i64, bool>] = [self.bitfield_map]
+        var ctx_classes: [Dict<text, bool>] = [self.class_type_names]
+        var ctx_enums: [Dict<text, bool>] = [{}]
+        var ctx_field_order: [Dict<text, [text]>] = [self.struct_field_order]
+        var ctx_field_hir_type: [Dict<text, [HirType]>] = [self.struct_field_hir_type]
+        var ctx_types: [Dict<i64, HirType>] = [{}]
+        var ctx_scalar_args: [Dict<i64, bool>] = [{}]
+        var ctx_fresh_structs: [Dict<i64, bool>] = [{}]
+        var ctx_method_syms: [Dict<text, i64>] = [{}]
+        var mod_idx_to_ci: Dict<i64, i64> = {}
+        mod_idx_to_ci[-1] = 0
+
+        # Cross/same-module call edges `(caller_ci, caller_sid) -> target_gkey` for fresh-return propagation.
+        var edge_caller_ci: [i64] = []
+        var edge_caller_sid: [i64] = []
+        var edge_target_gkey: [text] = []
+
+        # Candidate closed group members `(g_ci, g_fn, g_gkey, g_has_self, g_self_ty, g_root_csid)`.
+        var group_cis: [i64] = []
+        var group_fns: [HirFunction] = []
+        var group_gkeys: [text] = []
+        var group_has_self: [bool] = []
+        var group_self_tys: [HirType] = []
+        var group_root_csids: [i64] = []
+        var in_group: Dict<text, bool> = {}
+        var consumer_group_sids: [i64] = []
+        var consumer_group_seen: Dict<i64, bool> = {}
+
+        var root_in_cycle = false
+        val root_sid = root_fn.symbol.id
+
+        # Queue parallel arrays: context indices, fn_defs, is_root flags, layout hints, self types, originating consumer sid.
+        var q_cis: [i64] = [0]
+        var q_fns: [HirFunction] = [root_fn]
+        var q_is_root: [bool] = [true]
+        var q_layouts: [text] = [param_layout_key]
+        var q_self_has: [bool] = [false]
+        var q_self_ty: [HirType] = [rsf_dummy_type_v1()]
+        var q_root_csids: [i64] = [-1]
+        var qi = 0
+        while qi < q_fns.len():
+            val cur_ci = q_cis[qi]
+            val cur_fn = q_fns[qi]
+            val cur_is_root = q_is_root[qi]
+            val cur_layout = q_layouts[qi]
+            val cur_has_self = q_self_has[qi]
+            val cur_self_ty = q_self_ty[qi]
+            val cur_root_csid = q_root_csids[qi]
+            qi = qi + 1
+            val cur_mod_idx = ctx_mod_idxs[cur_ci]
+            val cur_canon = ctx_canon_mods[cur_ci]
+            val cur_symbols = ctx_symbols[cur_ci]
+            val limit = if cur_is_root: 0 else: RSF_HARMLESS_NODE_LIMIT_V1
+            val (all_nodes, ok_flat) = rsf_flatten_block_nodes_v1(cur_fn.body, limit)
+            if not ok_flat:
+                self.rsf_cache_negative_consumer_sid_v1(root_in_cycle, cur_root_csid)
+                return refused
+            var bound: Dict<i64, bool> = {}
+            for p in cur_fn.params:
+                bound[p.symbol.id] = true
+            var call_exprs: [HirExpr] = []
+            var mcalls: [HirExpr] = []
+            var ni = 0
+            while ni < all_nodes.len():
+                val node = all_nodes[ni]
+                ni = ni + 1
+                match node:
+                    case HirNode.Stmt(stmt):
+                        match stmt.kind:
+                            case HirStmtKind.Let(let_sym, ty_opt, _):
+                                bound[let_sym.id] = true
+                                if cur_mod_idx == -1:
+                                    if val dt = ty_opt:
+                                        self.rsf_demand_struct_layouts_in_type_v1(dt, 0)
+                                        ctx_field_order[0] = self.struct_field_order
+                                        ctx_field_hir_type[0] = self.struct_field_hir_type
+                            case _: ()
+                    case HirNode.Expr(expr):
+                        match expr.kind:
+                            case HirExprKind.For(var_sym, _, _, _): bound[var_sym.id] = true
+                            case HirExprKind.Call(_, _, _): call_exprs.push(expr)
+                            case HirExprKind.MethodCall(_, _, _, _): mcalls.push(expr)
+                            case HirExprKind.StructLit(sty, _):
+                                if cur_mod_idx == -1:
+                                    self.rsf_demand_struct_layouts_in_type_v1(sty, 0)
+                                    ctx_field_order[0] = self.struct_field_order
+                                    ctx_field_hir_type[0] = self.struct_field_hir_type
+                            case _: ()
+                    case _: ()
+
+            # Pass A: direct free-function calls (and builtin Ok/Err/Some constructors).
+            for call_expr in call_exprs:
+                if rsf_builtin_wrapper_ctor_arg_v1(call_expr, cur_symbols, bound).0 != "":
+                    continue
+                val callee = match call_expr.kind:
+                    case HirExprKind.Call(ce, _, _): ce
+                    case _: rsf_dummy_expr_v1()
+                val sid = rsf_bare_symbol_v1(callee)
+                if sid < 0 or bound.contains_key(sid):
+                    self.rsf_cache_negative_consumer_sid_v1(root_in_cycle, cur_root_csid)
+                    return refused
+                val present_info = cur_symbols.get_symbol_raw(sid)
+                if not present_info.?:
+                    self.rsf_cache_negative_consumer_sid_v1(root_in_cycle, cur_root_csid)
+                    return refused
+                val info: HirSymbol = present_info.unwrap()
+                if info.kind == SymbolKind.Struct:
+                    if cur_mod_idx == -1 and (info.defining_module ?? "") != "":
+                        self.provider_layout_demand_v1(info.name)
+                        ctx_field_order[0] = self.struct_field_order
+                        ctx_field_hir_type[0] = self.struct_field_hir_type
+                    continue
+                if ctx_types[cur_ci].contains_key(sid):
+                    continue
+                if info.kind != SymbolKind.Function:
+                    self.rsf_cache_negative_consumer_sid_v1(root_in_cycle, cur_root_csid)
+                    return refused
+                val raw_dm = info.defining_module ?? ""
+                val target_canon = if raw_dm != "": self.rsf_owner_canon_v1(raw_dm) else: cur_canon
+                val is_same_mod = target_canon == "" or target_canon == cur_canon
+                val next_csid = if cur_mod_idx == -1: sid else: cur_root_csid
+                if is_same_mod:
+                    match callee.kind:
+                        case HirExprKind.NamedVar(_, written_name):
+                            if written_name != info.name:
+                                self.rsf_cache_negative_consumer_sid_v1(root_in_cycle, cur_root_csid)
+                                return refused
+                        case _: ()
+                    if cur_mod_idx == -1:
+                        val builtin_ret = self.rsf_scalar_builtin_return_v1(SymbolId(id: sid), info.name, bound)
+                        if builtin_ret.?:
+                            var tmap = ctx_types[0]
+                            tmap[sid] = HirType(kind: HirTypeKind.Function([], HirType(kind: builtin_ret.unwrap(), span: callee.span), []), span: callee.span)
+                            ctx_types[0] = tmap
+                            var smap = ctx_scalar_args[0]
+                            smap[sid] = true
+                            ctx_scalar_args[0] = smap
+                            continue
+                        if sid == root_sid:
+                            if not self.rsf_fn_def_is_harmless_eligible_v1(root_fn, root_fn.is_method):
+                                return refused
+                            root_in_cycle = true
+                            var tmap = ctx_types[0]
+                            tmap[root_sid] = rsf_fn_signature_hir_type_v1(root_fn)
+                            ctx_types[0] = tmap
+                            continue
+                        if self.rsf_harmless_fns.contains_key(sid):
+                            val cached = self.rsf_harmless_fns[sid]
+                            if cached == 0:
+                                self.rsf_cache_negative_consumer_sid_v1(root_in_cycle, cur_root_csid)
+                                return refused
+                            val cached_sig_opt: HirType? = if self.rsf_harmless_fn_sigs.contains_key(sid):
+                                Some(self.rsf_harmless_fn_sigs[sid])
+                            else:
+                                val pfn: HirFunction? = self.rsf_module_function_v1(sid)
+                                if val cfn = pfn: Some(rsf_fn_signature_hir_type_v1(cfn)) else: None
+                            if val csig = cached_sig_opt:
+                                self.rsf_demand_struct_layouts_in_type_v1(csig, 0)
+                                ctx_field_order[0] = self.struct_field_order
+                                ctx_field_hir_type[0] = self.struct_field_hir_type
+                                var tmap = ctx_types[0]
+                                tmap[sid] = csig
+                                ctx_types[0] = tmap
+                                if cached == 2:
+                                    var fmap = ctx_fresh_structs[0]
+                                    fmap[sid] = true
+                                    ctx_fresh_structs[0] = fmap
+                                continue
+                            self.rsf_cache_negative_consumer_sid_v1(root_in_cycle, cur_root_csid)
+                            return refused
+                        val present_fn: HirFunction? = self.rsf_module_function_v1(sid)
+                        if not present_fn.?:
+                            self.rsf_cache_negative_consumer_sid_v1(root_in_cycle, next_csid)
+                            return refused
+                        val callee_fn = present_fn.unwrap()
+                        if not self.rsf_fn_def_is_harmless_eligible_v1(callee_fn, false):
+                            self.rsf_cache_negative_consumer_sid_v1(root_in_cycle, next_csid)
+                            return refused
+                        val csig = rsf_fn_signature_hir_type_v1(callee_fn)
+                        self.rsf_demand_struct_layouts_in_type_v1(csig, 0)
+                        ctx_field_order[0] = self.struct_field_order
+                        ctx_field_hir_type[0] = self.struct_field_hir_type
+                        var tmap = ctx_types[0]
+                        tmap[sid] = csig
+                        ctx_types[0] = tmap
+                        val gkey = "-1:{sid}"
+                        edge_caller_ci.push(0)
+                        edge_caller_sid.push(sid)
+                        edge_target_gkey.push(gkey)
+                        if not consumer_group_seen.contains_key(sid):
+                            consumer_group_seen[sid] = true
+                            consumer_group_sids.push(sid)
+                        if not in_group.contains_key(gkey):
+                            if group_gkeys.len() >= RSF_HARMLESS_GROUP_LIMIT_V1:
+                                return limited
+                            in_group[gkey] = true
+                            group_cis.push(0)
+                            group_fns.push(callee_fn)
+                            group_gkeys.push(gkey)
+                            group_has_self.push(false)
+                            group_self_tys.push(rsf_dummy_type_v1())
+                            group_root_csids.push(next_csid)
+                            q_cis.push(0)
+                            q_fns.push(callee_fn)
+                            q_is_root.push(false)
+                            q_layouts.push("")
+                            q_self_has.push(false)
+                            q_self_ty.push(rsf_dummy_type_v1())
+                            q_root_csids.push(next_csid)
+                    else:
+                        if info.name == "print" or info.name == "println" or info.name == "eprint" or info.name == "eprintln" or info.name == "panic":
+                            val pfn_check = self.rsf_lookup_same_provider_free_fn_v1(cur_mod_idx, sid)
+                            if not pfn_check.? and not ctx_globals[cur_ci].contains_key(sid):
+                                var tmap = ctx_types[cur_ci]
+                                tmap[sid] = HirType(kind: HirTypeKind.Function([], HirType(kind: HirTypeKind.Unit, span: callee.span), []), span: callee.span)
+                                ctx_types[cur_ci] = tmap
+                                var smap = ctx_scalar_args[cur_ci]
+                                smap[sid] = true
+                                ctx_scalar_args[cur_ci] = smap
+                                continue
+                        val pfn_opt = self.rsf_lookup_same_provider_free_fn_v1(cur_mod_idx, sid)
+                        if not pfn_opt.?:
+                            self.rsf_cache_negative_consumer_sid_v1(root_in_cycle, cur_root_csid)
+                            return refused
+                        val callee_fn = pfn_opt.unwrap()
+                        if not self.rsf_fn_def_is_harmless_eligible_in_ctx_v1(callee_fn, false, ctx_globals[cur_ci], true):
+                            self.rsf_cache_negative_consumer_sid_v1(root_in_cycle, cur_root_csid)
+                            return refused
+                        var tmap = ctx_types[cur_ci]
+                        tmap[sid] = rsf_fn_signature_hir_type_v1(callee_fn)
+                        ctx_types[cur_ci] = tmap
+                        val gkey = "{cur_mod_idx}:{callee_fn.symbol.id}"
+                        edge_caller_ci.push(cur_ci)
+                        edge_caller_sid.push(sid)
+                        edge_target_gkey.push(gkey)
+                        if not in_group.contains_key(gkey):
+                            if group_gkeys.len() >= RSF_HARMLESS_GROUP_LIMIT_V1:
+                                return limited
+                            in_group[gkey] = true
+                            group_cis.push(cur_ci)
+                            group_fns.push(callee_fn)
+                            group_gkeys.push(gkey)
+                            group_has_self.push(false)
+                            group_self_tys.push(rsf_dummy_type_v1())
+                            group_root_csids.push(cur_root_csid)
+                            q_cis.push(cur_ci)
+                            q_fns.push(callee_fn)
+                            q_is_root.push(false)
+                            q_layouts.push("")
+                            q_self_has.push(false)
+                            q_self_ty.push(rsf_dummy_type_v1())
+                            q_root_csids.push(cur_root_csid)
+                else:
+                    # Cross-module direct free-function call.
+                    if not allow_xmod_bodies:
+                        self.rsf_cache_negative_consumer_sid_v1(root_in_cycle, next_csid)
+                        return refused
+                    if info.generic_param_count != 0 or info.builtin_method_tag != BUILTIN_METHOD_NONE or ctx_globals[cur_ci].contains_key(sid):
+                        self.rsf_cache_negative_consumer_sid_v1(root_in_cycle, next_csid)
+                        return refused
+                    if cur_mod_idx == -1 and self.rsf_harmless_fns.contains_key(sid):
+                        val xcached = self.rsf_harmless_fns[sid]
+                        if xcached == 0:
+                            self.rsf_cache_negative_consumer_sid_v1(root_in_cycle, cur_root_csid)
+                            return refused
+                        val fast_sig_opt: HirType? = if self.rsf_harmless_fn_sigs.contains_key(sid):
+                            Some(self.rsf_harmless_fn_sigs[sid])
+                        else:
+                            rsf_resolved_fn_hir_type_v1(info.type_)
+                        if val fast_sig = fast_sig_opt:
+                            self.rsf_demand_struct_layouts_in_type_v1(fast_sig, 0)
+                            ctx_field_order[0] = self.struct_field_order
+                            ctx_field_hir_type[0] = self.struct_field_hir_type
+                            var tmap = ctx_types[0]
+                            tmap[sid] = fast_sig
+                            ctx_types[0] = tmap
+                            if xcached == 2:
+                                var fmap = ctx_fresh_structs[0]
+                                fmap[sid] = true
+                                ctx_fresh_structs[0] = fmap
+                            continue
+                    var expected_link = ""
+                    if cur_mod_idx == -1:
+                        if self.provider_callable_call_origin_v1(SymbolId(id: sid)) == MirCallOrigin.Foreign:
+                            self.rsf_cache_negative_consumer_sid_v1(root_in_cycle, next_csid)
+                            return refused
+                        expected_link = self.provider_callable_symbol_name(SymbolId(id: sid), info.name).replace("::", ".")
+                    else:
+                        val cur_links = self.provider_links_at_v1(cur_mod_idx)
+                        val pkey = rsf_provider_callable_key_v1(self.rsf_owner_canon_v1(raw_dm), info.name)
+                        if self.callable_text_value_abi.has(pkey) and not self.callable_text_value_abi[pkey]:
+                            self.rsf_cache_negative_consumer_sid_v1(root_in_cycle, next_csid)
+                            return refused
+                        expected_link = if cur_links.has(sid):
+                            cur_links[sid].replace("::", ".")
+                        elif self.callable_link_names.has(pkey):
+                            self.callable_link_names[pkey].replace("::", ".")
+                        else:
+                            ""
+                    val target_prov_idx = self.rsf_find_unique_provider_index_v1(raw_dm)
+                    if target_prov_idx < 0:
+                        self.rsf_cache_negative_consumer_sid_v1(root_in_cycle, next_csid)
+                        return refused
+                    # Lookup function + verify body presence & eligibility BEFORE building provider struct layouts!
+                    val xfn_opt = self.rsf_lookup_unique_fn_in_provider_v1(target_prov_idx, expected_link, info.name, false)
+                    if not xfn_opt.?:
+                        self.rsf_cache_negative_consumer_sid_v1(root_in_cycle, next_csid)
+                        return refused
+                    val callee_fn = xfn_opt.unwrap()
+                    if not self.rsf_fn_def_is_harmless_eligible_in_provider_v1(target_prov_idx, callee_fn, false):
+                        self.rsf_cache_negative_consumer_sid_v1(root_in_cycle, next_csid)
+                        return refused
+                    val target_pcanon = self.rsf_owner_canon_v1(self.provider_method_modules[target_prov_idx].name)
+                    val target_psymbols: SymbolTable = self.provider_method_modules[target_prov_idx].symbols
+                    val caller_sig_opt = self.rsf_translate_fn_sig_to_caller_v1(
+                        callee_fn, None, target_pcanon, target_psymbols,
+                        cur_mod_idx, cur_canon, cur_symbols, Some(info))
+                    if not caller_sig_opt.?:
+                        self.rsf_cache_negative_consumer_sid_v1(root_in_cycle, next_csid)
+                        return refused
+                    if cur_mod_idx == -1:
+                        ctx_field_order[0] = self.struct_field_order
+                        ctx_field_hir_type[0] = self.struct_field_hir_type
+                    var tmap = ctx_types[cur_ci]
+                    tmap[sid] = caller_sig_opt.unwrap()
+                    ctx_types[cur_ci] = tmap
+                    if cur_mod_idx == -1 and self.rsf_harmless_fns.contains_key(sid):
+                        val xcached = self.rsf_harmless_fns[sid]
+                        self.rsf_harmless_fn_sigs[sid] = caller_sig_opt.unwrap()
+                        if xcached == 2:
+                            var fmap = ctx_fresh_structs[0]
+                            fmap[sid] = true
+                            ctx_fresh_structs[0] = fmap
+                        continue
+                    if not mod_idx_to_ci.contains_key(target_prov_idx):
+                        var pglobals: Dict<i64, bool> = {}
+                        for hc in self.provider_method_modules[target_prov_idx].constants.values():
+                            if hc.symbol.id >= 0:
+                                pglobals[hc.symbol.id] = true
+                        var pbitfields: Dict<i64, bool> = {}
+                        for bfs in self.provider_method_modules[target_prov_idx].bitfields.keys():
+                            if bfs.id >= 0:
+                                pbitfields[bfs.id] = true
+                        var pclasses: Dict<text, bool> = {}
+                        for ck in self.class_type_names.keys():
+                            pclasses[ck] = true
+                        for cdef in self.provider_method_modules[target_prov_idx].classes.values():
+                            pclasses["{target_pcanon}::{cdef.name}"] = true
+                            pclasses[cdef.name] = true
+                        var penums: Dict<text, bool> = {}
+                        for edef in self.provider_method_modules[target_prov_idx].enums.values():
+                            penums["{target_pcanon}::{edef.name}"] = true
+                            penums[edef.name] = true
+                        val (pfo, pft) = self.rsf_build_provider_struct_layouts_v1(target_prov_idx, target_pcanon, target_psymbols)
+                        val new_ci = ctx_mod_idxs.len()
+                        mod_idx_to_ci[target_prov_idx] = new_ci
+                        ctx_mod_idxs.push(target_prov_idx)
+                        ctx_canon_mods.push(target_pcanon)
+                        ctx_symbols.push(target_psymbols)
+                        ctx_globals.push(pglobals)
+                        ctx_bitfields.push(pbitfields)
+                        ctx_classes.push(pclasses)
+                        ctx_enums.push(penums)
+                        ctx_field_order.push(pfo)
+                        ctx_field_hir_type.push(pft)
+                        ctx_types.push({})
+                        ctx_scalar_args.push({})
+                        ctx_fresh_structs.push({})
+                        ctx_method_syms.push({})
+                    val target_ci = mod_idx_to_ci[target_prov_idx]
+                    val gkey = "{target_prov_idx}:{callee_fn.symbol.id}"
+                    edge_caller_ci.push(cur_ci)
+                    edge_caller_sid.push(sid)
+                    edge_target_gkey.push(gkey)
+                    if cur_mod_idx == -1 and not consumer_group_seen.contains_key(sid):
+                        consumer_group_seen[sid] = true
+                        consumer_group_sids.push(sid)
+                    if not in_group.contains_key(gkey):
+                        if group_gkeys.len() >= RSF_HARMLESS_GROUP_LIMIT_V1:
+                            return limited
+                        in_group[gkey] = true
+                        group_cis.push(target_ci)
+                        group_fns.push(callee_fn)
+                        group_gkeys.push(gkey)
+                        group_has_self.push(false)
+                        group_self_tys.push(rsf_dummy_type_v1())
+                        group_root_csids.push(next_csid)
+                        q_cis.push(target_ci)
+                        q_fns.push(callee_fn)
+                        q_is_root.push(false)
+                        q_layouts.push("")
+                        q_self_has.push(false)
+                        q_self_ty.push(rsf_dummy_type_v1())
+                        q_root_csids.push(next_csid)
+
+            # Pass B: concrete value-struct instance method calls (2 rounds for chained calls).
+            if mcalls.len() > 0:
+                var mc_round = 0
+                while mc_round < 2:
+                    mc_round = mc_round + 1
+                    var seed_types: Dict<i64, HirType> = {}
+                    val cur_tmap = ctx_types[cur_ci]
+                    for tk in cur_tmap.keys():
+                        seed_types[tk] = cur_tmap[tk]
+                    if cur_has_self and cur_fn.params.len() > 0:
+                        seed_types[cur_fn.params[0].symbol.id] = cur_self_ty
+                    val cur_target = if cur_is_root: target_id else: RSF_NO_PARAM_V1
+                    val (_, _, cur_inferred) = rsf_infer_local_types_v1(
+                        all_nodes, cur_fn.params, cur_target, cur_layout, cur_symbols,
+                        ctx_field_order[cur_ci], ctx_field_hir_type[cur_ci], seed_types, ctx_method_syms[cur_ci])
+                    var discovered_method = false
+                    for mexpr in mcalls:
+                        if rsf_builtin_wrapper_ctor_arg_v1(mexpr, cur_symbols, bound).0 != "":
+                            continue
+                        match mexpr.kind:
+                            case HirExprKind.MethodCall(recv, method, _, mc_res):
+                                val rty_opt = rsf_resolve_expr_hir_type_v1(recv, cur_target, cur_layout, cur_symbols, ctx_field_order[cur_ci], ctx_field_hir_type[cur_ci], 0, cur_inferred, ctx_method_syms[cur_ci])
+                                if not rty_opt.?:
+                                    continue
+                                val rty = rty_opt.unwrap()
+                                val is_value_struct_recv = match rty.kind:
+                                    case HirTypeKind.Named(rsym, rargs):
+                                        if rargs.len() == 0:
+                                            if val rinfo = cur_symbols.get_symbol_raw(rsym.id):
+                                                rinfo.kind == SymbolKind.Struct and rinfo.generic_param_count == 0
+                                            else: false
+                                        else: false
+                                    case _: false
+                                if not is_value_struct_recv:
+                                    continue
+                                if cur_mod_idx == -1:
+                                    val (msid, mowner_layout, mowner_sym_id, m_prov_idx, mfn_opt) = self.rsf_resolve_struct_method_sym_v1(rty, method, mc_res, cur_layout, allow_xmod_bodies)
+                                    ctx_field_order[0] = self.struct_field_order
+                                    ctx_field_hir_type[0] = self.struct_field_hir_type
+                                    if msid < 0 or (m_prov_idx != -2 and not mfn_opt.?):
+                                        if msid >= 0:
+                                            self.rsf_cache_negative_consumer_sid_v1(root_in_cycle, msid)
+                                        self.rsf_cache_negative_consumer_sid_v1(root_in_cycle, cur_root_csid)
+                                        return refused
+                                    val qk = "{mowner_layout}::{method}"
+                                    var msym_map = ctx_method_syms[0]
+                                    if not msym_map.contains_key(qk):
+                                        msym_map[qk] = msid
+                                        discovered_method = true
+                                    if val mowner_info = self.symbols.get_symbol_raw(mowner_sym_id):
+                                        if mowner_layout == mowner_info.name and (mowner_info.defining_module ?? "") == "":
+                                            val bk = "{mowner_info.name}::{method}"
+                                            if not msym_map.contains_key(bk):
+                                                msym_map[bk] = msid
+                                    ctx_method_syms[0] = msym_map
+                                    if ctx_types[0].contains_key(msid):
+                                        continue
+                                    if m_prov_idx == -2:
+                                        val cached_msig = self.rsf_harmless_fn_sigs[msid]
+                                        self.rsf_demand_struct_layouts_in_type_v1(cached_msig, 0)
+                                        ctx_field_order[0] = self.struct_field_order
+                                        ctx_field_hir_type[0] = self.struct_field_hir_type
+                                        var tmap = ctx_types[0]
+                                        tmap[msid] = cached_msig
+                                        ctx_types[0] = tmap
+                                        if self.rsf_harmless_fns[msid] == 2:
+                                            var fmap = ctx_fresh_structs[0]
+                                            fmap[msid] = true
+                                            ctx_fresh_structs[0] = fmap
+                                        continue
+                                    val mfn = mfn_opt.unwrap()
+                                    val caller_self_ty = HirType(kind: HirTypeKind.Named(SymbolId(id: mowner_sym_id), []), span: mfn.span)
+                                    if m_prov_idx == -1:
+                                        if msid == root_sid:
+                                            if not self.rsf_fn_def_is_harmless_eligible_v1(root_fn, true):
+                                                return refused
+                                            root_in_cycle = true
+                                            var tmap = ctx_types[0]
+                                            tmap[root_sid] = rsf_fn_signature_hir_type_v1(root_fn)
+                                            ctx_types[0] = tmap
+                                            continue
+                                        if self.rsf_harmless_fns.contains_key(msid):
+                                            val mcached = self.rsf_harmless_fns[msid]
+                                            if mcached == 0:
+                                                self.rsf_cache_negative_consumer_sid_v1(root_in_cycle, cur_root_csid)
+                                                return refused
+                                            val csig = rsf_fn_signature_hir_type_v1(mfn)
+                                            self.rsf_demand_struct_layouts_in_type_v1(csig, 0)
+                                            ctx_field_order[0] = self.struct_field_order
+                                            ctx_field_hir_type[0] = self.struct_field_hir_type
+                                            var tmap = ctx_types[0]
+                                            tmap[msid] = csig
+                                            ctx_types[0] = tmap
+                                            if mcached == 2:
+                                                var fmap = ctx_fresh_structs[0]
+                                                fmap[msid] = true
+                                                ctx_fresh_structs[0] = fmap
+                                            continue
+                                        val csig = rsf_fn_signature_hir_type_v1(mfn)
+                                        self.rsf_demand_struct_layouts_in_type_v1(csig, 0)
+                                        ctx_field_order[0] = self.struct_field_order
+                                        ctx_field_hir_type[0] = self.struct_field_hir_type
+                                        var tmap = ctx_types[0]
+                                        tmap[msid] = csig
+                                        ctx_types[0] = tmap
+                                        val gkey = "-1:{msid}"
+                                        edge_caller_ci.push(0)
+                                        edge_caller_sid.push(msid)
+                                        edge_target_gkey.push(gkey)
+                                        if not consumer_group_seen.contains_key(msid):
+                                            consumer_group_seen[msid] = true
+                                            consumer_group_sids.push(msid)
+                                        if not in_group.contains_key(gkey):
+                                            if group_gkeys.len() >= RSF_HARMLESS_GROUP_LIMIT_V1:
+                                                return limited
+                                            in_group[gkey] = true
+                                            group_cis.push(0)
+                                            group_fns.push(mfn)
+                                            group_gkeys.push(gkey)
+                                            group_has_self.push(true)
+                                            group_self_tys.push(caller_self_ty)
+                                            group_root_csids.push(msid)
+                                            q_cis.push(0)
+                                            q_fns.push(mfn)
+                                            q_is_root.push(false)
+                                            q_layouts.push(mowner_layout)
+                                            q_self_has.push(true)
+                                            q_self_ty.push(caller_self_ty)
+                                            q_root_csids.push(msid)
+                                    else:
+                                        val mp_canon = self.rsf_owner_canon_v1(self.provider_method_modules[m_prov_idx].name)
+                                        val mp_symbols: SymbolTable = self.provider_method_modules[m_prov_idx].symbols
+                                        val prov_self_opt = self.rsf_translate_hir_type_between_tables_v1(
+                                            caller_self_ty, root_canon, self.symbols, mp_canon, mp_symbols, 0)
+                                        if not prov_self_opt.?:
+                                            self.rsf_cache_negative_consumer_sid_v1(root_in_cycle, msid)
+                                            self.rsf_cache_negative_consumer_sid_v1(root_in_cycle, cur_root_csid)
+                                            return refused
+                                        val prov_self_ty = prov_self_opt.unwrap()
+                                        val caller_msig_opt = self.rsf_translate_fn_sig_to_caller_v1(
+                                            mfn, Some(caller_self_ty), mp_canon, mp_symbols,
+                                            -1, root_canon, self.symbols, None)
+                                        if not caller_msig_opt.?:
+                                            self.rsf_cache_negative_consumer_sid_v1(root_in_cycle, msid)
+                                            self.rsf_cache_negative_consumer_sid_v1(root_in_cycle, cur_root_csid)
+                                            return refused
+                                        ctx_field_order[0] = self.struct_field_order
+                                        ctx_field_hir_type[0] = self.struct_field_hir_type
+                                        var tmap = ctx_types[0]
+                                        tmap[msid] = caller_msig_opt.unwrap()
+                                        ctx_types[0] = tmap
+                                        if self.rsf_harmless_fns.contains_key(msid):
+                                            self.rsf_harmless_fn_sigs[msid] = caller_msig_opt.unwrap()
+                                            if self.rsf_harmless_fns[msid] == 2:
+                                                var fmap = ctx_fresh_structs[0]
+                                                fmap[msid] = true
+                                                ctx_fresh_structs[0] = fmap
+                                            continue
+                                        if not mod_idx_to_ci.contains_key(m_prov_idx):
+                                            var pglobals: Dict<i64, bool> = {}
+                                            for hc in self.provider_method_modules[m_prov_idx].constants.values():
+                                                if hc.symbol.id >= 0:
+                                                    pglobals[hc.symbol.id] = true
+                                            var pbitfields: Dict<i64, bool> = {}
+                                            for bfs in self.provider_method_modules[m_prov_idx].bitfields.keys():
+                                                if bfs.id >= 0:
+                                                    pbitfields[bfs.id] = true
+                                            var pclasses: Dict<text, bool> = {}
+                                            for ck in self.class_type_names.keys():
+                                                pclasses[ck] = true
+                                            for cdef in self.provider_method_modules[m_prov_idx].classes.values():
+                                                pclasses["{mp_canon}::{cdef.name}"] = true
+                                                pclasses[cdef.name] = true
+                                            var penums: Dict<text, bool> = {}
+                                            for edef in self.provider_method_modules[m_prov_idx].enums.values():
+                                                penums["{mp_canon}::{edef.name}"] = true
+                                                penums[edef.name] = true
+                                            val (pfo, pft) = self.rsf_build_provider_struct_layouts_v1(m_prov_idx, mp_canon, mp_symbols)
+                                            val new_ci = ctx_mod_idxs.len()
+                                            mod_idx_to_ci[m_prov_idx] = new_ci
+                                            ctx_mod_idxs.push(m_prov_idx)
+                                            ctx_canon_mods.push(mp_canon)
+                                            ctx_symbols.push(mp_symbols)
+                                            ctx_globals.push(pglobals)
+                                            ctx_bitfields.push(pbitfields)
+                                            ctx_classes.push(pclasses)
+                                            ctx_enums.push(penums)
+                                            ctx_field_order.push(pfo)
+                                            ctx_field_hir_type.push(pft)
+                                            ctx_types.push({})
+                                            ctx_scalar_args.push({})
+                                            ctx_fresh_structs.push({})
+                                            ctx_method_syms.push({})
+                                        val target_ci = mod_idx_to_ci[m_prov_idx]
+                                        val gkey = "{m_prov_idx}:{mfn.symbol.id}"
+                                        edge_caller_ci.push(0)
+                                        edge_caller_sid.push(msid)
+                                        edge_target_gkey.push(gkey)
+                                        if not consumer_group_seen.contains_key(msid):
+                                            consumer_group_seen[msid] = true
+                                            consumer_group_sids.push(msid)
+                                        if not in_group.contains_key(gkey):
+                                            if group_gkeys.len() >= RSF_HARMLESS_GROUP_LIMIT_V1:
+                                                return limited
+                                            in_group[gkey] = true
+                                            group_cis.push(target_ci)
+                                            group_fns.push(mfn)
+                                            group_gkeys.push(gkey)
+                                            group_has_self.push(true)
+                                            group_self_tys.push(prov_self_ty)
+                                            group_root_csids.push(msid)
+                                            q_cis.push(target_ci)
+                                            q_fns.push(mfn)
+                                            q_is_root.push(false)
+                                            q_layouts.push("")
+                                            q_self_has.push(true)
+                                            q_self_ty.push(prov_self_ty)
+                                            q_root_csids.push(msid)
+                                else:
+                                    val (pmsid, pmowner_layout, pmowner_sym_id, pmfn_opt) = self.rsf_resolve_struct_method_in_provider_v1(
+                                        cur_mod_idx, cur_canon, cur_symbols, ctx_bitfields[cur_ci], ctx_classes[cur_ci],
+                                        ctx_enums[cur_ci], ctx_field_order[cur_ci], ctx_field_hir_type[cur_ci],
+                                        ctx_globals[cur_ci], rty, method, mc_res, cur_layout)
+                                    if pmsid < 0 or not pmfn_opt.?:
+                                        self.rsf_cache_negative_consumer_sid_v1(root_in_cycle, cur_root_csid)
+                                        return refused
+                                    val pmfn = pmfn_opt.unwrap()
+                                    val pqk = "{pmowner_layout}::{method}"
+                                    var pmsym_map = ctx_method_syms[cur_ci]
+                                    if not pmsym_map.contains_key(pqk):
+                                        pmsym_map[pqk] = pmsid
+                                        discovered_method = true
+                                    if val pmowner_info = cur_symbols.get_symbol_raw(pmowner_sym_id):
+                                        if pmowner_layout == pmowner_info.name and (pmowner_info.defining_module ?? "") == "":
+                                            val pbk = "{pmowner_info.name}::{method}"
+                                            if not pmsym_map.contains_key(pbk):
+                                                pmsym_map[pbk] = pmsid
+                                    ctx_method_syms[cur_ci] = pmsym_map
+                                    if ctx_types[cur_ci].contains_key(pmsid):
+                                        continue
+                                    val pself_ty = HirType(kind: HirTypeKind.Named(SymbolId(id: pmowner_sym_id), []), span: pmfn.span)
+                                    var pm_params: [HirType] = [pself_ty]
+                                    var pmpi = 1
+                                    while pmpi < pmfn.params.len():
+                                        pm_params.push(pmfn.params[pmpi].type_)
+                                        pmpi = pmpi + 1
+                                    var ptmap = ctx_types[cur_ci]
+                                    ptmap[pmsid] = HirType(kind: HirTypeKind.Function(pm_params, pmfn.return_type, []), span: pmfn.span)
+                                    ctx_types[cur_ci] = ptmap
+                                    val pgkey = "{cur_mod_idx}:{pmsid}"
+                                    edge_caller_ci.push(cur_ci)
+                                    edge_caller_sid.push(pmsid)
+                                    edge_target_gkey.push(pgkey)
+                                    if not in_group.contains_key(pgkey):
+                                        if group_gkeys.len() >= RSF_HARMLESS_GROUP_LIMIT_V1:
+                                            return limited
+                                        in_group[pgkey] = true
+                                        group_cis.push(cur_ci)
+                                        group_fns.push(pmfn)
+                                        group_gkeys.push(pgkey)
+                                        group_has_self.push(true)
+                                        group_self_tys.push(pself_ty)
+                                        group_root_csids.push(cur_root_csid)
+                                        q_cis.push(cur_ci)
+                                        q_fns.push(pmfn)
+                                        q_is_root.push(false)
+                                        q_layouts.push(pmowner_layout)
+                                        q_self_has.push(true)
+                                        q_self_ty.push(pself_ty)
+                                        q_root_csids.push(cur_root_csid)
+                            case _: ()
+                    if not discovered_method:
+                        break
+
+        # Least fixed point for fresh-isolated value-struct returns across all contexts in the candidate group.
+        var fresh_gkeys: Dict<text, bool> = {}
+        if group_gkeys.len() > 0:
+            var fpass = 0
+            var fchanged = true
+            while fchanged and fpass < 4:
+                fchanged = false
+                fpass = fpass + 1
+                var gi = 0
+                while gi < group_gkeys.len():
+                    val gkey = group_gkeys[gi]
+                    val g_ci = group_cis[gi]
+                    val gfn = group_fns[gi]
+                    val g_has_s = group_has_self[gi]
+                    val g_sty = group_self_tys[gi]
+                    gi = gi + 1
+                    if fresh_gkeys.contains_key(gkey):
+                        continue
+                    val gself_opt: HirType? = if g_has_s: Some(g_sty) else: None
+                    if self.rsf_fn_returns_isolated_struct_in_ctx_v1(
+                        gfn, gself_opt, ctx_symbols[g_ci], ctx_globals[g_ci], ctx_bitfields[g_ci],
+                        ctx_classes[g_ci], ctx_enums[g_ci], ctx_field_order[g_ci], ctx_field_hir_type[g_ci],
+                        ctx_types[g_ci], ctx_fresh_structs[g_ci], ctx_method_syms[g_ci], g_ci == 0):
+                        fresh_gkeys[gkey] = true
+                        fchanged = true
+                if fchanged:
+                    var ei = 0
+                    while ei < edge_caller_ci.len():
+                        val e_ci = edge_caller_ci[ei]
+                        val e_sid = edge_caller_sid[ei]
+                        val e_gk = edge_target_gkey[ei]
+                        ei = ei + 1
+                        if fresh_gkeys.contains_key(e_gk):
+                            var fmap = ctx_fresh_structs[e_ci]
+                            fmap[e_sid] = true
+                            ctx_fresh_structs[e_ci] = fmap
+
+        # Coinductively verify every newly discovered member of the closed group in its own module context.
+        if group_gkeys.len() > 0:
+            var gi = 0
+            while gi < group_gkeys.len():
+                val g_ci = group_cis[gi]
+                val gfn = group_fns[gi]
+                val g_gkey = group_gkeys[gi]
+                val g_has_s = group_has_self[gi]
+                val g_sty = group_self_tys[gi]
+                val g_root_csid = group_root_csids[gi]
+                gi = gi + 1
+                val group_harmless = RsfHarmlessCalleesV1(
+                    state: 1,
+                    types: ctx_types[g_ci],
+                    scalar_args: ctx_scalar_args[g_ci],
+                    fresh_structs: ctx_fresh_structs[g_ci],
+                    method_syms: ctx_method_syms[g_ci],
+                    has_recursion: true
+                )
+                var gparams: [HirParam] = gfn.params
+                if g_has_s and gparams.len() > 0:
+                    var fixed_params: [HirParam] = []
+                    var gp0 = gparams[0]
+                    if not rsf_hir_type_is_resolved_v1(gp0.type_):
+                        gp0.type_ = g_sty
+                    fixed_params.push(gp0)
+                    var pi = 1
+                    while pi < gparams.len():
+                        fixed_params.push(gparams[pi])
+                        pi = pi + 1
+                    gparams = fixed_params
+                if not rsf_param_is_container_read_only_with_globals_v1(gfn.body, RSF_NO_PARAM_V1, ctx_symbols[g_ci], "", ctx_field_order[g_ci], ctx_field_hir_type[g_ci], group_harmless, gparams, ctx_globals[g_ci]):
+                    if not root_in_cycle:
+                        if g_ci == 0:
+                            self.rsf_harmless_fns[gfn.symbol.id] = 0
+                        if g_root_csid >= 0:
+                            self.rsf_harmless_fns[g_root_csid] = 0
+                        var ei = 0
+                        while ei < edge_caller_ci.len():
+                            if edge_caller_ci[ei] == 0 and edge_target_gkey[ei] == g_gkey:
+                                self.rsf_harmless_fns[edge_caller_sid[ei]] = 0
+                            ei = ei + 1
+                    return refused
+            # Cache proven consumer-visible callee symbols ONLY when independent of `root_fn`.
+            if not root_in_cycle:
+                for csid in consumer_group_sids:
+                    self.rsf_harmless_fns[csid] = if ctx_fresh_structs[0].contains_key(csid): 2 else: 1
+                    if ctx_types[0].contains_key(csid):
+                        self.rsf_harmless_fn_sigs[csid] = ctx_types[0][csid]
+
+        RsfHarmlessCalleesV1(
+            state: 1,
+            types: ctx_types[0],
+            scalar_args: ctx_scalar_args[0],
+            fresh_structs: ctx_fresh_structs[0],
+            method_syms: ctx_method_syms[0],
+            has_recursion: root_in_cycle
+        )
+
+    me rsf_harmless_callees_v1(params: [HirParam], body: HirBlock, node_limit: i64, depth: i64) -> RsfHarmlessCalleesV1:
+        """Legacy wrapper kept for callers without a full `HirFunction`."""
+        rsf_harmless_empty_v1(0)
+
+    me rsf_scalar_builtin_return_v1(sym: SymbolId, name: text, bound: Dict<i64, bool>) -> HirTypeKind?:
+        """Result kind of a call that lowering turns into a builtin which, given scalars and text,
+        runs no user code and writes nothing; None for any other callee."""
+        if self.rsf_print_callee_is_builtin_v1(sym, name, bound) or name == "panic":
+            return Some(HirTypeKind.Unit)
+        if name == "str" or name == "text" or name == "int":
+            if not self.is_known_top_level_function(name, sym):
+                return Some(if name == "int": HirTypeKind.Int(64, true) else: HirTypeKind.Str)
+        None
