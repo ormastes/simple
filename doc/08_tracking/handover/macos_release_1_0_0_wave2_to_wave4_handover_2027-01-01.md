@@ -84,14 +84,14 @@ Because of this constraint, choose **one** explicit handoff boundary before uplo
 | **Wave 2** | Bug | `bootstrap_macos_blocked_seed_compile_and_linux_only_stage3_authority_2026-09-06` | P3 | Stage 3 `provenance.env` + `authority-map.env` manifest verification (5/6 criteria already `pass`) |
 | **Wave 3** | TODO | `#325` | P3 | `build-macos-gpu-2d-live-native.shs --build metal`, `check-metal-generated-2d-readback.shs` (19/19 portable contracts already `pass`) |
 | **Wave 3** | Bug | `macos_vulkan_2d_vector_font_empty_batch_native_fault_2026-07-26` | P2 | `crit_font_guards` (`font_empty_batch_fail_closed_spec.spl` + `host_compositor_empty_batch_guard_spec.spl`) + `crit_vulkan_native_item8` (`vulkan_font_empty_batch_native_probe_spec.spl --mode=native` on MoltenVK 1.4.1) + `check-macos-vulkan-2d-live-evidence.shs` (seed readback 4/4 `pass`; 0 receipts currently recorded on shard) |
-| **Wave 3** | Bug | `native_backend_spec_compile_killed_wall_timeout_macos_2026-10-30` | P2 | Stage 4 `test/01_unit/app/compile/native_backend_spec.spl` (`< 120s` wall timeout) |
+| **Wave 3** | Bug | `native_backend_spec_compile_killed_wall_timeout_macos_2026-10-30` | P2 | Stage 4 `test/02_integration/app/test_runner_native_backend_spec.spl --mode=interpreter` (2/2 inside default test deadline, no unbound extern `malloc`/`rt_random_hex`) + `test/01_unit/app/test_runner_bounded_output_contract_spec.spl` |
 | **Wave 3** | Bug | `gui_web_2d_retained_metal_simd_wm_perf_evidence_gap_2026-07-06` | P2 | `check-wm-retained-web2d-perf-evidence.shs` live Metal hosted WM capture |
 | **Wave 3** | TODO | `#1330` | P3 | Stage 4 full-composition (`--composition default`) + slim CLI `otool -L` / `otool -l` + `macos-arm64-ci.shs check-binary` + 30-sample `--version`/`--help` startup (companion `configuration_specific` bug shard `full_cli_static_fast_path_link_closure_2026-09-03.sdn` is also `verification_pending`, with 0 `bug_acceptance` rows and no `close_evidence` row yet) |
 | **Wave 3** | TODO | `#342` | P2 | Stage 4 `profile_switchable_cli_feedback_it_spec.spl` + `item07_containers_spec.spl` (conditional closure on shared `blk_342_shared_todo_341` / `#341`) |
 | **Wave 3** | Bug | `gui_winit_window_not_registered_window_server_2026-07-06` | P2 (`common`) | `macos_smf_dynlib_evidence.spl` + `check-macos-gui-live-window-evidence.shs` + `macos_gui_live_window_evidence_spec.spl` |
 | **Wave 3** | TODO | `#1337` | P2 (`common`) | Pairs with `gui_winit_window_not_registered_window_server_2026-07-06` (Aqua click/drag proof) |
 | **Wave 4** | TODO | `#1103` | P1 | 11-binary `core-host-slim` RC + V1-V5 + 4-cell perf matrix + user-approved RC publish (needs `todo_acceptance` rows added) |
-| **Wave 4** | TODO | `#960` | P1 | `.github/workflows/macos-arm64-p4-ci.yml` `qualified=true`, `p4a-debug-spy` + `p4b-release` green + `xray_darwin_section_spec.spl` |
+| **Wave 4** | TODO | `#960` | P1 | `.github/workflows/macos-arm64-p4-ci.yml` `qualified=true`, `p4a-debug-spy` + `p4b-release` green + `test/01_unit/compiler/backend/macho_internal_linker_darwin_flags_xray_spec.spl` + `test/01_unit/lib/xray/xray_darwin_dynlib_spy_spec.spl` |
 | **Blocked** | Bug | `macos_full_cli_gui_admission_process_proof_2026-07-27` | P3 | **Externally blocked:** `security find-identity -v -p codesigning` reports 0 valid identities (no Apple Developer ES cert) |
 | **Blocked** | TODO | `#1347` | P3 | **Externally blocked:** pairs with `macos_full_cli_gui_admission_process_proof_2026-07-27` |
 
@@ -125,8 +125,8 @@ env -u SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB \
 STAGE3_BIN="$STAGE2_OUT_DIR/stage3/aarch64-apple-darwin/simple"
 
 SIMPLE_LIB=src "$STAGE3_BIN" test \
-  test/01_unit/compiler/mir/zero_kind_specialized_template_spec.spl \
-  test/01_unit/compiler/mir/zero_kind_source_guard_spec.spl \
+  test/01_unit/compiler/bootstrap/zerokind_nil_optional_aggregate_invariant_spec.spl \
+  test/01_unit/compiler/bootstrap/aggregate_block_copy_nil_passthrough_source_contract_spec.spl \
   test/01_unit/compiler/bootstrap/nil_optional_aggregate_copy_macos_spec.spl
 
 SCV_PROFILE_COMPILER="$STAGE2_OUT_DIR/stage2/aarch64-apple-darwin/simple" \
@@ -193,8 +193,11 @@ VK_ICD_FILENAMES=/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json \
 SIMPLE_LIB=src "$STAGE4_SLIM" test \
   test/01_unit/lib/gpu/engine2d/vulkan_font_empty_batch_native_probe_spec.spl --mode=native
 
-# 5. Native backend (< 120s), WM retained Metal perf, #342 (+ #341 check)
-SIMPLE_LIB=src /usr/bin/time -lp "$STAGE4_SLIM" test test/01_unit/app/compile/native_backend_spec.spl
+# 5. Test-runner native backend (Stage 4 --mode=interpreter inside default deadline + bounded output contract), WM retained Metal perf, #342 (+ #341 check)
+SIMPLE_LIB=src /usr/bin/time -lp "$STAGE4_SLIM" test \
+  test/02_integration/app/test_runner_native_backend_spec.spl --mode=interpreter
+SIMPLE_LIB=src "$STAGE4_SLIM" test \
+  test/01_unit/app/test_runner_bounded_output_contract_spec.spl --mode=interpreter
 SIMPLE_BIN="$STAGE4_SLIM" sh scripts/check/check-wm-retained-web2d-perf-evidence.shs
 SIMPLE_NO_BOOTSTRAP_DELEGATE=1 SIMPLE_BIN="$STAGE4_SLIM" SIMPLE_LIB=src \
   "$STAGE4_SLIM" test \
@@ -212,17 +215,17 @@ SIMPLE_BIN="$STAGE4_SLIM" SIMPLE_LIB=src "$STAGE4_SLIM" test \
 
 ### Wave 4 (`#1103` & `#960` — Stop for Explicit Owner Approval Before RC Publish)
 1. **V3 4-cell perf matrix** (`/usr/bin/time -lp`, peak RSS `< 2,147,483,648` B, `<= 2.0x` Linux arm64 median):
-   - `dispatch_spec.spl` (`--mode=interpreter` and `--mode=native`)
-   - `mir_opt_dce_spec.spl` (`--mode=interpreter` and `--mode=native`)
+   - `test/01_unit/lib/nogc_async_mut/mcp/dispatch_spec.spl` (`--mode=interpreter` and `--mode=native`)
+   - `test/01_unit/compiler/mir_opt/dead_code_spec.spl` (`--mode=interpreter` and `--mode=native`; companion DCE validation spec: `test/01_unit/compiler/mir/dce_translation_validation_spec.spl`)
 2. **V4 RC tarball** (`MACOSX_DEPLOYMENT_TARGET=15.0`, `--variant both`):
    - Must include `bin/simple`, `bin/simple-debug`, `lib/libbackend_c-aarch64-apple-darwin-v1.dylib`, and **`runtime-artifacts/libsimple_compiler_backfill.a` + `runtime-artifacts/libsimple_runtime.a`**.
    - Run the 3 `resolve-rc` probes locally before upload: `--xray` (`___simple_darwin_xray_*` + `__xray_fn_slots`), `--emit-shared` on `src/plugins/backend_c/provider_entry.spl`, and 7-root `--xray-startup-consumer` negative probe (`XRAY-E-STARTUP-CONSUMER`).
-   - Run `SIMPLE_LIB=src "$STAGE4_SLIM" test test/01_unit/compiler/backend/xray_darwin_section_spec.spl`.
+   - Run `SIMPLE_LIB=src "$STAGE4_SLIM" test test/01_unit/compiler/backend/macho_internal_linker_darwin_flags_xray_spec.spl test/01_unit/lib/xray/xray_darwin_dynlib_spy_spec.spl`.
 3. **Owner approval gate:** Ask owner for explicit approval before creating/publishing the GitHub `darwin-arm64` RC prerelease/tag.
 4. After publication:
    - Verify `sh scripts/release/deploy-gh-rc-local.shs`.
    - Trigger `.github/workflows/macos-arm64-p4-ci.yml` and verify `resolve-rc` emits `qualified=true` and **both** `p4a-debug-spy` and `p4b-release` finish green.
-   - Add `todo_acceptance` rows on `#1103` (`crit_1103_slim_rc_v1_v5`, `crit_1103_4cell_perf_matrix`, `crit_1103_gh_rc_publish`) + passing receipts, delete `blk_todo960_rc_asset`, and close `#1103` and `#960`.
+   - In `doc/08_tracking/todo/todo_db.sdn`, add `todo_acceptance` rows on `#1103` (`crit_1103_slim_rc_v1_v5`, `crit_1103_4cell_perf_matrix`, `crit_1103_gh_rc_publish`), record passing `todo_acceptance_receipts` + `todo_disposition` rows for `#1103` and `#960`'s existing `crit_960_macos_p4_ci` (neither `#1103` nor `#960` has any `todo_blockers` rows), and close `#1103` and `#960`.
 
 ---
 
