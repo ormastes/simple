@@ -154,6 +154,14 @@ fn parse_nonneg_i64(raw: text) -> Result<i64, text>:
         i = i + 1
     Ok(acc)
 
+pub fn parse_nonneg_int_checked_v1(raw: text) -> Result<SlotCount, text>:
+    val v = parse_nonneg_i64(raw)?
+    Ok(SlotCount(value: v))
+
+pub fn parse_pos_int_checked_v1(raw: text) -> Result<SlotCount, text>:
+    val v = parse_pos_i64(raw)?
+    Ok(SlotCount(value: v))
+
 fn parse_pos_i64(raw: text) -> Result<i64, text>:
     val v = parse_nonneg_i64(raw)?
     if v <= 0:
@@ -375,7 +383,7 @@ fn find_slot_index(ledger: SlotLedgerV1, slot_name: text) -> i64:
         if ledger.slots[i].spec.name == slot_name:
             return i
         i = i + 1
-    -1
+    return -1
 
 pub fn acquire_slot_v1(ledger: SlotLedgerV1, slot_name: text, owner: text,
                        generation: Generation, runner: text,
@@ -761,6 +769,15 @@ pub fn decode_slot_ledger_sdn_v1(source: text) -> Result<SlotLedgerV1, text>:
 
     if not seen_schema:
         return Err("missing schema in slot ledger")
+    if not seen_limits:
+        return Err("missing limits section in slot ledger")
+    if not seen_prio:
+        return Err("missing priority_order in slot ledger")
+    if not seen_leases:
+        return Err("missing leases section in slot ledger")
+    for req_lim in ["max_standard_jobs", "max_macos_jobs", "max_macos_spare_jobs"]:
+        if not seen_limit_keys.contains_key(req_lim):
+            return Err("missing required limit key: " + req_lim)
     if max_std != MAX_STANDARD_JOBS_V1:
         return Err("limits.max_standard_jobs must be 20 (got " + max_std.to_text() + ")")
     if max_mac != MAX_MACOS_JOBS_V1:
@@ -780,6 +797,9 @@ pub fn validate_simple_ci_policy_sdn_v1(source: text) -> Result<CiPolicySummaryV
     val lines = source.split("\n")
     var section = ""
     var cur_slot = ""
+    var seen_schema = false
+    var seen_sections: Dict<text, i64> = {}
+    var seen_keys: Dict<text, i64> = {}
     var schema = ""
     var max_std = -1
     var max_mac = -1
@@ -797,6 +817,7 @@ pub fn validate_simple_ci_policy_sdn_v1(source: text) -> Result<CiPolicySummaryV
 
     var seen_slots: Dict<text, i64> = {}
     var slot_names: [text] = []
+    var slot_pools: Dict<text, text> = {}
     var slot_runners: Dict<text, text> = {}
     var slot_mac: Dict<text, i64> = {}
     var slot_spare: Dict<text, i64> = {}
@@ -816,6 +837,9 @@ pub fn validate_simple_ci_policy_sdn_v1(source: text) -> Result<CiPolicySummaryV
             val k = kv.0
             val v = kv.1
             if k == "schema":
+                if seen_schema:
+                    return Err("duplicate top-level key: schema")
+                seen_schema = true
                 schema = v
                 section = ""
                 cur_slot = ""
@@ -829,15 +853,26 @@ pub fn validate_simple_ci_policy_sdn_v1(source: text) -> Result<CiPolicySummaryV
                 slot_names.push(sname)
                 cur_slot = sname
                 section = "slot"
-            else:
+            elif k == "limits" or k == "priority" or k == "budget" or k == "routing" or k == "release" or k == "required_checks":
                 if v != "":
-                    return Err("unexpected top-level value for key: " + k)
+                    return Err("unexpected top-level value for section: " + k)
+                if seen_sections.contains_key(k):
+                    return Err("duplicate top-level section: " + k)
+                seen_sections[k] = 1
                 section = k
                 cur_slot = ""
+            else:
+                return Err("unknown top-level section or key: " + k)
         else:
+            if section == "":
+                return Err("unexpected indented line outside any section at line " + (li + 1).to_text())
             val kv = split_key_value(trimmed)?
             val k = kv.0
             val v = kv.1
+            val key_id = if section == "slot": "slot:" + cur_slot + ":" + k else: section + ":" + k
+            if seen_keys.contains_key(key_id):
+                return Err("duplicate key '" + k + "' in " + section)
+            seen_keys[key_id] = 1
             if section == "limits":
                 val n = parse_nonneg_i64(v)?
                 if k == "max_standard_jobs": max_std = n
@@ -857,29 +892,53 @@ pub fn validate_simple_ci_policy_sdn_v1(source: text) -> Result<CiPolicySummaryV
                 elif k == "graph_longest_path_sec": b_graph = n
                 elif k == "finalize_sec": b_fin = n
                 else: return Err("unknown budget key: " + k)
+            elif section == "routing":
+                if k != "linux_common_owner" and k != "linux_runner" and k != "windows_triple" and
+                   k != "windows_runner" and k != "macos_triple" and k != "macos_runner" and
+                   k != "native_requires_explicit_or_affected" and k != "sosix_foreign_launch_cross_host":
+                    return Err("unknown routing key: " + k)
             elif section == "release":
                 if k == "admitted_release_lines": admitted_lines = v
                 elif k == "exclude_tag_prefixes": excl_prefixes = split_words(v)
+                elif k != "include_tag_pattern" and k != "simply_repo" and k != "simply_event_type":
+                    return Err("unknown release key: " + k)
             elif section == "required_checks":
                 if k == "idiom_gate": check_idiom = v
                 elif k == "spipe_admission": check_spipe = v
+                else: return Err("unknown required_checks key: " + k)
             elif section == "slot":
-                if k == "runner":
+                if k == "pool":
+                    slot_pools[cur_slot] = v
+                elif k == "runner":
                     slot_runners[cur_slot] = v
                 elif k == "macos":
-                    slot_mac[cur_slot] = parse_nonneg_i64(v)?
+                    val mv = parse_nonneg_i64(v)?
+                    if mv != 0 and mv != 1:
+                        return Err("slot '" + cur_slot + "' macos must be 0 or 1 (got " + v + ")")
+                    slot_mac[cur_slot] = mv
                 elif k == "spare":
-                    slot_spare[cur_slot] = parse_nonneg_i64(v)?
+                    val sv = parse_nonneg_i64(v)?
+                    if sv != 0 and sv != 1:
+                        return Err("slot '" + cur_slot + "' spare must be 0 or 1 (got " + v + ")")
+                    slot_spare[cur_slot] = sv
                 elif k == "macos_eligible":
-                    slot_mac_elig[cur_slot] = parse_nonneg_i64(v)?
+                    val ev = parse_nonneg_i64(v)?
+                    if ev != 0 and ev != 1:
+                        return Err("slot '" + cur_slot + "' macos_eligible must be 0 or 1 (got " + v + ")")
+                    slot_mac_elig[cur_slot] = ev
                 elif k == "eligible_runners":
                     slot_elig_runners[cur_slot] = v
+                elif k != "os" and k != "profile" and k != "mode":
+                    return Err("unknown slot key '" + k + "' in slot '" + cur_slot + "'")
             li = li + 1
             continue
         li = li + 1
 
-    if schema != POLICY_SCHEMA_V1:
+    if not seen_schema or schema != POLICY_SCHEMA_V1:
         return Err("policy schema must be '" + POLICY_SCHEMA_V1 + "' (got '" + schema + "')")
+    for req_sec in ["limits", "priority", "budget", "release", "required_checks"]:
+        if not seen_sections.contains_key(req_sec):
+            return Err("missing required section: " + req_sec)
     if max_std != MAX_STANDARD_JOBS_V1:
         return Err("limits.max_standard_jobs must be 20 (got " + max_std.to_text() + ")")
     if max_mac != MAX_MACOS_JOBS_V1:
@@ -901,12 +960,37 @@ pub fn validate_simple_ci_policy_sdn_v1(source: text) -> Result<CiPolicySummaryV
     for req_ex in ["rc-", "tools-", "sdk-", "compiler-"]:
         if not text_list_contains(excl_prefixes, req_ex):
             return Err("release.exclude_tag_prefixes missing '" + req_ex + "'")
-    val req_slots = required_slot_names_v1()
+    val canonical_specs = default_slot_specs_v1()
     if slot_names.len() != MAX_STANDARD_JOBS_V1:
         return Err("expected exactly 20 slot definitions (got " + slot_names.len().to_text() + ")")
-    for rs in req_slots:
-        if not seen_slots.contains_key(rs):
-            return Err("missing required slot: " + rs)
+    for spec in canonical_specs:
+        val sn = spec.name
+        if not seen_slots.contains_key(sn):
+            return Err("missing required slot: " + sn)
+        val expected_pool = priority_lane_label_v1(spec.pool)
+        val actual_pool = slot_pools.get(sn) ?? ""
+        if actual_pool != expected_pool:
+            return Err("slot '" + sn + "' pool must be '" + expected_pool + "' (got '" + actual_pool + "')")
+        val expected_runner = spec.default_runner
+        val actual_runner = slot_runners.get(sn) ?? ""
+        if actual_runner != expected_runner:
+            return Err("slot '" + sn + "' runner must be '" + expected_runner + "' (got '" + actual_runner + "')")
+        val expected_mac = if mac_class_is_macos(spec.mac_class): 1 else: 0
+        val expected_spare = if slot_kind_is_spare(spec.slot_kind): 1 else: 0
+        val expected_mac_elig = if mac_class_is_macos(spec.mac_eligible): 1 else: 0
+        if (slot_mac.get(sn) ?? -1) != expected_mac:
+            return Err("slot '" + sn + "' macos flag does not match canonical policy")
+        if (slot_spare.get(sn) ?? -1) != expected_spare:
+            return Err("slot '" + sn + "' spare flag does not match canonical policy")
+        if (slot_mac_elig.get(sn) ?? -1) != expected_mac_elig:
+            return Err("slot '" + sn + "' macos_eligible flag does not match canonical policy")
+        val er_raw = slot_elig_runners.get(sn) ?? ""
+        if er_raw != "":
+            for er in split_words(er_raw):
+                if not is_valid_runner(er):
+                    return Err("slot '" + sn + "' has invalid eligible_runner '" + er + "'")
+                if not text_list_contains(spec.eligible_runners, er):
+                    return Err("slot '" + sn + "' eligible_runner '" + er + "' not permitted by canonical policy")
 
     var fixed_mac = 0
     var spare_cnt = 0

@@ -9,6 +9,10 @@
 #   matching `scripts/ci/emit-simply-tag-event.shs` (`client_payload.payload`).
 
 use std.common.crypto.sha256.{sha256_text}
+use std.common.text_bytes.{bytes_to_text}
+use std.common.json.parser.{json_parse_strict_bounded_with_error, json_parse_limits_default}
+use std.common.json.types.{json_get_type}
+use std.common.json.serializer.{json_minify}
 use app.ci.pipeline_runner.{RunReceiptV1, JobReceiptV1, VERDICT_PASS, VERDICT_FAIL, VERDICT_BLOCKED, VERDICT_NOT_RUN}
 use app.ci.slot_ledger_v1.{Generation}
 use app.ci.check_plan_v1.{normalize_release_line_v1, parse_semver_tag_v1, is_valid_commit_sha40_v1}
@@ -131,8 +135,8 @@ pub fn validate_safe_str_v1(label: text, value: text) -> Result<text, text>:
     var i = 0
     while i < n:
         val b = value.byte_at(i) as i64
-        # Backslash (92), pipe (124), C0 (0..31), DEL (127), raw C1 (128..159)
-        if b == 92 or b == 124 or b < 32 or (b >= 127 and b <= 159):
+        # Backslash (92), pipe (124), C0 (0..31), DEL (127)
+        if b == 92 or b == 124 or b < 32 or b == 127:
             return Err(label + " contains forbidden characters (backslash, pipe, or C0/C1 control char)")
         # UTF-8 C1 control characters: 0xC2 0x80..0x9F
         if b == 194 and i + 1 < n:
@@ -340,6 +344,69 @@ pub fn is_known_verdict_v1(verdict: text) -> Result<text, text>:
         return Ok(verdict)
     Err("unknown verdict: " + verdict)
 
+pub fn validate_signing_state_v1(state: text) -> Result<text, text>:
+    val checked = validate_safe_str_v1("signing_state", state)?
+    if checked == SIGNING_STATE_UNSIGNED or checked == SIGNING_STATE_ADVISORY_1A:
+        return Ok(checked)
+    if checked == "central":
+        return Err("signing_state 'central' is refused until CI2 central signing mode is qualified")
+    if checked == SIGNING_STATE_SIGNED:
+        return Err("signing_state 'signed' is refused without a verified cryptographic signature")
+    Err("unsupported signing_state '" + checked + "' (allowed: unsigned, advisory-1a)")
+
+pub fn validate_json_object_canonical_v1(label: text, raw: text) -> Result<text, text>:
+    val checked = validate_safe_str_v1(label, raw)?
+    val parsed = json_parse_strict_bounded_with_error(checked, json_parse_limits_default())
+    if parsed.1 != "":
+        return Err(label + " must be a valid strict JSON object: " + parsed.1)
+    if json_get_type(parsed.0) != "object":
+        return Err(label + " must be a JSON object")
+    val minified = json_minify(checked)
+    if not minified.starts_with("{") or not minified.ends_with("}"):
+        return Err(label + " must serialize to a JSON object")
+    Ok(minified)
+
+fn sanitize_sdn_field(s: text) -> text:
+    s.replace("\r", " ").replace("\n", " ")
+
+fn hex_nibble(n: i64) -> text:
+    val digits = "0123456789abcdef"
+    digits.substring(n, n + 1)
+
+fn encode_hex_bytes(s: text) -> text:
+    var out = ""
+    var i = 0
+    val n = s.byte_len()
+    while i < n:
+        val b = s.byte_at(i) as i64
+        out = out + hex_nibble((b >> 4) & 15) + hex_nibble(b & 15)
+        i = i + 1
+    out
+
+fn hex_digit_val(b: i64) -> i64:
+    if b >= 48 and b <= 57: return b - 48
+    if b >= 97 and b <= 102: return b - 87
+    if b >= 65 and b <= 70: return b - 55
+    return -1
+
+fn decode_hex_bytes(hex: text) -> Result<text, text>:
+    val n = hex.byte_len()
+    if n == 0:
+        return Ok("")
+    if (n % 2) != 0:
+        return Err("odd-length hex string")
+    var bytes: [u8] = []
+    var i = 0
+    while i < n:
+        val hi = hex_digit_val(hex.byte_at(i) as i64)
+        val lo = hex_digit_val(hex.byte_at(i + 1) as i64)
+        if hi < 0 or lo < 0:
+            return Err("invalid hex digit")
+        val byte_val = (hi << 4) | lo
+        bytes.push(byte_val as u8)
+        i = i + 2
+    Ok(bytes_to_text(bytes))
+
 pub fn wrap_execution_receipt_v1(run_receipt: RunReceiptV1,
                                  grant_id: text, slot_name: text,
                                  generation: Generation,
@@ -349,13 +416,13 @@ pub fn wrap_execution_receipt_v1(run_receipt: RunReceiptV1,
     val _g = validate_safe_token_v1("grant_id", grant_id)?
     val _s = validate_safe_token_v1("slot_name", slot_name)?
     val _w = validate_safe_token_v1("workflow", workflow)?
-    val _src = validate_safe_token_v1("source_sha", source_sha)?
-    val _st = validate_safe_str_v1("signing_state", signing_state)?
+    val _src = is_valid_commit_sha40_v1(source_sha)?
+    val _st = validate_signing_state_v1(signing_state)?
     val _v = is_known_verdict_v1(run_receipt.verdict)?
     if generation.value <= 0:
         return Err("generation must be positive")
     if tag != "":
-        val _t = validate_safe_token_v1("tag", tag)?
+        val _t = parse_semver_tag_v1(tag, source_sha)?
     if signed_digest != "":
         val _sd = validate_sha256_digest_v1("signed_digest", signed_digest)?
     val unsigned_digest = compute_unsigned_receipt_digest_v1(
@@ -372,33 +439,187 @@ pub fn wrap_execution_receipt_v1(run_receipt: RunReceiptV1,
         tag: tag,
         unsigned_digest: unsigned_digest,
         signed_digest: signed_digest,
-        signing_state: signing_state
+        signing_state: _st
     ))
 
 pub fn encode_execution_receipt_sdn_v1(receipt: ExecutionReceiptV1) -> text:
     var out = "schema: " + receipt.schema + "\n"
-    out = out + "run_id: " + receipt.run_receipt.run_id + "\n"
-    out = out + "pipeline: " + receipt.run_receipt.pipeline + "\n"
-    out = out + "verdict: " + receipt.run_receipt.verdict + "\n"
-    out = out + "grant_id: " + receipt.grant_id + "\n"
-    out = out + "slot_name: " + receipt.slot_name + "\n"
+    out = out + "run_id: " + sanitize_sdn_field(receipt.run_receipt.run_id) + "\n"
+    out = out + "pipeline: " + sanitize_sdn_field(receipt.run_receipt.pipeline) + "\n"
+    out = out + "verdict: " + sanitize_sdn_field(receipt.run_receipt.verdict) + "\n"
+    out = out + "grant_id: " + sanitize_sdn_field(receipt.grant_id) + "\n"
+    out = out + "slot_name: " + sanitize_sdn_field(receipt.slot_name) + "\n"
     out = out + "generation: " + receipt.generation.value.to_text() + "\n"
-    out = out + "workflow: " + receipt.workflow + "\n"
-    out = out + "source_sha: " + receipt.source_sha + "\n"
+    out = out + "workflow: " + sanitize_sdn_field(receipt.workflow) + "\n"
+    out = out + "source_sha: " + sanitize_sdn_field(receipt.source_sha) + "\n"
     if receipt.tag != "":
-        out = out + "tag: " + receipt.tag + "\n"
-    out = out + "unsigned_digest: " + receipt.unsigned_digest + "\n"
-    out = out + "signed_digest: " + receipt.signed_digest + "\n"
-    out = out + "signing_state: " + receipt.signing_state + "\n"
+        out = out + "tag: " + sanitize_sdn_field(receipt.tag) + "\n"
+    out = out + "unsigned_digest: " + sanitize_sdn_field(receipt.unsigned_digest) + "\n"
+    out = out + "signed_digest: " + sanitize_sdn_field(receipt.signed_digest) + "\n"
+    out = out + "signing_state: " + sanitize_sdn_field(receipt.signing_state) + "\n"
     out = out + "job_count: " + receipt.run_receipt.jobs.len().to_text() + "\n"
     for jr in receipt.run_receipt.jobs:
-        out = out + "job " + jr.job_name + ":\n"
+        out = out + "job " + sanitize_sdn_field(jr.job_name) + ":\n"
         out = out + "    attempt: " + jr.attempt.to_text() + "\n"
-        out = out + "    runtime_class: " + jr.runtime_class + "\n"
-        out = out + "    verdict: " + jr.verdict + "\n"
+        out = out + "    runtime_class: " + sanitize_sdn_field(jr.runtime_class) + "\n"
+        out = out + "    verdict: " + sanitize_sdn_field(jr.verdict) + "\n"
         out = out + "    exit_code: " + jr.exit_code.to_text() + "\n"
-        out = out + "    reason: " + jr.reason.replace("\r", " ").replace("\n", " ") + "\n"
+        out = out + "    reason: " + sanitize_sdn_field(jr.reason) + "\n"
+        out = out + "    stdout_hex: " + encode_hex_bytes(jr.stdout) + "\n"
+        out = out + "    node_boot_id: " + sanitize_sdn_field(jr.node_boot_id) + "\n"
+        out = out + "    native_id: " + sanitize_sdn_field(jr.native_id) + "\n"
+        out = out + "    provider_generation: " + jr.provider_generation.to_text() + "\n"
+        out = out + "    operation_id: " + sanitize_sdn_field(jr.operation_id) + "\n"
     out
+
+fn split_sdn_kv_local(line: text) -> Result<(text, text), text>:
+    val idx = line.index_of(":")
+    if idx <= 0:
+        return Err("missing ':' in receipt SDN line: " + line)
+    Ok((line.substring(0, idx).trim(), line.substring(idx + 1).trim()))
+
+fn parse_i64_signed_local(raw: text) -> Result<i64, text>:
+    val s = raw.trim()
+    if s == "":
+        return Err("empty integer in receipt SDN")
+    var neg = false
+    var body = s
+    if s.starts_with("-"):
+        neg = true
+        body = s.substring(1)
+    if body == "":
+        return Err("invalid integer in receipt SDN: " + s)
+    var acc = 0
+    var i = 0
+    while i < body.byte_len():
+        val d = (body.byte_at(i) as i64) - 48
+        if d < 0 or d > 9:
+            return Err("invalid integer in receipt SDN: " + s)
+        acc = acc * 10 + d
+        i = i + 1
+    if neg: Ok(0 - acc) else: Ok(acc)
+
+pub fn decode_execution_receipt_sdn_v1(source: text) -> Result<ExecutionReceiptV1, text>:
+    var schema = ""
+    var run_id = ""
+    var pipeline = ""
+    var verdict = ""
+    var grant_id = ""
+    var slot_name = ""
+    var gen_val = 0
+    var workflow = ""
+    var source_sha = ""
+    var tag = ""
+    var unsigned_digest = ""
+    var signed_digest = ""
+    var signing_state = ""
+    var expected_jobs = -1
+    var jobs: [JobReceiptV1] = []
+
+    var in_job = false
+    var cur_name = ""
+    var cur_attempt = 0
+    var cur_rt = ""
+    var cur_verdict = ""
+    var cur_exit = 0
+    var cur_reason = ""
+    var cur_stdout = ""
+    var cur_boot = ""
+    var cur_native = ""
+    var cur_pgen = 0
+    var cur_op = ""
+
+    for raw_line in source.split("\n"):
+        var line = raw_line
+        val ln = line.byte_len()
+        if ln > 0 and (line.byte_at(ln - 1) as i64) == 13:
+            line = line.substring(0, ln - 1)
+        val trimmed = line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+        if not line.starts_with("    "):
+            if in_job:
+                jobs.push(JobReceiptV1(
+                    job_name: cur_name, attempt: cur_attempt, runtime_class: cur_rt,
+                    verdict: cur_verdict, reason: cur_reason, exit_code: cur_exit,
+                    stdout: cur_stdout, node_boot_id: cur_boot, native_id: cur_native,
+                    provider_generation: cur_pgen, operation_id: cur_op, runtime_state_dir: ""
+                ))
+                in_job = false
+            val kv = split_sdn_kv_local(trimmed)?
+            val k = kv.0
+            val v = kv.1
+            if k.starts_with("job "):
+                in_job = true
+                cur_name = k.substring(4).trim()
+                cur_attempt = 0
+                cur_rt = ""
+                cur_verdict = ""
+                cur_exit = 0
+                cur_reason = ""
+                cur_stdout = ""
+                cur_boot = ""
+                cur_native = ""
+                cur_pgen = 0
+                cur_op = ""
+            elif k == "schema": schema = v
+            elif k == "run_id": run_id = v
+            elif k == "pipeline": pipeline = v
+            elif k == "verdict": verdict = v
+            elif k == "grant_id": grant_id = v
+            elif k == "slot_name": slot_name = v
+            elif k == "generation": gen_val = parse_i64_signed_local(v)?
+            elif k == "workflow": workflow = v
+            elif k == "source_sha": source_sha = v
+            elif k == "tag": tag = v
+            elif k == "unsigned_digest": unsigned_digest = v
+            elif k == "signed_digest": signed_digest = v
+            elif k == "signing_state": signing_state = v
+            elif k == "job_count": expected_jobs = parse_i64_signed_local(v)?
+            else: return Err("unknown key in execution receipt SDN: " + k)
+        else:
+            if not in_job:
+                return Err("indented line outside job entry in execution receipt SDN")
+            val kv = split_sdn_kv_local(trimmed)?
+            val k = kv.0
+            val v = kv.1
+            if k == "attempt": cur_attempt = parse_i64_signed_local(v)?
+            elif k == "runtime_class": cur_rt = v
+            elif k == "verdict": cur_verdict = v
+            elif k == "exit_code": cur_exit = parse_i64_signed_local(v)?
+            elif k == "reason": cur_reason = v
+            elif k == "stdout_hex": cur_stdout = decode_hex_bytes(v)?
+            elif k == "node_boot_id": cur_boot = v
+            elif k == "native_id": cur_native = v
+            elif k == "provider_generation": cur_pgen = parse_i64_signed_local(v)?
+            elif k == "operation_id": cur_op = v
+            else: return Err("unknown job key in execution receipt SDN: " + k)
+
+    if in_job:
+        jobs.push(JobReceiptV1(
+            job_name: cur_name, attempt: cur_attempt, runtime_class: cur_rt,
+            verdict: cur_verdict, reason: cur_reason, exit_code: cur_exit,
+            stdout: cur_stdout, node_boot_id: cur_boot, native_id: cur_native,
+            provider_generation: cur_pgen, operation_id: cur_op, runtime_state_dir: ""
+        ))
+    if schema != EXECUTION_RECEIPT_SCHEMA_V1:
+        return Err("unsupported execution receipt schema: " + schema)
+    if expected_jobs >= 0 and jobs.len() != expected_jobs:
+        return Err("execution receipt job_count mismatch")
+    val rr = RunReceiptV1(run_id: run_id, pipeline: pipeline, verdict: verdict, jobs: jobs)
+    Ok(ExecutionReceiptV1(
+        schema: schema,
+        run_receipt: rr,
+        grant_id: grant_id,
+        slot_name: slot_name,
+        generation: Generation(value: gen_val),
+        workflow: workflow,
+        source_sha: source_sha,
+        tag: tag,
+        unsigned_digest: unsigned_digest,
+        signed_digest: signed_digest,
+        signing_state: signing_state
+    ))
 
 # ---- KMS / SCI independent verifier (10_kms.md) ----
 
@@ -414,7 +635,8 @@ pub fn verify_kms_sign_request_v1(req: KmsSignRequestV1,
         return Err("refused: extra command arguments are forbidden for '" + SCI_SIGN_COMMAND_V1 + "'")
 
     # 2. Envelope / identity validation.
-    val _pv = validate_safe_token_v1("protocol_version", req.protocol_version)?
+    if req.protocol_version != KMS_PROTOCOL_V1:
+        return Err("refused: unsupported protocol_version '" + req.protocol_version + "' (expected '" + KMS_PROTOCOL_V1 + "')")
     val _rid = validate_safe_token_v1("request_id", req.request_id)?
     val _proj = validate_safe_token_v1("project", req.project)?
     val _gid = validate_safe_token_v1("grant_id", req.grant_id)?
@@ -422,8 +644,17 @@ pub fn verify_kms_sign_request_v1(req: KmsSignRequestV1,
         return Err("refused: receipt grant_id mismatch")
     val _slot = validate_safe_token_v1("slot_name", req.receipt.slot_name)?
     val _wf = validate_safe_token_v1("workflow", req.receipt.workflow)?
-    val _src = validate_safe_token_v1("source_sha", req.receipt.source_sha)?
+    val _src = is_valid_commit_sha40_v1(req.receipt.source_sha)?
+    if req.receipt.tag != "":
+        val _tag = parse_semver_tag_v1(req.receipt.tag, req.receipt.source_sha)?
+    if req.receipt.signed_digest != "":
+        val _sd = validate_sha256_digest_v1("receipt.signed_digest", req.receipt.signed_digest)?
+    val _st = validate_signing_state_v1(
+        if req.receipt.signing_state != "": req.receipt.signing_state else: SIGNING_STATE_ADVISORY_1A
+    )?
     val _ver = is_known_verdict_v1(req.receipt.run_receipt.verdict)?
+    if req.receipt.run_receipt.verdict == VERDICT_NOT_RUN or req.receipt.run_receipt.verdict == VERDICT_BLOCKED:
+        return Err("refused: unverifiable non-terminal verdict '" + req.receipt.run_receipt.verdict + "'")
 
     # 3. Generation fencing & revocation check.
     if expected_generation.value <= 0 or req.generation.value <= 0:
@@ -455,19 +686,13 @@ pub fn verify_kms_sign_request_v1(req: KmsSignRequestV1,
     if exp_hex != uns_hex:
         return Err("refused: expected_digest does not match receipt unsigned_digest")
 
-    val op_name = match req.op:
-        case SigningOp.Submit: "Submit"
-        case SigningOp.Lookup: "Lookup"
+    # Request digest excludes op so Lookup matches Submit's original request digest (10_kms.md).
     val req_digest = sha256_text(
-        op_name + "|" + req.protocol_version + "|" + req.request_id + "|" +
+        req.protocol_version + "|" + req.request_id + "|" +
         req.project + "|" + req.grant_id + "|" + req.generation.value.to_text() + "|" + exp_hex
     )
     val audit_ref = "audit:" + sha256_text(req_digest + "|" + req.proof_ref).substring(0, 16)
-    val out_state = match req.op:
-        case SigningOp.Submit:
-            if req.receipt.signing_state != "": req.receipt.signing_state else: SIGNING_STATE_ADVISORY_1A
-        case SigningOp.Lookup:
-            if req.receipt.signing_state != "": req.receipt.signing_state else: SIGNING_STATE_UNSIGNED
+    val out_state = _st
 
     Ok(KmsSignResponseV1(
         op: req.op,
@@ -499,7 +724,7 @@ pub fn build_simply_tag_event_v1(repository: text, repository_id: RepositoryId,
     val _parsed_tag = parse_semver_tag_v1(tag, commit)?
     val clean_commit = is_valid_commit_sha40_v1(commit)?
     val clean_digest = validate_sha256_digest_v1("result_digest", result_digest)?
-    val clean_state = validate_safe_str_v1("signing_state", signing_state)?
+    val clean_state = validate_signing_state_v1(signing_state)?
     val clean_recorded = validate_safe_token_v1("recorded_at", recorded_at)?
 
     if run_ids.len() == 0:
@@ -525,12 +750,8 @@ pub fn build_simply_tag_event_v1(repository: text, repository_id: RepositoryId,
     for link in artifact_links:
         val _cl = validate_https_url_v1(link)?
 
-    val clean_counts = validate_safe_str_v1("check_counts", check_counts_json)?
-    val clean_durations = validate_safe_str_v1("durations", durations_json)?
-    if not clean_counts.starts_with("{") or not clean_counts.ends_with("}"):
-        return Err("check_counts must be a JSON object")
-    if not clean_durations.starts_with("{") or not clean_durations.ends_with("}"):
-        return Err("durations must be a JSON object")
+    val clean_counts = validate_json_object_canonical_v1("check_counts", check_counts_json)?
+    val clean_durations = validate_json_object_canonical_v1("durations", durations_json)?
 
     val idem = compute_simply_idempotency_key_v1(clean_repo, norm_line, tag, clean_commit, clean_digest)
     Ok(SimplyTagEventV1(

@@ -229,9 +229,17 @@ fn is_sosix_foreign_launch(p: text) -> bool:
     if p.contains("foreign-launch") or p.contains("foreign_launch") or
        p.contains("cross-host-launch") or p.contains("cross_host_launch"):
         return true
-    if p.contains("sosix"):
-        return p.contains("foreign") or p.contains("launch") or p.contains("cross") or
-               p.contains("win") or p.contains("mac") or p.contains("darwin")
+    if contains_bounded_token(p, "sosix"):
+        return contains_bounded_token(p, "foreign") or
+               contains_bounded_token(p, "launch") or
+               contains_bounded_token(p, "cross") or
+               contains_bounded_token(p, "windows") or
+               contains_bounded_token(p, "win32") or
+               contains_bounded_token(p, "win64") or
+               contains_bounded_token(p, "msvc") or
+               contains_bounded_token(p, "macos") or
+               contains_bounded_token(p, "darwin") or
+               contains_bounded_token(p, "apple")
     false
 
 fn parse_strict_uint(s: text) -> Result<i64, text>:
@@ -305,6 +313,19 @@ pub fn default_fast_pr_budget_v1(now_epoch: EpochSec) -> Result<CheckBudgetV1, t
 fn field_token(label: text, value: text) -> text:
     label + ":" + value.byte_len().to_text() + "=" + value + "\n"
 
+fn sanitize_sdn_line(s: text) -> text:
+    s.replace("\r", " ").replace("\n", " ")
+
+fn encode_labels_canonical(prefix: text, labels: Dict<text, text>) -> text:
+    var keys: [text] = []
+    for k, _ in labels:
+        keys.push(k)
+    val sorted = sort_and_dedup_texts(keys)
+    var out = field_token(prefix + "_count", sorted.len().to_text())
+    for k in sorted:
+        out = out + field_token(prefix + "_k", k) + field_token(prefix + "_v", labels.get(k) ?? "")
+    out
+
 fn encode_ordered_job_canonical(entry: OrderedJobV1) -> text:
     var out = field_token("node", entry.node.name)
     out = out + field_token("ref", entry.node.job_template_ref)
@@ -315,6 +336,7 @@ fn encode_ordered_job_canonical(entry: OrderedJobV1) -> text:
         out = out + field_token("after", dep)
     out = out + field_token("job_meta_name", entry.job.meta.name)
     out = out + field_token("job_meta_ns", entry.job.meta.ns)
+    out = out + encode_labels_canonical("job_label", entry.job.meta.labels)
     out = out + field_token("backoff", entry.job.backoff_limit.to_text())
     out = out + field_token("os", entry.job.template.os_name)
     out = out + field_token("runtime_class", entry.job.template.runtime_class)
@@ -328,20 +350,32 @@ fn encode_ordered_job_canonical(entry: OrderedJobV1) -> text:
             out = out + field_token("cmd", cmd)
         for arg in c.args:
             out = out + field_token("arg", arg)
+        out = out + field_token("port_count", c.ports.len().to_text())
+        for pt in c.ports:
+            out = out + field_token("port_name", pt.name)
+            out = out + field_token("port_num", pt.container_port.to_text())
+        out = out + field_token("cpu_req", c.resources.cpu_request_millis.to_text())
+        out = out + field_token("cpu_lim", c.resources.cpu_limit_millis.to_text())
+        out = out + field_token("mem_req", c.resources.memory_request_bytes.to_text())
+        out = out + field_token("mem_lim", c.resources.memory_limit_bytes.to_text())
     out
+
+fn canonical_ordered_pipeline_digest_v1(p: PipelineV1, ordered: [OrderedJobV1]) -> text:
+    var body = field_token("schema", CHECK_PLAN_SCHEMA_V1)
+    body = body + field_token("pipeline_name", p.meta.name)
+    body = body + field_token("pipeline_ns", p.meta.ns)
+    body = body + encode_labels_canonical("pipeline_label", p.meta.labels)
+    body = body + field_token("job_count", ordered.len().to_text())
+    for entry in ordered:
+        body = body + encode_ordered_job_canonical(entry)
+    sha256_text(body)
 
 pub fn canonical_pipeline_digest_v1(p: PipelineV1, templates: Dict<text, JobV1>) -> Result<text, text>:
     var ordered: [OrderedJobV1] = []
     match expand_pipeline(p, templates):
         case Err(r): return Err("pipeline rejected (" + r.kind + " at " + r.path + "): " + r.message)
         case Ok(o): ordered = o
-    var body = field_token("schema", CHECK_PLAN_SCHEMA_V1)
-    body = body + field_token("pipeline_name", p.meta.name)
-    body = body + field_token("pipeline_ns", p.meta.ns)
-    body = body + field_token("job_count", ordered.len().to_text())
-    for entry in ordered:
-        body = body + encode_ordered_job_canonical(entry)
-    Ok(sha256_text(body))
+    Ok(canonical_ordered_pipeline_digest_v1(p, ordered))
 
 pub fn job_dedup_key_v1(candidate_sha: text, base_sha: text, plan_digest: text,
                         inputs: [text], host: text, variant: text) -> text:
@@ -372,7 +406,7 @@ pub fn plan_pr_checks_v1(p: PipelineV1, templates: Dict<text, JobV1>,
     for entry in ordered:
         ordered_names.push(entry.node.name)
 
-    val pipeline_digest = canonical_pipeline_digest_v1(p, templates)?
+    val pipeline_digest = canonical_ordered_pipeline_digest_v1(p, ordered)
     val budget = default_fast_pr_budget_v1(now_epoch)?
     val sorted_paths = sort_and_dedup_texts(changed_paths)
     val input_hash = sha256_text(join_lines(sorted_paths))
@@ -485,9 +519,9 @@ pub fn plan_pr_checks_v1(p: PipelineV1, templates: Dict<text, JobV1>,
 
 pub fn encode_check_plan_sdn_v1(plan: CheckPlanV1) -> text:
     var out = "schema: " + plan.schema + "\n"
-    out = out + "base: " + plan.base_sha + "\n"
-    out = out + "head: " + plan.head_sha + "\n"
-    out = out + "pipeline: " + plan.pipeline_name + "\n"
+    out = out + "base: " + sanitize_sdn_line(plan.base_sha) + "\n"
+    out = out + "head: " + sanitize_sdn_line(plan.head_sha) + "\n"
+    out = out + "pipeline: " + sanitize_sdn_line(plan.pipeline_name) + "\n"
     out = out + "pipeline_digest: " + plan.pipeline_digest + "\n"
     out = out + "policy_digest: " + plan.policy_digest + "\n"
     out = out + "input_list_sha256: " + plan.input_list_sha256 + "\n"
@@ -507,7 +541,7 @@ pub fn encode_check_plan_sdn_v1(plan: CheckPlanV1) -> text:
         out = out + "    - " + rc + "\n"
     out = out + "advisory_checks:\n"
     for ac in plan.advisory_checks:
-        out = out + "    - " + ac + "\n"
+        out = out + "    - " + sanitize_sdn_line(ac) + "\n"
     out = out + "summary:\n"
     out = out + "    job_count: " + plan.jobs.len().to_text() + "\n"
     for j in plan.jobs:
@@ -621,6 +655,9 @@ pub fn select_newest_release_tag_v1(release_line: text, candidates: [SemverTagV1
     if candidates.len() == 0:
         return Err("no eligible SemVer release tag reachable from '" + norm_line + "'")
 
+    for c in candidates:
+        val _vc = is_valid_commit_sha40_v1(c.commit)?
+
     var best = candidates[0]
     var i = 1
     while i < candidates.len():
@@ -644,7 +681,9 @@ pub fn select_release_tag_from_pairs_v1(release_line: text, pairs: [(text, text)
     var eligible: [SemverTagV1] = []
     for pair in pairs:
         match parse_semver_tag_v1(pair.0, pair.1):
-            case Ok(t): eligible.push(t)
+            case Ok(t):
+                val _vc = is_valid_commit_sha40_v1(pair.1)?
+                eligible.push(t)
             case Err(_): pass
     select_newest_release_tag_v1(norm_line, eligible, check_current)
 

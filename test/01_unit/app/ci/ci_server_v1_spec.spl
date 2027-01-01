@@ -160,6 +160,9 @@ describe "SlotLedgerV1":
         val bad_gen_sdn = sdn.replace("generation: 7", "generation: abc")
         expect(decode_slot_ledger_sdn_v1(bad_gen_sdn).is_err()).to_be(true)
 
+        val truncated_sdn = "schema: simple.ci.slot_ledger.v1\n"
+        expect(decode_slot_ledger_sdn_v1(truncated_sdn).is_err()).to_be(true)
+
     it "validates config/ci/simple_ci_policy.sdn when present":
         val path = "config/ci/simple_ci_policy.sdn"
         if file_exists(path):
@@ -174,6 +177,12 @@ describe "SlotLedgerV1":
 
             val tampered = raw.replace("SPipe Self Review Admission", "Renamed Check")
             expect(validate_simple_ci_policy_sdn_v1(tampered).is_err()).to_be(true)
+
+            val bad_flag = raw.replace("macos: 1", "macos: 2")
+            expect(validate_simple_ci_policy_sdn_v1(bad_flag).is_err()).to_be(true)
+
+            val moved_runner = raw.replace("slot pr_windows_1:\n    pool: pr_required\n    os: windows\n    runner: windows-2025", "slot pr_windows_1:\n    pool: pr_required\n    os: windows\n    runner: ubuntu-24.04")
+            expect(validate_simple_ci_policy_sdn_v1(moved_runner).is_err()).to_be(true)
 
 describe "CheckPlanV1":
     it "computes 600s fast PR budget and shared UTC cutoff":
@@ -273,6 +282,7 @@ describe "CheckPlanV1":
         expect(sup_is_superseded).to_be(true)
 
         expect(select_release_tag_from_pairs_v1("main", pairs, "").is_err()).to_be(true)
+        expect(select_release_tag_from_pairs_v1("release/1.0.0", [("v1.0.0", "not-a-sha")], "").is_err()).to_be(true)
 
 describe "ExecutionReceiptV1 & KMS verifier":
     it "accepts valid Submit/Lookup requests including genuine FAIL verdicts":
@@ -374,6 +384,40 @@ describe "ExecutionReceiptV1 & KMS verifier":
         )
         expect(verify_kms_sign_request_v1(r_missing_proof, Generation(value: 5)).is_err()).to_be(true)
 
+        val r_bad_proto = KmsSignRequestV1(
+            op: SigningOp.Submit, protocol_version: "bogus.v0", request_id: "r8",
+            command: SCI_SIGN_COMMAND_V1, command_args: [], project: "ormastes/simple",
+            grant_id: "grant-1", generation: Generation(value: 5), generation_state: GenerationState.Active,
+            expected_digest: base_exp, receipt: rec,
+            required_proof_status: ProofStatus.Present, proof_ref: "proof://1"
+        )
+        expect(verify_kms_sign_request_v1(r_bad_proto, Generation(value: 5)).is_err()).to_be(true)
+
+        expect(validate_signing_state_v1("central").is_err()).to_be(true)
+        expect(validate_signing_state_v1("signed").is_err()).to_be(true)
+
+        val roundtrip = decode_execution_receipt_sdn_v1(encode_execution_receipt_sdn_v1(rec)).unwrap()
+        expect(roundtrip.unsigned_digest).to_equal(rec.unsigned_digest)
+        expect(roundtrip.run_receipt.jobs.len()).to_equal(1)
+
+        val req_sub = KmsSignRequestV1(
+            op: SigningOp.Submit, protocol_version: KMS_PROTOCOL_V1, request_id: "req-idem",
+            command: SCI_SIGN_COMMAND_V1, command_args: [], project: "ormastes/simple",
+            grant_id: "grant-1", generation: Generation(value: 5), generation_state: GenerationState.Active,
+            expected_digest: base_exp, receipt: roundtrip,
+            required_proof_status: ProofStatus.Present, proof_ref: "proof://1"
+        )
+        val req_lkp = KmsSignRequestV1(
+            op: SigningOp.Lookup, protocol_version: KMS_PROTOCOL_V1, request_id: "req-idem",
+            command: SCI_SIGN_COMMAND_V1, command_args: [], project: "ormastes/simple",
+            grant_id: "grant-1", generation: Generation(value: 5), generation_state: GenerationState.Active,
+            expected_digest: base_exp, receipt: roundtrip,
+            required_proof_status: ProofStatus.Present, proof_ref: "proof://1"
+        )
+        expect(verify_kms_sign_request_v1(req_sub, Generation(value: 5)).unwrap().request_digest).to_equal(
+            verify_kms_sign_request_v1(req_lkp, Generation(value: 5)).unwrap().request_digest
+        )
+
 describe "SimplyTagEventV1":
     it "matches ormastes/simply#51 client_payload.payload envelope and literal result_digest key":
         val raw_hex = sha256_text("release-result")
@@ -409,6 +453,14 @@ describe "SimplyTagEventV1":
         expect(validate_https_url_v1("https://example.com/a\nb").is_err()).to_be(true)
         expect(validate_safe_str_v1("field", "bad|pipe").is_err()).to_be(true)
         expect(validate_safe_str_v1("field", "bad\\slash").is_err()).to_be(true)
+
+        val injected = build_simply_tag_event_v1(
+            "ormastes/simple", RepositoryId(value: 1175797696),
+            "release/1.0.0", "v1.0.0", sample_commit_a(), digest,
+            ["1"], ["linux-x86_64"], ["release"], "unsigned", [],
+            "{},\"signing_state\":\"signed\",\"x\":{}", "{\"total_sec\":0}", "2027-01-01T00:00:00Z"
+        )
+        expect(injected.is_err()).to_be(true)
 
         for bad_tag in ["rc-1.0.0-rc.92", "tools-1.0.0", "sdk-1.0.0", "compiler-1.0.0", "1.0.0", "v1.0"]:
             val r = build_simply_tag_event_v1(
@@ -446,3 +498,9 @@ describe "CLI server dispatcher":
             "--result-digest", sha256_text("x")
         ])
         expect(ev_bad.exit_code.value).to_equal(EXIT_REJECTED_V1)
+
+        val sel_missing_sha = dispatch_ci_server_v1([
+            "select-tag", "--release-line", "release/1.0.0",
+            "--candidates", "v1.0.0"
+        ])
+        expect(sel_missing_sha.exit_code.value).to_equal(EXIT_USAGE_V1)
