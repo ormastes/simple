@@ -19,6 +19,7 @@ use std.common.math.{math_abs}
 use std.common.engine.ids.{NodeId, RawHandle}
 use std.nogc_async_mut.engine.physics.config.{default_physics_config_3d}
 use std.nogc_async_mut.engine.physics.world3d.{PhysicsWorld3D}
+use std.nogc_async_mut.engine.physics.destruction.{ChunkCluster, ClusterMotion}
 
 fn node(i: i64) -> NodeId: NodeId(raw: RawHandle.new(i, 1))
 
@@ -65,7 +66,7 @@ val STACK_AWAKE: [bool] = [false, false, true]
 describe "Waking of bodies":
     it "stay awake while they only start to move":
         # @req REQ-PHYSICS3D-SLEEP-008
-        step("Roll a ball with 0.1 N and let another roll down a slope of one degree")
+        step("Roll a ball with 0.1 N and let another roll down a slope of half a degree")
         var moved: [f64] = []
         for sleep in [false, true]:
             val world = floor_world(sleep)
@@ -75,13 +76,13 @@ describe "Waking of bodies":
                 run(world, 1)
             moved.push(world.get_position(node(1)).x)
             val slope = floor_world(sleep)
-            slope.set_body_rotation_quat(node(0), 0.9999619, 0.0, 0.0, -0.0087265)
+            slope.set_body_rotation_quat(node(0), 0.9999905, 0.0, 0.0, -0.0043633)
             val _ = add_ball(slope, 1, 0.495)
             run(slope, 240)
             moved.push(slope.get_position(node(1)).x)
-        # oracle: 5/7 of force over mass or of g sin 1 deg, for 2 s, less some damping
+        # oracle: 5/7 of force over mass or of g sin 0.5 deg, for 2 s, less some damping
         expect(math_abs(moved[0] - 0.143) < 0.01).to_equal(true)
-        expect(math_abs(moved[1] - 0.244) < 0.015).to_equal(true)
+        expect(math_abs(moved[1] - 0.122) < 0.01).to_equal(true)
         # oracle: the same with sleep
         expect([moved[2], moved[3]]).to_equal([moved[0], moved[1]])
 
@@ -98,6 +99,23 @@ describe "Waking of bodies":
         world.bodies.ang_vel_y[ball] = 0.0
         run(world, SETTLE)
         expect(asleep(world)).to_equal(ALL)
+
+    it "stay awake while something pulls at them in vain":
+        # @req REQ-PHYSICS3D-SLEEP-012
+        step("Push a crate with less than friction holds, and block one on a moving belt")
+        val pushed = scene()
+        val belt = scene()
+        belt.bodies.vel_x[0] = 0.5
+        val _ = belt.add_static_body(node(6), 6.0, 0.5, 0.0)
+        val _ = belt.add_box_collider(node(6), 0.5, 0.5, 0.5)
+        var slept = 0
+        for _i in 0..240:
+            pushed.apply_force(node(3), 1.0, 0.0, 0.0)
+            run(pushed, 1)
+            run(belt, 1)
+            if pushed.is_sleeping(node(3)) or belt.is_sleeping(node(3)): slept = slept + 1
+        expect(slept).to_equal(0)
+        expect(asleep(pushed)).to_equal([true, true, false])
 
     it "wake for changes that move nothing":
         # @req REQ-PHYSICS3D-SLEEP-010
@@ -123,6 +141,13 @@ describe "Waking of bodies":
         belt.bodies.vel_x[0] = 1.0
         run(belt, 180)
         expect(belt.get_position(node(3)).x > 6.0).to_equal(true)
+        val grown = scene()
+        val _ = grown.add_static_body(node(6), 4.2, 0.5, 0.0)
+        run(grown, SETTLE)
+        expect(asleep(grown)).to_equal(ALL)
+        val _ = grown.add_box_collider(node(6), 0.5, 0.5, 0.5)
+        run(grown, 1)
+        expect(asleep(grown)).to_equal([true, true, false])
         val slick = scene()
         run(slick, SETTLE)
         slick.config.friction = 0.0
@@ -142,3 +167,28 @@ describe "Waking of bodies":
         world.last_events = []
         run(world, 1)
         expect(world.last_events.len()).to_equal(2)
+
+    it "fall when a cluster that sleeps is broken":
+        # @req REQ-PHYSICS3D-SLEEP-013
+        step("Rest three bonded chunks on two pillars and cut the bonds of the middle one")
+        val world = floor_world(true)
+        for i in 0..2:
+            val _ = world.add_static_body(node(7 + i), i.to_f64() * 2.0 - 1.0, 1.0, 0.0)
+            val _ = world.add_box_collider(node(7 + i), 0.45, 1.0, 0.5)
+        var bridge = ChunkCluster.create()
+        # Small gaps, so that the chunks do not touch once the bonds are gone
+        for x in [0.0, -1.01, 1.01]:
+            val _ = bridge.add_box_chunk(x, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0)
+        for side in [1, 2]:
+            val _ = bridge.add_bond(0, side, 50.0)
+        expect(world.add_cluster_body(node(3), bridge, ClusterMotion(
+            x: 0.0, y: 2.49, z: 0.0, rot_w: 1.0, rot_x: 0.0, rot_y: 0.0, rot_z: 0.0,
+            vel_x: 0.0, vel_y: 0.0, vel_z: 0.0, ang_x: 0.0, ang_y: 0.0, ang_z: 0.0))).to_equal(true)
+        world.set_breakage_pool([node(10), node(11)], 2)
+        run(world, SETTLE)
+        expect(world.is_sleeping(node(3))).to_equal(true)
+        expect(world.clusters[0].cluster.strike(0, 100.0) > 0).to_equal(true)
+        world.clusters[0].pending = true
+        run(world, 60)
+        # oracle: half a second of fall, 9.81 / 2 * 0.5^2 = 1.23 m
+        expect(world.get_position(node(3)).y < 1.5).to_equal(true)

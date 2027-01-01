@@ -48,8 +48,8 @@ boxes at rest with 4,096 points, in three runs. A frame at 60 Hz has two steps.
 
 ## Compatibility and limitations
 
-Bodies that touch and rest for half a second fall asleep and then cost next to nothing;
-`world.constraints` no longer lists their contacts. One moving body keeps awake all that it
+With `config.sleep_enabled = true`, bodies that touch and rest for half a second fall asleep
+and then cost next to nothing; `world.constraints` no longer lists their contacts. One moving body keeps awake all that it
 touches, directly or through others. Unsupported: one world runs on one thread. Joints cost far more than contacts:
 about 1 millisecond per joint and step in the same measurement. Native builds do not
 free everything yet: a pile of 257 boxes at rest grew by about 16 kB per step.

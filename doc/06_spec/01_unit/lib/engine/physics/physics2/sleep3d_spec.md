@@ -53,7 +53,7 @@ step("Let a stack and a single crate settle")
 val world = scene(true)
 run(world, 50)
 expect(asleep(world)).to_equal(NONE)
-run(world, 50)
+run(world, 150)
 expect(asleep(world)).to_equal(ALL)
 step("Wait ten seconds")
 val height = world.get_position(node(3)).y
@@ -81,10 +81,10 @@ Reproduction: this block contains the complete executable scenario source.
 # @req REQ-PHYSICS3D-SLEEP-002
 step("Settle the scene without sleeping, then with it, then turn it off")
 val never = scene(false)
-run(never, 120)
+run(never, SETTLE)
 expect(asleep(never)).to_equal(NONE)
 val world = scene(true)
-run(world, 120)
+run(world, SETTLE)
 expect(asleep(world)).to_equal(ALL)
 world.config.sleep_enabled = false
 run(world, 1)
@@ -102,7 +102,7 @@ expect(asleep(world)).to_equal(NONE)
    - Expected: asleep(struck) equals `STACK_AWAKE`
 - Put the top crate somewhere else
    - Expected: asleep(placed) equals `STACK_AWAKE`
-- Let a ball fall on the single crate from 18.5 metres above it
+- Let a ball fall on the single crate from 38.5 metres above it
    - Expected: asleep(hit) equals `ALL`
    - Expected: asleep(hit) equals `[true, true, true, false]`
 
@@ -117,31 +117,31 @@ Reproduction: this block contains the complete executable scenario source.
 # @req REQ-PHYSICS3D-SLEEP-003
 step("Push the top crate of the stack")
 val pushed = scene(true)
-run(pushed, 120)
+run(pushed, SETTLE)
 pushed.apply_force(node(3), 200.0, 0.0, 0.0)
 run(pushed, 1)
 expect(asleep(pushed)).to_equal(STACK_AWAKE)
 expect(pushed.get_velocity(node(3)).x > 1.0).to_equal(true)
 step("Give the lowest crate a speed")
 val struck = scene(true)
-run(struck, 120)
+run(struck, SETTLE)
 struck.bodies.vel_x[1] = 2.0
 run(struck, 1)
 expect(asleep(struck)).to_equal(STACK_AWAKE)
 step("Put the top crate somewhere else")
 val placed = scene(true)
-run(placed, 120)
+run(placed, SETTLE)
 placed.set_body_position(node(3), 0.0, 8.0, 3.0)
 run(placed, 1)
 expect(asleep(placed)).to_equal(STACK_AWAKE)
-step("Let a ball fall on the single crate from 18.5 metres above it")
+step("Let a ball fall on the single crate from 38.5 metres above it")
 val hit = scene(true)
-val _ = hit.add_dynamic_body(node(5), 5.0, 20.0, 0.0, 1.0)
+val _ = hit.add_dynamic_body(node(5), 5.0, 40.0, 0.0, 1.0)
 val _ = hit.add_sphere_collider(node(5), 0.5)
-# oracle: it arrives after sqrt(2 * 18.5 / 9.81) = 1.94 s, step 233
-run(hit, 225)
+# oracle: it arrives after sqrt(2 * 38.5 / 9.81) = 2.80 s, step 336, a little later with damping
+run(hit, 330)
 expect(asleep(hit)).to_equal(ALL)
-run(hit, 15)
+run(hit, 20)
 expect(asleep(hit)).to_equal([true, true, true, false])
 ```
 
@@ -166,7 +166,7 @@ Reproduction: this block contains the complete executable scenario source.
 # @req REQ-PHYSICS3D-SLEEP-004
 step("Lower the floor by five metres")
 val world = scene(true)
-run(world, 120)
+run(world, SETTLE)
 world.set_body_position(node(0), 0.0, -5.5, 0.0)
 run(world, 30)
 # oracle: a quarter of a second of fall, 9.81 / 2 * 0.25^2 = 0.31 m
@@ -174,7 +174,7 @@ expect(math_abs(world.get_position(node(4)).y - 0.19) < 0.03).to_equal(true)
 expect(asleep(world)).to_equal(NONE)
 step("Turn gravity around")
 val up = scene(true)
-run(up, 120)
+run(up, SETTLE)
 up.config.gravity.y = 9.81
 run(up, 60)
 expect(up.get_position(node(4)).y > 1.0).to_equal(true)
@@ -202,7 +202,7 @@ step("Push a wall against the single crate with everything asleep")
 val world = scene(true)
 val _ = world.add_static_body(node(9), 7.0, 1.0, 0.0)
 val _ = world.add_box_collider(node(9), 0.5, 1.0, 1.0)
-run(world, 120)
+run(world, SETTLE)
 expect(asleep(world)).to_equal(ALL)
 for i in 0..120:
     world.set_body_position(node(9), 7.0 - 2.0 * (i + 1).to_f64() / 120.0, 1.0, 0.0)
@@ -232,9 +232,9 @@ step("Read the events before, while and after the scene sleeps")
 val world = scene(true)
 world.step(1.0 / 60.0)
 world.step(1.0 / 60.0)
-for i in 0..90:
-    # Frame 60 wakes the stack again.
-    if i == 60: world.apply_force(node(3), 1.0, 0.0, 0.0)
+for i in 0..150:
+    # Frame 120 wakes the stack again.
+    if i == 120: world.apply_force(node(3), 1.0, 0.0, 0.0)
     world.step(1.0 / 60.0)
     # oracle: floor-1, 1-2, 2-3 and floor-4
     expect(world.events().len() % 4).to_equal(0)
