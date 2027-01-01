@@ -982,6 +982,7 @@ fn native_project_extra_provider_resolves_symbol_and_suppresses_stub() {
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        global_data_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -7435,6 +7436,141 @@ fn test_duplicate_struct_sidecar_resolves_unique_compiler_context_handle() {
     assert_eq!(expr.ty, crate::hir::TypeId::I64);
 }
 
+/// Defined names of a linked binary or an archive, from its symbol table.
+#[cfg(target_os = "linux")]
+fn defined_names(path: &Path) -> std::collections::HashSet<String> {
+    NativeProjectBuilder::read_global_symbol_types(path)
+        .unwrap()
+        .into_iter()
+        .filter(|(kind, _)| !matches!(kind.as_str(), "U" | "w" | "v"))
+        .map(|(_, name)| name)
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn link_core_c_program(dir: &Path, name: &str, source: &str) -> PathBuf {
+    let src = dir.join(name);
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("main.spl"), source).unwrap();
+    let output = dir.join(format!("{name}.bin"));
+    let built = NativeProjectBuilder::new(dir.to_path_buf(), output.clone())
+        .config(NativeBuildConfig {
+            entry_closure: true,
+            runtime_bundle: "core-c-bootstrap".to_string(),
+            cache_dir: Some(dir.join("cache")),
+            ..NativeBuildConfig::default()
+        })
+        .source_dir(src.clone())
+        .entry_file(src.join("main.spl"))
+        .build()
+        .expect("core-c program should link");
+    assert_eq!(built.failed, 0, "{:?}", built.failures);
+    output
+}
+
+/// A binary with the SMF loader must hold every name of the host symbol table
+/// that its runtime archive defines; one without it must not grow.
+#[cfg(target_os = "linux")]
+#[test]
+fn smf_loader_link_gives_every_archived_table_name_an_address() {
+    let _guard = runtime_bundle_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let table = std::fs::read_to_string(repo_root.join("src/runtime/runtime_alloc_observer.c")).unwrap();
+    let listed: Vec<&str> = table
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("SPL_HOST_SYMBOL_ROW("))
+        .filter_map(|row| row.split_once(", ")?.1.split(')').next())
+        .collect();
+    assert!(listed.len() > 1000, "only {} table rows read", listed.len());
+
+    let temp = tempfile::tempdir().unwrap();
+    let archive = build_core_c_runtime_library(&temp.path().join("runtime")).expect("core-c runtime archive");
+    let archived = defined_names(&archive);
+    let loader = link_core_c_program(
+        temp.path(),
+        "loader",
+        r#"@unsafe(reason: "table lookup by name", capabilities: [ffi])
+extern fn spl_host_symbol_address_v1(name: text) -> i64
+
+fn main():
+    var address = 0
+    unsafe(capabilities: [ffi]):
+        address = spl_host_symbol_address_v1("rt_file_view_close_v1")
+    print(address != 0)
+"#,
+    );
+    let present = defined_names(&loader);
+    let lacking: Vec<&str> = listed
+        .iter()
+        .copied()
+        .filter(|name| archived.contains(*name) && !present.contains(*name))
+        .collect();
+    assert!(
+        lacking.is_empty(),
+        "{} archived table name(s) without an address: {lacking:?}",
+        lacking.len()
+    );
+    let run = std::process::Command::new(&loader).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "true", "{run:?}");
+
+    let plain = link_core_c_program(temp.path(), "plain", "fn main():\n    print(1)\n");
+    let plain = defined_names(&plain);
+    assert!(!plain.contains("spl_host_symbol_address_v1"));
+    assert!(!plain.contains("rt_file_view_close_v1"));
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[test]
+fn smf_host_table_detection_and_exact_roots_read_symbol_tables() {
+    let cc = find_c_compiler();
+    let temp = tempfile::tempdir().unwrap();
+    let object = |name: &str, source: &str| {
+        let c = temp.path().join(format!("{name}.c"));
+        let o = temp.path().join(format!("{name}.o"));
+        std::fs::write(&c, source).unwrap();
+        assert!(std::process::Command::new(&cc)
+            .arg("-c")
+            .arg(&c)
+            .arg("-o")
+            .arg(&o)
+            .status()
+            .unwrap()
+            .success());
+        o
+    };
+    let caller = object(
+        "caller",
+        "long spl_host_symbol_address_v1(long); long f(void) { return spl_host_symbol_address_v1(1); }",
+    );
+    let literal = object(
+        "literal",
+        "const char *f(void) { return \"spl_host_symbol_address_v1\"; }",
+    );
+    let owner = object("owner", "long spl_host_symbol_address_v1(long n) { return n; }");
+    let references = |objects: &[PathBuf]| NativeProjectBuilder::objects_reference_smf_host_table(objects).unwrap();
+    assert!(!references(&[literal.clone(), owner.clone()]));
+    assert!(references(&[literal, owner, caller]));
+
+    let table = object(
+        "table",
+        "extern const char rt_here __attribute__((weak)), rt_gone __attribute__((weak)); const char *t[] = {&rt_here, &rt_gone};",
+    );
+    let here = object("here", "void rt_here(void) {} void rt_unlisted(void) {}");
+    let archive = temp.path().join("libtable.a");
+    let ar = super::tools::find_archive_tool().unwrap();
+    assert!(std::process::Command::new(ar)
+        .arg("rcs")
+        .arg(&archive)
+        .args([&table, &here])
+        .status()
+        .unwrap()
+        .success());
+    assert_eq!(
+        NativeProjectBuilder::weakly_referenced_archive_definitions(&archive).unwrap(),
+        vec!["rt_here".to_string()]
+    );
+}
+
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[test]
 fn test_runtime_retention_symbols_leave_strong_references_to_section_gc() {
@@ -7531,6 +7667,7 @@ int main(void) { app_call(); return 0; }
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        global_data_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -7656,6 +7793,7 @@ void __module_init_security_registry(void) {
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        global_data_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -7973,6 +8111,7 @@ int main(int argc, char** argv) {
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        global_data_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -8121,6 +8260,7 @@ int main(void) {
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        global_data_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -8204,6 +8344,7 @@ int main(void) {
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        global_data_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -8281,6 +8422,7 @@ int main(void) { return (int)run_check(); }
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        global_data_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -9132,6 +9274,7 @@ fn test_freestanding_weak_boot_alias_uses_strong_simple_suffix_match() {
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        global_data_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -10064,6 +10207,7 @@ fn empty_import_map_result() -> imports::ImportMapResult {
         enum_runtime_names: std::collections::HashMap::new(),
         enum_runtime_collision: None,
         data_exports: std::collections::HashSet::new(),
+        global_data_symbols: std::collections::HashSet::new(),
         data_literals: std::collections::HashMap::new(),
         free_fn_symbols: std::collections::HashSet::new(),
         public_fn_symbols: std::collections::HashSet::new(),
@@ -10338,6 +10482,7 @@ fn test_linker_fails_closed_on_undefined_runtime_symbol() {
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        global_data_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -10433,6 +10578,7 @@ int main(void) {
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        global_data_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -12304,6 +12450,7 @@ fn two_star_imports_of_one_function_are_rejected_and_precedence_rules_hold() {
         duplicate_enum_names: std::sync::Arc::new(imports.duplicate_enum_names.clone()),
         enum_runtime_names: std::sync::Arc::new(imports.enum_runtime_names.clone()),
         data_exports: std::sync::Arc::new(imports.data_exports.clone()),
+        global_data_symbols: std::sync::Arc::new(imports.global_data_symbols.clone()),
         free_fn_symbols: std::sync::Arc::new(imports.free_fn_symbols.clone()),
         public_fn_symbols: std::sync::Arc::new(imports.public_fn_symbols.clone()),
         fn_arities: std::sync::Arc::new(imports.fn_arities.clone()),
@@ -12378,6 +12525,7 @@ fn two_star_imports_of_one_function_are_rejected_and_precedence_rules_hold() {
             &imports.re_exports,
             &imports.free_fn_symbols,
             &imports.public_fn_symbols,
+            &imports.global_data_symbols,
         );
         assert_eq!(use_map.get("owner_len").map(String::as_str), Some("nodes__owner_len"));
         assert!(!ambig.contains_key("owner_len"));
@@ -12399,6 +12547,7 @@ fn two_star_imports_of_one_function_are_rejected_and_precedence_rules_hold() {
             &imports.re_exports,
             &imports.free_fn_symbols,
             &imports.public_fn_symbols,
+            &imports.global_data_symbols,
         );
         assert_eq!(use_map.get("owner_len").map(String::as_str), Some("nodes__owner_len"));
         assert!(!ambig.contains_key("owner_len"));
@@ -12420,9 +12569,124 @@ fn two_star_imports_of_one_function_are_rejected_and_precedence_rules_hold() {
             &imports.re_exports,
             &imports.free_fn_symbols,
             &imports.public_fn_symbols,
+            &imports.global_data_symbols,
         );
         assert_eq!(use_map.get("owner_len").map(String::as_str), Some("nodes__owner_len"));
         assert!(!ambig.contains_key("owner_len"));
         compile_case(&format!("pub_wins_{idx}.spl"), body).expect("pub fn must beat non-pub fn");
     }
+}
+
+#[test]
+fn private_glob_import_single_provider_data_binds_use_map_without_functions() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let src_root = root.join("project/src");
+    let app_root = src_root.join("app");
+    std::fs::create_dir_all(&app_root).unwrap();
+
+    let owner_path = app_root.join("owner.spl");
+    let unrelated_path = app_root.join("unrelated.spl");
+    let facade_path = app_root.join("facade.spl");
+    let filler_path = app_root.join("filler.spl");
+    let facade_filler_path = app_root.join("facade_filler.spl");
+    let ambig_path = app_root.join("ambig.spl");
+
+    std::fs::write(
+        &owner_path,
+        "var _tab: Dict<text, i64> = {}\nstruct _Hidden:\n    x: i64\nfn _secret() -> i64:\n    1\npub fn owner_ok() -> i64:\n    _tab.len()\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &unrelated_path,
+        "var _tab: Dict<text, i64> = {}\npub fn other_ok() -> i64:\n    _tab.len()\n",
+    )
+    .unwrap();
+    std::fs::write(&facade_path, "export use app.owner.*\n").unwrap();
+    std::fs::write(
+        &filler_path,
+        "use app.owner.*\npub fn fill():\n    _tab = {}\n    _tab[\"a\"] = 1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &facade_filler_path,
+        "use app.facade.*\npub fn fill():\n    _tab = {}\n    _tab[\"a\"] = 1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &ambig_path,
+        "use app.owner.*\nuse app.unrelated.*\npub fn both() -> i64:\n    owner_ok() + other_ok()\n",
+    )
+    .unwrap();
+
+    let file_sources = [
+        &owner_path,
+        &unrelated_path,
+        &facade_path,
+        &filler_path,
+        &facade_filler_path,
+        &ambig_path,
+    ]
+    .into_iter()
+    .map(|path| (path.clone(), std::fs::read_to_string(path).unwrap()))
+    .collect::<Vec<_>>();
+    let result = super::imports::build_import_map(&file_sources, std::slice::from_ref(&src_root), &src_root);
+
+    // `_tab` is globally ambiguous because both `owner` and `unrelated` define it.
+    assert!(result.ambiguous.contains("_tab"));
+    assert!(!result.map.contains_key("_tab"));
+
+    let expected_owner_tab = format!("{}___tab", module_prefix_from_path(&owner_path, &src_root));
+    let hidden_type_sym = format!("{}___Hidden", module_prefix_from_path(&owner_path, &src_root));
+    assert!(result.global_data_symbols.contains(&expected_owner_tab));
+    assert!(
+        !result.global_data_symbols.contains(&hidden_type_sym),
+        "private struct type metadata must never enter global_data_symbols"
+    );
+
+    // Single-provider glob import binds `_tab` data export but never `_secret` fn or `_Hidden` struct.
+    let filler_ast = simple_parser::Parser::new(&std::fs::read_to_string(&filler_path).unwrap())
+        .parse()
+        .unwrap();
+    let (filler_use, _) = super::imports::build_use_map_with_glob_ambiguities(
+        &filler_ast,
+        &result.all_mangled,
+        &result.re_exports,
+        &result.free_fn_symbols,
+        &result.public_fn_symbols,
+        &result.global_data_symbols,
+    );
+    assert_eq!(filler_use.get("_tab"), Some(&expected_owner_tab));
+    assert!(!filler_use.contains_key("_secret"));
+    assert!(!filler_use.contains_key("_Hidden"));
+
+    // 1-hop `export use` facade forwards single-provider `_tab` data export too, never `_Hidden`.
+    let facade_ast = simple_parser::Parser::new(&std::fs::read_to_string(&facade_filler_path).unwrap())
+        .parse()
+        .unwrap();
+    let (facade_use, _) = super::imports::build_use_map_with_glob_ambiguities(
+        &facade_ast,
+        &result.all_mangled,
+        &result.re_exports,
+        &result.free_fn_symbols,
+        &result.public_fn_symbols,
+        &result.global_data_symbols,
+    );
+    assert_eq!(facade_use.get("_tab"), Some(&expected_owner_tab));
+    assert!(!facade_use.contains_key("_secret"));
+    assert!(!facade_use.contains_key("_Hidden"));
+
+    // Multi-provider glob import leaves `_tab` out of `use_map` (fail-closed).
+    let ambig_ast = simple_parser::Parser::new(&std::fs::read_to_string(&ambig_path).unwrap())
+        .parse()
+        .unwrap();
+    let (ambig_use, _) = super::imports::build_use_map_with_glob_ambiguities(
+        &ambig_ast,
+        &result.all_mangled,
+        &result.re_exports,
+        &result.free_fn_symbols,
+        &result.public_fn_symbols,
+        &result.global_data_symbols,
+    );
+    assert!(!ambig_use.contains_key("_tab"));
 }

@@ -571,7 +571,7 @@ impl MirLowering:
         None
 
     fn erased_result_container_of_v1(arg_type: HirType?, element_binder: bool) -> HirType?:
-        """The Dict or array an argument type binds: itself, or its element when the
+        """The Dict, array, tuple or `any` an argument type binds: itself, or its element when the
         declared parameter is `[T]`. None for any other shape."""
         if val arg_hir = arg_type:
             var candidate = arg_hir
@@ -580,7 +580,7 @@ impl MirLowering:
                     case HirTypeKind.Array(member, _) | HirTypeKind.Slice(member): candidate = member
                     case _: return None
             match candidate.kind:
-                case HirTypeKind.Dict(_, _) | HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Tuple(_): return Some(candidate)
+                case HirTypeKind.Dict(_, _) | HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Tuple(_) | HirTypeKind.Any: return Some(candidate)
                 case _: return None
         None
 
@@ -682,11 +682,13 @@ impl MirLowering:
         instance here would read that tag raw. A bare `T` result (or a
         container of one) is left to the tagged erased decode arms, as the
         record route above does. Nothing is specialized: one erased body."""
+        var named_result_sym: SymbolId? = None
         var array_result = false
         var tuple_result = false
         match return_hir.kind:
-            case HirTypeKind.Named(_, return_args):
+            case HirTypeKind.Named(ret_sym, return_args):
                 if return_args.len() == 0: return
+                named_result_sym = Some(ret_sym)
             # `fn stored<T>(r: Result<T, E>) -> Result<T, E>` / `-> T?`: the
             # same one-representation rule types the use site's payload.
             case HirTypeKind.Result(_, _) | HirTypeKind.Optional(_): ()
@@ -763,10 +765,34 @@ impl MirLowering:
                     continue
                 return
             if flat_opt_param_paths.has(bound_name) and (not tuple_result or nested_flat_opt_names.has(bound_name)):
-                if allow_partial:
-                    partial_array_tuple = true
-                    continue
-                return
+                var named_bare_flat_opt_ok = false
+                if val ret_sym = named_result_sym:
+                    val bound_probe: HirType = bindings[bound_name]
+                    var bound_is_scalar_opt = false
+                    match bound_probe.kind:
+                        case HirTypeKind.Optional(bo_inner):
+                            match bo_inner.kind:
+                                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
+                                    bound_is_scalar_opt = true
+                                case _: ()
+                        case _: ()
+                    if bound_is_scalar_opt:
+                        var ret_owner = self.struct_symbol_layout_v1(ret_sym)
+                        if ret_owner == "":
+                            if val rs_info = self.symbols.get_symbol_raw(ret_sym.id):
+                                ret_owner = rs_info.name
+                        if ret_owner != "" and not self.is_class_erased_container_owner_v1(ret_owner):
+                            var has_over_tp_field = false
+                            if val over_flags = self.struct_field_over_type_param.get(ret_owner):
+                                for ov_f in over_flags:
+                                    if ov_f: has_over_tp_field = true
+                            if not has_over_tp_field:
+                                named_bare_flat_opt_ok = true
+                if not named_bare_flat_opt_ok:
+                    if allow_partial:
+                        partial_array_tuple = true
+                        continue
+                    return
             val bound: HirType = bindings[bound_name]
             # A scalar bound here reaches the erased body's field as the
             # TAGGED word the `T` slot boxed it into (rt_value_int_wide /
@@ -780,7 +806,7 @@ impl MirLowering:
                 return
             if array_result:
                 match bound.kind:
-                    case HirTypeKind.Tuple(_): ()
+                    case HirTypeKind.Tuple(_) | HirTypeKind.Any: ()
                     case _:
                         if array_tuple_result:
                             partial_array_tuple = true
@@ -1159,9 +1185,12 @@ impl MirLowering:
             MirConstValue.Str("rt_enum_new"),
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType(kind: MirTypeKind.I32), MirType(kind: MirTypeKind.I32), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
         ), call_origin: MirCallOrigin.Runtime)
+        val ctor_raw_f64_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_enum_new_raw_f64"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType(kind: MirTypeKind.I32), MirType(kind: MirTypeKind.I32), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
         var b = self.builder
-        val slot = b.emit_alloc(MirType.i64())
-        b.emit_store(mir_operand_copy(slot), mir_operand_copy(arg_local))
+        val merged = b.new_temp(MirType.i64())
         val disc_word = b.emit_call(disc_fn, [mir_operand_copy(arg_local)], MirType.i64())
         if disc_word == None:
             self.builder = b
@@ -1191,17 +1220,23 @@ impl MirLowering:
                     d.emit_const(dsc, MirConstValue.Int(arm_discs[ai]), MirType(kind: MirTypeKind.I32))
                     val rebuilt = d.emit_call(ctor_fn, [mir_operand_copy(eid), mir_operand_copy(dsc), mir_operand_copy(boxed)], MirType.i64())
                     if val rl = rebuilt:
-                        d.emit_store(mir_operand_copy(slot), mir_operand_copy(rl))
+                        d.emit_copy(merged, rl)
+                    else:
+                        d.emit_copy(merged, arg_local)
                     self.builder = d
+                else:
+                    var fb = self.builder
+                    fb.emit_copy(merged, arg_local)
+                    self.builder = fb
                 var tb = self.builder
                 tb.terminate_goto(merge_block)
                 tb.switch_to_block(next_block)
                 self.builder = tb
             ai = ai + 1
         var mb = self.builder
+        mb.emit_copy(merged, arg_local)
         mb.terminate_goto(merge_block)
         mb.switch_to_block(merge_block)
-        val merged = mb.emit_load(mir_operand_copy(slot), MirType.i64())
         self.builder = mb
         merged
 
@@ -1311,8 +1346,7 @@ impl MirLowering:
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
         ), call_origin: MirCallOrigin.Runtime)
         var b = self.builder
-        val slot = b.emit_alloc(MirType.i64())
-        b.emit_store(mir_operand_copy(slot), mir_operand_copy(arg_local))
+        val merged = b.new_temp(MirType.i64())
         val disc_word = b.emit_call(disc_fn, [mir_operand_copy(arg_local)], MirType.i64())
         if disc_word == None:
             self.builder = b
@@ -1345,17 +1379,23 @@ impl MirLowering:
                     ), call_origin: MirCallOrigin.Runtime)
                     val rebuilt = d.emit_call(ctor_fn, [mir_operand_copy(eid), mir_operand_copy(dsc), mir_operand_copy(boxed)], MirType.i64())
                     if val rl = rebuilt:
-                        d.emit_store(mir_operand_copy(slot), mir_operand_copy(rl))
+                        d.emit_copy(merged, rl)
+                    else:
+                        d.emit_copy(merged, arg_local)
                     self.builder = d
+                else:
+                    var fb = self.builder
+                    fb.emit_copy(merged, arg_local)
+                    self.builder = fb
                 var tb = self.builder
                 tb.terminate_goto(merge_block)
                 tb.switch_to_block(next_block)
                 self.builder = tb
             vi = vi + 1
         var mb = self.builder
+        mb.emit_copy(merged, arg_local)
         mb.terminate_goto(merge_block)
         mb.switch_to_block(merge_block)
-        val merged = mb.emit_load(mir_operand_copy(slot), MirType.i64())
         self.builder = mb
         merged
 
@@ -1787,6 +1827,32 @@ impl MirLowering:
                                         return result
                                 else:
                                     bound[fn_slot_param] = cb_candidate
+                elif source_locals.contains(index):
+                    # Generic struct/class parameter carrying `T` (e.g.
+                    # `fn read_holder<T>(h: Holder<T>) -> T?: h.top`):
+                    # non-class-erased generic structs store `top: T?` with
+                    # tagged RuntimeValue payloads, so returning `h.top` into
+                    # a concrete `f64?`/`i64?`/`bool?` caller needs the same
+                    # Option payload decode as a direct `T` parameter.
+                    # Bug: native_generic_optional_field_from_param_word_2026-12-31
+                    match declared_param.kind:
+                        case HirTypeKind.Named(param_sym, param_args):
+                            if param_args.len() > 0 and not bound.has(payload_param):
+                                var param_owner = self.struct_symbol_layout_v1(param_sym)
+                                if param_owner == "":
+                                    if val ps_info = self.symbols.get_symbol_raw(param_sym.id):
+                                        param_owner = ps_info.name
+                                if param_owner == "" or not self.is_class_erased_container_owner_v1(param_owner):
+                                    val named_arg_local = LocalId(id: source_locals[index])
+                                    val named_actual = self.construct_field_source_hir_type(call_arg.value, named_arg_local, call_arg.value.span)
+                                    val named_binds: Dict<text, HirType> = self.bind_struct_type_params(declared_param, named_actual, wanted, {})
+                                    if named_binds.has(payload_param):
+                                        val named_cand: HirType = named_binds[payload_param]
+                                        if not self.hir_type_mentions_type_param(named_cand, self.symbols):
+                                            match named_cand.kind:
+                                                case HirTypeKind.Error | HirTypeKind.Infer(_, _): ()
+                                                case _: bound[payload_param] = named_cand
+                        case _: ()
             index = index + 1
         # `T` unbound but the payload can come from a `Dict<K, T>` argument
         # (an unannotated or inline dict carries no element type in MIR):
@@ -2091,6 +2157,10 @@ impl MirLowering:
             MirConstValue.Str("rt_enum_new"),
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType(kind: MirTypeKind.I32), MirType(kind: MirTypeKind.I32), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
         ), call_origin: MirCallOrigin.Runtime)
+        val ctor_raw_f64_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_enum_new_raw_f64"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType(kind: MirTypeKind.I32), MirType(kind: MirTypeKind.I32), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
         var b = self.builder
         # The Option/Result value is one handle word (as rt_enum_new returns
         # it); the merge slot holds that word, not the aggregate MIR shape.
@@ -2156,7 +2226,7 @@ impl MirLowering:
                 d.emit_const(enum_id_i32, MirConstValue.Int(enum_id), MirType(kind: MirTypeKind.I32))
                 val disc_i32 = d.new_temp(MirType(kind: MirTypeKind.I32))
                 d.emit_const(disc_i32, MirConstValue.Int(arm_disc), MirType(kind: MirTypeKind.I32))
-                val rebuilt = d.emit_call(ctor_fn, [mir_operand_copy(enum_id_i32), mir_operand_copy(disc_i32), mir_operand_copy(decoded)], MirType.i64())
+                val rebuilt = d.emit_call(if arm_is_float: ctor_raw_f64_fn else: ctor_fn, [mir_operand_copy(enum_id_i32), mir_operand_copy(disc_i32), mir_operand_copy(decoded)], MirType.i64())
                 if val rebuilt_local = rebuilt:
                     d.emit_store(mir_operand_copy(slot), mir_operand_copy(rebuilt_local))
                 d.terminate_goto(merge_block)

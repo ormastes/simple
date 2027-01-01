@@ -1620,9 +1620,24 @@ impl MirLowering:
         match slot.kind:
             case HirTypeKind.Optional(_) | HirTypeKind.Any: local
             case HirTypeKind.Named(_, _): self.option_record_argument_payload_v1(value, local, slot)
+            case HirTypeKind.Str:
+                if val str_inner = self.option_inner_hir_type_for_local(value, local):
+                    if str_inner.kind == HirTypeKind.Str:
+                        var b_str_unwrap = self.builder
+                        val trap_op = MirOperand(kind: MirOperandKind.Const(
+                            MirConstValue.Str("rt_unwrap_or_trap"),
+                            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                        ), call_origin: MirCallOrigin.Runtime)
+                        val unwrapped = b_str_unwrap.emit_call(trap_op, [mir_operand_copy(local)], MirType.i64())
+                        self.builder = b_str_unwrap
+                        if val word = unwrapped:
+                            val text_local = self.option_text_value(word, self.bootstrap_text_type())
+                            self.remember_local_hir_type(text_local.id, slot, 0, 0)
+                            return text_local
+                self.option_non_scalar_payload_argument_v1(value, local, slot, false)
             case _:
                 if not hir_type_is_plain_scalar(slot):
-                    return self.option_non_scalar_payload_argument_v1(value, local, slot)
+                    return self.option_non_scalar_payload_argument_v1(value, local, slot, false)
                 # `d.get(k)` of a dict without a declared type is the decoded word,
                 # marked as a runtime value: a container took it as tagged already.
                 if self.presence_scalar_word_bit(local) >= 0 and self.find_local_hir_type(local.id).is_none():
@@ -1792,6 +1807,9 @@ impl MirLowering:
                 supported = true
             case HirTypeKind.Unit:
                 supported = true
+            case HirTypeKind.Any:
+                # The payload is the tagged word itself.
+                supported = not is_nil_projection
             case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
                 # The payload is already a runtime array handle. Keep its
                 # word intact; element decoding happens on indexing. An
@@ -2011,6 +2029,8 @@ impl MirLowering:
                 b_err.terminate_goto(merge_block)
             else:
                 match carrier_payload_type.kind:
+                    case HirTypeKind.Any:
+                        fallback = self.box_runtime_value(self.box_value_for_any_v1(fallback, fallback_expr))
                     case HirTypeKind.Int(_, _) | HirTypeKind.Char:
                         # Same declared width on both merge edges as the Ok cast.
                         # Signed i64 keeps its historic plain copy (incl. the
@@ -2067,6 +2087,8 @@ impl MirLowering:
                     if is_text:
                         self.mark_decoded_text_option_local(result_local.id)
                 case _: ()
+        if carrier_payload_type.kind == HirTypeKind.Any and not is_nil_projection:
+            self.mark_any_word_v1(result_local)
         if result_is_optional:
             self.option_value_locals[result_local.id] = true
             self.mark_runtime_value_local(result_local.id)

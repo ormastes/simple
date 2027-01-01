@@ -1,0 +1,86 @@
+# @cover src/compiler/20.hir/hir_lowering/module_surface_declarations.spl
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_callable_types.spl
+# @cover src/compiler/20.hir/hir_lowering/_Items/trait_impl_lowering.spl
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_resolution_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Native: function value forms (reproducer)
+
+Reproducer for `native_function_value_forms_refused_2026-12-31`:
+verifies all 6 previously refused function-value forms compile, link, and
+execute with exact results natively on LLVM (single-module and multi-module):
+1. `val f = k` where `k` is imported and declared without `->` (value & void)
+2. `val f = if c: twice else: k` (untyped `if` joining two function values)
+3. `var hook = k` at module level (untyped), then `hook(3.5)`
+4. `fn run(f = k)` (untyped parameter default function value), then `f(3.5)`
+5. `val f = Calc.twice` (static method as a function value)
+6. `extern fn rt_math_sqrt(x: f64) -> f64; val f = rt_math_sqrt` (same & imported)
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val SINGLE_MOD_REPRO =
+    "extern fn rt_math_sqrt(x: f64) -> f64\n\n" +
+    "fn twice(n: f64) -> f64:\n" +
+    "    n * 2.0\n\n" +
+    "fn triple(n: f64) -> f64:\n" +
+    "    n * 3.0\n\n" +
+    "class Calc:\n" +
+    "    static fn twice(n: f64) -> f64:\n" +
+    "        n * 2.0\n\n" +
+    "var hook = triple\n\n" +
+    "fn pick(c: bool) -> f64:\n" +
+    "    val f = if c: twice else: triple\n" +
+    "    f(3.5)\n\n" +
+    "fn run(f = triple) -> f64:\n" +
+    "    f(3.5)\n\n" +
+    "fn main() -> i64:\n" +
+    "    val r_if_t = pick(true)\n" +
+    "    val r_if_f = pick(false)\n" +
+    "    val r_hook = hook(3.5)\n" +
+    "    val r_def = run()\n" +
+    "    val f_stat = Calc.twice\n" +
+    "    val r_stat = f_stat(1.5)\n" +
+    "    val f_ext = rt_math_sqrt\n" +
+    "    val r_ext = f_ext(9.0)\n" +
+    "    print \"\{r_if_t\} \{r_if_f\} \{r_hook\} \{r_def\} \{r_stat\} \{r_ext\}\"\n" +
+    "    0\n"
+
+val MOD_M1_REPRO =
+    "pub extern fn rt_math_sqrt(x: f64) -> f64\n\n" +
+    "pub fn k_val(n: f64):\n" +
+    "    n * 3.0\n\n" +
+    "pub fn k_void(n: f64):\n" +
+    "    print \"void \{n\}\"\n\n" +
+    "pub class Calc:\n" +
+    "    static fn twice(n: f64) -> f64:\n" +
+    "        n * 2.0\n"
+
+val MOD_MAIN_REPRO =
+    "use fnval_m1.\{k_val, k_void, Calc, rt_math_sqrt\}\n\n" +
+    "fn main() -> i64:\n" +
+    "    val fv = k_val\n" +
+    "    val f0 = k_void\n" +
+    "    val fs = Calc.twice\n" +
+    "    val fe = rt_math_sqrt\n" +
+    "    f0(2.5)\n" +
+    "    print \"\{fv(3.5)\} \{fs(1.5)\} \{fe(16.0)\}\"\n" +
+    "    0\n"
+
+describe "Native function value forms (repro)":
+    if host_os() != "linux":
+        skip("runs all 6 function-value forms natively", "the link line uses Linux linker flags")
+    else:
+        it "runs if-joined, module var, default param, static method, and extern fn values natively":
+            step("Compile and run single-module reproducer for forms 2-6 natively")
+            expect(native_program_output(SINGLE_MOD_REPRO, "fnval_forms_single_repro")).to_equal("7.0 10.5 10.5 10.5 3.0 3.0\n")
+
+        it "runs imported untyped-return (value & void), static method, and extern fn values natively":
+            step("Compile and run multi-module reproducer for forms 1, 5, and 6 natively")
+            expect(native_modules_output(["fnval_m1", "fnval_main"], [MOD_M1_REPRO, MOD_MAIN_REPRO], "fnval_forms_multi_repro")).to_equal("void 2.5\n10.5 3.0 4.0\n")

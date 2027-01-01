@@ -1,0 +1,192 @@
+"""Compiler-staged RT/HAL host: plan provenance and the sealed operation map.
+
+A staged install must refuse a forged identity, another rank, a same-rank
+replacement and an adapter the scalar protocol cannot select before the arena or
+any tool is touched. The arena part uses an in-process fake host port, so every
+refusal is checked against an exact spawn count.
+"""
+# @cover src/lib/nogc_sync_mut/rt_hal/process_task_arena.spl 60%
+# @cover src/app/io/env_access_host.spl 20%
+
+use std.spec
+use std.common.env_access.model.*
+use std.common.env_access.plan_sdn.*
+use std.common.rt_hal.model.{RtHalOperationKind, rt_hal_default_comparison}
+use std.nogc_sync_mut.io_runtime.{getpid, file_write, file_delete}
+use std.nogc_sync_mut.rt_hal.boundary.{rt_hal_boundary_operation_digest, rt_hal_boundary_install_exact, rt_hal_boundary_seal_exact}
+use std.nogc_sync_mut.rt_hal.exact_boundary.{RtHalDigest256, RtHalExactRequest, RtHalCanonicalReceipt, RtHalExactJoin}
+use std.nogc_sync_mut.rt_hal.parallel_executor.{RtHalProviderRegistry}
+use std.nogc_sync_mut.rt_hal.process_task_arena.*
+use app.io.env_access_host.{rt_hal_compiler_stage_isolated_exact_host_from_plan_path}
+
+val MAPPED = "test/staged.spl::query"
+val UNMAPPED = "test/staged.spl::other"
+
+fn install(adapter: i64, rank: i64) -> EnvAccessPlanInstallV1:
+    EnvAccessPlanInstallV1(
+        plan: EnvAccessPlan(
+            plan_id: "staged", canonical_repo_root: "/workspace/rt-hal",
+            instructions: [], max_total_bytes: 512, max_processes: 1,
+            allowed_tools: [EnvToolIdentity(tool_id: "c-provider",
+                canonical_path: "/nonexistent/rt-hal-c-provider",
+                identity_hash: "sha256:" + "a".repeat(64))],
+            allowed_hardware_probes: []),
+        compare_c: true, compare_rust: false, c_tool_id: "c-provider", rust_tool_id: "",
+        worker_count: 2, queue_capacity: 2, timeout_ticks: 100, max_output_bytes: 512,
+        required_assurance_rank: rank,
+        rt_hal_operations: [EnvRtHalOperationPlan(operation_id: MAPPED,
+            c_adapter_id: adapter, rust_adapter_id: 0, effect_capable: false,
+            c_effect_adapter_id: 0, rust_effect_adapter_id: 0)])
+
+fn identity(value: EnvAccessPlanInstallV1) -> text:
+    env_access_plan_canonical_identity_v1(value).unwrap()
+
+# Put `value` in the plan file and start a program compiled for `rank`/`bound`.
+fn staged(value: EnvAccessPlanInstallV1, rank: i64, bound: text) -> text:
+    val path = "/tmp/simple_rt_hal_staged_host_" + getpid().to_text() + ".sdn"
+    if not file_write(path, env_access_plan_encode_sdn_v1(value).unwrap()): return "write failed"
+    val problem = rt_hal_compiler_stage_isolated_exact_host_from_plan_path(path, rank, bound)
+    if not file_delete(path): return "delete failed"
+    problem
+
+var spawned = 0
+var last_receipt: RtHalCanonicalReceipt? = None
+
+fn fake_owner() -> i64: 41
+fn fake_bind(handle: i64, provider: text, kind: text, tool: text, path: text, hash: text, schema: text) -> bool: true
+fn fake_done(handle: i64) -> bool: true
+fn fake_cancel(handle: i64, deadline: i64) -> bool: true
+fn fake_shutdown() -> bool: true
+fn fake_spawn(handle: i64, request: RtHalExactRequest, receipt: RtHalCanonicalReceipt) -> i64:
+    spawned = spawned + 1
+    last_receipt = Some(receipt)
+    100 + spawned
+fn fake_join(handle: i64, deadline: i64) -> RtHalExactJoin:
+    val receipt = last_receipt.unwrap()
+    RtHalExactJoin(completed: true, outcome_digest: receipt.outcome_digest,
+        error_digest: receipt.error_digest, trace_digest: receipt.trace_digest)
+
+fn fake_port() -> RtHalIsolatedHostPort:
+    RtHalIsolatedHostPort(
+        capabilities: RtHalIsolatedHostCapabilities(
+            available: true, canonical_executable_identity: true, static_executable_closure: true,
+            fixed_scalar_argv: true, private_ipc: true, no_symlink_path_transport: true,
+            process_tree_containment: true, bounded_timed_join: true,
+            cancellation_and_reap: true, portable_host_contract: true),
+        current_owner_fn: fake_owner, bind_adapter_fn: fake_bind,
+        cancel_and_reap_fn: fake_cancel, close_fn: fake_done,
+        spawn_compare_exact_fn: fake_spawn, spawn_replay_exact_fn: fake_spawn,
+        join_exact_until_fn: fake_join, shutdown_fn: fake_shutdown)
+
+fn tool() -> EnvToolIdentity: install(1, 2).plan.allowed_tools[0]
+
+fn digest(word: i64) -> RtHalDigest256: RtHalDigest256(word0: word, word1: 0, word2: 0, word3: 0)
+
+fn request(operation_id: text, kind: RtHalOperationKind) -> RtHalExactRequest:
+    RtHalExactRequest(case_id: 1, operation: kind,
+        operation_digest: rt_hal_boundary_operation_digest(operation_id), input_digest: digest(0))
+
+fn receipt() -> RtHalCanonicalReceipt:
+    RtHalCanonicalReceipt(case_id: 1, outcome_digest: digest(7), error_digest: digest(0),
+        trace_digest: digest(0), observed_once: true)
+
+# "" or the arena's error for one request.
+fn compare(operation_id: text, kind: RtHalOperationKind) -> text:
+    rt_hal_process_compare_observed_exact(
+        rt_hal_default_comparison(true, false, 2, 4, 64, 1048576, true),
+        [request(operation_id, kind)], [receipt()]).error
+
+# Host and C adapter installed, map open with MAPPED as a query-only operation.
+fn open_map():
+    spawned = 0
+    expect(rt_hal_process_host_install(fake_port(), 2)).to_equal("")
+    expect(rt_hal_process_adapter_register(rt_hal_c_process_adapter(101, tool()))).to_equal("")
+    expect(rt_hal_process_operation_map_open()).to_equal("")
+    expect(rt_hal_process_operation_register(MAPPED, false)).to_equal("")
+
+describe "compiler-staged RT/HAL host":
+    it "refuses a plan other than the one the compilation bound, before any install":
+        val bound = identity(install(1, 2))
+        # same rank, tools and budgets; only the operation row differs
+        expect(staged(install(2, 2), 2, bound)).to_equal("RTHAL-E-PLAN-PROVENANCE")
+        expect(rt_hal_process_host_installed()).to_equal(false)
+        expect(staged(install(1, 2), 2, "b".repeat(64))).to_equal("RTHAL-E-PLAN-PROVENANCE")
+        expect(rt_hal_process_host_installed()).to_equal(false)
+        expect(staged(install(1, 2), 2, "")).to_equal("RTHAL-E-PLAN-PROVENANCE")
+        expect(rt_hal_process_host_installed()).to_equal(false)
+        # a consistent plan of a weaker rank than the program declares
+        expect(staged(install(1, 2), 3, bound)).to_equal("RTHAL-E-ASSURANCE-PROVENANCE")
+        expect(rt_hal_process_host_installed()).to_equal(false)
+        expect(staged(install(1, 2), 5, bound)).to_equal("RTHAL-E-ASSURANCE")
+        expect(rt_hal_process_host_installed()).to_equal(false)
+
+    it "refuses an adapter the scalar protocol cannot select, even with a true identity":
+        expect(staged(install(2, 2), 2, identity(install(2, 2)))).to_equal("RTHAL-E-PROVIDER-ADAPTER")
+        expect(staged(install(3, 2), 2, identity(install(3, 2)))).to_equal("RTHAL-E-PROVIDER-ADAPTER")
+        expect(rt_hal_process_host_installed()).to_equal(false)
+
+    it "lets the bound plan through provenance as far as the arena":
+        # Occupy the arena, so an accepted plan stops there and pins no tool.
+        # The seed has no executable pinning; a real install needs a native run.
+        expect(rt_hal_process_host_install(fake_port(), 2)).to_equal("")
+        expect(staged(install(1, 2), 2, identity(install(1, 2)))).to_equal("RTHAL-E-ARENA-BUSY")
+        expect(staged(install(1, 2), 2, identity(install(2, 2)))).to_equal("RTHAL-E-PLAN-PROVENANCE")
+        expect(rt_hal_process_arena_shutdown()).to_equal("")
+        expect(rt_hal_process_host_installed()).to_equal(false)
+
+describe "sealed operation map in the arena":
+    it "runs nothing until the map is sealed":
+        open_map()
+        expect(rt_hal_process_controller_claim()).to_equal("RTHAL-E-OPERATION-MAP-UNSEALED")
+        expect(rt_hal_process_install_boundary_exact(true, false, 2, 4, 64, 1048576)).to_equal("RTHAL-E-OPERATION-MAP-UNSEALED")
+        expect(compare(MAPPED, RtHalOperationKind.Query)).to_equal("RTHAL-E-OPERATION-MAP-UNSEALED")
+        expect(spawned).to_equal(0)
+        expect(rt_hal_process_arena_shutdown()).to_equal("")
+
+    it "takes one seal and no change after it":
+        open_map()
+        expect(rt_hal_process_operation_register(MAPPED, true)).to_equal("RTHAL-E-OPERATION-DUPLICATE")
+        expect(rt_hal_process_operation_map_seal()).to_equal("")
+        expect(rt_hal_process_operation_map_seal()).to_equal("RTHAL-E-OPERATION-MAP-SEALED")
+        expect(rt_hal_process_operation_map_open()).to_equal("RTHAL-E-OPERATION-MAP-SEALED")
+        expect(rt_hal_process_operation_register(UNMAPPED, false)).to_equal("RTHAL-E-OPERATION-MAP-SEALED")
+        expect(rt_hal_process_adapter_register(rt_hal_rust_process_adapter(102, tool()))).to_equal("RTHAL-E-OPERATION-MAP-SEALED")
+        expect(rt_hal_process_arena_shutdown()).to_equal("")
+
+    it "runs a mapped operation and refuses an unmapped one or an unmapped effect":
+        open_map()
+        expect(rt_hal_process_operation_map_seal()).to_equal("")
+        expect(compare(UNMAPPED, RtHalOperationKind.Query)).to_equal("RTHAL-E-OPERATION-UNMAPPED")
+        expect(compare(MAPPED, RtHalOperationKind.Effectful)).to_equal("RTHAL-E-OPERATION-UNMAPPED")
+        expect(spawned).to_equal(0)
+        expect(compare(MAPPED, RtHalOperationKind.Query)).to_equal("")
+        expect(spawned).to_equal(1)
+        expect(rt_hal_process_arena_shutdown()).to_equal("")
+
+    it "spawns no provider for an unmapped operation through the port the drain uses":
+        # The boundary itself needs the native task-ID runtime, which the seed lacks.
+        open_map()
+        expect(rt_hal_process_operation_map_seal()).to_equal("")
+        expect(rt_hal_process_controller_claim()).to_equal("")
+        val port = rt_hal_process_exact_arena()
+        expect((port.spawn_compare_fn)(101, request(UNMAPPED, RtHalOperationKind.Query), receipt())).to_equal(-1)
+        expect((port.spawn_replay_fn)(101, request(MAPPED, RtHalOperationKind.Effectful), receipt())).to_equal(-1)
+        expect(spawned).to_equal(0)
+        expect((port.spawn_compare_fn)(101, request(MAPPED, RtHalOperationKind.Query), receipt()) > 0).to_equal(true)
+        expect(spawned).to_equal(1)
+        expect(rt_hal_process_arena_shutdown()).to_equal("")
+
+    it "refuses to replace a sealed comparator until its arena shuts down":
+        # The first install needs the native task-ID runtime, so seal directly.
+        open_map()
+        expect(rt_hal_process_operation_map_seal()).to_equal("")
+        expect(rt_hal_boundary_seal_exact()).to_equal("")
+        expect(rt_hal_boundary_install_exact(RtHalProviderRegistry(providers: []), rt_hal_process_exact_arena())).to_equal("RTHAL-E-OPERATION-MAP-SEALED")
+        expect(rt_hal_process_install_boundary_exact(true, false, 2, 4, 64, 1048576)).to_equal("RTHAL-E-OPERATION-MAP-SEALED")
+        expect(rt_hal_boundary_seal_exact()).to_equal("RTHAL-E-OPERATION-MAP-SEALED")
+        expect(rt_hal_process_arena_shutdown()).to_equal("")
+        # released: a new arena can be staged and sealed
+        open_map()
+        expect(rt_hal_process_operation_map_seal()).to_equal("")
+        expect(rt_hal_boundary_seal_exact()).to_equal("")
+        expect(rt_hal_process_arena_shutdown()).to_equal("")

@@ -3,7 +3,7 @@
 - **Id:** struct_param_copied_when_callee_is_imported_2026-12-31
 - **Severity:** P1: the time of a call grows with the data of the argument instead of staying constant
 - **Status:** open
-- **Other refusals of the same proof, slow in one file too:** `struct_param_still_copied_in_common_readers_2026-12-31`
+- **Related closed single-file record:** `struct_param_still_copied_in_common_readers_2026-12-31` (`closed` via `#22760` / `9dacb41cfa9`)
 
 A by-value struct parameter needs no copy when nothing writes to what the caller can reach while the function runs. The
 compiler proves that inside one module only. If the function calls anything from another file, the proof gives up and
@@ -11,9 +11,11 @@ every call copies all lists and dictionaries of the argument. Values are right; 
 
 ## Measured: the same program as one file and as two
 
-Release 7a5f7e5a99e, native, Windows, 2026-12-31. The release compiler source was run by a seed; this is not a self-hosted
+Release 7a5f7e5a99e (pre-`#22760`, before exit-free of cloned container struct entries), native, Windows, 2026-12-31. The release compiler source was run by a seed; this is not a self-hosted
 build. Busy PC: median of six rounds that ran the two programs in alternating order. 100 calls, time in milliseconds, by
-the number of entries in the struct. Both programs print the same totals.
+the number of entries in the struct. Both programs print the same totals. (Re-measuring on a post-`#22760` self-hosted
+release build remains open; note `weight(a)` and `negated(a)` below are separate variants of `reader`, whereas
+`## Reproduce` shows the short `bump(i)` variant.)
 
 | What the reader does | one file: 500 / 1000 / 2000 | two files: 500 / 1000 / 2000 |
 |---|---|---|
@@ -23,11 +25,15 @@ the number of entries in the struct. Both programs print the same totals.
 | **`val r = negated(a)`, then pushes a new struct built from `r`** | 0.12 / 0.17 / 0.18 | **17 / 59 / 70** |
 | the short program below | 0.04 / 0.03 / 0.04 | **13 / 31 / 64** |
 
-Only the call into another file is this bug. Forms that are slow in one file too (a pushed call result, a pushed `if`,
-returning `Ok`/`Err`) have their own record, named above. For them the one-file and two-file times overlap.
+Only the call into another file is this bug. In one file, `stack.push(negated(a))` was repaired by `#22760`
+(`rsf_fn_returns_isolated_struct_v1`), closing `struct_param_still_copied_in_common_readers_2026-12-31` (`9dacb41cfa9`).
+Two single-file forms remain refused on `release/1.0.0` (verified by source inspection, separate from the import
+refusal): `stack.push(if ...)` (`struct_param_read_only_v1.spl:750,844`) and explicit `Ok(...)`/`Err(...)`/`Some(...)`
+wrapper calls (`struct_param_read_only_v1.spl:1634,1671-1673,2002-2003`; note `?` itself is accepted at `2063-2065`
+and works on `Option` or `Unit`-returning functions without `Ok(...)`).
 
-**The evaluator of `ormastes/simple-engineering` contains the import and those forms. Repairing the import alone will not
-make it fast.**
+**The evaluator of `ormastes/simple-engineering` contains both the cross-file import and those remaining forms.
+Repairing the import alone will not make it fast.**
 
 ## Measured: a real program
 
@@ -51,15 +57,17 @@ With `mut scope` on the evaluator, the same job: 75.9 / 158.3 / 319.4 / 646.1 ms
 
 ## Cause, read in the source
 
-`rsf_callee_is_harmless_v1` (`src/compiler/50.mir/_MirLowering/struct_param_read_only_v1.spl`) audits every function that
-the body calls. For an imported one `rsf_module_function_v1` finds no body and the answer is no. That refusal is right as
-long as nothing else is known: the imported body can change without this module being compiled again.
+`rsf_harmless_callees_for_fn_v1` (`src/compiler/50.mir/_MirLowering/struct_param_read_only_v1.spl:1574-1837`) audits
+every function and method that the body calls. For an imported one `rsf_module_function_v1` (`1383-1396,1671-1673`) and
+`rsf_module_method_v1` (`1398-1410,1751-1753`) find no body in `self.lower_emit_fn_values` and refuse (`state = 0`).
+That refusal is right as long as nothing else is known: the imported body can change without this module being compiled again.
 
-What changed in that proof on 2026-12-31 does not touch this case:
+What changed in that proof on 2026-12-31 does not touch imported callees:
 
 - the proof moved to its own file (29d0baeb595);
 - a program with advice always keeps the copy (cd88e90b0db);
-- a pop from the function's own list is accepted (8de88261a3c).
+- a pop from the function's own list is accepted (8de88261a3c);
+- `#22760` (9aa0787a1a0 / 65589d9792d) renamed the helper to `rsf_harmless_callees_for_fn_v1`, added `rsf_fn_returns_isolated_struct_v1` for single-file pushed call results, and freed cloned container struct entries on exit (removing the O(N) leak while keeping the O(N) per-call copy for imported callees).
 
 ## Open, not explained: building that program takes 2.4 times as long
 

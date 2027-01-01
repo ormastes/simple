@@ -1,0 +1,80 @@
+# A QUIC client and server in one process that lose about a third of the packets,
+# with the real clock. The choice has a fixed seed and no period: with every third
+# packet lost, two repeats and their ACK stay in step and each ACK is lost.
+# Run by quic_loss_recovery_spec.spl as compiled code.
+
+use std.io.quic.quic_cert_verify.{QuicUnixTime, quic_build_ed25519_cert_fixture}
+use std.nogc_sync_mut.time_prim.{thread_sleep, time_now_monotonic_ms}
+use nogc_async_mut.quic.quic_connection.{
+    QuicConnection, quic_accept, quic_check_timeout, quic_config_client_tls, quic_config_server_tls, quic_connect,
+    quic_feed_udp_bytes, quic_get_outgoing_bytes, quic_stream_send_bytes, quic_take_stream_events, quic_timeout_millis
+}
+
+fn filled(value: i64) -> [u8]:
+    var out: [u8] = []
+    for _ in 0..32: out.push(value as u8)
+    out
+
+fn counted(size: i64) -> [u8]:
+    var out: [u8] = []
+    for i in 0..size: out.push((i % 251) as u8)
+    out
+
+var carried: i64 = 0
+var lost: i64 = 0
+var chance: i64 = 1
+
+# Bring what one end has to send to the other end.
+fn carry(from_end: QuicConnection, to_end: QuicConnection) -> QuicConnection:
+    var to = to_end
+    for packet in quic_get_outgoing_bytes(from_end).packets:
+        carried = carried + 1
+        chance = (chance * 1103515245 + 12345) % 2147483648
+        if (chance / 65536) % 3 == 0:
+            lost = lost + 1
+        else:
+            to = quic_feed_udp_bytes(to, packet)
+    to
+
+fn main():
+    val now = QuicUnixTime(seconds: 1735689600)
+    val chain = quic_build_ed25519_cert_fixture(filled(17), filled(34), "localhost",
+        QuicUnixTime(seconds: 1704067200), QuicUnixTime(seconds: 1893456000))
+    var server = quic_accept("0102030405060708", quic_config_server_tls("h3", [chain[0]], filled(34), now))
+    var client = quic_connect("localhost", "0102030405060708", quic_config_client_tls("localhost", "h3", [chain[1]], now))
+    val question = counted(3000)
+    # More than the first window of a stream: a lost higher limit has to come again.
+    val answer = counted(100000)
+    var asked = false
+    var at_server: [u8] = []
+    var at_client: [u8] = []
+    var server_end = false
+    var client_end = false
+    var quiet = 0
+    val start = time_now_monotonic_ms()
+    while time_now_monotonic_ms() - start < 40000 and quiet < 3:
+        val before = carried
+        server = carry(client, server)
+        client = carry(server, client)
+        if client.established and not asked:
+            asked = quic_stream_send_bytes(client, 0, question, true) == 3000
+        for event in quic_take_stream_events(server).1:
+            for b in event.data: at_server.push(b)
+            if event.fin:
+                server_end = true
+                quic_stream_send_bytes(server, 0, answer, true)
+        for event in quic_take_stream_events(client).1:
+            for b in event.data: at_client.push(b)
+            client_end = client_end or event.fin
+        if carried == before:
+            thread_sleep(20)
+            # Done when neither end has a repeat to make before the idle time ends.
+            quiet = if client_end and quic_timeout_millis(client) > 10000 and quic_timeout_millis(server) > 10000: quiet + 1 else: 0
+        client = quic_check_timeout(client)
+        server = quic_check_timeout(server)
+    print "established: client {client.established}, server {server.established}"
+    print "server got {at_server.len()} bytes, all right {at_server == question}, end {server_end}"
+    print "client got {at_client.len()} bytes, all right {at_client == answer}, end {client_end}"
+    print "lost packets: {lost > 3}, nothing left to repeat: {quiet >= 3}, still open: {not client.closed and not server.closed}"
+
+main()

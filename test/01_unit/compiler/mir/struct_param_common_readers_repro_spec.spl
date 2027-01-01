@@ -1,0 +1,218 @@
+# @cover src/compiler/50.mir/_MirLowering/struct_param_read_only_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+"""
+# Common read-only struct parameter forms elide entry container deep-copies
+
+Reproducer spec for `struct_param_still_copied_in_common_readers_2026-12-31`:
+verifies that all 5 read-only reader forms from the bug report emit ZERO entry
+container clones (`rt_dict_new`, `rt_dict_keys`, `m6_arrfield_clone`,
+`arrcopy_body`) and compute exact values on hosted LLVM native execution:
+  1. Pushing a fresh-struct call result: `stack.push(sum(a, a))`
+  2. Passing a parameter container entry to a proven read-only helper: `number(names.values[i])`
+  3. Calling a self-recursive or mutually-recursive read-only helper: `count_down(3)`, `ping(2)`
+  4. Calling self recursively with the whole struct parameter: `self_rec(names, key, 3)`
+  5. Calling a uniquely resolved non-mutating struct method: `stack[0].value()`, `names.values[0].value()`
+"""
+
+# @tag: unit, compiler, mir
+
+use std.spec.{describe, it, expect, step}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_definitions.{HirModule}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_data.{MirInstKind, MirOperandKind, MirConstValue, MirModule}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_program_options, native_program_output}
+
+val COMMON_READERS_PROGRAM = """
+struct Item:
+    num: i64
+    den: i64
+
+struct Names:
+    at: Dict<text, i64>
+    values: [Item]
+
+impl Item:
+    fn value() -> i64: self.num
+    fn scaled(k: i64) -> i64: self.num * k + self.den
+    fn doubled() -> Item: Item(num: self.num * 2, den: self.den)
+
+impl Names:
+    fn count() -> i64: self.values.len()
+
+fn sum(a: Item, b: Item) -> Item:
+    Item(num: a.num + b.num, den: a.den)
+
+fn number(it: Item) -> i64:
+    it.num + it.den
+
+fn count_down(k: i64) -> i64:
+    if k <= 0: return 0
+    1 + count_down(k - 1)
+
+fn ping(n: i64) -> i64:
+    if n <= 0: return 0
+    1 + pong(n - 1)
+
+fn pong(n: i64) -> i64:
+    if n <= 0: return 0
+    2 + ping(n - 1)
+
+fn pushes_call(names: Names, key: text) -> i64:
+    var stack: [Item] = []
+    val a = Item(num: 1, den: 2)
+    stack.push(sum(a, a))
+    stack.push(names.values[names.at[key]])
+    stack[0].num + stack[1].num
+
+fn pushes_call_from_entry(names: Names, key: text) -> i64:
+    var stack: [Item] = []
+    val a = Item(num: 3, den: 1)
+    stack.push(sum(names.values[names.at[key]], a))
+    stack[0].num + stack[0].den
+
+fn passes_entry(names: Names, key: text) -> i64:
+    val i = names.at[key]
+    number(names.values[i])
+
+fn recursion(names: Names, key: text) -> i64:
+    var stack: [Item] = []
+    stack.push(names.values[names.at[key]])
+    stack[0].num + count_down(3)
+
+fn mutual_recursion(names: Names, key: text) -> i64:
+    var stack: [Item] = []
+    stack.push(names.values[names.at[key]])
+    stack[0].num + ping(4)
+
+fn self_rec(names: Names, key: text, k: i64) -> i64:
+    if k <= 0:
+        var stack: [Item] = []
+        stack.push(names.values[names.at[key]])
+        return stack[0].num
+    1 + self_rec(names, key, k - 1)
+
+fn method_on_stack(names: Names, key: text) -> i64:
+    var stack: [Item] = []
+    stack.push(names.values[names.at[key]])
+    stack[0].value() + stack[0].scaled(2)
+
+fn method_on_entry(names: Names, key: text) -> i64:
+    names.values[names.at[key]].value() + names.count()
+
+fn method_fresh_push(names: Names, key: text) -> i64:
+    var stack: [Item] = []
+    stack.push(names.values[names.at[key]].doubled())
+    stack[0].num + stack[0].den
+
+fn main() -> i64:
+    val names = Names(
+        at: {"a": 0, "b": 1},
+        values: [Item(num: 10, den: 3), Item(num: 20, den: 5)]
+    )
+    print "pushes_call {pushes_call(names, "a")}"
+    print "pushes_call_from_entry {pushes_call_from_entry(names, "b")}"
+    print "passes_entry {passes_entry(names, "b")}"
+    print "recursion {recursion(names, "a")}"
+    print "mutual_recursion {mutual_recursion(names, "a")}"
+    print "self_rec {self_rec(names, "b", 3)}"
+    print "method_on_stack {method_on_stack(names, "a")}"
+    print "method_on_entry {method_on_entry(names, "b")}"
+    print "method_fresh_push {method_fresh_push(names, "a")}"
+    print "caller {names.values[0].num} {names.values[1].num}"
+    0
+"""
+
+var _MIR_CACHE: MirModule? = None
+
+fn lowered_mir() -> MirModule:
+    if val cached = _MIR_CACHE:
+        return cached
+    val ast = parse_full_frontend(COMMON_READERS_PROGRAM, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: COMMON_READERS_PROGRAM, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module("app.main", surfaces)
+    val hir = hl.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var lowering = MirLowering.new(hir.symbols)
+    lowering.use_release_passes(driver_mir_release_passes(native_program_options()))
+    lowering.prescan_module_struct_names(providers, "app.main")
+    val mir = lowering.lower_module(hir)
+    _MIR_CACHE = Some(mir)
+    mir
+
+fn count_mir_calls(mir: MirModule, fn_name: text, callee_name: text) -> i64:
+    var count = -1
+    for mfn in mir.functions.values():
+        if mfn.name == fn_name or mfn.name.ends_with(".{fn_name}") or mfn.name.ends_with("__{fn_name}") or mfn.name.ends_with("::{fn_name}"):
+            count = 0
+            for blk in mfn.blocks:
+                for inst in blk.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, func_op, _):
+                            match func_op.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == callee_name:
+                                        count = count + 1
+                                case _: ()
+                        case _: ()
+    count
+
+fn count_mir_block_prefix(mir: MirModule, fn_name: text, label_prefix: text) -> i64:
+    var count = -1
+    for mfn in mir.functions.values():
+        if mfn.name == fn_name or mfn.name.ends_with(".{fn_name}") or mfn.name.ends_with("__{fn_name}") or mfn.name.ends_with("::{fn_name}"):
+            count = 0
+            for blk in mfn.blocks:
+                if val label = blk.label:
+                    if label.starts_with(label_prefix):
+                        count = count + 1
+    count
+
+describe "common read-only struct parameter forms elide entry container deep-copies":
+    it "emits zero entry container deep-copies in MIR for all 5 reader forms":
+        step("Check MIR call and clone-block counts across every common reader form")
+        val mir = lowered_mir()
+        for reader in [
+            "pushes_call",
+            "pushes_call_from_entry",
+            "passes_entry",
+            "recursion",
+            "mutual_recursion",
+            "self_rec",
+            "method_on_stack",
+            "method_on_entry",
+            "method_fresh_push"
+        ]:
+            expect("{reader} rt_dict_new={count_mir_calls(mir, reader, "rt_dict_new")}").to_equal("{reader} rt_dict_new=0")
+            expect("{reader} rt_dict_keys={count_mir_calls(mir, reader, "rt_dict_keys")}").to_equal("{reader} rt_dict_keys=0")
+            expect("{reader} m6_arrfield_clone={count_mir_block_prefix(mir, reader, "m6_arrfield_clone")}").to_equal("{reader} m6_arrfield_clone=0")
+            expect("{reader} arrcopy_body={count_mir_block_prefix(mir, reader, "arrcopy_body")}").to_equal("{reader} arrcopy_body=0")
+
+    it "produces exact results on native LLVM execution":
+        step("Build and execute all 5 common reader forms natively")
+        val out = native_program_output(COMMON_READERS_PROGRAM, "struct_param_common_readers_repro")
+        expect(out).to_equal([
+            "pushes_call 12",
+            "pushes_call_from_entry 28",
+            "passes_entry 25",
+            "recursion 13",
+            "mutual_recursion 16",
+            "self_rec 23",
+            "method_on_stack 33",
+            "method_on_entry 22",
+            "method_fresh_push 23",
+            "caller 10 20",
+            ""
+        ].join("\n"))

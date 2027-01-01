@@ -380,6 +380,13 @@ kind; `select`; direct call by function index; host call by import index.
 Terminators: `ret`, `jump`, `branch`, `switch`, `trap(code)`.
 Phase B (linear memory): typed `load`/`store` with offset, bounds-checked
 against the context's memory length, trapping with a fixed code; `memory.size`.
+As implemented (item 665), on sandbox handles only: opcodes `0x80..=0x8D`
+(loads), `0x90..=0x98` (stores) in WebAssembly order and `0xA0`
+(`memory.size`); trap code 256. Each costs one fuel tick. The instance owns the bytes, zero-filled at
+`min_pages` and charged to its memory budget. Generated code never holds the
+base address: each access is a call to a bounds-checked helper in
+`jit_sandbox_native.rs`. `f32` accesses answer `E-JIR-900`, and there is no
+`memory.grow` opcode, so a memory keeps its initial length.
 
 Seed validation, all mandatory: section bounds and lengths; every index in
 range; every register defined before use on every path; operand and result
@@ -425,7 +432,7 @@ rt_jit_entry_count(handle: i64, module_id: i64, function_index: i64) -> i64
 | Status | Meaning |
 |---|---|
 | 0 | returned; `value` is the result (0 for a unit result) |
-| > 0 | trap code; `value` is 0. 1 = integer divide by zero, 2 = integer overflow, otherwise the producer's `trap(code)`. Provisional until the seed sandbox lane defines the shared table (§8.5) |
+| > 0 | trap; `value` is 0. JIR codes: 1 = integer divide by zero, 2 = integer overflow, 256 = out-of-bounds memory access, otherwise the producer's `trap(code)`. A sandbox handle also reports its own stops here: 1 step limit, 2 deadline, 3 memory limit, 4 divide by zero in a runtime call, 5 stack, 6 code fault, 7 denied import, 8 host error. Where the numbers meet (1, 2, or a producer code up to 8), `rt_jit_sandbox_error` decides: it reads `jir trap <code>` for a JIR code only |
 | -1 | unknown module or function; no code entered |
 | -2 | descriptor differs from the compiled signature; no code entered |
 | -3 | more than two arguments: not supported by the interim call path (item 664) |
@@ -452,11 +459,12 @@ are masked with `& 63`; a `switch` with a negative case lowers to a compare
 chain. A malformed or hostile container is refused by validation
 (`E-JIR-0xx`) and never reaches codegen; `E-JIR-050` means a seed defect.
 
-**Unfuelled gate.** Compiled JIR has no fuel, so a module that never returns
-holds the process-wide JIT lock. Until JIR compiles on a fuelled sandbox handle
-(§8.5), `rt_jit_compile_ir` refuses with `E-JIR-060` unless the process sets
-`SIMPLE_JIT_IR_UNFUELLED=1`. No guest path (item 661, §8.6) may set it; the
-change that adds fuel deletes the gate.
+**Unfuelled gate.** JIR on a raw `rt_jit_create` handle has no fuel, so a module
+that never returns holds the process-wide JIT lock. `rt_jit_compile_ir` refuses
+such a handle with `E-JIR-060` unless the process sets
+`SIMPLE_JIT_IR_UNFUELLED=1`; no guest path (item 661, §8.6) may set it. On a
+sandbox handle (`rt_jit_sandbox_create`) JIR runs under the instance's step,
+time, memory and stack budgets and needs no variable.
 
 Differences from the first draft of this section: `module_id` is passed to
 compile, call and evidence (the draft's compile call returned no id), and
@@ -507,8 +515,64 @@ hand-built JIR module in a spec; (2) WASM numeric functions through it;
 (3) phase B memory; (4) imports via `HostOperation`; (5) SS-web through the
 normal Simple frontend's IR; (6) JS baseline.
 
-Step (2) and every later step is blocked on fuel for JIR code (TODO 583,
-§8.5): the unfuelled gate of §8.4 stays closed for guest input.
+Fuel for JIR code exists on sandbox handles, so guest input goes there; the
+unfuelled gate of §8.4 stays closed for it on raw handles. Step (3) is
+implemented (item 665); step (2) is implemented over it (§8.7).
+
+### 8.7 The WASM producer and its tier (TODO 584, 2026-12-31)
+
+Code: `src/lib/nogc_sync_mut/js/wasm/wasm_jir_lower.spl` (producer) and
+`wasm_jir_tier.spl` (tier). `WasmEngineStore.invoke` puts the tier in front of
+`wasm_invoke` for calls from JS; it uses the JS tier's
+`WebSharedJitCoordinator`, one per instance, because JIR memory belongs to a
+compiled module.
+
+**Validation.** `wasm_decode` checks stack heights, not operand types, so the
+producer types every operand over reachable code. It refuses the function on a
+mismatch, and refuses every function of a module that did not decode. The
+decoder records what the flat code loses (`WasmModule.body_types`: declared
+local types, and constants that are not i32/i64).
+
+**A native call is a transaction.** The interpreter's memory and globals are
+the state of record; native code works on the sandbox's copy. A normal return
+within the step budget commits the written range, globals, result and step
+count. Every other outcome discards the copy and runs the call again in the
+interpreter, which then produces the exact trap text, step count and memory.
+This is the guard exit of this tier: lowered code has no imports, so nothing it
+does is visible before the commit. Three discarded calls close the tier.
+
+**Memory.** JIR page 0 is a mailbox (steps, written range, globals); WASM
+address `a` is JIR address `a + 65536`, added without wrapping. The size is
+compiled in: `memory.grow` is refused, and the page count is compared on every
+entry, so growth by other guest code or by JS closes the tier for the instance.
+
+**Steps.** Each block adds the interpreter's own count for it, so a budget is
+exceeded at the same step. Native fuel only bounds the discarded run.
+
+**Refused by name** (`wasm-jir-...`): f32, references, multi-value, more than 5
+parameters, `call_indirect`, imports, table and bulk operations, `memory.grow`,
+`clz`/`ctz`/`popcnt`, unsigned i64 and saturating truncation, f64 unary
+operations other than `abs`/`neg`, f64 `min`/`max`/`copysign`, and any caller of
+a refused function. Limits: 8192 code slots and 8192 JIR instructions per
+module, 512 blocks and 256 registers per function, 256 branch-table arms, 256
+memory pages.
+
+**When it goes native.** Only when a call's measured interpreter time exceeds
+twice the estimated crossings (one per call, one per 5 words in, one per word
+out). Measured on the seed `/home/yoon/dev/impl-todo-target/bootstrap/simple`
+(`run`, JIT host): fib(24) 290 ms -> 1.5 ms; 100,000 rounds of a 64 KiB load
+plus a store into 256 bytes 103 ms -> 45 ms; first native call 27 to 70 ms. A
+loop that rewrites 64 KiB stays in the interpreter: a crossing costs about
+0.4 ms and the seed has no bulk copy for JIR memory.
+
+**Seeds.** A seed without JIR memory opcodes refuses the module (`E-JIR-020`)
+and every call stays in the interpreter, numeric functions included, because
+every module declares the mailbox.
+
+**Open.** Limits are per instance; there is no budget over all instances of a
+page. Under a JIT host the interpreter's f64 add, sub, mul and div are wrong
+(`wasm_numeric_ops.spl`, older than this tier) and native code is right, so
+such a function's results change when it goes native.
 
 ## 9. Entered-code evidence (D14)
 
@@ -624,7 +688,7 @@ closing the row-663 phase-A slice together with the 2026-12-09 bitops PR #15775:
   f32 in function registers. Observability of an f32 register through the call
   boundary needs an f32 result or an f32->f64 conversion op, neither of which
   exists in phase A; that is a follow-up, not part of this row.
-- Phase-B linear memory stays frozen (row 665). The producer twin
+- Phase-B linear memory landed with row 665 (§8.3). The producer twin
   `src/lib/common/exec_contract/jir_v1.spl` still lists `JIR_OP_CONST_F32` as
   reserved and has no encoder arm for it; teaching the producer the 4-byte
   immediate is a follow-up for the contract lane.

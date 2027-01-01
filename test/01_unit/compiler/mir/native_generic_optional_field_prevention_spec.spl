@@ -1,0 +1,70 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_option_handles_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_try_construct_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/assignments_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+"""
+Prevention spec for `native_generic_optional_field_from_param_word_2026-12-31`:
+verifies mixed concrete and generic writes/reads on `T?` fields (ctor
+`Some(x)` / `nil`, concrete field reassignment, generic `peek() -> T?`,
+`if val Some(x)`, `bool?`, and value-struct `Item?`).
+"""
+
+use std.spec.{describe, it, expect}
+use test.helpers.native_program_run.{native_program_output}
+
+val PREV_PROG = r"""
+struct Item:
+    k: i64
+
+class Stack<T>:
+    items: [T]
+    top: T?
+    me push(v: T):
+        self.items.push(v)
+        self.top = Some(v)
+    fn peek() -> T?:
+        self.top
+
+struct Holder<T>:
+    top: T?
+
+fn read_holder<T>(h: Holder<T>) -> T?:
+    h.top
+
+fn main() -> i64:
+    # Concrete construction + generic peek + concrete overwrite + nil
+    var si: Stack<i64> = Stack(items: [], top: Some(11))
+    val p1 = si.peek() ?? -1
+    si.top = Some(22)
+    val p2 = si.top ?? -1
+    val p3 = si.peek() ?? -1
+    si.push(33)
+    var p4: i64 = -1
+    if val Some(v) = si.top:
+        p4 = v
+    si.top = nil
+    val p5 = si.top ?? -9
+
+    # Concrete construction of struct Holder<f64> read both directly and via generic fn
+    var hf: Holder<f64> = Holder(top: Some(4.75))
+    val f1 = hf.top ?? 0.0
+    val f2 = read_holder(hf) ?? 0.0
+    hf.top = Some(8.25)
+    val f3 = hf.top ?? 0.0
+
+    # Bool and struct payloads in T?
+    var hb: Holder<bool> = Holder(top: Some(true))
+    val b1 = hb.top ?? false
+    var hs: Holder<Item> = Holder(top: Some(Item(k: 77)))
+    var s1: i64 = 0
+    if val Some(it) = hs.top:
+        s1 = it.k
+
+    print "p={p1},{p2},{p3},{p4},{p5} f={f1},{f2},{f3} b={b1} s={s1}"
+    0
+"""
+
+describe "native generic optional field concrete/generic round-trip parity":
+    it "preserves values across concrete ctor, concrete assign, generic push/peek, nil, bool, and struct":
+        val out = native_program_output(PREV_PROG, "native_generic_opt_field_prev")
+        expect(out.trim()).to_equal("p=11,22,22,33,-9 f=4.75,4.75,8.25 b=true s=77")

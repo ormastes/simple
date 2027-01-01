@@ -1565,11 +1565,7 @@ impl Lowerer {
 
             // Check for spawn
             if name == BUILTIN_SPAWN && args.len() == 1 && !has_user_binding {
-                let body_hir = Box::new(self.lower_expr(&args[0].value, ctx)?);
-                return Ok(HirExpr {
-                    kind: HirExprKind::ActorSpawn { body: body_hir },
-                    ty: TypeId::I64,
-                });
+                return self.lower_spawn(&args[0].value, ctx);
             }
 
             // Check for join

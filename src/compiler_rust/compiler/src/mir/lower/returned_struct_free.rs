@@ -1596,7 +1596,7 @@ pub(super) fn param_copy_exit_plan(
 /// Call `f` on every expression of `stmts` that runs in the function's own
 /// frame: the same traversal as [`visit_lists`], so lambda, generator, future
 /// and actor bodies are not entered.
-fn visit_exprs<'a>(stmts: &'a [HirStmt], f: &mut dyn FnMut(&'a HirExpr)) {
+pub(super) fn visit_exprs<'a>(stmts: &'a [HirStmt], f: &mut dyn FnMut(&'a HirExpr)) {
     fn walk<'a>(e: &'a HirExpr, f: &mut dyn FnMut(&'a HirExpr)) {
         f(e);
         match &e.kind {

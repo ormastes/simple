@@ -1,0 +1,46 @@
+use std.spec.*
+use std.io_runtime.{file_read, process_run}
+
+fn _has_exact_absent_entry_v1(content: text, sym: text) -> bool:
+    for raw_line in content.split("\n"):
+        val trimmed = raw_line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+        val head = trimmed.split(" ")[0]
+        if head == sym:
+            return true
+    false
+
+describe "SMF host symbol table PR 2 prevention (no manual roots, no PROFILE_ONLY)":
+    it "removes manual native_host_runtime_member_roots workaround from smf_mmap_native.spl":
+        val src = file_read("src/compiler/99.loader/smf_mmap_native.spl")
+        expect(src.contains("native_host_runtime_member_roots")).to_equal(false)
+        expect(src.contains("extern fn spl_host_symbol_address_v1")).to_equal(true)
+        expect(src.contains("fn native_host_symbol_address(name: text) -> i64:")).to_equal(true)
+
+    it "removes PROFILE_ONLY exclusion from check-smf-host-symbol-table.shs and passes verification":
+        val script = file_read("scripts/check/check-smf-host-symbol-table.shs")
+        expect(script.contains("PROFILE_ONLY=")).to_equal(false)
+        val (out, _err, code) = process_run("sh", ["scripts/check/check-smf-host-symbol-table.shs"])
+        expect(code).to_equal(0)
+        expect(out).to_contain("PASS")
+
+    it "offers symbols from all nine previously unrooted runtime archive members in runtime_alloc_observer.c":
+        val table = file_read("src/runtime/runtime_alloc_observer.c")
+        val absent = file_read("scripts/check/smf_host_symbol_absent_elf.txt")
+        val required_symbols: [text] = [
+            "rt_cuda_available",
+            "rt_cranelift_aot_define_function",
+            "rt_cache_daemon_route_v1",
+            "rt_driver_backend_name",
+            "rt_tls_client_close",
+            "rt_counterpart_close",
+            "rt_mkdir",
+            "rt_retained_private_credential_close_v1",
+            "rt_hex_to_wire",
+            "rt_wire_to_hex"
+        ]
+        for sym in required_symbols:
+            expect(table.contains(", " + sym + ")")).to_equal(true)
+            expect(_has_exact_absent_entry_v1(absent, sym)).to_equal(false)
+        expect(absent.contains("# NEW")).to_equal(false)
