@@ -246,7 +246,7 @@ pub(crate) fn assert_stmt_failure(
     assert_stmt: &simple_parser::ast::AssertStmt,
     condition_value: &Value,
 ) -> CompileError {
-    assert_failure(assert_stmt.message.as_deref(), condition_value)
+    assert_failure(assert_stmt.message.as_deref(), condition_value, assert_stmt.span)
 }
 
 /// Build the error raised by a failing assertion, whichever spelling raised
@@ -256,7 +256,15 @@ pub(crate) fn assert_stmt_failure(
 /// arm). The pure-Simple front end desugars both to one `__assert` builtin
 /// (src/compiler/10.frontend/core/parser_stmts.spl), so both must fail with
 /// one identical, greppable message and the same `ASSERTION_FAILED` code.
-pub(crate) fn assert_failure(message: Option<&str>, condition_value: &Value) -> CompileError {
+///
+/// `span` is where the assertion stands. Without it the error took the span of
+/// the statement executed last: none for the call spelling (an expression
+/// statement has no span), or a line of a function the condition called.
+pub(crate) fn assert_failure(
+    message: Option<&str>,
+    condition_value: &Value,
+    span: simple_parser::Span,
+) -> CompileError {
     let base = format!(
         "assertion failed: condition evaluated to {}",
         condition_value.to_display_string()
@@ -265,10 +273,14 @@ pub(crate) fn assert_failure(message: Option<&str>, condition_value: &Value) -> 
         Some(custom) => format!("{} ({})", base, custom),
         None => base,
     };
-    let ctx = crate::error::ErrorContext::new()
+    let mut ctx = crate::error::ErrorContext::new()
         .with_code(crate::error::codes::ASSERTION_FAILED)
         .with_help("the assertion condition evaluated to false")
         .with_note("`assert` aborts the enclosing block; use `expect(...)` in specs for a matcher message");
+    // A node built by the compiler itself has no position (line 0).
+    if span.line > 0 {
+        ctx = ctx.with_span(span);
+    }
     CompileError::semantic_with_context(msg, ctx)
 }
 
@@ -4654,9 +4666,12 @@ fn exec_for_inner(
     };
 
     // Use iter_to_vec to handle all iterable types uniformly
-    let items = iter_to_vec(&iterable)?;
+    let items = match crate::interpreter::interpreter_helpers::open_range_values(&iterable) {
+        Some(items) => items,
+        None => Box::new(iter_to_vec(&iterable)?.into_iter()),
+    };
 
-    for item in items.into_iter() {
+    for item in items {
         check_interrupt!();
         check_execution_limit!();
         check_timeout!();

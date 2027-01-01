@@ -627,6 +627,23 @@ impl Lowerer {
         } {
             self.register_type_alias_mapping(ta.name.clone(), target_name);
         }
+        // Aliases that name themselves, also through each other, have no expansion.
+        if ta.generic_params.is_empty() {
+            self.generic_aliases.remove(&ta.name);
+        } else if self.alias_target_names(&ta.ty, &ta.name, 0) {
+            let through: Vec<String> = self
+                .generic_aliases
+                .iter()
+                .filter(|(_, alias)| self.alias_target_names(&alias.ty, &ta.name, 0))
+                .map(|(name, _)| name.clone())
+                .collect();
+            for name in through {
+                self.generic_aliases.remove(&name);
+            }
+            self.generic_aliases.remove(&ta.name);
+        } else {
+            self.generic_aliases.insert(ta.name.clone(), ta.clone());
+        }
 
         // Register the type alias name as an alias to the base type
         // For now, we just use the base type ID directly

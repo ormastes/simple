@@ -250,13 +250,14 @@ pub(crate) fn reject_typed_literal_args_for_slice(params: &[Parameter], args: &[
 /// `f(a.pop())` (also `first`, `last`) into a parameter of the plain type `T`:
 /// refused, also for a full array (decision 21, amendment 1). The text is the
 /// one of the self-hosted MIR and of the JIT. Runs before the arguments are
-/// evaluated. ponytail: the receiver must be a name, a field of one or an array
-/// literal; the array of `f().pop()` is not known here without calling `f`.
+/// evaluated: the receiver is a name, a field of one, an array literal, or a
+/// call `g()` whose function declares an array result.
 pub(crate) fn reject_accessor_args(
     callee: &str,
     params: &[Parameter],
     args: &[Argument],
     env: &Env,
+    functions: &HashMap<String, Arc<FunctionDef>>,
     classes: &HashMap<String, Arc<ClassDef>>,
     enums: &Enums,
 ) -> Result<(), CompileError> {
@@ -276,7 +277,7 @@ pub(crate) fn reject_accessor_args(
             break;
         }
         if let Some(ty) = &param.ty {
-            reject_accessor_arg(callee, index, ty, &arg.value, env, classes, enums)?;
+            reject_accessor_arg(callee, index, ty, &arg.value, env, functions, classes, enums)?;
         }
     }
     Ok(())
@@ -288,6 +289,7 @@ pub(crate) fn reject_accessor_payload(
     variant_name: &str,
     args: &[Argument],
     env: &Env,
+    functions: &HashMap<String, Arc<FunctionDef>>,
     classes: &HashMap<String, Arc<ClassDef>>,
     enums: &Enums,
 ) -> Result<(), CompileError> {
@@ -297,7 +299,7 @@ pub(crate) fn reject_accessor_payload(
     let fields = enum_def.variants.iter().find(|v| v.name == variant_name).and_then(|v| v.fields.as_ref());
     for (index, (arg, field)) in args.iter().zip(fields.into_iter().flatten()).enumerate() {
         let callee = format!("{}.{variant_name}", enum_def.name);
-        reject_accessor_arg(&callee, index, &field.ty, &arg.value, env, classes, enums)?;
+        reject_accessor_arg(&callee, index, &field.ty, &arg.value, env, functions, classes, enums)?;
     }
     Ok(())
 }
@@ -314,12 +316,37 @@ fn accessor_call(expr: &Expr) -> Option<(&Expr, &str)> {
     }
 }
 
+/// `es.pop()` (also `first`, `last`) as an operand of arithmetic or an ordering
+/// comparison, a range bound or an index: on an empty array the program stops,
+/// as at a plain binding (decision 21), instead of reading the absent value as 0.
+/// Bug: seed_empty_accessor_reads_zero_and_index_pop_refused_2026-12-24.
+pub(crate) fn stop_absent_accessor(
+    expr: &Expr,
+    value: &Value,
+    env: &Env,
+    functions: &HashMap<String, Arc<FunctionDef>>,
+    classes: &HashMap<String, Arc<ClassDef>>,
+) -> Result<(), CompileError> {
+    let absent = match value {
+        Value::Nil => true,
+        Value::Enum { enum_name, variant, .. } => enum_name == "Option" && variant == "None",
+        _ => false,
+    };
+    match accessor_call(expr) {
+        Some((receiver, method)) if absent && names_an_array(receiver, env, functions, classes) => {
+            Err(CompileError::semantic(format!("{method} on empty array")))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn reject_accessor_arg(
     callee: &str,
     index: usize,
     declared: &Type,
     arg: &Expr,
     env: &Env,
+    functions: &HashMap<String, Arc<FunctionDef>>,
     classes: &HashMap<String, Arc<ClassDef>>,
     enums: &Enums,
 ) -> Result<(), CompileError> {
@@ -361,7 +388,7 @@ fn reject_accessor_arg(
         ) || classes.contains_key(name)
             || enums.contains_key(name)
             || crate::interpreter::GLOBAL_ENUMS.with(|cell| cell.borrow().contains_key(name)));
-    if !plain || !names_an_array(receiver, env) {
+    if !plain || !names_an_array(receiver, env, functions, classes) {
         return Ok(());
     }
     Err(CompileError::semantic(format!(
@@ -370,7 +397,12 @@ fn reject_accessor_arg(
     )))
 }
 
-fn names_an_array(expr: &Expr, env: &Env) -> bool {
+fn names_an_array(
+    expr: &Expr,
+    env: &Env,
+    functions: &HashMap<String, Arc<FunctionDef>>,
+    classes: &HashMap<String, Arc<ClassDef>>,
+) -> bool {
     fn read(expr: &Expr, env: &Env) -> Option<Value> {
         match expr {
             Expr::Identifier(name) => env.get(name).cloned().or_else(|| {
@@ -384,7 +416,34 @@ fn names_an_array(expr: &Expr, env: &Env) -> bool {
             _ => None,
         }
     }
+    // The declared result of `g()` or `obj.g()`; an undeclared one is not known
+    // without the call.
+    let declared_result = match expr {
+        Expr::Call { callee, .. } => match callee.as_ref() {
+            Expr::Identifier(name) => match env.get(name) {
+                Some(Value::Function { def, .. }) => def.return_type.clone(),
+                Some(_) => None,
+                None => crate::interpreter::interpreter_call::caller_bound_function(name, functions)
+                    .and_then(|def| def.return_type.clone()),
+            },
+            _ => None,
+        },
+        Expr::MethodCall { receiver, method, .. } => {
+            let class = match read(receiver, env) {
+                Some(Value::Object { class, .. }) => Some(class),
+                Some(Value::ClassInstance(instance)) => Some(instance.class().to_string()),
+                _ => None,
+            };
+            class
+                .and_then(|class| classes.get(&class))
+                .and_then(|def| def.methods.iter().find(|m| &m.name == method))
+                .and_then(|m| m.return_type.clone())
+        }
+        _ => None,
+    };
     matches!(expr, Expr::Array(_))
+        || declared_result
+            .is_some_and(|ty| matches!(crate::interpreter::resolve_declared_type_alias(&ty), Type::Array { .. }))
         || matches!(
             read(expr, env),
             Some(Value::Array(_) | Value::FrozenArray(_) | Value::ByteArray(_) | Value::FrozenByteArray(_))

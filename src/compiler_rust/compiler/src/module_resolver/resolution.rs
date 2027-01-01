@@ -915,10 +915,10 @@ impl ModuleResolver {
                 // spec below it gets that directory as its root). A top-level
                 // namespace such as `test.fixtures.*` then lives in an
                 // ENCLOSING root. Last resort only, so no import that resolves
-                // today can change.
+                // today can change. Bounded like strategy 7.
+                let enclosing_roots = self.enclosing_roots();
                 if segments[0] != "crate" && segments.len() > 1 {
-                    let mut outer = self.project_root.parent();
-                    while let Some(candidate) = outer {
+                    for candidate in enclosing_roots.iter().skip(1) {
                         if p_is_dir(&candidate.join("src")) {
                             let outer_dir = candidate.join(&segments[0]);
                             if p_is_dir(&outer_dir) {
@@ -927,24 +927,21 @@ impl ModuleResolver {
                                 }
                             }
                         }
-                        outer = candidate.parent();
                     }
                 }
 
                 // Strategy 7: from the same nested root, `compiler.*` and
                 // `app.*` live in the enclosing root's `src`. Searched after
                 // everything above, and only up to the repository boundary, so
-                // a nested checkout never binds to the outer one.
+                // a nested checkout never binds to the outer one, and a program
+                // outside any repository never binds to a folder above its root.
                 if segments[0] != "crate" && segments.len() > 1 {
-                    for root in self.project_root.ancestors() {
+                    for root in &enclosing_roots {
                         let source_dir = root.join("src").join(&segments[0]);
                         if p_is_dir(&source_dir) {
                             if let Ok(resolved) = self.resolve_from_base(&source_dir, &segments[1..], path) {
                                 return Ok(resolved);
                             }
-                        }
-                        if p_exists(&root.join(".git")) || p_is_dir(&root.join(".jj")) {
-                            break;
                         }
                     }
                 }

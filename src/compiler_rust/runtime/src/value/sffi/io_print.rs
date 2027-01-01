@@ -812,6 +812,9 @@ pub extern "C" fn rt_value_format_string(v: RuntimeValue, fmt_ptr: *const u8, fm
     unsafe { crate::value::collections::rt_string_new(s.as_ptr(), s.len() as u64) }
 }
 
+/// Levels of structs, classes and the enums inside them that a text shows.
+const MAX_VALUE_STRUCT_DISPLAY_DEPTH: usize = 32;
+
 thread_local! {
     static DISPLAY_VISITED: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -839,19 +842,21 @@ fn display_value_struct_inner(v: RuntimeValue) -> Option<String> {
         decode_struct_char_slot, lookup_struct_display_layout, read_struct_i64, read_struct_u32, read_struct_u64,
         struct_field_valid, ValueStructFieldKind,
     };
-    const MAX_VALUE_STRUCT_DISPLAY_DEPTH: usize = 32;
     let (base, _, layout) = lookup_struct_display_layout(v)?;
-    let cycle_or_deep = DISPLAY_VISITED.with(|cell| {
+    let (cycle, too_deep) = DISPLAY_VISITED.with(|cell| {
         let mut visited = cell.borrow_mut();
-        if visited.len() >= MAX_VALUE_STRUCT_DISPLAY_DEPTH || visited.contains(&base) {
-            true
-        } else {
+        let cycle = visited.contains(&base);
+        let too_deep = visited.len() >= MAX_VALUE_STRUCT_DISPLAY_DEPTH;
+        if !cycle && !too_deep {
             visited.push(base);
-            false
         }
+        (cycle, too_deep)
     });
-    if cycle_or_deep {
+    if cycle {
         return Some(format!("{}(...)", layout.display_name));
+    }
+    if too_deep {
+        return Some("...".to_string());
     }
     let _visit_guard = DisplayVisitGuard;
     let mut parts = Vec::with_capacity(layout.fields.len());
@@ -1030,6 +1035,28 @@ fn heap_value_to_display_string(v: RuntimeValue) -> String {
             else {
                 return fallback();
             };
+            // Inside a struct or class a user enum is a level of its own, as in
+            // the interpreter and in native code; `Option` and `Result` are not.
+            let is_result = crate::value::objects::is_result_enum_id(enum_id)
+                && (enum_id == crate::value::objects::RESULT_ENUM_ID
+                    || crate::value::objects::enum_display_name(enum_id, discriminant).is_none());
+            let mut _level = None;
+            if enum_id != crate::value::objects::OPTION_ENUM_ID && !is_result {
+                let too_deep = DISPLAY_VISITED.with(|cell| {
+                    let mut visited = cell.borrow_mut();
+                    if visited.len() >= MAX_VALUE_STRUCT_DISPLAY_DEPTH {
+                        return true;
+                    }
+                    if !visited.is_empty() {
+                        visited.push(ptr as usize);
+                        _level = Some(DisplayVisitGuard);
+                    }
+                    false
+                });
+                if too_deep {
+                    return "...".to_string();
+                }
+            }
             // The compiler-generated render function, when registered, renders
             // the variant with its payload; a non-text result falls back.
             if let Some(render) = crate::value::objects::enum_renderer(enum_id) {
@@ -1052,10 +1079,7 @@ fn heap_value_to_display_string(v: RuntimeValue) -> String {
                 }
                 return format!("Option::Some({})", value_to_display_string(payload));
             }
-            if crate::value::objects::is_result_enum_id(enum_id)
-                && (enum_id == crate::value::objects::RESULT_ENUM_ID
-                    || crate::value::objects::enum_display_name(enum_id, discriminant).is_none())
-            {
+            if is_result {
                 let is_err = discriminant == 1
                     || discriminant == 4200179024
                     || discriminant == crate::value::objects::hash_variant_discriminant("Err");

@@ -391,26 +391,37 @@ mod tests {
     /// hard error on the JIT lane, and the spec executed 0 examples.
     #[test]
     fn test_resolve_project_namespace_through_an_enclosing_root() {
-        let dir = create_test_project();
-        let fixtures = dir.path().join("test").join("fixtures").join("orchestration");
-        fs::create_dir_all(&fixtures).unwrap();
-        fs::write(fixtures.join("adapter_fixture.spl"), "fn fixture(): 0").unwrap();
-        // The nested "project": a test directory that mirrors a `src` folder.
-        let nested = dir.path().join("test").join("01_unit").join("lib").join("nogc_async_mut");
-        fs::create_dir_all(nested.join("src")).unwrap();
-        let spec_dir = nested.join("container");
-        fs::create_dir_all(&spec_dir).unwrap();
+        // A workspace is a repository; without one the folders above the root
+        // are not known to belong to the program
+        // (seed_import_binds_to_unrelated_src_without_repository_2026-12-24).
+        for is_repository in [true, false] {
+            let dir = create_test_project();
+            if is_repository {
+                fs::write(dir.path().join(".git"), "gitdir: elsewhere\n").unwrap();
+            }
+            let fixtures = dir.path().join("test").join("fixtures").join("orchestration");
+            fs::create_dir_all(&fixtures).unwrap();
+            fs::write(fixtures.join("adapter_fixture.spl"), "fn fixture(): 0").unwrap();
+            // The nested "project": a test directory that mirrors a `src` folder.
+            let nested = dir.path().join("test").join("01_unit").join("lib").join("nogc_async_mut");
+            fs::create_dir_all(nested.join("src")).unwrap();
+            let spec_dir = nested.join("container");
+            fs::create_dir_all(&spec_dir).unwrap();
 
-        let resolver = ModuleResolver::new(nested.clone(), nested.join("src"));
-        let path = ModulePath::new(vec![
-            "test".into(),
-            "fixtures".into(),
-            "orchestration".into(),
-            "adapter_fixture".into(),
-        ]);
-        let resolved = resolver.resolve(&path, &spec_dir.join("codec_spec.spl")).unwrap();
-
-        assert_eq!(resolved.path, fixtures.join("adapter_fixture.spl"));
+            let resolver = ModuleResolver::new(nested.clone(), nested.join("src"));
+            let path = ModulePath::new(vec![
+                "test".into(),
+                "fixtures".into(),
+                "orchestration".into(),
+                "adapter_fixture".into(),
+            ]);
+            let resolved = resolver.resolve(&path, &spec_dir.join("codec_spec.spl"));
+            if is_repository {
+                assert_eq!(resolved.unwrap().path, fixtures.join("adapter_fixture.spl"));
+            } else {
+                assert!(resolved.is_err());
+            }
+        }
     }
 
     /// `compiler.*` lives in the workspace's `src/`. A spec below a directory

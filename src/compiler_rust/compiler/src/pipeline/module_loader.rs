@@ -5546,6 +5546,14 @@ fn load_module_with_imports_internal_opt(
     // lambda assigning an enclosing local used to lose the write silently.
     // Reject it for every loaded module (entry and imports) so the loss is loud.
     reject_captured_local_writes(&module, &path)?;
+    // One file, before its imports are flattened into it: here every item of
+    // the list belongs to this module.
+    if let Some(message) = crate::impl_duplicate_check::find_duplicate_top_level_decl(&module.items) {
+        return Err(CompileError::semantic(format!(
+            "{}: {message}",
+            crate::display_path::display_path(&path)
+        )));
+    }
     if parser.is_some() {
         super::inexact_array_literal::report(&module, &source, &path);
     }

@@ -1,0 +1,127 @@
+#!/bin/sh
+# check-theme-snapshot-freshness.shs — each committed theme snapshot must carry
+# the source manifest hash that its theme package has now.
+# Bug: theme_snapshots_stale_against_packages_2026_12_22. SimpleOS and the
+# diskless paths install src/lib/common/ui/generated/<id>_theme_snapshot.spl;
+# the hosted path loads config/themes. When they differ, the two paint
+# different themes. Needs only a POSIX shell, awk and a SHA-256 tool:
+# no Simple binary, no interpreter, no Node.
+#
+# The manifest is the one of load_theme_package (_source_manifest_sha256,
+# src/lib/nogc_sync_mut/ui/theme_package.spl): "theme-source-manifest-v1", then
+# "<length>:<path>" and the SHA-256 of each source, paths in byte order.
+#
+# Repair of a FAIL: regenerate the named file with
+#   simple run src/app/cli/theme_snapshot_compile.spl <id> <generated file>
+#
+# Last line of stdout: PASS exit 0, FAIL exit 1, ERROR — nothing was checked exit 2.
+# Usage: check-theme-snapshot-freshness.shs [--root <dir>] | --selftest
+set -u
+LC_ALL=C
+export LC_ALL
+SELF=$0
+. "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/../lib/host.shs"
+
+err() { echo "ERROR — nothing was checked ($*)"; exit 2; }
+
+# SHA-256 of stdin, by way of a file: host_sha256_file picks the tool of the host.
+sha() {
+    _sha_f=$(mktemp) || return 1
+    cat > "$_sha_f"; host_sha256_file "$_sha_f"; _sha_rc=$?
+    rm -f "$_sha_f"; return "$_sha_rc"
+}
+
+# Value of a "key: value" line: root_value <file> <key>
+root_value() {
+    [ -f "$1" ] || return 0
+    awk -v k="$2:" '{ sub(/^[ \t\r]+/, ""); sub(/[ \t\r]+$/, "") }
+        index($0, k) == 1 { v = substr($0, length(k) + 1); sub(/^[ \t]+/, "", v); gsub(/^"|"$/, "", v); print v; exit }' "$1"
+}
+
+# Lines of one section of the registry: section <file> <name>
+section() {
+    awk -v s="$2:" '{ sub(/[ \t\r]+$/, "") } /^[ \t]*(#|$)/ { next }
+        /^[^ ].*:$/ { on = ($0 == s); next }
+        on { sub(/^[ \t]+/, ""); print }' "$1"
+}
+
+manifest_hash() { # <theme id>, in the root
+    theme=$(section config/themes/theme.sdn themes | sed -n "s/^$1:[[:space:]]*//p")
+    family=$(root_value "$theme" family)
+    fam=$(section config/themes/theme.sdn families | sed -n "s/^$family:[[:space:]]*//p")
+    local_dir=$(root_value "$theme" widget_css_dir)
+    family_dir=$(root_value "$fam" widget_css_dir)
+    {
+        printf '%s\n' config/themes/theme.sdn "$theme" "$fam" \
+            "$(root_value "$theme" base_css)" "$(root_value "$fam" shape_css)" \
+            "$(root_value "$fam" icons)" "$(root_value "$theme" source_raw_reference)"
+        section config/themes/theme.sdn required_widgets | sed 's/^- *//' | while read -r w; do
+            for p in "$local_dir/$w.css" "$family_dir/$w.css" "$family_dir/defaults.css"; do
+                [ ! -f "$p" ] || printf '%s\n' "$p"
+            done
+        done
+    } | sed '/^$/d' | sort -u | {
+        echo theme-source-manifest-v1
+        while read -r p; do
+            printf '%s:%s\n' "${#p}" "$p"
+            if [ -f "$p" ]; then sha < "$p"; else sha < /dev/null; fi
+        done
+    } | sha
+}
+
+check() { # <root>
+    cd "$1" || err "no folder $1"
+    [ -f config/themes/theme.sdn ] || err "no config/themes/theme.sdn"
+    ids=$(section config/themes/theme.sdn themes | sed 's/:.*//')
+    [ -n "$ids" ] || err "the registry names no theme"
+    n=0; stale=
+    for id in $ids; do
+        n=$((n + 1))
+        f=src/lib/common/ui/generated/${id}_theme_snapshot.spl
+        want=$(manifest_hash "$id")
+        case $want in ''|*[!0-9a-f]*) err "no SHA-256 for $id" ;; esac
+        if [ ! -f "$f" ]; then
+            echo "  $id: $f is missing"; stale="$stale $id"
+        elif ! grep -qF "source_manifest_sha256: \"$want\"" "$f"; then
+            echo "  $id: package manifest $want is not the one in $f"; stale="$stale $id"
+        fi
+    done
+    [ -z "$stale" ] || { echo "FAIL — $n theme snapshot(s) checked, stale:$stale"; exit 1; }
+    echo "PASS — $n theme snapshot(s) checked, each has the manifest hash of its package"
+}
+
+selftest() {
+    tmp=$(mktemp -d) || err "mktemp"
+    trap 'rm -rf "$tmp"' EXIT
+    n=0
+    want_rc() { # <name> <rc>
+        n=$((n + 1)); rc=0
+        sh "$SELF" --root "$tmp" > "$tmp/out" 2>&1 || rc=$?
+        [ "$rc" = "$2" ] || { echo "FAIL — selftest $1: exit $rc, expected $2"; cat "$tmp/out"; exit 1; }
+    }
+    want_rc "empty folder" 2
+    cp -R config "$tmp/" && mkdir -p "$tmp/src/lib/common/ui" &&
+        cp -R src/lib/common/ui/generated "$tmp/src/lib/common/ui/" || err "copy"
+    want_rc "unchanged copy" 0
+    css=$(root_value config/themes/aqua_dark/theme.sdn base_css)
+    echo "/* edit */" >> "$tmp/$css"
+    want_rc "edited base css" 1
+    grep -q 'stale: aqua_dark$' "$tmp/out" || { echo "FAIL — selftest: wrong theme named"; exit 1; }
+    cp "$css" "$tmp/$css"
+    want_rc "restored" 0
+    echo "/* edit */" >> "$tmp/config/themes/families/aqua/widgets/defaults.css"
+    want_rc "edited family defaults" 1
+    grep -q 'stale: aqua_light aqua_dark$' "$tmp/out" || { echo "FAIL — selftest: wrong family named"; exit 1; }
+    cp config/themes/families/aqua/widgets/defaults.css "$tmp/config/themes/families/aqua/widgets/"
+    rm "$tmp/src/lib/common/ui/generated/fluid_dark_theme_snapshot.spl"
+    want_rc "missing snapshot" 1
+    echo "PASS — selftest, $n fixtures"
+}
+
+root=$(git rev-parse --show-toplevel 2>/dev/null) || root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+case ${1:-} in
+    --selftest) SELF=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/${0##*/}; cd "$root" || err root; selftest ;;
+    --root) [ $# -eq 2 ] || err usage; check "$2" ;;
+    '') check "$root" ;;
+    *) err "usage: --root <dir> | --selftest" ;;
+esac

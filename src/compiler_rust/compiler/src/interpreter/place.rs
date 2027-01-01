@@ -220,6 +220,166 @@ pub(crate) fn refuse_shared_call_root(env: &Env, place: &Place) -> Result<(), Co
 pub(crate) struct CallRootBinding {
     name: String,
     saved: Option<Value>,
+    /// Hidden index bindings of [`rewrite_unwrap_place`], removed with the root.
+    temps: Vec<String>,
+}
+
+/// The receiver of `expr` when it is a plain `x.unwrap()`.
+fn unwrap_call_receiver(expr: &Expr) -> Option<&Expr> {
+    match expr {
+        Expr::MethodCall { receiver, method, args, .. } if method == "unwrap" && args.is_empty() => Some(receiver),
+        _ => None,
+    }
+}
+
+/// True when a projection chain on a variable has an `.unwrap()` hop in it
+/// (`xs[0].unwrap()`, `h.r.unwrap().n`).
+pub(crate) fn has_unwrap_hop(expr: &Expr) -> bool {
+    fn walk(expr: &Expr, seen: bool) -> bool {
+        match expr {
+            Expr::Identifier(_) => seen,
+            Expr::FieldAccess { receiver, .. }
+            | Expr::Index { receiver, .. }
+            | Expr::TupleIndex { receiver, .. } => walk(receiver, seen),
+            Expr::ForceUnwrap(inner) => walk(inner, seen),
+            other => unwrap_call_receiver(other).is_some_and(|receiver| walk(receiver, true)),
+        }
+    }
+    walk(expr, false)
+}
+
+/// Spell the `.unwrap()` hops of a place as `!`, so a write or a `me` call
+/// through `xs[0].unwrap()` reaches the entry the unwrap reads instead of a
+/// copy of it. Only a hop on a live `Some`/`Ok` payload or on a present
+/// nullable value is rewritten: nil, `None`, `Err` and a class with its own
+/// `unwrap` keep the call. An index that could run user code is evaluated once,
+/// in order, into a hidden binding; the caller removes the returned names with
+/// [`drop_unwrap_temps`].
+/// Bug: doc/08_tracking/bug/db/seed_interpreter_loses_change_through_unwrap_of_list_entry_2026-12-26.sdn
+pub(crate) fn rewrite_unwrap_place(
+    expr: &Expr,
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<Option<(Expr, Vec<String>)>, CompileError> {
+    if !has_unwrap_hop(expr) {
+        return Ok(None);
+    }
+    let mut temps = Vec::new();
+    match rewrite_hops(expr, &mut temps, env, functions, classes, enums, impl_methods) {
+        Ok(rewritten) => Ok(Some((rewritten, temps))),
+        Err(err) => {
+            drop_unwrap_temps(env, &temps);
+            Err(err)
+        }
+    }
+}
+
+pub(crate) fn drop_unwrap_temps(env: &mut Env, temps: &[String]) {
+    for name in temps {
+        env.remove(name);
+    }
+}
+
+/// A method call with the `.unwrap()` hops of its receiver rewritten by
+/// [`rewrite_unwrap_place`], or `None` when the receiver has none.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rewrite_unwrap_receiver(
+    call: &Expr,
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<Option<(Expr, Vec<String>)>, CompileError> {
+    let Expr::MethodCall { receiver, method, args, generic_args } = call else {
+        return Ok(None);
+    };
+    let rewritten = rewrite_unwrap_place(receiver, env, functions, classes, enums, impl_methods)?;
+    Ok(rewritten.map(|(receiver, temps)| {
+        let call = Expr::MethodCall {
+            receiver: Box::new(receiver),
+            method: method.clone(),
+            args: args.clone(),
+            generic_args: generic_args.clone(),
+        };
+        (call, temps)
+    }))
+}
+
+fn rewrite_hops(
+    expr: &Expr,
+    temps: &mut Vec<String>,
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<Expr, CompileError> {
+    thread_local! {
+        static UNWRAP_INDEX_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    let mut inner_of = |inner: &Expr, env: &mut Env, temps: &mut Vec<String>| {
+        rewrite_hops(inner, temps, env, functions, classes, enums, impl_methods).map(Box::new)
+    };
+    Ok(match expr {
+        Expr::FieldAccess { receiver, field } => Expr::FieldAccess {
+            receiver: inner_of(receiver, env, temps)?,
+            field: field.clone(),
+        },
+        Expr::TupleIndex { receiver, index } => Expr::TupleIndex {
+            receiver: inner_of(receiver, env, temps)?,
+            index: *index,
+        },
+        Expr::ForceUnwrap(inner) => Expr::ForceUnwrap(inner_of(inner, env, temps)?),
+        Expr::Index { receiver, index } => {
+            let receiver = inner_of(receiver, env, temps)?;
+            let index = match index.as_ref() {
+                Expr::Identifier(_) | Expr::Integer(_) | Expr::TypedInteger(..) | Expr::String(_) => index.clone(),
+                computed => {
+                    let value = evaluate_expr(computed, env, functions, classes, enums, impl_methods)?;
+                    let seq = UNWRAP_INDEX_SEQ.with(|c| c.replace(c.get().wrapping_add(1)));
+                    let name = format!("\u{0}unwrap_index_{seq}");
+                    env.insert(name.clone(), value);
+                    temps.push(name.clone());
+                    Box::new(Expr::Identifier(name))
+                }
+            };
+            Expr::Index { receiver, index }
+        }
+        Expr::MethodCall { receiver, method, args, generic_args } => {
+            let receiver = inner_of(receiver, env, temps)?;
+            let value = resolve_place(&receiver, env, functions, classes, enums, impl_methods)?
+                .and_then(|place| place_read(env, &place));
+            if value.is_some_and(|value| has_builtin_payload(&value, classes, impl_methods)) {
+                Expr::ForceUnwrap(receiver)
+            } else {
+                Expr::MethodCall {
+                    receiver,
+                    method: method.clone(),
+                    args: args.clone(),
+                    generic_args: generic_args.clone(),
+                }
+            }
+        }
+        other => other.clone(),
+    })
+}
+
+/// True when the built-in `unwrap` of `value` yields storage a write can reach.
+fn has_builtin_payload(value: &Value, classes: &HashMap<String, Arc<ClassDef>>, impl_methods: &ImplMethods) -> bool {
+    let own_unwrap = |class: &str, fields: &HashMap<String, Value>| {
+        super::resolve_object_method(classes, impl_methods, class, fields, "unwrap").is_some()
+    };
+    match value {
+        Value::Enum { .. } => unwrap_place_ref(value).is_some_and(|payload| !std::ptr::eq(payload, value)),
+        Value::Object { class, fields } => !own_unwrap(class, fields),
+        Value::ClassInstance(instance) => !own_unwrap(instance.class(), &HashMap::new()),
+        Value::Array(_) | Value::ByteArray(_) | Value::Dict(_) => true,
+        _ => false,
+    }
 }
 
 fn place_root_of(expr: &Expr) -> &Expr {
@@ -230,6 +390,24 @@ fn place_root_of(expr: &Expr) -> &Expr {
         Expr::ForceUnwrap(inner) => place_root_of(inner),
         other => other,
     }
+}
+
+/// The place one last `!` hop refers to once its value is moved out: a direct
+/// nullable value is its own storage, so the emptied slot is no longer
+/// something `!` can open. A `Some`/`Ok` payload keeps its hop.
+pub(crate) fn without_direct_unwraps(env: &Env, mut place: Place) -> Place {
+    while matches!(place.projections.last(), Some(Projection::Unwrap)) {
+        let hop = place.projections.pop();
+        let wrapped = match place_slot_ref(env, &place) {
+            Some(slot) => matches!(slot, Value::Enum { enum_name, .. } if SpecialEnumType::from_name(enum_name).is_some()),
+            None => true,
+        };
+        if wrapped {
+            place.projections.extend(hop);
+            break;
+        }
+    }
+    place
 }
 
 /// True when `expr` is a projection place whose root is a call expression
@@ -277,18 +455,36 @@ pub(crate) fn bind_call_root(
     if !has_call_root(expr) {
         return Ok(None);
     }
+    let unwrapped = rewrite_unwrap_place(expr, env, functions, classes, enums, impl_methods)?;
+    let (expr, temps) = match &unwrapped {
+        Some((rewritten, temps)) => (rewritten, temps.clone()),
+        None => (expr, Vec::new()),
+    };
+    if !has_call_root(expr) {
+        // `xs[0].unwrap().n = 3`: the root is the variable, nothing to bind.
+        let name = CALL_ROOT_BINDING.to_string();
+        let saved = env.get(&name).cloned();
+        return Ok(Some((expr.clone(), CallRootBinding { name, saved, temps })));
+    }
     let root = place_root_of(expr);
-    let root_value = evaluate_expr(root, env, functions, classes, enums, impl_methods)?;
+    let root_value = match evaluate_expr(root, env, functions, classes, enums, impl_methods) {
+        Ok(value) => value,
+        Err(err) => {
+            drop_unwrap_temps(env, &temps);
+            return Err(err);
+        }
+    };
     // NUL-prefixed: no Simple program can spell (and so clobber) this binding.
     let name = CALL_ROOT_BINDING.to_string();
     let saved = env.get(&name).cloned();
     env.insert(name.clone(), root_value);
     let rewritten = replace_root(expr, &name);
-    Ok(Some((rewritten, CallRootBinding { name, saved })))
+    Ok(Some((rewritten, CallRootBinding { name, saved, temps })))
 }
 
 /// Restore the hidden binding that [`bind_call_root`] replaced.
 pub(crate) fn unbind_call_root(env: &mut Env, binding: CallRootBinding) {
+    drop_unwrap_temps(env, &binding.temps);
     match binding.saved {
         Some(value) => {
             env.insert(binding.name, value);

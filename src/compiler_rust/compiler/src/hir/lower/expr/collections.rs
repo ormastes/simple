@@ -479,7 +479,7 @@ impl Lowerer {
         let provided: Vec<(Option<&str>, &Expr)> = fields.iter().map(|(n, e)| (Some(n.as_str()), e)).collect();
         let (fields_hir, spread_binding) = self.lower_struct_init_fields(name, struct_ty, &provided, spread, ctx)?;
 
-        Ok(Self::finish_struct_init(struct_ty, fields_hir, spread_binding))
+        Ok(self.instantiate_constructed(Self::finish_struct_init(struct_ty, fields_hir, spread_binding)))
     }
 
     /// Assemble the final `StructInit`, wrapping it in a `LetIn` when a
