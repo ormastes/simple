@@ -1,0 +1,118 @@
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_m6_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_arrays_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A list that a method returned stays as long as something holds it
+
+The counterpart of `native_method_list_result_freed_repro_spec`: the list is kept in a variable, a list, a record,
+a class, a dictionary, a tuple, an optional or a lambda, returned, handed on, changed, or has a second name.
+Expected values from the interpreter.
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os, cwd_process, process_run_timeout}
+use test.helpers.native_program_run.{native_program_build, native_program_run_case}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val EXPECTED = r"""
+1: 12 [1, 2, 3, 4]
+2: 12 [1, 2, 3, 4]
+3: 24 [1, 2, 3, 4]
+4: 12 [1, 2, 3, 4]
+5: 12 [1, 2, 3, 4]
+6: 30 [1, 2, 3, 4]
+7: 15 [1, 2, 3, 4]
+8: 6 [1, 2, 3, 4]
+9: 11 [1, 2, 3, 4]
+10: 6 [1, 2, 3, 4]
+11: 9 [1, 2, 3, 4]
+12: 24 [1, 2, 3, 4]
+13: 30 [1, 2, 3, 4]
+14: 42 [1, 2, 3, 4]
+15: 3 [2, 2, 3, 4]
+16: 4 [1, 2, 3, 4]
+17: 6 [1, 2, 3, 4]
+18: 63 [1, 2, 3, 4]
+19: 15 [1, 2, 3, 4]
+50: [1, 2, 3, 4] [1, 2, 3, 4, 5]
+51: [[1], [2, 3], [4, 5, 6]] [[1], [99, 3], [4, 5, 6]]
+52: [1, 2, 3, 4] [1, 2, 3, 4, 7] 2 [99, 2, 3, 4]
+53: [1, 2, 3, 4] [[1, 2, 3, 4], [1, 2, 3, 4], [1, 2, 3, 4]]
+54: 3 4 5
+55: [1, 2, 3, 4] [9, 2, 3, 4, 8] [1, 2, 3, 4, 8] [1, 2, 3, 4]
+56: [3, 7, 8, 9] [1, 2, 3, 4]
+57: [1, 2, 3, 4] Result::Ok(2) Result::Err(stop)
+58: [1, 2, 3, 4] [1, 2, 3, 4] [1, 2, 3, 4] [1, 2, 3, 4]
+59: [3, 2, 1] [3, 2, 1] [6, 5] [1, 2, 3, 4]
+60: [4611686018427387904, -4611686018427387905, 1] [18446744073709551615, 2] [1.5, 2.25] 4611686018427387904 18446744073709551615 2.25 200 true;4611686018427387904 18446744073709551615 2.25 200 true;4611686018427387904 18446744073709551615 2.25 200 true; [4611686018427387904, -4611686018427387905, 1] [18446744073709551615, 2] [1.5, 2.25] [200, 7] [true, false]
+61: bcr21bcr21bcr21 [a, bc] r1 r2
+62: [1] [4, 5, 6]
+63: [1, 2, 3, 4] 3 [5, 6, 7, 8]
+64: [7, 2, 3, 4] [20, 21, 22, 23, 5] [20, 21, 22, 23] [20, 21, 22, 23]
+65: [1, 2, 3, 4, 11] [1, 2, 3, 4, 1] [2, 3] [2, 4, 6, 8] [1, 2, 3, 4]
+66: [1, 2, 3, 4] 148
+67: [2, 3] [2] [1, 2, 3, 4] [99, 3]
+"""
+
+val STORE = r"""
+pub class Store:
+    list: [i64]
+    rows: [[i64]]
+    fn get_list() -> [i64]: self.list
+    fn get_row(i: i64) -> [i64]: self.rows[i]
+pub fn list_of(s: Store) -> [i64]: s.list
+pub fn lent(xs: &mut [i64]) -> [i64]: xs
+"""
+
+val USER = r"""
+use app.lists.store.{Store, list_of, lent}
+extern fn native_program_case() -> i64
+fn read(st: Store, n: i64) -> i64:
+    var s = 0
+    for i in 0..n:
+        val xs = st.get_list()
+        if i % 3 == 0: continue
+        s = s + xs[2] + st.get_row(0)[1] + list_of(st)[0]
+    s
+fn main():
+    val st = Store(list: [1, 2, 3], rows: [[4, 5], [6]])
+    val s = read(st, if native_program_case() == 0: 3 else: 1500000)
+    var kept: [[i64]] = []
+    for i in 0..2: kept.push(st.get_row(i))
+    val one = list_of(st)
+    var mine = [7, 8]
+    val back = lent(&mut mine)
+    st.list[0] = 99
+    st.rows[0][0] = 99
+    print "{s} {kept} {one} {back} {mine} {st.list}"
+"""
+
+fn wrong_forms(name: text) -> text:
+    var wrong: [text] = []
+    for line in EXPECTED.trim().split("\n"):
+        val form = line.split(":")[0]
+        val got = native_program_run_case(name, (form + "0").to_int() ?? 0).trim()
+        if got != line: wrong.push("{got} (expected {line})")
+    wrong.join("; ")
+
+describe "a list that a method returned and something still holds":
+    if host_os() != "linux":
+        skip("keeps its values", "the link line uses Linux linker flags")
+    else:
+        it "keeps its values":
+            val name = "native_method_list_result_kept"
+            expect(native_program_build(file_read("test/fixtures/repro/goal_p2/native_method_list_result.spl"), name)).to_equal("")
+            expect(wrong_forms(name)).to_equal("")
+        it "keeps its values in an optimized program with advice":
+            val name = "native_method_list_result_kept_o"
+            expect(native_program_build(file_read("test/fixtures/repro/goal_p2/native_method_list_result.spl"), name,
+                advice_follows: true, optimized: true)).to_equal("")
+            expect(wrong_forms(name)).to_equal("")
+        it "is the same when the class is in another module":
+            val name = "native_method_list_result_two"
+            expect(native_modules_output(["app.lists.store", "app.lists.main"], [STORE, USER], name)).to_equal(
+                "18 [[4, 5], [6]] [1, 2, 3] [7, 8] [7, 8] [99, 2, 3]\n")
+            # And it is freed there: 1.5 million rounds of the same program fit in 60 MB.
+            val program = cwd_process() + "/build/test/native_program_run/{name}/main.exe"
+            val (out, err, rc) = process_run_timeout("sh", ["-c", "ulimit -v 60000; exec \"$0\" 1", program], 60000)
+            expect("{rc} {out.trim()}").to_equal("0 9000000 [[4, 5], [6]] [1, 2, 3] [7, 8] [7, 8] [99, 2, 3]")
