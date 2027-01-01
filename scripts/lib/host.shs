@@ -445,6 +445,92 @@ host_ncpu() {
   return 1
 }
 
+host_cpu_brand() {
+  [ "$#" -eq 0 ] || { printf '%s\n' 'host.shs: usage: host_cpu_brand' >&2; return 2; }
+  _host_fixture_validate || return $?
+  if [ "${_host_dry:-0}" = 1 ]; then
+    _host_get_os || return $?
+    case "${_host_v_os}" in
+      macos)
+        if _host_have sysctl; then
+          _host_last_provider=sysctl; _host_last_cmd='sysctl -n machdep.cpu.brand_string'
+          printf '%s\n' 'Apple M-series'
+          return 0
+        fi
+        ;;
+      freebsd)
+        if _host_have sysctl; then
+          _host_last_provider=sysctl; _host_last_cmd='sysctl -n hw.model'
+          printf '%s\n' 'Generic CPU'
+          return 0
+        fi
+        ;;
+      linux)
+        if _host_have proc_cpuinfo; then
+          _host_last_provider=proc_cpuinfo; _host_last_cmd='/proc/cpuinfo'
+          printf '%s\n' 'Generic CPU'
+          return 0
+        fi
+        ;;
+    esac
+    host_unsupported host_cpu_brand
+    return $?
+  fi
+  _host_get_os || return $?
+  _host_cb_val=""
+  case "${_host_v_os}" in
+    macos)
+      if command -v sysctl >/dev/null 2>&1; then
+        _host_cb_val=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || :)
+      fi
+      ;;
+    freebsd)
+      if command -v sysctl >/dev/null 2>&1; then
+        _host_cb_val=$(sysctl -n hw.model 2>/dev/null || :)
+      fi
+      ;;
+    linux)
+      if [ "${SIMPLE_HOST_FIXTURE:-0}" != 1 ] && [ -r /proc/cpuinfo ]; then
+        _host_cb_val=$(awk -F':[[:space:]]*' '/^(model name|Hardware|Processor)[[:space:]]*:/ { print $2; exit }' /proc/cpuinfo 2>/dev/null || :)
+      fi
+      ;;
+    *)
+      host_unsupported host_cpu_brand
+      return $?
+      ;;
+  esac
+  if [ -n "${_host_cb_val}" ]; then
+    printf '%s\n' "${_host_cb_val}"
+    return 0
+  fi
+  return 1
+}
+
+host_rosetta_translated() {
+  [ "$#" -eq 0 ] || { printf '%s\n' 'host.shs: usage: host_rosetta_translated' >&2; return 2; }
+  _host_fixture_validate || return $?
+  if [ "${_host_dry:-0}" = 1 ]; then
+    _host_get_os || return $?
+    if [ "${_host_v_os}" = macos ] && _host_have sysctl; then
+      _host_last_provider=sysctl; _host_last_cmd='sysctl -in sysctl.proc_translated'
+    else
+      _host_last_provider=none; _host_last_cmd='none'
+    fi
+    printf '%s\n' 0
+    return 0
+  fi
+  _host_get_os || return $?
+  if [ "${_host_v_os}" = macos ] && command -v sysctl >/dev/null 2>&1; then
+    _host_rt_val=$(sysctl -in sysctl.proc_translated 2>/dev/null || printf '0')
+    case "${_host_rt_val}" in
+      1) printf '%s\n' 1; return 0 ;;
+      *) printf '%s\n' 0; return 0 ;;
+    esac
+  fi
+  printf '%s\n' 0
+  return 0
+}
+
 host_mem_total() {
   [ "$#" -eq 0 ] || { printf '%s\n' 'host.shs: usage: host_mem_total' >&2; return 2; }
   _host_fixture_validate || return $?
@@ -1441,6 +1527,10 @@ _host_st_run_fixtures() {
   _host_st_expect_eq "darwin_proc_smaps_unsup" 3 "" host_proc_smaps_sample 1
   host_ncpu >/dev/null 2>&1
   [ "${_host_last_provider}" = "sysctl" ] && _host_st_ok || _host_st_bad "darwin_ncpu(${_host_last_provider})"
+  host_cpu_brand >/dev/null 2>&1
+  [ "${_host_last_cmd}" = "sysctl -n machdep.cpu.brand_string" ] && _host_st_ok || _host_st_bad "darwin_cpu_brand(${_host_last_cmd})"
+  _host_st_expect_eq "darwin_rosetta_dry" 0 "0" host_rosetta_translated
+  [ "${_host_last_cmd}" = "sysctl -in sysctl.proc_translated" ] && _host_st_ok || _host_st_bad "darwin_rosetta_cmd(${_host_last_cmd})"
   host_stat_mtime "f" >/dev/null 2>&1
   [ "${_host_last_cmd}" = "stat -f %m f" ] && _host_st_ok || _host_st_bad "darwin_stat_mtime(${_host_last_cmd})"
   host_sha256_file "f" >/dev/null 2>&1

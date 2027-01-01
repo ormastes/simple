@@ -111,6 +111,12 @@ in_scan_scope() {
 scan_file() {
   _logical="$1"
   _fpath="$2"
+  case "$_logical" in
+    *\\*) _logical=$(printf '%s' "$_logical" | tr '\\' '/') ;;
+  esac
+  case "$_fpath" in
+    *\\*) _fpath=$(printf '%s' "$_fpath" | tr '\\' '/') ;;
+  esac
   [ -f "$_fpath" ] || return 0
   if is_allowlisted_path "$_logical"; then
     return 0
@@ -641,6 +647,28 @@ fi'
     '#!/bin/sh
 SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 simple native-build --entry src/app/cli/main.spl'
 
+  # Windows ripgrep backslash path normalization: allowlisted passes, violating fails
+  _bs_allow="$_tmp/scripts/check/check-bootstrap-unified-scripts-contract.shs"
+  mkdir -p "$(dirname -- "$_bs_allow")"
+  printf '%s\n' 'SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 sh x --compile-mode=shard' > "$_bs_allow"
+  if _out=$(scan_file 'scripts\check\check-bootstrap-unified-scripts-contract.shs' "$_tmp\\scripts\\check\\check-bootstrap-unified-scripts-contract.shs" 2>&1); then
+    _st_pass=$((_st_pass + 1))
+  else
+    echo "selftest FAIL (expected PASS): backslash allowlisted path" >&2
+    echo "  $_out" >&2
+    _st_fail=$((_st_fail + 1))
+  fi
+
+  _bs_bad="$_tmp/scripts/bootstrap/bad_bs.shs"
+  mkdir -p "$(dirname -- "$_bs_bad")"
+  printf '%s\n' 'SIMPLE_MIR_SHARDING=1 ./bin/simple native-build --entry src/app/cli/main.spl' > "$_bs_bad"
+  if _out=$(scan_file 'scripts\bootstrap\bad_bs.shs' "$_tmp\\scripts\\bootstrap\\bad_bs.shs" 2>&1); then
+    echo "selftest FAIL (expected FAIL): backslash non-allowlisted violation" >&2
+    _st_fail=$((_st_fail + 1))
+  else
+    _st_pass=$((_st_pass + 1))
+  fi
+
   # Fail-closed ERROR checks (missing dir / 0 files)
   mkdir -p "$_tmp/empty-root/src" "$_tmp/empty-root/scripts" "$_tmp/empty-root/.github/workflows"
   _err_rc=0
@@ -758,7 +786,7 @@ elif [ "$MODE" = "working" ]; then
   {
     git diff --name-only --diff-filter=ACMR HEAD 2>/dev/null || true
     git ls-files --others --exclude-standard 2>/dev/null || true
-  } | sort -u > "${_tmp_list}.all"
+  } | tr -d '\r' | tr '\\' '/' | sort -u > "${_tmp_list}.all"
   while IFS= read -r _p; do
     [ -n "$_p" ] || continue
     if in_scan_scope "$_p" && [ -f "$_p" ]; then
@@ -772,7 +800,7 @@ elif [ "$MODE" = "staged" ]; then
     echo "ERROR — --staged requires a git work tree ($ROOT)"
     exit 2
   fi
-  git diff --cached --name-only --diff-filter=ACMR 2>/dev/null | sort -u > "${_tmp_list}.all"
+  git diff --cached --name-only --diff-filter=ACMR 2>/dev/null | tr -d '\r' | tr '\\' '/' | sort -u > "${_tmp_list}.all"
   while IFS= read -r _p; do
     [ -n "$_p" ] || continue
     if in_scan_scope "$_p" && [ -f "$_p" ]; then
@@ -785,6 +813,10 @@ fi
 
 _violations=0
 if [ -f "$_tmp_list" ]; then
+  if [ -s "$_tmp_list" ]; then
+    tr -d '\r' < "$_tmp_list" | tr '\\' '/' > "${_tmp_list}.norm"
+    mv "${_tmp_list}.norm" "$_tmp_list"
+  fi
   while IFS= read -r _rel; do
     [ -n "$_rel" ] || continue
     if ! scan_file "$_rel" "$_rel" >> "${_tmp_list}.hits"; then

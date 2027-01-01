@@ -311,19 +311,19 @@ macci_inventory() {
         esac
         shift
     done
-    _os=$(uname -s 2>/dev/null || echo unknown)
-    [ "$_os" = Darwin ] || macci_die "inventory requires macOS Darwin (found $_os)"
-    _arch=$(uname -m 2>/dev/null || echo unknown)
-    _rosetta=$(sysctl -in sysctl.proc_translated 2>/dev/null || echo 0)
-    [ "$_arch" = arm64 ] || macci_die "Apple Silicon arm64 required (found $_arch)"
+    _os=$(host_os 2>/dev/null || echo unknown)
+    [ "$_os" = macos ] || macci_die "inventory requires macOS Darwin (found $_os)"
+    _arch=$(host_arch 2>/dev/null || echo unknown)
+    _rosetta=$(host_rosetta_translated 2>/dev/null || echo 0)
+    [ "$_arch" = aarch64 ] || macci_die "Apple Silicon arm64 required (found $_arch)"
     [ "$_rosetta" = 0 ] || macci_die "native arm64 process required (Rosetta translation detected)"
 
     _os_ver=$(sw_vers -productVersion 2>/dev/null || echo unknown)
     _os_build=$(sw_vers -buildVersion 2>/dev/null || echo unknown)
-    _cpu_brand=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo unknown)
-    _ncpu=$(sysctl -n hw.ncpu 2>/dev/null || echo 0)
-    _mem_bytes=$(sysctl -n hw.memsize 2>/dev/null || echo 0)
-    _mem_gib=$(awk -v b="$_mem_bytes" 'BEGIN { printf "%.1f", b / 1073741824 }')
+    _cpu_brand=$(host_cpu_brand 2>/dev/null || echo unknown)
+    _ncpu=$(host_ncpu 2>/dev/null || echo 0)
+    _mem_mib=$(host_mem_total 2>/dev/null || echo 0)
+    _mem_gib=$(awk -v m="$_mem_mib" 'BEGIN { printf "%.1f", m / 1024 }')
     _free_mib=$(df -Pm "${TMPDIR:-/tmp}" 2>/dev/null | awk 'END { print $4 + 0 }')
     _xcode_dir=$(xcode-select -p 2>/dev/null || echo unavailable)
     _sdk_path=$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || echo unavailable)
@@ -406,11 +406,11 @@ macci_toolchain_receipt() {
         esac
         shift
     done
-    _os=$(uname -s 2>/dev/null || echo unknown)
-    [ "$_os" = Darwin ] || macci_die "toolchain-receipt requires macOS Darwin (found $_os)"
-    _arch=$(uname -m 2>/dev/null || echo unknown)
-    _rosetta=$(sysctl -in sysctl.proc_translated 2>/dev/null || echo 0)
-    [ "$_arch" = arm64 ] && [ "$_rosetta" = 0 ] || macci_die "native arm64 required (arch=$_arch rosetta=$_rosetta)"
+    _os=$(host_os 2>/dev/null || echo unknown)
+    [ "$_os" = macos ] || macci_die "toolchain-receipt requires macOS Darwin (found $_os)"
+    _arch=$(host_arch 2>/dev/null || echo unknown)
+    _rosetta=$(host_rosetta_translated 2>/dev/null || echo 0)
+    [ "$_arch" = aarch64 ] && [ "$_rosetta" = 0 ] || macci_die "native arm64 required (arch=$_arch rosetta=$_rosetta)"
 
     _xcode_dir=$(xcode-select -p 2>/dev/null || echo unavailable)
     _sdk_path=$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || echo unavailable)
@@ -1016,12 +1016,13 @@ macci_job_val() {
 # child processes are never orphaned.
 macci_kill_tree() { # <sig> <pid>
     _kt_sig=$1 _kt_pid=$2
-    if command -v pgrep >/dev/null 2>&1; then
-        for _kt_ch in $(pgrep -P "$_kt_pid" 2>/dev/null || true); do
-            macci_kill_tree "$_kt_sig" "$_kt_ch"
-        done
-    fi
-    kill -"$_kt_sig" "$_kt_pid" 2>/dev/null || true
+    for _kt_ch in $(host_proc_tree_mem "$_kt_pid" 2>/dev/null | awk -F'\t' -v root="$_kt_pid" '
+        $1 ~ /^[0-9]+$/ && $1 != root && !seen[$1]++ { pids[++n] = $1 }
+        END { for (i = n; i >= 1; i--) print pids[i] }
+    '); do
+        host_kill_pid "$_kt_ch" "$_kt_sig" 2>/dev/null || true
+    done
+    host_kill_pid "$_kt_pid" "$_kt_sig" 2>/dev/null || true
 }
 
 macci_run_with_timeout() { # <secs> <cancel_flag> <log_file> <cmd>
@@ -1150,7 +1151,7 @@ macci_run_job() {
     export SIMPLE_LINK_THREADS=1 SIMPLE_RELEASE_LINK_JOBS=1 SIMPLE_RELEASE_LINK_THREADS=1
     export SIMPLE_FILE_WORKERS=1
 
-    if [ "$(uname -s 2>/dev/null || echo unknown)" = Darwin ]; then
+    if [ "$(host_os 2>/dev/null || echo unknown)" = macos ]; then
         macci_toolchain_receipt --out "$_rj_out/toolchain_receipt.sdn" || return 1
         _rj_tc_dig=$(awk '/^effective_toolchain_digest:/ { print $2; exit }' "$_rj_out/toolchain_receipt.sdn")
     else
@@ -1194,7 +1195,7 @@ macci_run_job() {
     if [ "$_rj_disp" = "passed" ] && [ -n "$_rj_art" ]; then
         if [ -f "$_rj_art" ]; then
             _rj_adig=$(host_sha256_file "$_rj_art")
-            if [ "$(uname -s 2>/dev/null || echo unknown)" = Darwin ] && file -b "$_rj_art" 2>/dev/null | grep -q "Mach-O"; then
+            if [ "$(host_os 2>/dev/null || echo unknown)" = macos ] && file -b "$_rj_art" 2>/dev/null | grep -q "Mach-O"; then
                 if ! macci_check_binary "$_rj_art" --deployment-target "$_rj_dep" --profile "$_rj_var" --out "$_rj_out/binary_check.sdn"; then
                     _rj_disp="failed"
                     _rj_first_diag="binary_check_failed"
@@ -1517,7 +1518,7 @@ EOF
     _chk "provider queue delay recorded separately" grep -q '^provider_queue_delay_seconds: 7$' "$_st/timeout_out/job_receipt.sdn"
 
     echo "== 2. Cutover 2: Hosted vs Local receipt parity & native Darwin binary/check runners =="
-    if [ "$(uname -s 2>/dev/null || echo unknown)" = Darwin ] && [ "$(uname -m 2>/dev/null || echo unknown)" = arm64 ]; then
+    if [ "$(host_os 2>/dev/null || echo unknown)" = macos ] && [ "$(host_arch 2>/dev/null || echo unknown)" = aarch64 ]; then
         _chk "live arm64 inventory succeeds" macci_inventory --worker-id selftest-mac --out "$_st/inv.sdn"
         _chk "live toolchain receipt succeeds" macci_toolchain_receipt --out "$_st/tc.sdn"
         _chk "run-checks darwin_sdk_loader_smoke passes" \
