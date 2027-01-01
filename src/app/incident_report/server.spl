@@ -115,7 +115,7 @@ fn _single_header(http: HttpRequest, name: text) -> text:
     if count == 1: found else: ""
 
 # Store one encoded record. The code is the whole answer for that record.
-fn _record_code(spool_dir: text, encoded: text) -> text:
+fn _record_code(store: OccurrenceStoreV1, encoded: text) -> text:
     if encoded.byte_len() > INCIDENT_MAX_RECORD_BYTES_V1:
         return "record_too_large"
     val decoded = match incident_decode_sdn_v1(encoded):
@@ -124,7 +124,6 @@ fn _record_code(spool_dir: text, encoded: text) -> text:
     val record = match incident_masked_record_v1(decoded):
         case Some(value): value
         case None: return "record_contains_secret"
-    var store = OccurrenceStoreV1.default_at(spool_dir)
     match store.write_occurrence(record):
         case Ok(OccurrenceWriteOutcomeV1.Written): "recorded"
         case Ok(OccurrenceWriteOutcomeV1.AlreadyRecorded): "already_recorded"
@@ -153,7 +152,7 @@ fn _record_status(code: text) -> HttpStatus:
 fn _ingest(config: IncidentServerConfigV1, http: HttpRequest) -> HttpResponse:
     if _single_header(http, "content-type").lower() != "application/sdn":
         return _reply(HttpStatus.BadRequest, "content_type_rejected")
-    val code = _record_code(config.spool_dir, http.body)
+    val code = _record_code(OccurrenceStoreV1.default_at(config.spool_dir), http.body)
     _reply(_record_status(code), code)
 
 # The records of exactly {"records": ["...", ...]}, or the code of the refusal.
@@ -190,8 +189,10 @@ fn _ingest_batch(config: IncidentServerConfigV1, http: HttpRequest) -> HttpRespo
         case Ok(found): found
         case Err(code): return _reply(if code == "batch_malformed": HttpStatus.BadRequest else: HttpStatus.PayloadTooLarge, code)
     var results: [text] = []
+    # One store for the batch: it measures each spool file once, not per record.
+    val store = OccurrenceStoreV1.default_at(config.spool_dir)
     for encoded in records:
-        val code = _record_code(config.spool_dir, encoded)
+        val code = _record_code(store, encoded)
         results.push("\"" + code + "\"")
     _reply_json("\{\"results\":[" + results.join(",") + "]\}")
 

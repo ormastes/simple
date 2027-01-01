@@ -43,13 +43,15 @@ The reporting program only writes to its spool directory and never waits for the
 network. `send` makes one pass and ends, so start it from a timer. It prints
 counts only, and it fails when the pass ended early.
 
-- The address must be `https://`; certificates are checked and redirects are not
-  followed. `http://` is accepted only for `127.x.x.x`.
-- The native C runtime has no TLS on Linux, macOS and FreeBSD. A program built with
-  it cannot reach an `https://` server and reports `the server did not answer`.
+- The address must be `https://` with a lower-case host; certificates are checked
+  against the roots of the system and redirects are not followed. `http://` is
+  accepted only for `127.0.0.1`. Only IPv4 addresses are tried.
+- `the server was reached, but TLS failed` means that the certificate is not
+  trusted on this host, or that the program was built without TLS.
 - Records are masked before they leave the host, as the server does it.
 - A record may be sent twice, for example after a crash; the server stores it once.
-- When the server does not answer within 10 s, is full, or gives an unknown answer,
+- When the server does not answer within 10 s (over https also after 5 s of silence),
+  is full, or gives an unknown answer or one over 64 KiB,
   nothing is sent until a delay has passed. It doubles from 1 s to at most
   5 minutes, without an end, and batches get smaller.
 - HTTP 401, 403, 404, 405 and redirects mean a wrong token or address. The pass
@@ -61,6 +63,11 @@ counts only, and it fails when the pass ended early.
   `missing` counts records that were deleted or damaged before they were sent.
 - A damaged file in the outbox stops new records from being queued; the message
   names it. Delete that file: its record is sent again and stored once.
+- After a change of `--server` every spool record is sent to the new one. When the
+  outbox has no room, entries the old server acknowledged are removed, oldest
+  first; going back to it sends those records again, and it stores them once.
+  Entries it never acknowledged stay and take up room: delete them when that
+  server is gone. To send to two servers, give each its own outbox.
 - One pass queues at most 128 new records. The spool and the outbox hold 1024
   files each.
 
@@ -122,5 +129,5 @@ secrets, not all of them: treat the answers as confidential.
 | connections at once | 4 |
 
 Requests are handled one after the other. A silent client delays the others by up
-to 5 s, also without a token, and a full batch can hold them up for 4 to 10 s when the server runs
-in the interpreter.
+to 5 s, also without a token, and a full batch can hold them up for
+several seconds when the server runs in the interpreter.

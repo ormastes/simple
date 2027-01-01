@@ -1,0 +1,147 @@
+"""One POST whose answer is never read past a limit.
+
+The general HTTP client reads up to 64 MiB before its caller sees a byte. Here a
+server that sends too much, or never ends, is cut off at the limit or the deadline.
+Certificates are checked against the roots of the system, and no redirect is followed.
+
+ponytail: the request is HTTP/1.0, so a server cannot answer in chunks; write a
+chunked reader if a proxy refuses HTTP/1.0. Only IPv4 addresses are tried.
+"""
+
+use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
+use std.io_runtime.{time_now_monotonic_ms}
+use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{BoundedHttpTargetV1, bounded_http_ipv4_v1}
+use std.nogc_sync_mut.io.host_dns.{host_dns_lookup}
+use std.nogc_sync_mut.io.tcp.{TcpStream}
+use std.nogc_sync_mut.io.tls_stream_client.{
+    tls_stream_close, tls_stream_connect_address, tls_stream_read_bytes_timeout, tls_stream_write_timeout
+}
+
+const _TIMEOUT_MS: i64 = 10000
+const _ANSWER_MAX_BYTES: i64 = 65536
+const _READ_BYTES: i64 = 8192
+# The failures, worded to follow "the server ".
+pub const CAPPED_POST_NO_ANSWER_V1: text = "did not answer"
+pub const CAPPED_POST_TOO_LONG_V1: text = "gave an answer over 64 KiB"
+pub const CAPPED_POST_NO_TLS_V1: text = "was reached, but TLS failed: its certificate is not trusted here, or this program was built without TLS"
+
+@allow(primitive_api)  # reason: raw wire value; HttpStatus has no unlisted code
+pub struct CappedAnswerV1:
+    status: i64
+    body: text
+
+fn _remaining(deadline: i64) -> Result<i64, text>:
+    val left = deadline - time_now_monotonic_ms()
+    if left <= 0: Err(CAPPED_POST_NO_ANSWER_V1) else: Ok(left)
+
+# Bytes up to and including the blank line after the headers, or 0.
+fn _head_bytes(bytes: [u8]) -> i64:
+    var at = 3
+    while at < bytes.len():
+        if bytes[at] == 10u8 and bytes[at - 1] == 13u8 and bytes[at - 2] == 10u8 and bytes[at - 3] == 13u8:
+            return at + 1
+        at = at + 1
+    0
+
+# Status and declared body bytes (-1 when not declared).
+fn _head_fields(head: text) -> Result<(i64, i64), text>:
+    val lines = head.split("\r\n")
+    val start = lines[0].split(" ")
+    if not lines[0].starts_with("HTTP/1.") or start.len() < 2:
+        return Err(CAPPED_POST_NO_ANSWER_V1)
+    val status = start[1].parse_i64() ?? 0
+    if status < 100 or status > 599:
+        return Err(CAPPED_POST_NO_ANSWER_V1)
+    var declared = -1
+    for line in lines:
+        if line.lower().starts_with("content-length:"):
+            declared = line.split(":")[1].trim().parse_i64() ?? -1
+    Ok((status, declared))
+
+fn _exchange(
+    request: text,
+    deadline: i64,
+    write: fn(text, i64) -> Result<i64, text>,
+    read: fn(i64, i64) -> Result<[u8], text>
+) -> Result<CappedAnswerV1, text>:
+    var rest = request
+    while rest != "":
+        val written = write(rest, _remaining(deadline)?)?
+        if written <= 0:
+            return Err(CAPPED_POST_NO_ANSWER_V1)
+        rest = rest.substring(written)
+    var bytes: [u8] = []
+    var head = 0
+    var status = 0
+    var end = -1
+    while end < 0 or bytes.len() < end:
+        # One byte more than the limit tells a full answer from a longer one.
+        val room = _ANSWER_MAX_BYTES + 1 - bytes.len()
+        if room <= 0 or end > _ANSWER_MAX_BYTES:
+            return Err(CAPPED_POST_TOO_LONG_V1)
+        val chunk = read(if room < _READ_BYTES: room else: _READ_BYTES, _remaining(deadline)?)?
+        if chunk.len() == 0:
+            break
+        bytes = bytes + chunk
+        if head == 0:
+            head = _head_bytes(bytes)
+            if head > 0:
+                val fields = _head_fields(validated_utf8_bytes_to_text_linear(bytes.slice(0, head))?)?
+                status = fields.0
+                if fields.1 >= 0:
+                    end = head + fields.1
+    if head == 0 or bytes.len() < end:
+        return Err(CAPPED_POST_NO_ANSWER_V1)
+    val last = if end < 0: bytes.len() else: end
+    Ok(CappedAnswerV1(status: status, body: validated_utf8_bytes_to_text_linear(bytes.slice(head, last)) ?? ""))
+
+fn _over_tcp(stream: TcpStream, request: text, deadline: i64) -> Result<CappedAnswerV1, text>:
+    val answer = _exchange(request, deadline,
+        \data, ms: _tcp_write(stream, data, ms),
+        \count, ms: _tcp_read(stream, count, ms))
+    val _closed = stream.close()
+    answer
+
+fn _tcp_write(stream: TcpStream, data: text, ms: i64) -> Result<i64, text>:
+    if stream.set_write_timeout(Some(ms)).is_err():
+        return Err(CAPPED_POST_NO_ANSWER_V1)
+    match stream.write_text_partial(data):
+        case Ok(written): Ok(written)
+        case Err(_): Err(CAPPED_POST_NO_ANSWER_V1)
+
+fn _tcp_read(stream: TcpStream, count: i64, ms: i64) -> Result<[u8], text>:
+    if stream.set_read_timeout(Some(ms)).is_err():
+        return Err(CAPPED_POST_NO_ANSWER_V1)
+    match stream.read(count):
+        case Ok(chunk): Ok(chunk)
+        case Err(_): Err(CAPPED_POST_NO_ANSWER_V1)
+
+fn _over_tls(handle: i64, request: text, deadline: i64) -> Result<CappedAnswerV1, text>:
+    val answer = _exchange(request, deadline,
+        \data, ms: tls_stream_write_timeout(handle, data, ms),
+        \count, ms: tls_stream_read_bytes_timeout(handle, count, ms))
+    val _closed = tls_stream_close(handle)
+    match answer:
+        case Err(reason) if reason != CAPPED_POST_TOO_LONG_V1: Err(CAPPED_POST_NO_ANSWER_V1)
+        case _: answer
+
+pub fn capped_post_json_v1(target: BoundedHttpTargetV1, token: text, body: text) -> Result<CappedAnswerV1, text>:
+    """The answer of the server, or why there is none."""
+    val deadline = time_now_monotonic_ms() + _TIMEOUT_MS
+    val request = ("POST {target.path} HTTP/1.0\r\nHost: {target.host}:{target.port}\r\nAuthorization: Bearer " + token +
+        "\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {body.byte_len()}\r\n\r\n" + body)
+    # ponytail: the lookup has the time limit of the system, not this one.
+    val found = if bounded_http_ipv4_v1(target.host): target.host else: host_dns_lookup(target.host)
+    for address in found.split(","):
+        if not bounded_http_ipv4_v1(address.trim()):
+            continue
+        if target.tls:
+            if val Ok(handle) = tls_stream_connect_address(address.trim(), target.port, target.host, _remaining(deadline)?):
+                return _over_tls(handle, request, deadline)
+        if val Ok(stream) = TcpStream.connect_timeout("{address.trim()}:{target.port}", _remaining(deadline)?):
+            if not target.tls:
+                return _over_tcp(stream, request, deadline)
+            # Nothing is sent without TLS; this only tells the two failures apart.
+            val _closed = stream.close()
+            return Err(CAPPED_POST_NO_TLS_V1)
+    Err(CAPPED_POST_NO_ANSWER_V1)
