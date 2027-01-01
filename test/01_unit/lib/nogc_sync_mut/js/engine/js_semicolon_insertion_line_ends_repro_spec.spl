@@ -1,0 +1,42 @@
+# @cover src/lib/nogc_sync_mut/js/engine/parser.spl
+# Reproducer for js_semicolon_insertion_missed_line_ends_2026-12-31.
+# Covers all six missed ASI line-end cases:
+# (a) regex literal, (b) keyword-named property (Symbol.for('q'), m.default),
+# (c) variable named `from`, (d) `i`, `++`, `j` on three lines,
+# (e) U+2028 line separator, (f) block `{ ... }` opening the next line.
+
+use std.spec.{describe, it, expect}
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.nogc_sync_mut.js.engine.runtime.{JsRuntime}
+
+fn run_js(source: text) -> text:
+    var rt = JsRuntime.new_browser(JsLogger.new("js-asi-repro", LogLevel.Error))
+    match rt.eval(source):
+        Ok(JsValue.String(s)): s
+        Ok(other): "not a string: {other}"
+        Err(e): "Error: {e}"
+
+describe "JS automatic semicolon insertion on missed line ends (reproducer)":
+    it "inserts a semicolon after a line ending in a regex literal":
+        val src = "(function()\{\nlet r = /ab/\nlet x = 1\nreturn r.test('ab') + ',' + x\n\})()"
+        expect(run_js(src)).to_equal("true,1")
+
+    it "inserts a semicolon after keyword-named properties Symbol.for('q') and m.default":
+        val src = "(function()\{\nlet s = Symbol.for('q')\nlet m = \{ default: 7 \}\nlet a = m.default\nlet b = 3\nreturn [s === Symbol.for('q'), a, b].join()\n\})()"
+        expect(run_js(src)).to_equal("true,7,3")
+
+    it "inserts a semicolon after a line ending in a variable named from":
+        val src = "(function()\{\nlet from = 5\nlet a = from\nlet b = 6\nreturn a + ',' + b\n\})()"
+        expect(run_js(src)).to_equal("5,6")
+
+    it "parses i, ++, j on three lines as i; ++j;":
+        val src = "(function()\{\nlet i = 1, j = 2\ni\n++\nj\nreturn i + ',' + j\n\})()"
+        expect(run_js(src)).to_equal("1,3")
+
+    it "inserts a semicolon at U+2028 line separator":
+        val src = "(function()\{\nlet a = 1\u{2028}let b = 2\u{2028}return String(a + b)\n\})()"
+        expect(run_js(src)).to_equal("3")
+
+    it "inserts a semicolon before a block opening the next line":
+        val src = "(function()\{\nlet a = 1\n\{ let b = 2; a = a + b \}\nreturn String(a)\n\})()"
+        expect(run_js(src)).to_equal("3")
