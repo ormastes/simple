@@ -211,3 +211,13 @@ links here BEFORE committing, so the next agent starts from the current
 project state.
 
 Template: `.spipe/spipe/doc/00_llm_process/template/feature_skill.md`
+
+## Liquid (`liquid3d.spl`)
+
+- Particles (weakly compressible SPH), flat or 3D. Walls are particles of a wall body, which
+  can move and tells the force on it. Rigid bodies of `PhysicsWorld3D` do not take part.
+- Keep `WALL_DAMPING`: without it particles went through the walls, 1 was too little in a
+  coarse 3D tank. It acts along the wall normal only; along the line between two particles
+  it also slowed liquid that slides past.
+- `list_pairs` serves many steps (`LIST_MARGIN`) and never pairs wall with wall.
+- Manual and cases: `test/03_system/engine/physics_3d/liquid3d_manual_spec.spl`.
