@@ -95,6 +95,120 @@ use compiler.mir._MirLoweringExpr.expr_binary_ops_v1.*
 fn _sffi_enum_discriminant<T>(value: T) -> i64:
     compiler_value_discriminant<T>(value)
 
+fn mir_type_lists_equal_v1(xs: [MirType], ys: [MirType]) -> bool:
+    if xs.len() != ys.len():
+        return false
+    var i = 0
+    while i < xs.len():
+        if not mir_types_equal_v1(xs[i], ys[i]):
+            return false
+        i = i + 1
+    true
+
+fn mir_types_equal_v1(a: MirType, b: MirType) -> bool:
+    match a.kind:
+        case MirTypeKind.I8:
+            match b.kind:
+                case MirTypeKind.I8: true
+                case _: false
+        case MirTypeKind.I16:
+            match b.kind:
+                case MirTypeKind.I16: true
+                case _: false
+        case MirTypeKind.I32:
+            match b.kind:
+                case MirTypeKind.I32: true
+                case _: false
+        case MirTypeKind.I64:
+            match b.kind:
+                case MirTypeKind.I64: true
+                case _: false
+        case MirTypeKind.U8:
+            match b.kind:
+                case MirTypeKind.U8: true
+                case _: false
+        case MirTypeKind.U16:
+            match b.kind:
+                case MirTypeKind.U16: true
+                case _: false
+        case MirTypeKind.U32:
+            match b.kind:
+                case MirTypeKind.U32: true
+                case _: false
+        case MirTypeKind.U64:
+            match b.kind:
+                case MirTypeKind.U64: true
+                case _: false
+        case MirTypeKind.F32:
+            match b.kind:
+                case MirTypeKind.F32: true
+                case _: false
+        case MirTypeKind.F64:
+            match b.kind:
+                case MirTypeKind.F64: true
+                case _: false
+        case MirTypeKind.Bool:
+            match b.kind:
+                case MirTypeKind.Bool: true
+                case _: false
+        case MirTypeKind.Char:
+            match b.kind:
+                case MirTypeKind.Char: true
+                case _: false
+        case MirTypeKind.Unit:
+            match b.kind:
+                case MirTypeKind.Unit: true
+                case _: false
+        case MirTypeKind.Never:
+            match b.kind:
+                case MirTypeKind.Never: true
+                case _: false
+        case MirTypeKind.Opaque(an):
+            match b.kind:
+                case MirTypeKind.Opaque(bn): an == bn
+                case _: false
+        case MirTypeKind.Struct(asym):
+            match b.kind:
+                case MirTypeKind.Struct(bsym): asym.id == bsym.id
+                case _: false
+        case MirTypeKind.Enum(asym):
+            match b.kind:
+                case MirTypeKind.Enum(bsym): asym.id == bsym.id
+                case _: false
+        case MirTypeKind.Bits(aw, asigned):
+            match b.kind:
+                case MirTypeKind.Bits(bw, bsigned): aw == bw and asigned == bsigned
+                case _: false
+        case MirTypeKind.Ptr(ap, am):
+            match b.kind:
+                case MirTypeKind.Ptr(bp, bm): am == bm and mir_types_equal_v1(ap, bp)
+                case _: false
+        case MirTypeKind.Ref(ar, am):
+            match b.kind:
+                case MirTypeKind.Ref(br, bm): am == bm and mir_types_equal_v1(ar, br)
+                case _: false
+        case MirTypeKind.Array(ae, asz):
+            match b.kind:
+                case MirTypeKind.Array(be, bsz): asz == bsz and mir_types_equal_v1(ae, be)
+                case _: false
+        case MirTypeKind.Slice(ae):
+            match b.kind:
+                case MirTypeKind.Slice(be): mir_types_equal_v1(ae, be)
+                case _: false
+        case MirTypeKind.Dict(ak, av):
+            match b.kind:
+                case MirTypeKind.Dict(bk, bv): mir_types_equal_v1(ak, bk) and mir_types_equal_v1(av, bv)
+                case _: false
+        case MirTypeKind.Tuple(a_elems):
+            match b.kind:
+                case MirTypeKind.Tuple(b_elems): mir_type_lists_equal_v1(a_elems, b_elems)
+                case _: false
+        case MirTypeKind.Result(aok, aerr):
+            match b.kind:
+                case MirTypeKind.Result(bok, berr): mir_types_equal_v1(aok, bok) and mir_types_equal_v1(aerr, berr)
+                case _: false
+        case _: false
+
 impl MirLowering:
     me infer_empty_array_elem_hir_type(container: LocalId, value_local: LocalId):
         """Adopt the stored elements' type for an unannotated array.
@@ -291,12 +405,26 @@ impl MirLowering:
             val id = alt.ids[i]
             val alt_state = alt.states[i]
             val cur_state = if self.inferred_array_elem_state.contains(id): self.inferred_array_elem_state[id] else: 0
-            var same = cur_state == alt_state and cur_state != 2
+            var same = cur_state == alt_state
             if same:
                 if val cur_ht = self.find_local_hir_type(id):
                     same = hir_types_equal(cur_ht, alt.hir_types[i])
+                elif cur_state == 2 and self.local_declared_untyped_list_v1(id):
+                    val any_list_ht = HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Any, span: Span.empty()), None), span: Span.empty())
+                    same = hir_types_equal(any_list_ht, alt.hir_types[i])
                 else:
                     same = false
+            if same:
+                val cur_has_elem = self.runtime_elem_value_type.contains(id)
+                if cur_has_elem != alt.has_elem_mir[i]:
+                    same = false
+                elif cur_has_elem:
+                    same = mir_types_equal_v1(self.runtime_elem_value_type[id], alt.elem_mir_types[i])
+            if same:
+                if val cur_mt = self.local_mir_type_of(LocalId(id: id)):
+                    same = alt.has_local_mir[i] and mir_types_equal_v1(cur_mt, alt.local_mir_types[i])
+                else:
+                    same = not alt.has_local_mir[i]
             if not same:
                 self.read_as_list_of_any_v1(LocalId(id: id))
             i = i + 1

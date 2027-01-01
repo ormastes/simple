@@ -2124,6 +2124,10 @@ static only, with no refcount and no struct header:
 - A field access is quiet only for a stored field (a method can be called without parentheses), and nothing is quiet in
   a program with advice (`advice_follows`: advice is woven after the lowering). The token functions are in
   `returned_struct_owner_token_v1.spl`.
+- **A for loop frees its copy of a record (`returned_struct_loop_copy_v1.spl`):** `for it in items` copies each record; the body
+  frees it at the end of the turn and on each exit when every call that got it is a confirmed lend
+  (`param_copy_lend_confirmed`) and the token is current. An exit counts only the lends that stand before it
+  (`release_edge_end`). Row: `native_loop_struct_copy_release_spec.spl`.
 
 ## Narrow integer results (2026-12-22)
 
