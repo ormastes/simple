@@ -1655,7 +1655,7 @@ impl MirLowering:
 
         if receiver_is_dict and (method == "values" or method == "keys") and args.len() == 0:
             val receiver_local = if dict_recv_lowered: dict_recv_local else: self.lower_expr(receiver)
-            if val dict_keys_typed = self.lower_dict_keys_or_values_array(receiver_local, method):
+            if val dict_keys_typed = self.lower_dict_keys_or_values_array(receiver_local, method, Some(receiver)):
                 return dict_keys_typed
             return receiver_local
 
@@ -1927,20 +1927,35 @@ impl MirLowering:
                     case _: ()
             if not set_fn_lowered:
                 value_local = self.lower_expr(value_expr)
-            var set_dict_slot_handled = false
+            var has_concrete_set_slot = false
             if val dict_type = set_dict_type:
                 match dict_type.kind:
                     case HirTypeKind.Dict(_, slot):
-                        set_dict_slot_handled = true
-                        if slot.kind == HirTypeKind.Any:
-                            value_local = self.box_value_for_any_v1(value_local, value_expr)
-                        elif (self.hir_type_is_bare_type_param(slot) and not self.current_fn_is_class_erased_container_method_v1()):
-                            value_local = self.box_unit_for_any_v1(value_local)
-                        elif self.is_scalar_optional_type(slot) or self.is_text_optional_type_v1(slot):
-                            value_local = self.scalar_option_word_v1(value_local, false)
-                        value_local = self.option_payload_for_slot_v1(value_expr, value_local, slot)
+                        match slot.kind:
+                            case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
+                            case _:
+                                has_concrete_set_slot = true
+                                if slot.kind == HirTypeKind.Any:
+                                    value_local = self.box_value_for_any_v1(value_local, value_expr)
+                                elif (self.hir_type_is_bare_type_param(slot) and not self.current_fn_is_class_erased_container_method_v1()):
+                                    value_local = self.box_unit_for_any_v1(value_local)
+                                elif self.is_scalar_optional_type(slot):
+                                    value_local = self.scalar_option_slot_word_v1(value_local, slot)
+                                elif self.is_text_optional_type_v1(slot):
+                                    value_local = self.scalar_option_word_v1(value_local, false)
+                                else:
+                                    value_local = self.option_payload_for_slot_v1(value_expr, value_local, slot)
                     case _: ()
-            if not set_dict_slot_handled:
+            if not has_concrete_set_slot:
+                if val opt_ty = self.scalar_option_handle_type_v1(value_local):
+                    match opt_ty.kind:
+                        case HirTypeKind.Optional(opt_inner):
+                            match opt_inner.kind:
+                                case HirTypeKind.Float(_):
+                                    if not self.runtime_elem_value_type.contains(receiver_local.id):
+                                        self.runtime_elem_value_type[receiver_local.id] = self.lower_type(opt_inner)
+                                case _: ()
+                        case _: ()
                 value_local = self.scalar_option_word_v1(value_local, false)
             var actual_wb_base = wb_base
             if wb_deferred:

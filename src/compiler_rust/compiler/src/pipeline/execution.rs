@@ -1456,7 +1456,7 @@ impl CompilerPipeline {
         // Drop unreachable dead functions (e.g. unreferenced stdlib helpers)
         // before checking standalone native compilability so an unused imported
         // helper with `.?` never blocks a native executable that never reaches it.
-        let non_compilable: HashSet<String> = if !options.shared && !bootstrap_mode {
+        let non_compilable: HashSet<String> = if !options.shared {
             let reachable_names = crate::mir::reachable_function_names(&mir_module);
             let referenced_names = crate::mir::referenced_function_names(&mir_module);
             let active_tails: HashSet<String> = reachable_names
@@ -1484,20 +1484,18 @@ impl CompilerPipeline {
 
         if !non_compilable.is_empty() {
             // A standalone native binary has NO embedded interpreter: rewriting
-            // calls into `rt_interp_call` (the hybrid-execution fallback) makes
-            // every such call silently resolve to NIL at runtime (exit code 3),
+            // calls into `rt_interp_call` (the hybrid-execution fallback) leaves
+            // the callee bodies unemitted and traps at runtime (exit 70),
             // because no interpreter handler is ever registered in the linked
-            // binary (interpreter_bridge.rs `default_interp_call`). The callee
-            // bodies are then never emitted at all. Fail loudly instead of
-            // shipping a binary with missing program bodies.
-            // See doc/08_tracking/bug/native_aot_missing_program_body_exit3_2026-07-19.md.
+            // binary (interpreter_bridge.rs `default_interp_call` / C runtime
+            // `rt_interp_call`). Fail loudly at compile time instead of shipping
+            // a binary with missing program bodies.
+            // See doc/08_tracking/bug/native_aot_missing_program_body_exit3_2026-07-19.md
+            // and doc/08_tracking/bug/db/seed_native_interp_call_switch_returns_nil_2026-12-23.sdn.
             //
-            // Escape hatches (warning + old behavior):
+            // Escape hatch (warning + runtime trap):
             //   - SIMPLE_NATIVE_ALLOW_INTERP_CALLS=1 (explicit debugging opt-in)
-            //   - bootstrap mode (SIMPLE_BOOTSTRAP=1), which already tolerates an
-            //     incomplete native surface via weak stubs and must not brick.
-            let allow_interp_calls =
-                bootstrap_mode || std::env::var("SIMPLE_NATIVE_ALLOW_INTERP_CALLS").as_deref() == Ok("1");
+            let allow_interp_calls = std::env::var("SIMPLE_NATIVE_ALLOW_INTERP_CALLS").as_deref() == Ok("1");
             let mut flagged: Vec<String> = non_compilable
                 .iter()
                 .map(|name| {
@@ -1512,7 +1510,7 @@ impl CompilerPipeline {
             if allow_interp_calls {
                 eprintln!(
                     "warning: {} function(s) require interpreter fallback; calls to them will \
-                     silently return nil in this standalone native binary:\n{}",
+                     terminate with a runtime error (exit 70) in this standalone native binary:\n{}",
                     non_compilable.len(),
                     flagged.join("\n")
                 );
@@ -1523,10 +1521,10 @@ impl CompilerPipeline {
                 );
             } else {
                 let ctx = ErrorContext::new().with_code(codes::UNSUPPORTED_FEATURE).with_help(
-                    "These constructs have no native codegen yet; in a standalone binary, calls \
-                         to the flagged functions would silently return nil (exit 3) instead of \
-                         running. Rewrite the flagged constructs, or set \
-                         SIMPLE_NATIVE_ALLOW_INTERP_CALLS=1 to build anyway with the old behavior.",
+                    "These constructs have no native codegen yet; a standalone native binary \
+                     has no embedded interpreter, so calls to the flagged functions cannot run \
+                     (and abort with exit 70 if forced). Rewrite the flagged constructs, or set \
+                     SIMPLE_NATIVE_ALLOW_INTERP_CALLS=1 to build anyway with runtime trap stubs.",
                 );
                 return Err(CompileError::semantic_with_context(
                     format!(

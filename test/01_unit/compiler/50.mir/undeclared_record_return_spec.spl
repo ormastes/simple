@@ -1,0 +1,139 @@
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_callable_types.spl
+# @cover src/compiler/20.hir/hir_lowering/module_surface_declarations.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A function that ends in a record constructor returns the record
+
+Reproducer for `native_undeclared_return_call_tail_is_unit_2026-12-30`: a
+function without `-> T` whose last expression is `Doc(a: 7)` returned nothing,
+because a constructor looks like a call. Its caller got null and read whatever
+lay there. A constructor is certain, so the return type is the record.
+
+Two of the programs have the shape of the helpers that failed in CI: `_mk_codex`
+of a session profile and `_template_doc` of a mail merge, both with statements
+before the constructor.
+
+Every module is lowered alone, as in a build, then to LLVM IR; clang builds it
+and it is run. The C side stands in for the runtime.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_write, dir_create_all, cwd_process, process_run_timeout}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.llvm_capability.{find_clang_portable}
+
+# The IR of each module, or one text that starts with "error: ".
+fn irs_of(names: [text], sources: [text]) -> [text]:
+    var modules: Dict<text, ParserModule> = {}
+    var files: [SourceFile] = []
+    for i in 0..names.len():
+        val path = names[i] + ".spl"
+        modules[names[i]] = parse_full_frontend(sources[i], path, names[i], Logger(level: 0))
+        files.push(SourceFile(path: path, content: sources[i], module_name: names[i]))
+    val surfaces = module_surfaces_from_modules(modules, files).unwrap()
+    var hirs: [HirModule] = []
+    var prescan: Dict<text, HirModule> = {}
+    for name in names:
+        var lowering = hirlowering_for_module(name, surfaces)
+        # As the driver does it: the module is known by its path.
+        lowering.begin_module(name + ".spl")
+        val hir = lowering.lower_module(modules[name])
+        for error in lowering.errors:
+            if not error.message.starts_with("[W-"): return ["error: hir {name}: {error.message}"]
+        hirs.push(hir)
+        prescan[name] = hir
+    var irs: [text] = []
+    for i in 0..names.len():
+        var lowering = MirLowering.new(hirs[i].symbols)
+        for name in names: lowering.prescan_module_struct_names(prescan, name)
+        val mir = lowering.lower_module(hirs[i], [hirs[i]], i + 1 == names.len())
+        for error in lowering.errors: return ["error: mir {names[i]}: {error.message}"]
+        for advisory in lowering.mir_advisories:
+            if advisory.message.starts_with("W-UNIT-VALUE-USED"): return ["error: " + advisory.message]
+        var llvm = MirToLlvm.create(names[i], CodegenTarget.Host, None)
+        irs.push(llvm.translate_module(mir))
+        if llvm.codegen_errors.len() > 0: return ["error: llvm: " + llvm.codegen_errors[0]]
+    irs
+
+val C_SIDE = "#include <stdio.h>\n#include <stdlib.h>\ntypedef long long W;\n_Bool rt_is_none(W v) \{ return v == 3 || v == 0; \}\nvoid* rt_alloc(W n) \{ return calloc(1, n); \}\nvoid* rt_struct_alloc_typed(W a, W b) \{ return calloc(16, 8); \}\nW rt_num_box_rc_retain(W v) \{ return v; \}\nW rt_num_box_rc_release(W v) \{ return 0; \}\nW rt_enum_id(W v) \{ return -1; \}\n"
+
+# What `go(7)` of the last module gives.
+fn answer(run: text, names: [text], sources: [text]) -> text:
+    val irs = irs_of(names, sources)
+    if irs[0].starts_with("error: "): return irs[0]
+    val dir = cwd_process() + "/build/test/undeclared_record_return"
+    expect(dir_create_all(dir)).to_equal(true)
+    var args = ["-O1", "-Wno-override-module"]
+    for i in 0..names.len():
+        expect(file_write("{dir}/{run}{i}.ll", irs[i])).to_equal(true)
+        args.push("{dir}/{run}{i}.ll")
+    val last = names[names.len() - 1]
+    expect(file_write("{dir}/{run}.c", C_SIDE + "extern W go(W) __asm__(\"{last}.go\");\nint main(void) \{ printf(\"%lld\", go(7)); return 0; \}\n")).to_equal(true)
+    args = args + ["{dir}/{run}.c", "-o", "{dir}/{run}.exe"]
+    val (_, cerr, crc) = process_run_timeout(find_clang_portable(), args, 120000)
+    if crc != 0: return "clang: " + cerr
+    val (out, err, rc) = process_run_timeout("{dir}/{run}.exe", [], 60000)
+    if rc != 0: "exit {rc} {err}" else: out
+
+val DOC = "struct Doc:\n    a: i64\n    b: i64\n\nfn b_of(d: Doc) -> i64:\n    d.b\n\nfn mk(n: i64):\n    Doc(a: 1, b: n)\n\n"
+
+describe "a function without a return type that ends in a constructor":
+    it "gives the record to an argument":
+        expect(answer("arg", ["m"], [DOC + "pub fn go(n: i64) -> i64:\n    b_of(mk(n))\n"])).to_equal("7")
+
+    it "gives the record to a field access":
+        expect(answer("field", ["m"], [DOC + "pub fn go(n: i64) -> i64:\n    mk(n).b\n"])).to_equal("7")
+
+    it "gives the record to a val":
+        expect(answer("bind", ["m"], [DOC + "pub fn go(n: i64) -> i64:\n    val d = mk(n)\n    d.b\n"])).to_equal("7")
+
+    it "gives the record to a return":
+        expect(answer("ret", ["m"], [DOC + "fn relay(n: i64) -> Doc:\n    return mk(n)\n\npub fn go(n: i64) -> i64:\n    relay(n).b\n"])).to_equal("7")
+
+    it "is known before its declaration":
+        expect(answer("order", ["m"], ["pub fn go(n: i64) -> i64:\n    mk(n).b\n\n" + DOC])).to_equal("7")
+
+    it "gives an object of a class":
+        expect(answer("class", ["m"], ["class Box:\n    a: i64\n    b: i64\n\nfn mk(n: i64):\n    Box(a: 1, b: n)\n\npub fn go(n: i64) -> i64:\n    val x = mk(n)\n    x.b\n"])).to_equal("7")
+
+    it "gives the record from a method":
+        expect(answer("method", ["m"], [DOC + "impl Doc:\n    fn next():\n        Doc(a: self.b, b: self.b + 1)\n\npub fn go(n: i64) -> i64:\n    val d = Doc(a: 1, b: n)\n    d.next().b\n"])).to_equal("8")
+
+    it "gives the record after other statements, like _mk_codex":
+        expect(answer("codex", ["m"], ["struct Profile:\n    model: i64\n    limit: i64\n    remote: bool\n\nfn limit_of(p: Profile) -> i64:\n    if p.remote: 0 else: p.limit\n\n" +
+            "fn _mk_codex(n: i64):\n    val base = n * 2\n    var limit = base\n    if n > 5:\n        limit = limit + 1\n    Profile(\n        model: 3,\n        limit: limit,\n        remote: false\n    )\n\n" +
+            "pub fn go(n: i64) -> i64:\n    limit_of(_mk_codex(n))\n"])).to_equal("15")
+
+val LIB = "pub struct Doc:\n    a: i64\n    b: i64\n\npub fn b_of(d: Doc) -> i64:\n    d.b\n\n"
+
+describe "a constructor of an imported record":
+    it "gives the record inside the module, like _template_doc":
+        expect(answer("template", ["lib", "m"], [LIB, "use lib.\{Doc, b_of\}\n\nfn _template_doc(n: i64):\n    val b = n + 1\n    Doc(a: 1, b: b)\n\npub fn go(n: i64) -> i64:\n    b_of(_template_doc(n)) + _template_doc(n).b\n"])).to_equal("16")
+
+    it "gives the record to a third module":
+        expect(answer("third", ["lib", "mid", "m"], [LIB, "use lib.\{Doc\}\n\npub fn mk(n: i64):\n    Doc(a: 1, b: n)\n", "use lib.\{Doc, b_of\}\nuse mid.\{mk\}\n\npub fn go(n: i64) -> i64:\n    b_of(mk(n)) + mk(n).b\n"])).to_equal("14")
+
+describe "an imported function without a return type that ends in a constructor":
+    it "gives the record":
+        expect(answer("imported", ["lib", "m"], [LIB + "pub fn mk(n: i64):\n    Doc(a: 1, b: n)\n", "use lib.\{Doc, b_of, mk\}\n\npub fn go(n: i64) -> i64:\n    val d = mk(n)\n    b_of(mk(n)) + d.b\n"])).to_equal("14")
+
+    it "gives the record when only the function is imported":
+        expect(answer("only", ["lib", "m"], [LIB + "pub fn mk(n: i64):\n    Doc(a: 1, b: n)\n", "use lib.\{mk\}\n\npub fn go(n: i64) -> i64:\n    mk(n).b\n"])).to_equal("7")
+
+describe "a function that ends in something else":
+    it "stays without a value when a bare return leaves it":
+        val irs = irs_of(["m"], [DOC + "fn maybe(n: i64):\n    if n > 3:\n        return\n    Doc(a: 1, b: n)\n\npub fn go(n: i64) -> i64:\n    maybe(n)\n    n\n"])
+        expect(irs[0]).to_contain("define void @m.maybe(")

@@ -758,3 +758,39 @@ After AOT safepoint striding + `cbz` (3 samples, `C` on X925 NEON):
 
 - **Remains `verification_pending` (not closed):** AOT native throughput improved ~20–40% on leaf predicates/conversions (`612k–748k` -> `847k–1,024k ops/ms`), matching JIT (`723k–1,163k`). However, `SIMPLE_CTYPE_BENCH_ENFORCE=1` still fails (`0.13x–0.43x` native/C; `0.11x–0.41x` JIT/C) because `clang -O2` NEON-vectorizes `bench_ctype_ref.c` (8 characters per vector step, `19–66 us` total), whereas Cranelift emits non-vectorized, non-unrolled scalar loops. Closing the remaining gap requires Cranelift loop vectorization/unrolling or switching the benchmark to LLVM.
 - **Wave 3 Windows x86_64 check (`365dfb3f313a`, seed `c843a8b703e7`):** `test/01_unit/lib/common/ctype_spec.spl` (`10/10 PASS`) and `test/05_perf/ctype/ctype_fast_path_spec.spl` (`2/2 PASS`) passed (`SIMPLE_CTYPE_BENCH_ENFORCE` unset); perf blocker (`blk_ctype_cranelift_simd`) remains open.
+
+## 2026-12-31 Wave 5F-73 Linux x86-64 S2_V4 LLVM Verification and noalloc Optimization (Remains OPEN)
+
+Host: `linux-x86_64`, `Ubuntu clang 23.1.9 -O2`, signed Stage-2 `S2_V4` LLVM binary (`/home/yoon/dev/bootstrap-stage2-tip-v4/stage2/x86_64-unknown-linux-gnu/simple`, `sha256: 970cac46e3870774fe6b69be11c50df26cb298dad2046173b39dc462d5b06fe1`).
+
+### 1. Root-Cause Diagnosis on S2_V4 LLVM
+
+Disassembly (`objdump -d`) of `bench_ctype.spl` compiled with `S2_V4` LLVM `--release` exposed two compiler-side bottlenecks before any library edit:
+
+1. **Per-temporary boxed-number RC calls inside `lib.common.ctype.*`:** `src/compiler/50.mir/array_move/boxed_number_rc_v1.spl` emitted 2 calls to `rt_num_box_rc_retain`/`rt_num_box_rc_release` inside every leaf predicate (`is_digit`, `is_upper`, `is_lower`, `is_alpha`) and 5-6 calls inside every composite predicate/conversion (`is_alnum`, `is_xdigit`, `is_space`, `to_lower`, `to_upper`), capping baseline `S2_V4` LLVM `--release` at `0.04x-0.11x` (non-LTO) and `0.06x-0.14x` (Full LTO) of `clang -O2`.
+2. **Separate per-module object link without LTO in single-file `compile`:** default `S2_V4 compile --format=native --backend=llvm --release` links `bench_ctype` and `lib.common.ctype` as separate `.o` objects without LTO, preventing cross-module inlining. Passing `--backend llvm --release --opt-level=aggressive --lto full --linker lld` to `S2_V4 native-build` enables cross-module LLVM Full LTO inlining.
+
+### 2. Optimization Landed
+
+- Added the `noalloc` function attribute to all 16 pure integer/bool functions in `src/lib/common/ctype.spl` (zero API change, `version_bump_required: 0`). Disassembly confirms every `lib.common.ctype.*` function now lowers to 4-5 branchless x86-64 instructions with zero `rt_num_box_rc_*` calls.
+- Wired optional `SIMPLE_CTYPE_BENCH_BACKEND=llvm` (with `--opt-level=aggressive --lto full --linker lld`) and `SIMPLE_INTERP_BIN` into `test/05_perf/ctype/run_ctype_benchmarks.shs` and its byte-identical legacy mirror `test/perf/ctype/run_ctype_benchmarks.shs`, preserving the `0.50x` enforcement floor and `check-ctype-benchmark-enforcement.shs` (5/5 PASS).
+
+### 3. Live 5-Sample Benchmark Table (`run_ctype_benchmarks.shs`, `SIMPLE_CTYPE_BENCH_BACKEND=llvm`, `CC=clang`, `SAMPLES=5`)
+
+| benchmark | `clang -O2` ops/ms | seed interp/JIT ops/ms | `S2_V4` LLVM LTO ops/ms | `native/C` | floor (`>=0.50x`) | checksum |
+|---|---:|---:|---:|---:|---|---|
+| `is_digit` | 5,565,217 | 1,254,901 | 3,459,459 | **0.62x** | PASS (SSE2) | 10000 (OK) |
+| `is_upper` | 5,565,217 | 1,084,745 | 3,555,555 | **0.64x** | PASS (SSE2) | 26000 (OK) |
+| `is_lower` | 5,565,217 | 1,600,000 | 3,555,555 | **0.64x** | PASS (SSE2) | 26000 (OK) |
+| `is_alpha` | 4,000,000 | 1,280,000 | 2,976,744 | **0.74x** | PASS (SSE2) | 52000 (OK) |
+| `is_alnum` | 2,909,090 | 524,590 | 1,620,253 | **0.56x** | PASS | 62000 (OK) |
+| `is_xdigit` | 2,909,090 | 535,564 | 1,600,000 | **0.55x** | PASS | 22000 (OK) |
+| `is_space` | 1,777,777 | 649,746 | 1,471,264 | **0.83x** | PASS | 6000 (OK) |
+| `to_lower` | 3,368,421 | 1,471,264 | 680,851 | **0.20x** | FAIL | 8960000 (OK) |
+| `to_upper` | 2,976,744 | 1,471,264 | 633,663 | **0.21x** | FAIL | 7296000 (OK) |
+
+### 4. Disposition (Remains OPEN)
+
+- **7/9 predicates now clear the `0.50x` C `-O2` floor** (`0.55x-0.83x`, a 5x-11x speedup over baseline `S2_V4` LLVM `0.05x-0.14x`) with **9/9 exact checksum parity** and passing specs (`ctype_spec.spl` 10/10, `ctype_fast_path_spec.spl` 2/2).
+- **`SIMPLE_CTYPE_BENCH_ENFORCE=1` still fails (`rc=1`) on `to_lower` (`0.20x`) and `to_upper` (`0.21x`)** because `boxed_number_rc_v1` in `S2_V4` treats every `MirCallOrigin.Source` function returning `i64` as returning a potentially boxed numeric handle and emits `call rt_num_box_rc_release` inside the caller's loop (`bench_ctype.spl`), capping throughput and preventing LLVM vectorization.
+- Because the remaining failure is strictly compiler-side MIR lowering outside `src/lib/common/ctype.spl`, this bug remains honestly **`open`**. Full evidence: `doc/08_tracking/evidence/wave5f73_ctype_llvm_perf_s2v4_2026-12-31.md`.

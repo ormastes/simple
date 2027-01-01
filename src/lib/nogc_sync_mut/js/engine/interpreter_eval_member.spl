@@ -487,6 +487,9 @@ impl JsInterpreter:
                 return Ok(JsValue.Boolean(v: false))
             if key == "__proto__":
                 return Ok(JsValue.Boolean(v: false))
+            if self._is_proxy_id(own_id):
+                val desc = self._proxy_get_own_prop_desc(own_id, key, env)?
+                return Ok(JsValue.Boolean(v: not strict_equals(desc, JsValue.Undefined)))
             return Ok(JsValue.Boolean(v: self.object_store.find_prop_slot(own_id, key) >= 0))
         # Answered here, never re-dispatched: a member miss falls back to
         # this stub, so re-entering eval_call would recurse forever.
@@ -1243,7 +1246,8 @@ impl JsInterpreter:
                     JsValue.Array(_):
                         return Ok(self._proto_method_value(property))
                     _:
-                        if _is_array_method(property):
+                        # An own slot holding undefined keeps that value.
+                        if _is_array_method(property) and self.object_store.find_prop_slot(obj_id, property) < 0:
                             return Ok(self._proto_method_value(property))
             if property == "constructor" and strict_equals(proto_val, JsValue.Undefined):
                 # `[].constructor === Array`, `({}).constructor === Object` —
@@ -1665,6 +1669,13 @@ impl JsInterpreter:
             )
             if not to_boolean(suppress_body_mutation):
                 self._publish_host_body_mutation(property, rhs)
+                return Ok(JsValue.Undefined)
+        elif property == "innerHTML":
+            # Any other page element builds its child nodes now, so the script
+            # sees them; the prelude's own writes set the suppress flag.
+            val build_id = _get_fn_id(self._proto_lookup(obj_id, "__simple_set_html"))
+            if build_id >= 0 and not to_boolean(self.get_object_property(obj_id, "__simple_suppress_body_mutation")):
+                self._invoke_function_with_this(build_id, [rhs], self.global_env, JsValue.Object(id: obj_id))?
                 return Ok(JsValue.Undefined)
         if obj_id == self.host_location_id and property == "href":
             val href = js_to_string(rhs)

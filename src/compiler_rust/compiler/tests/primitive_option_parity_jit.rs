@@ -1,10 +1,11 @@
-//! Seed JIT: a primitive optional (`i64?` / `f64?` / `bool?`) is a real
-//! `Option` -- it prints as `Option::Some(v)` / `Option::None`, exactly like the
-//! tree-walk interpreter (the oracle), while `??`, `.?`, `match` and the stored
+//! Seed JIT: a primitive optional (`i64?` / `f64?` / `bool?`) renders bare
+//! (`v` / `nil`) under `{x}` and as `Option::Some(v)` / `Option::None` under
+//! `{x:?}` (owner decision 2026-12-05, matching pure Simple), in full parity
+//! with the tree-walk interpreter, while `??`, `.?`, `match` and the stored
 //! value 3 (the old nil-sentinel word) keep their values.
 //!
 //! Bug: doc/08_tracking/bug/parse_family_strips_option_jit_native_2026-08-02.md
-//! Owner rule 2026-11-06: seed optional semantics = pure Simple.
+//! Owner rule 2026-12-05: bare `{x}`, debug `{x:?}`.
 
 use simple_compiler::codegen::JitCompiler;
 use simple_compiler::{hir, interpreter, mir};
@@ -52,9 +53,11 @@ fn main() -> i64:
     val b = "abc".parse_int()
     print "{a}"
     print "{b}"
+    print "{a:?}"
+    print "{b:?}"
     0
 "#,
-        "Option::Some(12)\nOption::None",
+        "12\nnil\nOption::Some(12)\nOption::None",
     );
 }
 
@@ -73,13 +76,15 @@ fn main() -> i64:
     val n = none_i64()
     print "{t}"
     print "{n}"
+    print "{t:?}"
+    print "{n:?}"
     if (t ?? -1) != 3: return 1
     if (n ?? -1) != -1: return 2
     if not t.?: return 3
     if n.?: return 4
     0
 "#,
-        "Option::Some(3)\nOption::None",
+        "3\nnil\nOption::Some(3)\nOption::None",
     );
 }
 
@@ -133,13 +138,21 @@ fn gb(f: bool) -> bool?:
     None
 
 fn main() -> i64:
-    print "{gf(true)}"
-    print "{gf(false)}"
-    print "{gb(true)}"
-    print "{gb(false)}"
+    val f1 = gf(true)
+    val f0 = gf(false)
+    val b1 = gb(true)
+    val b0 = gb(false)
+    print "{f1}"
+    print "{f0}"
+    print "{b1}"
+    print "{b0}"
+    print "{f1:?}"
+    print "{f0:?}"
+    print "{b1:?}"
+    print "{b0:?}"
     0
 "#,
-        "Option::Some(1.5)\nOption::None\nOption::Some(true)\nOption::None",
+        "1.5\nnil\ntrue\nnil\nOption::Some(1.5)\nOption::None\nOption::Some(true)\nOption::None",
     );
 }
 
@@ -152,9 +165,11 @@ fn main() -> i64:
     val b = "abc".parse_float()
     print "{a}"
     print "{b}"
+    print "{a:?}"
+    print "{b:?}"
     0
 "#,
-        "Option::Some(1.5)\nOption::None",
+        "1.5\nnil\nOption::Some(1.5)\nOption::None",
     );
 }
 

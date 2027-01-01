@@ -12,7 +12,7 @@ use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_write_bytes, file_del
 use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
 use compiler.driver.smf_writer.{SmfBuildOptions, Target, generate_smf_with_options}
 use compiler.driver.driver_aot_smf_output.{smf_unit_identity_bytes_v1}
-use compiler.driver.watcher.smf_manifest.{update_smf_manifest_entry}
+use compiler.driver.watcher.smf_manifest.{update_smf_manifest_entry, load_smf_manifest_default_checked, smf_manifest_find, save_smf_manifest}
 use compiler.driver.driver_api_interpret.{try_load_smf_cached}
 use compiler.common.driver_core_types.{CompileResult}
 use std.nogc_sync_mut.script_cache.bg_cache_builder.{script_cache_host_triple}
@@ -61,12 +61,28 @@ describe "RB-LOAD-01 try_load_smf_cached admission":
         file_atomic_write(src_path("body"), "fn add(a: i64, b: i64) -> i64:\n    a - b\n")
         expect(is_miss(try_load_smf_cached(src_path("body")))).to_equal(true)
 
-    it "refuses, not misses, when the interface changed":
-        step("iface digest mismatch is an admission error")
+    it "misses when the interface changed on edited source":
+        step("stale row after an interface edit falls back to a full interpret")
         expect(record("iface")).to_equal(true)
         file_atomic_write(src_path("iface"), "fn add(a: i64) -> i64:\n    a\n")
-        val r = try_load_smf_cached(src_path("iface"))
+        expect(is_miss(try_load_smf_cached(src_path("iface")))).to_equal(true)
+
+    it "refuses, not misses, when unchanged source has a corrupted iface digest":
+        step("corrupted iface digest over unchanged source is an admission error")
+        expect(record("iface_corrupt")).to_equal(true)
+        val manifest_path = "build/smf/manifest.sdn"
+        val loaded = load_smf_manifest_default_checked()
+        expect(loaded.is_ok()).to_equal(true)
+        if val Ok(m0) = loaded:
+            if val Some(existing) = smf_manifest_find(m0, src_path("iface_corrupt")):
+                var tampered = existing
+                tampered.iface_digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                var m1 = m0
+                m1.entries[src_path("iface_corrupt")] = tampered
+                expect(save_smf_manifest(m1, manifest_path)).to_equal(true)
+        val r = try_load_smf_cached(src_path("iface_corrupt"))
         expect(r.is_err()).to_equal(true)
+        expect(r.unwrap_err().contains("SMF-E-IFACE-MISMATCH")).to_equal(true)
         expect(r.unwrap_err().contains("refused cached SMF")).to_equal(true)
 
 # Fully admissible artifact: the SMF carries the source hash, a dependency on

@@ -553,6 +553,7 @@ impl MirLowering:
             self.builder = b_bad_cond
             return bad_cond
         val cond_local = self.lower_mcdc_decision(cond)
+        val if_const_b = self.hir_const_bool_v1(cond)
         self.invalidate_declared_lists_in_block_v1(then_)
         if val inv_else = else_:
             self.invalidate_declared_lists_in_block_v1(inv_else)
@@ -679,7 +680,9 @@ impl MirLowering:
             val detached_option = self.detach_present_option_binding(option_binding.1)
             self.bind_local(option_binding.0, detached_option)
         val then_src_int_opt = if self.hir_type_is_float_option_v1(effective_expected): self.block_int_option_hir_type_v1(then_) else: None
+        self.unit_value_enter_dead_v1(if_const_b == 0)
         val then_result = self.lower_block_expected(then_, if then_src_int_opt.?: None else: effective_expected)
+        self.unit_value_leave_dead_v1(if_const_b == 0)
         if option_binding.0 >= 0:
             self.bind_local(option_binding.0, option_binding.1)
         if collection_binding.0 >= 0:
@@ -746,7 +749,9 @@ impl MirLowering:
         var else_reaches_merge = else_ == None
         if val else_block_value = else_:
             val else_src_int_opt = if self.hir_type_is_float_option_v1(effective_expected): self.block_int_option_hir_type_v1(else_block_value) else: None
+            self.unit_value_enter_dead_v1(if_const_b == 1)
             val else_result = self.lower_block_expected(else_block_value, if else_src_int_opt.?: None else: effective_expected)
+            self.unit_value_leave_dead_v1(if_const_b == 1)
             var b5 = self.builder
             else_reaches_merge = not b5.current_block_has_explicit_terminator()
             if else_reaches_merge:
@@ -935,6 +940,7 @@ impl MirLowering:
         var merged_chain_tagged: Dict<i64, bool> = {}
         var merged_chain_rv: [i64] = []
         var merged_chain_decoded_text_opt: Dict<i64, bool> = {}
+        var prior_arm_true = false
         var arm_index = 0
 
         while arm_index < arms.len():
@@ -943,6 +949,8 @@ impl MirLowering:
             # the previous arm.  Lowering here preserves source-order and
             # short-circuit behavior for condition side effects.
             val cond_local = self.lower_mcdc_decision(arm.cond)
+            val arm_const_b = self.hir_const_bool_v1(arm.cond)
+            val arm_is_dead = prior_arm_true or arm_const_b == 0
             if arm_index == 0:
                 self.invalidate_declared_lists_in_if_arms_v1(arms, else_)
             val collection_binding = self.present_collection_binding(arm.cond)
@@ -1025,7 +1033,11 @@ impl MirLowering:
                 val detached_option = self.detach_present_option_binding(option_binding.1)
                 self.bind_local(option_binding.0, detached_option)
             val arm_src_int_opt = if self.hir_type_is_float_option_v1(effective_expected): self.block_int_option_hir_type_v1(arm.then_) else: None
+            self.unit_value_enter_dead_v1(arm_is_dead)
             val arm_result = self.lower_block_expected(arm.then_, if arm_src_int_opt.?: None else: effective_expected)
+            self.unit_value_leave_dead_v1(arm_is_dead)
+            if arm_const_b == 1:
+                prior_arm_true = true
             if option_binding.0 >= 0:
                 self.bind_local(option_binding.0, option_binding.1)
             if collection_binding.0 >= 0:
@@ -1086,7 +1098,9 @@ impl MirLowering:
         # it simply reaches the shared merge without defining a value.
         if val terminal_else = else_:
             val else_src_int_opt = if self.hir_type_is_float_option_v1(effective_expected): self.block_int_option_hir_type_v1(terminal_else) else: None
+            self.unit_value_enter_dead_v1(prior_arm_true)
             val else_result = self.lower_block_expected(terminal_else, if else_src_int_opt.?: None else: effective_expected)
+            self.unit_value_leave_dead_v1(prior_arm_true)
             var b_else = self.builder
             if not b_else.current_block_has_explicit_terminator():
                 if chain_has_merge_marks:
@@ -1253,6 +1267,7 @@ impl MirLowering:
         self.invalidate_declared_lists_in_expr_v1(cond)
         self.invalidate_declared_lists_in_block_v1(body)
         val cond_local = self.lower_mcdc_decision(cond)
+        val while_is_dead = self.hir_const_bool_v1(cond) == 0
         val option_binding = self.present_option_binding(cond)
         var b3 = self.builder
         b3.terminate_if(mir_operand_copy(cond_local), body_block, exit_block)
@@ -1266,7 +1281,9 @@ impl MirLowering:
         if option_binding.0 >= 0:
             val detached_option = self.detach_present_option_binding(option_binding.1)
             self.bind_local(option_binding.0, detached_option)
+        self.unit_value_enter_dead_v1(while_is_dead)
         val while_body_val = self.lower_block(body)
+        self.unit_value_leave_dead_v1(while_is_dead)
         if option_binding.0 >= 0:
             self.bind_local(option_binding.0, option_binding.1)
         self.maybe_free_discarded_block_value_v1(body, while_body_val)

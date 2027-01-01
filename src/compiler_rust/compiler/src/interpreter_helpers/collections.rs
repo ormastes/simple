@@ -481,14 +481,13 @@ pub(crate) fn eval_dict_for_each(
     }
 
     let bound: Vec<String> = params.to_vec();
-    // Remember what the parameter names meant before the call so the binding
-    // cannot outlive the traversal.
-    let saved: Vec<(String, Option<Value>)> = bound.iter().map(|n| (n.clone(), env.get(n).cloned())).collect();
-    // Mark parameters block-local for the duration of the traversal so a
-    // same-named imported/module function cannot shadow a parameter.
-    for name in &bound {
-        env.enter_block_local(name.clone());
-    }
+    // Remember what the parameter names meant before the call (including
+    // outer local-`use` metadata) so the binding cannot outlive the traversal
+    // and satisfies `is_active_user_local` inside it.
+    let saved: Vec<crate::interpreter::ScopedUserShadow> = bound
+        .iter()
+        .map(|n| crate::interpreter::capture_scoped_user_shadow(n.clone(), env))
+        .collect();
 
     let result = (|| -> Result<(), CompileError> {
         for (k, stored) in crate::value::dict_entries_ordered(map) {
@@ -531,17 +530,7 @@ pub(crate) fn eval_dict_for_each(
 
     // Restore on BOTH the success and the error path — an error mid-traversal
     // must not leave the caller's scope carrying the loop variables.
-    for (name, prev) in saved {
-        env.exit_block_local(&name);
-        match prev {
-            Some(v) => {
-                env.insert(name, v);
-            }
-            None => {
-                env.remove(&name);
-            }
-        }
-    }
+    crate::interpreter::restore_scoped_user_shadows(saved, env);
     for name in injected {
         env.remove(&name);
     }

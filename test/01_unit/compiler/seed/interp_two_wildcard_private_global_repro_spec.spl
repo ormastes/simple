@@ -1,0 +1,189 @@
+# Reproducer spec for interp_two_wildcard_owners_private_global_silent_2026-12-31
+#
+# Verifies that two wildcard imports (`use left.*` and `use right.*`) owning
+# the same `_`-prefixed private module global refuse bare reads, assignments,
+# compound assignments, and top-level / imported-module references with
+# `ambiguous private global `_tmp` must be imported explicitly` in both
+# `--mode=interpreter` and strict `--mode=jit`.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_write, file_delete, file_exists, dir_create_all, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+fn run_both_modes(seed_bin: text, entry: text) -> (i64, text, i64, text):
+    val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+    val prev_mode = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+    val prev_entry = env_get("SIMPLE_JIT_SCRIPT_ENTRY") ?? ""
+    val prev_strict = env_get("SIMPLE_JIT_STRICT") ?? ""
+    val prev_strict_all = env_get("SIMPLE_JIT_STRICT_ALL") ?? ""
+
+    env_set("SIMPLE_RUST_SEED_WARNING", "0")
+    env_set("SIMPLE_EXECUTION_MODE", "interpreter")
+    env_set("SIMPLE_JIT_SCRIPT_ENTRY", "")
+    env_set("SIMPLE_JIT_STRICT", "")
+    env_set("SIMPLE_JIT_STRICT_ALL", "")
+    val (i_out, i_err, i_code) = process_run_bounded(seed_bin, ["run", "--mode=interpreter", entry], 30000, 65536)
+
+    env_set("SIMPLE_EXECUTION_MODE", "jit")
+    env_set("SIMPLE_JIT_SCRIPT_ENTRY", "1")
+    env_set("SIMPLE_JIT_STRICT", "1")
+    env_set("SIMPLE_JIT_STRICT_ALL", "1")
+    val (j_out, j_err, j_code) = process_run_bounded(seed_bin, ["run", "--mode=jit", entry], 30000, 65536)
+
+    env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+    env_set("SIMPLE_EXECUTION_MODE", prev_mode)
+    env_set("SIMPLE_JIT_SCRIPT_ENTRY", prev_entry)
+    env_set("SIMPLE_JIT_STRICT", prev_strict)
+    env_set("SIMPLE_JIT_STRICT_ALL", prev_strict_all)
+    (i_code, i_out + i_err, j_code, j_out + j_err)
+
+describe "Seed two wildcard owners private global reproducer":
+    it "wires ambiguous private global checks into interpreter, HIR lowering, and JIT error propagation":
+        val state_rs = file_read("src/compiler_rust/compiler/src/interpreter_state.rs")
+        val lowerer_rs = file_read("src/compiler_rust/compiler/src/hir/lower/lowerer.rs")
+        val expr_rs = file_read("src/compiler_rust/compiler/src/hir/lower/expr/mod.rs")
+        val stmt_rs = file_read("src/compiler_rust/compiler/src/hir/lower/stmt_lowering.rs")
+        val exec_rs = file_read("src/compiler_rust/driver/src/exec_core.rs")
+        expect(state_rs).to_contain("fn check_ambiguous_private_global(")
+        expect(lowerer_rs).to_contain("fn check_ambiguous_private_global(")
+        expect(expr_rs).to_contain("self.check_ambiguous_private_global(name, ctx)?;")
+        expect(stmt_rs).to_contain("self.check_ambiguous_private_global(name, ctx)?;")
+        expect(exec_rs).to_contain("AMBIGUOUS_PRIVATE_GLOBAL_MARKER")
+
+    it "refuses the repo fixture and read/assign/compound/top-level/imported consumers in interpreter and strict JIT":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        val expected = "ambiguous private global `_tmp` must be imported explicitly"
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+
+            # 1. Exact fixture reproducer
+            val fixture = "test/fixtures/repro/two_wildcard_private_globals/main.spl"
+            val (fi_code, fi_msg, fj_code, fj_msg) = run_both_modes(seed_bin, fixture)
+            expect(fi_code != 0).to_equal(true)
+            expect(fi_msg).to_contain(expected)
+            expect(fi_msg.contains("2,10,1")).to_equal(false)
+            expect(fj_code != 0).to_equal(true)
+            expect(fj_msg).to_contain(expected)
+            expect(fj_msg.contains("2,10,1")).to_equal(false)
+
+            # 2. Additional forms: read, assign, compound-assign, entry top-level, imported top-level
+            val dir = "build/_lanez4_two_wildcard_repro"
+            dir_create_all(dir)
+            val left_p = dir + "/left.spl"
+            val right_p = dir + "/right.spl"
+            val mid_p = dir + "/mid.spl"
+            val entry_p = dir + "/main.spl"
+            file_write(left_p, "var _tmp: i64 = 10\npub fn owner_tmp() -> i64:\n    _tmp\n")
+            file_write(right_p, "var _tmp: i64 = 20\npub fn right_tmp() -> i64:\n    _tmp\n")
+
+            val cases = [
+                ("read_in_mid", "use left.*\nuse right.*\npub fn work() -> i64:\n    _tmp + 1\n", "use mid." + r"{" + "work" + r"}" + "\nfn main():\n    print(work())\n"),
+                ("assign_in_mid", "use left.*\nuse right.*\npub fn work() -> i64:\n    _tmp = 1\n    1\n", "use mid." + r"{" + "work" + r"}" + "\nfn main():\n    print(work())\n"),
+                ("compound_in_mid", "use left.*\nuse right.*\npub fn work() -> i64:\n    _tmp += 1\n    _tmp\n", "use mid." + r"{" + "work" + r"}" + "\nfn main():\n    print(work())\n"),
+                ("toplevel_in_mid", "use left.*\nuse right.*\n_tmp = 1\npub fn work() -> i64:\n    owner_tmp()\n", "use mid." + r"{" + "work" + r"}" + "\nfn main():\n    print(work())\n"),
+                ("toplevel_in_entry", "pub fn noop() -> i64:\n    0\n", "use left.*\nuse right.*\n_tmp = 1\nfn main():\n    print(owner_tmp())\n"),
+                ("hoisted_self_init", "use left.*\nuse right.*\npub fn work() -> i64:\n    var _tmp: i64 = _tmp\n    _tmp\n", "use mid." + r"{" + "work" + r"}" + "\nfn main():\n    print(work())\n"),
+                ("hoisted_pre_decl", "use left.*\nuse right.*\npub fn work() -> i64:\n    _tmp = 1\n    var _tmp: i64 = 2\n    _tmp\n", "use mid." + r"{" + "work" + r"}" + "\nfn main():\n    print(work())\n"),
+                ("fn_local_wildcards", "pub fn work() -> i64:\n    use left.*\n    use right.*\n    _tmp = 1\n    _tmp\n", "use mid." + r"{" + "work" + r"}" + "\nfn main():\n    print(work())\n"),
+                ("mixed_mod_and_fn_local_globs", "use left.*\npub fn work() -> i64:\n    use right.*\n    _tmp = 1\n    _tmp\n", "use mid." + r"{" + "work" + r"}" + "\nfn main():\n    print(work())\n"),
+                ("sibling_fn_local_explicit_no_leak", "fn helper() -> i64:\n    use left." + r"{" + "_tmp" + r"}" + "\n    _tmp = 8\n    _tmp\npub fn work() -> i64:\n    use left.*\n    use right.*\n    val h = helper()\n    _tmp = 1\n    h + _tmp\n", "use mid." + r"{" + "work" + r"}" + "\nfn main():\n    print(work())\n"),
+                ("lambda_local_wildcards", "pub fn work() -> i64:\n    val f = \\:\n        use left.*\n        use right.*\n        _tmp = 1\n        _tmp\n    f()\n", "use mid." + r"{" + "work" + r"}" + "\nfn main():\n    print(work())\n"),
+                ("lambda_if_local_wildcards", "pub fn work() -> i64:\n    val f = \\:\n        if true:\n            use left.*\n            use right.*\n            _tmp = 1\n            _tmp\n        else:\n            0\n    f()\n", "use mid." + r"{" + "work" + r"}" + "\nfn main():\n    print(work())\n"),
+                ("lazy_wildcards_write", "use lazy left.*\nuse lazy right.*\npub fn work() -> i64:\n    _tmp = 1\n    _tmp\n", "use mid." + r"{" + "work" + r"}" + "\nfn main():\n    print(work())\n"),
+                ("lazy_wildcards_read", "use lazy left.*\nuse lazy right.*\npub fn work() -> i64:\n    _tmp + 1\n", "use mid." + r"{" + "work" + r"}" + "\nfn main():\n    print(work())\n"),
+                ("entry_top_level_lambda_read", "pub fn noop() -> i64:\n    0\n", "use left.*\nuse right.*\nval f = \\: _tmp + 1\nprint(f())\n"),
+                ("entry_top_level_lambda_mixed", "pub fn noop() -> i64:\n    0\n", "use left.*\nval f = \\:\n    use right.*\n    _tmp = 1\n    _tmp\nprint(f())\n"),
+                ("entry_top_level_lazy_lambda", "pub fn noop() -> i64:\n    0\n", "use lazy left.*\nuse lazy right.*\nval f = \\: _tmp + 1\nprint(f())\n"),
+                ("block_use_no_leak_else", "use left.*\nuse right.*\npub fn work(flag: bool) -> i64:\n    if flag:\n        use left." + r"{" + "_tmp" + r"}" + "\n        return _tmp\n    else:\n        return _tmp\n", "use mid." + r"{" + "work" + r"}" + "\nfn main():\n    print(work(false))\n"),
+                ("block_use_no_leak_if_expr", "use left.*\nuse right.*\npub fn work() -> i64:\n    val x = if true:\n        use left." + r"{" + "_tmp" + r"}" + "\n        _tmp\n    else:\n        0\n    x + _tmp\n", "use mid." + r"{" + "work" + r"}" + "\nfn main():\n    print(work())\n"),
+                ("block_use_no_leak_if_stmt", "use left.*\nuse right.*\npub fn work() -> i64:\n    if true:\n        use left." + r"{" + "_tmp" + r"}" + "\n        val y = _tmp\n    _tmp\n", "use mid." + r"{" + "work" + r"}" + "\nfn main():\n    print(work())\n"),
+                ("tuple_destructure_mid", "use left.*\nuse right.*\npub fn work() -> i64:\n    var y: i64 = 0\n    (_tmp, y) = (1, 9)\n    y\n", "use mid." + r"{" + "work" + r"}" + "\nfn main():\n    print(work())\n"),
+                ("tuple_destructure_entry_toplevel", "pub fn noop() -> i64:\n    0\n", "use left.*\nuse right.*\nvar y: i64 = 0\n(_tmp, y) = (1, 9)\nfn main():\n    print(y)\n"),
+            ]
+            for (_, mid_src, main_src) in cases:
+                file_write(mid_p, mid_src)
+                file_write(entry_p, main_src)
+                val (i_code, i_msg, j_code, j_msg) = run_both_modes(seed_bin, entry_p)
+                expect(i_code != 0).to_equal(true)
+                expect(i_msg).to_contain(expected)
+                expect(j_code != 0).to_equal(true)
+                expect(j_msg).to_contain(expected)
+
+            # 2b. Entry SSpec `describe`/`it` with top-level `use left.*; use right.*; _tmp = 1`
+            val spec_entry_p = dir + "/entry_spec.spl"
+            file_write(spec_entry_p, "use std.spec." + r"{" + "describe, it" + r"}" + "\nuse left.*\nuse right.*\ndescribe \"entry spec ambig\":\n    it \"refuses\":\n        _tmp = 1\n")
+            val prev_spec_entry = env_get("SIMPLE_JIT_SPEC_ENTRY") ?? ""
+            env_set("SIMPLE_JIT_SPEC_ENTRY", "1")
+            val (sp_i, sp_im, sp_j, sp_jm) = run_both_modes(seed_bin, spec_entry_p)
+            env_set("SIMPLE_JIT_SPEC_ENTRY", prev_spec_entry)
+            expect(sp_i != 0).to_equal(true)
+            expect(sp_im).to_contain(expected)
+            expect(sp_j != 0).to_equal(true)
+            expect(sp_jm).to_contain(expected)
+            file_delete(spec_entry_p)
+
+            # 3. Multi-owner re-export facade selective import `use fac_both.{_tmp}` (module-level and function-body)
+            val fac_both_p = dir + "/fac_both.spl"
+            file_write(fac_both_p, "export use left.*\nexport use right.*\n")
+            for mid_src in [
+                "use fac_both." + r"{" + "_tmp" + r"}" + "\npub fn work() -> i64:\n    _tmp = 7\n    _tmp\n",
+                "pub fn work() -> i64:\n    use fac_both." + r"{" + "_tmp" + r"}" + "\n    _tmp = 8\n    _tmp\n",
+            ]:
+                file_write(mid_p, mid_src)
+                file_write(entry_p, "use mid." + r"{" + "work" + r"}" + "\nfn main():\n    print(work())\n")
+                val (fb_i, fb_im, fb_j, fb_jm) = run_both_modes(seed_bin, entry_p)
+                expect(fb_i != 0).to_equal(true)
+                expect(fb_im).to_contain(expected)
+                expect(fb_j != 0).to_equal(true)
+                expect(fb_jm).to_contain(expected)
+
+            # 4. Direct call `_fn_val()` on ambiguous private global callable
+            val lf_p = dir + "/left_fn.spl"
+            val rf_p = dir + "/right_fn.spl"
+            file_write(lf_p, "var _fn_val = \\: 10\n")
+            file_write(rf_p, "var _fn_val = \\: 20\n")
+            file_write(mid_p, "use left_fn.*\nuse right_fn.*\npub fn work() -> i64:\n    _fn_val()\n")
+            file_write(entry_p, "use mid." + r"{" + "work" + r"}" + "\nfn main():\n    print(work())\n")
+            val (fc_i, fc_im, fc_j, fc_jm) = run_both_modes(seed_bin, entry_p)
+            val expected_fn = "ambiguous private global `_fn_val` must be imported explicitly"
+            expect(fc_i != 0).to_equal(true)
+            expect(fc_im).to_contain(expected_fn)
+            expect(fc_j != 0).to_equal(true)
+            expect(fc_jm).to_contain(expected_fn)
+
+            # 5. Nested field/index/compound lvalue assignments: `_box.x += 1`, `_box.inner.v = 1`, `_boxes[0].x = 1`
+            val ty_p = dir + "/box_types.spl"
+            val lb_p = dir + "/left_box.spl"
+            val rb_p = dir + "/right_box.spl"
+            file_write(ty_p, "pub struct Inner:\n    v: i64\npub struct BoxItem:\n    x: i64\n    inner: Inner\n")
+            file_write(lb_p, "use box_types." + r"{" + "Inner, BoxItem" + r"}" + "\nvar _box = BoxItem(x: 10, inner: Inner(v: 10))\nvar _boxes = [BoxItem(x: 10, inner: Inner(v: 10))]\n")
+            file_write(rb_p, "use box_types." + r"{" + "Inner, BoxItem" + r"}" + "\nvar _box = BoxItem(x: 20, inner: Inner(v: 20))\nvar _boxes = [BoxItem(x: 20, inner: Inner(v: 20))]\n")
+            val lvalue_cases = [
+                ("_box.x += 1", "ambiguous private global `_box` must be imported explicitly"),
+                ("_box.inner.v = 1", "ambiguous private global `_box` must be imported explicitly"),
+                ("_boxes[0].x = 1", "ambiguous private global `_boxes` must be imported explicitly"),
+            ]
+            for (stmt, exp_msg) in lvalue_cases:
+                file_write(mid_p, "use left_box.*\nuse right_box.*\npub fn work() -> i64:\n    " + stmt + "\n    1\n")
+                file_write(entry_p, "use mid." + r"{" + "work" + r"}" + "\nfn main():\n    print(work())\n")
+                val (lv_i, lv_im, lv_j, lv_jm) = run_both_modes(seed_bin, entry_p)
+                expect(lv_i != 0).to_equal(true)
+                expect(lv_im).to_contain(exp_msg)
+                expect(lv_j != 0).to_equal(true)
+                expect(lv_jm).to_contain(exp_msg)
+
+            file_delete(rb_p)
+            file_delete(lb_p)
+            file_delete(ty_p)
+            file_delete(rf_p)
+            file_delete(lf_p)
+            file_delete(fac_both_p)
+            file_delete(entry_p)
+            file_delete(mid_p)
+            file_delete(right_p)
+            file_delete(left_p)
+        else:
+            val test_rs = file_read("src/compiler_rust/compiler/tests/interp_two_wildcard_private_global.rs")
+            expect(test_rs).to_contain("fn repro_assign_in_imported_module_refused_in_interp_and_jit()")
+            expect(test_rs).to_contain("fn read_assign_compound_assign_closure_method_and_toplevel_refused()")

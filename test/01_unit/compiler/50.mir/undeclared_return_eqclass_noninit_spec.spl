@@ -1,0 +1,179 @@
+# @cover src/compiler/20.hir/hir_lowering/module_surface_tail_return_v1.spl
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_reexport_materialization.spl
+# @cover src/compiler/20.hir/hir_lowering/module_surface_declarations.spl
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Two classes of one name across modules, and endless recursion under `if false`
+
+Regression evidence for `i_eqclass_multi`, `i_eqclass_glob_multi`, and `v_noninit`:
+- When two modules `a` and `b` declare `pub class C` with distinct fields and
+  methods, an untyped function in `m` that returns `b.C` (directly or through
+  `b.mk`, with or without `use a.*`, and inside containers/optionals) publishes
+  the module-qualified class identity so importers resolve `b.C` rather than
+  colliding with `a.C` or failing with `E-RET-INFER-002`.
+- When an untyped function never terminates (`fn f(n: i64): f(n + 1)`), a call
+  that stands inside a provably unreachable `if false:` branch does not reject
+  the program with `E-RET-INFER-002`, while reachable value uses continue to
+  report `E-RET-INFER-002`.
+"""
+
+use std.spec.{describe, it, expect}
+use test.helpers.native_modules_run.{native_modules_output}
+
+fn ran(name: text, names: [text], sources: [text]) -> text:
+    native_modules_output(names, sources, "undeclared_return_eqclass_noninit/" + name)
+
+val MOD_A = r"""pub class C:
+    t: text
+    fn get() -> text: self.t
+"""
+
+val MOD_B = r"""pub class C:
+    n: i64
+    fn get() -> i64: self.n
+pub fn mk(x: i64) -> C: C(n: x)
+"""
+
+describe "two modules that declare a class of the same name":
+    it "resolves an indirect untyped return when the importer sees neither class (i_eqclass_multi)":
+        val got = ran("i_eqclass_multi", ["a", "b", "m", "app"], [MOD_A, MOD_B, r"""use b.{mk}
+pub fn w(x: i64): mk(x)
+""", r"""use m.{w}
+fn main():
+    print "{w(7).get()} {w(8).n}"
+"""])
+        expect(got).to_equal("7 8\n")
+
+    it "resolves indirect and direct untyped returns alongside a competing glob import (i_eqclass_glob_multi)":
+        val indirect = ran("i_eqclass_glob_indirect", ["a", "b", "m", "app"], [MOD_A, MOD_B, r"""use a.*
+use b.{mk}
+pub fn w(x: i64): mk(x)
+""", r"""use m.{w}
+fn main():
+    print "{w(7).get()} {w(8).n}"
+"""])
+        expect(indirect).to_equal("7 8\n")
+        val direct = ran("i_eqclass_glob_direct", ["a", "b", "m", "app"], [MOD_A, MOD_B, r"""use a.*
+use b.{C}
+pub fn w(x: i64): C(n: x)
+""", r"""use m.{w}
+fn main():
+    print "{w(7).get()} {w(8).n}"
+"""])
+        expect(direct).to_equal("7 8\n")
+
+    it "preserves the right class in lists, optionals, and importers that bind the other class":
+        val wrapped = ran("i_eqclass_containers_and_other_c", ["a", "b", "m", "app"], [MOD_A, MOD_B, r"""use a.*
+use b.{C, mk}
+pub fn w(x: i64): C(n: x)
+pub fn w_list(x: i64): [mk(x)]
+pub fn w_opt(x: i64):
+    if x > 0: mk(x) else: nil
+""", r"""use a.*
+use m.{w, w_list, w_opt}
+fn relay(x: i64): w(x)
+fn main():
+    val a_c = C(t: "hi")
+    val opt_n = match w_opt(9):
+        case Some(c): c.get()
+        case None: -1
+    print "{a_c.get()} {relay(7).get()} {w_list(8)[0].n} {opt_n}"
+"""])
+        expect(wrapped).to_equal("hi 7 8 9\n")
+
+    it "does not let an importer's module alias `use a as b` hijack a synthesized `b.C` tail return":
+        val got = ran("i_eqclass_importer_mod_alias", ["a", "b", "m", "app"], [MOD_A, MOD_B, r"""use b.{mk}
+pub fn w(x: i64): mk(x)
+pub fn w_list(x: i64): [mk(x)]
+""", r"""use a as b
+use m.{w, w_list}
+fn mk_a() -> b.C: b.C(t: "alias")
+fn main():
+    print "{mk_a().get()} {w(7).get()} {w_list(8)[0].n}"
+"""])
+        expect(got).to_equal("alias 7 8\n")
+
+    it "resolves a publisher's `use pkg.b as a` module alias shadowing global `a` on `fn mk() -> a.C`":
+        val got = ran("i_eqclass_publisher_mod_alias", ["a", "pkg.b", "m", "app"], [MOD_A, MOD_B, r"""use pkg.b as a
+fn mk(x: i64) -> a.C: a.mk(x)
+pub fn w(x: i64): mk(x)
+""", r"""use a.{C}
+use m.{w}
+fn main():
+    print "{C(t: "top").get()} {w(7).get()} {w(8).n}"
+"""])
+        expect(got).to_equal("top 7 8\n")
+
+    it "materializes a qualified `export pkg.b.C` dependency without `use pkg.b.{C}`":
+        val got = ran("i_eqclass_qualified_export_only", ["a", "pkg.b", "pkg.m", "app"], [MOD_A, MOD_B, r"""use pkg.b.{mk}
+export pkg.b.C
+pub fn typed_w(x: i64) -> C: mk(x)
+pub fn w(x: i64): typed_w(x)
+""", r"""use a.*
+use pkg.m.{typed_w, w}
+fn main():
+    print "{C(t: "ok").get()} {typed_w(7).get()} {w(8).n}"
+"""])
+        expect(got).to_equal("ok 7 8\n")
+
+    it "preserves single-line string tails and matching narrow-scalar non-pow arithmetic in if arms":
+        val got = ran("single_line_str_and_narrow_arith", ["a", "app"], [r"""pub fn greet(): "hi"
+pub fn step_i32(x: i32, y: i32, add: bool):
+    val left = x
+    if add:
+        left + y
+    else:
+        left - y
+pub fn step_f32(x: f32, y: f32, mul: bool):
+    val left = x
+    if mul:
+        left * y
+    else:
+        left + y
+""", r"""use a.{greet, step_i32, step_f32}
+fn main():
+    val a: i32 = 10 as i32
+    val b: i32 = 3 as i32
+    val p: f32 = 1.5 as f32
+    val q: f32 = 2.0 as f32
+    print "{greet()} {step_i32(a, b, true)} {step_i32(a, b, false)} {step_f32(p, q, true)}"
+"""])
+        expect(got).to_equal("hi 13 7 3.0\n")
+
+describe "endless recursion without a return type under if false (v_noninit)":
+    it "accepts unreachable calls assigning to an uninitialized local or imported across modules":
+        val got = ran("v_noninit_ok", ["a", "app"], [r"""pub fn inf(n: i64):
+    inf(n + 1)
+pub fn tail_guarded(n: i64):
+    if false:
+        inf(n)
+    else:
+        n + 5
+""", r"""use a.{inf, tail_guarded}
+fn local_inf(n: i64):
+    local_inf(n + 1)
+fn main():
+    var v: i64
+    if false:
+        v = local_inf(0)
+    else:
+        v = 7
+    var z: i64
+    if false:
+        z = inf(0)
+    print "{v} {z} {tail_guarded(4)}"
+"""])
+        expect(got).to_equal("7 0 9\n")
+
+    it "still rejects reachable value uses of endless recursion with E-RET-INFER-002":
+        val got = ran("v_noninit_reachable_err", ["a", "app"], [r"""pub fn inf(n: i64):
+    inf(n + 1)
+""", r"""use a.{inf}
+fn main():
+    var v: i64
+    if true:
+        v = inf(0)
+    print "{v}"
+"""])
+        expect(got).to_contain("E-RET-INFER-002")

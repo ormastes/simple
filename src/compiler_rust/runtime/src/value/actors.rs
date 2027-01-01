@@ -1,24 +1,17 @@
 //! Actor operations and SFFI functions.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::sync::{mpsc, Arc, Mutex, RwLock};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use super::core::RuntimeValue;
 use super::heap::{get_typed_ptr_mut, HeapHeader, HeapObjectType};
 use super::transfer::{RuntimeTransferPacket, TransferDomain};
-use crate::concurrency::{spawn_actor, ActorHandle, Message};
+use crate::concurrency::{clear_scheduler, get_active_actor_handle, join_actor, spawn_actor, ActorHandle, Message};
 
 thread_local! {
     pub(crate) static CURRENT_ACTOR_INBOX: RefCell<Option<Arc<Mutex<mpsc::Receiver<Message>>>>> = const { RefCell::new(None) };
     pub(crate) static CURRENT_ACTOR_OUTBOX: RefCell<Option<mpsc::SyncSender<Message>>> = const { RefCell::new(None) };
-}
-
-// Global registry for ActorHandles (avoids storing Arc/Mutex in heap memory)
-lazy_static::lazy_static! {
-    static ref ACTOR_REGISTRY: Arc<RwLock<HashMap<usize, ActorHandle>>> =
-        Arc::new(RwLock::new(HashMap::new()));
 }
 
 /// A heap-allocated actor reference (stores only the ID, not the full handle)
@@ -47,7 +40,7 @@ fn as_actor_ptr(value: RuntimeValue) -> Option<*mut RuntimeActor> {
 }
 
 fn get_actor_handle(actor_id: usize) -> Option<ActorHandle> {
-    ACTOR_REGISTRY.read().ok()?.get(&actor_id).cloned()
+    get_active_actor_handle(actor_id)
 }
 
 fn encode_inline_actor_message(
@@ -94,6 +87,15 @@ pub extern "C" fn rt_actor_spawn(body_func: u64, ctx: RuntimeValue) -> RuntimeVa
         Some(unsafe { std::mem::transmute::<usize, extern "C" fn(*const u8)>(body_func as usize) })
     };
     let handle = spawn_actor(move |inbox, outbox| {
+        struct TlsCleanup;
+        impl Drop for TlsCleanup {
+            fn drop(&mut self) {
+                CURRENT_ACTOR_INBOX.with(|cell| *cell.borrow_mut() = None);
+                CURRENT_ACTOR_OUTBOX.with(|cell| *cell.borrow_mut() = None);
+            }
+        }
+        let _tls_cleanup = TlsCleanup;
+
         let inbox = Arc::new(Mutex::new(inbox));
         CURRENT_ACTOR_INBOX.with(|cell| *cell.borrow_mut() = Some(inbox.clone()));
         CURRENT_ACTOR_OUTBOX.with(|cell| *cell.borrow_mut() = Some(outbox.clone()));
@@ -106,17 +108,12 @@ pub extern "C" fn rt_actor_spawn(body_func: u64, ctx: RuntimeValue) -> RuntimeVa
                 unsafe { std::mem::transmute::<usize, extern "C" fn(RuntimeValue) -> RuntimeValue>(closure_entry) };
             entry(ctx);
         }
-
-        CURRENT_ACTOR_INBOX.with(|cell| *cell.borrow_mut() = None);
-        CURRENT_ACTOR_OUTBOX.with(|cell| *cell.borrow_mut() = None);
     });
 
     let actor_id = handle.id();
-
-    // Store handle in registry
-    if let Ok(mut registry) = ACTOR_REGISTRY.write() {
-        registry.insert(actor_id, handle);
-    }
+    // Drop our local ActorHandle now: the scheduler owns the active handle
+    // while the actor is running and drops its mailbox/outbox channels on exit.
+    drop(handle);
 
     alloc_actor(actor_id)
 }
@@ -208,30 +205,17 @@ pub extern "C" fn rt_wait(target: RuntimeValue) -> RuntimeValue {
 #[no_mangle]
 pub extern "C" fn rt_actor_join(actor: RuntimeValue) -> i64 {
     if let Some(actor_ptr) = as_actor_ptr(actor) {
-        unsafe {
-            let actor_id = (*actor_ptr).actor_id;
-            if let Some(handle) = get_actor_handle(actor_id) {
-                match handle.join() {
-                    Ok(()) => {
-                        // Remove from registry after joining
-                        if let Ok(mut registry) = ACTOR_REGISTRY.write() {
-                            registry.remove(&actor_id);
-                        }
-                        return 1;
-                    }
-                    Err(err) => {
-                        // Surface why the join failed instead of a bare 0: the
-                        // body's panic message was recorded at panic time and
-                        // stays queryable via rt_actor_death_reason.
-                        let reason = crate::concurrency::actor_death_reason(actor_id).unwrap_or(err);
-                        eprintln!("[simple-actor] join of actor {actor_id} failed: {reason}");
-                        return 0;
-                    }
-                }
+        let actor_id = unsafe { (*actor_ptr).actor_id };
+        return match join_actor(actor_id) {
+            Ok(()) => 1,
+            Err(reason) => {
+                // Surface why the join failed instead of a bare 0: the
+                // body's panic message was recorded at panic time and
+                // stays queryable via rt_actor_death_reason.
+                eprintln!("[simple-actor] join of actor {actor_id} failed: {reason}");
+                0
             }
-        }
-        // A handle leaves the registry when it is joined: joining it again is fine.
-        return 1;
+        };
     }
     // The interpreter raises the same error. 0 would be taken for a finished wait.
     crate::sandbox_exit::before_fatal();
@@ -281,7 +265,7 @@ pub extern "C" fn rt_actor_is_alive(actor: RuntimeValue) -> i64 {
 
 /// Clear all actor handles (for test cleanup)
 pub fn clear_actor_registry() {
-    ACTOR_REGISTRY.write().unwrap().clear();
+    clear_scheduler();
 }
 
 #[cfg(test)]

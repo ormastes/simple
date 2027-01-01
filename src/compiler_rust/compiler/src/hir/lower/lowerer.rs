@@ -123,6 +123,14 @@ pub(super) struct GlobPrivateGlobal {
     pub ambiguous: bool,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct LocalFnGlobalScopeSnapshot {
+    pub globals: HashMap<String, TypeId>,
+    pub glob_private_globals: HashMap<String, GlobPrivateGlobal>,
+    pub immutable_globals: HashSet<String>,
+    pub loaded_import_targets: HashSet<(PathBuf, String)>,
+}
+
 pub struct Lowerer {
     pub(super) module: HirModule,
     pub(super) globals: HashMap<String, TypeId>,
@@ -524,6 +532,33 @@ pub struct Lowerer {
     pub(super) local_fn_import_bindings: HashMap<String, (String, String)>,
     pub(super) local_fn_glob_sources: Vec<String>,
     pub(super) local_fn_module_namespaces: HashMap<String, String>,
+    /// Lazy snapshot of `(globals, glob_private_globals, immutable_globals, loaded_import_targets)`
+    /// taken on the first function-body `Node::UseStmt` and restored when leaving
+    /// that function (or lambda), preventing function-local `use` mutations from
+    /// leaking into sibling functions while keeping module-level promotions intact.
+    pub(super) local_fn_saved_global_scope: Option<LocalFnGlobalScopeSnapshot>,
+    /// Globals introduced solely by function-body `Node::UseStmt` inside functions
+    /// that lowered cleanly, merged into `HirModule::globals` at module finish.
+    pub(super) local_fn_emitted_globals: HashMap<String, TypeId>,
+    /// True when lowering a single-unit JIT program (as opposed to a separate
+    /// native-project object file), so unflattened function-body `use` globals
+    /// are materialized locally under owner-mangled symbols.
+    pub(super) jit_single_unit: bool,
+    /// `(owner_path, decl_name) -> owner-mangled symbol` for module globals
+    /// discovered only via function-body `use` in `jit_single_unit` mode.
+    pub(super) local_use_unflattened_global_symbols: HashMap<(String, String), String>,
+    /// Dynamic (non-const) initializers for unflattened function-body `use`
+    /// globals, lowered in `lower_dynamic_module_init`.
+    pub(super) local_use_dynamic_inits: Vec<(String, TypeId, String, simple_parser::ast::Expr)>,
+    /// Parsed ASTs of unflattened modules discovered via function-body `use`
+    /// in `jit_single_unit` mode, keyed by normalized owner path.
+    pub(super) local_use_unflattened_modules: HashMap<String, std::sync::Arc<simple_parser::ast::Module>>,
+    /// `(owner_path, fn_name) -> owner-mangled symbol` for helper functions of
+    /// unflattened modules referenced by a lazily materialized global init.
+    pub(super) local_use_unflattened_fn_symbols: HashMap<(String, String), String>,
+    /// Unflattened helper functions queued to be lowered before
+    /// `lower_dynamic_module_init`.
+    pub(super) local_use_unflattened_functions: Vec<(String, simple_parser::ast::FunctionDef)>,
     /// Flatten owner of the function whose body is being lowered.
     pub(super) current_function_owner: Option<String>,
     /// Flattened unit only: module-global name declared by two or more
@@ -853,6 +888,14 @@ impl Lowerer {
             local_fn_import_bindings: HashMap::new(),
             local_fn_glob_sources: Vec::new(),
             local_fn_module_namespaces: HashMap::new(),
+            local_fn_saved_global_scope: None,
+            local_fn_emitted_globals: HashMap::new(),
+            jit_single_unit: false,
+            local_use_unflattened_global_symbols: HashMap::new(),
+            local_use_dynamic_inits: Vec::new(),
+            local_use_unflattened_modules: HashMap::new(),
+            local_use_unflattened_fn_symbols: HashMap::new(),
+            local_use_unflattened_functions: Vec::new(),
             current_function_owner: None,
             flatten_global_owners: HashMap::new(),
             flatten_all_global_owners: HashMap::new(),
@@ -1028,6 +1071,14 @@ impl Lowerer {
             local_fn_import_bindings: HashMap::new(),
             local_fn_glob_sources: Vec::new(),
             local_fn_module_namespaces: HashMap::new(),
+            local_fn_saved_global_scope: None,
+            local_fn_emitted_globals: HashMap::new(),
+            jit_single_unit: false,
+            local_use_unflattened_global_symbols: HashMap::new(),
+            local_use_dynamic_inits: Vec::new(),
+            local_use_unflattened_modules: HashMap::new(),
+            local_use_unflattened_fn_symbols: HashMap::new(),
+            local_use_unflattened_functions: Vec::new(),
             current_function_owner: None,
             flatten_global_owners: HashMap::new(),
             flatten_all_global_owners: HashMap::new(),
@@ -1226,6 +1277,14 @@ impl Lowerer {
             local_fn_import_bindings: HashMap::new(),
             local_fn_glob_sources: Vec::new(),
             local_fn_module_namespaces: HashMap::new(),
+            local_fn_saved_global_scope: None,
+            local_fn_emitted_globals: HashMap::new(),
+            jit_single_unit: false,
+            local_use_unflattened_global_symbols: HashMap::new(),
+            local_use_dynamic_inits: Vec::new(),
+            local_use_unflattened_modules: HashMap::new(),
+            local_use_unflattened_fn_symbols: HashMap::new(),
+            local_use_unflattened_functions: Vec::new(),
             current_function_owner: None,
             flatten_global_owners: HashMap::new(),
             flatten_all_global_owners: HashMap::new(),
@@ -1339,6 +1398,10 @@ impl Lowerer {
     /// This allows compilation to proceed even when imports can't be fully resolved.
     pub fn set_lenient_types(&mut self, lenient: bool) {
         self.lenient_types = lenient;
+    }
+
+    pub fn set_jit_single_unit(&mut self, jit_single_unit: bool) {
+        self.jit_single_unit = jit_single_unit;
     }
 
     /// Make an untyped value at a typed use an error instead of a warning
@@ -2173,6 +2236,14 @@ impl Lowerer {
                     pending.push((glob_owner.clone(), name.clone()));
                 }
             }
+            for edge in self.flattened_extern_reexports.forwards(&owner, &name) {
+                let next_name = if edge.source == "*" {
+                    name.clone()
+                } else {
+                    edge.source.clone()
+                };
+                pending.push((edge.owner.clone(), next_name));
+            }
         }
         found
     }
@@ -2188,6 +2259,12 @@ impl Lowerer {
     /// `None` when the module sees only one definition -- the existing rules
     /// stand. Bug: seed_same_name_fn_binding_2026-11-27 (form 1).
     pub(super) fn flatten_call_site_candidates(&self, name: &str) -> Option<[String; 2]> {
+        let importer = self.current_function_owner.as_deref().unwrap_or("<entry>");
+        if self.local_fn_import_bindings.contains_key(name)
+            || !self.flatten_local_non_private_glob_declarers(importer, name).is_empty()
+        {
+            return None;
+        }
         if !self.flatten_is_collision(name) {
             return None;
         }
@@ -2195,7 +2272,6 @@ impl Lowerer {
         if !self.flatten_owner_defines(current, name) {
             return None;
         }
-        let importer = current.unwrap_or("<entry>");
         let (source_owner, source_name) = self
             .flatten_owner_import_bindings
             .get(importer)
@@ -2241,6 +2317,23 @@ impl Lowerer {
     }
 
     pub(super) fn flatten_owner_defines(&self, owner: Option<&str>, name: &str) -> bool {
+        if let Some(o) = owner {
+            if self
+                .local_use_unflattened_fn_symbols
+                .contains_key(&(o.to_string(), name.to_string()))
+            {
+                return true;
+            }
+            if let Some(module) = self.local_use_unflattened_modules.get(o) {
+                if module
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, simple_parser::ast::Node::Function(f) if f.name == name))
+                {
+                    return true;
+                }
+            }
+        }
         self.flatten_fn_owners
             .get(name)
             .is_some_and(|owners| owners.iter().any(|o| o.as_deref() == owner))
@@ -2264,6 +2357,12 @@ impl Lowerer {
         let Some(owner) = owner else {
             return name.to_string();
         };
+        if let Some(mangled) = self
+            .local_use_unflattened_fn_symbols
+            .get(&(owner.to_string(), name.to_string()))
+        {
+            return mangled.clone();
+        }
         if !self.flatten_is_collision(name) {
             return name.to_string();
         }
@@ -2347,12 +2446,31 @@ impl Lowerer {
     }
 
     fn flatten_glob_declarers(&self, importer: &str, name: &str) -> Vec<(String, String)> {
-        let mut declarers: Vec<(String, String)> = Vec::new();
-        for glob_owner in self
-            .local_fn_glob_sources
+        let mut local_declarers: Vec<(String, String)> = Vec::new();
+        for glob_owner in &self.local_fn_glob_sources {
+            if let Some(declarer) = self.flatten_reexport_definer(importer, glob_owner, name) {
+                if self.flatten_glob_declarer_visible(importer, &declarer.0, &declarer.1)
+                    && !local_declarers.contains(&declarer)
+                {
+                    local_declarers.push(declarer);
+                }
+            }
+        }
+        let local_public: Vec<(String, String)> = local_declarers
             .iter()
-            .chain(self.flatten_owner_glob_sources.get(importer).into_iter().flatten())
-        {
+            .filter(|(owner, source_name)| {
+                !crate::interpreter::interpreter_module::is_private_fn_of(
+                    &std::sync::Arc::<str>::from(owner.as_str()),
+                    source_name,
+                )
+            })
+            .cloned()
+            .collect();
+        if !local_public.is_empty() {
+            return local_public;
+        }
+        let mut declarers = local_declarers;
+        for glob_owner in self.flatten_owner_glob_sources.get(importer).into_iter().flatten() {
             if let Some(declarer) = self.flatten_reexport_definer(importer, glob_owner, name) {
                 if self.flatten_glob_declarer_visible(importer, &declarer.0, &declarer.1)
                     && !declarers.contains(&declarer)
@@ -2379,8 +2497,37 @@ impl Lowerer {
         declarers
     }
 
+    fn flatten_local_non_private_glob_declarers(&self, importer: &str, name: &str) -> Vec<(String, String)> {
+        let mut local_public: Vec<(String, String)> = Vec::new();
+        for glob_owner in &self.local_fn_glob_sources {
+            if let Some(declarer) = self.flatten_reexport_definer(importer, glob_owner, name) {
+                let is_private = crate::interpreter::interpreter_module::is_private_fn_of(
+                    &std::sync::Arc::<str>::from(declarer.0.as_str()),
+                    &declarer.1,
+                );
+                if !is_private
+                    && self.flatten_glob_declarer_visible(importer, &declarer.0, &declarer.1)
+                    && !local_public.contains(&declarer)
+                {
+                    local_public.push(declarer);
+                }
+            }
+        }
+        local_public
+    }
+
     fn flatten_owned_callable(&self, name: &str) -> FlattenCallable {
-        if self.flatten_fn_owners.is_empty() {
+        if let Some(curr_owner) = self.current_function_owner.as_deref() {
+            if let Some(mangled) = self
+                .local_use_unflattened_fn_symbols
+                .get(&(curr_owner.to_string(), name.to_string()))
+            {
+                return FlattenCallable::Resolved(mangled.clone());
+            }
+        }
+        let has_local_unflattened = !self.local_use_unflattened_modules.is_empty();
+        let has_local_globs = !self.local_fn_glob_sources.is_empty();
+        if self.flatten_fn_owners.is_empty() && !has_local_unflattened {
             return FlattenCallable::NotCollision;
         }
         let current = self.current_function_owner.as_deref();
@@ -2388,6 +2535,7 @@ impl Lowerer {
         // `<entry>` importer, exactly like `resolve_flatten_owned_global`.
         let importer = current.unwrap_or("<entry>");
         let needs_owner = self.flatten_is_collision(name) || self.runtime_link_symbols.contains(name);
+        // Tier 1: Function-body explicit `use m.{name}` wins first.
         if let Some((source_owner, source_name)) = self
             .local_fn_import_bindings
             .get(name)
@@ -2397,9 +2545,23 @@ impl Lowerer {
         {
             return FlattenCallable::Resolved(self.flatten_emitted_symbol(Some(&source_owner), &source_name));
         }
-        if needs_owner && self.flatten_owner_defines(current, name) {
-            return FlattenCallable::Resolved(self.flatten_emitted_symbol(current, name));
+        // Tier 2: Function-body non-private glob declarer wins over module-level
+        // own / explicit / glob definitions (whether flattened or unflattened).
+        if has_local_globs {
+            let local_public = self.flatten_local_non_private_glob_declarers(importer, name);
+            if let [(owner, source_name)] = local_public.as_slice() {
+                return FlattenCallable::Resolved(self.flatten_emitted_symbol(Some(owner), source_name));
+            }
         }
+        // Tier 3a: Caller module's own definition beats any private function-body glob declarer.
+        if self.flatten_owner_defines(current, name) {
+            return if needs_owner {
+                FlattenCallable::Resolved(self.flatten_emitted_symbol(current, name))
+            } else {
+                FlattenCallable::NotCollision
+            };
+        }
+        // Tier 3b: Module-level explicit import beats any private function-body glob declarer.
         if let Some((source_owner, source_name)) = self
             .flatten_owner_import_bindings
             .get(importer)
@@ -2410,10 +2572,17 @@ impl Lowerer {
         {
             return FlattenCallable::Resolved(self.flatten_emitted_symbol(Some(&source_owner), &source_name));
         }
-        if needs_owner {
+        // Tier 3c: Module-level public globs + uncontested private function-body globs.
+        if needs_owner || has_local_unflattened {
             let declarers = self.flatten_glob_declarers(importer, name);
             if let [(owner, source_name)] = declarers.as_slice() {
-                return FlattenCallable::Resolved(self.flatten_emitted_symbol(Some(owner), source_name));
+                if needs_owner
+                    || self
+                        .local_use_unflattened_fn_symbols
+                        .contains_key(&(owner.clone(), source_name.clone()))
+                {
+                    return FlattenCallable::Resolved(self.flatten_emitted_symbol(Some(owner), source_name));
+                }
             }
             if !self.flatten_is_collision(name) {
                 return FlattenCallable::NotCollision;
@@ -2475,6 +2644,9 @@ impl Lowerer {
             return Ok(());
         }
         let importer = current.unwrap_or("<entry>");
+        if self.local_fn_import_bindings.contains_key(name) {
+            return Ok(());
+        }
         let Some(bindings) = self.flatten_owner_import_bindings.get(importer) else {
             return Ok(());
         };
@@ -2508,6 +2680,7 @@ impl Lowerer {
             .get(importer)
             .cloned()
             .unwrap_or_default();
+        glob_stack.extend(self.local_fn_glob_sources.iter().cloned());
         let mut glob_visited: HashSet<String> = HashSet::new();
         while let Some(glob_src) = glob_stack.pop() {
             if !glob_visited.insert(glob_src.clone()) {
@@ -2533,15 +2706,130 @@ impl Lowerer {
         )))
     }
 
+    fn flatten_global_declarers_from(
+        &self,
+        seeds: impl IntoIterator<Item = (String, String)>,
+    ) -> Vec<(String, String)> {
+        let mut stack: Vec<(String, String)> = seeds.into_iter().collect();
+        let mut visited: HashSet<(String, String)> = HashSet::new();
+        let mut declarers: Vec<(String, String)> = Vec::new();
+        while let Some((src, cur_name)) = stack.pop() {
+            if !visited.insert((src.clone(), cur_name.clone())) {
+                continue;
+            }
+            if self
+                .flatten_all_global_owners
+                .get(&cur_name)
+                .is_some_and(|owners| owners.iter().any(|owner| owner.as_deref() == Some(src.as_str())))
+            {
+                let declarer = (src, cur_name);
+                if !declarers.contains(&declarer) {
+                    declarers.push(declarer);
+                }
+                continue;
+            }
+            for edge in self.flattened_extern_reexports.forwards(&src, &cur_name) {
+                let next_name = if edge.source == "*" {
+                    cur_name.clone()
+                } else {
+                    edge.source.clone()
+                };
+                stack.push((edge.owner.clone(), next_name));
+            }
+        }
+        declarers
+    }
+
+    fn flatten_glob_global_declarers(&self, importer: &str, name: &str) -> Vec<(String, String)> {
+        self.flatten_global_declarers_from(
+            self.local_fn_glob_sources
+                .iter()
+                .chain(self.flatten_owner_glob_sources.get(importer).into_iter().flatten())
+                .map(|src| (src.clone(), name.to_string())),
+        )
+    }
+
+    /// Reject bare reads or writes of a `_`-prefixed private module global
+    /// provided by two or more distinct declaring modules through wildcard
+    /// imports (`use left.*` and `use right.*`) or a multi-owner re-export
+    /// facade (`use fac_both.{_tmp}`) in a flattened unit.
+    /// Matches `interpreter::check_ambiguous_private_global` and non-flattened
+    /// `Lowerer::promote_glob_private_global`.
+    /// Bug: interp_two_wildcard_owners_private_global_silent_2026-12-31.
+    pub(super) fn check_ambiguous_private_global(
+        &self,
+        name: &str,
+        ctx: &super::context::FunctionContext,
+    ) -> super::error::LowerResult<()> {
+        if !name.starts_with('_')
+            || name.len() <= 1
+            || self.flatten_all_global_owners.is_empty()
+            || ctx.lookup(name).is_some()
+        {
+            return Ok(());
+        }
+        let current = self.current_function_owner.as_deref();
+        if self
+            .flatten_all_global_owners
+            .get(name)
+            .is_some_and(|owners| owners.iter().any(|owner| owner.as_deref() == current))
+            || self.flatten_owner_defines(current, name)
+            || self.flatten_namespace_owner(name).is_some()
+            || self
+                .flatten_all_type_owners
+                .get(name)
+                .is_some_and(|owners| owners.iter().any(|owner| owner.as_deref() == current))
+        {
+            return Ok(());
+        }
+        let importer = current.unwrap_or("<entry>");
+        if let Some((source_owner, source_name)) = self
+            .local_fn_import_bindings
+            .get(name)
+            .or_else(|| self.flatten_owner_import_bindings.get(importer)?.get(name))
+        {
+            if self
+                .flatten_global_declarers_from([(source_owner.clone(), source_name.clone())])
+                .len()
+                > 1
+            {
+                return Err(super::error::LowerError::Unsupported(
+                    crate::interpreter::ambiguous_private_global_message(name),
+                ));
+            }
+            return Ok(());
+        }
+        if self.flatten_glob_global_declarers(importer, name).len() > 1 {
+            return Err(super::error::LowerError::Unsupported(
+                crate::interpreter::ambiguous_private_global_message(name),
+            ));
+        }
+        Ok(())
+    }
+
     /// Mirrors `resolve_flatten_owned_callable` for globals (PR #1936 is the
     /// interpreter twin): the current module's own colliding declaration wins,
     /// else the declaration in the module a selective import of `name` names
-    /// (including aliased imports of non-colliding globals, e.g. `use m.{g as a}`).
+    /// (including transitive `export use` facades and aliased imports of
+    /// non-colliding globals, e.g. `use m.{g as a}`), else a unique
+    /// wildcard-imported declaring owner.
     /// Untagged (entry-module) functions import under the `<entry>` key.
     pub(super) fn resolve_flatten_owned_global(&self, name: &str) -> Option<String> {
         use super::module_lowering::flattened_global_symbol;
         let current = self.current_function_owner.as_deref();
-        if !self.flatten_global_owners.is_empty() {
+        let importer = current.unwrap_or("<entry>");
+        let local_explicit = self.local_fn_import_bindings.get(name).cloned();
+        if local_explicit.is_none() {
+            if let Some(curr_owner) = current {
+                if let Some(mangled) = self
+                    .local_use_unflattened_global_symbols
+                    .get(&(curr_owner.to_string(), name.to_string()))
+                {
+                    return Some(mangled.clone());
+                }
+            }
+        }
+        if local_explicit.is_none() && !self.flatten_global_owners.is_empty() {
             if let Some(owners) = self
                 .flatten_global_owners
                 .get(name)
@@ -2556,20 +2844,40 @@ impl Lowerer {
                 return (resolved != name).then_some(resolved);
             }
         }
-        let (source_owner, source_name) = self
-            .flatten_owner_import_bindings
-            .get(current.unwrap_or("<entry>"))?
-            .get(name)?;
-        if let Some(owners) = self.flatten_global_owners.get(source_name).filter(|owners| {
+        let explicit = local_explicit.or_else(|| self.flatten_owner_import_bindings.get(importer)?.get(name).cloned());
+        let (source_owner, source_name) = if let Some((exp_owner, exp_name)) = explicit {
+            let mut declarers = self.flatten_global_declarers_from([(exp_owner.clone(), exp_name.clone())]);
+            if declarers.len() == 1 {
+                declarers.pop()?
+            } else if declarers.is_empty() {
+                (exp_owner, exp_name)
+            } else {
+                return None;
+            }
+        } else {
+            let mut declarers = self.flatten_glob_global_declarers(importer, name);
+            if declarers.len() == 1 {
+                declarers.pop()?
+            } else {
+                return None;
+            }
+        };
+        if let Some(mangled) = self
+            .local_use_unflattened_global_symbols
+            .get(&(source_owner.clone(), source_name.clone()))
+        {
+            return Some(mangled.clone());
+        }
+        if let Some(owners) = self.flatten_global_owners.get(&source_name).filter(|owners| {
             owners
                 .iter()
                 .any(|owner| owner.as_deref() == Some(source_owner.as_str()))
         }) {
             let resolved = flattened_global_symbol(
                 owners,
-                Some(source_owner),
-                source_name,
-                self.extern_alias_global_collisions.contains(source_name),
+                Some(&source_owner),
+                &source_name,
+                self.extern_alias_global_collisions.contains(&source_name),
             );
             return (resolved != name).then_some(resolved);
         }
@@ -2577,9 +2885,9 @@ impl Lowerer {
         // resolve `c` to `counter` when `source_owner` (or a re-export target)
         // declares `source_name` as a module global.
         if source_name != name {
-            if let Some(owners) = self.flatten_all_global_owners.get(source_name) {
+            if let Some(owners) = self.flatten_all_global_owners.get(&source_name) {
                 if owners.iter().any(|owner| owner.as_deref() == Some(source_owner.as_str())) {
-                    return Some(source_name.clone());
+                    return Some(source_name);
                 }
             }
         }
@@ -2680,6 +2988,569 @@ impl Lowerer {
             &mut self.local_fn_glob_sources,
             &mut self.local_fn_module_namespaces,
         );
+        self.record_local_use_module_metadata(&resolved.path, &mut HashSet::new());
+    }
+
+    /// Lazily snapshot global/import lookup tables before a function-body
+    /// `Node::UseStmt` mutates them, so sibling functions stay isolated.
+    pub(super) fn snapshot_local_fn_global_scope(&mut self) {
+        if self.local_fn_saved_global_scope.is_none() {
+            self.local_fn_saved_global_scope = Some(LocalFnGlobalScopeSnapshot {
+                globals: self.globals.clone(),
+                glob_private_globals: self.glob_private_globals.clone(),
+                immutable_globals: self.immutable_globals.clone(),
+                loaded_import_targets: self.loaded_import_targets.clone(),
+            });
+        }
+    }
+
+    /// Restore global/import lookup tables after leaving a function (or lambda)
+    /// that executed a function-body `Node::UseStmt`, preserving any globals that
+    /// were emitted during a successful body so `HirModule::globals` still sees them.
+    pub(super) fn restore_local_fn_global_scope(&mut self, keep_emitted: bool) {
+        let Some(saved) = self.local_fn_saved_global_scope.take() else {
+            return;
+        };
+        if keep_emitted {
+            for (name, &ty) in &self.globals {
+                if !saved.globals.contains_key(name) {
+                    self.local_fn_emitted_globals.insert(name.clone(), ty);
+                }
+            }
+        }
+        self.globals = saved.globals;
+        self.glob_private_globals = saved.glob_private_globals;
+        self.immutable_globals = saved.immutable_globals;
+        self.loaded_import_targets = saved.loaded_import_targets;
+    }
+
+    /// Populate `flatten_all_global_owners` and `flattened_extern_reexports` for
+    /// a module imported only inside a function body (not flattened at top level),
+    /// walking transitive `export use` chains with a cycle guard.
+    fn record_local_use_module_metadata(
+        &mut self,
+        module_file: &std::path::Path,
+        visited: &mut HashSet<PathBuf>,
+    ) {
+        use simple_parser::ast::{ImportTarget, Node, Pattern};
+        fn pattern_ident(pattern: &Pattern) -> Option<&str> {
+            match pattern {
+                Pattern::Identifier(n) | Pattern::MutIdentifier(n) | Pattern::MoveIdentifier(n) => Some(n.as_str()),
+                Pattern::Typed { pattern, .. } => pattern_ident(pattern),
+                _ => None,
+            }
+        }
+        fn record_export_edges(
+            reexports: &mut crate::value::ExternReexports,
+            importer: &str,
+            child_owner: &str,
+            target: &ImportTarget,
+        ) {
+            match target {
+                ImportTarget::Glob => reexports.record(importer, "*", child_owner, "*"),
+                ImportTarget::Single(n) => reexports.record(importer, n, child_owner, n),
+                ImportTarget::Aliased { name, alias } => reexports.record(importer, alias, child_owner, name),
+                ImportTarget::Group(items) => {
+                    for item in items {
+                        record_export_edges(reexports, importer, child_owner, item);
+                    }
+                }
+            }
+        }
+
+        let unit_key = crate::interpreter::normalize_path_key(module_file);
+        if !visited.insert(unit_key.clone()) {
+            return;
+        }
+        let owner_str = unit_key.to_string_lossy().into_owned();
+        let parsed = super::import_loader::parsed_imported_module(module_file).or_else(|| {
+            let src = std::fs::read_to_string(module_file).ok()?;
+            simple_parser::Parser::new(&src).parse().ok().map(std::sync::Arc::new)
+        });
+        let Some(imported_module) = parsed else {
+            return;
+        };
+        crate::interpreter::interpreter_module::register_module_private_fns(module_file, &imported_module.items);
+
+        let mut export_children: Vec<PathBuf> = Vec::new();
+        let mut owner_had_unflattened_global = false;
+        let mut owner_had_unflattened_fn = false;
+        for item in &imported_module.items {
+            if let Node::Function(f) = item {
+                let already_flattened = self
+                    .flatten_fn_owners
+                    .get(&f.name)
+                    .is_some_and(|owners| owners.iter().any(|o| o.as_deref() == Some(owner_str.as_str())));
+                if !already_flattened {
+                    owner_had_unflattened_fn = true;
+                }
+            }
+            let decl_name = match item {
+                Node::Static(s) => Some(s.name.as_str()),
+                Node::Const(c) if !c.name.starts_with("__simple_flatten_") => Some(c.name.as_str()),
+                Node::Let(l) => pattern_ident(&l.pattern),
+                _ => None,
+            };
+            if let Some(name) = decl_name {
+                let already_flattened = self
+                    .flatten_all_global_owners
+                    .get(name)
+                    .is_some_and(|owners| owners.iter().any(|o| o.as_deref() == Some(owner_str.as_str())));
+                let owners = self.flatten_all_global_owners.entry(name.to_string()).or_default();
+                if !already_flattened {
+                    owners.push(Some(owner_str.clone()));
+                    owner_had_unflattened_global = true;
+                }
+            }
+            if let Node::ExportUseStmt(export_use) = item {
+                if export_use.path.segments.is_empty() {
+                    continue;
+                }
+                let resolved_child = self
+                    .module_resolver
+                    .as_ref()
+                    .and_then(|r| {
+                        self.resolve_imported_module_path(r, module_file, &export_use.path, &export_use.target)
+                            .ok()
+                    });
+                if let Some(child) = resolved_child {
+                    let child_owner = crate::interpreter::normalize_path_key(&child.path)
+                        .to_string_lossy()
+                        .into_owned();
+                    record_export_edges(
+                        &mut self.flattened_extern_reexports,
+                        &owner_str,
+                        &child_owner,
+                        &export_use.target,
+                    );
+                    export_children.push(child.path);
+                }
+            }
+        }
+        if self.jit_single_unit && (owner_had_unflattened_global || owner_had_unflattened_fn) {
+            self.local_use_unflattened_modules
+                .entry(owner_str)
+                .or_insert(imported_module);
+        }
+        for child_path in export_children {
+            self.record_local_use_module_metadata(&child_path, visited);
+        }
+    }
+
+    /// Lazily materialize an unflattened function-body `use` callable on demand
+    /// (independent of whether any global in that module has been lowered yet).
+    pub(super) fn ensure_local_use_unflattened_callable_materialized(&mut self, name: &str) {
+        if !self.jit_single_unit || self.local_use_unflattened_modules.is_empty() {
+            return;
+        }
+        let current = self.current_function_owner.as_deref();
+        let importer = current.unwrap_or("<entry>");
+        let target: Option<(String, String)> = if let Some((exp_owner, exp_name)) =
+            self.local_fn_import_bindings.get(name).cloned()
+        {
+            // Tier 1: Function-body explicit `use m.{name}`.
+            self.flatten_reexport_definer(importer, &exp_owner, &exp_name)
+        } else if !self.local_fn_glob_sources.is_empty() {
+            let mut local_public = self.flatten_local_non_private_glob_declarers(importer, name);
+            if local_public.len() == 1 {
+                // Tier 2: Function-body non-private glob beats own / module-level bindings.
+                local_public.pop()
+            } else if self.flatten_owner_defines(current, name) {
+                // Tier 3a: Caller's own definition beats private function-body globs.
+                current
+                    .filter(|o| self.local_use_unflattened_modules.contains_key(*o))
+                    .map(|o| (o.to_string(), name.to_string()))
+            } else if self
+                .flatten_owner_import_bindings
+                .get(importer)
+                .is_some_and(|bindings| bindings.contains_key(name))
+            {
+                // Tier 3b: Module-level explicit import beats private function-body globs.
+                None
+            } else {
+                // Tier 3c: Uncontested private function-body glob or module-level glob.
+                let mut declarers = self.flatten_glob_declarers(importer, name);
+                if declarers.len() == 1 {
+                    declarers.pop()
+                } else {
+                    None
+                }
+            }
+        } else if let Some(curr_owner) = current.filter(|o| self.local_use_unflattened_modules.contains_key(*o)) {
+            self.flatten_owner_defines(Some(curr_owner), name)
+                .then(|| (curr_owner.to_string(), name.to_string()))
+        } else {
+            None
+        };
+        let Some((owner_str, fn_name)) = target else {
+            return;
+        };
+        let Some(imported_module) = self.local_use_unflattened_modules.get(&owner_str).cloned() else {
+            return;
+        };
+        if let Some(func_def) = imported_module.items.iter().find_map(|item| match item {
+            simple_parser::ast::Node::Function(f) if f.name == fn_name => Some(f),
+            _ => None,
+        }) {
+            self.materialize_local_use_unflattened_function(&owner_str, &imported_module, func_def);
+        }
+    }
+
+    /// Lazily materialize an unflattened function-body `use` global (and only
+    /// the same-owner globals/helper functions its initializer depends on) so
+    /// unimported globals in that module never trigger spurious lowering errors.
+    pub(super) fn ensure_local_use_unflattened_global_materialized(&mut self, name: &str) {
+        if !self.jit_single_unit || self.local_use_unflattened_modules.is_empty() {
+            return;
+        }
+        let current = self.current_function_owner.as_deref();
+        let importer = current.unwrap_or("<entry>");
+        let target: Option<(String, String)> = if let Some((exp_owner, exp_name)) =
+            self.local_fn_import_bindings.get(name).cloned()
+        {
+            let mut declarers = self.flatten_global_declarers_from([(exp_owner.clone(), exp_name.clone())]);
+            if declarers.len() == 1 {
+                declarers.pop()
+            } else {
+                None
+            }
+        } else if let Some(curr_owner) = current.filter(|o| self.local_use_unflattened_modules.contains_key(*o)) {
+            Some((curr_owner.to_string(), name.to_string()))
+        } else if !self.local_fn_glob_sources.is_empty() {
+            let mut declarers = self.flatten_glob_global_declarers(importer, name);
+            if declarers.len() == 1 {
+                declarers.pop()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((owner_str, decl_name)) = target {
+            if self.local_use_unflattened_modules.contains_key(&owner_str) {
+                self.materialize_local_use_unflattened_global(&owner_str, &decl_name);
+            }
+        }
+    }
+
+    fn materialize_local_use_unflattened_global(&mut self, owner_str: &str, decl_name: &str) {
+        use simple_parser::ast::{Node, Pattern};
+        fn pattern_ident(pattern: &Pattern) -> Option<&str> {
+            match pattern {
+                Pattern::Identifier(n) | Pattern::MutIdentifier(n) | Pattern::MoveIdentifier(n) => Some(n.as_str()),
+                Pattern::Typed { pattern, .. } => pattern_ident(pattern),
+                _ => None,
+            }
+        }
+        let key = (owner_str.to_string(), decl_name.to_string());
+        if let Some(existing_mangled) = self.local_use_unflattened_global_symbols.get(&key).cloned() {
+            if let Some(&ty) = self.local_fn_emitted_globals.get(&existing_mangled) {
+                self.globals.entry(existing_mangled).or_insert(ty);
+            }
+            return;
+        }
+        let Some(imported_module) = self.local_use_unflattened_modules.get(owner_str).cloned() else {
+            return;
+        };
+        let found = imported_module.items.iter().enumerate().find(|(_, item)| {
+            let item_name = match item {
+                Node::Static(s) => Some(s.name.as_str()),
+                Node::Const(c) if !c.name.starts_with("__simple_flatten_") => Some(c.name.as_str()),
+                Node::Let(l) => pattern_ident(&l.pattern),
+                _ => None,
+            };
+            item_name == Some(decl_name)
+        });
+        let Some((item_idx, item)) = found else {
+            return;
+        };
+        let Some((_, ty, is_immutable)) =
+            self.resolve_imported_global_decl(item, &imported_module.items[..item_idx])
+        else {
+            return;
+        };
+        let mangled = crate::interpreter::flatten_owner_mangled_name(owner_str, decl_name);
+        self.local_use_unflattened_global_symbols.insert(key, mangled.clone());
+        self.globals.insert(mangled.clone(), ty);
+        self.local_fn_emitted_globals.insert(mangled.clone(), ty);
+        self.local_globals.insert(mangled.clone());
+        if is_immutable {
+            self.immutable_globals.insert(mangled.clone());
+        }
+        let init_expr = match item {
+            Node::Let(l) => l.value.as_ref(),
+            Node::Const(c) => Some(&c.value),
+            Node::Static(s) => Some(&s.value),
+            _ => None,
+        };
+        if let Some(expr) = init_expr {
+            let mut refs = Vec::new();
+            Self::collect_expr_ident_refs(expr, &mut refs);
+            self.materialize_local_use_unflattened_deps(owner_str, &imported_module, &refs, Some(decl_name));
+        }
+        self.seed_local_use_unflattened_global_init(&mangled, ty, item, owner_str);
+    }
+
+    fn materialize_local_use_unflattened_deps(
+        &mut self,
+        owner_str: &str,
+        imported_module: &simple_parser::ast::Module,
+        refs: &[String],
+        skip_global: Option<&str>,
+    ) {
+        use simple_parser::ast::{Node, Pattern};
+        fn pattern_ident(pattern: &Pattern) -> Option<&str> {
+            match pattern {
+                Pattern::Identifier(n) | Pattern::MutIdentifier(n) | Pattern::MoveIdentifier(n) => Some(n.as_str()),
+                Pattern::Typed { pattern, .. } => pattern_ident(pattern),
+                _ => None,
+            }
+        }
+        for ident in refs {
+            if skip_global == Some(ident.as_str()) {
+                continue;
+            }
+            let is_global = imported_module.items.iter().any(|item| match item {
+                Node::Static(s) => s.name == *ident,
+                Node::Const(c) if !c.name.starts_with("__simple_flatten_") => c.name == *ident,
+                Node::Let(l) => pattern_ident(&l.pattern) == Some(ident.as_str()),
+                _ => false,
+            });
+            if is_global {
+                self.materialize_local_use_unflattened_global(owner_str, ident);
+                continue;
+            }
+            if let Some(func_def) = imported_module.items.iter().find_map(|item| match item {
+                Node::Function(f) if f.name == *ident => Some(f),
+                _ => None,
+            }) {
+                self.materialize_local_use_unflattened_function(owner_str, imported_module, func_def);
+            }
+        }
+    }
+
+    fn materialize_local_use_unflattened_function(
+        &mut self,
+        owner_str: &str,
+        imported_module: &simple_parser::ast::Module,
+        func_def: &simple_parser::ast::FunctionDef,
+    ) {
+        let key = (owner_str.to_string(), func_def.name.clone());
+        if let Some(existing_mangled) = self.local_use_unflattened_fn_symbols.get(&key).cloned() {
+            if let Some(&ty) = self.local_fn_emitted_globals.get(&existing_mangled) {
+                self.globals.entry(existing_mangled).or_insert(ty);
+            }
+            return;
+        }
+        let mangled = crate::interpreter::flatten_owner_mangled_name(owner_str, &func_def.name);
+        self.local_use_unflattened_fn_symbols.insert(key, mangled.clone());
+        let ret_ty = self.resolve_type_opt(&func_def.return_type).unwrap_or(TypeId::ANY);
+        self.method_return_types.insert(mangled.clone(), ret_ty);
+        self.globals.insert(mangled.clone(), ret_ty);
+        self.local_fn_emitted_globals.insert(mangled.clone(), ret_ty);
+        self.local_globals.insert(mangled.clone());
+        if func_def.generic_params.is_empty() {
+            let params: Vec<TypeId> = func_def
+                .params
+                .iter()
+                .map(|p| self.signature_param_type(p.ty.as_ref()))
+                .collect();
+            let fn_ty = self
+                .module
+                .types
+                .register(crate::hir::HirType::Function { params, ret: ret_ty });
+            self.declared_function_value_types.insert(mangled.clone(), fn_ty);
+        }
+        let mut refs = Vec::new();
+        Self::collect_block_ident_refs(&func_def.body.statements, &mut refs);
+        self.materialize_local_use_unflattened_deps(owner_str, imported_module, &refs, None);
+        let mut cloned = func_def.clone();
+        cloned.name = mangled;
+        if !cloned
+            .attributes
+            .iter()
+            .any(|a| a.name.starts_with(crate::interpreter::FLATTEN_MODULE_OWNER_ATTR_PREFIX))
+        {
+            cloned.attributes.push(simple_parser::ast::Attribute {
+                span: cloned.span,
+                name: format!("{}{}", crate::interpreter::FLATTEN_MODULE_OWNER_ATTR_PREFIX, owner_str),
+                value: None,
+                args: None,
+                named_args: None,
+            });
+        }
+        self.local_use_unflattened_functions
+            .push((owner_str.to_string(), cloned));
+    }
+
+    fn collect_expr_ident_refs(expr: &simple_parser::ast::Expr, out: &mut Vec<String>) {
+        use simple_parser::ast::{Expr, FStringPart};
+        match expr {
+            Expr::Identifier(name) => {
+                if !out.contains(name) {
+                    out.push(name.clone());
+                }
+            }
+            Expr::Binary { left, right, .. } => {
+                Self::collect_expr_ident_refs(left, out);
+                Self::collect_expr_ident_refs(right, out);
+            }
+            Expr::Unary { operand, .. }
+            | Expr::Try(operand)
+            | Expr::Await(operand)
+            | Expr::Yield(Some(operand))
+            | Expr::Cast { expr: operand, .. }
+            | Expr::Spread(operand)
+            | Expr::DictSpread(operand)
+            | Expr::StructSpread(operand)
+            | Expr::FieldAccess { receiver: operand, .. }
+            | Expr::TupleIndex { receiver: operand, .. }
+            | Expr::GenericInst { expr: operand, .. } => {
+                Self::collect_expr_ident_refs(operand, out);
+            }
+            Expr::Call { callee, args } => {
+                Self::collect_expr_ident_refs(callee, out);
+                for arg in args {
+                    Self::collect_expr_ident_refs(&arg.value, out);
+                }
+            }
+            Expr::MethodCall { receiver, args, .. } => {
+                Self::collect_expr_ident_refs(receiver, out);
+                for arg in args {
+                    Self::collect_expr_ident_refs(&arg.value, out);
+                }
+            }
+            Expr::Index { receiver, index } => {
+                Self::collect_expr_ident_refs(receiver, out);
+                Self::collect_expr_ident_refs(index, out);
+            }
+            Expr::If {
+                condition,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                Self::collect_expr_ident_refs(condition, out);
+                Self::collect_expr_ident_refs(then_branch, out);
+                if let Some(eb) = else_branch {
+                    Self::collect_expr_ident_refs(eb, out);
+                }
+            }
+            Expr::Match { subject, arms } => {
+                Self::collect_expr_ident_refs(subject, out);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        Self::collect_expr_ident_refs(g, out);
+                    }
+                    Self::collect_block_ident_refs(&arm.body.statements, out);
+                }
+            }
+            Expr::DoBlock(nodes) | Expr::UnsafeBlock(nodes, _) => {
+                Self::collect_block_ident_refs(nodes, out);
+            }
+            Expr::Lambda { body, .. } => {
+                Self::collect_expr_ident_refs(body, out);
+            }
+            Expr::Tuple(es) | Expr::Array(es) | Expr::VecLiteral(es) => {
+                for e in es {
+                    Self::collect_expr_ident_refs(e, out);
+                }
+            }
+            Expr::ArrayRepeat { value, count } => {
+                Self::collect_expr_ident_refs(value, out);
+                Self::collect_expr_ident_refs(count, out);
+            }
+            Expr::Dict(pairs) => {
+                for (k, v) in pairs {
+                    Self::collect_expr_ident_refs(k, out);
+                    Self::collect_expr_ident_refs(v, out);
+                }
+            }
+            Expr::StructInit { fields, spread, .. } => {
+                for (_, v) in fields {
+                    Self::collect_expr_ident_refs(v, out);
+                }
+                if let Some(s) = spread {
+                    Self::collect_expr_ident_refs(s, out);
+                }
+            }
+            Expr::FString { parts, .. } => {
+                for p in parts {
+                    if let FStringPart::Expr(e) | FStringPart::DebugExpr(e) = p {
+                        Self::collect_expr_ident_refs(e, out);
+                    }
+                }
+            }
+            Expr::Coalesce { expr: l, default: r }
+            | Expr::UnwrapOr { expr: l, default: r }
+            | Expr::UnwrapOrReturn { expr: l, default: r }
+            | Expr::CastOr { expr: l, default: r, .. } => {
+                Self::collect_expr_ident_refs(l, out);
+                Self::collect_expr_ident_refs(r, out);
+            }
+            Expr::UnwrapElse { expr: l, fallback_fn } | Expr::CastElse { expr: l, fallback_fn, .. } => {
+                Self::collect_expr_ident_refs(l, out);
+                Self::collect_expr_ident_refs(fallback_fn, out);
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_block_ident_refs(nodes: &[simple_parser::ast::Node], out: &mut Vec<String>) {
+        use simple_parser::ast::Node;
+        for node in nodes {
+            match node {
+                Node::Expression(e) => Self::collect_expr_ident_refs(e, out),
+                Node::Let(l) => {
+                    if let Some(v) = &l.value {
+                        Self::collect_expr_ident_refs(v, out);
+                    }
+                }
+                Node::Const(c) => Self::collect_expr_ident_refs(&c.value, out),
+                Node::Static(s) => Self::collect_expr_ident_refs(&s.value, out),
+                Node::Assignment(a) => {
+                    Self::collect_expr_ident_refs(&a.target, out);
+                    Self::collect_expr_ident_refs(&a.value, out);
+                }
+                Node::Return(r) => {
+                    if let Some(v) = &r.value {
+                        Self::collect_expr_ident_refs(v, out);
+                    }
+                }
+                Node::If(i) => {
+                    Self::collect_expr_ident_refs(&i.condition, out);
+                    Self::collect_block_ident_refs(&i.then_block.statements, out);
+                    for (_, cond, blk) in &i.elif_branches {
+                        Self::collect_expr_ident_refs(cond, out);
+                        Self::collect_block_ident_refs(&blk.statements, out);
+                    }
+                    if let Some(eb) = &i.else_block {
+                        Self::collect_block_ident_refs(&eb.statements, out);
+                    }
+                }
+                Node::Match(m) => {
+                    Self::collect_expr_ident_refs(&m.subject, out);
+                    for arm in &m.arms {
+                        if let Some(g) = &arm.guard {
+                            Self::collect_expr_ident_refs(g, out);
+                        }
+                        Self::collect_block_ident_refs(&arm.body.statements, out);
+                    }
+                }
+                Node::For(f) => {
+                    Self::collect_expr_ident_refs(&f.iterable, out);
+                    Self::collect_block_ident_refs(&f.body.statements, out);
+                }
+                Node::While(w) => {
+                    Self::collect_expr_ident_refs(&w.condition, out);
+                    Self::collect_block_ident_refs(&w.body.statements, out);
+                }
+                Node::Loop(l) => {
+                    Self::collect_block_ident_refs(&l.body.statements, out);
+                }
+                _ => {}
+            }
+        }
     }
 
     /// `(owner, name)` of the free function a bare `name`, referenced from the
@@ -2694,6 +3565,12 @@ impl Lowerer {
         if let Some((source_owner, source_name)) = self.local_fn_import_bindings.get(name) {
             if let Some(definer) = self.flatten_reexport_definer(importer, source_owner, source_name) {
                 return Some(definer);
+            }
+        }
+        if !self.local_fn_glob_sources.is_empty() {
+            let mut local_public = self.flatten_local_non_private_glob_declarers(importer, name);
+            if local_public.len() == 1 {
+                return local_public.pop();
             }
         }
         if self.flatten_owner_defines(current, name) {

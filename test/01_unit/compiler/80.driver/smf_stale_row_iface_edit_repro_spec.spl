@@ -1,0 +1,73 @@
+# @cover src/compiler/80.driver/driver_api_interpret.spl
+# Reproducer for smf_stale_row_stops_simple_run_2026-12-31:
+# When a cached SMF manifest row exists and the user edits the source file's
+# interface, smf_cached_admit_path and try_load_smf_cached must treat the stale
+# row as a cache miss (falling back to full interpret), NOT refuse with
+# SMF-E-IFACE-MISMATCH.
+
+use std.spec.*
+use std.io_runtime.{dir_create_all, hash_text}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_write_bytes, file_delete}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_sync_mut.script_cache.bg_cache_builder.{script_cache_host_triple}
+use compiler.driver.smf_writer.{SmfBuildOptions, SmfDependencyEntry, Target, generate_smf_with_options}
+use compiler.driver.driver_aot_smf_output.{smf_unit_identity_bytes_v1}
+use compiler.driver.cache.cache_validator.{get_source_content_hash}
+use compiler.driver.watcher.smf_manifest.{
+    update_smf_manifest_entry, load_smf_manifest_default_checked,
+    smf_manifest_remove, save_smf_manifest
+}
+use compiler.driver.driver_api_interpret.{smf_cached_admit_path, try_load_smf_cached}
+use compiler.common.driver_core_types.{CompileResult}
+
+val DIR: text = "build/smf"
+val TRIPLE: text = script_cache_host_triple()
+val V1_SRC: text = "fn greet(n: i64) -> i64:\n    n + 1\n"
+val V2_IFACE_EDIT: text = "fn greet(n: i64, m: i64) -> i64:\n    n + m\n"
+
+fn _src(tag: text) -> text:
+    "{DIR}/stale_repro_{getpid()}_{tag}.spl"
+
+fn _smf(tag: text) -> text:
+    "{DIR}/stale_repro_{getpid()}_{tag}.smf"
+
+fn _record_v1(tag: text) -> bool:
+    dir_create_all(DIR)
+    file_atomic_write(_src(tag), V1_SRC)
+    var opts = SmfBuildOptions.create(Target.host())
+    opts.source_hash = hash_text(V1_SRC)
+    opts.deps = [SmfDependencyEntry(module_path: _src(tag), content_hash: get_source_content_hash(_src(tag)))]
+    opts.unit_identity_bytes = smf_unit_identity_bytes_v1(V1_SRC, TRIPLE, "dev", [])
+    file_write_bytes(_smf(tag), generate_smf_with_options([0xC3], opts))
+    update_smf_manifest_entry(_src(tag), _smf(tag), hash_text(V1_SRC), "llvm", 2,
+        false, true, false, "dev", [], TRIPLE)
+
+fn _cleanup(tag: text):
+    file_delete(_src(tag))
+    file_delete(_smf(tag))
+    if val Ok(manifest) = load_smf_manifest_default_checked():
+        val _ = save_smf_manifest(smf_manifest_remove(manifest, _src(tag)), "{DIR}/manifest.sdn")
+
+describe "smf_stale_row_stops_simple_run_2026-12-31 reproducer":
+    it "smf_cached_admit_path misses instead of SMF-E-IFACE-MISMATCH after an interface edit":
+        expect(_record_v1("admit")).to_equal(true)
+        # Before edit: admitted.
+        val before = smf_cached_admit_path(_src("admit"))
+        expect(before.is_ok()).to_equal(true)
+        expect(before.unwrap()).to_equal(Some(_smf("admit")))
+        # Edit interface (change parameter list): must miss, not Err(SMF-E-IFACE-MISMATCH).
+        file_atomic_write(_src("admit"), V2_IFACE_EDIT)
+        val after = smf_cached_admit_path(_src("admit"))
+        expect(after.is_ok()).to_equal(true)
+        expect(after.unwrap().?).to_equal(false)
+        _cleanup("admit")
+
+    it "try_load_smf_cached returns Ok(None) fallback instead of RuntimeError after an interface edit":
+        expect(_record_v1("try")).to_equal(true)
+        file_atomic_write(_src("try"), V2_IFACE_EDIT)
+        val r = try_load_smf_cached(_src("try"))
+        val is_miss = match r:
+            case Ok(v): not v.?
+            case Err(_): false
+        expect(is_miss).to_equal(true)
+        _cleanup("try")

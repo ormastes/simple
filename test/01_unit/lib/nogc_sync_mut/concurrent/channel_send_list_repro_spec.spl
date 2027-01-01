@@ -1,0 +1,86 @@
+# Reproducer spec for channel_send_drops_list_silently_2026-12-31
+#
+# Verifies that Channel.send([1, 2]), Channel.try_send([1, 2]), and
+# Channel.try_send_status([1, 2]) accept and deliver list payloads identically
+# in both strict JIT and interpreter modes instead of silently dropping lists.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_exists, file_write, file_delete, env_set, getpid}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+use std.nogc_sync_mut.concurrent.channel.{ChannelSendStatus, channel_new}
+
+fn repro_seed_bin() -> text:
+    var b = env_get("SIMPLE_SEED_BIN") ?? ""
+    if b == "":
+        b = env_get("SIMPLE_BINARY") ?? ""
+    if b == "" or not file_exists(b):
+        return ""
+    val prev = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+    env_set("SIMPLE_RUST_SEED_WARNING", "1")
+    val (out, err, _code) = process_run_bounded(b, ["--version"], 30000, 4096)
+    env_set("SIMPLE_RUST_SEED_WARNING", prev)
+    if (out + err).contains("bootstrap seed"): b else: ""
+
+describe "Channel.send list reproducer (channel_send_drops_list_silently_2026-12-31)":
+    it "delivers [1, 2] before 5 via send() and try_recv()":
+        val c = channel_new()
+        c.send([1, 2])
+        c.send(5)
+        val first = c.try_recv()
+        val second = c.try_recv()
+        val empty = c.try_recv()
+        expect(first).to_equal([1, 2])
+        expect(second).to_equal(5)
+        expect(empty).to_be_nil()
+
+    it "returns true from try_send([1, 2]) and delivers via recv()":
+        val c = channel_new()
+        val admitted = c.try_send([1, 2])
+        expect(admitted).to_equal(true)
+        val received = c.recv()
+        expect(received).to_equal([1, 2])
+
+    it "returns ChannelSendStatus.Accepted for [1, 2] via try_send_status()":
+        val c = channel_new()
+        val status = c.try_send_status([1, 2])
+        expect(status).to_equal(ChannelSendStatus.Accepted)
+        val received = c.try_recv()
+        expect(received).to_equal([1, 2])
+
+    it "runs the exact bug reproducer identically in interpreter and strict JIT":
+        val bin = repro_seed_bin()
+        if bin == "":
+            val c = channel_new()
+            expect(c.try_send([1, 2])).to_equal(true)
+            expect(c.try_recv()).to_equal([1, 2])
+            return
+        val path = "/tmp/channel_send_list_repro_{getpid()}.spl"
+        val prog = "use std.nogc_sync_mut.concurrent.channel.\{ChannelSendStatus, channel_new}\n" +
+            "fn main():\n" +
+            "    val c = channel_new()\n" +
+            "    c.send([1, 2])\n" +
+            "    c.send(5)\n" +
+            "    if val a = c.try_recv():\n" +
+            "        print(\"first=\{a[0]},\{a[1]}\")\n" +
+            "    if val b = c.try_recv():\n" +
+            "        print(\"second=\{b}\")\n" +
+            "    print(\"try_send=\{c.try_send([1, 2])}\")\n" +
+            "    if val r = c.recv():\n" +
+            "        print(\"recv=\{r[0]},\{r[1]}\")\n" +
+            "    match c.try_send_status([3, 4]):\n" +
+            "        case ChannelSendStatus.Accepted:\n" +
+            "            print(\"status=Accepted\")\n" +
+            "        case _:\n" +
+            "            print(\"status=Other\")\n"
+        file_write(path, prog)
+        val (i_out, _i_err, i_code) = process_run_bounded("/usr/bin/env", ["SIMPLE_RUST_SEED_WARNING=0",
+            "SIMPLE_EXECUTION_MODE=interpreter", bin, "run", path], 60000, 65536)
+        val (j_out, _j_err, j_code) = process_run_bounded("/usr/bin/env", ["SIMPLE_RUST_SEED_WARNING=0",
+            "SIMPLE_EXECUTION_MODE=jit", "SIMPLE_JIT_STRICT=1", bin, "run", path], 60000, 65536)
+        file_delete(path)
+        val expected = "first=1,2\nsecond=5\ntry_send=true\nrecv=1,2\nstatus=Accepted"
+        expect(i_code).to_equal(0)
+        expect(i_out.trim()).to_equal(expected)
+        expect(j_code).to_equal(0)
+        expect(j_out.trim()).to_equal(expected)
