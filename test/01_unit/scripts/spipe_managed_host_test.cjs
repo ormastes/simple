@@ -138,7 +138,7 @@ test('dispatcher receipt pins the reviewed submodule and grants no acceptance cr
     const fields = fs.readFileSync(filename, 'utf8').trimEnd().split('\n');
     assert(fields.includes('acceptance_credit: none'));
     assert(fields.includes('transport_outcome: "pass"'));
-    assert(fields.includes('submodule_source_sha: "e3f82e2c748fd87f07c7acdee194d5e66d500697"'));
+    assert(fields.includes('submodule_source_sha: "c9c0b1438fdfe99aa65f9edc3107bb3960a772eb"'));
     assert(fields.includes('dispatcher_sha256: "' + digest + '"'));
 });
 
