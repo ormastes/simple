@@ -26,7 +26,7 @@ its GitHub token from `--token-file` or `SIMPLE_INCIDENT_GITHUB_TOKEN`.
 
 Send a token as `Authorization: Bearer <token>`. A token has 32 to 256 bytes, no
 white space, and must not look like a known kind of credential; the two must
-differ. The server refuses to start when a GitHub credential is in its
+differ. `serve` and `send` refuse to run when a GitHub credential is in their
 environment. Only the publishing worker (`work`) may have one, so run the two
 under separate accounts.
 
