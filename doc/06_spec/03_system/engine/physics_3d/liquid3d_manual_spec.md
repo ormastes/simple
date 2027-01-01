@@ -37,11 +37,12 @@ answer, so it also shows how far the result can be trusted.
    you expect, about sqrt(2 g H) for a column of height H. A flat liquid lives in the x-y
    plane and is one metre thick.
 2. Add the walls, `add_tank(low, high)` or `add_wall(low, high)`, and the liquid,
-   `fill(low, high)`. Use whole numbers of `spacing`; other sizes are rounded.
+   `fill(low, high)`. Walls need at least three spacings of thickness. Use whole numbers of `spacing`; other sizes are rounded.
 3. Call `advance(seconds)`. It takes as many steps as it needs.
 4. Move a wall with `move_wall(body, vx, vy, vz)` between two calls.
-5. Before the first `advance` you may set `gravity`, `viscosity` in m2/s (water 1e-6) and
-   `shock_damping`, which calms splashes (0.02).
+5. Before the first `advance` you may set `viscosity` in m2/s (water 1e-6) and
+   `shock_damping`, which calms splashes (0.02). Set `gravity` before `fill`, which gives
+   the liquid the pressure of its depth.
 6. Read `force_on(body)`, `pressure_at(x, y, z)`, `surface_at(x, z)` and `energy()`.
 
 Everything is in SI units and gravity pulls along -y. Forces jitter; average them over a
@@ -356,13 +357,15 @@ for aslant in [0.0, 1.0]:
 
 - In a block that flows with the square of the height, friction gives 2 nu everywhere
    - Expected: honey.list_pairs() is true
+- Artificial friction acts where the liquid runs together, not where it parts
+- Thick liquids take shorter steps
 - The kernel of the middle particle adds up to one
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 19 lines folded for reproduction.
+Runnable source: 39 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -379,6 +382,26 @@ for flat in [true, false]:
     honey.find_forces()
     val middle = honey.count / 2
     expect(math_abs(honey.acc_x[middle] - 0.6)).to_be_less_than(0.09)
+    step("Artificial friction acts where the liquid runs together, not where it parts")
+    honey.viscosity = 0.0
+    honey.shock_damping = 0.1
+    val edge = honey.count - 1
+    for way in [-1.0, 1.0]:
+        for i in 0..honey.count:
+            honey.vel_x[i] = way * honey.pos_x[i]
+            honey.vel_y[i] = way * honey.pos_y[i]
+            honey.vel_z[i] = way * honey.pos_z[i]
+        honey.find_forces()
+        if way < 0.0: expect(honey.acc_x[edge]).to_be_greater_than(0.1)
+        else: expect(math_abs(honey.acc_x[edge])).to_be_less_than(0.000001)
+    step("Thick liquids take shorter steps")
+    for i in 0..honey.count: honey.vel_x[i] = 0.0
+    val usual = honey.longest_step()
+    honey.viscosity = 10.0
+    expect(honey.longest_step()).to_be_less_than(0.5 * usual)
+    honey.viscosity = 0.0
+    honey.shock_damping = 50.0
+    expect(honey.longest_step()).to_be_less_than(0.5 * usual)
     step("The kernel of the middle particle adds up to one")
     val h = 0.18
     var sum = if flat: 7.0 / (4.0 * 3.14159265 * h * h) else: 21.0 / (16.0 * 3.14159265 * h * h * h)
@@ -394,12 +417,14 @@ for flat in [true, false]:
 - The density that grows with the depth does not spread
    - Expected: water.list_pairs() is true
    - Expected: water.find_density(0.001) is true
+- A particle that is too dense gives some of it to its neighbours
+   - Expected: water.find_density(0.0) is true
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 8 lines folded for reproduction.
+Runnable source: 13 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -411,6 +436,11 @@ expect(water.list_pairs()).to_equal(true)
 water.find_kernels()
 expect(water.find_density(0.001)).to_equal(true)
 for i in 0..water.count: expect(math_abs(water.rate[i])).to_be_less_than(0.000001)
+step("A particle that is too dense gives some of it to its neighbours")
+water.density[20] = water.density[20] + 1.0
+expect(water.find_density(0.0)).to_equal(true)
+expect(water.rate[20]).to_be_less_than(-1.0)
+expect(water.rate[21]).to_be_greater_than(0.01)
 ```
 
 </details>
@@ -422,20 +452,26 @@ for i in 0..water.count: expect(math_abs(water.rate[i])).to_be_less_than(0.00000
    - Expected: water.fill([0.0, 0.0], [0.2, 0.2]) equals `0`
    - Expected: water.add_wall([0.0, -0.04, 0.0], [0.2, 0.0, 0.0]) equals `-1`
    - Expected: water.add_tank([0.0, 0.0, 0.0], [1.0 / 0.0, 1.0, 0.0]) equals `-1`
+   - Expected: water.add_wall([0.0, -0.2, 0.0], [0.4, 0.0, 0.0]) equals `-1`
    - Expected: water.move_wall(0, 1.0, 0.0, 0.0) is false
    - Expected: water.force_on(-1).len() equals `0`
-   - Expected: water.add_wall([0.0, -0.4, 0.0], [0.2, 0.0, 0.0]) equals `0`
+   - Expected: water.add_wall([0.0, -0.4, 0.0], [0.3, 0.0, 0.0]) equals `0`
    - Expected: water.move_wall(0, 0.0, 0.0, 1.0) is false
    - Expected: water.move_wall(0, 1.0, 0.0, 0.0) is true
    - Expected: water.advance(0.1) is false
 - A `top_speed` a hundred times too low
    - Expected: soft.advance(0.5) is false
+   - Expected: soft.advance(0.5) is false
+   - Expected: soft.pos_y[soft.count - 1] equals `where`
+- Tanks: too many wall particles, and a big one with little water
+   - Expected: lake.add_tank([0.0, 0.0, 0.0], [11.0, 11.0, 0.01]) equals `-1`
+   - Expected: lake.count equals `0`
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 25 lines folded for reproduction.
+Runnable source: 33 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -452,9 +488,10 @@ expect(water.fill([0.0, 0.0, 0.0], [0.2, -0.2, 0.0])).to_equal(0)
 expect(water.fill([0.0, 0.0], [0.2, 0.2])).to_equal(0)
 expect(water.add_wall([0.0, -0.04, 0.0], [0.2, 0.0, 0.0])).to_equal(-1)
 expect(water.add_tank([0.0, 0.0, 0.0], [1.0 / 0.0, 1.0, 0.0])).to_equal(-1)
+expect(water.add_wall([0.0, -0.2, 0.0], [0.4, 0.0, 0.0])).to_equal(-1)
 expect(water.move_wall(0, 1.0, 0.0, 0.0)).to_equal(false)
 expect(water.force_on(-1).len()).to_equal(0)
-expect(water.add_wall([0.0, -0.4, 0.0], [0.2, 0.0, 0.0])).to_equal(0)
+expect(water.add_wall([0.0, -0.4, 0.0], [0.3, 0.0, 0.0])).to_equal(0)
 expect(water.move_wall(0, 0.0, 0.0, 1.0)).to_equal(false)
 expect(water.move_wall(0, 1.0, 0.0, 0.0)).to_equal(true)
 water.pos_x[0] = 1.0 / 0.0
@@ -464,6 +501,13 @@ val soft = Liquid3D.create(0.05, 1000.0, 0.02, true).unwrap()
 val _ = soft.add_tank([0.0, 0.0, 0.0], [0.2, 0.3, 0.0])
 val _ = soft.fill([0.0, 0.0, 0.0], [0.2, 0.2, 0.0])
 expect(soft.advance(0.5)).to_equal(false)
+val where = soft.pos_y[soft.count - 1]
+expect(soft.advance(0.5)).to_equal(false)
+expect(soft.pos_y[soft.count - 1]).to_equal(where)
+step("Tanks: too many wall particles, and a big one with little water")
+val lake = Liquid3D.create(0.01, 1000.0, 2.0, false).unwrap()
+expect(lake.add_tank([0.0, 0.0, 0.0], [11.0, 11.0, 0.01])).to_equal(-1)
+expect(lake.count).to_equal(0)
 ```
 
 </details>

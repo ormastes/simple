@@ -91,6 +91,8 @@ class Liquid3D:
     listed_y: [f64]
     listed_z: [f64]
     ready: bool
+    # After this `advance` does nothing any more
+    lost: bool
 
 impl Liquid3D:
     # `top_speed`: the fastest flow expected in m/s, for a column of height H about
@@ -111,7 +113,7 @@ impl Liquid3D:
             pairs: 0, pair_a: [], pair_b: [], pair_w: float_array(), pair_g: float_array(),
             cell_start: [], cell_of: [], order: [],
             sorted_x: float_array(), sorted_y: float_array(), sorted_z: float_array(),
-            listed_x: float_array(), listed_y: float_array(), listed_z: float_array(), ready: false
+            listed_x: float_array(), listed_y: float_array(), listed_z: float_array(), ready: false, lost: false
         ))
 
     # Volume of a particle; in a flat liquid per metre of thickness
@@ -144,28 +146,38 @@ impl Liquid3D:
     # half a spacing, upside down or too big.
     me fill(low: [f64], high: [f64]) -> i64: self.add_block(-1, low, high)
 
-    # A block of wall, best four spacings thick. Returns its body number, for `move_wall` and
-    # `force_on`, or -1 with nothing added for a block that `fill` would refuse.
+    # A block of wall. Returns its body number, for `move_wall` and `force_on`, or -1 with
+    # nothing added for a block that `fill` would refuse or that is less than three spacings
+    # thick, because liquid would leak through.
     me add_wall(low: [f64], high: [f64]) -> i64:
-        if self.block_count(low, high) == 0: return -1
+        if self.layers(low, high) < 2.5 or self.block_count(low, high) == 0: return -1
         val body = self.new_body()
         val _ = self.add_block(body, low, high)
         body
 
-    # An open tank with the given inside. Its floor and sides are one wall body; -1 as for
-    # `add_wall`.
+    # An open tank with the given inside. Its floor and sides are one wall body; -1,
+    # with nothing added, if the inside is not usable or the walls take too many particles.
     me add_tank(low: [f64], high: [f64]) -> i64:
-        if self.block_count(low, high) == 0: return -1
-        val body = self.new_body()
+        if self.layers(low, high) < 0.5: return -1
         val t = WALL_LAYERS.to_f64() * self.spacing
         val front = if self.flat: low[2] else: low[2] - t
         val back = if self.flat: high[2] else: high[2] + t
-        val _ = self.add_block(body, [low[0] - t, low[1] - t, front], [high[0] + t, low[1], back])
-        val _ = self.add_block(body, [low[0] - t, low[1], front], [low[0], high[1], back])
-        val _ = self.add_block(body, [high[0], low[1], front], [high[0] + t, high[1], back])
+        var lows = [[low[0] - t, low[1] - t, front], [low[0] - t, low[1], front], [high[0], low[1], front]]
+        var highs = [[high[0] + t, low[1], back], [low[0], high[1], back], [high[0] + t, high[1], back]]
         if not self.flat:
-            val _ = self.add_block(body, [low[0], low[1], front], [high[0], high[1], low[2]])
-            val _ = self.add_block(body, [low[0], low[1], high[2]], [high[0], high[1], back])
+            lows.push([low[0], low[1], front])
+            highs.push([high[0], high[1], low[2]])
+            lows.push([low[0], low[1], high[2]])
+            highs.push([high[0], high[1], back])
+        var total = self.count
+        for k in 0..lows.len():
+            val n = self.block_count(lows[k], highs[k])
+            if n == 0: return -1
+            total = total + n
+        if total > MAX_PARTICLES: return -1
+        val body = self.new_body()
+        for k in 0..lows.len():
+            val _ = self.add_block(body, lows[k], highs[k])
         body
 
     me new_body() -> i64:
@@ -177,13 +189,23 @@ impl Liquid3D:
         self.force_z.push(0.0)
         self.wall_vx.len() - 1
 
+    # Spacings along the shortest side of a block, 0 if it is not usable
+    fn layers(low: [f64], high: [f64]) -> f64:
+        if low.len() < 3 or high.len() < 3: return 0.0
+        var least = 1.0e9
+        for a in 0..3:
+            if not (a == 2 and self.flat):
+                val n = (high[a] - low[a]) / self.spacing
+                if not liquid_finite(low[a]) or not liquid_finite(high[a]) or n < 0.0: return 0.0
+                if n < least: least = n
+        least
+
     # Particles that a block takes, 0 if it is not usable
     fn block_count(low: [f64], high: [f64]) -> i64:
-        if low.len() < 3 or high.len() < 3: return 0
+        if self.layers(low, high) == 0.0: return 0
         var total = 1.0
         for a in 0..3:
             if not (a == 2 and self.flat):
-                if not liquid_finite(low[a]) or not liquid_finite(high[a]): return 0
                 val n = (high[a] - low[a]) / self.spacing + 0.5
                 if n < 1.0 or n > MAX_PARTICLES.to_f64(): return 0
                 total = total * n.to_i64().to_f64()
@@ -241,11 +263,17 @@ impl Liquid3D:
             if by_friction < dt: dt = by_friction
         dt
 
-    # Advances by `duration` s in as many stable steps as it takes. False, and nothing more
-    # done, when the liquid is lost: a position is not finite, the particles spread too far, or
+    # Advances by `duration` s in as many stable steps as it takes. False, now and for every
+    # later call, when the liquid is lost: a position is not finite, the particles spread too far, or
     # it is squeezed to 1.5 times its density because `top_speed` is far too low.
+    # Also false, with nothing done, for a time that is not usable or without particles.
     me advance(duration: f64) -> bool:
         if not (duration > 0.0) or duration - duration != 0.0 or self.count == 0: return duration == 0.0
+        if self.lost: return false
+        self.lost = not self.run(duration)
+        not self.lost
+
+    me run(duration: f64) -> bool:
         if not self.ready:
             if not self.list_pairs(): return false
             self.find_kernels()
