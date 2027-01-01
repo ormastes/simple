@@ -26,12 +26,12 @@ Use the table before editing legacy product code, product docs, product tests, o
 
 ## Engineering, CAD and 3D view
 
-No path of Simple is frozen for [`simple-engineering`](https://github.com/ormastes/simple-engineering). That product was written there and uses these parts of the SDK, which stay here:
+No path of Simple is frozen for [`simple-engineering`](https://github.com/ormastes/simple-engineering). That product uses these parts of the SDK, which stay here:
 
 | Part | Owner |
 | --- | --- |
 | Part and assembly text (Partdown), sketches, drawings, CAM, the `sim` scene format and packaging | `simple-engineering` |
-| `std.gpu.scene_view`: scene files, drawing, picking and the linked view. Moved on 2026-12-30 from `src/app/model3d/` of this repository | Simple |
+| `std.gpu.scene_view`: scene files, camera, drawing and picking. Moved on 2026-12-30 from `src/app/model3d/` of this repository | Simple |
 | `src/app/model3d/`: the command and window on top of it. Opens Partdown files through the program named in `SIMPLE_PARTDOWN` | Simple |
 | `std.gpu.engine3d`, physics worlds and solvers | Simple |
 
