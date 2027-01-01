@@ -874,12 +874,13 @@ fn selected_by_arch_pass(condition: &str, declaration: &str, indent: usize) -> b
     if !arch_only || !has_arch {
         return false;
     }
+    let code = strip_trailing_comment(declaration);
     let mut is_extern = false;
     let mut keyword = None;
-    for word in declaration
+    let mut words = code
         .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|word| !word.is_empty())
-    {
+        .filter(|word| !word.is_empty());
+    while let Some(word) = words.next() {
         match word {
             "extern" => is_extern = true,
             "pub" | "async" | "static" | "common" | "lazy" => {}
@@ -895,7 +896,10 @@ fn selected_by_arch_pass(condition: &str, declaration: &str, indent: usize) -> b
     match keyword {
         Some("fn" | "val" | "var" | "let" | "const") => indent == 0,
         Some("use" | "import" | "from") => true,
-        Some("export") => declaration.contains(" from ") || declaration.contains("export use "),
+        Some("export") => {
+            let first = words.next();
+            matches!(first, Some("use" | "from")) || words.any(|w| w == "from")
+        }
         _ => false,
     }
 }
@@ -1261,5 +1265,22 @@ mod tests {
         assert!(!sel.source.contains("skipped"));
         assert!(!sel.source.contains("col0 inside skipped"));
         assert!(sel.source.contains("fn kept() -> i64: 9"));
+    }
+
+    #[test]
+    fn arch_cfg_on_export_use_variants_is_left_to_the_compiler_pass() {
+        for src in [
+            "@cfg(arm64)\nexport use os.arm.{read_byte}\n",
+            "@cfg(x86_64)\nexport   use os.x86.{read_byte}\n",
+            "@cfg(riscv64)\nexport\tuse os.riscv.{read_byte}\n",
+            "@cfg(arm64)\npub export use os.arm.{read_byte}\n",
+            "@cfg(arm64)\nexport read_byte from os.arm\n",
+        ] {
+            for target_arch in ["x86_64", "aarch64", "riscv64"] {
+                let sel = select_branches(src, "linux", target_arch);
+                assert!(sel.balanced && sel.diagnostics.is_empty(), "{src:?} ({target_arch}): {:?}", sel.diagnostics);
+                assert_eq!(sel.source, src, "line mask must preserve arch @cfg export use for {target_arch}");
+            }
+        }
     }
 }

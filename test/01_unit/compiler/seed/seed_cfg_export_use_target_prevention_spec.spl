@@ -1,0 +1,42 @@
+# Prevention spec for seed_cfg_on_export_use_follows_host_not_target_2026-12-26
+#
+# Verifies that `export use`, spaced/tabbed `export   use`, `pub export use`,
+# and `export ... from ...` with arch `@cfg` survive the line mask across
+# `SIMPLE_TARGET_ARCH` values and both interpreter and strict JIT execution.
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run, file_read}
+use std.env.variables.{env_get}
+
+fn resolve_seed_bin_p() -> text:
+    val env_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+    if env_bin != "":
+        return env_bin
+    simple_binary()
+
+describe "arch cfg export use cross-mode and whitespace prevention":
+    it "runs the arch cfg export use fixture in both interpreter and strict JIT under cross-arch env":
+        val bin = resolve_seed_bin_p()
+        val fixture = "test/fixtures/compiler/seed_cfg_export_use/main.spl"
+        val (base_out, _base_err, base_code) = process_run("env", ["SIMPLE_RUST_SEED_WARNING=0", bin, "run", fixture])
+        expect(base_code).to_equal(0)
+        val expected = base_out.trim()
+
+        for mode in ["interpreter", "jit"]:
+            for override_arch in ["x86_64", "aarch64", "riscv64"]:
+                val (out, err, code) = process_run("env", [
+                    "SIMPLE_RUST_SEED_WARNING=0",
+                    "SIMPLE_JIT_STRICT=1",
+                    "SIMPLE_EXECUTION_MODE={mode}",
+                    "SIMPLE_TARGET_ARCH={override_arch}",
+                    bin,
+                    "run",
+                    fixture
+                ])
+                expect(if code == 0: out.trim() else: err).to_equal(expected)
+                expect(err.contains("[jit-fallback]")).to_equal(false)
+
+    it "pins whitespace and pub export use handling in cond_compile.rs":
+        val cond_rs = file_read("src/compiler_rust/parser/src/cond_compile.rs")
+        expect(cond_rs).to_contain("fn arch_cfg_on_export_use_variants_is_left_to_the_compiler_pass()")

@@ -1,10 +1,14 @@
 // Regression gate for
 // doc/08_tracking/bug/parser_same_indent_leading_operator_continuation_2026-08-17.md
 //
-// Owner decision 2026-11-29: a line starting with ANY binary operator at the
-// SAME indent (or deeper indent) as the previous expression line continues that
-// expression. A unary `-1` intended as a standalone/implicit-return line must
-// be written `return -1` (or dedented out of a block).
+// Owner decision 2026-11-29 + disambiguation rule (consume_leading_binary_operator
+// in expressions/binary.rs, pinned by multiline_shapes_test.rs):
+// - A line starting with a spaced binary operator (`- 1`, `+ "y"`, `* b`, ...)
+//   at the SAME indent (or deeper indent) continues the previous expression.
+// - At the SAME indent, an attached unary-looking operator (`-1`, `-x`, `+x`,
+//   `*p`, `&x` with no space after the operator) is refused as
+//   "ambiguous leading operator": authors must write `return -1` / `(-1)` for a
+//   new statement, or add a space (`- 1`) / deeper indent to continue.
 //
 // Run: cargo test -p simple-parser --test leading_operator_indent_gate
 
@@ -35,9 +39,20 @@ fn assert_has_binop(src: &str, op: &str, what: &str) {
     );
 }
 
+fn assert_ambiguous_leading_op(src: &str, what: &str) {
+    let err = simple_parser::Parser::new(src)
+        .parse()
+        .expect_err(&format!("{what}: expected ambiguous leading operator error for:\n{src}"));
+    assert!(
+        err.to_string().contains("ambiguous leading operator"),
+        "{what}: unexpected error for:\n{src}\nerror: {err}"
+    );
+}
+
 #[test]
 fn same_indent_leading_minus_continues_expression() {
-    assert_has_binop("fn f() -> i64:\n    15\n    -1\n", "Sub", "same-indent leading `-`");
+    assert_ambiguous_leading_op("fn f() -> i64:\n    15\n    -1\n", "attached same-indent `-1`");
+    assert_has_binop("fn f() -> i64:\n    15\n    - 1\n", "Sub", "spaced same-indent `- 1`");
 }
 
 #[test]
@@ -51,10 +66,14 @@ fn same_indent_leading_plus_continues_expression() {
 
 #[test]
 fn same_indent_leading_minus_after_single_line_if_continues_and_return_stays_separate() {
-    assert_has_binop(
+    assert_ambiguous_leading_op(
         "fn hex_digit(c: text) -> i64:\n    if c == \"f\": return 15\n    -1\n",
+        "attached same-indent `-1` after `return 15`",
+    );
+    assert_has_binop(
+        "fn hex_digit(c: text) -> i64:\n    if c == \"f\": return 15\n    - 1\n",
         "Sub",
-        "same-indent `-1` after `return 15`",
+        "spaced same-indent `- 1` after `return 15`",
     );
     assert_no_binop(
         "fn hex_digit(c: text) -> i64:\n    if c == \"f\": return 15\n    return -1\n",
@@ -65,19 +84,27 @@ fn same_indent_leading_minus_after_single_line_if_continues_and_return_stays_sep
 
 #[test]
 fn a_blank_line_allows_same_indent_continuation() {
-    assert_has_binop(
+    assert_ambiguous_leading_op(
         "fn f(c: text) -> i64:\n    if c == \"f\": return 15\n\n    -1\n",
+        "blank line before attached same-indent `-1`",
+    );
+    assert_has_binop(
+        "fn f(c: text) -> i64:\n    if c == \"f\": return 15\n\n    - 1\n",
         "Sub",
-        "blank line before same-indent `-1`",
+        "blank line before spaced same-indent `- 1`",
     );
 }
 
 #[test]
 fn same_indent_leading_minus_after_an_assignment_continues_and_return_stays_separate() {
-    assert_has_binop(
+    assert_ambiguous_leading_op(
         "fn f(c: text) -> i64:\n    var r = 0\n    if c == \"f\": r = 15\n    -1\n    return r\n",
+        "attached same-indent `-1` after assignment",
+    );
+    assert_has_binop(
+        "fn f(c: text) -> i64:\n    var r = 0\n    if c == \"f\": r = 15\n    - 1\n    return r\n",
         "Sub",
-        "same-indent `-1` after assignment",
+        "spaced same-indent `- 1` after assignment",
     );
     assert_no_binop(
         "fn f(c: text) -> i64:\n    var r = 0\n    if c == \"f\": r = 15\n    return -1\n",
