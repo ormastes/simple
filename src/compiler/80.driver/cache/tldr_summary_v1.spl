@@ -12,7 +12,7 @@
 # Decl identity = (module_id, stable_symbol_id).
 #
 # Wire form:
-#   tldr-summary-v1.11\nmodule: <id>\nsource: sha256:<hex>\ndigest: sha256:<hex>\n
+#   tldr-summary-v1.12\nmodule: <id>\nsource: sha256:<hex>\ndigest: sha256:<hex>\n
 #   <section records, sorted>
 # `digest` is sha256 over the full rendered section body (struct fields,
 # signatures, variants), NOT interface_digest_of_source (under-captures fields).
@@ -54,6 +54,7 @@ use compiler.driver.cache.tldr_layout_v1.{tldr_publish_v1}
 use compiler.semantics.symbol_id.stable_id.{SymbolComponents, stable_symbol_id}
 
 
+# v1.12: an `impl|` row keeps the body of a member without a return type.
 # v1.11: `calls-bare-param` catches triple-quoted pipes, split callees, split
 # pipes, and tabs between `(` and the callee.
 # v1.10: `calls-bare-param` judged on every body line.
@@ -63,7 +64,7 @@ use compiler.semantics.symbol_id.stable_id.{SymbolComponents, stable_symbol_id}
 # v1.7: recognize `unit Name: T` / `unit Name = A / B` declarations and
 # multi-line trailing-comma `export` lists. Prior v1.6 on-disk summaries
 # regenerate automatically.
-val TLDR_SUMMARY_MAGIC_V1: text = "tldr-summary-v1.11"
+val TLDR_SUMMARY_MAGIC_V1: text = "tldr-summary-v1.12"
 
 var _TLDR_FALLBACKS_V1: i64 = 0
 
@@ -378,6 +379,9 @@ fn _tldr_calls_bare_param_v1(lines: [text], has_triple: bool) -> bool:
         prev_ended_pipe = line.ends_with("|>")
     false
 
+fn _tldr_is_nogc_strict_attr_v1(attr_buf: text) -> bool:
+    attr_buf.replace(" ", "").replace("\t", "") == "@no_gc(strict)"
+
 # Summary entries ("<kind>|<body>") of one module's own source, sorted.
 pub fn tldr_summary_entries_v1(module_id: text, source: text) -> [text]:
     val has_triple = source.contains("\"\"\"")
@@ -388,6 +392,7 @@ pub fn tldr_summary_entries_v1(module_id: text, source: text) -> [text]:
     var impl_stmts: [text] = []
     var decl_order: [text] = []
     var attrs: [text] = []
+    var has_nogc_strict = false
     var in_docstring = false
     var in_triple_str = false
     var in_section_block = false
@@ -495,6 +500,10 @@ pub fn tldr_summary_entries_v1(module_id: text, source: text) -> [text]:
                     (attr_buf.starts_with("@elif(") and attr_buf.ends_with(":")) or
                     (attr_multiline and attr_buf.starts_with("@cfg(")):
                 out = _tldr_note_fallback_v1(module_id, "conditional:" + attr_buf, out)
+                attrs = []
+                continue
+            if _tldr_is_nogc_strict_attr_v1(attr_buf):
+                has_nogc_strict = true
                 attrs = []
                 continue
             attrs.push(attr_buf)
@@ -629,6 +638,11 @@ pub fn tldr_summary_entries_v1(module_id: text, source: text) -> [text]:
         out = _tldr_note_fallback_v1(module_id, "multiline-string", out)
     for name in exported:
         out.push("export|" + name)
+    if has_nogc_strict:
+        var header_stmts: [text] = ["@no_gc(strict)"]
+        for stmt in use_stmts:
+            header_stmts.push(stmt)
+        use_stmts = header_stmts
     if use_stmts.len() > 0:
         out.push("use|" + use_stmts.join("\n"))
     if impl_stmts.len() > 0:
@@ -703,7 +717,7 @@ pub fn tldr_summary_ensure_v1(root: text, module_id: text, source: text) -> [tex
 # ============================================================================
 
 pub val TLDRP1_MAGIC_V1: text = "TLDRP1"
-pub val TLDRP1_VERSION_V1: i64 = 5  # 5: tldr-summary-v1.11 rows; 4: tldr-summary-v1.10 rows; 3: tldr-summary-v1.9 rows; 2: `calls-bare-param` summary row
+pub val TLDRP1_VERSION_V1: i64 = 6  # 6: tldr-summary-v1.12 rows; 5: tldr-summary-v1.11 rows; 4: tldr-summary-v1.10 rows; 3: tldr-summary-v1.9 rows; 2: `calls-bare-param` summary row
 pub val TLDRP1_LAYOUT_TAG_V1: i64 = 17039877       # 0x01040205
 pub val TLDRP1_HEADER_BYTES_V1: i64 = 64
 pub val TLDRP1_DIR_ENTRY_BYTES_V1: i64 = 48

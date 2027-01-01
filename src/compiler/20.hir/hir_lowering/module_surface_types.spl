@@ -42,6 +42,20 @@ pub fn cooperative_tile_literal_defaults_separator_v1() -> text:
 
 # Extensible bitmask of cross-module callee summary flags (0 = unknown/ineligible; fail-closed).
 pub val MODULE_SURFACE_CALLEE_ENTRY_COPY_SHAPE_V1: i64 = 1
+pub val MODULE_SURFACE_CALLEE_FREE_ME_P0_V1: i64 = 2
+
+struct ModuleSurfaceTailRef:
+    """What the last expression of a function without `-> T` stands for. `kind`:
+    type (types[0]), value (parts[0]), call and static (a name; parts[0] is a `use`
+    whose name is the module when the function itself imports it), method, field, index and unwrap (of
+    parts[0]), arith (of its operands), coalesce (`parts[0] ?? parts[1]`), list and dict (of
+    their elements; key, value, key, ..), join (one part per branch), cover (a match that lists variants: `name` is the enum, parts[0] its
+    join, parts[1] what is matched, the rest one `variant` each), nil, unit, dynamic,
+    unknown."""
+    kind: text
+    name: text = ""
+    types: [Type] = []
+    parts: [ModuleSurfaceTailRef] = []
 
 struct ModuleSurfaceCallable:
     name: text
@@ -72,6 +86,16 @@ struct ModuleSurfaceCallable:
     calls_unannotated_param_v1: bool = false
     inferred_tuple_elements_v1: [Type] = []
     inferred_dynamic_tuple_return_v1: bool = false
+    # One element for an undeclared return until the registry freezes, then none.
+    tail_ref_v1: [ModuleSurfaceTailRef] = []
+    # The return type above comes from the tail (`module_surface_tail_return_v1`).
+    return_from_tail_v1: bool = false
+    # Neither written nor found: a use of the value needs `-> T`.
+    return_unknown_v1: bool = false
+    # What the trait says of this undeclared method, set when the registry
+    # freezes: "none" (no result), "unknown" (the trait is not in the registry)
+    # "stated" (the trait states a result) or "" (no trait names it).
+    trait_result_v1: text = ""
     inferred_unit_return_v1: bool = false
     inferred_simple_return_name_v1: text = ""
     # Bitmask of cross-module summary flags (0 = unknown/ineligible; fail-closed).
@@ -158,6 +182,8 @@ struct ModuleSurfaceImpl:
     has_trait_: bool
     trait_: Type
     methods: Dict<text, ModuleSurfaceCallable>
+    # `class X with T:`; `trait_` is T, which need not be a trait.
+    with_trait_candidate_v1: bool = false
 
 struct ModuleSurfaceConst:
     name: text
@@ -582,6 +608,18 @@ fn _module_surface_type_lists_equal(left: [Type], right: [Type]) -> bool:
             return false
         i = i + 1
     true
+
+pub(package) fn module_surface_type_with_self_v1(type_: Type, owner: Type) -> Type:
+    """`type_` as a method of `owner` writes it, with `Self` replaced."""
+    match type_.kind:
+        case TypeKind.Named(name, args):
+            if name == "Self" and args.len() == 0: return owner
+            if args.len() == 0: return type_
+            Type(kind: TypeKind.Named(name, args.map(\arg: module_surface_type_with_self_v1(arg, owner))), span: type_.span)
+        case TypeKind.Optional(inner): Type(kind: TypeKind.Optional(module_surface_type_with_self_v1(inner, owner)), span: type_.span)
+        case TypeKind.Array(element, count): Type(kind: TypeKind.Array(module_surface_type_with_self_v1(element, owner), count), span: type_.span)
+        case TypeKind.Tuple(items): Type(kind: TypeKind.Tuple(items.map(\item: module_surface_type_with_self_v1(item, owner))), span: type_.span)
+        case _: type_
 
 # @allow(primitive_api)  # reason: package-internal compiler AST Type structural equality predicate
 pub(package) fn module_surface_parser_types_equal(left: Type, right: Type) -> bool:

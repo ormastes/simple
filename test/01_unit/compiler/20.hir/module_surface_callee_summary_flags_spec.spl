@@ -8,16 +8,21 @@
 
 use std.spec.{describe, it, expect}
 use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
 use compiler.common.driver_core_types.{SourceFile}
 use compiler.core.parser.{parser_has_errors}
 use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{MockDecl}
 use compiler.hir.hir_lowering.module_surface.{
     module_surfaces_from_modules,
-    MODULE_SURFACE_CALLEE_ENTRY_COPY_SHAPE_V1
+    MODULE_SURFACE_CALLEE_ENTRY_COPY_SHAPE_V1,
+    MODULE_SURFACE_CALLEE_FREE_ME_P0_V1
 }
 use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface, ModuleSurfaceCallable, ModuleSurfacesByName}
 use compiler.hir.hir_lowering.module_surface_declarations.{module_surface_from_module}
 use compiler.hir.hir_lowering.module_surface_from_tldr_v1.{module_surface_from_tldr_v1}
+use compiler.hir.hir_lowering.module_surface_semantic_projection.{module_surface_semantic_projection}
+use compiler.hir.hir_lowering.module_surface_canonical_digest_v1.{module_surface_canonical_digest_v1}
 use compiler.driver.cache.tldr_summary_v1.{tldr_summary_produce_v1, tldr_summary_entries_v1}
 use compiler.driver.driver_surface_call_origin_rows_v1.{surface_callee_summary_rows_capture_v1}
 
@@ -234,3 +239,145 @@ pub fn strict_take(s: St) -> i64:
         expect(rows.names.contains("take_enum")).to_equal(false)
         expect(rows.names.contains("mocked_take")).to_equal(false)
         expect(rows.names.contains("strict_take")).to_equal(false)
+
+    it "poisons param 0 on free me functions regardless of param 0 name":
+        val s_me = """
+struct St:
+    n: i64
+
+pub me bump_pub(w: St, v: i64) -> i64:
+    w.n = w.n + v
+    w.n
+
+pub me bump_with_copy(w: St, other: St) -> i64:
+    w.n = w.n + other.n
+    w.n
+"""
+        val mod_me = parse_full_frontend(s_me, "test/free_me_mod.spl", "test.free_me_mod", Logger(level: 0))
+        expect(parser_has_errors()).to_equal(false)
+        var mods = {}
+        mods["test.free_me_mod"] = mod_me
+        val files = [
+            SourceFile(path: "test/free_me_mod.spl", module_name: "test.free_me_mod", content: s_me)
+        ]
+        val surfaces: ModuleSurfacesByName = module_surfaces_from_modules(mods, files).unwrap()
+        val surf_idx = surfaces.index_by_name["test.free_me_mod"]
+        val surf = surfaces.surfaces[surf_idx]
+        expect(callable_flags(surf, "bump_pub")).to_equal(
+            MODULE_SURFACE_CALLEE_ENTRY_COPY_SHAPE_V1 | MODULE_SURFACE_CALLEE_FREE_ME_P0_V1)
+        expect(callable_flags(surf, "bump_with_copy")).to_equal(
+            MODULE_SURFACE_CALLEE_ENTRY_COPY_SHAPE_V1 | MODULE_SURFACE_CALLEE_FREE_ME_P0_V1)
+        val rows = surface_callee_summary_rows_capture_v1(surfaces)
+        expect(rows.names.contains("bump_pub")).to_equal(false)
+        expect(rows.names).to_contain("bump_with_copy")
+        var cursor = 0
+        var ri = 0
+        var found = false
+        while ri < rows.names.len():
+            if rows.names[ri] == "bump_with_copy":
+                found = true
+                expect(rows.param_counts[ri]).to_equal(2)
+                expect(rows.param_type_owners_flat[cursor]).to_equal("")
+                expect(rows.param_type_names_flat[cursor]).to_equal("")
+                expect(rows.param_mutable_flat[cursor]).to_equal(true)
+                expect(rows.param_type_owners_flat[cursor + 1]).to_equal("test.free_me_mod")
+                expect(rows.param_type_names_flat[cursor + 1]).to_equal("St")
+                expect(rows.param_mutable_flat[cursor + 1]).to_equal(false)
+            cursor = cursor + rows.param_counts[ri]
+            ri = ri + 1
+        expect(found).to_equal(true)
+
+    it "preserves @no_gc(strict) in TLDR summaries and stubs before use, import, export, and impl":
+        val pt_src = """
+struct ShortPt:
+    x: i64
+    y: i64
+"""
+        val strict_use_src = """
+@no_gc(strict)
+use test.pt_types.{ShortPt}
+
+pub fn id_pt(p: ShortPt) -> ShortPt:
+    p
+"""
+        val strict_export_src = """
+@no_gc(strict)
+export ShortPt
+
+struct ShortPt:
+    x: i64
+"""
+        val strict_impl_src = """
+@no_gc(strict)
+impl ShortPt:
+    pub fn get_x() -> i64:
+        self.x
+
+struct ShortPt:
+    x: i64
+"""
+        val full_use = build_surface("test.strict_use", strict_use_src)
+        expect(full_use.nogc_strict).to_equal(true)
+        val use_entries = tldr_summary_entries_v1("test.strict_use", strict_use_src)
+        val tldr_use_opt = module_surface_from_tldr_v1("test.strict_use", use_entries)
+        expect(tldr_use_opt.is_some()).to_equal(true)
+        val tldr_use = tldr_use_opt.unwrap()
+        expect(tldr_use.nogc_strict).to_equal(true)
+        expect(tldr_use.semantic_hash0).to_equal(full_use.semantic_hash0)
+        expect(tldr_use.semantic_hash1).to_equal(full_use.semantic_hash1)
+        expect(tldr_use.semantic_hash2).to_equal(full_use.semantic_hash2)
+        expect(tldr_use.semantic_hash3).to_equal(full_use.semantic_hash3)
+
+        val exp_entries = tldr_summary_entries_v1("test.strict_exp", strict_export_src)
+        val tldr_exp_opt = module_surface_from_tldr_v1("test.strict_exp", exp_entries)
+        expect(tldr_exp_opt.is_some()).to_equal(true)
+        expect(tldr_exp_opt.unwrap().nogc_strict).to_equal(true)
+
+        val impl_entries = tldr_summary_entries_v1("test.strict_impl", strict_impl_src)
+        val tldr_impl_opt = module_surface_from_tldr_v1("test.strict_impl", impl_entries)
+        expect(tldr_impl_opt.is_some()).to_equal(true)
+        expect(tldr_impl_opt.unwrap().nogc_strict).to_equal(true)
+
+        val mod_pt = parse_full_frontend(pt_src, "test/pt_types.spl", "test.pt_types", Logger(level: 0))
+        val mod_strict = parse_full_frontend(strict_use_src, "test/strict_use.spl", "test.strict_use", Logger(level: 0))
+        var mods = {}
+        mods["test.pt_types"] = mod_pt
+        mods["test.strict_use"] = mod_strict
+        val files = [
+            SourceFile(path: "test/pt_types.spl", module_name: "test.pt_types", content: pt_src),
+            SourceFile(path: "test/strict_use.spl", module_name: "test.strict_use", content: strict_use_src)
+        ]
+        var surfaces: ModuleSurfacesByName = module_surfaces_from_modules(mods, files).unwrap()
+        val sidx = surfaces.index_by_name["test.strict_use"]
+        surfaces.surfaces[sidx] = tldr_use
+        val rows = surface_callee_summary_rows_capture_v1(surfaces)
+        expect(rows.names.contains("id_pt")).to_equal(false)
+
+    it "changes semantic projection and canonical digest when has_mock_decls_v1 flips":
+        val src = """
+struct St:
+    n: i64
+
+pub fn take_st(s: St) -> i64:
+    s.n
+"""
+        val file = SourceFile(path: "test/mock_digest.spl", module_name: "test.mock_digest", content: src)
+        val mod_plain = parse_full_frontend(src, "test/mock_digest.spl", "test.mock_digest", Logger(level: 0))
+        val proj_plain = module_surface_semantic_projection(mod_plain)
+        val canon_plain = module_surface_canonical_digest_v1(mod_plain)
+        val surf_plain = module_surface_from_module(mod_plain, file, 0).unwrap()
+        expect(surf_plain.has_mock_decls_v1).to_equal(false)
+
+        var mod_mocked = parse_full_frontend(src, "test/mock_digest.spl", "test.mock_digest", Logger(level: 0))
+        mod_mocked.mock_decls = [MockDecl(name: "FakeSt", trait_name: "ShowIt", span: Span.empty())]
+        val proj_mocked = module_surface_semantic_projection(mod_mocked)
+        val canon_mocked = module_surface_canonical_digest_v1(mod_mocked)
+        val surf_mocked = module_surface_from_module(mod_mocked, file, 0).unwrap()
+        expect(surf_mocked.has_mock_decls_v1).to_equal(true)
+        expect(proj_mocked == proj_plain).to_equal(false)
+        expect(canon_mocked == canon_plain).to_equal(false)
+        val limbs_differ = surf_mocked.semantic_hash0 != surf_plain.semantic_hash0 or
+            surf_mocked.semantic_hash1 != surf_plain.semantic_hash1 or
+            surf_mocked.semantic_hash2 != surf_plain.semantic_hash2 or
+            surf_mocked.semantic_hash3 != surf_plain.semantic_hash3
+        expect(limbs_differ).to_equal(true)

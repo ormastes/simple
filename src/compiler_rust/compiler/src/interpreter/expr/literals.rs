@@ -204,6 +204,17 @@ pub(super) fn eval_literal_expr(
                     FStringPart::Literal(lit) => out.push_str(lit),
                     FStringPart::Expr(e) => {
                         let v = evaluate_expr(e, env, functions, classes, enums, impl_methods)?;
+                        let v = if crate::interpreter::expr_is_optional_scalar_for_bare_display(
+                            e,
+                            env,
+                            functions,
+                            classes,
+                            impl_methods,
+                        ) {
+                            crate::interpreter::unwrap_optional_scalar_for_bare_display(v)
+                        } else {
+                            v
+                        };
                         let display = try_call_fmt_method(&v, env, functions, classes, enums, impl_methods)
                             .unwrap_or_else(|| v.to_display_string());
                         out.push_str(&display);
