@@ -1,0 +1,381 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/text_literal_box_v1.spl
+# @tag: unit, compiler, mir, memory, native
+"""
+# Native text container boxing copy elimination and UAF/RC=3 safety prevention
+
+Bug: `native_text_literal_copied_into_container_2026-12-31`.
+
+Verifies that `text_literal_box_v1` eliminates redundant `rt_string_new` boxing
+copies for:
+  - direct, copied, conditional, and unrelated-deep-free literals (RC=0 and RC=3),
+  - statically proven boxed runtime strings and dynamic texts via the inline
+    Core-C tagged-string fast path (`tlb_reuse_tagged` / `tlb_copy_raw`),
+while maintaining zero UAF, zero double-free, and exact RC=3 refcount balance
+under native LLVM `-O2` execution with `SIMPLE_MEM_HARDEN=1 MALLOC_PERTURB_=165`
+(no free quarantine).
+"""
+
+use std.spec.*
+use std.io_runtime.{file_write, file_exists, dir_create_all, process_run_timeout, getpid, time_now_unix_micros, host_arch}
+use std.env.variables.{env_get, env_has, env_set, env_unset}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.mir.mir_data.*
+use compiler.mir.mir_instructions.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.entry_point.{generate_entry_point_ir}
+use compiler.backend.runtime_compiler.{compile_runtime_objects}
+
+fn host_codegen_target() -> CodegenTarget:
+    val arch = host_arch()
+    if arch == "aarch64" or arch == "arm64":
+        CodegenTarget.AArch64
+    else:
+        CodegenTarget.X86_64
+
+val PROBE_SRC = """
+extern fn rt_process_rss_kib() -> i64
+extern fn rt_array_free_deep(arr: [text]) -> i64
+
+val GLOBAL_RAW_LIT: text = "global-rodata-literal-text"
+
+struct TagBox:
+    label: text
+    code: i64
+
+fn make_text(i: i64) -> text:
+    "item-{i}"
+
+fn make_escaped_or_same(s: text) -> text:
+    if s.contains("\""):
+        return s.replace("\"", "\\\"")
+    s
+
+fn push_direct_lit(mut xs: [text]):
+    xs.push("direct-literal-name")
+
+fn push_copied_lit(mut xs: [text]):
+    val k = "copied-literal-name"
+    xs.push(k)
+
+fn push_cond_lit(mut xs: [text], flag: bool):
+    val k = if flag: "cond-lit-true-val" else: "cond-lit-false-val"
+    xs.push(k)
+
+fn push_lit_with_unrelated_deep_free(mut out: [text]):
+    var tmp: [text] = []
+    tmp.push("temp-deep-free-elem")
+    val _freed = rt_array_free_deep(tmp)
+    out.push("unrelated-out-literal")
+
+fn push_param_text(mut xs: [text], s: text):
+    xs.push(s)
+
+fn push_made_inline(mut xs: [text], i: i64):
+    xs.push(make_text(i))
+
+fn push_escaped_call(mut xs: [text], s: text):
+    xs.push(make_escaped_or_same(s))
+
+fn push_slice_val(mut xs: [text], s: text, flag: bool):
+    val sub = s.slice(0, 6)
+    if flag:
+        xs.push(sub)
+
+fn push_repeat_val(mut xs: [text], s: text):
+    xs.push(s.repeat(2))
+
+fn push_global_raw(mut xs: [text]):
+    xs.push(GLOBAL_RAW_LIT)
+
+fn push_field_text(mut xs: [text], b: TagBox):
+    xs.push(b.label)
+
+fn dict_put_lit_and_made(mut d: Dict<text, text>, i: i64):
+    val k = "entry-key-lit"
+    d[k] = make_text(i)
+
+fn make_pair_param(k: text, v: text) -> (text, text):
+    (k, v)
+
+fn churn_heap(seed: i64) -> i64:
+    var acc = 0
+    var k = 0
+    while k < 8:
+        val s = "churn-fill-{seed}-{k}-padding-data"
+        acc = acc + s.byte_len()
+        k = k + 1
+    acc
+
+fn check_adversarial() -> i64:
+    var bad = 0
+    # 1. Loop-carried var overwritten after container push
+    var kept: [text] = []
+    var i = 0
+    while i < 200:
+        var s = "orig-val-{i}"
+        kept.push(s)
+        s = "overwritten-{i}"
+        val _c = churn_heap(i)
+        if s != "overwritten-{i}":
+            bad = bad + 1
+        i = i + 1
+    if kept.len() != 200 or kept[0] != "orig-val-0" or kept[199] != "orig-val-199":
+        bad = bad + 1
+
+    # 2. Sole-owner [text] array overwriting slot where same dynamic text was pushed twice
+    var sole: [text] = []
+    val dyn2 = make_text(777)
+    sole.push("shared-lit-elem")
+    sole.push(dyn2)
+    sole.push(dyn2)
+    sole[1] = "replaced-slot-1"
+    val _c1 = churn_heap(9001)
+    if sole[0] != "shared-lit-elem" or sole[1] != "replaced-slot-1" or sole[2] != "item-777":
+        bad = bad + 1
+
+    # 3. Reading fresh local after container slot overwrite
+    var box_arr: [text] = ["init-slot"]
+    val fresh_s = "fresh-read-{42}"
+    box_arr.push(fresh_s)
+    box_arr[1] = "slot-replaced"
+    val _c2 = churn_heap(9002)
+    if fresh_s != "fresh-read-42" or box_arr[1] != "slot-replaced":
+        bad = bad + 1
+
+    # 4. Deep-freed temporary container alongside surviving container
+    var survivor: [text] = []
+    i = 0
+    while i < 50:
+        push_lit_with_unrelated_deep_free(survivor)
+        i = i + 1
+    val _c3 = churn_heap(9003)
+    if survivor.len() != 50 or survivor[0] != "unrelated-out-literal" or survivor[49] != "unrelated-out-literal":
+        bad = bad + 1
+
+    # 5. Global raw rodata literal, empty/1-byte cached, non-ASCII UTF-8, fields, repeat, slice
+    var misc: [text] = []
+    push_global_raw(misc)
+    misc.push("")
+    misc.push("x")
+    val utf8_lit = "utf8-hangul-한글-cyrillic-текст"
+    misc.push(utf8_lit)
+    push_copied_lit(misc)
+    push_cond_lit(misc, true)
+    push_cond_lit(misc, false)
+    push_field_text(misc, TagBox(label: "field-val-99", code: 99))
+    push_repeat_val(misc, "ab")
+    push_slice_val(misc, "abcdefghi", true)
+    val _c4 = churn_heap(9004)
+    if misc[0] != "global-rodata-literal-text": bad = bad + 1
+    if misc[1] != "": bad = bad + 1
+    if misc[2] != "x": bad = bad + 1
+    if misc[3] != "utf8-hangul-한글-cyrillic-текст": bad = bad + 1
+    if misc[4] != "copied-literal-name": bad = bad + 1
+    if misc[5] != "cond-lit-true-val": bad = bad + 1
+    if misc[6] != "cond-lit-false-val": bad = bad + 1
+    if misc[7] != "field-val-99": bad = bad + 1
+    if misc[8] != "abab": bad = bad + 1
+    if misc[9] != "abcdef": bad = bad + 1
+
+    # 6. Dict, tuple, any slots, escaped vs unchanged user call
+    var d: Dict<text, text> = {}
+    dict_put_lit_and_made(d, 55)
+    val _c5 = churn_heap(9005)
+    if d["entry-key-lit"] != "item-55":
+        bad = bad + 1
+
+    val pair = make_pair_param("k-param", make_text(88))
+    val any_xs: [any] = [make_text(99), "lit-any", utf8_lit]
+    val a0: text = any_xs[0]
+    val a1: text = any_xs[1]
+    val a2: text = any_xs[2]
+    val _c6 = churn_heap(9006)
+    if pair.0 != "k-param" or pair.1 != "item-88": bad = bad + 1
+    if a0 != "item-99" or a1 != "lit-any" or a2 != "utf8-hangul-한글-cyrillic-текст": bad = bad + 1
+
+    var esc_xs: [text] = []
+    push_escaped_call(esc_xs, "plain-key-value")
+    push_escaped_call(esc_xs, "has\"quote")
+    val _c7 = churn_heap(9007)
+    if esc_xs[0] != "plain-key-value" or esc_xs[1] != "has\\\"quote":
+        bad = bad + 1
+    bad
+
+fn bench_lits(n: i64) -> i64:
+    val r0 = rt_process_rss_kib()
+    var xs: [text] = []
+    var i = 0
+    while i < n:
+        push_direct_lit(xs)
+        push_copied_lit(xs)
+        push_cond_lit(xs, (i % 2) == 0)
+        push_lit_with_unrelated_deep_free(xs)
+        xs.pop()
+        xs.pop()
+        xs.pop()
+        xs.pop()
+        i = i + 1
+    val r1 = rt_process_rss_kib()
+    r1 - r0
+
+fn bench_shared_param(n: i64) -> i64:
+    val r0 = rt_process_rss_kib()
+    var xs: [text] = []
+    val shared = "shared-nonlit-param-" + "payload-bytes"
+    var i = 0
+    while i < n:
+        push_param_text(xs, shared)
+        push_escaped_call(xs, shared)
+        xs.pop()
+        xs.pop()
+        i = i + 1
+    val r1 = rt_process_rss_kib()
+    r1 - r0
+
+fn main() -> i64:
+    val bad = check_adversarial()
+    val lit_kib = bench_lits(250000)
+    val param_kib = bench_shared_param(250000)
+    print "bad={bad} lit_kib={lit_kib} param_kib={param_kib}"
+    0
+"""
+
+fn lower_probe(rc_level: text) -> MirModule:
+    val had = env_has("SIMPLE_NATIVE_TEXT_RC")
+    val prev = env_get("SIMPLE_NATIVE_TEXT_RC") ?? ""
+    val _s = env_set("SIMPLE_NATIVE_TEXT_RC", rc_level)
+    val ast = parse_full_frontend(PROBE_SRC, "app/tbox_prev.spl", "app.tbox_prev", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.tbox_prev"] = ast
+    val sources = [SourceFile(path: "app/tbox_prev.spl", content: PROBE_SRC, module_name: "app.tbox_prev")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.tbox_prev", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.tbox_prev"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.free_returned_structs = true
+    mir_lowering.m6_release_drops_enabled = true
+    mir_lowering.prescan_module_struct_names(providers, "app.tbox_prev")
+    val mir = mir_lowering.lower_module(hir)
+    if had:
+        val _r = env_set("SIMPLE_NATIVE_TEXT_RC", prev)
+    else:
+        val _u = env_unset("SIMPLE_NATIVE_TEXT_RC")
+    mir
+
+fn find_fn(mir: MirModule, target: text) -> MirFunction?:
+    for f in mir.functions.values():
+        if f.name == target or f.name.ends_with(".{target}"):
+            return Some(f)
+    None
+
+fn count_calls(f: MirFunction, target: text) -> i64:
+    var count = 0
+    for b in f.blocks:
+        for inst in b.instructions:
+            match inst.kind:
+                case Call(_, callee, _):
+                    match callee.kind:
+                        case Const(MirConstValue.Str(n), _):
+                            if n == target:
+                                count = count + 1
+                        case _: ()
+                case _: ()
+    count
+
+fn has_block_label(f: MirFunction, label: text) -> bool:
+    for b in f.blocks:
+        if val lbl = b.label:
+            if lbl == label:
+                return true
+    false
+
+fn parse_kv_int(line: text, key: text) -> i64:
+    val prefix = key + "="
+    for tok in line.trim().split(" "):
+        if tok.starts_with(prefix):
+            return tok.substring(prefix.len(), tok.len()).to_int() ?? -999999
+    -999999
+
+fn build_and_run_native(mir: MirModule, tag: text) -> text:
+    val clang_bin = if file_exists("/usr/lib/llvm-18/bin/clang"): "/usr/lib/llvm-18/bin/clang" else: "clang"
+    val rt_objs_res = compile_runtime_objects(false, 2, false, clang_bin)
+    expect(rt_objs_res.is_ok()).to_equal(true)
+    val rt_objs = rt_objs_res.unwrap()
+    val work_dir = "build/test/tbox_prev_{tag}_{getpid()}_{time_now_unix_micros()}"
+    expect(dir_create_all(work_dir)).to_equal(true)
+    val entry_ll = work_dir + "/entry.ll"
+    expect(file_write(entry_ll, generate_entry_point_ir("app.tbox_prev"))).to_equal(true)
+    var tr = MirToLlvm.create("app.tbox_prev", host_codegen_target(), None)
+    val ir = tr.translate_module_with_entry(mir, true)
+    val ll = work_dir + "/probe.ll"
+    val bin = work_dir + "/probe"
+    expect(file_write(ll, ir)).to_equal(true)
+    var link_args: [text] = ["-O2", "-Wno-override-module", ll, entry_ll]
+    for obj in rt_objs:
+        link_args.push(obj)
+    link_args.push("-Wl,--allow-multiple-definition")
+    link_args.push("-lm")
+    link_args.push("-lpthread")
+    link_args.push("-ldl")
+    link_args.push("-o")
+    link_args.push(bin)
+    val (_co, ce, cc) = process_run_timeout(clang_bin, link_args, 120000)
+    if cc != 0:
+        print "clang link stderr ({tag}): {ce}"
+    expect(cc).to_equal(0)
+    val (out, err, code) = process_run_timeout("env", [
+        "SIMPLE_MEM_HARDEN=1",
+        "MALLOC_PERTURB_=165",
+        "./" + bin
+    ], 120000)
+    if code != 0:
+        print "native probe stderr ({tag}): {err}"
+    expect(code).to_equal(0)
+    out.trim()
+
+describe "native text container box copy prevention (RC=0 and RC=3)":
+    it "eliminates literal copies and keeps flat RSS with zero UAF in default mode (RC=0)":
+        val mir0 = lower_probe("0")
+        expect(count_calls(find_fn(mir0, "push_direct_lit").unwrap(), "rt_string_new")).to_equal(0)
+        expect(count_calls(find_fn(mir0, "push_copied_lit").unwrap(), "rt_string_new")).to_equal(0)
+        expect(count_calls(find_fn(mir0, "push_cond_lit").unwrap(), "rt_string_new")).to_equal(0)
+        # tmp is deep-freed (keeps 1 rt_string_new), unrelated out reuses literal (0).
+        expect(count_calls(find_fn(mir0, "push_lit_with_unrelated_deep_free").unwrap(), "rt_string_new")).to_equal(1)
+        expect(has_block_label(find_fn(mir0, "push_param_text").unwrap(), "tlb_reuse_tagged")).to_equal(true)
+        expect(has_block_label(find_fn(mir0, "push_made_inline").unwrap(), "tlb_reuse_tagged")).to_equal(true)
+        expect(has_block_label(find_fn(mir0, "push_escaped_call").unwrap(), "tlb_reuse_tagged")).to_equal(true)
+
+        val out0 = build_and_run_native(mir0, "rc0")
+        print "tbox prevention RC=0: {out0}"
+        expect(parse_kv_int(out0, "bad")).to_equal(0)
+        expect(parse_kv_int(out0, "lit_kib")).to_be_less_than(4096)
+        expect(parse_kv_int(out0, "param_kib")).to_be_less_than(4096)
+
+    it "eliminates literal and dynamic boxing copies with zero RC=3 corruption (RC=3)":
+        val mir3 = lower_probe("3")
+        expect(count_calls(find_fn(mir3, "push_direct_lit").unwrap(), "rt_string_new")).to_equal(0)
+        expect(count_calls(find_fn(mir3, "push_copied_lit").unwrap(), "rt_string_new")).to_equal(0)
+        expect(count_calls(find_fn(mir3, "push_cond_lit").unwrap(), "rt_string_new")).to_equal(0)
+        expect(count_calls(find_fn(mir3, "push_lit_with_unrelated_deep_free").unwrap(), "rt_string_new")).to_equal(1)
+        expect(has_block_label(find_fn(mir3, "push_param_text").unwrap(), "tlb_reuse_tagged")).to_equal(true)
+        expect(has_block_label(find_fn(mir3, "push_made_inline").unwrap(), "tlb_reuse_tagged")).to_equal(true)
+        expect(has_block_label(find_fn(mir3, "push_escaped_call").unwrap(), "tlb_reuse_tagged")).to_equal(true)
+
+        val out3 = build_and_run_native(mir3, "rc3")
+        print "tbox prevention RC=3: {out3}"
+        expect(parse_kv_int(out3, "bad")).to_equal(0)
+        expect(parse_kv_int(out3, "lit_kib")).to_be_less_than(4096)
+        expect(parse_kv_int(out3, "param_kib")).to_be_less_than(4096)

@@ -1,0 +1,336 @@
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_callable_types.spl
+# @cover src/compiler/80.driver/driver_hir_pipeline_lowering.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A function without a return type, through the driver
+
+Files on disk, then the driver's own steps up to MIR. The driver names a module
+by its path and the surface registry by its name; specs that lower a module by
+its name did not notice that the declaring module missed its own row
+(`native_undeclared_return_call_tail_is_unit_2026-12-30`). Compared here: the
+return type in the MIR of the function, and the one that each caller uses.
+
+Use f64 and records in new cases: a caller that does not know the type of a
+function takes I64, so a mismatch does not show with i64.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use compiler.common.driver_compile_options.{driver_core_compile_options_default}
+use compiler.common.driver_core_modes.{CompileMode}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.driver.driver.{CompilerDriver, compiler_driver_create}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.mir.mir_data.*
+use std.io_runtime.{env_get_opt, env_set, getpid}
+use compiler.driver.driver_hir_cache.{hir_shard_key_sidecar_write_v1}
+use compiler.driver.driver_tldr_import_route_v1.{unit_tldr_imports_enabled_v1, unit_tldr_imports_memo_reset_v1, tldr_imports_memo_reset_v1}
+use compiler.driver.driver_unit_tldr_imports_v1.{unit_tldr_plan_v1}
+use compiler.driver.driver_stage_hir_v1.*
+use compiler.driver.driver_tldr_surface_register_v1.{driver_register_tldr_surfaces_v1}
+use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface, ModuleSurfacesByName, ModuleSurfaceImpl, ModuleSurfaceCallable}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+
+# The driver after MIR lowering of m1.spl, m2.spl, .. in a directory of their own.
+fn driven(name: text, sources: [text]) -> CompilerDriver:
+    val dir = "build/test/undeclared_return_driver_{name}"
+    expect(dir_create_all(dir)).to_equal(true)
+    var opts = driver_core_compile_options_default()
+    opts.mode = CompileMode.Aot
+    for i in 0..sources.len():
+        val path = "{dir}/m{i + 1}.spl"
+        expect(file_write(path, sources[i])).to_equal(true)
+        opts.input_files = opts.input_files.push(path)
+    var driver = compiler_driver_create(opts)
+    val (_loaded_ctx, loaded) = driver.load_sources_impl()
+    expect(loaded).to_equal(true)
+    val (_parsed_ctx, parsed) = driver.parse_all_impl()
+    expect(parsed).to_equal(true)
+    val (_checked_ctx, checked) = driver.lower_and_check_impl()
+    if checked:
+        val _lowered = driver.lower_to_mir_for_explicit_target(driver_mir_target_context(opts))
+    driver
+
+# The return type of the function whose name ends in `wanted`, then the one that
+# each call of it uses.
+fn return_types(driver: CompilerDriver, wanted: text) -> [text]:
+    var defined: [text] = []
+    var called: [text] = []
+    for key in driver.ctx.mir_modules.keys():
+        val module: MirModule = driver.ctx.mir_modules[key]
+        for f in module.functions.values():
+            if f.name.ends_with(wanted): defined.push("{f.signature.return_type.kind}")
+            for block in f.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, func, _):
+                            match func.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), type_):
+                                    if name.ends_with(wanted):
+                                        match type_.kind:
+                                            case MirTypeKind.FuncPtr(sig): called.push("{sig.return_type.kind}")
+                                            case _: called.push("no signature")
+                                case _: ()
+                        case _: ()
+    defined + called
+
+fn said(driver: CompilerDriver, code: text) -> i64:
+    var count = driver.ctx.warnings.filter(\w: w.contains(code)).len()
+    for i in 0..driver.ctx.error_count():
+        if driver.ctx.error_message_at(i).contains(code): count = count + 1
+    count
+
+describe "a function without a return type in a build of two files":
+    it "has one return type for its own module and for the importer":
+        val m1 = "fn b(n: i64) -> i64:\n    n + 1\n\npub fn tail(n: i64):\n    b(n)\n\npub fn near(n: i64) -> i64:\n    tail(n)\n"
+        val m2 = "use m1.\{tail\}\n\npub fn go(n: i64) -> i64:\n    tail(n)\n"
+        val driver = driven("types", [m1, m2])
+        expect(driver.ctx.error_count()).to_equal(0)
+        expect(return_types(driver, ".tail")).to_equal(["MirTypeKind::I64", "MirTypeKind::I64", "MirTypeKind::I64"])
+
+    it "is an error in both modules when its type cannot be found":
+        val m1 = "pub fn a(n: i64):\n    a(n)\n\npub fn own(n: i64) -> i64:\n    val k = a(n)\n    k\n"
+        val m2 = "use m1.\{a\}\n\npub fn go(n: i64) -> i64:\n    val k = a(n)\n    k\n"
+        val driver = driven("unknown", [m1, m2])
+        expect(said(driver, "E-RET-INFER-002")).to_equal(2)
+        # Each says where the value is read, and what to write.
+        val dir = "build/test/undeclared_return_driver_unknown"
+        expect(said(driver, "the value of `a` is used at {dir}/m1.spl:6:5, but")).to_equal(1)
+        expect(said(driver, "the value of `a` is used at {dir}/m2.spl:5:5, but")).to_equal(1)
+        expect(said(driver, "write its return type (`fn a(..) -> T`)")).to_equal(2)
+
+    it "is reported when it returns nothing and the value is used":
+        val m1 = "class C:\n    k: i64\n    me zap(n: i64):\n        self.k = n\n\npub fn mk() -> C:\n    C(k: 1)\n\npub fn far(n: i64):\n    val _x = n\n"
+        val m2 = "use m1.\{far, mk, C\}\n\nfn near(n: i64):\n    val _y = n\n\npub fn go(n: i64) -> i64:\n    val r = far(n)\n    val s = near(n)\n    var c = mk()\n    val t = c.zap(n)\n    n\n"
+        expect(said(driven("unit", [m1, m2]), "W-UNIT-VALUE-USED")).to_equal(3)
+
+    it "keeps the declaring module's record in its own module and in importers when two modules declare one of that name":
+        val m1 = "pub struct T:\n    a: i64\n\npub fn mk() -> T:\n    T(a: 1)\n"
+        val m2 = "pub struct T:\n    b: text\n"
+        val body = "\n\npub fn a():\n    mk()\n\npub fn go() -> i64:\n    val k = a()\n    1\n"
+        val whole = driven("same_name_whole", [m1, m2, "use m1.*" + body])
+        expect(whole.ctx.error_count()).to_equal(0)
+        expect(return_types(whole, ".a").filter(\t: t.contains("Struct")).len()).to_equal(2)
+        # `b` is a field of the other T: only the right one has `a`.
+        val m3 = "use m1.\{mk\}\n\npub fn a():\n    mk()\n\npub fn go() -> i64:\n    a().a\n"
+        val own = driven("same_name", [m1, m2, m3])
+        expect(own.ctx.error_count()).to_equal(0)
+        expect(return_types(own, ".a").filter(\t: t.contains("Struct")).len()).to_equal(2)
+        val m4 = "use m3.\{a\}\n\npub fn far() -> i64:\n    val k = a()\n    k.a\n"
+        val far = driven("same_name_far", [m1, m2, m3, m4])
+        expect(far.ctx.error_count()).to_equal(0)
+        expect(return_types(far, ".a").filter(\t: t.contains("Struct")).len()).to_equal(3)
+        val m3_glob = "use m2.*\nuse m1.\{T\}\n\npub fn a():\n    T(a: 1)\n"
+        val m4_glob = "use m2.*\nuse m3.\{a\}\n\npub fn far() -> i64:\n    a().a\n"
+        val far_glob = driven("same_name_glob_far", [m1, m2, m3_glob, m4_glob])
+        expect(far_glob.ctx.error_count()).to_equal(0)
+        expect(return_types(far_glob, ".a").filter(\t: t.contains("Struct")).len()).to_equal(2)
+        # Single-declarer record unimported in m2: qualifying avoids W/E-HIR-UNDECL-IMPORT-001 under strict imports.
+        val saved_strict = env_get_opt("SIMPLE_STRICT_IMPORTS") ?? ""
+        env_set("SIMPLE_STRICT_IMPORTS", "1")
+        val strict_unimported = driven("strict_unique_unimported", [
+            "pub struct UniqueRec:\n    a: i64\n\npub fn mk() -> UniqueRec:\n    UniqueRec(a: 7)\n",
+            "use m1.\{mk\}\n\npub fn relay():\n    mk()\n",
+            "use m2.\{relay\}\n\npub fn go() -> i64:\n    relay().a\n"
+        ])
+        env_set("SIMPLE_STRICT_IMPORTS", saved_strict)
+        expect(strict_unimported.ctx.error_count()).to_equal(0)
+        expect(said(strict_unimported, "UNDECL-IMPORT")).to_equal(0)
+
+    it "does not reject an unreachable call to endless recursion under if false":
+        val m1 = "pub fn loop_forever(n: i64):\n    loop_forever(n + 1)\n\npub fn guarded(n: i64):\n    if false:\n        loop_forever(n)\n    else:\n        7.5\n"
+        val m2 = "use m1.\{loop_forever, guarded\}\n\npub fn go(n: i64) -> f64:\n    var v: f64\n    if false:\n        v = loop_forever(n)\n    else:\n        v = guarded(n)\n    v\n"
+        val driver = driven("dead_if_false_rec", [m1, m2])
+        expect(driver.ctx.error_count()).to_equal(0)
+        expect(return_types(driver, ".guarded")).to_equal(["MirTypeKind::F64", "MirTypeKind::F64"])
+
+    it "has one return type on both sides for f64, a record, a method and a function of a third module":
+        val m1 = "pub enum Side:\n    Left\n    Right\n\npub struct Doc:\n    a: i64\n\npub struct Box:\n    v: f64\n\nfn half(x: f64) -> f64:\n    x * 0.5\n\npub fn free(x: f64):\n    half(x)\n\npub fn mk(n: i64):\n    Doc(a: n)\n\nimpl Box:\n    fn total():\n        half(self.v)\n"
+        val m2 = "use m1.\{free\}\n\npub fn relay(x: f64):\n    free(x)\n"
+        val m3 = "use m1.\{free, mk, Box, Doc, Side\}\nuse m2.\{relay\}\n\nfn sided(s: Side):\n    match s:\n        case Side.Left: free(1.0)\n        case Side.Right: relay(1.0)\n\npub fn go(b: Box, s: Side) -> f64:\n    val d = mk(1)\n    val n = d.a\n    free(1.0) + relay(1.0) + b.total() + sided(s)\n"
+        val driver = driven("shapes", [m1, m2, m3])
+        expect(driver.ctx.error_count()).to_equal(0)
+        for name in [".free", ".relay", "total", ".sided"]:
+            val types = return_types(driver, name)
+            expect(types.len()).to_be_greater_than(1)
+            expect(types.filter(\t: t != "MirTypeKind::F64")).to_equal([])
+        val records = return_types(driver, ".mk")
+        expect(records.len()).to_equal(2)
+        expect(records[0]).to_contain("Struct")
+        expect(records[1]).to_contain("Struct")
+
+    it "is an error at the use when a match does not take every variant":
+        val m1 = "pub enum Side:\n    Left\n    Right\n\npub fn one() -> f64:\n    1.0\n\npub fn part(s: Side):\n    match s:\n        case Side.Left: one()\n"
+        val m2 = "use m1.\{part, Side\}\n\npub fn go(s: Side) -> i64:\n    val k = part(s)\n    k\n"
+        expect(said(driven("part", [m1, m2]), "E-RET-INFER-002")).to_equal(1)
+
+    it "reads the variants of the enum that is matched, also when they are called Some and None":
+        val m1 = "pub enum Slot:\n    Some(i64)\n    None\n    Busy\n\npub fn one() -> f64:\n    1.0\n\npub fn part(s: Slot):\n    match s:\n        case Slot.Some(_): one()\n        case Slot.None: one()\n\npub fn whole(s: Slot):\n    match s:\n        case Slot.Some(_): one()\n        case Slot.None: one()\n        case Slot.Busy: one()\n\npub fn bare(s: Slot):\n    match s:\n        case Some(_): one()\n        case None: one()\n        case Busy: one()\n\npub fn plain(n: i64?):\n    match n:\n        case Some(_): one()\n        case None: one()\n"
+        val m2 = "use m1.\{part, whole, bare, plain, Slot\}\n\npub fn go(s: Slot, n: i64?) -> f64:\n    whole(s) + bare(s) + plain(n)\n"
+        val good = driven("slots", [m1, m2])
+        expect(good.ctx.error_count()).to_equal(0)
+        expect(return_types(good, ".whole")).to_equal(["MirTypeKind::F64", "MirTypeKind::F64"])
+        expect(return_types(good, ".plain")).to_equal(["MirTypeKind::F64", "MirTypeKind::F64"])
+        expect(return_types(good, ".bare")).to_equal(["MirTypeKind::F64", "MirTypeKind::F64"])
+        val used = "use m1.\{part, Slot\}\n\npub fn go(s: Slot) -> i64:\n    val k = part(s)\n    k\n"
+        expect(said(driven("slots_part", [m1, used]), "E-RET-INFER-002")).to_equal(1)
+
+    it "is no error for a procedure whose last call gives a type that this module cannot name":
+        val m1 = "pub struct T:\n    a: i64\n\npub fn mk() -> T:\n    T(a: 1)\n"
+        val m2 = "pub struct T:\n    b: text\n"
+        val user = "\n\npub fn a():\n    mk()\n\npub fn go() -> i64:\n    a()\n    1\n"
+        expect(driven("procedure_named", [m1, m2, "use m1.\{mk\}" + user]).ctx.error_count()).to_equal(0)
+        expect(driven("procedure_nested", [m1, m2, "use m1.*\n\npub fn z() -> i64:\n    1\n", "use m3.*\nuse m1.\{mk\}" + user]).ctx.error_count()).to_equal(0)
+
+val SINK = "pub trait Sink:\n    me put(x: i64)\n    me mark(x: i64):\n        val _x = x\n    fn size() -> f64\n\npub struct Note:\n    a: i64\n\npub fn half(x: f64) -> f64:\n    x * 0.5\n"
+val SINK_USER = "\n\nfn fill(s: Sink) -> f64:\n    s.put(4)\n    s.mark(4)\n    s.size()\n\npub fn go() -> f64:\n    var b = Buf(v: 1.0)\n    b.put(1)\n    b.mark(1)\n    fill(b) + b.size()\n"
+
+fn expect_trait_types(driver: CompilerDriver):
+    expect(driver.ctx.error_count()).to_equal(0)
+    for name in ["put", "mark"]:
+        val types = return_types(driver, name)
+        expect(types.len()).to_be_greater_than(1)
+        expect(types[0]).to_equal("MirTypeKind::Unit")
+        # An importer takes I64 for every method of which it knows no result.
+        expect(types.filter(\t: t != "MirTypeKind::Unit" and t != "MirTypeKind::I64")).to_equal([])
+    val sizes = return_types(driver, "size")
+    expect(sizes.len()).to_be_greater_than(1)
+    expect(sizes.filter(\t: t != "MirTypeKind::F64")).to_equal([])
+
+describe "a method without a return type that a trait of another module names":
+    it "returns nothing where the trait states nothing, and a value where it states one":
+        val m2 = "use m1.\{Sink, Note, half\}\n\npub class Buf:\n    v: f64\n\nimpl Buf:\n    me add(x: i64) -> bool:\n        true\n    me mark(x: i64):\n        self.add(x)\n\nimpl Sink for Buf:\n    me put(x: i64):\n        Note(a: x)\n    fn size():\n        half(self.v)\n"
+        expect_trait_types(driven("trait_impl", [SINK, m2, "use m1.\{Sink\}\nuse m2.\{Buf\}" + SINK_USER]))
+
+    it "does so in a class that is written with the trait":
+        val m2 = "use m1.\{Sink, half\}\n\npub class Buf with Sink:\n    v: f64\n    me add(x: i64) -> bool:\n        true\n    me put(x: i64):\n        self.add(x)\n    me mark(x: i64):\n        if x > 1: Some(x) else: nil\n    fn size():\n        half(self.v)\n"
+        expect_trait_types(driven("trait_with", [SINK, m2, "use m1.\{Sink\}\nuse m2.\{Buf\}" + SINK_USER]))
+
+    it "gives nothing to a function that ends in a call of it through the trait":
+        val m2 = "use m1.\{Sink\}\n\nfn relay(s: Sink):\n    s.put(4)\n\npub fn go(s: Sink) -> i64:\n    val k = relay(s)\n    1\n"
+        val driver = driven("trait_relay", [SINK, m2])
+        expect(said(driver, "E-RET-INFER-002")).to_equal(0)
+        expect(said(driver, "W-UNIT-VALUE-USED")).to_equal(1)
+
+    it "gives a method what its trait states, for the importer too, when the trait is in a third module":
+        val m1 = "pub trait Sink:\n    me put(x: i64)\n    fn size() -> f64\n"
+        val body = "    me put(x: i64):\n        self.add(x)\n    fn size():\n        self.half()\n"
+        val helpers = "    me add(x: i64) -> bool:\n        self.n = x\n        true\n    fn half() -> f64:\n        0.5\n    me reset(x: i64):\n        self.n = x\n"
+        val user = "\n\npub fn go(n: i64) -> f64:\n    var b = Buf(n: n)\n    val k = b.put(4)\n    b.reset(1)\n    b.size()\n"
+        val split = "use m1.\{Sink\}\n\npub class Buf:\n    n: i64\n" + helpers + "\nimpl Sink for Buf:\n" + body
+        val joined = "use m1.\{Sink\}\n\npub class Buf with Sink:\n    n: i64\n" + helpers + body
+        for (name, m2) in [("third_impl", split), ("third_with", joined)]:
+            val driver = driven(name, [m1, m2, "use m2.\{Buf\}" + user])
+            expect(driver.ctx.error_count()).to_equal(0)
+            # Defined without a value; the importer sees what it sees of a plain procedure.
+            expect(return_types(driver, "put")[0]).to_equal("MirTypeKind::Unit")
+            expect(return_types(driver, "put")).to_equal(return_types(driver, "reset"))
+            expect(said(driver, "W-UNIT-VALUE-USED")).to_equal(1)
+            expect(return_types(driver, "size")).to_equal(["MirTypeKind::F64", "MirTypeKind::F64"])
+
+# The registry of a unit child that lowers a file importing `box`: from its
+# summary, or (whole_source) the one built from both sources.
+fn unit_registry(name: text, box: text, leaf: text, whole_source: bool) -> ModuleSurfacesByName:
+    val root = "build/test/undeclared_return_unit_{getpid()}_{name}_{whole_source}"
+    expect(dir_create_all(root + "/src/pkg")).to_equal(true)
+    expect(dir_create_all(root + "/queue")).to_equal(true)
+    val box_path = root + "/src/pkg/box.spl"
+    val leaf_path = root + "/src/leaf.spl"
+    expect(file_write(box_path, box)).to_equal(true)
+    expect(file_write(leaf_path, leaf)).to_equal(true)
+    val binding = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    expect(hir_shard_key_sidecar_write_v1(root + "/queue", box_path, "iface-key", binding)).to_equal(true)
+    var opts = driver_core_compile_options_default()
+    opts.mode = CompileMode.Check
+    opts.input_files = [leaf_path, box_path]
+    val saved_stream = env_get_opt("SIMPLE_CHECK_STREAMING_HIR") ?? ""
+    env_set("SIMPLE_CHECK_STREAMING_HIR", "0")
+    var driver = compiler_driver_create(opts)
+    val (_ctx, loaded) = driver.load_sources_impl()
+    expect(loaded).to_equal(true)
+    expect(driver.stage_parse().is_none()).to_equal(true)
+    if whole_source:
+        env_set("SIMPLE_CHECK_STREAMING_HIR", saved_stream)
+        return module_surfaces_from_modules(driver.ctx.modules, driver.ctx.sources).unwrap()
+    # A unit child has no parsed form of what it imports.
+    driver.ctx.sources = driver.ctx.sources.filter(\s: not s.path.ends_with("box.spl"))
+    for key in driver.ctx.modules.keys():
+        if key.ends_with("box"): driver.ctx.modules.remove(key)
+    expect(driver.ctx.modules.len()).to_equal(1)
+    val saved_queue = env_get_opt("SIMPLE_HIR_SHARD_QUEUE") ?? ""
+    val saved_switch = env_get_opt("SIMPLE_UNIT_TLDR_IMPORTS") ?? ""
+    env_set("SIMPLE_HIR_SHARD_QUEUE", root + "/queue")
+    env_set("SIMPLE_UNIT_TLDR_IMPORTS", "1")
+    unit_tldr_imports_memo_reset_v1()
+    tldr_imports_memo_reset_v1()
+    var paths: Dict<text, text> = {}
+    paths["pkg.box"] = box_path
+    expect(unit_tldr_imports_enabled_v1(true)).to_equal(true)
+    val plan = unit_tldr_plan_v1(name, root + "/tldr", [leaf_path], paths)
+    expect(plan.fallbacks).to_equal(0)
+    expect(driver_register_tldr_surfaces_v1(driver, plan.surfaces)).to_equal("")
+    val registry = driver.ctx.module_surfaces.unwrap()
+    expect(driver.stage_lower_hir_check_v1().is_none()).to_equal(true)
+    env_set("SIMPLE_HIR_SHARD_QUEUE", saved_queue)
+    env_set("SIMPLE_UNIT_TLDR_IMPORTS", saved_switch)
+    env_set("SIMPLE_CHECK_STREAMING_HIR", saved_stream)
+    unit_tldr_imports_memo_reset_v1()
+    tldr_imports_memo_reset_v1()
+    registry
+
+# "name type" of each function and method that `wanted` names, in that order.
+fn seen_types(registry: ModuleSurfacesByName, wanted: [text]) -> [text]:
+    var out: [text] = []
+    for name in wanted:
+        for surface in registry.surfaces:
+            for callable in surface.callable_values:
+                if callable.name == name: out.push("{name} {callable.has_return_type} {callable.return_type_name}")
+            for block in surface.impls:
+                if block.methods.contains_key(name):
+                    val method: ModuleSurfaceCallable = block.methods[name]
+                    out.push("{name} {method.has_return_type} {method.return_type_name}")
+    out
+
+describe "a class written with a name that is no trait":
+    it "has methods whose type is still found":
+        val m1 = "pub mixin Counted:\n    hits: i64\n    fn zero() -> i64:\n        0\n\npub fn half(x: f64) -> f64:\n    x * 0.5\n"
+        val m2 = "use m1.\{Counted, half\}\n\npub class Box with Counted:\n    v: f64\n    fn total():\n        half(self.v)\n"
+        val m3 = "use m2.\{Box\}\n\npub fn go(b: Box) -> f64:\n    b.total() + 1.0\n"
+        val driver = driven("with_mixin", [m1, m2, m3])
+        expect(driver.ctx.error_count()).to_equal(0)
+        val types = return_types(driver, "total")
+        expect(types.len()).to_be_greater_than(1)
+        expect(types.filter(\t: t != "MirTypeKind::F64")).to_equal([])
+
+describe "a method without a return type in the summary that an importer reads":
+    it "returns what the method's module says":
+        val box = "class Box:\n    value: i64\n    fn inside():\n        self.value\n\nfn count(n: i64) -> i64:\n    n\n\nimpl Box:\n    fn total():\n        # the sum\n        val n = self.value\n        if n > 1:\n            count(n)\n        else:\n            count(0)\n\n    static fn first(\n        n: i64,\n        cb: fn(i64) -> i64\n    ):\n        count(n)\n\n    me bump():\n        self.value = 1\n        self.value\n\n    me clear():\n        self.value = 0\n\n    fn typed() -> i64:\n        2\n"
+        val leaf = "use pkg.box.\{Box\}\n\nfn relay(b: Box):\n    b.total()\n\nfn main() -> i64:\n    relay(Box(value: 2))\n"
+        val names = ["inside", "total", "first", "bump", "clear", "typed", "relay"]
+        val from_source = seen_types(unit_registry("methods", box, leaf, true), names)
+        expect(from_source).to_equal(["inside true i64", "total true i64", "first true i64", "bump true i64", "clear false ", "typed true i64", "relay true i64"])
+        expect(seen_types(unit_registry("methods", box, leaf, false), names)).to_equal(from_source)
+
+    it "keeps to the trait that the class is written with":
+        val box = "trait Sink:\n    me put(x: i64)\n    fn size() -> i64\n\nclass Box with Sink:\n    value: i64\n    me add(x: i64) -> bool:\n        true\n    me put(x: i64):\n        self.add(x)\n    fn size():\n        self.own()\n    fn own() -> i64:\n        self.value\n"
+        val leaf = "use pkg.box.\{Box\}\n\nfn relay(b: Box):\n    b.size()\n\nfn main() -> i64:\n    relay(Box(value: 2))\n"
+        val names = ["put", "size", "relay"]
+        val from_source = seen_types(unit_registry("with", box, leaf, true), names)
+        expect(from_source).to_equal(["put false ", "size true i64", "relay true i64"])
+        expect(seen_types(unit_registry("with", box, leaf, false), names)).to_equal(from_source)
+
+    it "is not given a type by an impl of a trait that is not in the registry":
+        val head = "use far.\{Sink\}\n\npub fn half(x: f64) -> f64:\n    x * 0.5\n\n"
+        val inside = "pub class Box with Sink:\n    v: f64\n    fn size():\n        half(self.v)\n"
+        val outside = "pub class Box:\n    v: f64\n    fn own():\n        half(self.v)\n\nimpl Sink for Box:\n    fn size():\n        half(self.v)\n"
+        for source in [inside, outside]:
+            var modules: Dict<text, ParserModule> = {}
+            modules["box"] = parse_full_frontend(head + source, "box.spl", "box", Logger(level: 0))
+            val registry = module_surfaces_from_modules(modules, [SourceFile(path: "box.spl", content: head + source, module_name: "box")]).unwrap()
+            # A name after `with` that nothing declares is taken for a mixin.
+            expect(seen_types(registry, ["size"])).to_equal([if source == inside: "size true f64" else: "size false "])
+            if source == outside: expect(seen_types(registry, ["own"])).to_equal(["own true f64"])

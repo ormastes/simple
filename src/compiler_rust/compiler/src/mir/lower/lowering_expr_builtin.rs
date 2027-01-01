@@ -6,58 +6,245 @@ use crate::mir::effects::CallTarget;
 use crate::mir::instructions::{MirInst, UnitOverflowBehavior, VReg};
 
 impl<'a> MirLowerer<'a> {
-    /// Runtime function that renders an optional scalar, for `print` and for
-    /// a text alike. The slot of a `T?` holds a tagged value or nil
-    /// (`slot_holds_tagged_value`). `None` for every other type, including
-    /// heap optionals.
-    fn optional_scalar_renderer(&self, arg: &HirExpr) -> Option<&'static str> {
+    /// Render an optional scalar to a runtime string, for `print` and for a
+    /// text alike. The slot of a `T?` holds a tagged value, an Option enum, or
+    /// nil (`slot_holds_tagged_value`). Under owner decision 2026-12-05, `{x}`
+    /// and `print x` render `T?` scalars bare (payload or `nil`), while `{x:?}`
+    /// routes through `rt_opt_f64_value_to_string` / `rt_opt_value_to_string`.
+    /// Returns `Ok(None)` for every other type, including heap optionals and
+    /// `[T?]` elements.
+    fn render_optional_scalar_to_string(&mut self, arg: &HirExpr, arg_reg: VReg) -> MirLowerResult<Option<VReg>> {
         // Elements of `[T?]` already carry their exact runtime value (bare tagged
         // scalar / `nil` for `[1, nil]`, or `Option::Some` / `Option::None` for
         // `[Some(1), None]`). Leave them to generic `rt_value_to_string` / `print`,
         // matching `[text?]` and the Rust seed interpreter.
         if self.is_array_optional_element(arg) {
-            return None;
+            return Ok(None);
         }
-        // `if c: 3 else: nil` shows 3 or nil: no `Some` was written.
-        // Neither was one for `val p: Option<i64> = a.last()`.
+        // An untyped/erased function (`fn relay(x): x`, return_type == TypeId::ANY)
+        // returns an erased RuntimeValue (Option::Some / Option::None across the
+        // `any` boundary), even if HIR narrowed the call expression type from the
+        // argument. Leave it to generic `rt_value_to_string`, matching the interpreter.
+        if let HirExprKind::Call { func, .. } = &arg.kind {
+            if let HirExprKind::Global(name) = &func.kind {
+                if self
+                    .hir_functions_by_name
+                    .get(name.as_str())
+                    .is_some_and(|f| f.return_type == TypeId::ANY)
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        // `val p: Option<i64> = a.last()` renders bare, matching the interpreter.
         let from_accessor = matches!(arg.kind, HirExprKind::Local(index)
             if self.accessor_option_locals.get(&index) == Some(&true));
-        let plain_join = from_accessor || self.is_plain_scalar_join(arg);
-        if self.is_f64_optional(arg) {
-            return Some(if plain_join { "rt_to_string" } else { "rt_opt_f64_value_to_string" });
-        }
-        match self.type_registry?.get(arg.ty) {
-            // An `i8?` is left to the generic renderer, which shows it bare.
-            Some(HirType::Pointer { inner, .. }) if *inner != TypeId::I8 && Self::is_raw_scalar_type(*inner) => {
-                Some(if plain_join { "rt_to_string" } else { "rt_opt_value_to_string" })
+        if self.is_option_enum(arg.ty) {
+            if from_accessor {
+                if self.is_f64_optional(arg) {
+                    return Ok(Some(self.emit_f64_optional_bare_to_string(arg_reg)?));
+                }
+                return Ok(Some(self.emit_tagged_optional_bare_to_string(arg_reg)?));
             }
-            Some(HirType::Enum { .. }) if from_accessor => Some("rt_to_string"),
-            _ => None,
+            if self.is_f64_optional(arg) {
+                let dest = self.with_func(|func, current_block| {
+                    let dest = func.new_vreg();
+                    func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                        dest: Some(dest),
+                        target: CallTarget::from_name("rt_opt_f64_value_to_string"),
+                        args: vec![arg_reg],
+                    });
+                    dest
+                })?;
+                return Ok(Some(dest));
+            }
+            return Ok(None);
         }
+        let scalar_inner = match self.type_registry.and_then(|tr| tr.get(arg.ty)) {
+            Some(HirType::Pointer { inner, .. }) if Self::is_raw_scalar_type(*inner) => Some(*inner),
+            _ => None,
+        };
+        if let Some(inner) = scalar_inner {
+            let dest = match inner {
+                TypeId::F32 => self.emit_f32_optional_bare_to_string(arg_reg)?,
+                TypeId::F64 => self.emit_f64_optional_bare_to_string(arg_reg)?,
+                _ => self.emit_tagged_optional_bare_to_string(arg_reg)?,
+            };
+            return Ok(Some(dest));
+        }
+        // Direct untyped `Some(1.5)` expression whose static type is `ANY`.
+        if self.is_f64_optional(arg) {
+            let dest = self.with_func(|func, current_block| {
+                let dest = func.new_vreg();
+                func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                    dest: Some(dest),
+                    target: CallTarget::from_name("rt_opt_f64_value_to_string"),
+                    args: vec![arg_reg],
+                });
+                dest
+            })?;
+            return Ok(Some(dest));
+        }
+        Ok(None)
+    }
+
+    /// Render a non-float optional scalar (`i8?`..`u64?`, `bool?`) bare:
+    /// unwraps `Option::Some(v)` -> `v` and `Option::None` -> `nil`, leaving
+    /// flat tagged values and `nil` unchanged before calling `rt_to_string`.
+    fn emit_tagged_optional_bare_to_string(&mut self, value: VReg) -> MirLowerResult<VReg> {
+        self.with_func(|func, current_block| {
+            let unwrapped = func.new_vreg();
+            let dest = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Call {
+                dest: Some(unwrapped),
+                target: CallTarget::from_name("rt_unwrap_or_self"),
+                args: vec![value],
+            });
+            block.instructions.push(MirInst::Call {
+                dest: Some(dest),
+                target: CallTarget::from_name("rt_to_string"),
+                args: vec![unwrapped],
+            });
+            dest
+        })
+    }
+
+    /// Render an `f64?` optional bare: unwraps `Option::Some(raw_f64_bits)` to
+    /// a temporary `BoxFloat`, maps `Option::None` to `nil`, leaves flat
+    /// `HeapFloat` and `nil` as-is, calls `rt_to_string`, and releases any
+    /// temporary float box immediately afterwards.
+    fn emit_f64_optional_bare_to_string(&mut self, value: VReg) -> MirLowerResult<VReg> {
+        let track = self.struct_releases && !self.variant_tests_shadowed && !self.option_payload_helpers_shadowed;
+        let (coerced, releases) = self.f64_option_some_as_tagged_float(value, track, false, false, false)?;
+        self.with_func(|func, current_block| {
+            let unwrapped = func.new_vreg();
+            let dest = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Call {
+                dest: Some(unwrapped),
+                target: CallTarget::from_name("rt_unwrap_or_self"),
+                args: vec![coerced],
+            });
+            block.instructions.push(MirInst::Call {
+                dest: Some(dest),
+                target: CallTarget::from_name("rt_to_string"),
+                args: vec![unwrapped],
+            });
+            for (release_fn, release_args) in releases {
+                block.instructions.push(MirInst::Call {
+                    dest: None,
+                    target: CallTarget::from_name(release_fn),
+                    args: release_args,
+                });
+            }
+            dest
+        })
+    }
+
+    /// Render an `f32?` optional bare with shortest `f32` digits when present
+    /// and `"nil"` when absent (`NIL` or `Option::None`).
+    fn emit_f32_optional_bare_to_string(&mut self, value: VReg) -> MirLowerResult<VReg> {
+        use crate::mir::effects::LocalKind;
+        use crate::mir::function::MirLocal;
+
+        let (slot_addr, none_id, some_id, merge_id) = self.with_func(|func, current_block| {
+            let is_none = func.new_vreg();
+            let local_index = func.params.len() + func.locals.len();
+            func.locals.push(MirLocal {
+                name: format!("$f32_opt_str_{}", local_index),
+                ty: TypeId::STRING,
+                kind: LocalKind::Local,
+                is_ghost: false,
+            });
+            let addr = func.new_vreg();
+            let none_id = func.new_block();
+            let some_id = func.new_block();
+            let merge_id = func.new_block();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Call {
+                dest: Some(is_none),
+                target: CallTarget::from_name("rt_is_none"),
+                args: vec![value],
+            });
+            block.instructions.push(MirInst::LocalAddr {
+                dest: addr,
+                local_index,
+            });
+            block.terminator = crate::mir::Terminator::Branch {
+                cond: is_none,
+                then_block: none_id,
+                else_block: some_id,
+            };
+            (addr, none_id, some_id, merge_id)
+        })?;
+
+        self.set_current_block(none_id)?;
+        self.with_func(|func, current_block| {
+            let nil_val = func.new_vreg();
+            let rendered = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::ConstInt {
+                dest: nil_val,
+                value: 3, // RuntimeValue::NIL
+            });
+            block.instructions.push(MirInst::Call {
+                dest: Some(rendered),
+                target: CallTarget::from_name("rt_to_string"),
+                args: vec![nil_val],
+            });
+            block.instructions.push(MirInst::Store {
+                addr: slot_addr,
+                value: rendered,
+                ty: TypeId::STRING,
+            });
+        })?;
+        self.finalize_block_jump(merge_id)?;
+
+        self.set_current_block(some_id)?;
+        self.with_func(|func, current_block| {
+            let bits = func.new_vreg();
+            let float = func.new_vreg();
+            let rendered = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Call {
+                dest: Some(bits),
+                target: CallTarget::from_name("rt_option_float_bits"),
+                args: vec![value],
+            });
+            block.instructions.push(MirInst::Cast {
+                dest: float,
+                source: bits,
+                from_ty: TypeId::F64,
+                to_ty: TypeId::F64,
+            });
+            block.instructions.push(MirInst::Call {
+                dest: Some(rendered),
+                target: CallTarget::from_name("rt_raw_f32_to_string"),
+                args: vec![float],
+            });
+            block.instructions.push(MirInst::Store {
+                addr: slot_addr,
+                value: rendered,
+                ty: TypeId::STRING,
+            });
+        })?;
+        self.finalize_block_jump(merge_id)?;
+
+        self.set_current_block(merge_id)?;
+        self.with_func(|func, current_block| {
+            let dest = func.new_vreg();
+            func.block_mut(current_block).unwrap().instructions.push(MirInst::Load {
+                dest,
+                addr: slot_addr,
+                ty: TypeId::STRING,
+            });
+            dest
+        })
     }
 
     pub(super) fn is_option_enum(&self, ty: TypeId) -> bool {
         matches!(self.type_registry.and_then(|tr| tr.get(ty)), Some(HirType::Enum { name, .. }) if name == "Option")
-    }
-
-    /// The word that `renderer` reads: `rt_to_string` cannot tell the raw bits
-    /// of an `f64?` from a tagged value.
-    fn optional_scalar_operand(&mut self, arg: &HirExpr, value: VReg, renderer: &str) -> MirLowerResult<VReg> {
-        if renderer == "rt_to_string" && self.is_f64_optional(arg) {
-            return Ok(self.f64_option_some_as_tagged_float(value, false, false, false, false)?.0);
-        }
-        if self.is_option_enum(arg.ty) {
-            return self.with_func(|func, current_block| {
-                let dest = func.new_vreg();
-                func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
-                    dest: Some(dest),
-                    target: CallTarget::from_name("rt_unwrap_or_self"),
-                    args: vec![value],
-                });
-                dest
-            });
-        }
-        Ok(value)
     }
 
     /// Materialize `if cond_reg: then_reg else: else_reg` from already-lowered
@@ -836,20 +1023,11 @@ impl<'a> MirLowerer<'a> {
                 });
             }
 
-            // Flat primitive optional (`i64?`/`f64?`/`bool?`, HirType::Pointer) or
-            // `Option<f64>`/`Option<f32>`: render as `Option::Some(v)` / `Option::None`.
-            if let Some(renderer) = self.optional_scalar_renderer(arg) {
-                let arg_reg = self.optional_scalar_operand(arg, arg_reg, renderer)?;
-                return self.with_func(|func, current_block| {
-                    let dest = func.new_vreg();
-                    let block = func.block_mut(current_block).unwrap();
-                    block.instructions.push(MirInst::Call {
-                        dest: Some(dest),
-                        target: CallTarget::from_name(renderer),
-                        args: vec![arg_reg],
-                    });
-                    dest
-                });
+            // Optional scalar (`i64?`/`f64?`/`f32?`/`bool?`/etc., HirType::Pointer)
+            // renders bare (payload or `nil`) under owner decision 2026-12-05;
+            // explicit `Option<f64>`/`Option<f32>` keeps `Option::Some(v)`/`Option::None`.
+            if let Some(rendered) = self.render_optional_scalar_to_string(arg, arg_reg)? {
+                return Ok(rendered);
             }
 
             // Check if argument is a native integer or float type that needs boxing
@@ -1010,23 +1188,10 @@ impl<'a> MirLowerer<'a> {
                     boxed_arg_regs.push(stringified);
                     continue;
                 }
-                // An optional scalar is a tagged value or nil in its slot. The
-                // renderer is the one a text uses, so `print a` and
-                // `print "{a}"` show the same. A renderer of raw words showed
-                // the tagged 3 as 24 and a tagged false as true
-                // (seed_jit_prints_optional_scalar_wrong_2026-12-23).
-                if let Some(renderer) = self.optional_scalar_renderer(arg) {
-                    let arg_reg = self.optional_scalar_operand(arg, arg_reg, renderer)?;
-                    let stringified = self.with_func(|func, current_block| {
-                        let stringified = func.new_vreg();
-                        let block = func.block_mut(current_block).unwrap();
-                        block.instructions.push(MirInst::Call {
-                            dest: Some(stringified),
-                            target: CallTarget::from_name(renderer),
-                            args: vec![arg_reg],
-                        });
-                        stringified
-                    })?;
+                // An optional scalar is rendered identically for `print a` and
+                // `print "{a}"` (bare payload or `nil`, owner decision 2026-12-05;
+                // seed_jit_prints_optional_scalar_wrong_2026-12-23).
+                if let Some(stringified) = self.render_optional_scalar_to_string(arg, arg_reg)? {
                     fresh_print_strings.push(stringified);
                     boxed_arg_regs.push(stringified);
                     continue;

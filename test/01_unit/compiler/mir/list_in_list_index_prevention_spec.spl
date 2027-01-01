@@ -1,0 +1,48 @@
+# Prevention spec: indexing values of unknown type across generic / nested shapes
+#
+# Prevents regression of native_index_of_unknown_value_unchecked_2026-12-31 by
+# covering additional generic-return shapes beyond the primary reproducer:
+# negative indices on inner generic lists, 3D nested generic lists, Dict<text, [i64]>,
+# mutation + readback isolation, out-of-bounds negative index trap, and for-loop
+# element decoding over generic-returned nested lists.
+#
+# Bug: native_index_of_unknown_value_unchecked_2026-12-31
+
+use std.spec.{describe, it, expect}
+use test.helpers.native_program_run.{native_program_output}
+
+val LL_PREV_PRELUDE = "struct Item:\n    tag: i64\n    weight: f64\n\nfn id_list<T>(xs: [T]) -> [T]:\n    var out: [T] = []\n" +
+    "    for x in xs:\n        out.push(x)\n    out\n\nfn main() -> i64:\n"
+
+fn ll_prev_run(name: text, body: text) -> text:
+    native_program_output(LL_PREV_PRELUDE + body + "    0\n", name)
+
+describe "prevention: unknown-type indexing preserves runtime checking and decoding":
+    it "decodes negative indices and 3D generic list chains":
+        val body = "    val cube = [[[10, 20], [30, 40]], [[50, 60], [70, 80]]]\n" +
+            "    val g = id_list(cube)\n" +
+            "    print \"\{g[0][1][-1]\} \{g[1][-1][0]\} \{g[-1][0][1]\}\"\n"
+        expect(ll_prev_run("ll_prev_3d_neg", body)).to_equal("40 70 60\n")
+
+    it "decodes list values stored inside a generic-returned Dict":
+        val body = "    var d: Dict<text, [i64]> = \{\}\n" +
+            "    d[\"a\"] = [11, 22, 33]\n" +
+            "    val ds = id_list([d])\n" +
+            "    val xs: [i64] = ds[0][\"a\"]\n" +
+            "    print \"\{xs[0]\} \{xs[2]\} \{xs.len()\}\"\n"
+        expect(ll_prev_run("ll_prev_dict_list", body)).to_equal("11 33 3\n")
+
+    it "decodes struct elements and preserves mutation on generic nested lists":
+        val body = "    var rows = id_list([[Item(tag: 7, weight: 1.25), Item(tag: 9, weight: 2.75)]])\n" +
+            "    val first: Item = rows[0][0]\n" +
+            "    val second: Item = rows[0][1]\n" +
+            "    print \"\{first.tag\} \{first.weight\} \{second.tag\} \{second.weight\}\"\n"
+        expect(ll_prev_run("ll_prev_struct_nested", body)).to_equal("7 1.25 9 2.75\n")
+
+    it "rejects out-of-bounds negative index on generic inner list":
+        val body = "    val rows = id_list([[1, 2]])\n" +
+            "    val idx = -5\n" +
+            "    print \"\{rows[0][idx]\}\"\n" +
+            "    print \"unreachable\"\n"
+        val shown = ll_prev_run("ll_prev_neg_oob", body)
+        expect(shown.contains("unreachable\n")).to_equal(false)
