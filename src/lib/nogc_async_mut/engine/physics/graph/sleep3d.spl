@@ -6,8 +6,8 @@
 # it, when something that it rests on is moved, gets a speed or another collider, when one
 # of its bodies gets a force, a speed or a new place, or when gravity or friction change.
 #
-# Bodies that touch nothing do not sleep, nor do groups with a joint, with an applied
-# force or on a static body that has a speed.
+# A group sleeps only when it rests on a static body that has no speed, and not with a
+# joint or an applied force.
 
 use std.nogc_async_mut.engine.physics.config.{PhysicsConfig3D}
 use std.nogc_async_mut.engine.physics.data.solver_body3d.{SolverBodyStore3D}
@@ -45,11 +45,11 @@ class SleepIslands3D:
     waking: [bool]
     any_waking: bool
     # Work space per body: what was disturbed, links to the first body of a group, and for
-    # that one the shortest rest in the group and whether it touches anything
+    # that one the shortest rest in the group and whether a static body supports it
     disturbed: [bool]
     parent: [i64]
     shortest: [f64]
-    touching: [bool]
+    supported: [bool]
 
 impl SleepIslands3D:
     static fn create() -> SleepIslands3D:
@@ -57,11 +57,12 @@ impl SleepIslands3D:
             count: 0, rest_time: float_array(), group: [], moved: [], any_moved: false, still: false,
             pair_a: [], pair_b: [], pair_count: 0, seen: float_array(),
             gravity_x: 0.0, gravity_y: 0.0, gravity_z: 0.0, friction: 0.0,
-            waking: [], any_waking: false, disturbed: [], parent: [], shortest: float_array(), touching: []
+            waking: [], any_waking: false, disturbed: [], parent: [], shortest: float_array(), supported: []
         )
 
-    # Before a step: wakes what the program has disturbed.
-    me begin(mut bodies: SolverBodyStore3D, joints: JointSet3D, config: PhysicsConfig3D):
+    # Before a step: wakes what the program has disturbed, and restarts the rest of awake
+    # bodies that touched it. `contacts` are those of the last step.
+    me begin(mut bodies: SolverBodyStore3D, contacts: ContactConstraint3DSoA, joints: JointSet3D, config: PhysicsConfig3D):
         while self.rest_time.len() < bodies.body_count:
             self.rest_time.push(0.0)
             self.group.push(-1)
@@ -70,15 +71,17 @@ impl SleepIslands3D:
             self.disturbed.push(false)
             self.parent.push(0)
             self.shortest.push(0.0)
-            self.touching.push(false)
+            self.supported.push(false)
             # Not a number differs from every place, so a new body counts as moved.
             for _k in 0..7: self.seen.push(0.0 / 0.0)
         self.any_moved = false
         self.still = false
-        if self.count == 0: return
+        if self.count == 0 and not config.sleep_enabled: return
         val pull = config.gravity
         if not config.sleep_enabled or pull.x != self.gravity_x or pull.y != self.gravity_y or pull.z != self.gravity_z or config.friction != self.friction:
-            for b in 0..bodies.body_count: self.mark(bodies, b)
+            for b in 0..bodies.body_count:
+                self.mark(bodies, b)
+                self.rest_time[b] = 0.0
             self.wake_marked(bodies)
             return
         if joints.active_count > 0:
@@ -94,18 +97,23 @@ impl SleepIslands3D:
             if bodies.is_dynamic(b): dynamic = dynamic + 1
             if bodies.asleep[b] or not bodies.is_dynamic(b):
                 if self.look(bodies, b):
-                    self.moved[b] = true
-                    self.any_moved = true
+                    self.moved[b] = self.count > 0
+                    self.any_moved = self.count > 0
                     self.disturbed[b] = true
                 elif bodies.speed_squared(b) != 0.0 or bodies.is_pushed(b): self.disturbed[b] = true
-                if self.disturbed[b]:
-                    any_disturbed = true
-                    self.mark(bodies, b)
+            elif not self.in_place(bodies, b): self.disturbed[b] = true
+            if self.disturbed[b]:
+                any_disturbed = true
+                self.mark(bodies, b)
         if any_disturbed:
             for p in 0..self.pair_count:
                 if self.disturbed[self.pair_a[p]] or self.disturbed[self.pair_b[p]]:
                     self.mark(bodies, self.pair_a[p])
                     self.mark(bodies, self.pair_b[p])
+            for i in 0..contacts.count:
+                if self.disturbed[contacts.body_a[i]] or self.disturbed[contacts.body_b[i]]:
+                    self.rest_time[contacts.body_a[i]] = 0.0
+                    self.rest_time[contacts.body_b[i]] = 0.0
         self.wake_marked(bodies)
         self.still = self.count == dynamic and not self.any_moved
 
@@ -195,6 +203,7 @@ impl SleepIslands3D:
         self.gravity_y = config.gravity.y
         self.gravity_z = config.gravity.z
         self.friction = config.friction
+        self.any_moved = false
         val required = config.sleep_time_required
         var longest = 0.0 - 1.0
         for b in 0..bodies.body_count:
@@ -204,15 +213,15 @@ impl SleepIslands3D:
                     self.rest_time[b] = 0.0
                     self.keep_place(bodies, b)
                 if self.rest_time[b] > longest: longest = self.rest_time[b]
-        if longest < required: return
         if joints.active_count > 0:
             for j in joints.joints:
                 if j.active:
                     self.rest_time[j.body_a] = 0.0
                     self.rest_time[j.body_b] = 0.0
+        if longest < required: return
         for b in 0..bodies.body_count:
             self.parent[b] = b
-            self.touching[b] = false
+            self.supported[b] = false
             self.shortest[b] = self.rest_time[b]
         for i in 0..contacts.count:
             val a = contacts.body_a[i]
@@ -221,12 +230,14 @@ impl SleepIslands3D:
                 val first_a = self.first_of(a)
                 val first_b = self.first_of(b)
                 if first_a != first_b: self.parent[first_b] = first_a
-            elif bodies.speed_squared(if bodies.is_dynamic(a): b else: a) != 0.0:
-                # The contact pulls at the dynamic one.
-                self.shortest[if bodies.is_dynamic(a): a else: b] = 0.0
         for i in 0..contacts.count:
             val a = contacts.body_a[i]
-            self.touching[self.first_of(if bodies.is_dynamic(a): a else: contacts.body_b[i])] = true
+            val b = contacts.body_b[i]
+            if not bodies.is_dynamic(a) or not bodies.is_dynamic(b):
+                val loose = if bodies.is_dynamic(a): a else: b
+                self.supported[self.first_of(loose)] = true
+                # A static body with a speed pulls at what touches it.
+                if bodies.speed_squared(if loose == a: b else: a) != 0.0: self.shortest[loose] = 0.0
         for b in 0..bodies.body_count:
             if bodies.is_dynamic(b):
                 val first = self.first_of(b)
@@ -235,7 +246,7 @@ impl SleepIslands3D:
         for b in 0..bodies.body_count:
             if bodies.is_dynamic(b) and not bodies.asleep[b]:
                 val first = self.first_of(b)
-                if self.touching[first] and self.shortest[first] >= required:
+                if self.supported[first] and self.shortest[first] >= required:
                     bodies.put_to_sleep(b)
                     self.group[b] = first
                     fell = fell + 1

@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 6 | 6 | 0 | 0 |
+| 8 | 8 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -267,12 +267,77 @@ expect(world.get_position(node(3)).y < 1.5).to_equal(true)
 
 </details>
 
+#### fall when their support goes just before they would sleep
+
+- Find the step with which the scene falls asleep
+- Take the floor away, shrink it or turn gravity around at most three steps earlier
+   - Expected: world.resize_box_collider(node(0), 20.0, 0.1, 20.0) is true
+   - Expected: math_abs(world.get_position(node(2)).y - 1.47) > 0.3 is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 20 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-PHYSICS3D-SLEEP-014
+step("Find the step with which the scene falls asleep")
+val trial = scene()
+var last = 0
+while asleep(trial) != ALL and last < 400:
+    run(trial, 1)
+    last = last + 1
+step("Take the floor away, shrink it or turn gravity around at most three steps earlier")
+for early in 1..4:
+    for how in 0..3:
+        val world = scene()
+        run(world, last - early)
+        if how == 0:
+            world.set_body_position(node(0), 0.0, -20.0, 0.0)
+        elif how == 1:
+            expect(world.resize_box_collider(node(0), 20.0, 0.1, 20.0)).to_equal(true)
+        else:
+            world.config.gravity.y = 9.81
+        run(world, 60)
+        expect(math_abs(world.get_position(node(2)).y - 1.47) > 0.3).to_equal(true)
+```
+
+</details>
+
+#### can be looked at between steps
+
+- Move the floor of a sleeping scene, add a body and detect contacts
+   - Expected: world.constraints.count > 0 is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 9 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-PHYSICS3D-SLEEP-015
+step("Move the floor of a sleeping scene, add a body and detect contacts")
+val world = scene()
+run(world, SETTLE)
+world.set_body_position(node(0), 0.0, -0.501, 0.0)
+run(world, 1)
+add_crate(world, 5, 9.0, 0.0)
+world.detect_contacts()
+expect(world.constraints.count > 0).to_equal(true)
+```
+
+</details>
+
 ## Scenario Summary
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 6 |
-| Active scenarios | 6 |
+| Total scenarios | 8 |
+| Active scenarios | 8 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
