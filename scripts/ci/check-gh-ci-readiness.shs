@@ -2,7 +2,12 @@
 # check-gh-ci-readiness.shs — Non-secret GitHub CI readiness doctor for
 # ormastes/simple and ormastes/simply.
 #
-# Checks ONLY presence (names / booleans). Secret values are NEVER fetched or printed.
+# Checks ONLY repo-level presence (names / booleans). Secret and variable values
+# are NEVER fetched or printed. Org/environment-level secrets are outside this
+# repo-scope check.
+# Note: CACHE_APPROVED_WORKFLOW_DIGEST and SIMPLY_DISPATCH_TOKEN are checked as
+# contract items; workflow wiring for them is tracked separately.
+#
 # Uses scripts/lib/host.shs exclusively (zero raw host-specific constructs).
 #
 # Usage:
@@ -14,7 +19,7 @@
 #   simply_workflows.txt   One workflow filename per line (simply repo main branch)
 #   secrets.txt            Secret NAMES only, one per line
 #   vars.txt               Variable NAMES only, one per line
-#   required_checks.txt    Required status check contexts, one per line
+#   required_checks.txt    Required status check contexts covering main, one per line
 #
 # Exit codes:
 #   0  ready (all workflows, secrets, vars, and required checks present)
@@ -24,7 +29,6 @@ set -u
 export LC_ALL=C
 
 CGR_SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
-CGR_REPO_ROOT=$(CDPATH= cd -- "$CGR_SCRIPT_DIR/../.." && pwd -P)
 [ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$CGR_SCRIPT_DIR/../lib/host.shs"
 
 REQUIRED_WORKFLOWS="simple-ci-controller.yml windows-build.yml rr-remote-build.yml platform-wide-rc.yml cache-main-writer.yml cache-branch-ci.yml"
@@ -46,17 +50,48 @@ EOF
 
 cgr_die() { printf 'check-gh-ci-readiness: %s\n' "$*" >&2; exit 2; }
 
+cgr_validate_repo() { # <owner/repo> <flag>
+    _vr_val=$1
+    _vr_flag=$2
+    case "$_vr_val" in
+        *..*) cgr_die "invalid ${_vr_flag} (contains '..'): $_vr_val" ;;
+    esac
+    if ! printf '%s' "$_vr_val" | awk '/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/ { ok = 1 } END { exit(ok ? 0 : 1) }'; then
+        cgr_die "invalid ${_vr_flag} (expected OWNER/REPO): $_vr_val"
+    fi
+}
+
 cgr_sdn_escape() {
-    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\r\n' '  '
+    printf '%s' "$1" | awk '
+        BEGIN { ORS="" }
+        {
+            if (NR > 1) printf " "
+            s = $0
+            n = length(s)
+            for (i = 1; i <= n; i++) {
+                c = substr(s, i, 1)
+                if (c == "\\") printf "\\\\"
+                else if (c == "\"") printf "\\\""
+                else if (c == "\r") printf " "
+                else printf "%s", c
+            }
+        }'
 }
 
 cgr_atomic_write() {
     _aw_dest=$1
     _aw_text=$2
-    mkdir -p "$(dirname -- "$_aw_dest")" || return 1
-    _aw_tmp="${_aw_dest}.tmp.$$"
-    printf '%s' "$_aw_text" > "$_aw_tmp" || { rm -f "$_aw_tmp"; return 1; }
-    mv -f "$_aw_tmp" "$_aw_dest"
+    _aw_dir=$(dirname -- "$_aw_dest")
+    mkdir -p "$_aw_dir" || return 1
+    _aw_tmp=$(mktemp "${_aw_dir}/.cgr.tmp.XXXXXX") || return 1
+    if ! printf '%s' "$_aw_text" > "$_aw_tmp"; then
+        rm -f "$_aw_tmp"
+        return 1
+    fi
+    if ! mv -f "$_aw_tmp" "$_aw_dest"; then
+        rm -f "$_aw_tmp"
+        return 1
+    fi
 }
 
 cgr_list_contains() { # <file> <exact-line>
@@ -67,6 +102,7 @@ cgr_list_contains() { # <file> <exact-line>
 }
 
 cgr_gh_api() {
+    # Unset stale env tokens so stored gh CLI keyring auth is used consistently on local hosts.
     env -u GH_TOKEN -u GITHUB_TOKEN gh api "$@"
 }
 
@@ -86,8 +122,16 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+cgr_validate_repo "$cgr_repo" "--repo"
+cgr_validate_repo "$cgr_simply_repo" "--simply-repo"
+
 _tmp=$(mktemp -d "${TMPDIR:-/tmp}/cgr.XXXXXX") || cgr_die "mktemp failed"
-trap 'rm -rf "$_tmp"' EXIT INT TERM
+cgr_cleanup() {
+    rm -rf "$_tmp"
+}
+trap 'cgr_cleanup' EXIT
+trap 'cgr_cleanup; exit 130' INT
+trap 'cgr_cleanup; exit 143' TERM
 
 _wf_file="$_tmp/workflows.txt"
 _swf_file="$_tmp/simply_workflows.txt"
@@ -113,13 +157,13 @@ if [ -n "$cgr_fixture" ]; then
     [ -f "$cgr_fixture/required_checks.txt" ] && tr -d '\r' < "$cgr_fixture/required_checks.txt" > "$_chk_file"
 else
     command -v gh >/dev/null 2>&1 || cgr_die "gh CLI not found"
-    if ! cgr_gh_api "repos/${cgr_repo}/contents/.github/workflows?ref=main" --jq '.[].name' > "$_wf_file" 2>"$_tmp/err.wf"; then
+    if ! cgr_gh_api "repos/${cgr_repo}/contents/.github/workflows?ref=main" --jq '.[] | select(.type == "file") | .name' > "$_wf_file" 2>"$_tmp/err.wf"; then
         cgr_die "failed to query ${cgr_repo} main workflows: $(cat "$_tmp/err.wf")"
     fi
-    if ! cgr_gh_api "repos/${cgr_simply_repo}/contents/.github/workflows?ref=main" --jq '.[].name' > "$_swf_file" 2>"$_tmp/err.swf"; then
+    if ! cgr_gh_api "repos/${cgr_simply_repo}/contents/.github/workflows?ref=main" --jq '.[] | select(.type == "file") | .name' > "$_swf_file" 2>"$_tmp/err.swf"; then
         cgr_die "failed to query ${cgr_simply_repo} main workflows: $(cat "$_tmp/err.swf")"
     fi
-    # Query secret NAMES only (values are never exposed by GitHub API anyway).
+    # Query secret NAMES only (values are never exposed by GitHub API).
     if ! cgr_gh_api --paginate "repos/${cgr_repo}/actions/secrets?per_page=100" --jq '.secrets[].name' > "$_sec_file" 2>"$_tmp/err.sec"; then
         cgr_die "failed to query ${cgr_repo} secret names: $(cat "$_tmp/err.sec")"
     fi
@@ -127,73 +171,61 @@ else
     if ! cgr_gh_api --paginate "repos/${cgr_repo}/actions/variables?per_page=100" --jq '.variables[].name' > "$_var_file" 2>"$_tmp/err.var"; then
         cgr_die "failed to query ${cgr_repo} variable names: $(cat "$_tmp/err.var")"
     fi
-    # Query active ruleset required_status_checks contexts across repo rulesets.
-    if ! cgr_gh_api "repos/${cgr_repo}/rulesets" --jq '.[] | select(.enforcement == "active" and .target == "branch") | .id' > "$_tmp/rs_ids.txt" 2>"$_tmp/err.rs"; then
+    # Query all active branch rulesets (paginated), keeping only those targeting main.
+    if ! cgr_gh_api --paginate "repos/${cgr_repo}/rulesets?per_page=100" --jq '.[] | select(.enforcement == "active" and .target == "branch") | .id' > "$_tmp/rs_ids.txt" 2>"$_tmp/err.rs"; then
         cgr_die "failed to query ${cgr_repo} rulesets: $(cat "$_tmp/err.rs")"
     fi
     while IFS= read -r _rs_id; do
         _rs_id=$(printf '%s' "$_rs_id" | tr -d '\r')
         [ -n "$_rs_id" ] || continue
-        cgr_gh_api "repos/${cgr_repo}/rulesets/${_rs_id}" \
-            --jq '.rules[]? | select(.type == "required_status_checks") | .parameters.required_status_checks[]?.context' \
-            >> "$_chk_file" 2>/dev/null || :
+        if ! cgr_gh_api "repos/${cgr_repo}/rulesets/${_rs_id}" \
+            --jq 'select(((.conditions.ref_name.include // []) | any(. == "refs/heads/main" or . == "~DEFAULT_BRANCH" or . == "~ALL")) and (((.conditions.ref_name.exclude // []) | any(. == "refs/heads/main" or . == "~DEFAULT_BRANCH")) | not)) | .rules[]? | select(.type == "required_status_checks") | .parameters.required_status_checks[]?.context' \
+            >> "$_chk_file" 2>"$_tmp/err.rsd"; then
+            cgr_die "failed to query ${cgr_repo} ruleset ${_rs_id}: $(cat "$_tmp/err.rsd")"
+        fi
     done < "$_tmp/rs_ids.txt"
 fi
 
-_report="$_tmp/report.sdn"
+_body="$_tmp/body.sdn"
+: > "$_body"
 _missing_count=0
 _utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-_host_os=$(host_os 2>/dev/null || printf 'unknown')
-_host_arch=$(host_arch 2>/dev/null || printf 'unknown')
+_host_os=$(host_os 2>/dev/null) || _host_os=unknown
+_host_arch=$(host_arch 2>/dev/null) || _host_arch=unknown
 
 record_item() { # <section-prefix> <name> <present-bool> <missing-label>
-    printf '    %s: %s\n' "$2" "$3" >> "$_report"
+    printf '    %s: %s\n' "$2" "$3" >> "$_body"
     if [ "$3" = "false" ]; then
         _missing_count=$((_missing_count + 1))
         printf '%s:%s\n' "$1" "$4" >> "$_miss_file"
     fi
 }
 
-{
-    printf 'schema: "simple-ci-gh-readiness-v1"\n'
-    printf 'mode: "%s"\n' "$_mode"
-    printf 'repo: "%s"\n' "$(cgr_sdn_escape "$cgr_repo")"
-    printf 'simply_repo: "%s"\n' "$(cgr_sdn_escape "$cgr_simply_repo")"
-    printf 'host_os: "%s"\n' "$(cgr_sdn_escape "$_host_os")"
-    printf 'host_arch: "%s"\n' "$(cgr_sdn_escape "$_host_arch")"
-    printf 'recorded_utc: "%s"\n' "$_utc"
-} > "$_report"
-
-# Placeholder for status/missing_count rewritten at the top once computed.
-_body="$_tmp/body.sdn"
-: > "$_body"
-_report="$_body"
-
-printf 'workflows_main:\n' >> "$_report"
+printf 'workflows_main:\n' >> "$_body"
 for _wf in $REQUIRED_WORKFLOWS; do
     if cgr_list_contains "$_wf_file" "$_wf"; then _p=true; else _p=false; fi
     record_item "workflow" "$_wf" "$_p" "${cgr_repo}@main:.github/workflows/${_wf}"
 done
 
-printf 'simply_workflows_main:\n' >> "$_report"
+printf 'simply_workflows_main:\n' >> "$_body"
 for _swf in $REQUIRED_SIMPLY_WORKFLOWS; do
     if cgr_list_contains "$_swf_file" "$_swf"; then _p=true; else _p=false; fi
     record_item "simply_workflow" "$_swf" "$_p" "${cgr_simply_repo}@main:.github/workflows/${_swf}"
 done
 
-printf 'secrets_present:\n' >> "$_report"
+printf 'secrets_present:\n' >> "$_body"
 for _sec in $REQUIRED_SECRETS; do
     if cgr_list_contains "$_sec_file" "$_sec"; then _p=true; else _p=false; fi
     record_item "secret" "$_sec" "$_p" "${cgr_repo}:secret/${_sec}"
 done
 
-printf 'vars_present:\n' >> "$_report"
+printf 'vars_present:\n' >> "$_body"
 for _var in $REQUIRED_VARS; do
     if cgr_list_contains "$_var_file" "$_var"; then _p=true; else _p=false; fi
     record_item "var" "$_var" "$_p" "${cgr_repo}:var/${_var}"
 done
 
-printf 'required_checks:\n' >> "$_report"
+printf 'required_checks:\n' >> "$_body"
 _chk_idiom="Code Idiom & Structural Ratchet Gates"
 _chk_spipe="SPipe Self Review Admission"
 if cgr_list_contains "$_chk_file" "$_chk_idiom"; then _p=true; else _p=false; fi
@@ -220,10 +252,10 @@ fi
     printf 'host_arch: "%s"\n' "$(cgr_sdn_escape "$_host_arch")"
     printf 'recorded_utc: "%s"\n' "$_utc"
     cat "$_body"
-    printf 'missing_items:\n'
     if [ "$_missing_count" -eq 0 ]; then
-        printf '    none\n'
+        printf 'missing_items: []\n'
     else
+        printf 'missing_items:\n'
         while IFS= read -r _mi; do
             [ -n "$_mi" ] || continue
             printf '    - "%s"\n' "$(cgr_sdn_escape "$_mi")"

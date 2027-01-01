@@ -38,25 +38,63 @@ sww_die() { printf 'setup-windows-msvc-worker: %s\n' "$*" >&2; exit 2; }
 sww_fail() { printf 'setup-windows-msvc-worker: %s\n' "$*" >&2; exit 1; }
 
 sww_sdn_escape() {
-    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\r\n' '  '
+    printf '%s' "$1" | awk '
+        BEGIN { ORS="" }
+        {
+            if (NR > 1) printf " "
+            s = $0
+            n = length(s)
+            for (i = 1; i <= n; i++) {
+                c = substr(s, i, 1)
+                if (c == "\\") printf "\\\\"
+                else if (c == "\"") printf "\\\""
+                else if (c == "\r") printf " "
+                else printf "%s", c
+            }
+        }'
 }
 
 sww_atomic_write() {
     _aw_dest=$1
     _aw_text=$2
-    mkdir -p "$(dirname -- "$_aw_dest")" || return 1
-    _aw_tmp="${_aw_dest}.tmp.$$"
-    printf '%s' "$_aw_text" > "$_aw_tmp" || { rm -f "$_aw_tmp"; return 1; }
-    mv -f "$_aw_tmp" "$_aw_dest"
+    _aw_dir=$(dirname -- "$_aw_dest")
+    mkdir -p "$_aw_dir" || return 1
+    _aw_tmp=$(mktemp "${_aw_dir}/.sww.tmp.XXXXXX") || return 1
+    if ! printf '%s' "$_aw_text" > "$_aw_tmp"; then
+        rm -f "$_aw_tmp"
+        return 1
+    fi
+    if ! mv -f "$_aw_tmp" "$_aw_dest"; then
+        rm -f "$_aw_tmp"
+        return 1
+    fi
 }
 
-sww_sdn_field() { # <file> <key>
+sww_sdn_field() { # <file> <key> -> unescaped scalar string value
     [ -f "$1" ] || return 0
     awk -v k="$2" '
         { sub(/\r$/, "") }
         index($0, k ": ") == 1 {
             v = substr($0, length(k) + 3)
-            gsub(/^"|"$/, "", v)
+            n = length(v)
+            if (n >= 2 && substr(v, 1, 1) == "\"" && substr(v, n, 1) == "\"") {
+                v = substr(v, 2, n - 2)
+                out = ""
+                m = length(v)
+                for (i = 1; i <= m; i++) {
+                    c = substr(v, i, 1)
+                    if (c == "\\" && i < m) {
+                        nx = substr(v, i + 1, 1)
+                        if (nx == "\\" || nx == "\"") {
+                            out = out nx
+                            i++
+                            continue
+                        }
+                    }
+                    out = out c
+                }
+                v = out
+            }
             print v
             exit
         }
@@ -117,6 +155,8 @@ fi
 
 sww_root_posix=$(host_path_posix "$sww_root" 2>/dev/null || printf '%s' "$sww_root")
 sww_root_posix=${sww_root_posix%/}
+[ -n "$sww_root_posix" ] || sww_die "invalid --root path (must not be filesystem root)"
+
 for _d in workspace cache receipts tmp; do
     mkdir -p "${sww_root_posix}/${_d}" || sww_fail "failed to create ${sww_root_posix}/${_d}"
 done
@@ -154,8 +194,10 @@ _js_status=$(sww_sdn_field "$_smoke_receipt" status)
 [ "$_js_status" = "pass" ] || sww_fail "job smoke receipt status is '$_js_status' (expected pass)"
 grep -Fq "job-object-smoke-ok" "${_smoke_dir}/task.log" || sww_fail "job smoke log missing sentinel output"
 
-_ncpu=$(host_ncpu 2>/dev/null || printf '1')
-_mem=$(host_mem_total 2>/dev/null || printf '0')
+_ncpu=$(host_ncpu 2>/dev/null) || _ncpu=1
+case "$_ncpu" in ''|*[!0-9]*|0) _ncpu=1 ;; esac
+_mem=$(host_mem_total 2>/dev/null) || _mem=0
+case "$_mem" in ''|*[!0-9]*) _mem=0 ;; esac
 _pe_machine=$(sww_sdn_field "$_pf_receipt" pe_machine)
 _vc_dir=$(sww_sdn_field "$_pf_receipt" vc_tools_dir)
 _sdk_ver=$(sww_sdn_field "$_pf_receipt" windows_sdk_version)
