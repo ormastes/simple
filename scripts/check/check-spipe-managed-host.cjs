@@ -16,7 +16,7 @@ const VERIFIER = 'scripts/check/git-input-verifier.cjs';
 const COMPILER = 'tools/simple';
 const LEDGER_GATE = 'scripts/check/check-spipe-artifact-ledger.shs';
 const SUBMODULE_ROOT = 'src/spipe-module/';
-const SUBMODULE_COMMIT = 'e3f82e2c748fd87f07c7acdee194d5e66d500697';
+const SUBMODULE_COMMIT = 'c9c0b1438fdfe99aa65f9edc3107bb3960a772eb';
 const DISPATCH_ENTRY = SUBMODULE_ROOT + 'src/spipe_cli/main.spl';
 const DISPATCH_GATE = SUBMODULE_ROOT + 'test/integration/native_artifact_dispatch_test.js';
 // Ordered top-level test names in DISPATCH_GATE at SUBMODULE_COMMIT.
