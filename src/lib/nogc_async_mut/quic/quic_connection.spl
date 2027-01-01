@@ -174,6 +174,9 @@ class _QuicLiveSess:
     bytes_out: i64
     max_data_out: i64
     waiting: i64
+    # Frames told since the last count, and the streams whose data is not sent again.
+    told: i64
+    given_up: Dict<i64, bool>
     sending: [i64]
     peer_limits: QuicPeerLimits
     # For each kind of stream, the two low bits of its id: how many can be opened,
@@ -218,6 +221,9 @@ val QUIC_LEAST_WINDOW: i64 = 2400
 # What one connection keeps for repeats.
 val QUIC_MOST_WINDOW: i64 = 1048576
 val QUIC_MAX_SENT: i64 = 1024
+# Frames without data, as RESET_STREAM and MAX_STREAM_DATA, that may wait for an ACK
+# of the peer: half as many, counted each time that as many have been told.
+val QUIC_MAX_TOLD: i64 = 1000
 # How far ahead of the application the peer may send, on the connection and on a
 # stream, and how many streams it may have open.
 val QUIC_CONNECTION_WINDOW: i64 = 1048576
@@ -310,7 +316,7 @@ fn _qfac_session(cfg: QuicTls13Config, remote_cid: [u8], crypto: QuicCryptoState
         handshake: _qfac_space(QuicEncryptionLevel.Handshake),
         app: _qfac_space(QuicEncryptionLevel.Application),
         peer_validated: false, bytes_received: 0, bytes_sent: 0,
-        stream_bytes: 0, bytes_taken: 0, max_data: QUIC_CONNECTION_WINDOW, bytes_out: 0, max_data_out: 0, waiting: 0, sending: [],
+        stream_bytes: 0, bytes_taken: 0, max_data: QUIC_CONNECTION_WINDOW, bytes_out: 0, max_data_out: 0, waiting: 0, told: 0, given_up: {}, sending: [],
         peer_limits: QuicPeerLimits(max_data: 0, stream_data_of_peer: 0, stream_data_of_own: 0, stream_data_uni: 0, streams_bidi: 0, streams_uni: 0),
         max_streams: if cfg.is_server: [QUIC_MAX_STREAMS, 0, QUIC_MAX_STREAMS, 0] else: [0, QUIC_MAX_STREAMS, 0, QUIC_MAX_STREAMS],
         opened: [0, 0, 0, 0], ended: [0, 0, 0, 0], has_asked: false,
@@ -449,11 +455,13 @@ fn _qfac_payload(mut s: _QuicLiveSess, space: _QuicSpace) -> ([u8], i64):
         val seen = _qfac_seen(s, space.level)
         payload = quic_ack_frame(seen.0, seen.1)
     var taken: i64 = 0
+    var frames: [[u8]] = []
     val may_send = (s.probes > 0 or s.in_flight + QUIC_MIN_DATAGRAM <= s.window) and space.sent.len() < QUIC_MAX_SENT
     while may_send and taken < space.unsent.len() and payload.len() + space.unsent[taken].len() <= QUIC_MAX_PAYLOAD:
-        _qfac_append(payload, space.unsent[taken])
+        if not _qfac_is_given_up(s, space.unsent[taken]):
+            _qfac_append(payload, space.unsent[taken])
+            frames.push(space.unsent[taken])
         taken = taken + 1
-    var frames = space.unsent.slice(0, taken)
     if may_send and taken == space.unsent.len() and _qfac_is_app(space.level) and (s.peer_validated or not s.is_server):
         var piece = _qfac_stream_piece(s, QUIC_MAX_PAYLOAD - payload.len())
         while piece.len() > 0:
@@ -461,6 +469,7 @@ fn _qfac_payload(mut s: _QuicLiveSess, space: _QuicSpace) -> ([u8], i64):
             frames.push(piece)
             piece = _qfac_stream_piece(s, QUIC_MAX_PAYLOAD - payload.len())
     if payload.len() == 0:
+        space.unsent = space.unsent.slice(taken, space.unsent.len())
         return ([], 0)
     # Initial packets fill the datagram (§14.1), those of a server only when they
     # ask for an ACK.
@@ -660,7 +669,7 @@ fn _qfac_tick(mut s: _QuicLiveSess, now_ms: i64):
             # The oldest packets again, or a PING; not while the last repeat waits.
             if space.unsent.len() == 0:
                 for one in space.sent.slice(0, if space.sent.len() < 2: space.sent.len() else: 2):
-                    space.unsent = space.unsent + one.frames
+                    space.unsent = space.unsent + one.frames.filter(\frame: not _qfac_is_given_up(s, frame))
                 if space.unsent.len() == 0:
                     space.unsent = [[0x01u8]]
 
@@ -764,11 +773,39 @@ fn _qfac_may_use(mut s: _QuicLiveSess, id: i64, peer_sends: bool) -> bool:
     s.streams.contains(id)
 
 fn _qfac_tell(mut s: _QuicLiveSess, kind: i64, numbers: [i64]):
-    """Queue a frame that has only numbers."""
+    """Queue a frame that has only numbers. A peer that causes more and more of them
+    and acknowledges none ends the connection."""
+    if s.closed:
+        return
+    s.told = s.told + 1
+    if s.told > QUIC_MAX_TOLD:
+        _qfac_count_told(s)
+        if s.told > QUIC_MAX_TOLD / 2:
+            _qfac_fail(s, QUIC_INTERNAL_ERROR)
+            return
     var frame: [u8] = [kind as u8]
     for number in numbers:
         _qfac_append(frame, quic_varint_encode(number))
     s.app.unsent.push(frame)
+
+fn _qfac_count_told(mut s: _QuicLiveSess):
+    """Count the frames without data that wait, and forget the streams given up of
+    which no data waits."""
+    var waiting = [s.app.unsent]
+    for one in s.app.sent: waiting.push(one.frames)
+    var given_up: Dict<i64, bool> = {}
+    s.told = 0
+    for frames in waiting:
+        for frame in frames:
+            if frame[0] < 0x08u8 or frame[0] > 0x0fu8:
+                s.told = s.told + 1
+            elif _qfac_is_given_up(s, frame):
+                given_up[quic_wire_frame(frame, 0).id] = true
+    s.given_up = given_up
+
+fn _qfac_is_given_up(s: _QuicLiveSess, frame: [u8]) -> bool:
+    """Whether the frame has data of a stream that this side has given up."""
+    s.given_up.len() > 0 and frame[0] >= 0x08u8 and frame[0] <= 0x0fu8 and s.given_up.contains(quic_wire_frame(frame, 0).id)
 
 fn _qfac_finish(mut s: _QuicLiveSess, id: i64):
     """Forget the stream when both sides have ended it and the application knows.
@@ -870,15 +907,6 @@ fn _qfac_reset_in(mut s: _QuicLiveSess, f: QuicWireFrame):
     st.apply_event(StreamEvent.RemoteFinished)
     _qfac_event(s, f.id, [], false, true)
 
-fn _qfac_without(frames: [[u8]], id: i64) -> [[u8]]:
-    """These frames but the data of this stream."""
-    var rest: [[u8]] = []
-    for frame in frames:
-        val one = quic_wire_frame(frame, 0)
-        if one.kind < 0x08 or one.kind > 0x0f or one.id != id:
-            rest.push(frame)
-    rest
-
 fn _qfac_stop_in(mut s: _QuicLiveSess, f: QuicWireFrame):
     """STOP_SENDING: the peer does not read what this side sends (§3.5)."""
     if _qfac_may_use(s, f.id, false):
@@ -895,9 +923,8 @@ fn _qfac_reset_out(mut s: _QuicLiveSess, st: QuicStream, code: i64):
     st.send_fin = false
     s.sending = s.sending.filter(\id: id != st.stream_id)
     # What was sent and got lost is not sent again.
-    s.app.unsent = _qfac_without(s.app.unsent, st.stream_id)
-    for one in s.app.sent:
-        one.frames = _qfac_without(one.frames, st.stream_id)
+    if st.send_offset > 0:
+        s.given_up[st.stream_id] = true
     _qfac_tell(s, 0x04, [st.stream_id, code, st.send_offset])
     if not st.local_finished():
         st.apply_event(StreamEvent.LocalFinished)
