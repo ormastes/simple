@@ -1,0 +1,122 @@
+# @cover src/compiler/50.mir/_MirLoweringStmts/value_copy_resources_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+# @req REQ-SSPEC-LOCAL-001
+"""
+# Cross-module nested value-struct entry copy and exit free prevention suite
+
+Prevention spec for the cross-module unimported nested value-struct UAF:
+covers deeper (3-level) unimported nesting, Dict + [Struct] fields inside
+unimported nested structs, Optional<Struct> alongside nested structs,
+early returns in unimported consumers, and high-iteration native loops under
+glibc M_PERTURB=165.
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.{describe, it, expect, step}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val MOD_LEAF = """
+pub struct Leaf:
+    v: i64
+    label: text
+
+pub struct OptExt:
+    id: i64
+    tag: text
+"""
+
+val MOD_MID = """
+use cm_prev_leaf.{Leaf}
+
+pub struct Mid:
+    items: [Leaf]
+    by_k: Dict<text, Leaf>
+    count: i64
+
+impl Mid:
+    static fn make() -> Mid:
+        Mid(
+            items: [Leaf(v: 3, label: "a"), Leaf(v: 7, label: "b")],
+            by_k: {"k": Leaf(v: 11, label: "c")},
+            count: 2
+        )
+"""
+
+val MOD_TOP = """
+use cm_prev_leaf.{OptExt}
+use cm_prev_mid.{Mid}
+
+pub struct Top:
+    mid: Mid
+    ext: Option<OptExt>
+    flag: bool
+
+impl Top:
+    static fn make(has_ext: bool) -> Top:
+        val e: Option<OptExt> = if has_ext: Some(OptExt(id: 9, tag: "ext")) else: None
+        Top(mid: Mid.make(), ext: e, flag: false)
+
+    fn total() -> i64:
+        var s = self.mid.count
+        for it in self.mid.items:
+            s = s + it.v
+        s = s + self.mid.by_k["k"].v
+        if self.ext.is_some():
+            s = s + self.ext.unwrap().id
+        s
+"""
+
+# Consumer module imports ONLY Top (neither Mid, Leaf, nor OptExt).
+val MOD_USE = """
+use cm_prev_top.{Top}
+
+pub fn check_early(t: Top, bail: bool) -> Result<i64, text>:
+    if bail:
+        return Err("bail")
+    if t.flag:
+        return Err("flag")
+    Ok(1)
+
+pub fn exercise_unimported(t: Top, n: i64) -> i64:
+    var acc: i64 = 0
+    for i in 0..n:
+        val r1 = check_early(t, i % 3 == 0)
+        val r2 = check_early(t, false)
+        var junk: [u8] = [0x63u8, 0x66u8, 0x61u8, 0x62u8]
+        val s = "churn_" + i.to_text() + "_" + junk.len().to_text()
+        if r1.is_ok() and r2.is_ok():
+            acc = acc + t.total() + s.len() - s.len()
+        elif r2.is_ok():
+            acc = acc + t.total()
+    acc
+"""
+
+val MOD_PREV_MAIN = """
+use cm_prev_top.{Top}
+use cm_prev_use.{exercise_unimported}
+
+fn main() -> i64:
+    val t_none = Top.make(false)
+    val r_none = exercise_unimported(t_none, 30)
+    val after_none = t_none.total()
+    print "none {r_none} {after_none}"
+
+    val t_some = Top.make(true)
+    val r_some = exercise_unimported(t_some, 30)
+    val after_some = t_some.total()
+    print "some {r_some} {after_some}"
+    0
+"""
+
+describe "Cross-module nested struct param copy prevention":
+    it "preserves caller nested arrays, dicts, and optionals across unimported consumers and early returns":
+        step("Compile 5-module 3-level nested struct program natively and run 30 iterations each")
+        val out = native_modules_output(
+            ["cm_prev_leaf", "cm_prev_mid", "cm_prev_top", "cm_prev_use", "cm_prev_main"],
+            [MOD_LEAF, MOD_MID, MOD_TOP, MOD_USE, MOD_PREV_MAIN],
+            "cm_nested_struct_uaf_prev"
+        )
+        # t_none.total() = 2 + (3 + 7) + 11 = 23 -> 30 * 23 = 690
+        # t_some.total() = 23 + 9 = 32 -> 30 * 32 = 960
+        expect(out).to_equal("none 690 23\nsome 960 32\n")

@@ -4,7 +4,8 @@ use compiler.hir.hir_lowering.phase_memo_ownership.{HirPhaseMemoRoot, hir_phase_
 use compiler.common.source_root_resolution.{SOURCE_ROOT_STD_FAMILY_ORDER_V1}
 use compiler.common.library_mode_policy_v1.{library_mode_generic_import_v1, library_mode_import_key_v1}
 
-use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface, ModuleSurfacesByName, ModuleSurfaceConst, module_surface_allocate_generation, module_surface_export_origin_index_position, module_surface_declaration_authority_lookup_typed_v1, module_surface_authority_category_v1, module_surface_name_position, module_surface_parser_types_equal}
+use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface, ModuleSurfacesByName, ModuleSurfaceConst, ModuleSurfaceCallable, ModuleSurfaceParam, ModuleSurfaceImpl, ModuleSurfaceTrait, module_surface_allocate_generation, module_surface_export_origin_index_position, module_surface_declaration_authority_lookup_typed_v1, module_surface_authority_category_v1, module_surface_name_position, module_surface_parser_types_equal}
+use compiler.common.diagnostics.span.{Span}
 use compiler.frontend.parser_types_expr.{Type, TypeKind, parser_type_named_dependencies, parser_type_signature_text_v1}
 use compiler.hir.hir_lowering.module_surface_source_identity.{module_surface_logical_name_from_path, module_surface_fold_std_alias, module_surface_package_name_from_name, module_surface_scv_snapshot_split_v1}
 use compiler.hir.hir_lowering.module_surface_semantic_projection.{module_surface_semantic_hex_limb, module_surface_semantic_state, module_surface_semantic_mix, module_surface_semantic_finish}
@@ -1408,6 +1409,7 @@ pub(package) fn module_surfaces_freeze(
         surface_index = surface_index + 1
 
     _msri_propagate_inferred_const_types(registry)
+    _msri_resolve_imported_default_param_types(registry)
     # A `use` inside a function has no import row; the paths are resolved here.
     var local_uses: Dict<text, i64> = {}
     for asking in 0..registry.surfaces.len():
@@ -1677,5 +1679,291 @@ fn _msri_propagate_inferred_const_types(registry: ModuleSurfacesByName) -> ():
             if surf_dirty:
                 registry.surfaces[s_idx] = surf
         pass_idx = pass_idx + 1
+
+fn _msri_simple_type_name(t: Type) -> text:
+    match t.kind:
+        case TypeKind.Named(name, args):
+            if args.len() == 0: name else: ""
+        case _: ""
+
+fn _msri_type_is_settled(t: Type) -> bool:
+    match t.kind:
+        case TypeKind.Named(name, args):
+            if name == "Any" or name == "any": return false
+            for a in args:
+                if not _msri_type_is_settled(a): return false
+            true
+        case TypeKind.Tuple(elems) | TypeKind.Union(elems):
+            if elems.len() == 0: return false
+            for e in elems:
+                if not _msri_type_is_settled(e): return false
+            true
+        case TypeKind.Array(elem, size):
+            if size.is_some(): return false
+            _msri_type_is_settled(elem)
+        case TypeKind.Optional(inner) | TypeKind.Reference(inner, _) | TypeKind.Atomic(inner) | TypeKind.Isolated(inner) | TypeKind.Pointer(inner, _) | TypeKind.Weak(inner) | TypeKind.Unique(inner) | TypeKind.Shared(inner):
+            _msri_type_is_settled(inner)
+        case TypeKind.Function(ps, ret):
+            for p in ps:
+                if not _msri_type_is_settled(p): return false
+            _msri_type_is_settled(ret)
+        case _: false
+
+fn _msri_const_resolved_type(c: ModuleSurfaceConst, span: Span) -> Type?:
+    if c.has_type_:
+        return Some(c.type_)
+    if c.has_inferred_type_:
+        return Some(c.inferred_type_)
+    if c.has_scalar_literal_v1:
+        val name = match c.scalar_literal_kind_v1:
+            case "int": if c.scalar_literal_suffix_v1 == "": "i64" else: c.scalar_literal_suffix_v1
+            case "float" | "float_lexeme": if c.scalar_literal_suffix_v1 == "": "f64" else: c.scalar_literal_suffix_v1
+            case "text" | "bool": c.scalar_literal_kind_v1
+            case _: ""
+        if name != "":
+            return Some(Type(kind: TypeKind.Named(name, []), span: span))
+    None
+
+fn _msri_builtin_method_ret(recv: Type, method: text, span: Span) -> Type?:
+    match recv.kind:
+        case TypeKind.Named(name, args):
+            if name == "text" or name == "str":
+                return match method:
+                    case "trim" | "strip" | "trim_start" | "trim_left" | "trim_end" | "trim_right" | "trim_start_matches" | "trim_end_matches" | "to_lower" | "lower" | "to_upper" | "upper" | "replace" | "repeat" | "substring" | "slice" | "char_at":
+                        Some(Type(kind: TypeKind.Named("text", []), span: span))
+                    case "len" | "byte_len" | "char_code_at" | "byte_at":
+                        Some(Type(kind: TypeKind.Named("i64", []), span: span))
+                    case "contains" | "starts_with" | "ends_with" | "is_empty":
+                        Some(Type(kind: TypeKind.Named("bool", []), span: span))
+                    case "split" | "lines":
+                        Some(Type(kind: TypeKind.Array(Type(kind: TypeKind.Named("text", []), span: span), None), span: span))
+                    case _: None
+            if name == "Dict" and args.len() == 2:
+                return match method:
+                    case "len": Some(Type(kind: TypeKind.Named("i64", []), span: span))
+                    case "is_empty" | "has" | "contains" | "contains_key": Some(Type(kind: TypeKind.Named("bool", []), span: span))
+                    case "keys": if _msri_type_is_settled(args[0]): Some(Type(kind: TypeKind.Array(args[0], None), span: span)) else: None
+                    case "values": if _msri_type_is_settled(args[1]): Some(Type(kind: TypeKind.Array(args[1], None), span: span)) else: None
+                    case _: None
+            match name:
+                case "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64":
+                    return match method:
+                        case "to_text" | "to_string": Some(Type(kind: TypeKind.Named("text", []), span: span))
+                        case "to_f64": Some(Type(kind: TypeKind.Named("f64", []), span: span))
+                        case "to_i64": Some(Type(kind: TypeKind.Named("i64", []), span: span))
+                        case _: None
+                case "bool" | "char":
+                    return match method:
+                        case "to_text" | "to_string": Some(Type(kind: TypeKind.Named("text", []), span: span))
+                        case _: None
+                case _: None
+        case TypeKind.Array(_, _):
+            return match method:
+                case "len": Some(Type(kind: TypeKind.Named("i64", []), span: span))
+                case "is_empty" | "contains": Some(Type(kind: TypeKind.Named("bool", []), span: span))
+                case "join": Some(Type(kind: TypeKind.Named("text", []), span: span))
+                case _: None
+        case _: None
+    None
+
+fn _msri_eval_default_const_recipe(registry: ModuleSurfacesByName, surf: ModuleSurface, recipe: text, span: Span, depth: i64, in_tuple: bool) -> Type?:
+    if depth > 8 or recipe == "": return None
+    val any_t = Type(kind: TypeKind.Named("any", []), span: span)
+    if recipe.starts_with("ty:"):
+        return Some(Type(kind: TypeKind.Named(recipe.substring(3), []), span: span))
+    if recipe.starts_with("id:"):
+        val ref_name = recipe.substring(3)
+        val owner = _msri_resolve_imported_const_owner(registry, surf, ref_name)
+        if owner.0 < 0 or owner.0 >= registry.surfaces.len(): return None
+        val owner_surf = registry.surfaces[owner.0]
+        val c_pos = module_surface_name_position(owner_surf.constant_names, owner.1)
+        if c_pos < 0 or c_pos >= owner_surf.constant_values.len(): return None
+        val owner_c = owner_surf.constant_values[c_pos]
+        if val ct = _msri_const_resolved_type(owner_c, span):
+            if _msri_type_is_settled(ct): return Some(ct)
+            return Some(any_t)
+        return None
+    if recipe.starts_with("not:"):
+        val inner_opt = _msri_eval_default_const_recipe(registry, surf, recipe.substring(4), span, depth + 1, in_tuple)
+        if inner_opt.is_none(): return None
+        if in_tuple and _msri_simple_type_name(inner_opt.unwrap()) == "bool":
+            return Some(Type(kind: TypeKind.Named("bool", []), span: span))
+        return Some(any_t)
+    if recipe.starts_with("neg:") or recipe.starts_with("bitnot:"):
+        val is_neg = recipe.starts_with("neg:")
+        val inner_rec = if is_neg: recipe.substring(4) else: recipe.substring(7)
+        val inner_opt = _msri_eval_default_const_recipe(registry, surf, inner_rec, span, depth + 1, in_tuple)
+        if inner_opt.is_none(): return None
+        val iname = _msri_simple_type_name(inner_opt.unwrap())
+        return match iname:
+            case "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64": inner_opt
+            case "f64": if is_neg: inner_opt else: None
+            case "f32": if is_neg and in_tuple: inner_opt else: None
+            case _: None
+    if recipe.starts_with("bin:"):
+        val rest = recipe.substring(4)
+        val colon = rest.index_of(":") ?? -1
+        if colon < 0: return None
+        val op_tag = rest.substring(0, colon)
+        val operands = rest.substring(colon + 1)
+        val pipe = operands.index_of("|") ?? -1
+        if pipe < 0: return None
+        val l_opt = _msri_eval_default_const_recipe(registry, surf, operands.substring(0, pipe), span, depth + 1, false)
+        val r_opt = _msri_eval_default_const_recipe(registry, surf, operands.substring(pipe + 1), span, depth + 1, false)
+        if l_opt.is_none() or r_opt.is_none(): return None
+        val ln = _msri_simple_type_name(l_opt.unwrap())
+        val rn = _msri_simple_type_name(r_opt.unwrap())
+        val nums = (ln == "i64" or ln == "f64") and (rn == "i64" or rn == "f64")
+        val texts = ln == "text" and rn == "text"
+        val bools = ln == "bool" and rn == "bool"
+        return match op_tag:
+            case "eq": if nums or texts or bools: Some(any_t) else: None
+            case "ord": if nums or texts: Some(any_t) else: None
+            case "logic": if bools: Some(any_t) else: None
+            case "add":
+                if ln == "i64" and rn == "i64": l_opt
+                elif nums or texts: Some(any_t)
+                else:
+                    match l_opt.unwrap().kind:
+                        case TypeKind.Array(_, _):
+                            if module_surface_parser_types_equal(l_opt.unwrap(), r_opt.unwrap()): l_opt else: None
+                        case _: None
+            case "int":
+                if ln == "i64" and rn == "i64": l_opt
+                elif nums: Some(any_t)
+                else: None
+            case _: None
+    if recipe.starts_with("meth:"):
+        val rest = recipe.substring(5)
+        val colon = rest.index_of(":") ?? -1
+        if colon < 0: return None
+        val mname = rest.substring(0, colon)
+        val recv_opt = _msri_eval_default_const_recipe(registry, surf, rest.substring(colon + 1), span, depth + 1, false)
+        if recv_opt.is_none(): return None
+        return _msri_builtin_method_ret(recv_opt.unwrap(), mname, span)
+    if recipe.starts_with("arr:"):
+        val parts = recipe.substring(4).split(",")
+        var first: Type? = None
+        for part in parts:
+            val et_opt = _msri_eval_default_const_recipe(registry, surf, part, span, depth + 1, false)
+            if et_opt.is_none(): return None
+            val et = et_opt.unwrap()
+            if not _msri_type_is_settled(et): return Some(any_t)
+            if val known = first:
+                if not module_surface_parser_types_equal(known, et): return Some(any_t)
+            else:
+                first = Some(et)
+        if val elem_t = first:
+            return Some(Type(kind: TypeKind.Array(elem_t, None), span: span))
+        return None
+    if recipe.starts_with("tup:"):
+        val parts = recipe.substring(4).split(",")
+        var elems: [Type] = []
+        var settled = parts.len() > 0
+        for part in parts:
+            val et_opt = _msri_eval_default_const_recipe(registry, surf, part, span, depth + 1, true)
+            if et_opt.is_none(): return None
+            val et = et_opt.unwrap()
+            if not _msri_type_is_settled(et): settled = false
+            elems = elems.push(et)
+        return Some(if settled: Type(kind: TypeKind.Tuple(elems), span: span) else: any_t)
+    None
+
+fn _msri_resolve_callable_default_params(registry: ModuleSurfacesByName, surf: ModuleSurface, callable: ModuleSurfaceCallable) -> (ModuleSurfaceCallable, bool):
+    var any_changed = false
+    var pi = 0
+    while pi < callable.params.len():
+        val p: ModuleSurfaceParam = callable.params[pi]
+        if p.has_default and not p.has_type_ and p.default_type.is_none() and p.default_const_ref_v1 != "":
+            any_changed = true
+            break
+        pi = pi + 1
+    if not any_changed:
+        return (callable, false)
+    var updated = callable
+    var new_params: [ModuleSurfaceParam] = []
+    var actually_changed = false
+    pi = 0
+    while pi < callable.params.len():
+        val p: ModuleSurfaceParam = callable.params[pi]
+        if p.has_default and not p.has_type_ and p.default_type.is_none() and p.default_const_ref_v1 != "":
+            if val resolved = _msri_eval_default_const_recipe(registry, surf, p.default_const_ref_v1, p.span, 0, false):
+                val rname = _msri_simple_type_name(resolved)
+                val deps_ok = rname == "any" or _msri_surface_can_name_all_deps(registry, surf, resolved)
+                if deps_ok:
+                    new_params = new_params.push(ModuleSurfaceParam(
+                        name: p.name,
+                        has_type_: p.has_type_,
+                        type_: p.type_,
+                        type_name: p.type_name,
+                        array_element_name: p.array_element_name,
+                        has_default: p.has_default,
+                        is_mutable: p.is_mutable,
+                        span: p.span,
+                        is_mut_ref: p.is_mut_ref,
+                        default_type_name: rname,
+                        default_type: Some(resolved),
+                        default_const_ref_v1: p.default_const_ref_v1
+                    ))
+                    actually_changed = true
+                    pi = pi + 1
+                    continue
+        new_params = new_params.push(p)
+        pi = pi + 1
+    if actually_changed:
+        updated.params = new_params
+    (updated, actually_changed)
+
+fn _msri_resolve_imported_default_param_types(registry: ModuleSurfacesByName) -> ():
+    """Resolve untyped parameter defaults that reference imported constants across surfaces."""
+    var s_idx = 0
+    while s_idx < registry.surfaces.len():
+        var surf = registry.surfaces[s_idx]
+        var surf_dirty = false
+        var ci = 0
+        while ci < surf.callable_values.len():
+            val cur_c: ModuleSurfaceCallable = surf.callable_values[ci]
+            val (next_c, changed) = _msri_resolve_callable_default_params(registry, surf, cur_c)
+            if changed:
+                surf.callable_values[ci] = next_c
+                if surf.callables.contains_key(next_c.name):
+                    surf.callables[next_c.name] = next_c
+                surf_dirty = true
+            ci = ci + 1
+        var ii = 0
+        while ii < surf.impls.len():
+            var cur_impl: ModuleSurfaceImpl = surf.impls[ii]
+            var impl_dirty = false
+            for mname in cur_impl.methods.keys():
+                val cur_m: ModuleSurfaceCallable = cur_impl.methods[mname]
+                val (next_m, changed) = _msri_resolve_callable_default_params(registry, surf, cur_m)
+                if changed:
+                    cur_impl.methods[mname] = next_m
+                    impl_dirty = true
+            if impl_dirty:
+                surf.impls[ii] = cur_impl
+                surf_dirty = true
+            ii = ii + 1
+        var ti = 0
+        while ti < surf.trait_values.len():
+            var cur_tr: ModuleSurfaceTrait = surf.trait_values[ti]
+            var tr_dirty = false
+            var mi = 0
+            while mi < cur_tr.methods.len():
+                val cur_m: ModuleSurfaceCallable = cur_tr.methods[mi]
+                val (next_m, changed) = _msri_resolve_callable_default_params(registry, surf, cur_m)
+                if changed:
+                    cur_tr.methods[mi] = next_m
+                    tr_dirty = true
+                mi = mi + 1
+            if tr_dirty:
+                surf.trait_values[ti] = cur_tr
+                if surf.traits.contains_key(cur_tr.name):
+                    surf.traits[cur_tr.name] = cur_tr
+                surf_dirty = true
+            ti = ti + 1
+        if surf_dirty:
+            registry.surfaces[s_idx] = surf
+        s_idx = s_idx + 1
 use compiler.hir.hir_lowering.module_surface_manifest_evidence_v1.{module_surface_manifest_digest_v1}
 use compiler.hir.hir_lowering.module_surface_tail_return_v1.{module_surface_publish_tail_returns_v1, module_surface_tail_return_rows_v1, module_surface_tail_uses_v1}
