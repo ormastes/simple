@@ -123,6 +123,17 @@ hardening — physics items in the phased plan below.
 - `physics/simple/joints3d.spl` belongs to the Gen-1 world and is unrelated.
 - Spec: `test/01_unit/lib/engine/physics/physics2/joints3d_spec.spl`.
 
+## Sleep (3D)
+
+- `graph/sleep3d.spl`, `SleepIslands3D`: dynamic bodies that touch form a group, which
+  falls asleep after `sleep_time_required` s with every squared speed up to
+  `sleep_threshold`, and wakes as a whole. `is_sleeping(node)` tells. On by default.
+- `begin` compares places, speeds and forces with the last step, so direct writes into
+  `world.bodies` wake a group too. Direct writes of mass or gravity scale do not.
+- `world.constraints` holds the contacts of awake bodies only; events go on for all.
+- No sleep without contact or with a joint. A woken stack starts without kept impulses.
+- Spec: `test/01_unit/lib/engine/physics/physics2/sleep3d_spec.spl`.
+
 ## Performance (3D)
 
 - One substep without joints: `broadphase` (`broadphase/sweep3d.spl`), narrow phase

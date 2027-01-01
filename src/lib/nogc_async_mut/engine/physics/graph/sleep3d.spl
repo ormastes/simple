@@ -1,0 +1,223 @@
+# Sleep of bodies in PhysicsWorld3D.
+#
+# Dynamic bodies that touch form a group. When all bodies of a group have been slow for
+# long enough, the group falls asleep: it does not move, pairs within it are not looked
+# at, and it costs next to nothing. It wakes as a whole when a moving body touches it,
+# when a body that it rests on is moved, when one of its bodies gets a force, a speed or
+# a new place, or when gravity or the colliders of the world change.
+#
+# Bodies that touch nothing do not sleep, nor do groups with a joint.
+
+use std.nogc_async_mut.engine.physics.data.solver_body3d.{SolverBodyStore3D}
+use std.nogc_async_mut.engine.physics.data.constraint3d.{ContactConstraint3DSoA}
+use std.nogc_async_mut.engine.physics.data.float_array.{float_array}
+use std.nogc_async_mut.engine.physics.joints3d.{JointSet3D}
+
+class SleepIslands3D:
+    # Bodies asleep; `bodies.asleep` tells which.
+    count: i64
+    # Per body: seconds of rest, the group that it sleeps in, and whether the program has
+    # moved it since the last step while others slept.
+    rest_time: [f64]
+    group: [i64]
+    moved: [bool]
+    any_moved: bool
+    # Whether every dynamic body sleeps and nothing was moved
+    still: bool
+    # Touching bodies of sleeping groups, first `pair_count` entries. They still touch.
+    pair_a: [i64]
+    pair_b: [i64]
+    pair_count: i64
+    # Place and turn of every body when it was last looked at, seven numbers each
+    seen: [f64]
+    gravity_x: f64
+    gravity_y: f64
+    gravity_z: f64
+    colliders: i64
+    # Work space per body: links to the first body of a group, and for that one the
+    # shortest rest in the group and whether it may sleep
+    parent: [i64]
+    shortest: [f64]
+    touching: [bool]
+
+impl SleepIslands3D:
+    static fn create() -> SleepIslands3D:
+        SleepIslands3D(
+            count: 0, rest_time: float_array(), group: [], moved: [], any_moved: false, still: false,
+            pair_a: [], pair_b: [], pair_count: 0, seen: float_array(),
+            gravity_x: 0.0, gravity_y: 0.0, gravity_z: 0.0, colliders: 0,
+            parent: [], shortest: float_array(), touching: []
+        )
+
+    # Before a step: wakes what the program has disturbed.
+    me begin(mut bodies: SolverBodyStore3D, joints: JointSet3D, enabled: bool, gx: f64, gy: f64, gz: f64, colliders: i64):
+        while self.rest_time.len() < bodies.body_count:
+            self.rest_time.push(0.0)
+            self.group.push(-1)
+            self.moved.push(false)
+            self.parent.push(0)
+            self.shortest.push(0.0)
+            self.touching.push(false)
+            # Not a number differs from every place, so a new body counts as moved.
+            for _k in 0..7: self.seen.push(0.0 / 0.0)
+        self.any_moved = false
+        self.still = false
+        if self.count == 0: return
+        if not enabled or gx != self.gravity_x or gy != self.gravity_y or gz != self.gravity_z or colliders != self.colliders:
+            self.wake_all(bodies)
+            return
+        if joints.active_count > 0:
+            for j in joints.joints:
+                if j.active and bodies.asleep[j.body_a]: self.wake_group(bodies, self.group[j.body_a])
+                if j.active and bodies.asleep[j.body_b]: self.wake_group(bodies, self.group[j.body_b])
+        var dynamic = 0
+        for b in 0..bodies.body_count:
+            self.moved[b] = false
+            if bodies.is_dynamic(b): dynamic = dynamic + 1
+            if bodies.asleep[b] or not bodies.is_dynamic(b):
+                if self.look(bodies, b):
+                    self.moved[b] = true
+                    self.any_moved = true
+                    self.disturb(bodies, b)
+                elif bodies.asleep[b] and bodies.is_driven(b):
+                    self.disturb(bodies, b)
+        self.still = self.count == dynamic and not self.any_moved
+
+    # True when body `b` is not where it was.
+    me look(bodies: SolverBodyStore3D, b: i64) -> bool:
+        val at = 7 * b
+        if self.seen[at] == bodies.pos_x[b] and self.seen[at + 1] == bodies.pos_y[b] and self.seen[at + 2] == bodies.pos_z[b] and self.seen[at + 3] == bodies.rot_w[b] and self.seen[at + 4] == bodies.rot_x[b] and self.seen[at + 5] == bodies.rot_y[b] and self.seen[at + 6] == bodies.rot_z[b]:
+            return false
+        self.seen[at] = bodies.pos_x[b]
+        self.seen[at + 1] = bodies.pos_y[b]
+        self.seen[at + 2] = bodies.pos_z[b]
+        self.seen[at + 3] = bodies.rot_w[b]
+        self.seen[at + 4] = bodies.rot_x[b]
+        self.seen[at + 5] = bodies.rot_y[b]
+        self.seen[at + 6] = bodies.rot_z[b]
+        true
+
+    # Wakes the group of body `b` and the groups that touch it.
+    me disturb(mut bodies: SolverBodyStore3D, b: i64):
+        if bodies.asleep[b]: self.wake_group(bodies, self.group[b])
+        var p = 0
+        while p < self.pair_count:
+            val other = if self.pair_a[p] == b: self.pair_b[p] else: (if self.pair_b[p] == b: self.pair_a[p] else: -1)
+            if other >= 0 and bodies.asleep[other]:
+                # Takes pairs out of the list.
+                self.wake_group(bodies, self.group[other])
+                p = 0
+            else: p = p + 1
+
+    me wake_group(mut bodies: SolverBodyStore3D, group: i64):
+        # A pair belongs to the group of whichever of its bodies is asleep.
+        var kept = 0
+        for p in 0..self.pair_count:
+            val a = self.pair_a[p]
+            val b = self.pair_b[p]
+            val owner = if bodies.asleep[a]: self.group[a] else: self.group[b]
+            if owner != group:
+                self.pair_a[kept] = a
+                self.pair_b[kept] = b
+                kept = kept + 1
+        self.pair_count = kept
+        for b in 0..bodies.body_count:
+            if bodies.asleep[b] and self.group[b] == group:
+                bodies.asleep[b] = false
+                self.rest_time[b] = 0.0
+                self.count = self.count - 1
+
+    me wake_all(mut bodies: SolverBodyStore3D):
+        for b in 0..bodies.body_count:
+            if bodies.asleep[b]:
+                bodies.asleep[b] = false
+                self.rest_time[b] = 0.0
+        self.count = 0
+        self.pair_count = 0
+
+    # Wakes the groups that were found touching. True when there were any; their own
+    # contacts are not in the list yet.
+    me wake_touched(mut bodies: SolverBodyStore3D, contacts: ContactConstraint3DSoA) -> bool:
+        if self.count == 0: return false
+        val before = self.count
+        for i in 0..contacts.count:
+            val a = contacts.body_a[i]
+            val b = contacts.body_b[i]
+            if bodies.asleep[a]: self.wake_group(bodies, self.group[a])
+            if bodies.asleep[b]: self.wake_group(bodies, self.group[b])
+        self.count < before
+
+    me first_of(b: i64) -> i64:
+        var at = b
+        while self.parent[at] != at:
+            self.parent[at] = self.parent[self.parent[at]]
+            at = self.parent[at]
+        at
+
+    # After a step of `dt`: lets groups fall asleep whose bodies have all been slower than
+    # the root of `limit` for `required` seconds.
+    me finish(mut bodies: SolverBodyStore3D, contacts: ContactConstraint3DSoA, joints: JointSet3D, dt: f64, limit: f64, required: f64):
+        var longest = 0.0 - 1.0
+        for b in 0..bodies.body_count:
+            if bodies.is_dynamic(b) and not bodies.asleep[b]:
+                if bodies.speed_squared(b) <= limit: self.rest_time[b] = self.rest_time[b] + dt
+                else: self.rest_time[b] = 0.0
+                if self.rest_time[b] > longest: longest = self.rest_time[b]
+        if longest < required: return
+        if joints.active_count > 0:
+            for j in joints.joints:
+                if j.active:
+                    self.rest_time[j.body_a] = 0.0
+                    self.rest_time[j.body_b] = 0.0
+        for b in 0..bodies.body_count:
+            self.parent[b] = b
+            self.touching[b] = false
+            self.shortest[b] = self.rest_time[b]
+        for i in 0..contacts.count:
+            val a = contacts.body_a[i]
+            val b = contacts.body_b[i]
+            if bodies.is_dynamic(a) and bodies.is_dynamic(b):
+                val first_a = self.first_of(a)
+                val first_b = self.first_of(b)
+                if first_a != first_b: self.parent[first_b] = first_a
+        for i in 0..contacts.count:
+            val a = contacts.body_a[i]
+            self.touching[self.first_of(if bodies.is_dynamic(a): a else: contacts.body_b[i])] = true
+        for b in 0..bodies.body_count:
+            if bodies.is_dynamic(b):
+                val first = self.first_of(b)
+                if self.rest_time[b] < self.shortest[first]: self.shortest[first] = self.rest_time[b]
+        var fell = 0
+        for b in 0..bodies.body_count:
+            if bodies.is_dynamic(b) and not bodies.asleep[b]:
+                val first = self.first_of(b)
+                if self.touching[first] and self.shortest[first] >= required:
+                    bodies.put_to_sleep(b)
+                    self.group[b] = first
+                    fell = fell + 1
+        if fell == 0: return
+        self.count = self.count + fell
+        for i in 0..contacts.count:
+            val a = contacts.body_a[i]
+            val b = contacts.body_b[i]
+            # Contacts of a pair follow each other.
+            if (bodies.asleep[a] or bodies.asleep[b]) and (i == 0 or contacts.body_a[i - 1] != a or contacts.body_b[i - 1] != b): self.add_pair(a, b)
+        for b in 0..bodies.body_count: val _ = self.look(bodies, b)
+
+    me add_pair(a: i64, b: i64):
+        if self.pair_count == self.pair_a.len():
+            self.pair_a.push(a)
+            self.pair_b.push(b)
+        else:
+            self.pair_a[self.pair_count] = a
+            self.pair_b[self.pair_count] = b
+        self.pair_count = self.pair_count + 1
+
+    # The world that the next `begin` compares with.
+    me remember(gx: f64, gy: f64, gz: f64, colliders: i64):
+        self.gravity_x = gx
+        self.gravity_y = gy
+        self.gravity_z = gz
+        self.colliders = colliders
+
+export SleepIslands3D
