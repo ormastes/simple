@@ -2,7 +2,7 @@
 
 - **Id:** struct_read_from_list_shares_with_its_place_2026-12-31
 - **Severity:** P1: values change silently
-- **Status:** open
+- **Status:** verification_pending
 - **Found:** 2026-12-31, while repairing `struct_param_deep_copied_per_call_when_entry_stored_2026-12-31`
 
 A struct is a value, so changing a copy must not change the original. In native code five forms break that. None is a

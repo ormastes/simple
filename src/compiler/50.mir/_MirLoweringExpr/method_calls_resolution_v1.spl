@@ -57,6 +57,7 @@ use compiler.mir._MirLoweringExpr.method_calls_option_result_v1.*
 use compiler.mir._MirLoweringExpr.method_calls_array_ops_v1.*
 use compiler.mir._MirLoweringExpr.method_calls_collection_literals_v1.*
 use compiler.mir._MirLoweringExpr.method_calls_array_hofs_v1.*
+use compiler.mir._MirLowering.struct_refill_v2.*
 
 fn mir_map_fn_type_resolved_v1(type_: HirType) -> bool:
     """Private recursive ABI-resolution gate mirroring lambda_abi_type_resolved
@@ -1549,7 +1550,7 @@ impl MirLowering:
                         self.builder = b_unit_conv
                         if val unit_conv_local = unit_conv:
                             return unit_conv_local
-                    var conversion_supported = self.local_is_str(unresolved_receiver_local) or self.runtime_array_locals.contains(unresolved_receiver_local.id) or self.runtime_dict_locals.contains(unresolved_receiver_local.id)
+                    var conversion_supported = self.local_is_str(unresolved_receiver_local) or self.runtime_array_locals.contains(unresolved_receiver_local.id) or self.runtime_dict_locals.contains(unresolved_receiver_local.id) or self.option_value_locals.contains(unresolved_receiver_local.id) or self.local_declared_hir_type_is_optional(unresolved_receiver_local.id)
                     if not conversion_supported:
                         if val conversion_type = self.local_mir_type_of(unresolved_receiver_local):
                             match conversion_type.kind:
@@ -1954,7 +1955,7 @@ impl MirLowering:
                                 if val map_fn_sig = self.resolve_callable_arg_actual_hir_type_v1(args[0].value):
                                     match map_fn_sig.kind:
                                         case HirTypeKind.Function(map_fn_params, map_fn_ret, _):
-                                            if map_fn_params.len() == 1 and mir_map_fn_type_resolved_v1(map_fn_sig):
+                                            if map_fn_params.len() >= 1 and mir_map_fn_type_resolved_v1(map_fn_sig):
                                                 val map_param_hir: HirType = map_fn_params[0]
                                                 if map_fn_ret.kind == HirTypeKind.Unit:
                                                     return self.builtin_extra_fail_closed("unsupported in stage2: array.map(f) with a Unit-returning callable; use a for loop", Some(args[0].value.span))
@@ -1975,6 +1976,7 @@ impl MirLowering:
                                                 val map_param_is_any = map_param_hir.kind == HirTypeKind.Any
                                                 val map_param_is_tp = self.hir_type_is_bare_type_param(map_param_hir)
                                                 val map_param_is_erased = map_param_is_any or map_param_is_tp
+                                                var map_needs_trait_adapt = false
                                                 if val re = recv_elem_hir:
                                                     val recv_is_any = re.kind == HirTypeKind.Any
                                                     val recv_is_tp = self.hir_type_is_bare_type_param(re)
@@ -1982,12 +1984,30 @@ impl MirLowering:
                                                         if not map_param_is_erased:
                                                             return self.builtin_extra_fail_closed("unsupported in stage2: array.map(f) parameter type is incompatible with generic element type", Some(args[0].value.span))
                                                     elif not recv_is_any and not map_param_is_erased:
-                                                        if not enum_payload_types_alias_equal(re, map_param_hir, self.symbols):
+                                                        if self.callable_slot_needs_native_trait_adapt_v1(re, map_param_hir):
+                                                            map_needs_trait_adapt = true
+                                                        elif not enum_payload_types_alias_equal(re, map_param_hir, self.symbols):
                                                             return self.builtin_extra_fail_closed("unsupported in stage2: array.map(f) callable parameter type does not match array element type", Some(args[0].value.span))
                                                 elif not map_param_is_any:
                                                     return self.builtin_extra_fail_closed("unsupported in stage2: array.map(f) requires a statically known compatible element type", Some(args[0].value.span))
 
-                                                val map_callable_raw = self.lower_expr(args[0].value)
+                                                var effective_map_sig = map_fn_sig
+                                                var effective_map_param = map_param_hir
+                                                var map_callable_raw = LocalId(id: -1)
+                                                var map_coerce_arg_to_trait = false
+                                                if map_needs_trait_adapt or map_fn_params.len() > 1:
+                                                    if val re_slot = recv_elem_hir:
+                                                        val expected_map_sig = HirType(kind: HirTypeKind.Function([re_slot], map_fn_ret, []), span: args[0].value.span)
+                                                        if val adapted_map_fn = self.adapt_erased_typeparam_callable_local_v1(args[0].value, expected_map_sig):
+                                                            map_callable_raw = adapted_map_fn
+                                                            effective_map_sig = expected_map_sig
+                                                            effective_map_param = re_slot
+                                                if map_callable_raw.id < 0:
+                                                    if map_fn_params.len() != 1:
+                                                        return self.builtin_extra_fail_closed("unsupported in stage2: array.map(f) requires a one-parameter callable", Some(args[0].value.span))
+                                                    map_callable_raw = self.lower_expr(args[0].value)
+                                                    if map_needs_trait_adapt:
+                                                        map_coerce_arg_to_trait = true
                                                 val map_callable_ty = self.lookup_local_type(map_callable_raw)
                                                 val map_len_op = self.rt_array_len_operand()
                                                 val map_word_arr_ty = MirType(kind: MirTypeKind.Array(MirType.i64(), 0))
@@ -2048,7 +2068,9 @@ impl MirLowering:
                                                     else:
                                                         map_call_arg = self.box_unit_for_any_v1(map_call_arg)
                                                     map_call_arg = self.box_runtime_value(map_call_arg)
-                                                val map_called = self.emit_typed_function_value_call(map_callable, [mir_operand_copy(map_call_arg)], Some(map_fn_sig), args[0].value.span, Some(map_fn_ret), [map_param_hir], 1)
+                                                if map_coerce_arg_to_trait:
+                                                    map_call_arg = self.coerce_native_trait_object(map_call_arg, receiver, effective_map_param)
+                                                val map_called = self.emit_typed_function_value_call(map_callable, [mir_operand_copy(map_call_arg)], Some(effective_map_sig), args[0].value.span, Some(map_fn_ret), [effective_map_param], 1)
                                                 val map_tagged = self.box_runtime_value(map_called)
                                                 val map_push_op = self.rt_array_push_operand()
                                                 val map_out_elem_ty = match map_fn_ret.kind:
@@ -2095,7 +2117,11 @@ impl MirLowering:
                             case Lambda(_, _, _): filter_arg_is_lambda = true
                             case _: ()
                         if not filter_arg_is_lambda:
-                            val filter_pred_local = self.lower_expr(args[0].value)
+                            var filter_pred_adapted: LocalId? = None
+                            if val filter_elem_hir = self.builtin_array_elem_hir_type(receiver, unresolved_receiver_local):
+                                val filter_pred_sig = HirType(kind: HirTypeKind.Function([filter_elem_hir], HirType(kind: HirTypeKind.Bool, span: args[0].value.span), []), span: args[0].value.span)
+                                filter_pred_adapted = self.adapt_erased_typeparam_callable_local_v1(args[0].value, filter_pred_sig)
+                            val filter_pred_local = filter_pred_adapted ?? self.lower_expr(args[0].value)
                             if filter_elem_type.kind == MirTypeKind.F32 and not self.hof_value_takes_f32_v1(args[0].value, filter_pred_local):
                                 return self.builtin_extra_fail_closed("unsupported in stage2: array.filter() over [f32] with a function value that is not declared fn(f32) -> bool; pass a lambda or write the loop", Some(args[0].value.span))
                             return self.lower_array_filter_core(unresolved_receiver_local, None, filter_pred_local, true, false, filter_elem_type, None, Some(args[0].value))
@@ -2113,6 +2139,19 @@ impl MirLowering:
                         val any_all_lambda_operand = self.lower_lambda_value(self.optional_element_callback_v1(unresolved_receiver_local, args[0].value), false, [self.hof_element_param_v1(unresolved_receiver_local)], true)
                         if val any_all_lam_op = any_all_lambda_operand:
                             return self.lower_array_any_all(unresolved_receiver_local, any_all_elem_type, args[0].value, Some(any_all_lam_op), method == "any")
+                        var any_all_is_lambda = false
+                        match args[0].value.kind:
+                            case Lambda(_, _, _): any_all_is_lambda = true
+                            case _: ()
+                        if not any_all_is_lambda:
+                            val lift_peek = _mir_lambda_lift_peek_index(self.current_module_id)
+                            val synth_sym = SymbolId(id: 1060000000 + lift_peek * 1024 + 900)
+                            val synth_ty = self.builtin_array_elem_hir_type(receiver, unresolved_receiver_local) ?? HirType(kind: HirTypeKind.Infer(0, 0), span: args[0].value.span)
+                            val synth_var = HirExpr(kind: HirExprKind.Var(synth_sym), has_type_: true, type_: synth_ty, span: args[0].value.span)
+                            val synth_param = HirParam(symbol: synth_sym, name: "__hof_pred_el", type_: synth_ty, has_default: false, default: synth_var, span: args[0].value.span, is_mutable: false)
+                            val synth_call = HirExpr(kind: HirExprKind.Call(args[0].value, [HirCallArg(has_name: false, name: "", value: synth_var, span: args[0].value.span)], []), has_type_: true, type_: HirType(kind: HirTypeKind.Bool, span: args[0].value.span), span: args[0].value.span)
+                            val synth_lam = HirExpr(kind: HirExprKind.Lambda([synth_param], synth_call, []), has_type_: false, type_: HirType(kind: HirTypeKind.Error, span: args[0].value.span), span: args[0].value.span)
+                            return self.lower_array_any_all(unresolved_receiver_local, any_all_elem_type, synth_lam, None, method == "any")
                     if method == "count":
                         return self.lower_array_count_call_v1(receiver, unresolved_receiver_local, args, receiver.span)
                     if method == "fold" and args.len() == 2:
@@ -2159,7 +2198,8 @@ impl MirLowering:
                     # diagnostic below. The helper performs signed bounds
                     # checks before reading and constructs a real Option<T>.
                     if (method == "get" or method == "at") and args.len() == 1:
-                        val access_index_local = self.lower_expr(args[0].value)
+                        val access_index_local = self.option_payload_for_int_sink(
+                            self.lower_expr(args[0].value), HirType(kind: HirTypeKind.Int(64, true), span: args[0].value.span))
                         if val access_result = self.lower_array_first_or_last(receiver, unresolved_receiver_local, false, Some(access_index_local), method):
                             return access_result
 
@@ -2530,7 +2570,61 @@ impl MirLowering:
                         val found = b_found.emit_binop(MirBinOp.Ge, mir_operand_copy(found_index), mir_operand_copy(no_index), MirType.bool())
                         self.builder = b_found
                         return found
-                    val poly_arg_ready = if self.place_is_list_v1(receiver) or self.local_is_untyped_list_v1(unresolved_receiver_local.id): self.box_value_for_any_v1(poly_arg_local, args[0].value) else: poly_arg_local
+                    var poly_arg_ready = if self.place_is_list_v1(receiver) or self.local_is_untyped_list_v1(unresolved_receiver_local.id): self.box_value_for_any_v1(poly_arg_local, args[0].value) else: poly_arg_local
+                    var poly_elem_is_str = false
+                    if val poly_elem_hir = self.builtin_array_elem_hir_type(receiver, unresolved_receiver_local):
+                        if poly_elem_hir.kind == HirTypeKind.Str:
+                            poly_elem_is_str = true
+                    var poly_needle_char_kind = 0
+                    if poly_elem_is_str:
+                        if self.local_is_char_v1(poly_arg_ready):
+                            poly_needle_char_kind = 1
+                        elif val poly_opt_hir = self.find_local_hir_type(poly_arg_ready.id):
+                            match poly_opt_hir.kind:
+                                case HirTypeKind.Optional(poly_opt_inner):
+                                    if poly_opt_inner.kind == HirTypeKind.Char:
+                                        poly_needle_char_kind = 2
+                                case _: ()
+                    if poly_needle_char_kind == 1:
+                        val char_to_str_op = MirOperand(kind: MirOperandKind.Const(
+                            MirConstValue.Str("rt_char_from_code"),
+                            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                        ), call_origin: MirCallOrigin.Runtime)
+                        var b_c2s = self.builder
+                        val cp_i64 = b_c2s.emit_cast(mir_operand_copy(poly_arg_ready), MirType.i64())
+                        poly_arg_ready = b_c2s.emit_call_value(char_to_str_op, [mir_operand_copy(cp_i64)], MirType.i64())
+                        self.builder = b_c2s
+                        self.mark_runtime_value_local(poly_arg_ready.id)
+                    elif poly_needle_char_kind == 2:
+                        val absent = self.scalar_optional_is_none_v1(poly_arg_ready)
+                        var b_copt = self.builder
+                        val some_blk = b_copt.new_block(Some("contains_char_opt_some"))
+                        val none_blk = b_copt.new_block(Some("contains_char_opt_none"))
+                        val merge_blk = b_copt.new_block(Some("contains_char_opt_merge"))
+                        val word_out = b_copt.new_temp(MirType.i64())
+                        b_copt.terminate_if(mir_operand_copy(absent), none_blk, some_blk)
+                        b_copt.switch_to_block(some_blk)
+                        self.builder = b_copt
+                        val cp_local = self.option_scalar_payload_of(poly_arg_ready)
+                        val char_to_str_op = MirOperand(kind: MirOperandKind.Const(
+                            MirConstValue.Str("rt_char_from_code"),
+                            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                        ), call_origin: MirCallOrigin.Runtime)
+                        b_copt = self.builder
+                        val cp_i64 = b_copt.emit_cast(mir_operand_copy(cp_local), MirType.i64())
+                        val str_word = b_copt.emit_call_value(char_to_str_op, [mir_operand_copy(cp_i64)], MirType.i64())
+                        b_copt.emit_copy(word_out, str_word)
+                        b_copt.terminate_goto(merge_blk)
+                        b_copt.switch_to_block(none_blk)
+                        val nil_word = b_copt.emit_const_int(3)
+                        b_copt.emit_copy(word_out, nil_word)
+                        b_copt.terminate_goto(merge_blk)
+                        b_copt.switch_to_block(merge_blk)
+                        self.builder = b_copt
+                        self.mark_runtime_value_local(word_out.id)
+                        poly_arg_ready = word_out
+                    else:
+                        poly_arg_ready = self.scalar_option_word_v1(poly_arg_ready, false)
                     val poly_arg_boxed = self.box_runtime_value(poly_arg_ready)
                     val poly_op = MirOperand(kind: MirOperandKind.Const(
                         MirConstValue.Str(poly_symbol),

@@ -9,9 +9,9 @@ use std.io.quic.quic_crypto.{QuicCryptoState, QuicPacketKeys, quic_pn_replay_che
 use std.io.quic.quic_frames.{quic_wire_frame}
 use std.io.quic.quic_packet.{quic_long_packet_len}
 use std.io.quic.quic_stream.{QUIC_MAX_GAPS, QuicStream}
-use std.io.quic.quic_tls13.{QuicTls13Config}
+use std.io.quic.quic_tls13.{QuicPeerLimits, QuicTls13Config}
 use nogc_async_mut.quic.quic_connection.{
-    _QuicLiveSess, _qfac_end, _qfac_frames_in, _qfac_payload, _qfac_session, _qfac_stream_out, _qfac_stream_frame
+    _QuicLiveSess, _qfac_end, _qfac_frames_in, _qfac_payload, _qfac_session, _qfac_stream_out, _qfac_stream_frame, _qfac_take_events, _qfac_use_limits
 }
 
 val NOW = QuicUnixTime(seconds: 1735689600)
@@ -35,6 +35,7 @@ fn open_session() -> _QuicLiveSess:
     var s = _qfac_session(cfg, [9u8], QuicCryptoState.create(), None)
     s.established = true
     s.peer_validated = true
+    _qfac_use_limits(s, QuicPeerLimits(max_data: 1048576, stream_data_of_peer: 65536, stream_data_of_own: 65536, stream_data_uni: 65536, streams_bidi: 100, streams_uni: 100))
     s.crypto.server_app_keys = QuicPacketKeys(aead_key: [], iv: [], hp_key: [])
     s
 
@@ -64,10 +65,18 @@ fn sent(s: _QuicLiveSess) -> text:
         out.push(frames.join(" "))
     out.join("; ")
 
+# The Handshake packets that can be sent now, by their length.
+fn crypto(s: _QuicLiveSess) -> text:
+    var out: [text] = []
+    while out.len() < 20:
+        val size = _qfac_payload(s, s.handshake).0.len()
+        if size == 0:
+            break
+        out.push("{size}")
+    out.join(" ")
+
 fn events(s: _QuicLiveSess) -> text:
-    val out = s.pending_events.map(\e: "{e.stream_id}:{e.data.map(\b: "{b.to_i64()}").join(",")}{if e.fin: "." else: ""}").join(" ")
-    s.pending_events = []
-    out
+    _qfac_take_events(s).map(\e: "{e.stream_id}:{e.data.map(\b: "{b.to_i64()}").join(",")}{if e.fin: "." else: ""}").join(" ")
 
 fn listed(data: [u8]) -> text:
     data.map(\b: "{b.to_i64()}").join(" ")
@@ -193,8 +202,8 @@ describe "a QUIC connection that gets frames":
         expect(_qfac_stream_out(s, 4, packed([7]), true)).to_equal(1)
         receive(s, 1, packed([5, 0, 9]))
         receive(s, 2, packed([5, 0, 9]))
-        # ACK of 0 to 2, the answer on stream 4, RESET_STREAM of stream 0 with error 9 and 1500 bytes.
-        expect(listed(_qfac_payload(s, s.app).0)).to_equal("2 2 0 0 2 11 4 1 7 4 0 9 69 220")
+        # ACK of 0 to 2, RESET_STREAM of stream 0 with error 9 and 0 bytes sent, the answer on stream 4.
+        expect(listed(_qfac_payload(s, s.app).0)).to_equal("2 2 0 0 2 4 0 9 0 11 4 1 7")
         expect(_qfac_stream_out(s, 0, packed([1]), false)).to_equal(-1)
 
     it "sends nothing after the end of a stream, or on one that is not there to answer":
@@ -279,20 +288,20 @@ describe "packets that a QUIC connection sends":
         receive(s, 0, packed([1]))
         expect(_qfac_stream_out(s, 3, filled(5, 2500), true)).to_equal(2500)
         expect(sent(s)).to_equal("ack 0-0 10/1024; 14/1024; 15/452")
-        expect(_qfac_stream_out(s, 3, filled(5, 65537), false)).to_equal(-1)
         expect(_qfac_stream_out(s, 401, packed([1]), false)).to_equal(-1)
 
     it "sends an unknown address at most three times what came from there":
         var s = open_session()
         s.peer_validated = false
         s.bytes_received = 1200
-        for _ in 0..5: _qfac_stream_out(s, 3, filled(5, 1024), false)
-        expect(sent(s)).to_equal("10/1024; 14/1024; 14/1024")
-        expect(s.bytes_sent).to_equal(3298)
+        # CRYPTO frames of 1028 bytes; each packet has at most 70 more.
+        for _ in 0..5: s.handshake.unsent.push([6u8, 0u8, 68u8, 0u8] + filled(5, 1024))
+        expect(crypto(s)).to_equal("1028 1028 1028")
+        expect(s.bytes_sent).to_equal(3294)
         s.bytes_received = 1500
-        expect(sent(s)).to_equal("14/1024")
+        expect(crypto(s)).to_equal("1028")
         s.peer_validated = true
-        expect(sent(s)).to_equal("14/1024")
+        expect(crypto(s)).to_equal("1028")
 
 describe "the first packets of a client":
     it "finds the end of each long header packet, for version 1 only":

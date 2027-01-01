@@ -1,0 +1,854 @@
+# Lightweight Software Draw IR Executor
+#
+# Pure-Simple Draw IR executor operating directly on SoftwareBackend without
+# importing Engine2D, any GPU backend, or any browser/web/glass/CSS engine
+# modules. Supports rectangles (fill, alpha blend, borders, rounded corners,
+# dash runs), straight edges/lines (with width and alpha), bitmap text, and
+# resolved images (with sub-rect, scaling, and alpha blending), plus batch
+# translation, clipping, opacity, and honest reporting of unsupported commands.
+
+use std.common.ui.draw_ir.{
+    DrawIrBatch,
+    DrawIrCommand,
+    DrawIrComposition,
+    DrawIrPoint,
+    DrawIrRect,
+    DrawIrStyleProp,
+    Simple2dDrawIrCompositionPlan,
+    Simple2dDrawIrPlan,
+    draw_ir_command_has_unsupported_v4_state,
+    draw_ir_no_rect,
+    draw_ir_parse_dash_runs,
+    draw_ir_rect_bounds,
+    draw_ir_rect_intersection,
+    draw_ir_rect_translate,
+    simple_2d_draw_ir_adv_composition_plan,
+    simple_2d_draw_ir_adv_plan
+}
+use std.gc_async_mut.gpu.engine2d.backend.{Engine2DReadback, engine2d_readback}
+use std.gc_async_mut.gpu.engine2d.backend_software.{SoftwareBackend}
+
+val _SW_CMD_RECT: text = "rect"
+val _SW_CMD_TEXT: text = "text"
+val _SW_CMD_EDGE: text = "edge"
+val _SW_CMD_IMAGE: text = "image"
+val _SW_EDGE_STRAIGHT: text = "straight"
+val _SW_DRAW_IR_MAX_STYLE_BYTES: i64 = 65536
+val _SW_DRAW_IR_MAX_FONT_SIZE: i32 = 512
+val _SW_DRAW_IR_DEFAULT_FONT_SIZE: i32 = 12
+
+struct SoftwareDrawIrImage:
+    image_uri: text
+    width: i32
+    height: i32
+    pixels: [u32]
+    opaque: bool
+
+struct SoftwareDrawIrResult:
+    schema: text
+    unit_id: text
+    selected_backend: text
+    fallback_required: bool
+    fallback_reason: text
+    rendered_command_count: i32
+    skipped_command_count: i32
+    unsupported_kinds: text
+    pixels: [u32]
+    readback_source: text
+    readback_checksum: i64
+    frame_width: i32
+    frame_height: i32
+
+struct SoftwareDrawIrOwnerResult:
+    backend: SoftwareBackend
+    result: SoftwareDrawIrResult
+
+struct _SwDrawIrLoopOutcome:
+    backend: SoftwareBackend
+    rendered: i32
+    skipped: i32
+    unsupported_kinds: text
+
+struct _SwDrawIrLinearStroke:
+    valid: bool
+    color: u32
+    width: i32
+    points: [DrawIrPoint]
+
+fn software_draw_ir_image(image_uri: text, width: i32, height: i32, mut pixels: [u32]) -> SoftwareDrawIrImage:
+    var opaque = (
+        width > 0 and height > 0 and
+        pixels.len().to_i64() == width.to_i64() * height.to_i64())
+    if opaque:
+        for pixel in pixels:
+            if (((pixel as i64) >> 24) & 255) != 255:
+                opaque = false
+                break
+    SoftwareDrawIrImage(
+        image_uri: image_uri,
+        width: width,
+        height: height,
+        pixels: pixels,
+        opaque: opaque
+    )
+
+fn _sw_has_visible_alpha(color: u32) -> bool:
+    (((color as i64) >> 24) & 255) != 0
+
+fn _sw_scale_color_alpha(color: u32, opacity_milli: i32) -> u32:
+    if opacity_milli >= 1000:
+        return color
+    val rgb = (color as i64) & 16777215
+    if opacity_milli <= 0:
+        return rgb as u32
+    val a = ((color as i64) >> 24) & 255
+    val scaled = (a * opacity_milli.to_i64()) / 1000
+    val clamped = if scaled < 0: 0 else if scaled > 255: 255 else: scaled
+    ((clamped << 24) | rgb) as u32
+
+fn _sw_style_value(mut props: [DrawIrStyleProp], key: text) -> text:
+    for prop in props:
+        val prop_key: text = prop.key
+        if prop_key == key:
+            val prop_value: text = prop.value
+            return prop_value
+    ""
+
+fn _sw_nth_int(value: text, n: i32, fallback: i64) -> i64:
+    if value.byte_len() == 0 or value.byte_len() > _SW_DRAW_IR_MAX_STYLE_BYTES:
+        return fallback
+    var count: i32 = 0
+    var idx: i64 = 0
+    val length = value.byte_len()
+    while idx < length:
+        val ch0: i64 = value.byte_at(idx)
+        val is_digit = ch0 >= 48 and ch0 <= 57
+        var sign_ok = false
+        if (ch0 == 45 or ch0 == 43) and idx + 1 < length:
+            val nxt: i64 = value.byte_at(idx + 1)
+            sign_ok = nxt >= 48 and nxt <= 57
+        if is_digit or sign_ok:
+            val negative = ch0 == 45
+            if ch0 == 45 or ch0 == 43:
+                idx = idx + 1
+            var acc: i64 = 0
+            while idx < length:
+                val ch: i64 = value.byte_at(idx)
+                if ch >= 48 and ch <= 57:
+                    val digit = ch - 48
+                    if acc > (9223372036854775807 - digit) / 10:
+                        return fallback
+                    acc = acc * 10 + digit
+                    idx = idx + 1
+                else:
+                    break
+            if negative:
+                acc = 0 - acc
+            if count == n:
+                return acc
+            count = count + 1
+        else:
+            idx = idx + 1
+    fallback
+
+fn _sw_text_font_size(mut style: [DrawIrStyleProp]) -> i32:
+    val raw = _sw_style_value(style, "font-size")
+    if raw == "":
+        return _SW_DRAW_IR_DEFAULT_FONT_SIZE
+    val parsed = _sw_nth_int(raw, 0, -1)
+    if parsed <= 0:
+        return _SW_DRAW_IR_DEFAULT_FONT_SIZE
+    if parsed > _SW_DRAW_IR_MAX_FONT_SIZE.to_i64():
+        return _SW_DRAW_IR_MAX_FONT_SIZE
+    parsed as i32
+
+fn _sw_command_opacity_milli(mut style: [DrawIrStyleProp]) -> i32:
+    val raw = _sw_style_value(style, "opacity-milli")
+    if raw == "":
+        return 1000
+    val parsed = _sw_nth_int(raw, 0, 1000)
+    if parsed <= 0:
+        return 0
+    if parsed >= 1000:
+        return 1000
+    parsed as i32
+
+fn _sw_note_unsupported(kinds: text, kind: text) -> text:
+    if kind == "" or kind == "none":
+        return kinds
+    if kinds == "" or kinds == "none":
+        return kind
+    if ("," + kinds + ",").contains("," + kind + ","):
+        return kinds
+    kinds + "," + kind
+
+fn _sw_merge_unsupported(existing: text, incoming: text) -> text:
+    if incoming == "" or incoming == "none":
+        return existing
+    var out = existing
+    for part in incoming.split(","):
+        out = _sw_note_unsupported(out, part)
+    out
+
+fn _sw_append_unsupported_reason(reason: text, unsupported_kinds: text) -> text:
+    if unsupported_kinds == "" or unsupported_kinds == "none":
+        return reason
+    val suffix = "unsupported Draw IR commands skipped: {unsupported_kinds}"
+    if reason == "":
+        return suffix
+    "{reason}; {suffix}"
+
+fn _sw_resolve_image_index(images: [SoftwareDrawIrImage], image_uri: text) -> i32:
+    var idx = 0
+    while idx < images.len():
+        if images[idx].image_uri == image_uri:
+            return idx
+        idx = idx + 1
+    -1
+
+fn _sw_valid_image(img: SoftwareDrawIrImage) -> bool:
+    img.width > 0 and img.height > 0 and img.pixels.len().to_i64() == img.width.to_i64() * img.height.to_i64()
+
+fn _sw_command_unsupported_feature(mut command: DrawIrCommand) -> text:
+    if draw_ir_command_has_unsupported_v4_state(command):
+        return "v4-state"
+    val has_frac = match command.fractional_geometry:
+        case Some(_): true
+        case None: false
+    if has_frac:
+        return "fractional-geometry"
+    if command.has_transform:
+        return "transform"
+    if _sw_style_value(command.computed_style, "wm-material-request") != "" or _sw_style_value(command.computed_style, "backdrop-filter-capability") != "":
+        return "glass-material"
+    if _sw_style_value(command.computed_style, "backdrop-filter") != "":
+        return "backdrop-filter"
+    if _sw_style_value(command.computed_style, "background-gradient-layer-geometry") != "":
+        return "gradient-layer"
+    if _sw_style_value(command.computed_style, "text-clip-key") != "":
+        return "text-clip"
+    if _sw_style_value(command.computed_style, "paint-affine-layer") != "":
+        return "affine-layer"
+    if _sw_style_value(command.computed_style, "round-clip") != "":
+        return "round-clip"
+    ""
+
+fn _sw_restore_clip(backend: SoftwareBackend, clip: DrawIrRect) -> SoftwareBackend:
+    var sw = backend
+    if clip.present:
+        sw.set_clip(clip.x, clip.y, clip.width, clip.height)
+    else:
+        sw.clear_clip()
+    sw
+
+fn _sw_clamp_radius(radius: i32, w: i32, h: i32) -> i32:
+    if radius <= 0 or w <= 0 or h <= 0:
+        return 0
+    var r = radius
+    if r > w / 2:
+        r = w / 2
+    if r > h / 2:
+        r = h / 2
+    r
+
+fn _sw_render_rect_borders(backend: SoftwareBackend, mut style: [DrawIrStyleProp], x: i32, y: i32, w: i32, h: i32, radius: i32, opacity_milli: i32) -> SoftwareBackend:
+    var sw = backend
+    if w <= 0 or h <= 0:
+        return sw
+    val default_w = _sw_nth_int(_sw_style_value(style, "border-width"), 0, 0)
+    val default_c = _sw_nth_int(_sw_style_value(style, "border-color"), 0, 0)
+    val top_w64 = _sw_nth_int(_sw_style_value(style, "border-top-width"), 0, default_w)
+    val right_w64 = _sw_nth_int(_sw_style_value(style, "border-right-width"), 0, default_w)
+    val bottom_w64 = _sw_nth_int(_sw_style_value(style, "border-bottom-width"), 0, default_w)
+    val left_w64 = _sw_nth_int(_sw_style_value(style, "border-left-width"), 0, default_w)
+    val top_w: i32 = if top_w64 > 0: top_w64 as i32 else: 0i32
+    val right_w: i32 = if right_w64 > 0: right_w64 as i32 else: 0i32
+    val bottom_w: i32 = if bottom_w64 > 0: bottom_w64 as i32 else: 0i32
+    val left_w: i32 = if left_w64 > 0: left_w64 as i32 else: 0i32
+    if top_w == 0 and right_w == 0 and bottom_w == 0 and left_w == 0:
+        return sw
+    val top_c64 = _sw_nth_int(_sw_style_value(style, "border-top-color"), 0, default_c)
+    val right_c64 = _sw_nth_int(_sw_style_value(style, "border-right-color"), 0, default_c)
+    val bottom_c64 = _sw_nth_int(_sw_style_value(style, "border-bottom-color"), 0, default_c)
+    val left_c64 = _sw_nth_int(_sw_style_value(style, "border-left-color"), 0, default_c)
+    val top_c = if top_c64 >= 0 and top_c64 <= 4294967295: _sw_scale_color_alpha(top_c64 as u32, opacity_milli) else: 0u32
+    val right_c = if right_c64 >= 0 and right_c64 <= 4294967295: _sw_scale_color_alpha(right_c64 as u32, opacity_milli) else: 0u32
+    val bottom_c = if bottom_c64 >= 0 and bottom_c64 <= 4294967295: _sw_scale_color_alpha(bottom_c64 as u32, opacity_milli) else: 0u32
+    val left_c = if left_c64 >= 0 and left_c64 <= 4294967295: _sw_scale_color_alpha(left_c64 as u32, opacity_milli) else: 0u32
+    if (radius > 0 and top_w > 0 and top_w == right_w and top_w == bottom_w and top_w == left_w and
+        top_c == right_c and top_c == bottom_c and top_c == left_c and _sw_has_visible_alpha(top_c)):
+        sw.draw_rounded_rect_outline(x, y, w, h, radius, top_c, top_w)
+        return sw
+    if top_w > 0 and _sw_has_visible_alpha(top_c):
+        val clamped_top = if top_w > h: h else: top_w
+        sw.draw_rect_filled(x, y, w, clamped_top, top_c)
+    if bottom_w > 0 and _sw_has_visible_alpha(bottom_c):
+        val clamped_bottom = if bottom_w > h: h else: bottom_w
+        sw.draw_rect_filled(x, y + h - clamped_bottom, w, clamped_bottom, bottom_c)
+    val mid_h = h - top_w - bottom_w
+    if left_w > 0 and mid_h > 0 and _sw_has_visible_alpha(left_c):
+        val clamped_left = if left_w > w: w else: left_w
+        sw.draw_rect_filled(x, y + top_w, clamped_left, mid_h, left_c)
+    if right_w > 0 and mid_h > 0 and _sw_has_visible_alpha(right_c):
+        val clamped_right = if right_w > w: w else: right_w
+        sw.draw_rect_filled(x + w - clamped_right, y + top_w, clamped_right, mid_h, right_c)
+    sw
+
+fn _sw_render_rect_command(backend: SoftwareBackend, mut command: DrawIrCommand, x: i32, y: i32, offset_x: i32, offset_y: i32) -> SoftwareBackend:
+    var sw = backend
+    val opacity_milli = _sw_command_opacity_milli(command.computed_style)
+    if opacity_milli <= 0:
+        return sw
+    val dash = draw_ir_parse_dash_runs(command)
+    if dash.valid:
+        for run in dash.runs:
+            val run_color = _sw_scale_color_alpha(run.color, opacity_milli)
+            if run.width > 0 and run.height > 0 and _sw_has_visible_alpha(run_color):
+                sw.draw_rect_filled(run.x + offset_x, run.y + offset_y, run.width, run.height, run_color)
+        return sw
+    val w = command.width
+    val h = command.height
+    if w <= 0 or h <= 0:
+        return sw
+    val raw_radius = _sw_nth_int(_sw_style_value(command.computed_style, "border-radius"), 0, 0)
+    val radius = _sw_clamp_radius(if raw_radius > 0 and raw_radius <= 2147483647: raw_radius as i32 else: 0i32, w, h)
+    val fill_color = _sw_scale_color_alpha(command.color, opacity_milli)
+    if _sw_has_visible_alpha(fill_color):
+        if radius > 0:
+            sw.draw_rounded_rect(x, y, w, h, radius, fill_color)
+        else:
+            sw.draw_rect_filled(x, y, w, h, fill_color)
+    if command.computed_style.len() > 0:
+        sw = _sw_render_rect_borders(sw, command.computed_style, x, y, w, h, radius, opacity_milli)
+    sw
+
+fn _sw_linear_stroke(mut command: DrawIrCommand, offset_x: i32, offset_y: i32) -> _SwDrawIrLinearStroke:
+    var points: [DrawIrPoint] = command.points
+    if command.kind == _SW_CMD_EDGE:
+        if val Some(edge) = command.edge:
+            if edge.routing != _SW_EDGE_STRAIGHT:
+                return _SwDrawIrLinearStroke(valid: false, color: 0u32, width: 1, points: [])
+            points = edge.points
+        else:
+            return _SwDrawIrLinearStroke(valid: false, color: 0u32, width: 1, points: [])
+    if points.len() < 2:
+        return _SwDrawIrLinearStroke(valid: false, color: 0u32, width: 1, points: [])
+    val stroke_text = _sw_style_value(command.computed_style, "stroke-color")
+    val color_text = if stroke_text != "": stroke_text else: _sw_style_value(command.computed_style, "color")
+    var color: u32 = 0u32
+    if color_text != "":
+        val color_i64 = _sw_nth_int(color_text, 0, -1)
+        if color_i64 < 0 or color_i64 > 4294967295:
+            return _SwDrawIrLinearStroke(valid: false, color: 0u32, width: 1, points: [])
+        color = color_i64 as u32
+    elif _sw_has_visible_alpha(command.color):
+        color = command.color
+    else:
+        return _SwDrawIrLinearStroke(valid: false, color: 0u32, width: 1, points: [])
+    val width_text = _sw_style_value(command.computed_style, "stroke-width")
+    var stroke_width: i32 = 1
+    if width_text != "":
+        val parsed_w = _sw_nth_int(width_text, 0, -1)
+        if parsed_w <= 0 or parsed_w > 256:
+            return _SwDrawIrLinearStroke(valid: false, color: 0u32, width: 1, points: [])
+        stroke_width = parsed_w as i32
+    val opacity_milli = _sw_command_opacity_milli(command.computed_style)
+    color = _sw_scale_color_alpha(color, opacity_milli)
+    var shifted: [DrawIrPoint] = []
+    for point in points:
+        val sx = point.x.to_i64() + offset_x.to_i64()
+        val sy = point.y.to_i64() + offset_y.to_i64()
+        if sx < -2147483648 or sx > 2147483647 or sy < -2147483648 or sy > 2147483647:
+            return _SwDrawIrLinearStroke(valid: false, color: 0u32, width: 1, points: [])
+        shifted.push(DrawIrPoint(x: sx as i32, y: sy as i32))
+    _SwDrawIrLinearStroke(valid: true, color: color, width: stroke_width, points: shifted)
+
+fn _sw_render_text_command(backend: SoftwareBackend, mut command: DrawIrCommand, x: i32, y: i32, effective_clip: DrawIrRect) -> SoftwareBackend:
+    var sw = backend
+    if command.text_value.len() == 0:
+        return sw
+    val opacity_milli = _sw_command_opacity_milli(command.computed_style)
+    val color = _sw_scale_color_alpha(command.color, opacity_milli)
+    if not _sw_has_visible_alpha(color):
+        return sw
+    val font_size = _sw_text_font_size(command.computed_style)
+    if command.width > 0:
+        val band = draw_ir_rect_intersection(
+            effective_clip,
+            draw_ir_rect_bounds(x, 0, command.width, sw.height())
+        )
+        if band.width <= 0 or band.height <= 0:
+            return sw
+        sw.set_clip(band.x, band.y, band.width, band.height)
+        sw.draw_text(x, y, command.text_value, color, font_size)
+        sw = _sw_restore_clip(sw, effective_clip)
+    else:
+        sw.draw_text(x, y, command.text_value, color, font_size)
+    sw
+
+fn _sw_render_image_command(backend: SoftwareBackend, img: SoftwareDrawIrImage, mut command: DrawIrCommand, dx: i32, dy: i32, effective_clip: DrawIrRect, blend_images: bool) -> SoftwareBackend:
+    var sw = backend
+    val dw = command.width
+    val dh = command.height
+    if dw <= 0 or dh <= 0:
+        return sw
+    val opacity_milli = _sw_command_opacity_milli(command.computed_style)
+    if opacity_milli <= 0:
+        return sw
+    var src_x: i32 = 0
+    var src_y: i32 = 0
+    var src_w: i32 = img.width
+    var src_h: i32 = img.height
+    val raw_sx = _sw_style_value(command.computed_style, "src-x")
+    val raw_sy = _sw_style_value(command.computed_style, "src-y")
+    val raw_sw = _sw_style_value(command.computed_style, "src-width")
+    val raw_sh = _sw_style_value(command.computed_style, "src-height")
+    val has_src_subrect = raw_sx != "" or raw_sy != "" or raw_sw != "" or raw_sh != ""
+    if has_src_subrect:
+        val sx64 = _sw_nth_int(raw_sx, 0, 0)
+        val sy64 = _sw_nth_int(raw_sy, 0, 0)
+        val sw64 = _sw_nth_int(raw_sw, 0, img.width.to_i64())
+        val sh64 = _sw_nth_int(raw_sh, 0, img.height.to_i64())
+        if sx64 < 0 or sy64 < 0 or sw64 <= 0 or sh64 <= 0:
+            return sw
+        if sx64 + sw64 > img.width.to_i64() or sy64 + sh64 > img.height.to_i64():
+            return sw
+        src_x = sx64 as i32
+        src_y = sy64 as i32
+        src_w = sw64 as i32
+        src_h = sh64 as i32
+    val needs_blend = (
+        blend_images or
+        not img.opaque or
+        opacity_milli < 1000 or
+        _sw_style_value(command.computed_style, "blend-mode") == "alpha")
+    if not has_src_subrect and opacity_milli >= 1000:
+        if dw == img.width and dh == img.height:
+            if needs_blend:
+                sw.draw_image_blend(dx, dy, img.width, img.height, img.pixels)
+            else:
+                sw.draw_image(dx, dy, img.width, img.height, img.pixels)
+            return sw
+        if not needs_blend:
+            sw.draw_image_scaled(dx, dy, dw, dh, img.width, img.height, img.pixels)
+            return sw
+    var vis = draw_ir_rect_intersection(
+        draw_ir_rect_bounds(dx, dy, dw, dh),
+        draw_ir_rect_bounds(0, 0, sw.width(), sw.height())
+    )
+    if effective_clip.present:
+        vis = draw_ir_rect_intersection(vis, effective_clip)
+    if vis.width <= 0 or vis.height <= 0:
+        return sw
+    val area = vis.width.to_i64() * vis.height.to_i64()
+    if area <= 0 or area > 2147483647:
+        return sw
+    var cropped: [u32] = [0u32; area]
+    val img_len = img.pixels.len().to_i64()
+    val img_w64 = img.width.to_i64()
+    val dw64 = dw.to_i64()
+    val dh64 = dh.to_i64()
+    val sw64 = src_w.to_i64()
+    val sh64 = src_h.to_i64()
+    var write_idx: i64 = 0
+    var row: i32 = 0
+    while row < vis.height:
+        val rel_y = (vis.y - dy + row).to_i64()
+        val sy = src_y.to_i64() + (rel_y * sh64) / dh64
+        var col: i32 = 0
+        while col < vis.width:
+            val rel_x = (vis.x - dx + col).to_i64()
+            val sx = src_x.to_i64() + (rel_x * sw64) / dw64
+            val src_idx = sy * img_w64 + sx
+            var px = if src_idx >= 0 and src_idx < img_len: img.pixels[src_idx as i32] else: 0u32
+            if opacity_milli < 1000:
+                px = _sw_scale_color_alpha(px, opacity_milli)
+            cropped[write_idx] = px
+            write_idx = write_idx + 1
+            col = col + 1
+        row = row + 1
+    if needs_blend:
+        sw.draw_image_blend(vis.x, vis.y, vis.width, vis.height, cropped)
+    else:
+        sw.draw_image(vis.x, vis.y, vis.width, vis.height, cropped)
+    sw
+
+fn _sw_render_commands(
+    backend: SoftwareBackend,
+    commands: [DrawIrCommand],
+    offset_x: i32,
+    offset_y: i32,
+    images: [SoftwareDrawIrImage],
+    active_clip: DrawIrRect,
+    blend_images: bool
+) -> _SwDrawIrLoopOutcome:
+    var sw = backend
+    var rendered: i32 = 0
+    var skipped: i32 = 0
+    var unsupported = ""
+    var idx = 0
+    while idx < commands.len():
+        var command = commands[idx]
+        val feature_err = _sw_command_unsupported_feature(command)
+        if feature_err != "":
+            skipped = skipped + 1
+            unsupported = _sw_note_unsupported(unsupported, feature_err)
+            idx = idx + 1
+            continue
+        val kind = command.kind
+        val supported = (
+            kind == _SW_CMD_RECT or
+            kind == _SW_CMD_EDGE or
+            kind == _SW_CMD_TEXT or
+            kind == _SW_CMD_IMAGE)
+        if not supported:
+            skipped = skipped + 1
+            unsupported = _sw_note_unsupported(unsupported, kind)
+            idx = idx + 1
+            continue
+        var effective_clip = active_clip
+        var clip_changed = false
+        if command.clip_rect.present:
+            effective_clip = draw_ir_rect_intersection(
+                draw_ir_rect_translate(command.clip_rect, offset_x, offset_y),
+                active_clip
+            )
+            if effective_clip.width <= 0 or effective_clip.height <= 0:
+                if kind == _SW_CMD_IMAGE:
+                    val img_idx = _sw_resolve_image_index(images, command.image_uri)
+                    if img_idx < 0 or not _sw_valid_image(images[img_idx]):
+                        skipped = skipped + 1
+                        unsupported = _sw_note_unsupported(unsupported, kind)
+                    else:
+                        rendered = rendered + 1
+                elif kind == _SW_CMD_EDGE:
+                    val stroke_check = _sw_linear_stroke(command, offset_x, offset_y)
+                    if not stroke_check.valid:
+                        skipped = skipped + 1
+                        unsupported = _sw_note_unsupported(unsupported, kind)
+                    else:
+                        rendered = rendered + 1
+                else:
+                    rendered = rendered + 1
+                idx = idx + 1
+                continue
+            sw.set_clip(effective_clip.x, effective_clip.y, effective_clip.width, effective_clip.height)
+            clip_changed = true
+        val x = command.x + offset_x
+        val y = command.y + offset_y
+        if kind == _SW_CMD_RECT:
+            sw = _sw_render_rect_command(sw, command, x, y, offset_x, offset_y)
+            rendered = rendered + 1
+        elif kind == _SW_CMD_EDGE:
+            val stroke = _sw_linear_stroke(command, offset_x, offset_y)
+            if not stroke.valid:
+                skipped = skipped + 1
+                unsupported = _sw_note_unsupported(unsupported, kind)
+            else:
+                if _sw_has_visible_alpha(stroke.color):
+                    var seg = 0
+                    while seg < stroke.points.len() - 1:
+                        val p0 = stroke.points[seg]
+                        val p1 = stroke.points[seg + 1]
+                        sw.draw_line(p0.x, p0.y, p1.x, p1.y, stroke.color, stroke.width)
+                        seg = seg + 1
+                rendered = rendered + 1
+        elif kind == _SW_CMD_TEXT:
+            sw = _sw_render_text_command(sw, command, x, y, effective_clip)
+            rendered = rendered + 1
+        elif kind == _SW_CMD_IMAGE:
+            val img_idx = _sw_resolve_image_index(images, command.image_uri)
+            if img_idx >= 0 and _sw_valid_image(images[img_idx]):
+                sw = _sw_render_image_command(sw, images[img_idx], command, x, y, effective_clip, blend_images)
+                rendered = rendered + 1
+            else:
+                skipped = skipped + 1
+                unsupported = _sw_note_unsupported(unsupported, kind)
+        if clip_changed:
+            sw = _sw_restore_clip(sw, active_clip)
+        idx = idx + 1
+    _SwDrawIrLoopOutcome(
+        backend: sw,
+        rendered: rendered,
+        skipped: skipped,
+        unsupported_kinds: if unsupported == "": "none" else: unsupported
+    )
+
+fn _sw_render_batch(
+    backend: SoftwareBackend,
+    batch: DrawIrBatch,
+    images: [SoftwareDrawIrImage]
+) -> _SwDrawIrLoopOutcome:
+    var sw = backend
+    val emb = batch.embedding
+    val opacity_milli = emb.opacity_milli
+    if opacity_milli <= 0:
+        # Fully transparent batch paints no pixels, but still validates
+        # unsupported commands honestly.
+        var rendered: i32 = 0
+        var skipped: i32 = 0
+        var unsupported = ""
+        var i = 0
+        while i < batch.commands.len():
+            var cmd = batch.commands[i]
+            val feat = _sw_command_unsupported_feature(cmd)
+            if feat != "":
+                skipped = skipped + 1
+                unsupported = _sw_note_unsupported(unsupported, feat)
+            elif (cmd.kind == _SW_CMD_RECT or cmd.kind == _SW_CMD_TEXT):
+                rendered = rendered + 1
+            elif cmd.kind == _SW_CMD_EDGE:
+                val st = _sw_linear_stroke(cmd, emb.x, emb.y)
+                if st.valid:
+                    rendered = rendered + 1
+                else:
+                    skipped = skipped + 1
+                    unsupported = _sw_note_unsupported(unsupported, cmd.kind)
+            elif cmd.kind == _SW_CMD_IMAGE:
+                val idx = _sw_resolve_image_index(images, cmd.image_uri)
+                if idx >= 0 and _sw_valid_image(images[idx]):
+                    rendered = rendered + 1
+                else:
+                    skipped = skipped + 1
+                    unsupported = _sw_note_unsupported(unsupported, cmd.kind)
+            else:
+                skipped = skipped + 1
+                unsupported = _sw_note_unsupported(unsupported, cmd.kind)
+            i = i + 1
+        return _SwDrawIrLoopOutcome(
+            backend: sw,
+            rendered: rendered,
+            skipped: skipped,
+            unsupported_kinds: if unsupported == "": "none" else: unsupported
+        )
+    if opacity_milli < 1000 and emb.width > 0 and emb.height > 0:
+        var child = SoftwareBackend.create()
+        val ok = child.init_with_initial_color(emb.width, emb.height, 0u32)
+        if not ok:
+            return _SwDrawIrLoopOutcome(
+                backend: sw,
+                rendered: 0,
+                skipped: batch.commands.len() as i32,
+                unsupported_kinds: "offscreen-init-failed"
+            )
+        val inner = _sw_render_commands(
+            child, batch.commands, 0, 0, images, draw_ir_no_rect(), true
+        )
+        child = inner.backend
+        child.scale_alpha_in_place(opacity_milli)
+        val child_pixels = child.read_pixels()
+        child.shutdown()
+        if emb.clip:
+            sw.set_clip(emb.x, emb.y, emb.width, emb.height)
+        sw.draw_image_blend(emb.x, emb.y, emb.width, emb.height, child_pixels)
+        if emb.clip:
+            sw.clear_clip()
+        return _SwDrawIrLoopOutcome(
+            backend: sw,
+            rendered: inner.rendered,
+            skipped: inner.skipped,
+            unsupported_kinds: inner.unsupported_kinds
+        )
+    var active_clip = draw_ir_no_rect()
+    if emb.clip:
+        val cw: i32 = if emb.width > 0: emb.width else: 0i32
+        val ch: i32 = if emb.height > 0: emb.height else: 0i32
+        active_clip = draw_ir_rect_bounds(emb.x, emb.y, cw, ch)
+        sw.set_clip(active_clip.x, active_clip.y, active_clip.width, active_clip.height)
+    val blend_images = emb.surface_id != ""
+    val outcome = _sw_render_commands(
+        sw, batch.commands, emb.x, emb.y, images, active_clip, blend_images
+    )
+    sw = outcome.backend
+    if emb.clip:
+        sw.clear_clip()
+    _SwDrawIrLoopOutcome(
+        backend: sw,
+        rendered: outcome.rendered,
+        skipped: outcome.skipped,
+        unsupported_kinds: outcome.unsupported_kinds
+    )
+
+fn _sw_build_batch_result(
+    plan: Simple2dDrawIrPlan,
+    rendered: i32,
+    skipped: i32,
+    unsupported_kinds: text,
+    readback: Engine2DReadback,
+    frame_w: i32,
+    frame_h: i32
+) -> SoftwareDrawIrResult:
+    val has_unsupported = skipped > 0 and unsupported_kinds != "none" and unsupported_kinds != ""
+    SoftwareDrawIrResult(
+        schema: plan.schema,
+        unit_id: plan.batch_id,
+        selected_backend: "software",
+        fallback_required: plan.fallback_required or has_unsupported,
+        fallback_reason: _sw_append_unsupported_reason(plan.fallback_reason, unsupported_kinds),
+        rendered_command_count: rendered,
+        skipped_command_count: skipped,
+        unsupported_kinds: if unsupported_kinds == "": "none" else: unsupported_kinds,
+        pixels: readback.pixels,
+        readback_source: readback.source,
+        readback_checksum: readback.checksum,
+        frame_width: frame_w,
+        frame_height: frame_h
+    )
+
+fn _sw_build_composition_result(
+    plan: Simple2dDrawIrCompositionPlan,
+    rendered: i32,
+    skipped: i32,
+    unsupported_kinds: text,
+    readback: Engine2DReadback,
+    frame_w: i32,
+    frame_h: i32
+) -> SoftwareDrawIrResult:
+    val has_unsupported = skipped > 0 and unsupported_kinds != "none" and unsupported_kinds != ""
+    SoftwareDrawIrResult(
+        schema: plan.schema,
+        unit_id: plan.composition_id,
+        selected_backend: "software",
+        fallback_required: plan.fallback_required or has_unsupported,
+        fallback_reason: _sw_append_unsupported_reason(plan.fallback_reason, unsupported_kinds),
+        rendered_command_count: rendered,
+        skipped_command_count: skipped,
+        unsupported_kinds: if unsupported_kinds == "": "none" else: unsupported_kinds,
+        pixels: readback.pixels,
+        readback_source: readback.source,
+        readback_checksum: readback.checksum,
+        frame_width: frame_w,
+        frame_height: frame_h
+    )
+
+fn software_draw_ir_batch_owner_with_images(
+    backend: SoftwareBackend,
+    batch: DrawIrBatch,
+    images: [SoftwareDrawIrImage]
+) -> SoftwareDrawIrOwnerResult:
+    val plan = simple_2d_draw_ir_adv_plan(batch, false)
+    var sw = backend
+    if not sw.initialized or sw.width() <= 0 or sw.height() <= 0:
+        val res = _sw_build_batch_result(
+            plan, 0, batch.commands.len() as i32, "uninitialized-backend",
+            engine2d_readback([], "uninitialized"), 0, 0
+        )
+        return SoftwareDrawIrOwnerResult(backend: sw, result: res)
+    val outcome = _sw_render_batch(sw, batch, images)
+    sw = outcome.backend
+    val readback = sw.read_pixels_with_source()
+    val res = _sw_build_batch_result(
+        plan, outcome.rendered, outcome.skipped, outcome.unsupported_kinds,
+        readback, sw.width(), sw.height()
+    )
+    SoftwareDrawIrOwnerResult(backend: sw, result: res)
+
+fn software_draw_ir_batch_with_images(
+    backend: SoftwareBackend,
+    batch: DrawIrBatch,
+    images: [SoftwareDrawIrImage]
+) -> SoftwareDrawIrResult:
+    val owned = software_draw_ir_batch_owner_with_images(backend, batch, images)
+    val sw = owned.backend
+    val res = owned.result
+    if sw.initialized and res.pixels.len().to_i64() == sw.width().to_i64() * sw.height().to_i64():
+        backend.draw_image(0, 0, sw.width(), sw.height(), res.pixels)
+    res
+
+fn software_draw_ir_batch(
+    backend: SoftwareBackend,
+    batch: DrawIrBatch
+) -> SoftwareDrawIrResult:
+    var images: [SoftwareDrawIrImage] = []
+    software_draw_ir_batch_with_images(backend, batch, images)
+
+fn software_draw_ir_composition_owner_with_images(
+    backend: SoftwareBackend,
+    composition: DrawIrComposition,
+    images: [SoftwareDrawIrImage]
+) -> SoftwareDrawIrOwnerResult:
+    val plan = simple_2d_draw_ir_adv_composition_plan(composition, false)
+    var sw = backend
+    if not sw.initialized or sw.width() <= 0 or sw.height() <= 0:
+        var total_cmds: i32 = 0
+        for b in composition.batches:
+            total_cmds = total_cmds + (b.commands.len() as i32)
+        val res = _sw_build_composition_result(
+            plan, 0, total_cmds, "uninitialized-backend",
+            engine2d_readback([], "uninitialized"), 0, 0
+        )
+        return SoftwareDrawIrOwnerResult(backend: sw, result: res)
+    var rendered: i32 = 0
+    var skipped: i32 = 0
+    var unsupported = ""
+    var bi = 0
+    while bi < composition.batches.len():
+        val outcome = _sw_render_batch(sw, composition.batches[bi], images)
+        sw = outcome.backend
+        rendered = rendered + outcome.rendered
+        skipped = skipped + outcome.skipped
+        unsupported = _sw_merge_unsupported(unsupported, outcome.unsupported_kinds)
+        bi = bi + 1
+    val readback = sw.read_pixels_with_source()
+    sw.present()
+    val res = _sw_build_composition_result(
+        plan, rendered, skipped,
+        if unsupported == "": "none" else: unsupported,
+        readback, sw.width(), sw.height()
+    )
+    SoftwareDrawIrOwnerResult(backend: sw, result: res)
+
+fn software_draw_ir_composition_with_images(
+    backend: SoftwareBackend,
+    composition: DrawIrComposition,
+    images: [SoftwareDrawIrImage]
+) -> SoftwareDrawIrResult:
+    val owned = software_draw_ir_composition_owner_with_images(backend, composition, images)
+    val sw = owned.backend
+    val res = owned.result
+    if sw.initialized and res.pixels.len().to_i64() == sw.width().to_i64() * sw.height().to_i64():
+        backend.draw_image(0, 0, sw.width(), sw.height(), res.pixels)
+        backend.present()
+    res
+
+fn software_draw_ir_composition(
+    backend: SoftwareBackend,
+    composition: DrawIrComposition
+) -> SoftwareDrawIrResult:
+    var images: [SoftwareDrawIrImage] = []
+    software_draw_ir_composition_with_images(backend, composition, images)
+
+fn software_draw_ir_render_composition_cleared(
+    width: i32,
+    height: i32,
+    clear_color: u32,
+    composition: DrawIrComposition,
+    images: [SoftwareDrawIrImage]
+) -> SoftwareDrawIrResult:
+    var sw = SoftwareBackend.create()
+    val ok = sw.init_with_initial_color(width, height, clear_color)
+    if not ok:
+        val plan = simple_2d_draw_ir_adv_composition_plan(composition, false)
+        var total_cmds: i32 = 0
+        for b in composition.batches:
+            total_cmds = total_cmds + (b.commands.len() as i32)
+        return _sw_build_composition_result(
+            plan, 0, total_cmds, "invalid-surface-dimensions",
+            engine2d_readback([], "invalid"), 0, 0
+        )
+    val owned = software_draw_ir_composition_owner_with_images(sw, composition, images)
+    var done_sw = owned.backend
+    done_sw.shutdown()
+    owned.result
+
+export SoftwareDrawIrImage
+export SoftwareDrawIrResult
+export SoftwareDrawIrOwnerResult
+export software_draw_ir_image
+export software_draw_ir_batch
+export software_draw_ir_batch_with_images
+export software_draw_ir_batch_owner_with_images
+export software_draw_ir_composition
+export software_draw_ir_composition_with_images
+export software_draw_ir_composition_owner_with_images
+export software_draw_ir_render_composition_cleared

@@ -74,7 +74,7 @@ use compiler.common.diagnostics.span.{Span}
 use compiler.common.dependency.visibility.{Visibility}
 use compiler.blocks.value.BlockValue
 use compiler.mir.mir_instructions.{MirPlace}
-use compiler.mir.mir_lowering_types.{MirLowering, MirError, mir_type_map_without, i64_map_without}
+use compiler.mir.mir_lowering_types.{MirLowering, MirError, DeclaredListSnapV1, mir_type_map_without, i64_map_without}
 use compiler.mir.array_move.text_accum_release_v1.{text_read_handle_v1}
 use compiler.frontend.resource_registry.{resource_is_declared, resource_method_symbol}
 use std.common.crypto.sha256.{sha256_text}
@@ -217,7 +217,81 @@ impl MirLowering:
                                 # `[u64]` promises raw words to every store and read; these are tagged.
                                 if element.kind == MirTypeKind.U64: self.read_as_list_of_any_v1(local)
                             case _: ()
-                case _: ()
+                case _:
+                    self.inferred_array_elem_state[local.id] = if self.local_is_untyped_list_v1(local.id): 2 else: 3
+
+    fn local_declared_untyped_list_v1(local_id: i64) -> bool:
+        for slot in 0..self.local_symbol_values.len():
+            if self.local_symbol_values[slot].id == local_id:
+                if val declared = self.symbols.get_symbol_type_raw(self.local_symbol_ids[slot]):
+                    if self.hir_is_untyped_list_v1(declared): return true
+        false
+
+    fn snapshot_declared_list_state_v1(boundary_id: i64) -> DeclaredListSnapV1:
+        var ids: [i64] = []
+        var states: [i64] = []
+        var hir_types: [HirType] = []
+        var has_elem_mir: [bool] = []
+        var elem_mir_types: [MirType] = []
+        var has_local_mir: [bool] = []
+        var local_mir_types: [MirType] = []
+        if self.inferred_array_elem_state.len() == 0:
+            return DeclaredListSnapV1(ids: ids, states: states, hir_types: hir_types, has_elem_mir: has_elem_mir, elem_mir_types: elem_mir_types, has_local_mir: has_local_mir, local_mir_types: local_mir_types)
+        val unit_ht = HirType(kind: HirTypeKind.Unit, span: Span.empty())
+        for id in self.inferred_array_elem_state.keys():
+            val state = self.inferred_array_elem_state[id]
+            if id < boundary_id and (state >= 3 or self.local_declared_untyped_list_v1(id)):
+                ids.push(id)
+                states.push(state)
+                if val ht = self.find_local_hir_type(id):
+                    hir_types.push(ht)
+                else:
+                    hir_types.push(unit_ht)
+                if self.runtime_elem_value_type.contains(id):
+                    has_elem_mir.push(true)
+                    elem_mir_types.push(self.runtime_elem_value_type[id])
+                else:
+                    has_elem_mir.push(false)
+                    elem_mir_types.push(MirType.i64())
+                if val mt = self.local_mir_type_of(LocalId(id: id)):
+                    has_local_mir.push(true)
+                    local_mir_types.push(mt)
+                else:
+                    has_local_mir.push(false)
+                    local_mir_types.push(MirType.i64())
+        DeclaredListSnapV1(ids: ids, states: states, hir_types: hir_types, has_elem_mir: has_elem_mir, elem_mir_types: elem_mir_types, has_local_mir: has_local_mir, local_mir_types: local_mir_types)
+
+    me restore_declared_list_state_v1(snap: DeclaredListSnapV1):
+        var i = 0
+        while i < snap.ids.len():
+            val id = snap.ids[i]
+            self.inferred_array_elem_state[id] = snap.states[i]
+            self.remember_local_hir_type(id, snap.hir_types[i], 0, 0)
+            if snap.has_elem_mir[i]:
+                self.runtime_elem_value_type[id] = snap.elem_mir_types[i]
+            else:
+                self.runtime_elem_value_type = mir_type_map_without(self.runtime_elem_value_type, id)
+            if snap.has_local_mir[i]:
+                var builder = self.builder
+                builder.set_local_type(LocalId(id: id), snap.local_mir_types[i])
+                self.builder = builder
+            i = i + 1
+
+    me join_declared_list_state_v1(alt: DeclaredListSnapV1):
+        var i = 0
+        while i < alt.ids.len():
+            val id = alt.ids[i]
+            val alt_state = alt.states[i]
+            val cur_state = if self.inferred_array_elem_state.contains(id): self.inferred_array_elem_state[id] else: 0
+            var same = cur_state == alt_state and cur_state != 2
+            if same:
+                if val cur_ht = self.find_local_hir_type(id):
+                    same = hir_types_equal(cur_ht, alt.hir_types[i])
+                else:
+                    same = false
+            if not same:
+                self.read_as_list_of_any_v1(LocalId(id: id))
+            i = i + 1
 
     fn declared_list_target_v1(target: HirExpr) -> LocalId?:
         """The local of a variable that was declared `list` with a literal."""
@@ -228,8 +302,10 @@ impl MirLowering:
         if val local = self.find_local(symbol_id):
             if self.inferred_array_elem_state.contains(local.id):
                 val state = self.inferred_array_elem_state[local.id]
-                if state >= 3 or (state == 2 and self.local_is_untyped_list_v1(local.id)):
+                if state >= 3 or (state == 2 and (self.local_is_untyped_list_v1(local.id) or self.local_declared_untyped_list_v1(local.id))):
                     return Some(local)
+            elif self.local_declared_untyped_list_v1(local.id):
+                return Some(local)
         None
 
     me declared_list_assigned_v1(target: HirExpr, value: HirExpr) -> HirExpr:
@@ -661,10 +737,7 @@ impl MirLowering:
         """A `list`. A variable that was declared `list` counts by its declaration: the
         kind recorded for it is the one stored last in the text of the program, which
         may be in a branch that did not run."""
-        for slot in 0..self.local_symbol_values.len():
-            if self.local_symbol_values[slot].id == list.id:
-                if val declared = self.symbols.get_symbol_type_raw(self.local_symbol_ids[slot]):
-                    if self.hir_is_untyped_list_v1(declared): return true
+        if self.local_declared_untyped_list_v1(list.id): return true
         if val known = self.find_local_hir_type(list.id):
             match known.kind:
                 case HirTypeKind.Array(element, _):
@@ -972,6 +1045,15 @@ impl MirLowering:
             if self.local_is_list_element_word_v1(left) and self.local_is_list_element_word_v1(right):
                 return (self.decode_erased_word_v1(left, MirType.i64()), self.decode_erased_word_v1(right, MirType.i64()))
         if left_erased == right_erased:
+            if not left_erased:
+                val lm = self.local_mir_type_of(left) ?? MirType.unit()
+                val rm = self.local_mir_type_of(right) ?? MirType.unit()
+                val left_is_f = lm.kind == MirTypeKind.F64 or lm.kind == MirTypeKind.F32
+                val right_is_f = rm.kind == MirTypeKind.F64 or rm.kind == MirTypeKind.F32
+                if left_is_f and rm.kind == MirTypeKind.I64:
+                    return (left, self.decode_erased_word_v1(right, lm))
+                if right_is_f and lm.kind == MirTypeKind.I64:
+                    return (self.decode_erased_word_v1(left, rm), right)
             return (left, right)
         val other = if left_erased: right else: left
         if self.is_runtime_value_local(other.id) or self.local_is_str(other) or self.runtime_array_locals.contains(other.id) or self.runtime_dict_locals.contains(other.id):
@@ -1600,7 +1682,10 @@ impl MirLowering:
                     case _: ()
                 val hir_v_concrete = not hir_v_skip and not self.hir_type_mentions_type_param(hir_v, self.symbols)
                 val hir_v_disc = _sffi_enum_discriminant<MirTypeKind>(hir_v_mir.kind)
-                if hir_v_concrete and (hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Bool) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Array(MirType.i64(), 0)) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Slice(MirType.i64())) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Dict(MirType.i64(), MirType.i64())) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.F64) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.F32) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Char) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.U64) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Struct(SymbolId(id: 0))) or self.mir_type_is_str(hir_v_mir)):
+                val hir_v_is_fnptr = match hir_v_mir.kind:
+                    case MirTypeKind.FuncPtr(_): true
+                    case _: false
+                if hir_v_concrete and (hir_v_is_fnptr or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Bool) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Array(MirType.i64(), 0)) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Slice(MirType.i64())) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Dict(MirType.i64(), MirType.i64())) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.F64) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.F32) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Char) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.U64) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Struct(SymbolId(id: 0))) or self.mir_type_is_str(hir_v_mir)):
                     dict_result_type = hir_v_mir
         if _sffi_enum_discriminant<MirTypeKind>(dict_result_type.kind) == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.I64):
             if val noted_value_type = self.noted_runtime_elem_type(base_local):

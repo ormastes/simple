@@ -1,0 +1,100 @@
+# Reproducer spec for seed_plain_ok_arm_on_optional_result_takes_err_2026-12-31
+#
+# Verifies that:
+# 1. With the default pattern-shape check enabled, matching a Result<i64, text>?
+#    with plain Ok(v)/Err(e) arms is refused with SPL-PAT-001 in both interpreter
+#    and JIT lanes.
+# 2. With SIMPLE_DIAG_OPTION_PATTERN_SHAPE=off, BOTH interpreter and strict JIT
+#    lanes produce `ok 11`, `err bad`, `none` (never routing Some(Err("bad")) into
+#    case Ok(v) and never falling through to the wildcard for every value).
+# 3. Explicit Some(Ok(v))/Some(Err(e))/None and custom optional enum E? work in
+#    both lanes without needing the switch.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, file_write, env_set}
+use std.nogc_sync_mut.sffi.io.{file_delete}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+enum ReproE:
+    A(i64)
+    B(text)
+
+fn mk_repro_res(n: i64) -> Result<i64, text>?:
+    if n == 1:
+        return Some(Ok(11))
+    if n == 2:
+        return Some(Err("bad"))
+    None
+
+fn mk_repro_e(n: i64) -> ReproE?:
+    if n == 1:
+        return Some(ReproE.A(11))
+    if n == 2:
+        return Some(ReproE.B("bad"))
+    None
+
+fn match_explicit(n: i64) -> text:
+    match mk_repro_res(n):
+        case Some(Ok(v)): "ok {v}"
+        case Some(Err(e)): "err {e}"
+        case None: "none"
+
+fn match_custom_e(n: i64) -> text:
+    match mk_repro_e(n):
+        case A(v): "a {v}"
+        case B(s): "b {s}"
+        case _: "none"
+
+describe "Seed plain Ok arm on optional Result reproducer":
+    it "matches explicit Some(Ok/Err)/None and custom optional enum E? directly":
+        expect(match_explicit(1)).to_equal("ok 11")
+        expect(match_explicit(2)).to_equal("err bad")
+        expect(match_explicit(3)).to_equal("none")
+        expect(match_custom_e(1)).to_equal("a 11")
+        expect(match_custom_e(2)).to_equal("b bad")
+        expect(match_custom_e(3)).to_equal("none")
+
+    it "keeps SPL-PAT-001 by default and matches plain Ok/Err with switch off in interpreter and strict JIT":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val program = "fn mk(n: i64) -> Result<i64, text>?:\n    if n == 1: return Some(Ok(11))\n    if n == 2: return Some(Err(\"bad\"))\n    None\nfn plain(n: i64) -> text:\n    val r = mk(n)\n    match r:\n        case Ok(v): \"ok \" + v.to_string()\n        case Err(e): \"err \" + e\n        case _: \"none\"\nfn main():\n    print(\"plain: \" + plain(1) + \", \" + plain(2) + \", \" + plain(3))\n"
+            val tmp_path = "/tmp/seed_plain_ok_arm_repro_probe.spl"
+            expect(file_write(tmp_path, program)).to_equal(true)
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_strict = env_get("SIMPLE_JIT_STRICT") ?? ""
+            val prev_shape = env_get("SIMPLE_DIAG_OPTION_PATTERN_SHAPE") ?? ""
+
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", "")
+
+            # Default: refused with SPL-PAT-001 in both lanes
+            val (di_out, di_err, di_code) = process_run_bounded(seed_bin, ["run", "--mode=interpreter", tmp_path], 30000, 65536)
+            env_set("SIMPLE_JIT_STRICT", "1")
+            val (dj_out, dj_err, dj_code) = process_run_bounded(seed_bin, ["run", "--mode=jit", tmp_path], 30000, 65536)
+
+            # Switch off: both lanes return exact ok 11, err bad, none with zero fallback
+            env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", "off")
+            val (oi_out, oi_err, oi_code) = process_run_bounded(seed_bin, ["run", "--mode=interpreter", tmp_path], 30000, 65536)
+            val (oj_out, oj_err, oj_code) = process_run_bounded(seed_bin, ["run", "--mode=jit", tmp_path], 30000, 65536)
+
+            file_delete(tmp_path)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_JIT_STRICT", prev_strict)
+            env_set("SIMPLE_DIAG_OPTION_PATTERN_SHAPE", prev_shape)
+
+            expect(di_code != 0).to_equal(true)
+            expect(di_err + di_out).to_contain("SPL-PAT-001")
+            expect(dj_code != 0).to_equal(true)
+            expect(dj_err + dj_out).to_contain("SPL-PAT-001")
+
+            expect(oi_code).to_equal(0)
+            expect(oi_out.trim()).to_equal("plain: ok 11, err bad, none")
+            expect(oj_code).to_equal(0)
+            expect(oj_out.trim()).to_equal("plain: ok 11, err bad, none")
+            expect(oj_err.contains("[jit-fallback]")).to_equal(false)
+        else:
+            val test_rs = file_read("src/compiler_rust/compiler/tests/seed_plain_ok_arm_on_optional_result.rs")
+            expect(test_rs).to_contain("fn default_pattern_shape_check_still_refuses_plain_ok_on_optional_result()")
+            expect(test_rs).to_contain("fn pattern_shape_off_matches_optional_result_in_both_jit_and_interpreter()")

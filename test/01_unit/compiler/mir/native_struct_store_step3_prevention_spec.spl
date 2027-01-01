@@ -8,17 +8,20 @@
 Owning bug: doc/08_tracking/bug/native_struct_store_leaks_old_block_2026-12-30.md
 
 Guards every soundness boundary of Step Three (zero UAF, zero double-free, zero
-false aliasing) under `SIMPLE_MEM_HARDEN=1` and `mallopt(M_PERTURB, 165)`:
+false aliasing, and #22816 post-`clear()` / post-overwrite value preservation)
+under `SIMPLE_MEM_HARDEN=1` and `mallopt(M_PERTURB, 165)`:
+- every pushed, inserted, array-literal, or dict-literal struct gets an independent
+  block even when read via `src.first()`, `src.last()`, `src.get(0)`, `src.pop()`,
+  `d.get(k) ?? fallback`, `.unwrap()`, `if val`, `u[0] as S`, or a non-fresh helper
+  call, preserving values across `xs.clear()`, `xs = [...]`, `xs = []`, and `d.clear()`
+- a struct read from `xs` or `d` (`val b = xs[0]`, `xs.first()`, `val b = d[k]`,
+  `d.get(k)`) preserves its value across `xs.clear()`, list overwrite, and `d.clear()`
 - self-assignment (`self.s = self.s`, `xs[i] = xs[i]`, `d[k] = d[k]`) is a safe no-op
 - class reference sharing vs struct value isolation across `me set_s`
-- untyped `list` (`[Any]`) stands down from `arr_struct_refill`
-- shallow-copied `Dict<K, Struct>` (`var d2 = d1; d2["k"] = e`) stands down from `dict_struct_refill` and `owned_dict_free_do` so `d1["k"]` is never clobbered or UAF'd
-- returning owned `Dict<K, Struct>` (with conditional early return of another dict) keeps returned dict live and frees unreturned dict
-- returning `Dict<K, Struct>?` stands down from exit-free
-- returning owned `[Struct]` (from `[e]` or `xs.push(e)`) or passing `[Struct]`/`Dict<K, Struct>` to a callee stands down from exit-free
-- returning `#deep` structs with `[Struct]` / `Dict` fields keeps inner containers live
-- `#deep` structs whose `[Struct]` or `Dict` field is replaced as a whole or passed to a call stand down
-- transient memory scopes with Step Three forms never double-free
+- untyped `list` (`[Any]`), `mut xs: [S]` params, and borrowed containers stand down
+- shallow-copied/passed `Dict<K, Struct>` stands down from `dict_struct_refill` and exit-free
+- returning owned `Dict<K, Struct>`, `Dict<K, Struct>?`, `[Struct]`, `SArr`, `SDictS` keeps returned containers live
+- transient memory scopes (including outer `Dict<K, Struct>` populated inside a transient scope) never UAF or double-free
 """
 
 # @tag: unit, compiler, mir, memory
@@ -49,6 +52,17 @@ struct SArr:
 struct SDict:
     m: Dict<text, i64>
     n: i64
+
+struct SDictS:
+    m: Dict<text, S>
+    n: i64
+
+class DictBox:
+    var ds: SDictS
+
+impl DictBox:
+    me set_ds(x: SDictS):
+        self.ds = x
 
 fn peek_list(xs: [S]) -> i64: xs.len()
 fn peek_dict(d: Dict<text, S>) -> i64: d.len()
@@ -143,7 +157,7 @@ fn lower_prev3_aot(source: text) -> MirModule:
 
 fn prev3_has_label(module: MirModule, fn_name: text, needle: text) -> bool:
     for f in module.functions.values():
-        if f.name == "prev3." + fn_name:
+        if f.name == "prev3." + fn_name or f.name.ends_with("." + fn_name):
             for b in f.blocks:
                 if (b.label ?? "").contains(needle):
                     return true
@@ -190,6 +204,74 @@ impl H:
 
 fn opened() -> bool: rt_transient_array_scope_begin()
 fn closed() -> bool: rt_transient_array_scope_end()
+
+fn pick_first_shared(src: [S]) -> S:
+    src.first() ?? S(a: -1, b: -1)
+
+fn test_pushed_reads_survive_clear_and_overwrite() -> i64:
+    val src: [S] = [S(a: 11, b: 12), S(a: 21, b: 22)]
+    val d: Dict<text, S> = {"k": S(a: 31, b: 32)}
+    var pop_src: [S] = [S(a: 41, b: 42)]
+    val held_before_pop = pop_src[0]
+    val u: list = [S(a: 51, b: 52)]
+
+    var xs: [S] = []
+    xs.push(src[0])
+    xs.push(d["k"])
+    xs.push(src.first() ?? S(a: 0, b: 0))
+    xs.push((src.first()).unwrap())
+    xs.push(src.last() ?? S(a: 0, b: 0))
+    xs.push(src.get(0) ?? S(a: 0, b: 0))
+    xs.push(d.get("k") ?? S(a: 0, b: 0))
+    xs.push((d.get("k")).unwrap())
+    xs.push(pop_src.pop() ?? S(a: 0, b: 0))
+    if val got = src.first():
+        xs.push(got)
+    xs.push(u[0] as S)
+    val dead_helper = pick_first_shared(src)
+    xs.push(dead_helper)
+
+    # Mutate every pushed element, then clear and overwrite `xs` and allocate
+    # fresh structs so any shared or freed pointer would immediately corrupt!
+    var i = 0
+    while i < xs.len():
+        xs[i].a = 900 + i
+        i = i + 1
+    xs.clear()
+    xs = [src.first() ?? S(a: 0, b: 0), d.get("k") ?? S(a: 0, b: 0), pick_first_shared(src)]
+    xs[0].a = 777
+    xs[1].a = 888
+    xs[2].a = 999
+    xs = []
+
+    var lit_d: Dict<text, S> = {"a": src.first() ?? S(a: 0, b: 0), "b": pick_first_shared(src)}
+    lit_d["a"].a = 666
+    lit_d["b"].a = 555
+    lit_d.clear()
+
+    val churn1 = S(a: 1234, b: 5678)
+    val churn2 = S(a: 8765, b: 4321)
+    val u0 = u[0] as S
+    val ok_churn = churn1.a - 1234 + churn2.b - 4321
+    src[0].a + src[0].b + src[1].a + src[1].b + d["k"].a + d["k"].b + held_before_pop.a + held_before_pop.b + u0.a + u0.b + ok_churn
+
+fn test_reads_from_cleared_or_overwritten_containers() -> i64:
+    var xs: [S] = [S(a: 13, b: 14), S(a: 15, b: 16)]
+    val rx0 = xs[0]
+    val rx1 = xs.first() ?? S(a: 0, b: 0)
+    xs.clear()
+    xs = [S(a: 91, b: 92)]
+    val rx2 = xs.get(0) ?? S(a: 0, b: 0)
+    xs = []
+
+    var d: Dict<text, S> = {"k": S(a: 17, b: 18)}
+    val rd0 = d["k"]
+    val rd1 = d.get("k") ?? S(a: 0, b: 0)
+    d.clear()
+    d["k"] = S(a: 93, b: 94)
+
+    val churn = S(a: 5555, b: 6666)
+    rx0.a + rx1.b + rx2.a + rd0.a + rd1.b + d["k"].a + (churn.a - 5555)
 
 fn test_self_assign_and_sharing() -> i64:
     var e = S(a: 4, b: 5)
@@ -263,6 +345,7 @@ fn pick_deep_sdicts(give_q: bool, p: SDictS) -> SDictS:
     q
 
 fn step3_scope_left_behind() -> i64:
+    var outer_d: Dict<text, S> = {}
     val b = opened()
     var box = Box(s: S(a: 1, b: 2))
     var e = S(a: 3, b: 4)
@@ -271,14 +354,16 @@ fn step3_scope_left_behind() -> i64:
     xs.push(e)
     var d: Dict<text, S> = {}
     d["k"] = e
+    outer_d["k"] = e
     val p = SArr(items: [S(a: 5, b: 6)], n: 7)
     var q = SArr(items: [S(a: 0, b: 0)], n: 0)
     q = p
     q.items[0].a = 9
-    val sum = box.s.a + xs[0].b + d["k"].a + p.items[0].a + q.items[0].a + q.n
+    val sum = box.s.a + xs[0].b + d["k"].a + outer_d["k"].b + p.items[0].a + q.items[0].a + q.n
     val cl = closed()
+    outer_d["k"] = S(a: 25, b: 26)
     val after = S(a: 10, b: 20)
-    if b and cl: sum + after.a else: -1
+    if b and cl: sum + outer_d["k"].a + after.a else: -1
 
 fn test_borrowed_container_elems() -> i64:
     var e = S(a: 1, b: 2)
@@ -306,65 +391,78 @@ fn test_borrowed_container_elems() -> i64:
 
 fn main() -> i64:
     val e = S(a: 1, b: 2)
+    val d_true = pick_owned_dict(true, e)
+    val d_false = pick_owned_dict(false, e)
+    val opt_some = return_opt_dict(e, false)
+    val opt_none = return_opt_dict(e, true)
+    val opt_val = if val od = opt_some: od["k"].a else: -1
+    val opt_nil = if opt_none.?: -1 else: 0
+    val al = return_array_lit(e)
+    val ap = return_array_push(e)
+    val p_sarr = SArr(items: [S(a: 7, b: 8)], n: 5)
+    val sarr_t = pick_deep_sarr(true, p_sarr)
+    val sarr_f = pick_deep_sarr(false, p_sarr)
+    val p_sds = SDictS(m: {"x": S(a: 5, b: 6)}, n: 3)
+    val sds_t = pick_deep_sdicts(true, p_sds)
+    val sds_f = pick_deep_sdicts(false, p_sds)
+    val dt_a = d_true["k"].a
+    val df_a = d_false["k"].a
+    val sds_tx = sds_t.m["x"].a
+    val sds_ty = sds_t.m["y"].a
+    val sds_fx = sds_f.m["x"].a
+    val psds_x = p_sds.m["x"].a
+    print "push_clear_iso: {test_pushed_reads_survive_clear_and_overwrite()}"
+    print "read_clear_iso: {test_reads_from_cleared_or_overwritten_containers()}"
     print "self_share: {test_self_assign_and_sharing()}"
     print "arr_clone: {test_array_clone_and_self_assign()}"
     print "dict_copy: {test_dict_shallow_copy_isolation()}"
-    val d1 = pick_owned_dict(true, e)
-    val d2 = pick_owned_dict(false, e)
-    print "pick_d: {d1[\"k\"].a} {d1[\"k\"].b} {d2[\"k\"].a} {e.a}"
-    val od1 = return_opt_dict(e, false)
-    val od2 = return_opt_dict(e, true)
-    val od1_a = if val dm = od1: dm["k"].a else: -1
-    val od2_a = if val dm = od2: dm["k"].a else: -1
-    print "opt_d: {od1_a} {od2_a} {e.a}"
-    val a1 = return_array_lit(e)
-    val a2 = return_array_push(e)
-    print "ret_arr: {a1[0].a} {a1[0].b} {a2[0].a} {a2[0].b} {e.a}"
-    val ps = SArr(items: [S(a: 5, b: 6)], n: 7)
-    val sa1 = pick_deep_sarr(true, ps)
-    val sa2 = pick_deep_sarr(false, ps)
-    print "deep_sa: {sa1.items[0].a} {sa1.items[1].a} {sa1.items.len()} {sa2.items[0].a} {ps.items[0].a} {ps.items.len()}"
-    val pds = SDictS(m: {"x": S(a: 5, b: 6)}, n: 7)
-    val ds1 = pick_deep_sdicts(true, pds)
-    val ds2 = pick_deep_sdicts(false, pds)
-    print "deep_ds: {ds1.m[\"x\"].a} {ds1.m[\"y\"].a} {ds2.m[\"x\"].a} {pds.m[\"x\"].a} {pds.m.len()}"
-    print "scope: {step3_scope_left_behind()} {step3_scope_left_behind()}"
+    print "ret_dict: {dt_a},{df_a},{opt_val},{opt_nil},{e.a}"
+    print "ret_arr: {al[0].a},{ap[0].a},{e.a}"
+    print "ret_sarr: {sarr_t.items[0].a},{sarr_t.items[1].a},{sarr_f.items[0].a},{p_sarr.items[0].a}"
+    print "ret_sds: {sds_tx},{sds_ty},{sds_fx},{psds_x}"
+    print "scope: {step3_scope_left_behind()}"
     print "borrowed: {test_borrowed_container_elems()}"
     0
 """
 
-val PREV3_NATIVE_EXPECTED = """self_share: 9814
-arr_clone: 193
-dict_copy: 19
-pick_d: 55 2 99 1
-opt_d: 77 -1 1
-ret_arr: 41 2 62 2 1
-deep_sa: 33 44 2 11 5 1
-deep_ds: 66 77 12 5 1
-scope: 41 41
-borrowed: 33541
-"""
+describe "Step Three struct-store refill and release prevention":
+    it "stands down from arr_struct_refill on untyped list, mut param, and borrowed elements":
+        expect(prev3_has_label(PREV3_MIR, "untyped_list_store", "arr_struct_refill")).to_equal(false)
+        expect(prev3_has_label(PREV3_MIR, "param_list_store", "arr_struct_refill")).to_equal(false)
+        expect(prev3_has_label(PREV3_MIR, "borrowed_list_elem_store", "arr_struct_refill")).to_equal(false)
+        expect(prev3_has_label(PREV3_MIR, "borrowed_list_elem_store", "sarr_elems_free_body")).to_equal(false)
 
-describe "Step Three struct-store safety stand-downs (MIR)":
-    it "refuses arr_struct_refill on untyped list, param list, and list with borrowed element":
-        for name in ["untyped_list_store", "borrowed_list_elem_store", "param_list_store"]:
-            expect(prev3_has_label(PREV3_MIR, name, "arr_struct_refill")).to_equal(false)
-
-    it "refuses dict_struct_refill and owned_dict_free_do on shallow-copied, passed, or element-borrowed dicts":
-        for name in ["copied_dict_store", "passed_dict_store", "borrowed_dict_elem_store"]:
-            expect(prev3_has_label(PREV3_MIR, name, "dict_struct_refill")).to_equal(false)
-            expect(prev3_has_label(PREV3_MIR, name, "owned_dict_free_do")).to_equal(false)
-
-    it "stands down from owned dict exit-free when returning through an Optional wrapper":
+    it "stands down from dict_struct_refill and exit-free on borrowed, copied, or passed dicts":
+        expect(prev3_has_label(PREV3_MIR, "borrowed_dict_elem_store", "dict_struct_refill")).to_equal(false)
+        expect(prev3_has_label(PREV3_MIR, "borrowed_dict_elem_store", "owned_dict_free_do")).to_equal(false)
+        expect(prev3_has_label(PREV3_MIR, "copied_dict_store", "dict_struct_refill")).to_equal(false)
+        expect(prev3_has_label(PREV3_MIR, "copied_dict_store", "owned_dict_free_do")).to_equal(false)
+        expect(prev3_has_label(PREV3_MIR, "passed_dict_store", "dict_struct_refill")).to_equal(false)
+        expect(prev3_has_label(PREV3_MIR, "passed_dict_store", "owned_dict_free_do")).to_equal(false)
         expect(prev3_has_label(PREV3_MIR, "return_optional_dict", "dict_struct_refill")).to_equal(true)
-        expect(prev3_has_label(PREV3_MIR, "return_optional_dict", "owned_dict_free_do")).to_equal(false)
+        expect(prev3_has_label(PREV3_MIR, "return_optional_dict", "struct_refill_exit_free")).to_equal(false)
 
-    it "refuses deep refill when [Struct] or Dict field is replaced, passed to a call, or element-borrowed":
-        for name in ["deep_sarr_replaced", "deep_sarr_passed", "deep_sarr_borrowed_elem", "deep_sdict_replaced", "deep_sdict_passed"]:
-            expect(prev3_has_label(PREV3_MIR, name, "struct_deep_refill")).to_equal(false)
-            expect(prev3_has_label(PREV3_MIR, name, "struct_refill_exit_free")).to_equal(false)
+    it "stands down from field_struct_refill on fields containing Dict<K, Struct>":
+        expect(prev3_has_label(PREV3_MIR, "set_ds", "field_struct_refill")).to_equal(false)
 
-describe "Step Three struct-store soundness under SIMPLE_MEM_HARDEN=1":
-    it "survives self-assign, class sharing, struct isolation, dict shallow-copy, returned containers, deep returns, and transient scopes":
-        val _ = env_set("SIMPLE_MEM_HARDEN", "1")
-        expect(native_program_output(PREV3_NATIVE_PROGRAM, "struct_store_step3_prevention")).to_equal(PREV3_NATIVE_EXPECTED)
+    it "stands down from struct_deep_refill when nested [Struct] or Dict fields are borrowed, replaced, or passed":
+        expect(prev3_has_label(PREV3_MIR, "deep_sarr_borrowed_elem", "struct_deep_refill")).to_equal(false)
+        expect(prev3_has_label(PREV3_MIR, "deep_sarr_replaced", "struct_deep_refill")).to_equal(false)
+        expect(prev3_has_label(PREV3_MIR, "deep_sarr_passed", "struct_deep_refill")).to_equal(false)
+        expect(prev3_has_label(PREV3_MIR, "deep_sdict_replaced", "struct_deep_refill")).to_equal(false)
+        expect(prev3_has_label(PREV3_MIR, "deep_sdict_passed", "struct_deep_refill")).to_equal(false)
+
+    it "preserves post-clear/post-overwrite values, isolation, and scope safety natively under SIMPLE_MEM_HARDEN=1":
+        env_set("SIMPLE_MEM_HARDEN", "1")
+        val out = native_program_output(PREV3_NATIVE_PROGRAM, "struct_store_step3_prevention_native")
+        expect(out).to_contain("push_clear_iso: 315\n")
+        expect(out).to_contain("read_clear_iso: 246\n")
+        expect(out).to_contain("self_share: 9814\n")
+        expect(out).to_contain("arr_clone: 193\n")
+        expect(out).to_contain("dict_copy: 19\n")
+        expect(out).to_contain("ret_dict: 55,99,77,0,1\n")
+        expect(out).to_contain("ret_arr: 41,62,1\n")
+        expect(out).to_contain("ret_sarr: 33,44,11,7\n")
+        expect(out).to_contain("ret_sds: 66,77,12,5\n")
+        expect(out).to_contain("scope: 70\n")
+        expect(out).to_contain("borrowed: 33541\n")

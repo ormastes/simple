@@ -1045,6 +1045,8 @@ impl MirLowering:
                         return mir_operand_copy(any_local)
                     return mir_operand_copy(local)
                 case _: ()
+        if val optional_rendered = self.render_optional_interp_operand(local, debug):
+            return optional_rendered
         # An untyped Result constructor local whose payload witness could not
         # be recovered statically (e.g., conflicting Ok/Err branches or an
         # opaque payload) still holds a tagged RuntimeEnum handle in an I64
@@ -1299,6 +1301,49 @@ impl MirLowering:
             return mir_operand_copy(local)
         if not (is_bool or is_float or is_u64 or is_numeric):
             return mir_operand_copy(local)
+        if is_numeric and not is_bool and not is_float and not is_u64 and not self.static_scalar_locals.contains(local.id) and self.find_local_hir_type(local.id) == None:
+            val num_mir_ty = self.local_mir_type_of(local) ?? MirType.unit()
+            if num_mir_ty.kind == MirTypeKind.I64:
+                var b_uf = self.builder
+                val uf_mask = b_uf.emit_const_int(7)
+                val uf_tag = b_uf.emit_binop(MirBinOp.BitAnd, mir_operand_copy(local), mir_operand_copy(uf_mask), MirType.i64())
+                val uf_heap = b_uf.emit_const_int(1)
+                val uf_is_heap = b_uf.emit_binop(MirBinOp.Eq, mir_operand_copy(uf_tag), mir_operand_copy(uf_heap), MirType.bool())
+                val uf_chk_blk = b_uf.new_block(Some("interp_untyped_f64_chk"))
+                val uf_flt_blk = b_uf.new_block(Some("interp_untyped_f64_flt"))
+                val uf_int_blk = b_uf.new_block(Some("interp_untyped_f64_int"))
+                val uf_mrg_blk = b_uf.new_block(Some("interp_untyped_f64_mrg"))
+                val uf_out = b_uf.new_temp(MirType.i64())
+                b_uf.terminate_if(mir_operand_copy(uf_is_heap), uf_chk_blk, uf_int_blk)
+                b_uf.switch_to_block(uf_chk_blk)
+                self.builder = b_uf
+                val uf_is_f = self.emit_rt_value_tag_pred_cond("rt_value_is_float", local)
+                var b_uf2 = self.builder
+                b_uf2.terminate_if(mir_operand_copy(uf_is_f), uf_flt_blk, uf_int_blk)
+                b_uf2.switch_to_block(uf_flt_blk)
+                self.builder = b_uf2
+                val uf_val = self.emit_rt_value_as_float(local)
+                var b_uf3 = self.builder
+                val uf_fop = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_raw_f64_to_string"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.f64()], return_type: MirType.i64(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                val uf_fstr = b_uf3.emit_call(uf_fop, [mir_operand_copy(uf_val)], MirType.i64()) ?? uf_out
+                b_uf3.emit_copy(uf_out, uf_fstr)
+                b_uf3.terminate_goto(uf_mrg_blk)
+                b_uf3.switch_to_block(uf_int_blk)
+                val uf_iop = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_raw_i64_to_string"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                val uf_istr = b_uf3.emit_call(uf_iop, [mir_operand_copy(local)], MirType.i64()) ?? uf_out
+                b_uf3.emit_copy(uf_out, uf_istr)
+                b_uf3.terminate_goto(uf_mrg_blk)
+                b_uf3.switch_to_block(uf_mrg_blk)
+                self.builder = b_uf3
+                self.mark_tagged_text_local(uf_out.id)
+                self.fresh_text_temps[uf_out.id] = true
+                return mir_operand_copy(uf_out)
         val render_fn = if is_bool: "rt_raw_bool_to_string" elif is_f32: "rt_raw_f32_to_string" elif is_float: "rt_raw_f64_to_string" elif is_u64: "rt_raw_u64_to_string" else: "rt_raw_i64_to_string"
         var render_src = mir_operand_copy(local)
         if is_f32:
