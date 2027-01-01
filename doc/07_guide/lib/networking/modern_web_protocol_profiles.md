@@ -55,9 +55,14 @@ What an unknown sender can cause is bounded. A datagram below 1200 bytes, anothe
 version than 1 or a packet that fails authentication gets no answer and no state.
 A datagram above 1500 bytes is dropped, and the rest of one after three bad packets.
 `H3Server` tries at most 20 packets of strangers in a second and keeps at most 8
-connections whose address is not proven. Above that a client gets a Retry packet: the
+connections whose address is not proven, and begins no more than 8 of them in 30
+seconds; those that prove it do not count. Above that a client gets a Retry packet: the
 server keeps nothing for it, and the client comes again with the token, which is good
-for its address and 10 seconds. At most 1000 Retry packets go out in a second.
+for its address and 10 seconds. At most 1000 Retry packets go out in a second. A client
+gets at most 25 datagrams read before its address is proven. What a stranger's datagram
+allocates goes into a scratch scope (`std.nogc_async_mut.sffi.transient`) and is given
+back at once, also in a compiled program. That works only while the application has no
+such scope open around `h3_server_process`.
 Before a Handshake packet arrives, the server sends at most three times the bytes
 it got. A connection keeps at most 16 KiB of ClientHello and 128 gaps for each
 stream. The peer may send 64 KiB on a stream and 1 MiB in all ahead of what the
@@ -94,8 +99,10 @@ that does not reach the application gets a status: 400 when it is malformed, 413
 is longer than 1 MiB, 503 when the requests of its connection without an answer would
 have more than 4 MiB. When all connections together have 32 MiB waiting, or those of one
 address 8 MiB, each of them may have 512 KiB, for requests and again for answers, so each
-of the two stays below 64 MiB. A client that takes less than 16 KiB of what waits for it
-in 30 seconds is left with H3_EXCESSIVE_LOAD.
+of the two stays below 64 MiB. A client has 30 seconds to take the next 16 KiB of what
+waits for it, or all of it when that is less, and to acknowledge what was sent before;
+then the 30 seconds begin again. One that does not is left with H3_EXCESSIVE_LOAD, and
+so is, without a word, one for which the socket takes no packet for 30 seconds.
 
 Do not put `H3Server` or `QuicServer` in front of clients, and do not advertise H3.
 No browser can connect: the server has only Ed25519 certificates, and browsers do not

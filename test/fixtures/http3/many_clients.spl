@@ -3,7 +3,7 @@
 
 use std.common.string_core.{text_to_bytes}
 use std.io_runtime.{file_read, get_args}
-use std.io.quic.h3_stream.{H3_FRAME_DATA, H3_FRAME_HEADERS, h3_encode_frame, QpackCodec}
+use std.io.quic.h3_stream.{H3_FRAME_DATA, H3_FRAME_HEADERS, h3_encode_frame, H3Stream, QpackCodec}
 use std.io.quic.quic_cert_verify.{QuicUnixTime, quic_build_ed25519_cert_fixture}
 use std.io.quic.quic_crypto.{derive_initial_secrets}
 use std.io.quic.quic_frames.{quic_wire_frame}
@@ -297,17 +297,170 @@ fn greedy(certs: [[u8]]):
 
     # Nobody takes that answer. 30 seconds later:
     val slow = live.conns[handles[2]]
+    val s2 = _QSESS[handles[2]]
     slow.due_ms = 0
     server = h3_server_process(server).0
-    slow.moved_ms = slow.moved_ms - 29000
+    s2.goal_ms = s2.goal_ms - 29000
     slow.due_ms = 0
     server = h3_server_process(server).0
     print "not taken: {server.connections} connections"
-    slow.moved_ms = slow.moved_ms - 1000
+    s2.goal_ms = s2.goal_ms - 1000
     slow.due_ms = 0
     server = h3_server_process(server).0
     pull(clients[2])
     print "30 seconds: {server.connections} connections, {clients[2].error}"
+
+# A client whose next request comes before the answer to the one before is there. Each
+# round lasts a second for the server.
+fn steady(certs: [[u8]]):
+    var server = new_server(certs)
+    val client = new_client(certs, 1)
+    server = join(server, [client])
+    val live = _H3_LIVE[server.udp_fd]
+    val handle = live.conns.keys()[0]
+    val conn = live.conns[handle]
+    val s = _QSESS[handle]
+    var asked: i64 = 0
+    var reads = true
+    while _QSESS.contains(handle) and asked < 120:
+        quic_stream_send_bytes(client.quic, 4 * (asked + 1), request([]), true)
+        asked = asked + 1
+        push(client, server)
+        # What the server sends now comes after the next request.
+        if reads: pull(client)
+        if s.goal_ms > 0: s.goal_ms = s.goal_ms - 1000
+        val (next, events) = h3_server_process(server)
+        server = next
+        for event in events:
+            match event:
+                case Request(asking): h3_server_respond(server, asking.connection, asking.stream_id, 204, [], [])
+                case _: pass
+        if asked == 60:
+            print "60 seconds of small answers: {server.connections} connection, something always waits {s.goal_ms > 0}"
+            reads = false
+    print "it does not read any more: {server.connections} connections after 20 to 31 seconds {asked > 80 and asked < 92}"
+    h3_server_close(server)
+
+    # An answer after a long silence has its own 30 seconds.
+    server = new_server(certs)
+    val quiet = new_client(certs, 1)
+    server = join(server, [quiet])
+    val next_live = _H3_LIVE[server.udp_fd]
+    val one = next_live.conns[next_live.conns.keys()[0]]
+    for _ in 0..20:
+        server = h3_server_process(server).0
+        pull(quiet)
+        push(quiet, server)
+    print "nothing waits: since {_QSESS[one.handle].goal_ms}"
+
+    # The socket takes nothing for this address.
+    one.peer_addr = "127.0.0.1:0"
+    quic_stream_send_bytes(quiet.quic, 0, request([]), true)
+    push(quiet, server)
+    one.due_ms = 0
+    _QSESS[one.handle].app.unsent.push([1u8])
+    server = h3_server_process(server).0
+    server = h3_server_process(server).0
+    one.refused_ms = one.refused_ms - 29000
+    server = h3_server_process(server).0
+    print "29 seconds without the socket: {server.connections} connection, {one.unsent.len()} packet waits"
+    one.refused_ms = one.refused_ms - 1000
+    server = h3_server_process(server).0
+    print "30 seconds: {server.connections} connections, {_QSESS.contains(one.handle)}"
+
+# 32000 frames of two bytes on the control stream that can only be read when the first
+# byte of it has come, last.
+fn frames(certs: [[u8]]):
+    var server = new_server(certs)
+    val client = new_client(certs, 1)
+    server = join(server, [client])
+    val live = _H3_LIVE[server.udp_fd]
+    val handle = live.conns.keys()[0]
+    val s = _QSESS[client.quic.handle]
+    var body: [u8] = [4u8, 0u8]
+    for _ in 0..32000:
+        body.push(7u8)
+        body.push(0u8)
+    # The type of the next one, without its length.
+    body.push(7u8)
+    val address = "127.0.0.1:{server.port}"
+    var at: i64 = 0
+    while at < body.len():
+        val end = if at + 1000 < body.len(): at + 1000 else: body.len()
+        s.crypto.app_pn = s.crypto.app_pn + 1
+        client.socket.send_to(protect_quic_short_packet(s.remote_cid, s.crypto.app_pn - 1, [0x0eu8, 2u8] + quic_varint_encode(at + 1) + quic_varint_encode(end - at) + body.slice(at, end), s.crypto.client_app_keys), address)
+        server = h3_server_process(server).0
+        at = end
+    val before = memory()
+    val began = time_now_monotonic_ms()
+    s.crypto.app_pn = s.crypto.app_pn + 1
+    client.socket.send_to(protect_quic_short_packet(s.remote_cid, s.crypto.app_pn - 1, [0x0au8, 2u8, 1u8, 0u8], s.crypto.client_app_keys), address)
+    server = h3_server_process(server).0
+    print "32000 frames at once: settings {live.conns[handle].settings_validated}, {live.conns[handle].control.len()} byte left, in time {time_now_monotonic_ms() - began < 1000}, little memory {memory() - before < 32}"
+    # The length 1 of that frame and its byte, then DATA, which has no place there.
+    s.crypto.app_pn = s.crypto.app_pn + 1
+    client.socket.send_to(protect_quic_short_packet(s.remote_cid, s.crypto.app_pn - 1, [0x0eu8, 2u8] + quic_varint_encode(body.len() + 1) + [3u8, 1u8, 0u8, 0u8], s.crypto.client_app_keys), address)
+    server = h3_server_process(server).0
+    pull(client)
+    print "then DATA: {client.error}, {server.connections} connections"
+    # The same in a request: as many frames without data as a stream takes.
+    val stream = H3Stream.create(0, "h3")
+    val whole = request([])
+    while whole.len() < 1048574:
+        whole.push(0u8)
+        whole.push(0u8)
+    val held = memory()
+    val start = time_now_monotonic_ms()
+    print "{(whole.len() - request([]).len()) / 2} empty DATA frames: taken {stream.on_data(whole)}, body {stream.try_decode_request().unwrap().body.len()}, in time {time_now_monotonic_ms() - start < 1000}, little memory {memory() - held < 32}"
+    # A Huffman string of 65537 bytes, one more than all fields of a request may have.
+    print "a long string: {QpackCodec.create().decode_headers([0u8, 0u8, 0x51u8, 0xffu8, 130u8, 255u8, 3u8] + filled(0, 65537)).unwrap_err()}"
+
+# What strangers send to a server that has not seen anybody else.
+fn flood(certs: [[u8]]):
+    var server = new_server(certs)
+    val live = _H3_LIVE[server.udp_fd]
+    val stranger = socket_at(2)
+    val address = "127.0.0.1:{server.port}"
+    val right = (0..40).map(\i: stranger_packet(i, true))
+    val wrong = (40..60).map(\i: stranger_packet(i, false))
+    stranger.send_to(filled(64, 1200), address)
+    for packet in right.slice(0, 9): stranger.send_to(packet, address)
+    server = h3_server_process(server).0
+    print "the first ten: {server.connections} connections, {retries(stranger)} Retry packet"
+    # One connection gets a datagram again and again.
+    for _ in 0..30: stranger.send_to(right[0], address)
+    server = h3_server_process(server).0
+    print "one 30 times: {live.conns.values()[0].received} taken"
+    for conn in live.conns.values(): conn.started_ms = conn.started_ms - 10000
+    for conn in live.conns.values(): conn.due_ms = 0
+    server = h3_server_process(server).0
+    val before = memory()
+    var count: i64 = 0
+    var opened: i64 = 0
+    for round in 0..100:
+        live.counted_since_ms = 0
+        for packet in wrong: stranger.send_to(packet, address)
+        for packet in right: stranger.send_to(packet, address)
+        server = h3_server_process(server).0
+        opened = opened + server.connections
+        count = count + retries(stranger)
+    print "10 seconds gave up {opened} more; 6000 strangers: {count} Retry packets, little memory {memory() - before < 8}"
+    eprint "{memory() - before} MB for 6000"
+    # Nobody has proven an address. 30 seconds after the first one they are tried again.
+    live.opened_since_ms = live.opened_since_ms - 30000
+    live.counted_since_ms = 0
+    for packet in wrong: stranger.send_to(packet, address)
+    server = h3_server_process(server).0
+    live.counted_since_ms = 0
+    print "unreadable: {server.connections} connections, {live.trials} tried"
+    val client = new_client(certs, 1)
+    quic_stream_send_bytes(client.quic, 0, [], false)
+    server = join(server, [client])
+    quic_stream_send_bytes(client.quic, 0, request([]), true)
+    val (next, asked) = until_asked(server, [client], 1)
+    server = h3_server_respond(next, asked[0].0, 0, 200, [], text_to_bytes("hello")).unwrap()
+    pull(client)
+    print "a client: {client.got.map(\b: "{b.to_i64()}").join(" ")}, {live.opened} of an unproven address"
 
 fn main():
     val certs = chain()
@@ -315,6 +468,9 @@ fn main():
     if name == "strangers": strangers(certs)
     elif name == "together": together(certs)
     elif name == "greedy": greedy(certs)
+    elif name == "steady": steady(certs)
+    elif name == "frames": frames(certs)
+    elif name == "flood": flood(certs)
     else: full(certs)
 
 main()
