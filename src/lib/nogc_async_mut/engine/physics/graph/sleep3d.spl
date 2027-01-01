@@ -1,17 +1,23 @@
 # Sleep of bodies in PhysicsWorld3D.
 #
-# Dynamic bodies that touch form a group. When all bodies of a group have been slow for
-# long enough, the group falls asleep: it does not move, pairs within it are not looked
-# at, and it costs next to nothing. It wakes as a whole when a moving body touches it,
-# when a body that it rests on is moved, when one of its bodies gets a force, a speed or
-# a new place, or when gravity or the colliders of the world change.
+# Dynamic bodies that touch form a group. When all bodies of a group have stayed in place
+# for long enough, the group falls asleep: it does not move, pairs within it are not
+# looked at, and it costs next to nothing. It wakes as a whole when a moving body touches
+# it, when something that it rests on is moved, gets a speed or another collider, when one
+# of its bodies gets a force, a speed or a new place, or when gravity or friction change.
 #
-# Bodies that touch nothing do not sleep, nor do groups with a joint.
+# Bodies that touch nothing do not sleep, nor do groups with a joint, with an applied
+# force or on a static body that has a speed.
 
+use std.nogc_async_mut.engine.physics.config.{PhysicsConfig3D}
 use std.nogc_async_mut.engine.physics.data.solver_body3d.{SolverBodyStore3D}
 use std.nogc_async_mut.engine.physics.data.constraint3d.{ContactConstraint3DSoA}
 use std.nogc_async_mut.engine.physics.data.float_array.{float_array}
 use std.nogc_async_mut.engine.physics.joints3d.{JointSet3D}
+
+# Square of how far (m, and half of rad) a body may get while it counts as resting. Speed
+# alone would stop a body that only starts to roll, slide or topple.
+val REST_DRIFT_SQUARED: f64 = 0.000001
 
 class SleepIslands3D:
     # Bodies asleep; `bodies.asleep` tells which.
@@ -28,14 +34,19 @@ class SleepIslands3D:
     pair_a: [i64]
     pair_b: [i64]
     pair_count: i64
-    # Place and turn of every body when it was last looked at, seven numbers each
+    # Place and turn of every body, seven numbers each: of an awake dynamic body where its
+    # rest began, of others where they were last looked at
     seen: [f64]
     gravity_x: f64
     gravity_y: f64
     gravity_z: f64
-    colliders: i64
-    # Work space per body: links to the first body of a group, and for that one the
-    # shortest rest in the group and whether it may sleep
+    friction: f64
+    # Groups to wake with the next `wake_marked`, by number
+    waking: [bool]
+    any_waking: bool
+    # Work space per body: what was disturbed, links to the first body of a group, and for
+    # that one the shortest rest in the group and whether it touches anything
+    disturbed: [bool]
     parent: [i64]
     shortest: [f64]
     touching: [bool]
@@ -45,16 +56,18 @@ impl SleepIslands3D:
         SleepIslands3D(
             count: 0, rest_time: float_array(), group: [], moved: [], any_moved: false, still: false,
             pair_a: [], pair_b: [], pair_count: 0, seen: float_array(),
-            gravity_x: 0.0, gravity_y: 0.0, gravity_z: 0.0, colliders: 0,
-            parent: [], shortest: float_array(), touching: []
+            gravity_x: 0.0, gravity_y: 0.0, gravity_z: 0.0, friction: 0.0,
+            waking: [], any_waking: false, disturbed: [], parent: [], shortest: float_array(), touching: []
         )
 
     # Before a step: wakes what the program has disturbed.
-    me begin(mut bodies: SolverBodyStore3D, joints: JointSet3D, enabled: bool, gx: f64, gy: f64, gz: f64, colliders: i64):
+    me begin(mut bodies: SolverBodyStore3D, joints: JointSet3D, config: PhysicsConfig3D):
         while self.rest_time.len() < bodies.body_count:
             self.rest_time.push(0.0)
             self.group.push(-1)
             self.moved.push(false)
+            self.waking.push(false)
+            self.disturbed.push(false)
             self.parent.push(0)
             self.shortest.push(0.0)
             self.touching.push(false)
@@ -63,31 +76,54 @@ impl SleepIslands3D:
         self.any_moved = false
         self.still = false
         if self.count == 0: return
-        if not enabled or gx != self.gravity_x or gy != self.gravity_y or gz != self.gravity_z or colliders != self.colliders:
-            self.wake_all(bodies)
+        val pull = config.gravity
+        if not config.sleep_enabled or pull.x != self.gravity_x or pull.y != self.gravity_y or pull.z != self.gravity_z or config.friction != self.friction:
+            for b in 0..bodies.body_count: self.mark(bodies, b)
+            self.wake_marked(bodies)
             return
         if joints.active_count > 0:
             for j in joints.joints:
-                if j.active and bodies.asleep[j.body_a]: self.wake_group(bodies, self.group[j.body_a])
-                if j.active and bodies.asleep[j.body_b]: self.wake_group(bodies, self.group[j.body_b])
+                if j.active:
+                    self.mark(bodies, j.body_a)
+                    self.mark(bodies, j.body_b)
         var dynamic = 0
+        var any_disturbed = false
         for b in 0..bodies.body_count:
             self.moved[b] = false
+            self.disturbed[b] = false
             if bodies.is_dynamic(b): dynamic = dynamic + 1
             if bodies.asleep[b] or not bodies.is_dynamic(b):
                 if self.look(bodies, b):
                     self.moved[b] = true
                     self.any_moved = true
-                    self.disturb(bodies, b)
-                elif bodies.asleep[b] and bodies.is_driven(b):
-                    self.disturb(bodies, b)
+                    self.disturbed[b] = true
+                elif bodies.speed_squared(b) != 0.0 or bodies.is_pushed(b): self.disturbed[b] = true
+                if self.disturbed[b]:
+                    any_disturbed = true
+                    self.mark(bodies, b)
+        if any_disturbed:
+            for p in 0..self.pair_count:
+                if self.disturbed[self.pair_a[p]] or self.disturbed[self.pair_b[p]]:
+                    self.mark(bodies, self.pair_a[p])
+                    self.mark(bodies, self.pair_b[p])
+        self.wake_marked(bodies)
         self.still = self.count == dynamic and not self.any_moved
+
+    # Makes the next step treat body `b` as moved, for a change that its place does not show.
+    me touch_body(b: i64):
+        if 7 * b < self.seen.len(): self.seen[7 * b] = 0.0 / 0.0
 
     # True when body `b` is not where it was.
     me look(bodies: SolverBodyStore3D, b: i64) -> bool:
         val at = 7 * b
-        if self.seen[at] == bodies.pos_x[b] and self.seen[at + 1] == bodies.pos_y[b] and self.seen[at + 2] == bodies.pos_z[b] and self.seen[at + 3] == bodies.rot_w[b] and self.seen[at + 4] == bodies.rot_x[b] and self.seen[at + 5] == bodies.rot_y[b] and self.seen[at + 6] == bodies.rot_z[b]:
+        if self.seen[at] == bodies.pos_x[b] and self.seen[at + 1] == bodies.pos_y[b] and self.seen[at + 2] == bodies.pos_z[b] and
+            self.seen[at + 3] == bodies.rot_w[b] and self.seen[at + 4] == bodies.rot_x[b] and self.seen[at + 5] == bodies.rot_y[b] and self.seen[at + 6] == bodies.rot_z[b]:
             return false
+        self.keep_place(bodies, b)
+        true
+
+    me keep_place(bodies: SolverBodyStore3D, b: i64):
+        val at = 7 * b
         self.seen[at] = bodies.pos_x[b]
         self.seen[at + 1] = bodies.pos_y[b]
         self.seen[at + 2] = bodies.pos_z[b]
@@ -95,45 +131,44 @@ impl SleepIslands3D:
         self.seen[at + 4] = bodies.rot_x[b]
         self.seen[at + 5] = bodies.rot_y[b]
         self.seen[at + 6] = bodies.rot_z[b]
-        true
 
-    # Wakes the group of body `b` and the groups that touch it.
-    me disturb(mut bodies: SolverBodyStore3D, b: i64):
-        if bodies.asleep[b]: self.wake_group(bodies, self.group[b])
-        var p = 0
-        while p < self.pair_count:
-            val other = if self.pair_a[p] == b: self.pair_b[p] else: (if self.pair_b[p] == b: self.pair_a[p] else: -1)
-            if other >= 0 and bodies.asleep[other]:
-                # Takes pairs out of the list.
-                self.wake_group(bodies, self.group[other])
-                p = 0
-            else: p = p + 1
+    fn in_place(bodies: SolverBodyStore3D, b: i64) -> bool:
+        val at = 7 * b
+        val x = bodies.pos_x[b] - self.seen[at]
+        val y = bodies.pos_y[b] - self.seen[at + 1]
+        val z = bodies.pos_z[b] - self.seen[at + 2]
+        val qw = bodies.rot_w[b] - self.seen[at + 3]
+        val qx = bodies.rot_x[b] - self.seen[at + 4]
+        val qy = bodies.rot_y[b] - self.seen[at + 5]
+        val qz = bodies.rot_z[b] - self.seen[at + 6]
+        x * x + y * y + z * z <= REST_DRIFT_SQUARED and qw * qw + qx * qx + qy * qy + qz * qz <= REST_DRIFT_SQUARED
 
-    me wake_group(mut bodies: SolverBodyStore3D, group: i64):
+    # Marks the group of body `b`, if it sleeps.
+    me mark(bodies: SolverBodyStore3D, b: i64):
+        if bodies.asleep[b]:
+            self.waking[self.group[b]] = true
+            self.any_waking = true
+
+    me wake_marked(mut bodies: SolverBodyStore3D):
+        if not self.any_waking: return
         # A pair belongs to the group of whichever of its bodies is asleep.
         var kept = 0
         for p in 0..self.pair_count:
             val a = self.pair_a[p]
             val b = self.pair_b[p]
             val owner = if bodies.asleep[a]: self.group[a] else: self.group[b]
-            if owner != group:
+            if not self.waking[owner]:
                 self.pair_a[kept] = a
                 self.pair_b[kept] = b
                 kept = kept + 1
         self.pair_count = kept
         for b in 0..bodies.body_count:
-            if bodies.asleep[b] and self.group[b] == group:
+            if bodies.asleep[b] and self.waking[self.group[b]]:
                 bodies.asleep[b] = false
                 self.rest_time[b] = 0.0
                 self.count = self.count - 1
-
-    me wake_all(mut bodies: SolverBodyStore3D):
-        for b in 0..bodies.body_count:
-            if bodies.asleep[b]:
-                bodies.asleep[b] = false
-                self.rest_time[b] = 0.0
-        self.count = 0
-        self.pair_count = 0
+        for b in 0..bodies.body_count: self.waking[b] = false
+        self.any_waking = false
 
     # Wakes the groups that were found touching. True when there were any; their own
     # contacts are not in the list yet.
@@ -141,10 +176,9 @@ impl SleepIslands3D:
         if self.count == 0: return false
         val before = self.count
         for i in 0..contacts.count:
-            val a = contacts.body_a[i]
-            val b = contacts.body_b[i]
-            if bodies.asleep[a]: self.wake_group(bodies, self.group[a])
-            if bodies.asleep[b]: self.wake_group(bodies, self.group[b])
+            self.mark(bodies, contacts.body_a[i])
+            self.mark(bodies, contacts.body_b[i])
+        self.wake_marked(bodies)
         self.count < before
 
     me first_of(b: i64) -> i64:
@@ -154,14 +188,21 @@ impl SleepIslands3D:
             at = self.parent[at]
         at
 
-    # After a step of `dt`: lets groups fall asleep whose bodies have all been slower than
-    # the root of `limit` for `required` seconds.
-    me finish(mut bodies: SolverBodyStore3D, contacts: ContactConstraint3DSoA, joints: JointSet3D, dt: f64, limit: f64, required: f64):
+    # After a step of `dt`: lets groups fall asleep whose bodies have all rested for long
+    # enough.
+    me finish(mut bodies: SolverBodyStore3D, contacts: ContactConstraint3DSoA, joints: JointSet3D, config: PhysicsConfig3D, dt: f64):
+        self.gravity_x = config.gravity.x
+        self.gravity_y = config.gravity.y
+        self.gravity_z = config.gravity.z
+        self.friction = config.friction
+        val required = config.sleep_time_required
         var longest = 0.0 - 1.0
         for b in 0..bodies.body_count:
             if bodies.is_dynamic(b) and not bodies.asleep[b]:
-                if bodies.speed_squared(b) <= limit: self.rest_time[b] = self.rest_time[b] + dt
-                else: self.rest_time[b] = 0.0
+                if bodies.speed_squared(b) <= config.sleep_threshold and not bodies.is_pushed(b) and self.in_place(bodies, b): self.rest_time[b] = self.rest_time[b] + dt
+                else:
+                    self.rest_time[b] = 0.0
+                    self.keep_place(bodies, b)
                 if self.rest_time[b] > longest: longest = self.rest_time[b]
         if longest < required: return
         if joints.active_count > 0:
@@ -180,13 +221,16 @@ impl SleepIslands3D:
                 val first_a = self.first_of(a)
                 val first_b = self.first_of(b)
                 if first_a != first_b: self.parent[first_b] = first_a
+            elif bodies.speed_squared(if bodies.is_dynamic(a): b else: a) != 0.0:
+                # The contact pulls at the dynamic one.
+                self.shortest[if bodies.is_dynamic(a): a else: b] = 0.0
         for i in 0..contacts.count:
             val a = contacts.body_a[i]
             self.touching[self.first_of(if bodies.is_dynamic(a): a else: contacts.body_b[i])] = true
         for b in 0..bodies.body_count:
             if bodies.is_dynamic(b):
                 val first = self.first_of(b)
-                if self.rest_time[b] < self.shortest[first]: self.shortest[first] = self.rest_time[b]
+                if self.shortest[b] < self.shortest[first]: self.shortest[first] = self.shortest[b]
         var fell = 0
         for b in 0..bodies.body_count:
             if bodies.is_dynamic(b) and not bodies.asleep[b]:
@@ -202,7 +246,8 @@ impl SleepIslands3D:
             val b = contacts.body_b[i]
             # Contacts of a pair follow each other.
             if (bodies.asleep[a] or bodies.asleep[b]) and (i == 0 or contacts.body_a[i - 1] != a or contacts.body_b[i - 1] != b): self.add_pair(a, b)
-        for b in 0..bodies.body_count: val _ = self.look(bodies, b)
+        for b in 0..bodies.body_count:
+            if bodies.asleep[b] or not bodies.is_dynamic(b): self.keep_place(bodies, b)
 
     me add_pair(a: i64, b: i64):
         if self.pair_count == self.pair_a.len():
@@ -212,12 +257,5 @@ impl SleepIslands3D:
             self.pair_a[self.pair_count] = a
             self.pair_b[self.pair_count] = b
         self.pair_count = self.pair_count + 1
-
-    # The world that the next `begin` compares with.
-    me remember(gx: f64, gy: f64, gz: f64, colliders: i64):
-        self.gravity_x = gx
-        self.gravity_y = gy
-        self.gravity_z = gz
-        self.colliders = colliders
 
 export SleepIslands3D

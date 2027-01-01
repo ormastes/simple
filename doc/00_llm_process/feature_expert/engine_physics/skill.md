@@ -125,14 +125,19 @@ hardening — physics items in the phased plan below.
 
 ## Sleep (3D)
 
-- `graph/sleep3d.spl`, `SleepIslands3D`: dynamic bodies that touch form a group, which
-  falls asleep after `sleep_time_required` s with every squared speed up to
-  `sleep_threshold`, and wakes as a whole. `is_sleeping(node)` tells. On by default.
+- `graph/sleep3d.spl`, `SleepIslands3D`, used with `config.sleep_enabled` (off by default):
+  dynamic bodies that touch form a group, which falls asleep when all have stayed within
+  1 mm and 2 mrad and under `sleep_threshold` for `sleep_time_required` s, and wakes as a
+  whole. `is_sleeping(node)` tells. Speed alone is no test: it stops slow starters.
 - `begin` compares places, speeds and forces with the last step, so direct writes into
-  `world.bodies` wake a group too. Direct writes of mass or gravity scale do not.
+  `world.bodies` wake a group too. Direct writes of mass or gravity scale do not. A change
+  that no place shows needs `sleep.touch_body(body)`.
 - `world.constraints` holds the contacts of awake bodies only; events go on for all.
-- No sleep without contact or with a joint. A woken stack starts without kept impulses.
-- Spec: `test/01_unit/lib/engine/physics/physics2/sleep3d_spec.spl`.
+- No sleep without contact, with a joint, under an applied force or on a moving static
+  body. A 20 crate tower sways by more than 1 mm and stays awake.
+- Spec: `test/01_unit/lib/engine/physics/physics2/sleep3d_spec.spl`,
+  `sleep3d_wake_spec.spl`. The kit's rig against
+  exact solutions: `test/03_system/engine/physics_3d/reference_rig_manual_spec.spl`.
 
 ## Performance (3D)
 
