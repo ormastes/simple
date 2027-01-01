@@ -68,6 +68,7 @@ pub fn load_export_source(
             }
             Ok(_) => return Ok((Arc::new(DictMap::new()), None)),
             Err(e) if super::module_loader::is_unprovided_use_error(&e) => return Err(e),
+            Err(e) if crate::interpreter::is_ambiguous_private_global_error(&e) => return Err(e),
             Err(e) if super::module_loader::is_circular_import_error(&e) => return Err(e),
             Err(e) => {
                 warn!(error = %e, "Failed to load export source");

@@ -503,8 +503,20 @@ impl MirLowering:
                 case _: ()
         val tuple_key = if field_types.len() > 0: self.tuple_dict_key_fields_v1(declared_key, Some(field_types[0])) else: []
         val any_pair = dict_any_pair_type_v1(declared_key, declared_value)
-        val any_value: HirType? = if any_pair.is_some(): declared_value else: None
-        val pairs = self.builtin_runtime_tuples_to_native(entries, field_types, struct_key, any_value, tuple_key, declared_key, true)
+        val eff_value: HirType? = if declared_value.?:
+            declared_value
+        elif val dict_hir = self.find_local_hir_type(dict_local.id):
+            self.runtime_dict_value_hir_type(dict_hir)
+        else:
+            None
+        var slot1_hint: HirType? = if any_pair.is_some(): declared_value else: None
+        if slot1_hint.is_none():
+            if val dv = eff_value:
+                if self.is_scalar_optional_type(dv):
+                    slot1_hint = Some(dv)
+                elif dv.kind == HirTypeKind.Any or (self.current_fn_uses_tagged_type_param_v1() and self.hir_type_is_bare_type_param(dv)):
+                    slot1_hint = Some(HirType(kind: HirTypeKind.Any, span: dv.span))
+        val pairs = self.builtin_runtime_tuples_to_native(entries, field_types, struct_key, slot1_hint, tuple_key, declared_key, true)
         if val pair_hir = any_pair:
             self.remember_local_hir_type(pairs.id, HirType(kind: HirTypeKind.Array(pair_hir, None), span: pair_hir.span), 0, 0)
         pairs
@@ -604,7 +616,14 @@ impl MirLowering:
             case MirTypeKind.Never:
                 return self.builtin_extra_fail_closed("Dict.items requires a known value type", Some(receiver.span))
             case _: ()
-        self.builtin_dict_entries_array(dict_local, [key_mir, value_mir], declared_key, declared_value)
+        val items = self.builtin_dict_entries_array(dict_local, [key_mir, value_mir], declared_key, declared_value)
+        if self.find_local_hir_type(items.id).is_none():
+            if val item_k = declared_key:
+                if val item_v = declared_value:
+                    if self.is_scalar_optional_type(item_v) or item_v.kind == HirTypeKind.Any or (self.current_fn_uses_tagged_type_param_v1() and self.hir_type_is_bare_type_param(item_v)):
+                        val pair_hir = HirType(kind: HirTypeKind.Tuple([item_k, item_v]), span: receiver.span)
+                        self.remember_local_hir_type(items.id, HirType(kind: HirTypeKind.Array(pair_hir, None), span: receiver.span), 0, 0)
+        items
 
     me builtin_dict_entry_field_type(declared: HirType?, mir_fallback: MirType) -> MirType:
         """Field type of one side of a dict entry: the declared key/value type

@@ -2047,7 +2047,9 @@ pub(super) fn eval_op_expr(
                             };
                             Ok(Value::Bool(found ^ negate))
                         }
-                        Value::Tuple(tup) => Ok(Value::Bool(tup.contains(&left_val) ^ negate)),
+                        Value::Tuple(tup) | Value::LabeledTuple { values: tup, .. } => {
+                            Ok(Value::Bool(tup.contains(&left_val) ^ negate))
+                        }
                         Value::Dict(dict) => {
                             let key = left_val.to_key_string();
                             Ok(Value::Bool(crate::interpreter::module_dict_contains(&dict, &key) ^ negate))

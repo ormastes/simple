@@ -33,7 +33,7 @@ fn hir_stmts_definitely_returns(stmts: &[HirStmt]) -> bool {
     }
 }
 
-fn hir_expr_definitely_returns(expr: &HirExpr) -> bool {
+pub(in crate::hir::lower) fn hir_expr_definitely_returns(expr: &HirExpr) -> bool {
     match &expr.kind {
         HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
             hir_stmts_definitely_returns(stmts)
@@ -221,7 +221,7 @@ fn widen_arm(arm: &mut HirExpr, target: TypeId) {
 
 /// Some path through `expr` ends in a written `nil` / `None`. `panic(..)` has
 /// the type NIL too, but it is a call and gives no value.
-fn hir_has_nil_path(expr: &HirExpr) -> bool {
+pub(in crate::hir::lower) fn hir_has_nil_path(expr: &HirExpr) -> bool {
     match &expr.kind {
         HirExprKind::Nil => true,
         HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
@@ -2183,6 +2183,7 @@ impl Lowerer {
         let saved_local_fn_import_bindings = self.local_fn_import_bindings.clone();
         let saved_local_fn_glob_sources = self.local_fn_glob_sources.clone();
         let saved_local_fn_module_namespaces = self.local_fn_module_namespaces.clone();
+        let saved_local_fn_global_scope = self.local_fn_saved_global_scope.take();
         let unit_scope = self.enter_lambda_unit_scope(params, ctx);
         let body_result = self.lower_expr(body, ctx);
         Self::leave_lambda_unit_scope(unit_scope, ctx);
@@ -2190,6 +2191,8 @@ impl Lowerer {
             Some(expected_ret) => self.lambda_result_value(expr, expected_ret, false, ctx),
             None => Ok(expr),
         });
+        self.restore_local_fn_global_scope(body_result.is_ok());
+        self.local_fn_saved_global_scope = saved_local_fn_global_scope;
         self.local_fn_import_bindings = saved_local_fn_import_bindings;
         self.local_fn_glob_sources = saved_local_fn_glob_sources;
         self.local_fn_module_namespaces = saved_local_fn_module_namespaces;
@@ -5632,6 +5635,11 @@ impl Lowerer {
         }
 
         let saved_target = self.expected_target_type.take();
+        let saved_local_map = ctx.local_map.clone();
+        let saved_local_fn_imports = self.local_fn_import_bindings.clone();
+        let saved_local_fn_globs = self.local_fn_glob_sources.clone();
+        let saved_local_fn_namespaces = self.local_fn_module_namespaces.clone();
+        let saved_local_fn_global_scope = self.local_fn_saved_global_scope.take();
         let mut block_stmts = Vec::new();
         let mut result_ty = TypeId::NIL;
         let last_index = statements.len() - 1;
@@ -5698,6 +5706,12 @@ impl Lowerer {
             })
         })();
         self.expected_target_type = saved_target;
+        ctx.local_map = saved_local_map;
+        self.restore_local_fn_global_scope(block_result.is_ok());
+        self.local_fn_saved_global_scope = saved_local_fn_global_scope;
+        self.local_fn_import_bindings = saved_local_fn_imports;
+        self.local_fn_glob_sources = saved_local_fn_globs;
+        self.local_fn_module_namespaces = saved_local_fn_namespaces;
         block_result
     }
 
@@ -5741,7 +5755,35 @@ impl Lowerer {
         }
         match &ret_stmt.value {
             Some(expr) => {
-                let lowered = self.lower_expr(expr, ctx)?;
+                let prev_expected = std::mem::replace(
+                    &mut self.expected_target_type,
+                    (ctx.return_type != TypeId::ANY && ctx.return_type != TypeId::VOID).then_some(ctx.return_type),
+                );
+                let lowered = self.lower_bool_return_expr(expr, ctx);
+                self.expected_target_type = prev_expected;
+                let lowered = self.narrowed_value_for_slot(lowered?, ctx.return_type, ctx);
+                self.reject_array_element_mismatch(ctx.return_type, &lowered, "the return value")
+                    .and_then(|()| {
+                        self.reject_closure_early_return_mismatch(ctx.return_type, &lowered, "the return value", ctx)
+                    })
+                    .and_then(|()| self.validate_declared_return_expr(ctx.return_type, &lowered, ctx))
+                    .and_then(|()| {
+                        if self.guarded_return_place(expr, ctx) {
+                            Ok(())
+                        } else {
+                            self.reject_generic_option_return(&lowered, ctx)
+                        }
+                    })
+                    .and_then(|()| self.reject_out_of_range_return_literal(ctx.return_type, &lowered))
+                    .map_err(|error| match error {
+                        LowerError::Unsupported(message) => LowerError::Unsupported(format!(
+                            "{message} ({}, return at line {})",
+                            self.body_diagnostic_file(),
+                            ret_stmt.span.line
+                        )),
+                        other => other,
+                    })?;
+                let lowered = self.coerce_return_float_value(lowered, ctx.return_type, ctx);
                 let ty = lowered.ty;
                 Ok((Some(lowered), ty))
             }

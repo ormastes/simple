@@ -1,0 +1,132 @@
+# Reproducer spec for nested_fn_default_as_value_wrong_in_jit_2026-12-31
+#
+# Verifies that a nested `fn` with a parameter default used as a function value
+# (returned, stored in a struct field, stored in a list, passed as a callback,
+# aliased to a local, stored in a dict, or returned from an impl method):
+# 1. Runs cleanly via interpreter fallback in default mode (`simple run`) and
+#    in `--mode=interpreter`, returning the exact defaulted result (e.g. 30,
+#    never the broken pre-fix JIT value 24).
+# 2. Is cleanly refused (non-zero exit, empty stdout, diagnostic naming
+#    "with a parameter default is used as a value") under strict JIT
+#    (`SIMPLE_JIT_STRICT=1`) and seed native (`compile --native`).
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, file_write}
+use std.nogc_sync_mut.sffi.io.{file_delete}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+fn check_value_use_program(seed_bin: text, tag: text, program: text, expected_stdout: text):
+    val src_path = "/tmp/seed_nested_fn_def_repro_" + tag + ".spl"
+    val bin_path = "/tmp/seed_nested_fn_def_repro_" + tag + ".bin"
+    expect(file_write(src_path, program)).to_equal(true)
+    if file_exists(bin_path):
+        file_delete(bin_path)
+
+    # 1. Default mode (no strict flag): cleanly falls back to interpreter
+    val (d_out, _d_err, d_code) = process_run_bounded("/usr/bin/env", [
+        "-u", "SIMPLE_EXECUTION_MODE",
+        "-u", "SIMPLE_JIT_STRICT",
+        "-u", "SIMPLE_JIT_STRICT_ALL",
+        "SIMPLE_RUST_SEED_WARNING=0",
+        "SIMPLE_JIT_SCRIPT_ENTRY=1",
+        seed_bin, "run", src_path
+    ], 30000, 65536)
+
+    # 2. Explicit interpreter mode
+    val (i_out, _i_err, i_code) = process_run_bounded("/usr/bin/env", [
+        "-u", "SIMPLE_JIT_STRICT",
+        "-u", "SIMPLE_JIT_STRICT_ALL",
+        "SIMPLE_RUST_SEED_WARNING=0",
+        "SIMPLE_EXECUTION_MODE=interpreter",
+        seed_bin, "run", "--mode=interpreter", src_path
+    ], 30000, 65536)
+
+    # 3. Strict JIT mode: refuses value-use, never prints wrong value
+    val (j_out, j_err, j_code) = process_run_bounded("/usr/bin/env", [
+        "SIMPLE_RUST_SEED_WARNING=0",
+        "SIMPLE_EXECUTION_MODE=jit",
+        "SIMPLE_JIT_STRICT=1",
+        "SIMPLE_JIT_STRICT_ALL=1",
+        "SIMPLE_JIT_SCRIPT_ENTRY=1",
+        seed_bin, src_path
+    ], 30000, 65536)
+
+    # 4. Seed native compile: refuses value-use at HIR lowering
+    val (n_out, n_err, n_code) = process_run_bounded("/usr/bin/env", [
+        "-u", "SIMPLE_EXECUTION_MODE",
+        "-u", "SIMPLE_JIT_STRICT",
+        "-u", "SIMPLE_JIT_STRICT_ALL",
+        "SIMPLE_RUST_SEED_WARNING=0",
+        seed_bin, "compile", "--native", "-o", bin_path, src_path
+    ], 60000, 65536)
+    val native_bin_exists = file_exists(bin_path)
+
+    file_delete(src_path)
+    if native_bin_exists:
+        file_delete(bin_path)
+
+    expect(d_code).to_equal(0)
+    expect(d_out.trim()).to_equal(expected_stdout)
+    expect(d_out.trim() == "24").to_equal(false)
+
+    expect(i_code).to_equal(0)
+    expect(i_out.trim()).to_equal(expected_stdout)
+
+    expect(j_code != 0).to_equal(true)
+    expect(j_out.trim()).to_equal("")
+    expect(j_err).to_contain("with a parameter default is used as a value")
+
+    expect(n_code != 0).to_equal(true)
+    expect(native_bin_exists).to_equal(false)
+    expect(n_out + n_err).to_contain("with a parameter default is used as a value")
+
+describe "Seed nested fn with default used as value reproducer":
+    it "keeps nested fn with default in default_lambda_slots in HIR lowering":
+        val stmt_rs = file_read("src/compiler_rust/compiler/src/hir/lower/stmt_lowering.rs")
+        val control_rs = file_read("src/compiler_rust/compiler/src/hir/lower/expr/control.rs")
+        val test_rs = file_read("src/compiler_rust/driver/tests/closure_default_as_value.rs")
+        expect(stmt_rs.contains("ctx.default_lambda_slots.remove(&slot)")).to_equal(false)
+        expect(stmt_rs).to_contain("ctx.default_lambda_slots.insert(slot);")
+        expect(control_rs).to_contain("a lambda or nested `fn` with a parameter default is used as a value")
+        expect(test_rs).to_contain("fn a_nested_fn_with_a_default_is_not_a_native_function_value()")
+
+    it "handles nested fn with default returned as fn() -> i64 across default, interpreter, strict JIT, and seed native":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val prog = "fn mk() -> fn() -> i64:\n    fn f(x: i64 = 10) -> i64: x * 3\n    f\nfn main() -> i64:\n    val h = mk()\n    print h()\n    0\n"
+            check_value_use_program(seed_bin, "return_fn", prog, "30")
+        else:
+            val test_rs = file_read("src/compiler_rust/driver/tests/closure_default_as_value.rs")
+            expect(test_rs).to_contain("fn mk() -> fn() -> i64:")
+
+    it "handles nested fn with default in struct field, list, callback arg, local alias, and dict across all 4 modes":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val struct_prog = "struct Holder:\n    f: fn() -> i64\nfn main() -> i64:\n    fn inner(x: i64 = 10) -> i64: x * 3\n    val h = Holder(f: inner)\n    print h.f()\n    0\n"
+            val list_prog = "fn main() -> i64:\n    fn f(x: i64 = 10) -> i64: x * 3\n    val fs: [fn() -> i64] = [f]\n    print fs[0]()\n    0\n"
+            val callback_prog = "fn apply(cb: fn() -> i64) -> i64:\n    cb()\nfn main() -> i64:\n    fn f(x: i64 = 10) -> i64: x * 3\n    print apply(f)\n    0\n"
+            val alias_prog = "fn main() -> i64:\n    fn f(x: i64 = 10) -> i64: x * 3\n    val g = f\n    print g()\n    0\n"
+            val lbrace = "{"
+            val rbrace = "}"
+            val dict_prog = "fn main() -> i64:\n    fn f(x: i64 = 10) -> i64: x * 3\n    val d = " + lbrace + "\"k\": f" + rbrace + "\n    val g = d[\"k\"]\n    print g()\n    0\n"
+            check_value_use_program(seed_bin, "struct_field", struct_prog, "30")
+            check_value_use_program(seed_bin, "list_elem", list_prog, "30")
+            check_value_use_program(seed_bin, "callback_arg", callback_prog, "30")
+            check_value_use_program(seed_bin, "local_alias", alias_prog, "30")
+            check_value_use_program(seed_bin, "dict_entry", dict_prog, "30")
+        else:
+            val mod_rs = file_read("src/compiler_rust/compiler/src/hir/lower/expr/mod.rs")
+            expect(mod_rs).to_contain("ctx.default_lambda_slots.contains(&slot)")
+
+    it "handles nested fn with default returned as a value inside an impl method across all 4 modes":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val method_prog = "class Foo:\n    scale: i64\nimpl Foo:\n    fn mk(self) -> fn() -> i64:\n        fn inner(x: i64 = 5) -> i64: x * 3\n        inner\nfn main() -> i64:\n    val foo = Foo(scale: 3)\n    val h = foo.mk()\n    print h()\n    0\n"
+            check_value_use_program(seed_bin, "impl_method_val", method_prog, "15")
+        else:
+            val mod_rs = file_read("src/compiler_rust/compiler/src/hir/lower/expr/mod.rs")
+            expect(mod_rs).to_contain("control::DEFAULT_LAMBDA_AS_VALUE")

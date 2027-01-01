@@ -1,0 +1,169 @@
+# Prevention spec for seed_u64_index_costs_four_instructions_per_loop_turn_2026-12-24
+#
+# Prevents any regression to seed_loses_struct_store_at_u64_index_2026-12-23:
+#   - Valid u64 indices and negative signed i64 indices preserve exact behavior
+#     across [u64], [u8], [u32], [i64], [f64], [text], [Struct], and [any].
+#   - Large u64 indices >= 2^60 (1<<60, 1<<63, u64::MAX, 0u64 - 1) never wrap
+#     negative to the last element and trap out-of-bounds in native binaries.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_write, file_delete, file_exists, dir_create_all, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+struct Entry:
+    id: i64
+    tag: i64
+
+fn compile_and_run(seed_bin: text, name: text, src: text) -> (i64, text, text):
+    val work_dir = "build/_wave5f87_u64_prev"
+    dir_create_all(work_dir)
+    val src_path = work_dir + "/" + name + ".spl"
+    val bin_path = work_dir + "/" + name
+    file_write(src_path, src)
+    val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+    val prev_exec = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+    env_set("SIMPLE_RUST_SEED_WARNING", "0")
+    env_set("SIMPLE_EXECUTION_MODE", "")
+    val (c_out, c_err, c_rc) = process_run_bounded(seed_bin, [
+        "compile", src_path, "-o", bin_path, "--native"
+    ], 120000, 131072)
+    env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+    env_set("SIMPLE_EXECUTION_MODE", prev_exec)
+    if c_rc != 0:
+        file_delete(src_path)
+        return (c_rc, c_out, c_err)
+    val (r_out, r_err, r_rc) = process_run_bounded(bin_path, [], 30000, 65536)
+    file_delete(bin_path)
+    file_delete(src_path)
+    (r_rc, r_out, r_err)
+
+describe "Seed u64 index unsigned bounds prevention":
+    it "preserves valid u64 stores, struct stores, and signed negative indexing":
+        var entries: [Entry] = [Entry(id: 1, tag: 10), Entry(id: 2, tag: 20)]
+        val idx: u64 = 1
+        entries[idx] = Entry(id: 7, tag: 70)
+        expect(entries[1u64].id).to_equal(7)
+        expect(entries[-1].tag).to_equal(70)
+
+        var words: [u64] = [10u64, 20u64, 30u64]
+        words[1u64] = 99u64
+        words[-1] = 88u64
+        expect(words[1u64]).to_equal(99u64)
+        expect(words[2u64]).to_equal(88u64)
+
+        var bytes: [u8] = [5u8, 6u8, 7u8]
+        bytes[1u64] = 44u8
+        bytes[-1] = 55u8
+        expect(bytes[1u64]).to_equal(44u8)
+        expect(bytes[2u64]).to_equal(55u8)
+
+        var reals: [f64] = [1.5, 2.5]
+        reals[1u64] = 9.5
+        expect(reals[-1]).to_equal(9.5)
+
+    it "boxes high u64 values >= 2^60 on unpacked arrays without sign-flipping across interpreter, JIT, and native":
+        val n: i64 = 4
+        var rep: [u64] = [0u64; n]
+        val v60: u64 = 1152921504606846976u64
+        val v63: u64 = 9223372036854775808u64
+        val vf0: u64 = 17293822569102704640u64
+        val umax: u64 = 18446744073709551615u64
+        rep[0u64] = umax
+        rep[1u64] = vf0
+        rep[2u64] = v63
+        rep[3u64] = v60
+        expect("{rep}").to_equal("[18446744073709551615, 17293822569102704640, 9223372036854775808, 1152921504606846976]")
+        val as_any: [any] = rep
+        expect(as_any[0] == umax).to_equal(true)
+        expect(as_any[0] != -1).to_equal(true)
+
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val high_src = r"""fn check_any(a: [any], expected: u64) -> i64:
+    if a[0] != expected: return 1
+    if a[0] == -1: return 2
+    0
+
+fn main() -> i64:
+    val n: i64 = 4
+    var rep: [u64] = [0u64; n]
+    val v60: u64 = 1152921504606846976u64
+    val v63: u64 = 9223372036854775808u64
+    val vf0: u64 = 17293822569102704640u64
+    val umax: u64 = 18446744073709551615u64
+    rep[0u64] = umax
+    rep[1u64] = vf0
+    rep[2u64] = v63
+    rep[3u64] = v60
+    if check_any(rep, umax) != 0: return 1
+    print "{rep}"
+    0
+"""
+            val (rc_nat, out_nat, _err_nat) = compile_and_run(seed_bin, "unpacked_u64_high", high_src)
+            expect(rc_nat).to_equal(0)
+            expect(out_nat.trim()).to_equal("[18446744073709551615, 17293822569102704640, 9223372036854775808, 1152921504606846976]")
+
+            val work_dir = "build/_wave5f87_u64_prev"
+            dir_create_all(work_dir)
+            val jit_path = work_dir + "/unpacked_u64_high_jit.spl"
+            file_write(jit_path, high_src)
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_exec = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            env_set("SIMPLE_EXECUTION_MODE", "jit")
+            val (out_jit, _err_jit, rc_jit) = process_run_bounded(seed_bin, ["run", jit_path], 60000, 65536)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_EXECUTION_MODE", prev_exec)
+            file_delete(jit_path)
+            expect(rc_jit).to_equal(0)
+            expect(out_jit.trim()).to_equal("[18446744073709551615, 17293822569102704640, 9223372036854775808, 1152921504606846976]")
+
+    it "traps u64 indices >= 2^60 out of bounds in native binaries without wrapping negative":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+
+            val (rc1, _o1, err1) = compile_and_run(
+                seed_bin,
+                "u64_store_max",
+                "fn put(i: u64) -> i64:\n    var xs: [u64] = [1u64, 2u64]\n    xs[i - 1] = 99u64\n    0\nfn main() -> i64:\n    put(0u64)\n"
+            )
+            expect(rc1).to_equal(1)
+            expect(err1).to_contain("array index out of bounds")
+
+            val (rc2, _o2, err2) = compile_and_run(
+                seed_bin,
+                "u64_store_2p60",
+                "fn main() -> i64:\n    var xs: [u64] = [1u64, 2u64]\n    val idx: u64 = 1152921504606846976u64\n    xs[idx] = 99u64\n    0\n"
+            )
+            expect(rc2).to_equal(1)
+            expect(err2).to_contain("array index out of bounds")
+
+            val (rc3, _o3, err3) = compile_and_run(
+                seed_bin,
+                "u8_store_max",
+                "fn put(i: u64) -> i64:\n    var xs: [u8] = [1u8, 2u8]\n    xs[i - 1] = 99u8\n    0\nfn main() -> i64:\n    put(0u64)\n"
+            )
+            expect(rc3).to_equal(1)
+            expect(err3).to_contain("array index out of bounds")
+
+            val (rc4, _o4, err4) = compile_and_run(
+                seed_bin,
+                "struct_store_max",
+                "struct Box:\n    n: i64\nfn put(i: u64) -> i64:\n    var xs: [Box] = [Box(n: 1), Box(n: 2)]\n    xs[i - 1] = Box(n: 9)\n    0\nfn main() -> i64:\n    put(0u64)\n"
+            )
+            expect(rc4).to_equal(1)
+            expect(err4).to_contain("array index out of bounds")
+
+            val (rc5, o5, _err5) = compile_and_run(
+                seed_bin,
+                "u64_read_max_no_wrap",
+                "fn main() -> i64:\n    val xs: [u64] = [10u64, 20u64, 30u64]\n    if xs[18446744073709551615u64] == 30u64:\n        print \"wrapped\"\n        return 1\n    print \"safe\"\n    0\n"
+            )
+            expect(rc5).to_equal(0)
+            expect(o5.trim()).to_equal("safe")
+        else:
+            val jit_test = file_read("src/compiler_rust/compiler/tests/u64_index_inlined_bounds_jit.rs")
+            expect(jit_test).to_contain("fn u64_large_indices_trap_oob_and_never_wrap_negative()")

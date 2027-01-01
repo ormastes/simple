@@ -758,9 +758,10 @@ WEB-PUMP-001..008.
 ## GUI effects suite and script-originated dispatch (2026-12-01, lane work/js-gui-effects-20261201)
 
 - **Suite:** `test/03_system/feature/web_platform/effects/` —
-  `widget_effects_sanity_spec.spl`, `interaction_effects_sanity_spec.spl`
-  (green regression guards) and `gui_effects_in_development_spec.spl`
-  (`@tag:in-development`, todo rows 713-715). Each scenario goes through the
+  `widget_effects_sanity_spec.spl`, `interaction_effects_sanity_spec.spl` and
+  `css_effects_sanity_spec.spl` (green regression guards; the last was
+  `gui_effects_in_development_spec.spl` until all eight cases passed on
+  2026-12-31). Each scenario goes through the
   spec-local `run_effect(html, steps)`: a step is a script, `adv:N` (16 ms
   frames), or a host gesture `click:<id>` / `down|move|up:<id>:x,y`.
 - **Oracle method:** expected values come from Chromium 1255 headless driven

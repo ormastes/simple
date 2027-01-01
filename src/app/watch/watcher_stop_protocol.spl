@@ -1,0 +1,193 @@
+# Watcher Daemon Stop Protocol — Generation-bound, race-safe stop IPC
+#
+# Kept free of compiler imports so unit/repro specs and lightweight clients
+# can exercise the exact stop request, validation, and guarded withdrawal
+# protocol without loading the compiler closure.
+
+use std.daemon_sdk.types.{
+    DaemonConfig, DaemonRequest, DaemonResponse,
+    daemon_request_new, daemon_response_new
+}
+use std.daemon_sdk.client.{daemon_submit, daemon_poll_result}
+use std.daemon_sdk.lock.{is_daemon_running}
+use std.daemon_sdk.protocol.{daemon_request_path_for, read_daemon_response}
+use std.io_runtime.{file_delete}
+use std.nogc_sync_mut.io.file_ops.{
+    file_lock, file_unlock, file_read_regular_no_follow_bounded
+}
+use std.nogc_sync_mut.io.random_hex_sffi.{random_hex}
+
+val WATCHER_STOP_REQUEST_KIND: i64 = -1
+val WATCHER_STOP_STATUS_ACCEPTED: i64 = 0
+val WATCHER_STOP_STATUS_REJECTED_STALE: i64 = 1
+val WATCHER_STOP_FIELD_TARGET_GENERATION: text = "target_generation"
+val WATCHER_STOP_FIELD_STATE: text = "stop_state"
+val WATCHER_LOCK_READ_MAX_BYTES: i64 = 4096
+
+enum WatcherStopOutcome:
+    Stopped
+    NotRunning
+    Rejected
+    Withdrawn
+    Pending
+
+struct WatcherStopDecision:
+    accepted: bool
+    response: DaemonResponse
+
+struct WatcherStopResponseCheck:
+    found: bool
+    outcome: WatcherStopOutcome
+
+fn watcher_lock_path_valid(lock_path: text) -> bool:
+    lock_path != "" and not lock_path.contains("\0") and not lock_path.contains("\n") and not lock_path.contains("\r")
+
+fn watcher_lock_generation_from_record(record: text) -> text:
+    val lines = record.split("\n")
+    var i = 0
+    while i < lines.len():
+        val line = lines[i].trim()
+        if line.starts_with("owned_generation_v1:"):
+            val token = line.substring(20).trim()
+            if token != "" and not token.contains("\r") and not token.contains("\0") and not token.contains("="):
+                return token
+            return ""
+        i = i + 1
+    ""
+
+fn watcher_read_lock_generation(lock_path: text) -> text:
+    if not watcher_lock_path_valid(lock_path):
+        return ""
+    match file_read_regular_no_follow_bounded(lock_path, WATCHER_LOCK_READ_MAX_BYTES):
+        case Ok(content): watcher_lock_generation_from_record(content)
+        case Err(_): ""
+
+fn watcher_stop_guard_path(lock_path: text) -> text:
+    if not watcher_lock_path_valid(lock_path):
+        return ""
+    "{lock_path}.stop"
+
+fn watcher_stop_guard_acquire(lock_path: text, timeout_secs: i64) -> i64:
+    val guard_path = watcher_stop_guard_path(lock_path)
+    if guard_path == "":
+        return -1
+    var clamped = timeout_secs
+    if clamped < 0:
+        clamped = 0
+    elif clamped > 60:
+        clamped = 60
+    file_lock(guard_path, clamped)
+
+fn watcher_stop_guard_release(handle: i64):
+    if handle >= 0:
+        val _ = file_unlock(handle)
+
+fn watcher_stop_guard_wait_secs(timeout_ms: i64) -> i64:
+    if timeout_ms <= 0:
+        return 1
+    val secs = (timeout_ms + 999) / 1000
+    if secs < 1:
+        return 1
+    if secs > 5:
+        return 5
+    secs
+
+fn watcher_stop_request_build(lock_path: text) -> DaemonRequest:
+    var req = daemon_request_new(WATCHER_STOP_REQUEST_KIND)
+    val nonce = random_hex(8) ?? ""
+    if nonce != "":
+        req.id = "{req.id}_{nonce}"
+    val target_generation = watcher_read_lock_generation(lock_path)
+    if target_generation != "":
+        req.set_field(WATCHER_STOP_FIELD_TARGET_GENERATION, target_generation)
+    req
+
+fn watcher_stop_handle_request(req: DaemonRequest, daemon_generation: text, started_at: i64) -> WatcherStopDecision:
+    val target_gen = req.get_field(WATCHER_STOP_FIELD_TARGET_GENERATION)
+    val accept = if target_gen != "":
+        daemon_generation != "" and target_gen == daemon_generation
+    else:
+        req.timestamp >= started_at
+    if accept:
+        var resp = daemon_response_new(req.id, WATCHER_STOP_STATUS_ACCEPTED)
+        resp.set_field(WATCHER_STOP_FIELD_STATE, "accepted")
+        return WatcherStopDecision(accepted: true, response: resp)
+    var rejected = daemon_response_new(req.id, WATCHER_STOP_STATUS_REJECTED_STALE)
+    rejected.set_field(WATCHER_STOP_FIELD_STATE, "rejected_stale")
+    WatcherStopDecision(accepted: false, response: rejected)
+
+fn watcher_stop_try_consume_response(request_id: text, response_dir: text) -> WatcherStopResponseCheck:
+    val resp = read_daemon_response(request_id, response_dir)
+    if resp.request_id != request_id:
+        return WatcherStopResponseCheck(found: false, outcome: WatcherStopOutcome.Pending)
+    val _ = file_delete("{response_dir}/{request_id}.resp")
+    if resp.status == WATCHER_STOP_STATUS_ACCEPTED:
+        return WatcherStopResponseCheck(found: true, outcome: WatcherStopOutcome.Stopped)
+    WatcherStopResponseCheck(found: true, outcome: WatcherStopOutcome.Rejected)
+
+fn watcher_stop_withdraw_or_collect(request_id: text, client: DaemonConfig, guard_wait_secs: i64) -> WatcherStopOutcome:
+    val req_path = daemon_request_path_for(request_id, client.request_dir)
+    val guard = watcher_stop_guard_acquire(client.lock_path, guard_wait_secs)
+    if guard < 0:
+        # Daemon holds stop_guard (actively inside request dispatch). Check if
+        # it already published our response; otherwise do not unlink req_path
+        # out from under it and do not falsely report withdrawal.
+        val late = watcher_stop_try_consume_response(request_id, client.response_dir)
+        if late.found:
+            return late.outcome
+        return WatcherStopOutcome.Pending
+
+    # Holding stop_guard: daemon is outside [read_requests .. publish .. ack].
+    # Any response published right after the last poll check is visible now.
+    val published = watcher_stop_try_consume_response(request_id, client.response_dir)
+    if published.found:
+        watcher_stop_guard_release(guard)
+        return published.outcome
+
+    val deleted = if req_path != "": file_delete(req_path) else: false
+    val after_delete = watcher_stop_try_consume_response(request_id, client.response_dir)
+    watcher_stop_guard_release(guard)
+    if after_delete.found:
+        return after_delete.outcome
+    if deleted:
+        return WatcherStopOutcome.Withdrawn
+    WatcherStopOutcome.Pending
+
+fn watcher_stop_request_daemon(client: DaemonConfig, timeout_ms: i64) -> WatcherStopOutcome:
+    if not is_daemon_running(client.lock_path):
+        return WatcherStopOutcome.NotRunning
+    val req = watcher_stop_request_build(client.lock_path)
+    val request_id = daemon_submit(req, client)
+    if request_id == "":
+        if not is_daemon_running(client.lock_path):
+            return WatcherStopOutcome.NotRunning
+        return WatcherStopOutcome.Withdrawn
+    val resp = daemon_poll_result(request_id, client, timeout_ms)
+    if resp.request_id == request_id:
+        val _ = file_delete("{client.response_dir}/{request_id}.resp")
+        if resp.status == WATCHER_STOP_STATUS_ACCEPTED:
+            return WatcherStopOutcome.Stopped
+        return WatcherStopOutcome.Rejected
+    watcher_stop_withdraw_or_collect(request_id, client, watcher_stop_guard_wait_secs(timeout_ms))
+
+fn watcher_stop_outcome_is_stopped(outcome: WatcherStopOutcome) -> bool:
+    match outcome:
+        case WatcherStopOutcome.Stopped: true
+        case _: false
+
+fn watcher_stop_outcome_text(outcome: WatcherStopOutcome) -> text:
+    match outcome:
+        case WatcherStopOutcome.Stopped: "stopped"
+        case WatcherStopOutcome.NotRunning: "not_running"
+        case WatcherStopOutcome.Rejected: "rejected"
+        case WatcherStopOutcome.Withdrawn: "withdrawn"
+        case WatcherStopOutcome.Pending: "pending"
+
+export WATCHER_STOP_REQUEST_KIND, WATCHER_STOP_STATUS_ACCEPTED, WATCHER_STOP_STATUS_REJECTED_STALE
+export WATCHER_STOP_FIELD_TARGET_GENERATION, WATCHER_STOP_FIELD_STATE
+export WatcherStopOutcome, WatcherStopDecision, WatcherStopResponseCheck
+export watcher_lock_path_valid, watcher_lock_generation_from_record, watcher_read_lock_generation
+export watcher_stop_guard_path, watcher_stop_guard_acquire, watcher_stop_guard_release
+export watcher_stop_guard_wait_secs, watcher_stop_request_build, watcher_stop_handle_request
+export watcher_stop_try_consume_response, watcher_stop_withdraw_or_collect
+export watcher_stop_request_daemon, watcher_stop_outcome_is_stopped, watcher_stop_outcome_text

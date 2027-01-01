@@ -1,0 +1,253 @@
+"""Masking for text that leaves this host: only visible characters, no secrets.
+
+secret_mask_v1 looks at one line of clean text. A secret can be hidden from it by
+an invisible character or a line break inside the token. So invisible characters
+are removed first, and then the text is also scanned as if its parts were joined.
+Only a member in which a secret lies across such a join is withheld as a whole.
+The number of scans does not grow with the number of parts. Pure: no host I/O.
+"""
+
+use std.common.redaction.secret_mask_v1.{
+    RedactMaskCount, RedactRawText, secret_mask_key_blocks_v1, secret_mask_v1, secret_over_joins_v1,
+    secret_over_members_cuts_v1
+}
+
+pub val VISIBLE_TEXT_WITHHELD_V1: text = "[REDACTED LINE]"
+# Stands for removed text while a value is cut; itself never shown.
+const _CUT: text = "\x01"
+const _CONTROLS: [text] = ["\x00", "\x02", "\x03", "\x04", "\x05", "\x06", "\x07", "\x08", "\x0b", "\x0c", "\x0d", "\x0e",
+    "\x0f", "\x10", "\x11", "\x12", "\x13", "\x14", "\x15", "\x16", "\x17", "\x18", "\x19", "\x1a", "\x1b", "\x1c", "\x1d",
+    "\x1e", "\x1f", "\x7f"]
+
+pub struct VisibleBlockV1:
+    members: [text]
+    # Passes over the text; the cost of a call.
+    scans: RedactMaskCount
+
+# Beyond ASCII: C1 controls, zero-width and bidi marks, blank fillers, format
+# controls of shorthand and music, variation selectors and tag characters.
+fn _is_hidden(code: i64) -> bool:
+    if code < 128:
+        return false
+    (code <= 159 or code == 0xAD or code == 0x34F or
+        code == 0x61C or code == 0x115F or code == 0x1160 or (code >= 0x17B4 and code <= 0x17B5) or
+        (code >= 0x180B and code <= 0x180F) or (code >= 0x200B and code <= 0x200F) or
+        (code >= 0x2028 and code <= 0x202E) or (code >= 0x2060 and code <= 0x206F) or code == 0x2800 or code == 0x3164 or
+        (code >= 0xFE00 and code <= 0xFE0F) or code == 0xFEFF or code == 0xFFA0 or
+        (code >= 0xFFF0 and code <= 0xFFFB) or (code >= 0x1BCA0 and code <= 0x1BCA3) or
+        (code >= 0x1D173 and code <= 0x1D17A) or (code >= 0xE0000 and code <= 0xE0FFF))
+
+# The text between removed characters, without empty pieces.
+fn _visible_pieces(value: text, keep_newlines: bool) -> [text]:
+    var flat = value.replace("\t", " ").replace("\r\n", "\n")
+    if not keep_newlines:
+        flat = flat.replace("\n", _CUT)
+    for control in _CONTROLS:
+        if flat.contains(control):
+            flat = flat.replace(control, _CUT)
+    if flat.chars().len() != flat.byte_len():
+        var shown: [text] = []
+        for ch in flat.chars():
+            shown.push(if _is_hidden(ch.char_code_at(0)): _CUT else: ch)
+        flat = shown.join("")
+    var pieces: [text] = []
+    for piece in flat.split(_CUT):
+        if piece != "":
+            pieces.push(piece)
+    pieces
+
+fn _surviving_cuts_line(orig: text, shown: text, orig_cuts: [i64]) -> [i64]:
+    if orig_cuts.len() == 0:
+        return []
+    if orig == shown:
+        return orig_cuts
+    val olen = orig.byte_len()
+    val slen = shown.byte_len()
+    var oi = 0
+    var si = 0
+    var ci = 0
+    var kept: [i64] = []
+    while oi < olen and si < slen and ci < orig_cuts.len():
+        val oi_start = oi
+        val si_start = si
+        while oi < olen and si < slen and orig.substring(oi, oi + 1) == shown.substring(si, si + 1):
+            oi = oi + 1
+            si = si + 1
+        if oi < olen and si < slen and not shown.substring(si).starts_with("[REDACTED"):
+            var k = 1
+            while k <= 8 and si - k >= si_start and oi - k >= oi_start:
+                if shown.substring(si - k).starts_with("[REDACTED"):
+                    oi = oi - k
+                    si = si - k
+                    break
+                k = k + 1
+        while ci < orig_cuts.len() and orig_cuts[ci] < oi_start:
+            ci = ci + 1
+        while ci < orig_cuts.len() and (orig_cuts[ci] < oi or (orig_cuts[ci] == oi and oi < olen)):
+            val c = orig_cuts[ci]
+            val mapped = si_start + (c - oi_start)
+            if (c > oi_start or si_start > 0) and mapped > 0 and mapped < slen and (kept.len() == 0 or kept[kept.len() - 1] != mapped):
+                kept.push(mapped)
+            ci = ci + 1
+        if oi >= olen or si >= slen or ci >= orig_cuts.len():
+            break
+        if shown.substring(si).starts_with("[REDACTED"):
+            val close_idx = shown.index_of("]", si) ?? -1
+            if close_idx < 0:
+                break
+            val si_next = close_idx + 1
+            if si_next >= slen:
+                break
+            val next_mask = shown.index_of("[REDACTED", si_next) ?? slen
+            val anchor = shown.substring(si_next, next_mask)
+            if anchor == "":
+                si = si_next
+                continue
+            if next_mask == slen:
+                val tail_oi = olen - anchor.byte_len()
+                if tail_oi >= oi and orig.substring(tail_oi) == anchor:
+                    oi = tail_oi
+                    si = si_next
+                    continue
+                break
+            val found = orig.index_of(anchor, oi) ?? -1
+            if found < 0:
+                break
+            oi = found
+            si = si_next
+            continue
+        val rem_o = olen - oi
+        val rem_s = slen - si
+        val min_rem = if rem_o < rem_s: rem_o else: rem_s
+        var suff = 0
+        while suff < min_rem and orig.substring(olen - 1 - suff, olen - suff) == shown.substring(slen - 1 - suff, slen - suff):
+            suff = suff + 1
+        while ci < orig_cuts.len():
+            val c = orig_cuts[ci]
+            if c > olen - suff:
+                val mapped = slen - (olen - c)
+                if mapped > 0 and mapped < slen and (kept.len() == 0 or kept[kept.len() - 1] != mapped):
+                    kept.push(mapped)
+            ci = ci + 1
+        break
+    kept
+
+fn _surviving_cuts(orig: text, shown: text, orig_cuts: [i64]) -> [i64]:
+    if orig_cuts.len() == 0:
+        return []
+    if orig == shown:
+        return orig_cuts
+    val orig_lines = orig.split("\n")
+    val shown_lines = shown.split("\n")
+    var kept: [i64] = []
+    var o_off = 0
+    var s_off = 0
+    var ci = 0
+    var oli = 0
+    var sli = 0
+    while oli < orig_lines.len() and sli < shown_lines.len() and ci < orig_cuts.len():
+        val o_line = orig_lines[oli]
+        val s_line = shown_lines[sli]
+        if s_line.contains("[REDACTED PRIVATE KEY]") and o_line.contains("-----BEGIN ") and o_line.contains("PRIVATE KEY-----") and orig_lines.len() != shown_lines.len():
+            while oli < orig_lines.len() and not orig_lines[oli].contains("-----END "):
+                o_off = o_off + orig_lines[oli].byte_len() + 1
+                oli = oli + 1
+            if oli < orig_lines.len():
+                o_off = o_off + orig_lines[oli].byte_len() + 1
+                oli = oli + 1
+            while ci < orig_cuts.len() and orig_cuts[ci] < o_off:
+                ci = ci + 1
+            s_off = s_off + s_line.byte_len() + 1
+            sli = sli + 1
+            continue
+        val o_end = o_off + o_line.byte_len()
+        while ci < orig_cuts.len() and orig_cuts[ci] <= o_off:
+            ci = ci + 1
+        var line_cuts: [i64] = []
+        while ci < orig_cuts.len() and orig_cuts[ci] < o_end:
+            line_cuts.push(orig_cuts[ci] - o_off)
+            ci = ci + 1
+        if line_cuts.len() > 0:
+            for mc in _surviving_cuts_line(o_line, s_line, line_cuts):
+                kept.push(s_off + mc)
+        o_off = o_end + 1
+        s_off = s_off + s_line.byte_len() + 1
+        oli = oli + 1
+        sli = sli + 1
+    kept
+
+fn _mask_pieces(members: [[text]]) -> VisibleBlockV1:
+    var scans = 3
+    var bodies: [text] = []
+    var body_cuts: [[i64]] = []
+    var line_count = 0
+    for pieces in members:
+        var body = pieces.join("")
+        var cuts: [i64] = []
+        if pieces.len() > 1:
+            scans = scans + 1
+            if secret_over_joins_v1(pieces).count > 0:
+                body = VISIBLE_TEXT_WITHHELD_V1
+            else:
+                var off = 0
+                for piece in pieces:
+                    if off > 0:
+                        cuts.push(off)
+                    off = off + piece.byte_len()
+        bodies.push(body)
+        body_cuts.push(cuts)
+    bodies = secret_mask_key_blocks_v1(bodies)
+    for body in bodies:
+        line_count = line_count + body.split("\n").len()
+    val whole = secret_mask_v1(RedactRawText(body: bodies.join("\n")))
+    var masked = bodies
+    if whole.masked.count > 0:
+        val lines = whole.body.split("\n")
+        masked = []
+        var next = 0
+        for body in bodies:
+            if lines.len() == line_count:
+                val end = next + body.split("\n").len()
+                masked.push(lines.slice(next, end).join("\n"))
+                next = end
+            else:
+                # A private key block shortens the text, so each member is masked alone.
+                scans = scans + 1
+                masked.push(secret_mask_v1(RedactRawText(body: body)).body)
+    var masked_cuts: [[i64]] = []
+    var m_idx = 0
+    while m_idx < masked.len():
+        masked_cuts.push(_surviving_cuts(bodies[m_idx], masked[m_idx], body_cuts[m_idx]))
+        m_idx = m_idx + 1
+    val spread = secret_over_members_cuts_v1(masked, masked_cuts)
+    var shown: [text] = []
+    for member in masked:
+        shown.push(if spread[shown.len()]: VISIBLE_TEXT_WITHHELD_V1 else: member)
+    VisibleBlockV1(members: shown, scans: RedactMaskCount(count: scans))
+
+pub fn visible_clean_v1(value: text) -> text:
+    """Return value with hidden characters removed and newlines preserved, without masking."""
+    _visible_pieces(value, true).join("")
+
+pub fn visible_mask_block_v1(members: [text]) -> VisibleBlockV1:
+    """Mask texts that are shown next to each other, in this order. Line breaks stay."""
+    var pieces: [[text]] = []
+    for member in members:
+        pieces.push(_visible_pieces(member, true))
+    _mask_pieces(pieces)
+
+pub fn visible_mask_v1(value: text) -> text:
+    """Mask a text of several lines; the line breaks stay."""
+    visible_mask_block_v1([value]).members[0]
+
+pub fn visible_mask_fields_v1(fields: [text]) -> [text]:
+    """Mask one-line fields that are shown together, such as `Label: value` lines.
+    Newlines are removed too."""
+    var pieces: [[text]] = []
+    for field in fields:
+        pieces.push(_visible_pieces(field, false))
+    _mask_pieces(pieces).members
+
+pub fn visible_mask_inline_v1(value: text) -> text:
+    """Mask a field that is shown on one line. Newlines are removed too."""
+    visible_mask_fields_v1([value])[0]
