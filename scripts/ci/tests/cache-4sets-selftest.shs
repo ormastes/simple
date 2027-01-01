@@ -1,0 +1,160 @@
+#!/bin/sh
+# Self-test for CI cache 4-set preflight, offline fallbacks, and optional
+# cache_gateway CLI smoke invocation (zero raw host constructs).
+set -eu
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+repo_root=$(CDPATH= cd -- "${script_dir}/../../.." && pwd)
+# shellcheck source=../../lib/host.shs
+. "${repo_root}/scripts/lib/host.shs"
+
+PREFLIGHT="${repo_root}/scripts/ci/cache-preflight.shs"
+PUBLISH_MAIN="${repo_root}/scripts/ci/cache-publish-main.shs"
+PROMOTE="${repo_root}/scripts/ci/cache-promote.shs"
+GATEWAY="${repo_root}/src/app/cache_gateway/main.spl"
+
+PASS=0
+FAIL=0
+SKIP=0
+
+assert_verdict() {
+    label="$1"
+    want="$2"
+    got="$3"
+    if [ "$got" = "$want" ]; then
+        PASS=$((PASS + 1))
+        echo "ok   [${label}] ${got}"
+    else
+        FAIL=$((FAIL + 1))
+        echo "FAIL [${label}] want='${want}' got='${got}'"
+    fi
+}
+
+check_preflight() {
+    label="$1"
+    want="$2"
+    role="$3"
+    shift 3
+    got="$(env -i PATH="$PATH" "$@" sh "$PREFLIGHT" "$role" | tail -n 1)"
+    assert_verdict "$label" "VERDICT: ${want}" "$got"
+}
+
+check_preflight "default-read-only" "read-only" trusted_main_ci \
+    GITHUB_EVENT_NAME=push
+check_preflight "main-write" "write-main" trusted_main_ci \
+    CI=true GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/main GITHUB_SHA=abc \
+    CACHE_GATEWAY_URL=u CACHE_GATEWAY_TOKEN_ID=t CACHE_GATEWAY_SECRET=s PROMOTION_SIGNING_KEY=k
+check_preflight "branch-write" "write-branch" trusted_branch_ci \
+    CI=true GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/topic GITHUB_REF_NAME=topic \
+    CACHE_BRANCH_NAMESPACE_ENABLED=true \
+    CACHE_GATEWAY_URL=u CACHE_GATEWAY_TOKEN_ID=t CACHE_GATEWAY_SECRET=s PROMOTION_SIGNING_KEY=k
+check_preflight "release-branch-write" "write-release" trusted_release_ci \
+    CI=true GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/release/1.0.0 GITHUB_SHA=abc \
+    CACHE_GATEWAY_URL=u CACHE_GATEWAY_TOKEN_ID=t CACHE_GATEWAY_SECRET=s PROMOTION_SIGNING_KEY=k
+check_preflight "release-tag-write" "write-release" trusted_release_ci \
+    CI=true GITHUB_EVENT_NAME=push GITHUB_REF=refs/tags/v1.0.0 GITHUB_SHA=abc \
+    CACHE_GATEWAY_URL=u CACHE_GATEWAY_TOKEN_ID=t CACHE_GATEWAY_SECRET=s PROMOTION_SIGNING_KEY=k
+check_preflight "pr-refused-main" "read-only" trusted_main_ci \
+    CI=true GITHUB_EVENT_NAME=pull_request GITHUB_REF=refs/heads/main \
+    CACHE_GATEWAY_URL=u CACHE_GATEWAY_TOKEN_ID=t CACHE_GATEWAY_SECRET=s PROMOTION_SIGNING_KEY=k
+check_preflight "pr-refused-release" "read-only" trusted_release_ci \
+    CI=true GITHUB_EVENT_NAME=pull_request GITHUB_REF=refs/heads/release/1.0.0 \
+    CACHE_GATEWAY_URL=u CACHE_GATEWAY_TOKEN_ID=t CACHE_GATEWAY_SECRET=s PROMOTION_SIGNING_KEY=k
+check_preflight "fork-refused-release" "read-only" trusted_release_ci \
+    CI=true GITHUB_EVENT_NAME=push GITHUB_REPOSITORY=ormastes/simple GITHUB_HEAD_REPOSITORY=fork/simple \
+    GITHUB_REF=refs/heads/release/1.0.0 \
+    CACHE_GATEWAY_URL=u CACHE_GATEWAY_TOKEN_ID=t CACHE_GATEWAY_SECRET=s PROMOTION_SIGNING_KEY=k
+check_preflight "release-refuses-main-ref" "read-only" trusted_release_ci \
+    CI=true GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/main GITHUB_SHA=abc \
+    CACHE_GATEWAY_URL=u CACHE_GATEWAY_TOKEN_ID=t CACHE_GATEWAY_SECRET=s PROMOTION_SIGNING_KEY=k
+
+tmp_dir="$(mktemp -d)"
+trap 'rm -rf "$tmp_dir"' EXIT
+touch "${tmp_dir}/mappings.txt"
+
+# Offline fallback: cache-publish-main.shs must exit 0 without gateway secrets.
+pub_main_out="$(cd "$repo_root" && env -i PATH="$PATH" sh "$PUBLISH_MAIN" --set main_1 "${tmp_dir}/mappings.txt")"
+pub_main_verdict="$(printf '%s\n' "$pub_main_out" | tail -n 1)"
+case "$pub_main_verdict" in
+    "VERDICT: skipped"*)
+        PASS=$((PASS + 1))
+        echo "ok   [publish-main-offline-main_1] ${pub_main_verdict}"
+        ;;
+    *)
+        FAIL=$((FAIL + 1))
+        echo "FAIL [publish-main-offline-main_1] got='${pub_main_verdict}'"
+        ;;
+esac
+
+pub_rel_out="$(cd "$repo_root" && env -i PATH="$PATH" sh "$PUBLISH_MAIN" --set release_1 "${tmp_dir}/mappings.txt")"
+pub_rel_verdict="$(printf '%s\n' "$pub_rel_out" | tail -n 1)"
+case "$pub_rel_verdict" in
+    "VERDICT: skipped"*)
+        PASS=$((PASS + 1))
+        echo "ok   [publish-main-offline-release_1] ${pub_rel_verdict}"
+        ;;
+    *)
+        FAIL=$((FAIL + 1))
+        echo "FAIL [publish-main-offline-release_1] got='${pub_rel_verdict}'"
+        ;;
+esac
+
+# Offline fallback: cache-promote.shs --offline-ok must exit 0 cleanly.
+prom_out="$(cd "$repo_root" && env -i PATH="$PATH" SIMPLE_BIN=/nonexistent/simple sh "$PROMOTE" --set release_1 --offline-ok)"
+prom_verdict="$(printf '%s\n' "$prom_out" | tail -n 1)"
+case "$prom_verdict" in
+    "VERDICT: skipped"*)
+        PASS=$((PASS + 1))
+        echo "ok   [promote-offline-release_1] ${prom_verdict}"
+        ;;
+    *)
+        FAIL=$((FAIL + 1))
+        echo "FAIL [promote-offline-release_1] got='${prom_verdict}'"
+        ;;
+esac
+
+# Reject invalid --set values loudly (exit 2).
+if (cd "$repo_root" && sh "$PUBLISH_MAIN" --set bogus_slot "${tmp_dir}/mappings.txt" >/dev/null 2>&1); then
+    FAIL=$((FAIL + 1))
+    echo "FAIL [publish-main-rejects-bogus-set] unexpectedly exited 0"
+else
+    PASS=$((PASS + 1))
+    echo "ok   [publish-main-rejects-bogus-set]"
+fi
+
+if (cd "$repo_root" && sh "$PROMOTE" --set bogus_slot --offline-ok >/dev/null 2>&1); then
+    FAIL=$((FAIL + 1))
+    echo "FAIL [promote-rejects-bogus-set] unexpectedly exited 0"
+else
+    PASS=$((PASS + 1))
+    echo "ok   [promote-rejects-bogus-set]"
+fi
+
+# Optional live CLI smoke if a runnable self-hosted simple binary is provided.
+SIMPLE_CAND="${SIMPLE_BIN:-${repo_root}/bin/simple}"
+if [ -x "$SIMPLE_CAND" ] && "$SIMPLE_CAND" --version >/dev/null 2>&1; then
+    audit_rc=0
+    audit_out="$(cd "$repo_root" && SIMPLE_LIB="${repo_root}/src" "$SIMPLE_CAND" run "$GATEWAY" audit 2>&1)" || audit_rc=$?
+    if [ "$audit_rc" -eq 0 ] && printf '%s\n' "$audit_out" | grep -q "PASS"; then
+        PASS=$((PASS + 1))
+        echo "ok   [cache-gateway-cli-audit]"
+    else
+        FAIL=$((FAIL + 1))
+        echo "FAIL [cache-gateway-cli-audit] rc=${audit_rc} out=${audit_out}"
+    fi
+    status_rc=0
+    status_out="$(cd "$repo_root" && SIMPLE_LIB="${repo_root}/src" "$SIMPLE_CAND" run "$GATEWAY" set-status --root "${tmp_dir}/store" 2>&1)" || status_rc=$?
+    if [ "$status_rc" -eq 0 ] && printf '%s\n' "$status_out" | grep -q "set main_1:"; then
+        PASS=$((PASS + 1))
+        echo "ok   [cache-gateway-cli-set-status]"
+    else
+        FAIL=$((FAIL + 1))
+        echo "FAIL [cache-gateway-cli-set-status] rc=${status_rc} out=${status_out}"
+    fi
+else
+    SKIP=$((SKIP + 1))
+    echo "skip [cache-gateway-cli] no runnable self-hosted simple binary at ${SIMPLE_CAND}"
+fi
+
+echo "VERDICT: ${PASS} passed, ${FAIL} failed, ${SKIP} skipped"
+[ "$FAIL" -eq 0 ]

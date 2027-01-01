@@ -8,15 +8,29 @@
 # policy table.
 
 use compiler.driver.cache.remote.namespace_policy.{
+    ROLE_TRUSTED_MAIN_CI, ROLE_TRUSTED_BRANCH_CI, ROLE_RELEASE_CI, ROLE_UNTRUSTED_PR,
+    TRUST_RELEASE_PINNED, TRUST_TRUSTED_MAIN_CI, TRUST_MACHINE_LOCAL,
     namespace_policy_can_ever_write_main, namespace_policy_may_write,
+    policy_requires_pin,
     NS_MAIN, NS_BRANCH, NS_WORKSPACE
 }
-use compiler.driver.cache.remote.remote_client.{remote_client_local_fake}
-use app.cache_gateway.gateway.{
-    GatewayPrincipal, GatewayWriteRequest,
-    gateway_principal_developer, gateway_authenticate, gateway_resolve_namespace,
-    gateway_put_action, gateway_kind_is_servable
+use compiler.driver.cache.promotion.git_provenance.{GitProvenanceFacts}
+use compiler.driver.cache.promotion.promotion_receipt.{
+    TrustedBuilder, promotion_receipt_from_facts, promotion_receipt_sign
 }
+use compiler.driver.cache.promotion.promotion_gate.{
+    promotion_attestation_full, promotion_attestation_none
+}
+use app.cache_gateway.gateway.{
+    GatewayPrincipal, GatewayWriteRequest, GatewayReadRequest, BranchMappingRecord,
+    gateway_principal_developer, gateway_principal_release_ci,
+    gateway_authenticate, gateway_resolve_namespace,
+    gateway_remote_client_local, gateway_put_action, gateway_get_action,
+    gateway_promote, gateway_kind_is_servable, gateway_trust_for,
+    gateway_digest_matches_ct, gateway_is_valid_sha256,
+    gateway_prune_branch_records, gateway_prune_expired_branches
+}
+use app.cache_gateway.publish.{publish_via_gateway_with_context}
 use app.cache_gateway.quota.{
     gateway_quota_default, gateway_quota_admit, gateway_quota_record,
     gateway_quota_used, gateway_quota_expiry_for
@@ -26,12 +40,19 @@ use app.cache_gateway.metrics.{
     metrics_record_quarantine, tier_hit_rate_permille, metrics_tier_index
 }
 use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{dir_remove_all}
 
 val DEV_SECRET = "dev-secret"
 val CI_SECRET = "ci-secret"
+val BRANCH_SECRET = "branch-secret"
+val RELEASE_SECRET = "release-secret"
+val SIGNING_KEY = "signing-key-main-ci-v1"
 val A_DIGEST = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 val B_DIGEST = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 val R_DIGEST = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+val COMMIT_SHA = "0123456789abcdef0123456789abcdef01234567"
+val TREE_SHA = "fedcba9876543210fedcba9876543210fedcba98"
+val SPEC_ROOT = "/tmp/cache-gw-spec-hardened"
 
 fn dev_principal() -> GatewayPrincipal:
     gateway_principal_developer("dev-token", sha256_text(DEV_SECRET), "alice", "repo1", "linux-x86_64", 2)
@@ -42,7 +63,7 @@ fn ci_principal() -> GatewayPrincipal:
         token_id: "ci-token",
         secret_digest: sha256_text(CI_SECRET),
         display_name: "main-ci",
-        requested_role: "trusted_main_ci",
+        requested_role: ROLE_TRUSTED_MAIN_CI,
         attested_builder_id: "builder-1",
         attested_workflow_digest: "wf-1",
         workflow_is_approved: true,
@@ -53,11 +74,36 @@ fn ci_principal() -> GatewayPrincipal:
         branch_identity: ""
     )
 
+fn branch_principal() -> GatewayPrincipal:
+    GatewayPrincipal(
+        token_id: "branch-token",
+        secret_digest: sha256_text(BRANCH_SECRET),
+        display_name: "branch-ci",
+        requested_role: ROLE_TRUSTED_BRANCH_CI,
+        attested_builder_id: "builder-branch",
+        attested_workflow_digest: "wf-branch",
+        workflow_is_approved: true,
+        branch_namespace_enabled: true,
+        repository_id: "repo1",
+        target_profile: "linux-x86_64",
+        schema_version: 2,
+        branch_identity: "refs/heads/feat"
+    )
+
+fn release_principal() -> GatewayPrincipal:
+    gateway_principal_release_ci(
+        "release-token",
+        sha256_text(RELEASE_SECRET),
+        "builder-release",
+        "wf-release",
+        true,
+        "repo1",
+        "linux-x86_64",
+        2
+    )
+
 fn all_principals() -> [GatewayPrincipal]:
-    var ps: [GatewayPrincipal] = []
-    ps.push(dev_principal())
-    ps.push(ci_principal())
-    ps
+    [dev_principal(), ci_principal(), branch_principal(), release_principal()]
 
 fn write_req(token: text, secret: text, kind: text, receipt: text) -> GatewayWriteRequest:
     GatewayWriteRequest(
@@ -70,10 +116,37 @@ fn write_req(token: text, secret: text, kind: text, receipt: text) -> GatewayWri
         payload_bytes: 128
     )
 
+fn sample_facts() -> GitProvenanceFacts:
+    GitProvenanceFacts(
+        repository_url: "https://github.com/ormastes/simple.git",
+        repository_id: "repo1",
+        remote_authenticated: true,
+        trusted_ref: "refs/remotes/origin/main",
+        origin_main_tip_before_fetch: COMMIT_SHA,
+        origin_main_tip: COMMIT_SHA,
+        fetch_performed: true,
+        fetch_epoch_seconds: 1000,
+        now_epoch_seconds: 1050,
+        build_commit: COMMIT_SHA,
+        build_tree: TREE_SHA,
+        worktree_clean: true,
+        clean_tree_digest: TREE_SHA,
+        is_ancestor_of_main_tip: true,
+        merge_strategy: "fast_forward",
+        rebased_commit: "",
+        builder_id: "builder-1",
+        builder_is_trusted: true,
+        workflow_digest: "wf-1",
+        workflow_is_approved: true
+    )
+
+fn trusted_builders() -> [TrustedBuilder]:
+    [TrustedBuilder(builder_id: "builder-1", signing_key: SIGNING_KEY, approved_workflow_digests: ["wf-1"])]
+
 # Drives the real write endpoint end to end and returns whether it succeeded.
 fn attempt_write(token: text, secret: text, kind: text, receipt: text) -> bool:
     val auth = gateway_authenticate(all_principals(), token, secret)
-    val client = remote_client_local_fake("/tmp/cache-gw-spec", auth.policy)
+    val client = gateway_remote_client_local(SPEC_ROOT, auth.policy)
     val quota = gateway_quota_default(1000000, 1000000, 1000000, 900000000, 1000000000)
     val res = gateway_put_action(client, all_principals(), quota, gateway_metrics_new(), write_req(token, secret, kind, receipt), 100)
     res.ok
@@ -95,10 +168,48 @@ describe "gateway authentication fails closed":
         assert_false(auth.ok)
         assert_false(namespace_policy_can_ever_write_main(auth.policy))
 
+    it "rejects an enrolled principal with empty or malformed secret digest":
+        val bad = gateway_principal_developer("bad-token", "", "bad", "repo1", "linux-x86_64", 2)
+        val auth = gateway_authenticate([bad], "bad-token", "anything")
+        assert_false(auth.ok)
+        assert_false(namespace_policy_can_ever_write_main(auth.policy))
+        assert_false(gateway_is_valid_sha256("not-a-digest"))
+        assert_false(gateway_digest_matches_ct("", A_DIGEST))
+        assert_true(gateway_digest_matches_ct(A_DIGEST, A_DIGEST))
+        assert_false(gateway_digest_matches_ct(A_DIGEST, B_DIGEST))
+
     it "accepts the enrolled CI credential and grants main authority":
         val auth = gateway_authenticate(all_principals(), "ci-token", CI_SECRET)
         assert_true(auth.ok)
         assert_true(namespace_policy_can_ever_write_main(auth.policy))
+
+    it "accepts enrolled release_ci with release_pinned trust and pin requirement":
+        val auth = gateway_authenticate(all_principals(), "release-token", RELEASE_SECRET)
+        assert_true(auth.ok)
+        assert_true(namespace_policy_can_ever_write_main(auth.policy))
+        assert_true(policy_requires_pin(auth.policy.role))
+        assert_eq(gateway_trust_for(auth.policy.role, NS_MAIN), TRUST_RELEASE_PINNED)
+
+    it "collapses unapproved workflow attestation to read-only":
+        val unapproved = GatewayPrincipal(
+            token_id: "unapp",
+            secret_digest: sha256_text("s"),
+            display_name: "fake-ci",
+            requested_role: ROLE_TRUSTED_MAIN_CI,
+            attested_builder_id: "builder-1",
+            attested_workflow_digest: "wf-evil",
+            workflow_is_approved: false,
+            branch_namespace_enabled: true,
+            repository_id: "repo1",
+            target_profile: "linux-x86_64",
+            schema_version: 2,
+            branch_identity: ""
+        )
+        val auth = gateway_authenticate([unapproved], "unapp", "s")
+        assert_true(auth.ok)
+        assert_false(namespace_policy_can_ever_write_main(auth.policy))
+        assert_false(namespace_policy_may_write(auth.policy, NS_MAIN))
+        assert_false(namespace_policy_may_write(auth.policy, NS_BRANCH))
 
 describe "developers are structurally read-only on main":
     it "resolves an authenticated developer to a role with no main authority":
@@ -116,14 +227,17 @@ describe "developers are structurally read-only on main":
     it "refuses an unauthenticated write":
         assert_false(attempt_write("", "", NS_MAIN, R_DIGEST))
 
+    it "refuses a trusted_branch_ci write to main":
+        assert_false(attempt_write("branch-token", BRANCH_SECRET, NS_MAIN, R_DIGEST))
+
 describe "a client cannot hand-build a path to main":
     it "derives every namespace identity field from the credential":
         val dev = gateway_authenticate(all_principals(), "dev-token", DEV_SECRET)
         val ci = gateway_authenticate(all_principals(), "ci-token", CI_SECRET)
-        # Both asked for kind "main"; neither supplied any part of the path.
         assert_eq(gateway_resolve_namespace(dev, NS_MAIN).repository_id, "repo1")
         assert_eq(gateway_resolve_namespace(ci, NS_MAIN).repository_id, "repo1")
-        # And the developer still cannot write the namespace it resolved.
+        assert_eq(gateway_resolve_namespace(dev, NS_MAIN).trust, TRUST_MACHINE_LOCAL)
+        assert_eq(gateway_resolve_namespace(ci, NS_MAIN).trust, TRUST_TRUSTED_MAIN_CI)
         assert_false(namespace_policy_may_write(dev.policy, NS_MAIN))
 
     it "does not serve local tiers over the wire at all":
@@ -135,8 +249,139 @@ describe "a client cannot hand-build a path to main":
         assert_false(attempt_write("ci-token", CI_SECRET, NS_WORKSPACE, R_DIGEST))
 
     it "refuses a main mapping carrying no promotion receipt":
-        # CAS digest verification does not substitute for provenance.
         assert_false(attempt_write("ci-token", CI_SECRET, NS_MAIN, ""))
+
+describe "signed publish-main and promotion gate":
+    it "accepts a properly signed receipt with fresh clean provenance":
+        val facts = sample_facts()
+        val unsigned = promotion_receipt_from_facts(facts, A_DIGEST, B_DIGEST, "tc-1", "hermetic", 1050)
+        val signed = promotion_receipt_sign(unsigned, SIGNING_KEY)
+        val out = publish_via_gateway_with_context(
+            SPEC_ROOT, all_principals(), "ci-token", CI_SECRET,
+            facts, signed, trusted_builders(), promotion_attestation_full()
+        )
+        assert_true(out.ok)
+
+    it "rejects an unsigned promotion receipt":
+        val facts = sample_facts()
+        val unsigned = promotion_receipt_from_facts(facts, A_DIGEST, B_DIGEST, "tc-1", "hermetic", 1050)
+        val out = publish_via_gateway_with_context(
+            SPEC_ROOT, all_principals(), "ci-token", CI_SECRET,
+            facts, unsigned, trusted_builders(), promotion_attestation_full()
+        )
+        assert_false(out.ok)
+
+    it "rejects a forged signature":
+        val facts = sample_facts()
+        val unsigned = promotion_receipt_from_facts(facts, A_DIGEST, B_DIGEST, "tc-1", "hermetic", 1050)
+        val forged = promotion_receipt_sign(unsigned, "wrong-key")
+        val out = publish_via_gateway_with_context(
+            SPEC_ROOT, all_principals(), "ci-token", CI_SECRET,
+            facts, forged, trusted_builders(), promotion_attestation_full()
+        )
+        assert_false(out.ok)
+
+    it "rejects publish-main from a developer credential even with a valid signed receipt":
+        val facts = sample_facts()
+        val unsigned = promotion_receipt_from_facts(facts, A_DIGEST, B_DIGEST, "tc-1", "hermetic", 1050)
+        val signed = promotion_receipt_sign(unsigned, SIGNING_KEY)
+        val out = publish_via_gateway_with_context(
+            SPEC_ROOT, all_principals(), "dev-token", DEV_SECRET,
+            facts, signed, trusted_builders(), promotion_attestation_full()
+        )
+        assert_false(out.ok)
+
+    it "rejects stale fetch or dirty worktree or incomplete attestation":
+        var stale = sample_facts()
+        stale.fetch_performed = false
+        val signed_stale = promotion_receipt_sign(
+            promotion_receipt_from_facts(stale, A_DIGEST, B_DIGEST, "tc-1", "hermetic", 1050),
+            SIGNING_KEY
+        )
+        assert_false(publish_via_gateway_with_context(
+            SPEC_ROOT, all_principals(), "ci-token", CI_SECRET,
+            stale, signed_stale, trusted_builders(), promotion_attestation_full()
+        ).ok)
+
+        var dirty = sample_facts()
+        dirty.worktree_clean = false
+        val signed_dirty = promotion_receipt_sign(
+            promotion_receipt_from_facts(dirty, A_DIGEST, B_DIGEST, "tc-1", "hermetic", 1050),
+            SIGNING_KEY
+        )
+        assert_false(publish_via_gateway_with_context(
+            SPEC_ROOT, all_principals(), "ci-token", CI_SECRET,
+            dirty, signed_dirty, trusted_builders(), promotion_attestation_full()
+        ).ok)
+
+        val facts = sample_facts()
+        val signed = promotion_receipt_sign(
+            promotion_receipt_from_facts(facts, A_DIGEST, B_DIGEST, "tc-1", "hermetic", 1050),
+            SIGNING_KEY
+        )
+        assert_false(publish_via_gateway_with_context(
+            SPEC_ROOT, all_principals(), "ci-token", CI_SECRET,
+            facts, signed, trusted_builders(), promotion_attestation_none()
+        ).ok)
+
+describe "branch TTL expiry pruning":
+    it "prunes expired branch records without touching main or unexpired branch entries":
+        val recs = [
+            BranchMappingRecord(path: "actions/branch/old.sdn", action_digest: A_DIGEST, created_epoch: 100, expires_epoch: 500, namespace_kind: NS_BRANCH),
+            BranchMappingRecord(path: "actions/branch/live.sdn", action_digest: B_DIGEST, created_epoch: 400, expires_epoch: 1200, namespace_kind: NS_BRANCH),
+            BranchMappingRecord(path: "actions/main/keep.sdn", action_digest: R_DIGEST, created_epoch: 100, expires_epoch: 0, namespace_kind: NS_MAIN),
+            BranchMappingRecord(path: "actions/main/never.sdn", action_digest: R_DIGEST, created_epoch: 100, expires_epoch: 200, namespace_kind: NS_MAIN)
+        ]
+        val res = gateway_prune_branch_records(recs, 600)
+        assert_eq(res.scanned, 4)
+        assert_eq(res.pruned, 1)
+        assert_eq(res.kept, 3)
+        assert_eq(res.pruned_paths[0], "actions/branch/old.sdn")
+
+    it "stops serving expired branch mappings and prunes them on disk without touching main":
+        val ttl_root = SPEC_ROOT + "-ttl"
+        dir_remove_all(ttl_root)
+        val br_auth = gateway_authenticate(all_principals(), "branch-token", BRANCH_SECRET)
+        val br_client = gateway_remote_client_local(ttl_root, br_auth.policy)
+        val quota = gateway_quota_default(1000000, 1000000, 1000000, 900000000, 1000000000)
+        val put_br = gateway_put_action(
+            br_client, all_principals(), quota, gateway_metrics_new(),
+            write_req("branch-token", BRANCH_SECRET, NS_BRANCH, ""), 1000
+        )
+        assert_true(put_br.ok)
+        val hit = gateway_get_action(
+            br_client, all_principals(), quota, gateway_metrics_new(),
+            GatewayReadRequest(token_id: "branch-token", presented_secret: BRANCH_SECRET, namespace_kind: NS_BRANCH, action_digest: A_DIGEST),
+            1001
+        )
+        assert_true(hit.ok)
+        val expired_read = gateway_get_action(
+            br_client, all_principals(), quota, gateway_metrics_new(),
+            GatewayReadRequest(token_id: "branch-token", presented_secret: BRANCH_SECRET, namespace_kind: NS_BRANCH, action_digest: A_DIGEST),
+            1000 + 7 * 86400
+        )
+        assert_false(expired_read.ok)
+        assert_eq(expired_read.status, "miss")
+
+        val ci_auth = gateway_authenticate(all_principals(), "ci-token", CI_SECRET)
+        val ci_client = gateway_remote_client_local(ttl_root, ci_auth.policy)
+        val put_main = gateway_put_action(
+            ci_client, all_principals(), quota, gateway_metrics_new(),
+            write_req("ci-token", CI_SECRET, NS_MAIN, R_DIGEST), 1000
+        )
+        assert_true(put_main.ok)
+
+        val pruned = gateway_prune_expired_branches(ttl_root, 1000 + 7 * 86400)
+        assert_eq(pruned.pruned, 1)
+        assert_eq(pruned.errors, 0)
+
+        val main_still_there = gateway_get_action(
+            ci_client, all_principals(), quota, gateway_metrics_new(),
+            GatewayReadRequest(token_id: "ci-token", presented_secret: CI_SECRET, namespace_kind: NS_MAIN, action_digest: A_DIGEST),
+            1000 + 30 * 86400
+        )
+        assert_true(main_still_there.ok)
+        dir_remove_all(ttl_root)
 
 describe "remote quota and TTL":
     it "accepts a write that fits":

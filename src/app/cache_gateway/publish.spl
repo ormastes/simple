@@ -1,4 +1,5 @@
-# Mode A publish path — reads the CI provenance record, writes through the
+# Mode A publish path — reads the CI provenance record, signs/verifies the
+# promotion receipt, runs the real promotion gate, and writes through the
 # gateway.
 #
 # The provenance file is the SDN emitted by
@@ -6,18 +7,26 @@
 # than trusted as flags, so a caller cannot assert e.g. `fetch_performed: true`
 # on the command line without the collector having actually fetched.
 
+use compiler.driver.cache.remote.namespace_policy.{
+    NS_MAIN, NS_BRANCH, ROLE_TRUSTED_MAIN_CI, ROLE_TRUSTED_BRANCH_CI
+}
+use compiler.driver.cache.promotion.git_provenance.{GitProvenanceFacts}
 use compiler.driver.cache.promotion.promotion_receipt.{
-    PromotionReceipt, promotion_receipt_digest
+    PromotionReceipt, TrustedBuilder,
+    promotion_receipt_from_facts, promotion_receipt_sign
+}
+use compiler.driver.cache.promotion.promotion_gate.{
+    PromotionAttestation, promotion_attestation_full
 }
 use app.cache_gateway.gateway.{
-    GatewayPrincipal, GatewayWriteRequest, GatewayResponse,
-    GitProvenanceFacts, TrustedBuilder, NS_MAIN, NS_BRANCH,
-    gateway_put_action, gateway_authenticate, gateway_resolve_namespace
+    GatewayPrincipal, GatewayWriteRequest,
+    gateway_remote_client_local, gateway_resolve_namespace,
+    gateway_authenticate, gateway_promote, gateway_put_action
 }
 use app.cache_gateway.quota.{gateway_quota_default}
 use app.cache_gateway.metrics.{gateway_metrics_new}
 use std.common.crypto.sha256.{sha256_text}
-use std.fs.{File, read_file}
+use std.io_runtime.{file_exists, file_read_nullable}
 use std.env.{env_get}
 
 fn env_or(name: text, fallback: text) -> text:
@@ -32,15 +41,16 @@ fn env_or(name: text, fallback: text) -> text:
 
 fn sdn_strip(raw: text) -> text:
     var s = raw.trim()
-    if s.len() >= 2 and s.starts_with("\"") and s.ends_with("\""):
+    if s.byte_len() >= 2 and s.starts_with("\"") and s.ends_with("\""):
         return s.substring(1, s.byte_len() - 1)
     s
 
 fn sdn_field(body: text, key: text) -> text:
+    val prefix = key + ":"
     for line in body.split("\n"):
         val t = line.trim()
-        if t.starts_with(key + ":"):
-            return sdn_strip(t.substring(key.byte_len() + 1, t.byte_len()))
+        if t.starts_with(prefix):
+            return sdn_strip(t.substring(prefix.byte_len(), t.byte_len()))
     ""
 
 fn sdn_bool(body: text, key: text) -> bool:
@@ -53,36 +63,40 @@ fn sdn_int(body: text, key: text) -> i64:
     v.to_i64()
 
 fn load_git_provenance_facts(path: text) -> GitProvenanceFacts?:
-    if not File.exists(path):
+    if not file_exists(path):
         return None
-    val body = read_file(path)
-    if not body.contains("git_provenance_facts:"):
-        return None
-    GitProvenanceFacts(
-        repository_url: sdn_field(body, "repository_url"),
-        repository_id: sdn_field(body, "repository_id"),
-        remote_authenticated: sdn_bool(body, "remote_authenticated"),
-        trusted_ref: sdn_field(body, "trusted_ref"),
-        origin_main_tip_before_fetch: sdn_field(body, "origin_main_tip_before_fetch"),
-        origin_main_tip: sdn_field(body, "origin_main_tip"),
-        fetch_performed: sdn_bool(body, "fetch_performed"),
-        fetch_epoch_seconds: sdn_int(body, "fetch_epoch_seconds"),
-        now_epoch_seconds: sdn_int(body, "now_epoch_seconds"),
-        build_commit: sdn_field(body, "build_commit"),
-        build_tree: sdn_field(body, "build_tree"),
-        worktree_clean: sdn_bool(body, "worktree_clean"),
-        clean_tree_digest: sdn_field(body, "clean_tree_digest"),
-        is_ancestor_of_main_tip: sdn_bool(body, "is_ancestor_of_main_tip"),
-        merge_strategy: sdn_field(body, "merge_strategy"),
-        rebased_commit: sdn_field(body, "rebased_commit"),
-        builder_id: sdn_field(body, "builder_id"),
-        builder_is_trusted: sdn_bool(body, "builder_is_trusted"),
-        workflow_digest: sdn_field(body, "workflow_digest"),
-        workflow_is_approved: sdn_bool(body, "workflow_is_approved")
-    )
+    val body_opt = file_read_nullable(path)
+    match body_opt:
+        case None:
+            None
+        case Some(body):
+            if not body.contains("git_provenance_facts:"):
+                return None
+            GitProvenanceFacts(
+                repository_url: sdn_field(body, "repository_url"),
+                repository_id: sdn_field(body, "repository_id"),
+                remote_authenticated: sdn_bool(body, "remote_authenticated"),
+                trusted_ref: sdn_field(body, "trusted_ref"),
+                origin_main_tip_before_fetch: sdn_field(body, "origin_main_tip_before_fetch"),
+                origin_main_tip: sdn_field(body, "origin_main_tip"),
+                fetch_performed: sdn_bool(body, "fetch_performed"),
+                fetch_epoch_seconds: sdn_int(body, "fetch_epoch_seconds"),
+                now_epoch_seconds: sdn_int(body, "now_epoch_seconds"),
+                build_commit: sdn_field(body, "build_commit"),
+                build_tree: sdn_field(body, "build_tree"),
+                worktree_clean: sdn_bool(body, "worktree_clean"),
+                clean_tree_digest: sdn_field(body, "clean_tree_digest"),
+                is_ancestor_of_main_tip: sdn_bool(body, "is_ancestor_of_main_tip"),
+                merge_strategy: sdn_field(body, "merge_strategy"),
+                rebased_commit: sdn_field(body, "rebased_commit"),
+                builder_id: sdn_field(body, "builder_id"),
+                builder_is_trusted: sdn_bool(body, "builder_is_trusted"),
+                workflow_digest: sdn_field(body, "workflow_digest"),
+                workflow_is_approved: sdn_bool(body, "workflow_is_approved")
+            )
 
 # ---------------------------------------------------------------------------
-# Publish
+# Publish — main namespace (Mode A, signed receipt + real promotion gate)
 # ---------------------------------------------------------------------------
 
 struct PublishOutcome:
@@ -98,7 +112,7 @@ fn publish_principal(facts: GitProvenanceFacts, secret: text) -> GatewayPrincipa
         token_id: env_or(name: "CACHE_GATEWAY_TOKEN_ID", fallback: ""),
         secret_digest: sha256_text(secret),
         display_name: "trusted-main-ci",
-        requested_role: "trusted_main_ci",
+        requested_role: ROLE_TRUSTED_MAIN_CI,
         attested_builder_id: facts.builder_id,
         attested_workflow_digest: facts.workflow_digest,
         workflow_is_approved: facts.workflow_is_approved,
@@ -109,18 +123,125 @@ fn publish_principal(facts: GitProvenanceFacts, secret: text) -> GatewayPrincipa
         branch_identity: ""
     )
 
+# Pure/testable entrypoint accepting explicit credentials, builders, and
+# attestation so callers and unit tests can drive signed publish-main and
+# forged/unsigned/developer rejections directly through the real gateway.
+fn publish_via_gateway_with_context(
+    root: text,
+    principals: [GatewayPrincipal],
+    token_id: text,
+    secret: text,
+    facts: GitProvenanceFacts,
+    receipt: PromotionReceipt,
+    builders: [TrustedBuilder],
+    attestation: PromotionAttestation
+) -> PublishOutcome:
+    if secret == "" or token_id == "" or root == "":
+        return PublishOutcome(ok: false, reason: "SKIP — gateway credentials absent; nothing published (build unaffected)")
+    if receipt.signature.trim() == "":
+        return PublishOutcome(ok: false, reason: "REJECT — unsigned promotion receipt")
+    val auth = gateway_authenticate(principals, token_id, secret)
+    if not auth.ok:
+        return PublishOutcome(ok: false, reason: "REJECT — " + auth.reason)
+    val source_ns = gateway_resolve_namespace(auth, NS_BRANCH)
+    val client = gateway_remote_client_local(root, auth.policy)
+    val quota = gateway_quota_default(
+        main_max_bytes: 64000000000,
+        branch_max_bytes: 8000000000,
+        cas_max_bytes: 32000000000,
+        fs_free_bytes: 200000000000,
+        fs_total_bytes: 500000000000
+    )
+    val res = gateway_promote(
+        client,
+        principals,
+        quota,
+        gateway_metrics_new(),
+        token_id,
+        secret,
+        source_ns,
+        facts,
+        receipt,
+        builders,
+        attestation,
+        facts.now_epoch_seconds
+    )
+    if not res.ok:
+        return PublishOutcome(ok: false, reason: "REJECT — " + res.reason)
+    PublishOutcome(ok: true, reason: "PASS — published " + receipt.action_digest)
+
 fn publish_via_gateway(facts: GitProvenanceFacts, receipt: PromotionReceipt) -> PublishOutcome:
     val secret = env_or(name: "CACHE_GATEWAY_SECRET", fallback: "")
     val root = env_or(name: "CACHE_GATEWAY_ROOT", fallback: "")
-    if secret == "" or root == "":
+    val token_id = env_or(name: "CACHE_GATEWAY_TOKEN_ID", fallback: "")
+    if secret == "" or root == "" or token_id == "":
         return PublishOutcome(ok: false, reason: "SKIP — gateway credentials absent; nothing published (build unaffected)")
+    val signing_key = env_or(name: "PROMOTION_SIGNING_KEY", fallback: "")
+    if signing_key == "":
+        return PublishOutcome(ok: false, reason: "REJECT — PROMOTION_SIGNING_KEY is not set; refusing to publish unsigned")
+    val approved_wf = env_or(name: "CACHE_APPROVED_WORKFLOW_DIGEST", fallback: facts.workflow_digest)
+    val builder = TrustedBuilder(
+        builder_id: facts.builder_id,
+        signing_key: signing_key,
+        approved_workflow_digests: if approved_wf != "": [approved_wf] else: []
+    )
     val principal = publish_principal(facts, secret)
-    var principals: [GatewayPrincipal] = []
-    principals.push(principal)
-    val auth = gateway_authenticate(principals, principal.token_id, secret)
-    if not auth.ok:
-        return PublishOutcome(ok: false, reason: "SKIP — " + auth.reason)
-    PublishOutcome(ok: false, reason: "REJECT — compiler.driver.cache.promotion.promotion_gate and remote_client unavailable")
+    publish_via_gateway_with_context(
+        root,
+        [principal],
+        token_id,
+        secret,
+        facts,
+        receipt,
+        [builder],
+        promotion_attestation_full()
+    )
+
+# Builds a v2 receipt from provenance facts, signs it with `signing_key`, and
+# runs it through `publish_via_gateway_with_context`.
+fn publish_main_with_signing_key(
+    facts: GitProvenanceFacts,
+    action_digest: text,
+    manifest_digest: text,
+    toolchain_digest: text,
+    external_params: text,
+    signing_key: text,
+    approved_workflow_digest: text,
+    attestation: PromotionAttestation
+) -> PublishOutcome:
+    if signing_key == "":
+        return PublishOutcome(ok: false, reason: "REJECT — PROMOTION_SIGNING_KEY is not set; refusing to publish unsigned")
+    val secret = env_or(name: "CACHE_GATEWAY_SECRET", fallback: "")
+    val root = env_or(name: "CACHE_GATEWAY_ROOT", fallback: "")
+    val token_id = env_or(name: "CACHE_GATEWAY_TOKEN_ID", fallback: "")
+    if secret == "" or root == "" or token_id == "":
+        return PublishOutcome(ok: false, reason: "SKIP — gateway credentials absent; nothing published (build unaffected)")
+    val ts = if facts.now_epoch_seconds >= facts.fetch_epoch_seconds: facts.now_epoch_seconds else: facts.fetch_epoch_seconds
+    val unsigned = promotion_receipt_from_facts(
+        facts,
+        action_digest,
+        manifest_digest,
+        toolchain_digest,
+        external_params,
+        ts
+    )
+    val signed = promotion_receipt_sign(unsigned, signing_key)
+    val builder = TrustedBuilder(
+        builder_id: facts.builder_id,
+        signing_key: signing_key,
+        approved_workflow_digests: if approved_workflow_digest != "": [approved_workflow_digest] else: []
+    )
+    val principal = publish_principal(facts, secret)
+    publish_via_gateway_with_context(
+        root,
+        [principal],
+        token_id,
+        secret,
+        facts,
+        signed,
+        [builder],
+        attestation
+    )
 
 # ---------------------------------------------------------------------------
 # Branch namespace publish — no receipt, TTL'd, own quota
@@ -134,7 +255,7 @@ fn branch_principal(secret: text) -> GatewayPrincipal:
         token_id: env_or(name: "CACHE_GATEWAY_TOKEN_ID", fallback: ""),
         secret_digest: sha256_text(secret),
         display_name: "trusted-branch-ci",
-        requested_role: "trusted_branch_ci",
+        requested_role: ROLE_TRUSTED_BRANCH_CI,
         attested_builder_id: env_or(name: "CACHE_GATEWAY_TOKEN_ID", fallback: ""),
         attested_workflow_digest: env_or(name: "CACHE_WORKFLOW_DIGEST", fallback: ""),
         workflow_is_approved: true,
@@ -148,14 +269,39 @@ fn branch_principal(secret: text) -> GatewayPrincipal:
 fn publish_branch_via_gateway(action_digest: text, manifest_digest: text, now: i64) -> PublishOutcome:
     val secret = env_or(name: "CACHE_GATEWAY_SECRET", fallback: "")
     val root = env_or(name: "CACHE_GATEWAY_ROOT", fallback: "")
-    if secret == "" or root == "":
+    val token_id = env_or(name: "CACHE_GATEWAY_TOKEN_ID", fallback: "")
+    if secret == "" or root == "" or token_id == "":
         return PublishOutcome(ok: false, reason: "SKIP — gateway credentials absent; nothing published (build unaffected)")
     val principal = branch_principal(secret)
     if principal.attested_workflow_digest == "":
         return PublishOutcome(ok: false, reason: "SKIP — no attested workflow digest; branch lane stays read-only")
-    var principals: [GatewayPrincipal] = []
-    principals.push(principal)
-    val auth = gateway_authenticate(principals, principal.token_id, secret)
+    val principals = [principal]
+    val auth = gateway_authenticate(principals, token_id, secret)
     if not auth.ok:
         return PublishOutcome(ok: false, reason: "SKIP — " + auth.reason)
-    PublishOutcome(ok: false, reason: "REJECT — compiler.driver.cache.remote.remote_client unavailable")
+    val client = gateway_remote_client_local(root, auth.policy)
+    val quota = gateway_quota_default(
+        main_max_bytes: 64000000000,
+        branch_max_bytes: 8000000000,
+        cas_max_bytes: 32000000000,
+        fs_free_bytes: 200000000000,
+        fs_total_bytes: 500000000000
+    )
+    val req = GatewayWriteRequest(
+        token_id: token_id,
+        presented_secret: secret,
+        namespace_kind: NS_BRANCH,
+        action_digest: action_digest,
+        result_manifest_digest: manifest_digest,
+        receipt_digest: "",
+        payload_bytes: 0
+    )
+    val res = gateway_put_action(client, principals, quota, gateway_metrics_new(), req, now)
+    if not res.ok:
+        return PublishOutcome(ok: false, reason: "REJECT — " + res.reason)
+    PublishOutcome(ok: true, reason: "PASS — published branch mapping " + action_digest)
+
+export PublishOutcome
+export env_or, load_git_provenance_facts
+export publish_principal, publish_via_gateway_with_context, publish_via_gateway, publish_main_with_signing_key
+export branch_principal, publish_branch_via_gateway

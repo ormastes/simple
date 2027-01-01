@@ -1,0 +1,881 @@
+# Four retained logical cache sets for CI and release qualification.
+#
+#   main_1     — current admitted main generation
+#   main_2     — previous usable main generation (rollback target)
+#   release_1  — current admitted release generation per (release_line, tag)
+#   release_2  — previous usable release generation per (release_line, tag)
+#
+# Invariants:
+#   1. Promotion moves staging -> full SHA-256 verification -> immutable
+#      generation manifest -> atomic pointer swap (slot 1 rotates to slot 2).
+#   2. Any corrupt member SHA-256, size mismatch, duplicate target key, or
+#      missing required triple refuses promotion and leaves active sets untouched.
+#   3. Rollback verifies backup member SHA-256s and atomically swaps slot 2 and
+#      slot 1 so rollback is reversible and never promotes a corrupt backup.
+#   4. GC never deletes any generation referenced by main_1, main_2, any
+#      release_1/release_2 pointer, or any active non-expired reader lease.
+#   5. GC prunes expired branch mappings without touching main or release sets.
+
+use app.cache_gateway.gateway.{
+    gateway_is_valid_sha256, gateway_digest_matches_ct,
+    gateway_prune_expired_branches
+}
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{
+    file_exists, file_read_nullable, file_delete,
+    dir_create_all, dir_list_or_empty, dir_remove_all, is_dir
+}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+
+pub val SET_MAIN_1: text = "main_1"
+pub val SET_MAIN_2: text = "main_2"
+pub val SET_RELEASE_1: text = "release_1"
+pub val SET_RELEASE_2: text = "release_2"
+pub val SET_KIND_MAIN: text = "main"
+pub val SET_KIND_RELEASE: text = "release"
+
+# ============================================================================
+# Data structures
+# ============================================================================
+
+struct CacheSetMember:
+    namespace: text
+    triple: text
+    profile: text           # debug | release
+    abi: text
+    toolchain_digest: text
+    input_digest: text
+    size_bytes: i64
+    sha256: text
+
+struct CacheSetGeneration:
+    gen_id: text
+    kind: text              # main | release
+    release_line: text      # "" for main
+    tag: text               # "" for main
+    source_commit: text
+    created_epoch: i64
+    state: text             # staging | admitted | rolled_back
+    members: [CacheSetMember]
+
+struct CacheSetPointer:
+    found: bool
+    slot: text
+    gen_id: text
+    release_line: text
+    tag: text
+    manifest_sha256: text
+    updated_epoch: i64
+
+struct ReaderLease:
+    lease_id: text
+    gen_id: text
+    reader_id: text
+    acquired_epoch: i64
+    expires_epoch: i64
+
+struct SetOpResult:
+    ok: bool
+    reason: text
+    detail: text
+
+struct SetGcResult:
+    ok: bool
+    protected_gens: [text]
+    deleted_gens: [text]
+    expired_leases_removed: i64
+    branch_pruned: i64
+    branch_kept: i64
+    errors: i64
+
+# ============================================================================
+# Identifier and member validation
+# ============================================================================
+
+fn set_id_is_safe(value: text) -> bool:
+    if value == "" or value == "." or value == "..":
+        return false
+    if value.contains(".."):
+        return false
+    var i: i64 = 0
+    val n = value.byte_len()
+    while i < n:
+        val b = value.byte_at(i) as i64
+        val is_upper = b >= 65 and b <= 90
+        val is_lower = b >= 97 and b <= 122
+        val is_digit = b >= 48 and b <= 57
+        val is_punct = b == 45 or b == 46 or b == 95
+        if not (is_upper or is_lower or is_digit or is_punct):
+            return false
+        i = i + 1
+    true
+
+fn set_profile_is_valid(profile: text) -> bool:
+    profile == "debug" or profile == "release"
+
+fn set_kind_is_valid(kind: text) -> bool:
+    kind == SET_KIND_MAIN or kind == SET_KIND_RELEASE
+
+fn set_member_key(m: CacheSetMember) -> text:
+    m.namespace + "|" + m.triple + "|" + m.profile + "|" + m.abi
+
+fn set_member_is_valid(m: CacheSetMember) -> bool:
+    if m.namespace.trim() == "" or m.triple.trim() == "" or m.abi.trim() == "":
+        return false
+    if not set_profile_is_valid(m.profile):
+        return false
+    if m.toolchain_digest.trim() == "" or m.input_digest.trim() == "":
+        return false
+    if m.size_bytes < 0:
+        return false
+    gateway_is_valid_sha256(m.sha256)
+
+# ============================================================================
+# Path helpers (cross-platform)
+# ============================================================================
+
+fn _set_parent_dir(path: text) -> text:
+    var last: i64 = -1
+    var i: i64 = 0
+    val n = path.byte_len()
+    while i < n:
+        val b = path.byte_at(i) as i64
+        if b == 47 or b == 92:
+            last = i
+        i = i + 1
+    if last <= 0:
+        return ""
+    path.substring(0, last)
+
+fn _set_base_name(path: text) -> text:
+    var last: i64 = -1
+    var i: i64 = 0
+    val n = path.byte_len()
+    while i < n:
+        val b = path.byte_at(i) as i64
+        if b == 47 or b == 92:
+            last = i
+        i = i + 1
+    if last < 0:
+        return path
+    path.substring(last + 1, n)
+
+fn _set_child_path(parent: text, entry: text) -> text:
+    if entry.starts_with(parent) or entry.contains("/") or entry.contains("\\"):
+        return entry
+    parent + "/" + entry
+
+fn _set_atomic_write(path: text, content: text) -> bool:
+    val parent = _set_parent_dir(path)
+    if parent != "":
+        dir_create_all(parent)
+    file_atomic_write(path, content)
+
+fn _set_staging_dir(root: text, gen_id: text) -> text:
+    root + "/sets/staging/" + gen_id
+
+fn _set_staging_manifest_path(root: text, gen_id: text) -> text:
+    _set_staging_dir(root, gen_id) + "/manifest.sdn"
+
+fn _set_staging_blob_path(root: text, gen_id: text, digest: text) -> text:
+    _set_staging_dir(root, gen_id) + "/blobs/" + digest
+
+fn _set_gen_dir(root: text, gen_id: text) -> text:
+    root + "/sets/generations/" + gen_id
+
+fn _set_gen_manifest_path(root: text, gen_id: text) -> text:
+    _set_gen_dir(root, gen_id) + "/manifest.sdn"
+
+fn _set_gen_blob_path(root: text, gen_id: text, digest: text) -> text:
+    _set_gen_dir(root, gen_id) + "/blobs/" + digest
+
+fn _set_cas_blob_path(root: text, digest: text) -> text:
+    root + "/cas/" + digest
+
+fn _set_pointer_path(root: text, kind: text, slot: text, release_line: text, tag: text) -> text:
+    if kind == SET_KIND_MAIN:
+        return root + "/sets/pointers/" + slot + ".sdn"
+    root + "/sets/pointers/release/" + release_line + "/" + tag + "/" + slot + ".sdn"
+
+fn _set_lease_dir(root: text) -> text:
+    root + "/sets/leases"
+
+fn _set_lease_path(root: text, lease_id: text) -> text:
+    _set_lease_dir(root) + "/" + lease_id + ".sdn"
+
+fn _list_contains(xs: [text], needle: text) -> bool:
+    for item in xs:
+        if item == needle:
+            return true
+    false
+
+# ============================================================================
+# SDN serialization & parsing (deterministic, dict-free)
+# ============================================================================
+
+fn _sdn_unquote(raw: text) -> text:
+    val s = raw.trim()
+    if s.byte_len() >= 2 and s.starts_with("\"") and s.ends_with("\""):
+        return s.substring(1, s.byte_len() - 1)
+    s
+
+fn _sdn_val(line: text, key: text) -> text:
+    val prefix = key + ":"
+    val t = line.trim()
+    if t.starts_with(prefix):
+        return _sdn_unquote(t.substring(prefix.byte_len(), t.byte_len()))
+    ""
+
+fn _sdn_field(body: text, key: text) -> text:
+    val prefix = key + ":"
+    for line in body.split("\n"):
+        val t = line.trim()
+        if t.starts_with(prefix):
+            return _sdn_unquote(t.substring(prefix.byte_len(), t.byte_len()))
+    ""
+
+fn _sdn_i64(body: text, key: text) -> i64:
+    val raw = _sdn_field(body, key)
+    if raw == "":
+        return 0
+    raw.to_i64()
+
+fn set_generation_encode_sdn(gen: CacheSetGeneration) -> text:
+    var out = "cache_set_generation:\n"
+    out = out + "  gen_id: \"" + gen.gen_id + "\"\n"
+    out = out + "  kind: \"" + gen.kind + "\"\n"
+    out = out + "  release_line: \"" + gen.release_line + "\"\n"
+    out = out + "  tag: \"" + gen.tag + "\"\n"
+    out = out + "  source_commit: \"" + gen.source_commit + "\"\n"
+    out = out + "  created_epoch: " + gen.created_epoch.to_text() + "\n"
+    out = out + "  state: \"" + gen.state + "\"\n"
+    out = out + "  members:\n"
+    for m in gen.members:
+        out = out + "    - namespace: \"" + m.namespace + "\"\n"
+        out = out + "      triple: \"" + m.triple + "\"\n"
+        out = out + "      profile: \"" + m.profile + "\"\n"
+        out = out + "      abi: \"" + m.abi + "\"\n"
+        out = out + "      toolchain_digest: \"" + m.toolchain_digest + "\"\n"
+        out = out + "      input_digest: \"" + m.input_digest + "\"\n"
+        out = out + "      size_bytes: " + m.size_bytes.to_text() + "\n"
+        out = out + "      sha256: \"" + m.sha256 + "\"\n"
+    out
+
+fn set_generation_decode_sdn(body: text) -> CacheSetGeneration?:
+    if not body.contains("cache_set_generation:"):
+        return nil
+    var gen_id = ""
+    var kind = ""
+    var release_line = ""
+    var tag = ""
+    var source_commit = ""
+    var created_epoch: i64 = 0
+    var state = ""
+    var members: [CacheSetMember] = []
+    var in_members = false
+    var have_member = false
+    var m_ns = ""
+    var m_triple = ""
+    var m_profile = ""
+    var m_abi = ""
+    var m_tc = ""
+    var m_in = ""
+    var m_size: i64 = 0
+    var m_sha = ""
+
+    for line in body.split("\n"):
+        val t = line.trim()
+        if t == "" or t.starts_with("#"):
+            continue
+        if t == "members:":
+            in_members = true
+            continue
+        if not in_members:
+            if t.starts_with("gen_id:"):
+                gen_id = _sdn_val(t, "gen_id")
+            else if t.starts_with("kind:"):
+                kind = _sdn_val(t, "kind")
+            else if t.starts_with("release_line:"):
+                release_line = _sdn_val(t, "release_line")
+            else if t.starts_with("tag:"):
+                tag = _sdn_val(t, "tag")
+            else if t.starts_with("source_commit:"):
+                source_commit = _sdn_val(t, "source_commit")
+            else if t.starts_with("created_epoch:"):
+                val raw = _sdn_val(t, "created_epoch")
+                if raw != "":
+                    created_epoch = raw.to_i64()
+            else if t.starts_with("state:"):
+                state = _sdn_val(t, "state")
+        else:
+            if t.starts_with("- "):
+                if have_member:
+                    members.push(CacheSetMember(
+                        namespace: m_ns,
+                        triple: m_triple,
+                        profile: m_profile,
+                        abi: m_abi,
+                        toolchain_digest: m_tc,
+                        input_digest: m_in,
+                        size_bytes: m_size,
+                        sha256: m_sha
+                    ))
+                have_member = true
+                m_ns = ""
+                m_triple = ""
+                m_profile = ""
+                m_abi = ""
+                m_tc = ""
+                m_in = ""
+                m_size = 0
+                m_sha = ""
+                val rest = t.substring(2, t.byte_len()).trim()
+                if rest.starts_with("namespace:"):
+                    m_ns = _sdn_val(rest, "namespace")
+            else if have_member:
+                if t.starts_with("namespace:"):
+                    m_ns = _sdn_val(t, "namespace")
+                else if t.starts_with("triple:"):
+                    m_triple = _sdn_val(t, "triple")
+                else if t.starts_with("profile:"):
+                    m_profile = _sdn_val(t, "profile")
+                else if t.starts_with("abi:"):
+                    m_abi = _sdn_val(t, "abi")
+                else if t.starts_with("toolchain_digest:"):
+                    m_tc = _sdn_val(t, "toolchain_digest")
+                else if t.starts_with("input_digest:"):
+                    m_in = _sdn_val(t, "input_digest")
+                else if t.starts_with("size_bytes:"):
+                    val raw = _sdn_val(t, "size_bytes")
+                    if raw != "":
+                        m_size = raw.to_i64()
+                else if t.starts_with("sha256:"):
+                    m_sha = _sdn_val(t, "sha256")
+
+    if have_member:
+        members.push(CacheSetMember(
+            namespace: m_ns,
+            triple: m_triple,
+            profile: m_profile,
+            abi: m_abi,
+            toolchain_digest: m_tc,
+            input_digest: m_in,
+            size_bytes: m_size,
+            sha256: m_sha
+        ))
+    if gen_id == "" or kind == "":
+        return nil
+    CacheSetGeneration(
+        gen_id: gen_id,
+        kind: kind,
+        release_line: release_line,
+        tag: tag,
+        source_commit: source_commit,
+        created_epoch: created_epoch,
+        state: state,
+        members: members
+    )
+
+fn set_pointer_encode_sdn(ptr: CacheSetPointer) -> text:
+    var out = "cache_set_pointer:\n"
+    out = out + "  slot: \"" + ptr.slot + "\"\n"
+    out = out + "  gen_id: \"" + ptr.gen_id + "\"\n"
+    out = out + "  release_line: \"" + ptr.release_line + "\"\n"
+    out = out + "  tag: \"" + ptr.tag + "\"\n"
+    out = out + "  manifest_sha256: \"" + ptr.manifest_sha256 + "\"\n"
+    out = out + "  updated_epoch: " + ptr.updated_epoch.to_text() + "\n"
+    out
+
+fn set_pointer_decode_sdn(body: text) -> CacheSetPointer:
+    if not body.contains("cache_set_pointer:"):
+        return CacheSetPointer(found: false, slot: "", gen_id: "", release_line: "", tag: "", manifest_sha256: "", updated_epoch: 0)
+    val slot = _sdn_field(body, "slot")
+    val gen_id = _sdn_field(body, "gen_id")
+    if slot == "" or gen_id == "":
+        return CacheSetPointer(found: false, slot: "", gen_id: "", release_line: "", tag: "", manifest_sha256: "", updated_epoch: 0)
+    CacheSetPointer(
+        found: true,
+        slot: slot,
+        gen_id: gen_id,
+        release_line: _sdn_field(body, "release_line"),
+        tag: _sdn_field(body, "tag"),
+        manifest_sha256: _sdn_field(body, "manifest_sha256"),
+        updated_epoch: _sdn_i64(body, "updated_epoch")
+    )
+
+fn set_lease_encode_sdn(lease: ReaderLease) -> text:
+    var out = "cache_reader_lease:\n"
+    out = out + "  lease_id: \"" + lease.lease_id + "\"\n"
+    out = out + "  gen_id: \"" + lease.gen_id + "\"\n"
+    out = out + "  reader_id: \"" + lease.reader_id + "\"\n"
+    out = out + "  acquired_epoch: " + lease.acquired_epoch.to_text() + "\n"
+    out = out + "  expires_epoch: " + lease.expires_epoch.to_text() + "\n"
+    out
+
+fn set_lease_decode_sdn(body: text) -> ReaderLease?:
+    if not body.contains("cache_reader_lease:"):
+        return nil
+    val lease_id = _sdn_field(body, "lease_id")
+    val gen_id = _sdn_field(body, "gen_id")
+    if lease_id == "" or gen_id == "":
+        return nil
+    ReaderLease(
+        lease_id: lease_id,
+        gen_id: gen_id,
+        reader_id: _sdn_field(body, "reader_id"),
+        acquired_epoch: _sdn_i64(body, "acquired_epoch"),
+        expires_epoch: _sdn_i64(body, "expires_epoch")
+    )
+
+# ============================================================================
+# Member blob lookup and verification
+# ============================================================================
+
+fn _read_member_blob(root: text, gen_id: text, digest: text, prefer_promoted: bool) -> text?:
+    var candidates: [text] = []
+    if prefer_promoted:
+        candidates.push(_set_gen_blob_path(root, gen_id, digest))
+        candidates.push(_set_staging_blob_path(root, gen_id, digest))
+    else:
+        candidates.push(_set_staging_blob_path(root, gen_id, digest))
+        candidates.push(_set_gen_blob_path(root, gen_id, digest))
+    candidates.push(_set_cas_blob_path(root, digest))
+    for path in candidates:
+        if file_exists(path):
+            return file_read_nullable(path)
+    nil
+
+fn set_write_staged_blob(root: text, gen_id: text, content: text) -> text:
+    if root == "" or not set_id_is_safe(gen_id):
+        return ""
+    val digest = sha256_text(content)
+    val path = _set_staging_blob_path(root, gen_id, digest)
+    if not _set_atomic_write(path, content):
+        return ""
+    digest
+
+fn set_generation_verify_members(root: text, gen: CacheSetGeneration, required_triples: [text], prefer_promoted: bool) -> SetOpResult:
+    if gen.members.len() == 0:
+        return SetOpResult(ok: false, reason: "generation has no members", detail: gen.gen_id)
+    var seen_keys: [text] = []
+    var seen_triples: [text] = []
+    for m in gen.members:
+        if not set_member_is_valid(m):
+            return SetOpResult(ok: false, reason: "invalid member descriptor", detail: m.triple + "/" + m.profile)
+        val key = set_member_key(m)
+        if _list_contains(seen_keys, key):
+            return SetOpResult(ok: false, reason: "duplicate member descriptor", detail: key)
+        seen_keys.push(key)
+        if not _list_contains(seen_triples, m.triple):
+            seen_triples.push(m.triple)
+        match _read_member_blob(root, gen.gen_id, m.sha256, prefer_promoted):
+            case None:
+                return SetOpResult(ok: false, reason: "missing member blob", detail: m.triple + "/" + m.profile + " " + m.sha256)
+            case Some(blob):
+                if blob.byte_len() != m.size_bytes:
+                    return SetOpResult(ok: false, reason: "member size mismatch", detail: m.triple + "/" + m.profile)
+                val computed = sha256_text(blob)
+                if not gateway_digest_matches_ct(computed, m.sha256):
+                    return SetOpResult(ok: false, reason: "member sha256 mismatch", detail: m.triple + "/" + m.profile + " " + m.sha256)
+    for req in required_triples:
+        if req != "" and not _list_contains(seen_triples, req):
+            return SetOpResult(ok: false, reason: "missing required target triple", detail: req)
+    SetOpResult(ok: true, reason: "ok", detail: gen.gen_id)
+
+# ============================================================================
+# Pointer & manifest I/O
+# ============================================================================
+
+fn set_read_pointer(root: text, kind: text, slot: text, release_line: text, tag: text) -> CacheSetPointer:
+    val empty = CacheSetPointer(found: false, slot: slot, gen_id: "", release_line: release_line, tag: tag, manifest_sha256: "", updated_epoch: 0)
+    if root == "" or not set_kind_is_valid(kind):
+        return empty
+    if kind == SET_KIND_RELEASE and (not set_id_is_safe(release_line) or not set_id_is_safe(tag)):
+        return empty
+    val path = _set_pointer_path(root, kind, slot, release_line, tag)
+    if not file_exists(path):
+        return empty
+    match file_read_nullable(path):
+        case Some(body):
+            set_pointer_decode_sdn(body)
+        case None:
+            empty
+
+fn _write_pointer(root: text, kind: text, ptr: CacheSetPointer) -> bool:
+    val path = _set_pointer_path(root, kind, ptr.slot, ptr.release_line, ptr.tag)
+    _set_atomic_write(path, set_pointer_encode_sdn(ptr))
+
+fn _load_manifest(path: text) -> CacheSetGeneration?:
+    if not file_exists(path):
+        return nil
+    match file_read_nullable(path):
+        case Some(body):
+            set_generation_decode_sdn(body)
+        case None:
+            nil
+
+fn set_read_generation(root: text, gen_id: text) -> CacheSetGeneration?:
+    if root == "" or not set_id_is_safe(gen_id):
+        return nil
+    _load_manifest(_set_gen_manifest_path(root, gen_id))
+
+# ============================================================================
+# Stage, promote, rollback
+# ============================================================================
+
+fn _validate_scope(kind: text, release_line: text, tag: text) -> SetOpResult:
+    if not set_kind_is_valid(kind):
+        return SetOpResult(ok: false, reason: "invalid set kind", detail: kind)
+    if kind == SET_KIND_RELEASE:
+        if not set_id_is_safe(release_line):
+            return SetOpResult(ok: false, reason: "invalid release_line", detail: release_line)
+        if not set_id_is_safe(tag):
+            return SetOpResult(ok: false, reason: "invalid release tag", detail: tag)
+    SetOpResult(ok: true, reason: "ok", detail: kind)
+
+fn set_stage_generation(root: text, gen: CacheSetGeneration) -> SetOpResult:
+    if root == "":
+        return SetOpResult(ok: false, reason: "empty store root", detail: "")
+    if not set_id_is_safe(gen.gen_id):
+        return SetOpResult(ok: false, reason: "unsafe generation id", detail: gen.gen_id)
+    val scope = _validate_scope(gen.kind, gen.release_line, gen.tag)
+    if not scope.ok:
+        return scope
+    if gen.members.len() == 0:
+        return SetOpResult(ok: false, reason: "generation has no members", detail: gen.gen_id)
+    for m in gen.members:
+        if not set_member_is_valid(m):
+            return SetOpResult(ok: false, reason: "invalid member descriptor", detail: m.triple + "/" + m.profile)
+    val staged = CacheSetGeneration(
+        gen_id: gen.gen_id,
+        kind: gen.kind,
+        release_line: if gen.kind == SET_KIND_MAIN: "" else: gen.release_line,
+        tag: if gen.kind == SET_KIND_MAIN: "" else: gen.tag,
+        source_commit: gen.source_commit,
+        created_epoch: gen.created_epoch,
+        state: "staging",
+        members: gen.members
+    )
+    val path = _set_staging_manifest_path(root, gen.gen_id)
+    if not _set_atomic_write(path, set_generation_encode_sdn(staged)):
+        return SetOpResult(ok: false, reason: "failed to write staging manifest", detail: path)
+    SetOpResult(ok: true, reason: "staged", detail: gen.gen_id)
+
+# Promotes a staged generation into main_1 (rotating previous main_1 -> main_2)
+# or release_1 (rotating previous release_1 -> release_2). Any verification
+# failure leaves active pointers completely untouched.
+fn set_promote_generation(root: text, kind: text, gen_id: text, release_line: text, tag: text, required_triples: [text], now: i64) -> SetOpResult:
+    if root == "":
+        return SetOpResult(ok: false, reason: "empty store root", detail: "")
+    if not set_id_is_safe(gen_id):
+        return SetOpResult(ok: false, reason: "unsafe generation id", detail: gen_id)
+    val scope = _validate_scope(kind, release_line, tag)
+    if not scope.ok:
+        return scope
+    val norm_line = if kind == SET_KIND_MAIN: "" else: release_line
+    val norm_tag = if kind == SET_KIND_MAIN: "" else: tag
+    match _load_manifest(_set_staging_manifest_path(root, gen_id)):
+        case None:
+            return SetOpResult(ok: false, reason: "staging manifest not found", detail: gen_id)
+        case Some(gen):
+            if gen.kind != kind:
+                return SetOpResult(ok: false, reason: "generation kind mismatch", detail: gen.kind + " != " + kind)
+            if kind == SET_KIND_RELEASE and (gen.release_line != norm_line or gen.tag != norm_tag):
+                return SetOpResult(ok: false, reason: "release scope mismatch", detail: norm_line + "/" + norm_tag)
+            val verify = set_generation_verify_members(root, gen, required_triples, false)
+            if not verify.ok:
+                return verify
+            # Materialize verified member blobs under the immutable generation dir
+            for m in gen.members:
+                match _read_member_blob(root, gen_id, m.sha256, false):
+                    case None:
+                        return SetOpResult(ok: false, reason: "missing member blob during promotion", detail: m.sha256)
+                    case Some(blob):
+                        if not _set_atomic_write(_set_gen_blob_path(root, gen_id, m.sha256), blob):
+                            return SetOpResult(ok: false, reason: "failed to persist generation blob", detail: m.sha256)
+            val admitted = CacheSetGeneration(
+                gen_id: gen.gen_id,
+                kind: gen.kind,
+                release_line: norm_line,
+                tag: norm_tag,
+                source_commit: gen.source_commit,
+                created_epoch: gen.created_epoch,
+                state: "admitted",
+                members: gen.members
+            )
+            val admitted_sdn = set_generation_encode_sdn(admitted)
+            if not _set_atomic_write(_set_gen_manifest_path(root, gen_id), admitted_sdn):
+                return SetOpResult(ok: false, reason: "failed to persist admitted manifest", detail: gen_id)
+            val slot1 = if kind == SET_KIND_MAIN: SET_MAIN_1 else: SET_RELEASE_1
+            val slot2 = if kind == SET_KIND_MAIN: SET_MAIN_2 else: SET_RELEASE_2
+            val prev = set_read_pointer(root, kind, slot1, norm_line, norm_tag)
+            # Rotate slot 1 -> slot 2 BEFORE swapping slot 1, only when slot 1
+            # holds a distinct generation (so re-promoting the same id never
+            # wipes out the previous usable fallback).
+            if prev.found and prev.gen_id != gen_id:
+                val demoted = CacheSetPointer(
+                    found: true,
+                    slot: slot2,
+                    gen_id: prev.gen_id,
+                    release_line: norm_line,
+                    tag: norm_tag,
+                    manifest_sha256: prev.manifest_sha256,
+                    updated_epoch: now
+                )
+                if not _write_pointer(root, kind, demoted):
+                    return SetOpResult(ok: false, reason: "failed to rotate previous generation to " + slot2, detail: prev.gen_id)
+            val next_ptr = CacheSetPointer(
+                found: true,
+                slot: slot1,
+                gen_id: gen_id,
+                release_line: norm_line,
+                tag: norm_tag,
+                manifest_sha256: sha256_text(admitted_sdn),
+                updated_epoch: now
+            )
+            if not _write_pointer(root, kind, next_ptr):
+                return SetOpResult(ok: false, reason: "failed to swap " + slot1, detail: gen_id)
+            SetOpResult(ok: true, reason: "promoted", detail: slot1 + "=" + gen_id)
+
+# Restores main_2 -> main_1 (or release_2 -> release_1) after verifying the
+# backup generation is intact. Swaps slot 1 and slot 2 so rollback is reversible.
+fn set_rollback(root: text, kind: text, release_line: text, tag: text, now: i64) -> SetOpResult:
+    if root == "":
+        return SetOpResult(ok: false, reason: "empty store root", detail: "")
+    val scope = _validate_scope(kind, release_line, tag)
+    if not scope.ok:
+        return scope
+    val norm_line = if kind == SET_KIND_MAIN: "" else: release_line
+    val norm_tag = if kind == SET_KIND_MAIN: "" else: tag
+    val slot1 = if kind == SET_KIND_MAIN: SET_MAIN_1 else: SET_RELEASE_1
+    val slot2 = if kind == SET_KIND_MAIN: SET_MAIN_2 else: SET_RELEASE_2
+    val cur1 = set_read_pointer(root, kind, slot1, norm_line, norm_tag)
+    val cur2 = set_read_pointer(root, kind, slot2, norm_line, norm_tag)
+    if not cur2.found:
+        return SetOpResult(ok: false, reason: "no fallback generation in " + slot2, detail: "")
+    match set_read_generation(root, cur2.gen_id):
+        case None:
+            return SetOpResult(ok: false, reason: "fallback manifest missing", detail: cur2.gen_id)
+        case Some(backup_gen):
+            val verify = set_generation_verify_members(root, backup_gen, [], true)
+            if not verify.ok:
+                return SetOpResult(ok: false, reason: "fallback generation corrupt: " + verify.reason, detail: cur2.gen_id)
+            val new1 = CacheSetPointer(
+                found: true,
+                slot: slot1,
+                gen_id: cur2.gen_id,
+                release_line: norm_line,
+                tag: norm_tag,
+                manifest_sha256: cur2.manifest_sha256,
+                updated_epoch: now
+            )
+            if not _write_pointer(root, kind, new1):
+                return SetOpResult(ok: false, reason: "failed to update " + slot1, detail: cur2.gen_id)
+            if cur1.found and cur1.gen_id != cur2.gen_id:
+                val new2 = CacheSetPointer(
+                    found: true,
+                    slot: slot2,
+                    gen_id: cur1.gen_id,
+                    release_line: norm_line,
+                    tag: norm_tag,
+                    manifest_sha256: cur1.manifest_sha256,
+                    updated_epoch: now
+                )
+                if not _write_pointer(root, kind, new2):
+                    return SetOpResult(ok: false, reason: "failed to update " + slot2, detail: cur1.gen_id)
+            SetOpResult(ok: true, reason: "rolled_back", detail: slot1 + "=" + cur2.gen_id)
+
+# ============================================================================
+# Active-reader leases & GC
+# ============================================================================
+
+fn set_acquire_lease(root: text, lease_id: text, gen_id: text, reader_id: text, now: i64, ttl_seconds: i64) -> SetOpResult:
+    if root == "" or not set_id_is_safe(lease_id) or not set_id_is_safe(gen_id):
+        return SetOpResult(ok: false, reason: "invalid lease parameters", detail: lease_id)
+    if ttl_seconds < 0:
+        return SetOpResult(ok: false, reason: "negative lease ttl", detail: lease_id)
+    val expires = if ttl_seconds > 0: now + ttl_seconds else: 0
+    val lease = ReaderLease(
+        lease_id: lease_id,
+        gen_id: gen_id,
+        reader_id: reader_id,
+        acquired_epoch: now,
+        expires_epoch: expires
+    )
+    if not _set_atomic_write(_set_lease_path(root, lease_id), set_lease_encode_sdn(lease)):
+        return SetOpResult(ok: false, reason: "failed to write lease", detail: lease_id)
+    SetOpResult(ok: true, reason: "leased", detail: gen_id)
+
+fn set_release_lease(root: text, lease_id: text) -> SetOpResult:
+    if root == "" or not set_id_is_safe(lease_id):
+        return SetOpResult(ok: false, reason: "invalid lease id", detail: lease_id)
+    val path = _set_lease_path(root, lease_id)
+    if not file_exists(path):
+        return SetOpResult(ok: true, reason: "absent", detail: lease_id)
+    if not file_delete(path):
+        return SetOpResult(ok: false, reason: "failed to delete lease", detail: lease_id)
+    SetOpResult(ok: true, reason: "released", detail: lease_id)
+
+fn set_active_leased_gen_ids(root: text, now: i64) -> [text]:
+    var out: [text] = []
+    val ldir = _set_lease_dir(root)
+    if not is_dir(ldir):
+        return out
+    for entry in dir_list_or_empty(ldir):
+        val path = _set_child_path(ldir, entry)
+        if is_dir(path) or not path.ends_with(".sdn"):
+            continue
+        match file_read_nullable(path):
+            case Some(body):
+                match set_lease_decode_sdn(body):
+                    case Some(lease):
+                        val expired = lease.expires_epoch > 0 and now >= lease.expires_epoch
+                        if not expired and not _list_contains(out, lease.gen_id):
+                            out.push(lease.gen_id)
+                    case None:
+                        continue
+            case None:
+                continue
+    out
+
+fn _collect_protected_release_gens(root: text, out: [text]) -> [text]:
+    var acc = out
+    val rel_root = root + "/sets/pointers/release"
+    if not is_dir(rel_root):
+        return acc
+    for line_entry in dir_list_or_empty(rel_root):
+        val line_dir = _set_child_path(rel_root, line_entry)
+        if not is_dir(line_dir):
+            continue
+        for tag_entry in dir_list_or_empty(line_dir):
+            val tag_dir = _set_child_path(line_dir, tag_entry)
+            if not is_dir(tag_dir):
+                continue
+            for slot in [SET_RELEASE_1, SET_RELEASE_2]:
+                val ptr_path = tag_dir + "/" + slot + ".sdn"
+                if file_exists(ptr_path):
+                    match file_read_nullable(ptr_path):
+                        case Some(body):
+                            val ptr = set_pointer_decode_sdn(body)
+                            if ptr.found and not _list_contains(acc, ptr.gen_id):
+                                acc.push(ptr.gen_id)
+                        case None:
+                            continue
+    acc
+
+# Garbage-collects unreferenced, unleased generations, removes expired leases,
+# and prunes expired branch action mappings. NEVER touches main_1, main_2,
+# release_1, release_2, or any generation held by an active reader lease.
+fn set_gc(root: text, now: i64) -> SetGcResult:
+    if root == "":
+        return SetGcResult(ok: false, protected_gens: [], deleted_gens: [], expired_leases_removed: 0, branch_pruned: 0, branch_kept: 0, errors: 1)
+    var protected: [text] = []
+    for slot in [SET_MAIN_1, SET_MAIN_2]:
+        val ptr = set_read_pointer(root, SET_KIND_MAIN, slot, "", "")
+        if ptr.found and not _list_contains(protected, ptr.gen_id):
+            protected.push(ptr.gen_id)
+    protected = _collect_protected_release_gens(root, protected)
+
+    # Remove expired leases and protect all active leases.
+    var expired_leases_removed: i64 = 0
+    var errors: i64 = 0
+    val ldir = _set_lease_dir(root)
+    if is_dir(ldir):
+        for entry in dir_list_or_empty(ldir):
+            val path = _set_child_path(ldir, entry)
+            if is_dir(path) or not path.ends_with(".sdn"):
+                continue
+            match file_read_nullable(path):
+                case Some(body):
+                    match set_lease_decode_sdn(body):
+                        case Some(lease):
+                            val expired = lease.expires_epoch > 0 and now >= lease.expires_epoch
+                            if expired:
+                                if file_delete(path):
+                                    expired_leases_removed = expired_leases_removed + 1
+                                else:
+                                    errors = errors + 1
+                            else:
+                                if not _list_contains(protected, lease.gen_id):
+                                    protected.push(lease.gen_id)
+                        case None:
+                            continue
+                case None:
+                    errors = errors + 1
+
+    # Delete unreferenced, unleased generation directories.
+    var deleted: [text] = []
+    val gens_root = root + "/sets/generations"
+    if is_dir(gens_root):
+        for entry in dir_list_or_empty(gens_root):
+            val gdir = _set_child_path(gens_root, entry)
+            if not is_dir(gdir):
+                continue
+            val gid = _set_base_name(gdir)
+            if _list_contains(protected, gid):
+                continue
+            if dir_remove_all(gdir):
+                deleted.push(gid)
+            else:
+                errors = errors + 1
+
+    # Prune expired branch mappings without touching main or release sets.
+    val bp = gateway_prune_expired_branches(root, now)
+    errors = errors + bp.errors
+    SetGcResult(
+        ok: errors == 0,
+        protected_gens: protected,
+        deleted_gens: deleted,
+        expired_leases_removed: expired_leases_removed,
+        branch_pruned: bp.pruned,
+        branch_kept: bp.kept,
+        errors: errors
+    )
+
+# ============================================================================
+# Status reporting
+# ============================================================================
+
+fn _format_slot_status(root: text, kind: text, slot: text, release_line: text, tag: text) -> text:
+    val ptr = set_read_pointer(root, kind, slot, release_line, tag)
+    if not ptr.found:
+        return "set " + slot + ": empty"
+    var member_info = "members=unknown"
+    match set_read_generation(root, ptr.gen_id):
+        case Some(gen):
+            member_info = "members=" + gen.members.len().to_text() + " commit=" + gen.source_commit
+        case None:
+            member_info = "members=MISSING_MANIFEST"
+    var scope = ""
+    if kind == SET_KIND_RELEASE:
+        scope = " release=" + release_line + "/" + tag
+    "set " + slot + ": gen=" + ptr.gen_id + scope + " " + member_info + " updated=" + ptr.updated_epoch.to_text()
+
+fn set_status_report(root: text, release_line: text, tag: text, now: i64) -> [text]:
+    var lines: [text] = []
+    lines.push(_format_slot_status(root, SET_KIND_MAIN, SET_MAIN_1, "", ""))
+    lines.push(_format_slot_status(root, SET_KIND_MAIN, SET_MAIN_2, "", ""))
+    if release_line != "" and tag != "":
+        lines.push(_format_slot_status(root, SET_KIND_RELEASE, SET_RELEASE_1, release_line, tag))
+        lines.push(_format_slot_status(root, SET_KIND_RELEASE, SET_RELEASE_2, release_line, tag))
+    else:
+        lines.push("set " + SET_RELEASE_1 + ": (specify --release-line and --tag)")
+        lines.push("set " + SET_RELEASE_2 + ": (specify --release-line and --tag)")
+    val leased = set_active_leased_gen_ids(root, now)
+    lines.push("active_leases=" + leased.len().to_text())
+    lines
+
+export SET_MAIN_1, SET_MAIN_2, SET_RELEASE_1, SET_RELEASE_2
+export SET_KIND_MAIN, SET_KIND_RELEASE
+export CacheSetMember, CacheSetGeneration, CacheSetPointer, ReaderLease
+export SetOpResult, SetGcResult
+export set_id_is_safe, set_profile_is_valid, set_kind_is_valid
+export set_member_key, set_member_is_valid
+export set_generation_encode_sdn, set_generation_decode_sdn
+export set_pointer_encode_sdn, set_pointer_decode_sdn
+export set_lease_encode_sdn, set_lease_decode_sdn
+export set_write_staged_blob, set_generation_verify_members
+export set_read_pointer, set_read_generation
+export set_stage_generation, set_promote_generation, set_rollback
+export set_acquire_lease, set_release_lease, set_active_leased_gen_ids
+export set_gc, set_status_report

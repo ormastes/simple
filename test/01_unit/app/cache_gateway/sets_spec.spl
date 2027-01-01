@@ -1,0 +1,184 @@
+# Unit tests for the 4 retained cache sets (main_1, main_2, release_1, release_2).
+# @cover src/app/cache_gateway/sets.spl
+
+use app.cache_gateway.sets.{
+    SET_MAIN_1, SET_MAIN_2, SET_RELEASE_1, SET_RELEASE_2,
+    SET_KIND_MAIN, SET_KIND_RELEASE,
+    CacheSetMember, CacheSetGeneration,
+    set_id_is_safe, set_write_staged_blob,
+    set_stage_generation, set_promote_generation, set_rollback,
+    set_read_pointer, set_acquire_lease, set_release_lease,
+    set_active_leased_gen_ids, set_gc, set_status_report,
+    set_generation_encode_sdn, set_generation_decode_sdn
+}
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{dir_remove_all, file_write}
+
+fn mk_member(ns: text, triple: text, profile: text, abi: text, payload: text, digest: text) -> CacheSetMember:
+    CacheSetMember(
+        namespace: ns,
+        triple: triple,
+        profile: profile,
+        abi: abi,
+        toolchain_digest: "tc-2027",
+        input_digest: "in-2027",
+        size_bytes: payload.byte_len(),
+        sha256: digest
+    )
+
+fn stage_multi_target(root: text, kind: text, gen_id: text, line: text, tag: text, commit: text, suffix: text) -> bool:
+    val p1 = "win-release-" + suffix
+    val p2 = "linux-release-" + suffix
+    val d1 = set_write_staged_blob(root, gen_id, p1)
+    val d2 = set_write_staged_blob(root, gen_id, p2)
+    val gen = CacheSetGeneration(
+        gen_id: gen_id,
+        kind: kind,
+        release_line: line,
+        tag: tag,
+        source_commit: commit,
+        created_epoch: 1000,
+        state: "staging",
+        members: [
+            mk_member(kind, "x86_64-pc-windows-msvc", "release", "msvc", p1, d1),
+            mk_member(kind, "x86_64-unknown-linux-gnu", "release", "gnu", p2, d2)
+        ]
+    )
+    set_stage_generation(root, gen).ok
+
+describe "four-set identifier safety and SDN round-trip":
+    it "rejects path traversal and unsafe identifiers":
+        assert_false(set_id_is_safe(""))
+        assert_false(set_id_is_safe("."))
+        assert_false(set_id_is_safe(".."))
+        assert_false(set_id_is_safe("../escape"))
+        assert_false(set_id_is_safe("a/b"))
+        assert_false(set_id_is_safe("a\\b"))
+        assert_true(set_id_is_safe("main-gen-001_v1.0.0"))
+
+    it "round-trips generation manifests through SDN":
+        val d = sha256_text("hello")
+        val gen = CacheSetGeneration(
+            gen_id: "g1",
+            kind: SET_KIND_RELEASE,
+            release_line: "release-1.0",
+            tag: "v1.0.0",
+            source_commit: "abc123",
+            created_epoch: 1234,
+            state: "admitted",
+            members: [mk_member("release", "x86_64-pc-windows-msvc", "release", "msvc", "hello", d)]
+        )
+        val encoded = set_generation_encode_sdn(gen)
+        match set_generation_decode_sdn(encoded):
+            case Some(decoded):
+                assert_eq(decoded.gen_id, "g1")
+                assert_eq(decoded.kind, SET_KIND_RELEASE)
+                assert_eq(decoded.release_line, "release-1.0")
+                assert_eq(decoded.tag, "v1.0.0")
+                assert_eq(decoded.members.len(), 1)
+                assert_eq(decoded.members[0].sha256, d)
+            case None:
+                assert_true(false)
+
+describe "four-set atomic promotion and rollback":
+    it "rotates main_1 to main_2 on promotion and supports rollback":
+        val root = "/tmp/cache-4sets-main-spec"
+        dir_remove_all(root)
+        assert_true(stage_multi_target(root, SET_KIND_MAIN, "m1", "", "", "commit1", "v1"))
+        val p1 = set_promote_generation(root, SET_KIND_MAIN, "m1", "", "", ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"], 1001)
+        assert_true(p1.ok)
+        assert_eq(set_read_pointer(root, SET_KIND_MAIN, SET_MAIN_1, "", "").gen_id, "m1")
+        assert_false(set_read_pointer(root, SET_KIND_MAIN, SET_MAIN_2, "", "").found)
+
+        assert_true(stage_multi_target(root, SET_KIND_MAIN, "m2", "", "", "commit2", "v2"))
+        val p2 = set_promote_generation(root, SET_KIND_MAIN, "m2", "", "", ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"], 1002)
+        assert_true(p2.ok)
+        assert_eq(set_read_pointer(root, SET_KIND_MAIN, SET_MAIN_1, "", "").gen_id, "m2")
+        assert_eq(set_read_pointer(root, SET_KIND_MAIN, SET_MAIN_2, "", "").gen_id, "m1")
+
+        # Re-promoting m2 must not overwrite main_2 with m2.
+        assert_true(set_promote_generation(root, SET_KIND_MAIN, "m2", "", "", [], 1003).ok)
+        assert_eq(set_read_pointer(root, SET_KIND_MAIN, SET_MAIN_1, "", "").gen_id, "m2")
+        assert_eq(set_read_pointer(root, SET_KIND_MAIN, SET_MAIN_2, "", "").gen_id, "m1")
+
+        val rb = set_rollback(root, SET_KIND_MAIN, "", "", 1004)
+        assert_true(rb.ok)
+        assert_eq(set_read_pointer(root, SET_KIND_MAIN, SET_MAIN_1, "", "").gen_id, "m1")
+        assert_eq(set_read_pointer(root, SET_KIND_MAIN, SET_MAIN_2, "", "").gen_id, "m2")
+        val status = set_status_report(root, "", "", 1004)
+        assert_true(status.len() >= 4)
+        dir_remove_all(root)
+
+    it "manages release_1 and release_2 per release_line and tag":
+        val root = "/tmp/cache-4sets-release-spec"
+        dir_remove_all(root)
+        assert_true(stage_multi_target(root, SET_KIND_RELEASE, "r1", "1.0", "v1.0.0-rc.1", "c1", "r1"))
+        assert_true(set_promote_generation(root, SET_KIND_RELEASE, "r1", "1.0", "v1.0.0-rc.1", [], 2001).ok)
+        assert_true(stage_multi_target(root, SET_KIND_RELEASE, "r2", "1.0", "v1.0.0-rc.1", "c2", "r2"))
+        assert_true(set_promote_generation(root, SET_KIND_RELEASE, "r2", "1.0", "v1.0.0-rc.1", [], 2002).ok)
+        assert_eq(set_read_pointer(root, SET_KIND_RELEASE, SET_RELEASE_1, "1.0", "v1.0.0-rc.1").gen_id, "r2")
+        assert_eq(set_read_pointer(root, SET_KIND_RELEASE, SET_RELEASE_2, "1.0", "v1.0.0-rc.1").gen_id, "r1")
+        assert_true(set_rollback(root, SET_KIND_RELEASE, "1.0", "v1.0.0-rc.1", 2003).ok)
+        assert_eq(set_read_pointer(root, SET_KIND_RELEASE, SET_RELEASE_1, "1.0", "v1.0.0-rc.1").gen_id, "r1")
+        assert_eq(set_read_pointer(root, SET_KIND_RELEASE, SET_RELEASE_2, "1.0", "v1.0.0-rc.1").gen_id, "r2")
+        dir_remove_all(root)
+
+    it "refuses corrupt member SHA-256 and missing required triples without changing active sets":
+        val root = "/tmp/cache-4sets-corrupt-spec"
+        dir_remove_all(root)
+        assert_true(stage_multi_target(root, SET_KIND_MAIN, "good1", "", "", "c1", "ok"))
+        assert_true(set_promote_generation(root, SET_KIND_MAIN, "good1", "", "", [], 3001).ok)
+
+        # Corrupt staged blob content after staging manifest
+        val bad_digest = set_write_staged_blob(root, "bad1", "original")
+        val bad_gen = CacheSetGeneration(
+            gen_id: "bad1",
+            kind: SET_KIND_MAIN,
+            release_line: "",
+            tag: "",
+            source_commit: "c2",
+            created_epoch: 3002,
+            state: "staging",
+            members: [mk_member("main", "x86_64-pc-windows-msvc", "release", "msvc", "original", bad_digest)]
+        )
+        assert_true(set_stage_generation(root, bad_gen).ok)
+        file_write(root + "/sets/staging/bad1/blobs/" + bad_digest, "TAMPERED")
+        val bad_res = set_promote_generation(root, SET_KIND_MAIN, "bad1", "", "", [], 3003)
+        assert_false(bad_res.ok)
+        assert_eq(set_read_pointer(root, SET_KIND_MAIN, SET_MAIN_1, "", "").gen_id, "good1")
+
+        # Missing required target triple
+        assert_true(stage_multi_target(root, SET_KIND_MAIN, "partial1", "", "", "c3", "p1"))
+        val miss_res = set_promote_generation(root, SET_KIND_MAIN, "partial1", "", "", ["aarch64-apple-darwin"], 3004)
+        assert_false(miss_res.ok)
+        assert_eq(set_read_pointer(root, SET_KIND_MAIN, SET_MAIN_1, "", "").gen_id, "good1")
+        dir_remove_all(root)
+
+describe "active-reader lease protection during GC":
+    it "protects main_1, main_2, release_1, release_2, and actively leased generations":
+        val root = "/tmp/cache-4sets-gc-spec"
+        dir_remove_all(root)
+        assert_true(stage_multi_target(root, SET_KIND_MAIN, "m1", "", "", "c1", "1"))
+        assert_true(set_promote_generation(root, SET_KIND_MAIN, "m1", "", "", [], 100).ok)
+        assert_true(stage_multi_target(root, SET_KIND_MAIN, "m2", "", "", "c2", "2"))
+        assert_true(set_promote_generation(root, SET_KIND_MAIN, "m2", "", "", [], 101).ok)
+        # Promoting m3 pushes m1 out of main_1/main_2.
+        assert_true(stage_multi_target(root, SET_KIND_MAIN, "m3", "", "", "c3", "3"))
+        assert_true(set_promote_generation(root, SET_KIND_MAIN, "m3", "", "", [], 102).ok)
+        # Active reader holds a lease on m1; GC must keep m1!
+        assert_true(set_acquire_lease(root, "lease-m1", "m1", "reader-1", 102, 1000).ok)
+        assert_eq(set_active_leased_gen_ids(root, 150).len(), 1)
+        val gc1 = set_gc(root, 150)
+        assert_true(gc1.ok)
+        assert_eq(gc1.deleted_gens.len(), 0)
+
+        # Once the lease expires, GC collects m1 while preserving m2 and m3.
+        val gc2 = set_gc(root, 2000)
+        assert_true(gc2.ok)
+        assert_eq(gc2.expired_leases_removed, 1)
+        assert_eq(gc2.deleted_gens.len(), 1)
+        assert_eq(gc2.deleted_gens[0], "m1")
+        assert_eq(set_read_pointer(root, SET_KIND_MAIN, SET_MAIN_1, "", "").gen_id, "m3")
+        assert_eq(set_read_pointer(root, SET_KIND_MAIN, SET_MAIN_2, "", "").gen_id, "m2")
+        assert_true(set_release_lease(root, "lease-m1").ok)
+        dir_remove_all(root)

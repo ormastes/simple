@@ -1,26 +1,54 @@
 #!/bin/sh
-# cache-promote — thin CI wrapper around the promotion policy gateway (C9 slice 1).
+# cache-promote — thin CI wrapper around the promotion policy gateway (C9 slice 1)
+# with 4-set slot selection (main_1 | release_1) and optional offline fallback.
 #
 # Locates promotion requests, invokes src/app/cache_gateway per request, and
 # aggregates the per-request verdicts into the single last-line contract:
 #
 #   PASS — promoted <n>            exit 0   (n > 0; a vacuous run is never PASS)
+#   VERDICT: skipped (...)         exit 0   (only when --offline-ok / offline fallback)
 #   FAIL — <rule>                  exit 1   (first failing rule, by name)
 #   ERROR — nothing was checked …  exit 2
-#
-# This script performs the ONE network operation in the promotion path — the
-# authenticated `git fetch` of the trusted origin/main snapshot — and hands the
-# resulting tip/time/authenticity to the gateway as arguments. The gateway
-# itself does no network I/O, and NOTHING here writes to a remote cache
-# namespace: the remote writer is C9 slice 2 and lives in the protected
-# workflow, never on a developer machine.
 #
 # Env:
 #   CACHE_PROMOTION_REQUEST_DIR  directory of *.sdn requests (default below)
 #   CACHE_PROMOTION_OUT_DIR      directory approved receipts are written to
+#   CACHE_SET_SLOT               target slot: main_1 | release_1 (default main_1)
 #   SIMPLE_BIN                   simple binary (default bin/simple)
+#
+# Usage: sh scripts/ci/cache-promote.shs [--set main_1|release_1] [--offline-ok]
 
 set -u
+
+TARGET_SET="${CACHE_SET_SLOT:-main_1}"
+OFFLINE_OK="${CACHE_PROMOTION_OFFLINE_FALLBACK:-false}"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --set)
+            [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --set argument)"; exit 2; }
+            TARGET_SET="$2"; shift 2 ;;
+        --set=*)
+            TARGET_SET="${1#--set=}"; shift ;;
+        --offline-ok)
+            OFFLINE_OK=true; shift ;;
+        *)
+            echo "ERROR — nothing was checked (unknown argument: $1)"; exit 2 ;;
+    esac
+done
+
+case "$TARGET_SET" in
+    main_1)
+        SET_KIND="main"
+        ;;
+    release_1)
+        SET_KIND="release"
+        ;;
+    *)
+        echo "ERROR — nothing was checked (invalid --set '${TARGET_SET}', expected main_1 or release_1)"
+        exit 2
+        ;;
+esac
 
 REQUEST_DIR="${CACHE_PROMOTION_REQUEST_DIR:-build/cache/promotion/requests}"
 OUT_DIR="${CACHE_PROMOTION_OUT_DIR:-build/cache/promotion/approved}"
@@ -28,6 +56,11 @@ SIMPLE_BIN="${SIMPLE_BIN:-bin/simple}"
 GATEWAY="src/app/cache_gateway/main.spl"
 
 fail_closed() {
+    if [ "$OFFLINE_OK" = "true" ]; then
+        echo "cache-promote: set=${TARGET_SET} offline fallback ($1)"
+        echo "VERDICT: skipped (offline — actions-cache fallback)"
+        exit 0
+    fi
     echo "ERROR — nothing was checked ($1)"
     exit 2
 }
@@ -57,6 +90,7 @@ for request in "$REQUEST_DIR"/*.sdn; do
     [ -f "$request" ] || continue
     CHECKED=$((CHECKED + 1))
     out=$("$SIMPLE_BIN" run "$GATEWAY" "$request" \
+        --set "$SET_KIND" \
         --out "$OUT_DIR" \
         --repo . \
         --main-tip "$MAIN_TIP" \
@@ -65,7 +99,7 @@ for request in "$REQUEST_DIR"/*.sdn; do
         --repository-id "$REPOSITORY_ID" \
         --remote-url "$REMOTE_URL" 2>&1)
     rc=$?
-    verdict=$(printf '%s\n' "$out" | tail -1)
+    verdict=$(printf '%s\n' "$out" | tail -n 1)
     echo "$request: $verdict"
     if [ "$rc" -eq 0 ]; then
         PROMOTED=$((PROMOTED + 1))
@@ -84,5 +118,5 @@ if [ -n "$FIRST_FAILURE" ]; then
     exit 1
 fi
 
-echo "PASS — promoted $PROMOTED"
+echo "PASS — promoted $PROMOTED (set=${TARGET_SET})"
 exit 0
