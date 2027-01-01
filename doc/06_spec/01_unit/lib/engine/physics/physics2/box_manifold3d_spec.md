@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 15 | 15 | 0 | 0 |
+| 16 | 16 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -353,6 +353,38 @@ expect(upright(world, 1) > 0.9999).to_equal(true)
 
 </details>
 
+#### keeps a stack that gets heavier upwards from leaning
+
+- Stack six boxes, each twice as heavy as the one below, for two seconds
+   - Expected: lean < 0.03 is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 15 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SSPEC-LIB
+step("Stack six boxes, each twice as heavy as the one below, for two seconds")
+var world = floor_world()
+var mass = 1.0
+for i in 0..6:
+    val _ = world.add_dynamic_body(node(i + 2), 2.0, 1.0 + i.to_f64(), 1.0, mass)
+    val _ = world.add_box_collider(node(i + 2), 0.5, 0.5, 0.5)
+    mass = mass * 2.0
+run(world, 240)
+val top = world.get_position(node(7))
+val lean = math_abs(top.x - 2.0) + math_abs(top.z - 1.0)
+print "lean {lean}"
+# oracle: by symmetry the top stays over the base. Contacts that correct depth
+# without turning the boxes let it lean by 0.13.
+expect(lean < 0.03).to_equal(true)
+```
+
+</details>
+
 #### keeps a box on a platform that the program lifts
 
 - Raise the platform at 4.5 m/s for one second by setting its position
@@ -595,8 +627,8 @@ expect(logs[0]).to_equal(logs[1])
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 15 |
-| Active scenarios | 15 |
+| Total scenarios | 16 |
+| Active scenarios | 16 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
