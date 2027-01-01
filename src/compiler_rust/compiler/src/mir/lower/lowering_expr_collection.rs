@@ -106,9 +106,17 @@ impl<'a> MirLowerer<'a> {
                 && elements.iter().all(|elem| elem == &elements[0]))
     }
 
+    /// A repeat `[value; count]` that becomes a packed `[f64]`: the target slot
+    /// is statically `[f64]`, the runtime provides the packed f64 lane, and the
+    /// fill expression is statically `f64`.
+    pub(super) fn is_f64_lane_repeat(&self, value: &HirExpr, array_ty: TypeId) -> bool {
+        !self.array_push_returns_header && self.is_f64_lane_array(array_ty) && value.ty == TypeId::F64
+    }
+
     /// Lower `expr` as the value of a slot declared `slot_ty` (a binding or an
-    /// assignment target). An array literal becomes a packed `[f64]` only here,
-    /// where the DECLARED type says so: a literal typed `[f64]` by its elements
+    /// assignment target). An array literal or repeat becomes a packed `[f64]`
+    /// only here (or in an equally declared struct field / return slot), where
+    /// the DECLARED type says so: an expression typed `[f64]` by its elements
     /// may still be bound to an `[any]` slot, which must stay boxed.
     pub(super) fn lower_expr_for_slot(&mut self, slot_ty: TypeId, expr: &HirExpr) -> MirLowerResult<VReg> {
         let slot_is_array = self
@@ -120,6 +128,9 @@ impl<'a> MirLowerer<'a> {
                 self.lower_f64_lane_literal(elements)
             }
             HirExprKind::Array(elements) if slot_is_array => self.lower_array_expr(elements, slot_ty),
+            HirExprKind::ArrayRepeat { value, count } if self.is_f64_lane_repeat(value, slot_ty) => {
+                self.lower_f64_array_repeat_expr(value, count, slot_ty)
+            }
             HirExprKind::ArrayRepeat { value, count } if slot_is_array => {
                 self.lower_array_repeat_expr(value, count, slot_ty)
             }
@@ -130,7 +141,7 @@ impl<'a> MirLowerer<'a> {
     /// Packed `[f64]` literal: raw doubles pushed straight into the buffer, no
     /// heap box per element. The typed push returns a bool, never the header
     /// (the lane is off for the FAM push ABI).
-    fn lower_f64_lane_literal(&mut self, elements: &[HirExpr]) -> MirLowerResult<VReg> {
+    pub(super) fn lower_f64_lane_literal(&mut self, elements: &[HirExpr]) -> MirLowerResult<VReg> {
         let capacity = if elements.is_empty() { 16 } else { elements.len() as i64 };
         let array_reg = self.with_func(|func, current_block| {
             let capacity_reg = func.new_vreg();
@@ -1065,6 +1076,223 @@ impl<'a> MirLowerer<'a> {
             })?;
         }
         Ok(arr_reg)
+    }
+
+    /// Lower a `[f64]` repeat `[value; count]` into an `F64_PACKED` runtime
+    /// array via `rt_array_new_with_cap_f64` and a raw `rt_typed_f64_push`
+    /// fill loop so subsequent stores write raw doubles in place without
+    /// per-write float heap boxing.
+    pub(super) fn lower_f64_array_repeat_expr(
+        &mut self,
+        value: &HirExpr,
+        count: &HirExpr,
+        outer_ty: TypeId,
+    ) -> MirLowerResult<VReg> {
+        let raw_value_reg = self.lower_expr(value)?;
+        let count_reg = self.lower_expr(count)?;
+        let clamped_count = self.clamp_non_negative_repeat_count(count, count_reg)?;
+
+        let (arr_local, val_local, count_local, index_local) = self.with_func(|func, _| {
+            let base = func.params.len() + func.locals.len();
+            func.locals.push(MirLocal {
+                name: format!("$f64_repeat_arr_{}", base),
+                ty: outer_ty,
+                kind: LocalKind::Local,
+                is_ghost: false,
+            });
+            func.locals.push(MirLocal {
+                name: format!("$f64_repeat_val_{}", base + 1),
+                ty: TypeId::F64,
+                kind: LocalKind::Local,
+                is_ghost: false,
+            });
+            func.locals.push(MirLocal {
+                name: format!("$f64_repeat_count_{}", base + 2),
+                ty: TypeId::I64,
+                kind: LocalKind::Local,
+                is_ghost: false,
+            });
+            func.locals.push(MirLocal {
+                name: format!("$f64_repeat_idx_{}", base + 3),
+                ty: TypeId::I64,
+                kind: LocalKind::Local,
+                is_ghost: false,
+            });
+            (base, base + 1, base + 2, base + 3)
+        })?;
+
+        let (cond_block, body_block, done_block) = self.with_func(|func, current_block| {
+            let cond_block = func.new_block();
+            let body_block = func.new_block();
+            let done_block = func.new_block();
+
+            let arr = func.new_vreg();
+            let arr_addr = func.new_vreg();
+            let val_addr = func.new_vreg();
+            let count_addr = func.new_vreg();
+            let idx_addr = func.new_vreg();
+            let zero = func.new_vreg();
+
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Call {
+                dest: Some(arr),
+                target: CallTarget::from_name("rt_array_new_with_cap_f64"),
+                args: vec![clamped_count],
+            });
+            block.instructions.push(MirInst::LocalAddr {
+                dest: arr_addr,
+                local_index: arr_local,
+            });
+            block.instructions.push(MirInst::Store {
+                addr: arr_addr,
+                value: arr,
+                ty: outer_ty,
+            });
+            block.instructions.push(MirInst::LocalAddr {
+                dest: val_addr,
+                local_index: val_local,
+            });
+            block.instructions.push(MirInst::Store {
+                addr: val_addr,
+                value: raw_value_reg,
+                ty: TypeId::F64,
+            });
+            block.instructions.push(MirInst::LocalAddr {
+                dest: count_addr,
+                local_index: count_local,
+            });
+            block.instructions.push(MirInst::Store {
+                addr: count_addr,
+                value: clamped_count,
+                ty: TypeId::I64,
+            });
+            block.instructions.push(MirInst::LocalAddr {
+                dest: idx_addr,
+                local_index: index_local,
+            });
+            block.instructions.push(MirInst::ConstInt { dest: zero, value: 0 });
+            block.instructions.push(MirInst::Store {
+                addr: idx_addr,
+                value: zero,
+                ty: TypeId::I64,
+            });
+            block.terminator = Terminator::Jump(cond_block);
+            (cond_block, body_block, done_block)
+        })?;
+
+        self.set_current_block(cond_block)?;
+        self.with_func(|func, current_block| {
+            let idx_addr = func.new_vreg();
+            let idx = func.new_vreg();
+            let count_addr = func.new_vreg();
+            let count_val = func.new_vreg();
+            let more = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: idx_addr,
+                local_index: index_local,
+            });
+            block.instructions.push(MirInst::Load {
+                dest: idx,
+                addr: idx_addr,
+                ty: TypeId::I64,
+            });
+            block.instructions.push(MirInst::LocalAddr {
+                dest: count_addr,
+                local_index: count_local,
+            });
+            block.instructions.push(MirInst::Load {
+                dest: count_val,
+                addr: count_addr,
+                ty: TypeId::I64,
+            });
+            block.instructions.push(MirInst::BinOp {
+                dest: more,
+                op: BinOp::Lt,
+                left: idx,
+                right: count_val,
+            });
+            block.terminator = Terminator::Branch {
+                cond: more,
+                then_block: body_block,
+                else_block: done_block,
+            };
+        })?;
+
+        self.set_current_block(body_block)?;
+        self.with_func(|func, current_block| {
+            let arr_addr = func.new_vreg();
+            let arr = func.new_vreg();
+            let val_addr = func.new_vreg();
+            let val = func.new_vreg();
+            let idx_addr = func.new_vreg();
+            let idx = func.new_vreg();
+            let one = func.new_vreg();
+            let next_idx = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: arr_addr,
+                local_index: arr_local,
+            });
+            block.instructions.push(MirInst::Load {
+                dest: arr,
+                addr: arr_addr,
+                ty: outer_ty,
+            });
+            block.instructions.push(MirInst::LocalAddr {
+                dest: val_addr,
+                local_index: val_local,
+            });
+            block.instructions.push(MirInst::Load {
+                dest: val,
+                addr: val_addr,
+                ty: TypeId::F64,
+            });
+            block.instructions.push(MirInst::Call {
+                dest: None,
+                target: CallTarget::from_name("rt_typed_f64_push"),
+                args: vec![arr, val],
+            });
+            block.instructions.push(MirInst::LocalAddr {
+                dest: idx_addr,
+                local_index: index_local,
+            });
+            block.instructions.push(MirInst::Load {
+                dest: idx,
+                addr: idx_addr,
+                ty: TypeId::I64,
+            });
+            block.instructions.push(MirInst::ConstInt { dest: one, value: 1 });
+            block.instructions.push(MirInst::BinOp {
+                dest: next_idx,
+                op: BinOp::Add,
+                left: idx,
+                right: one,
+            });
+            block.instructions.push(MirInst::Store {
+                addr: idx_addr,
+                value: next_idx,
+                ty: TypeId::I64,
+            });
+            block.terminator = Terminator::Jump(cond_block);
+        })?;
+
+        self.set_current_block(done_block)?;
+        self.with_func(|func, current_block| {
+            let arr_addr = func.new_vreg();
+            let dest = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: arr_addr,
+                local_index: arr_local,
+            });
+            block.instructions.push(MirInst::Load {
+                dest,
+                addr: arr_addr,
+                ty: outer_ty,
+            });
+            dest
+        })
     }
 
     pub(super) fn lower_array_repeat_expr(

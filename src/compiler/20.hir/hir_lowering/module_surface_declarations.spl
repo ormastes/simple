@@ -265,9 +265,15 @@ fn _surface_infer_const_type(expr: Expr, span: Span, module_local: ModuleSurface
             val inner_name = _surface_const_type_simple_name(operand_t.unwrap())
             match un_op:
                 case UnaryOp.Neg:
-                    if inner_name == "i64" or inner_name == "f64": operand_t else: None
+                    match inner_name:
+                        case "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64": operand_t
+                        case _: None
                 case UnaryOp.BitNot:
-                    if inner_name == "i64": operand_t else: None
+                    match inner_name:
+                        case "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64": operand_t
+                        case _: None
+                case UnaryOp.Not:
+                    if inner_name == "bool": operand_t else: None
                 case _: None
         case ExprKind.Binary(op, left, right):
             val bin_op: BinOp = op
@@ -580,6 +586,188 @@ fn _surface_default_enum_type_v1(name: text, variant: text, module_local_opt: Pa
                 case _: None
     None
 
+fn _surface_type_is_unit_v1(type_: Type) -> bool:
+    match type_.kind:
+        case TypeKind.Tuple(elements): elements.len() == 0
+        case TypeKind.Named(name, args):
+            args.len() == 0 and (name == "unit" or name == "void" or name == "Unit" or name == "Void")
+        case _: false
+
+fn _surface_name_is_param_v1(name: text, params: [Param]) -> bool:
+    for raw_p in params:
+        val p: Param = raw_p
+        if p.name == name:
+            return true
+    false
+
+fn _surface_default_enum_variant_type_v1(name: text, variant: text, args: [CallArg], module_local_opt: ParserModule?, span: Span) -> Type?:
+    """The enum of `E.V(...)` when `E` is a non-generic local enum declaring payload variant `V`
+    and all arguments are positional (fail closed on unit variants or named/reordered arguments)."""
+    if module_local_opt.is_none(): return None
+    for raw_arg in args:
+        val arg: CallArg = raw_arg
+        if arg.has_name:
+            return None
+    val module_local = module_local_opt.unwrap()
+    if not module_local.enums.contains_key(name): return None
+    val enum_: ParserEnum = module_local.enums[name]
+    if enum_.type_params.len() > 0: return None
+    for raw_variant in enum_.variants:
+        val declared: Variant = raw_variant
+        if declared.name == variant:
+            return match declared.kind:
+                case VariantKind.Unit: None
+                case _: Some(_surface_const_named_type(name, span))
+    None
+
+fn _surface_default_fn_return_type_v1(fn_: ParserFunction, module_local_opt: ParserModule?, span: Span) -> Type?:
+    """Return type that `lower_param` observes for a call to local function/method `fn_`."""
+    val any_type = _surface_const_named_type("any", span)
+    if fn_.type_params.len() > 0: return None
+    var first_param = 0
+    if not fn_.is_static and fn_.params.len() > 0:
+        val first_p: Param = fn_.params[0]
+        if first_p.name == "self" or first_p.name == "me":
+            first_param = 1
+    var has_untyped_param = false
+    var pi = first_param
+    while pi < fn_.params.len():
+        val p: Param = fn_.params[pi]
+        if not p.has_type_:
+            has_untyped_param = true
+            break
+        pi = pi + 1
+    if has_untyped_param:
+        # Dynamic-callback callees keep their declared return type in owner
+        # `declared_callable_type`; fail closed rather than guessing `Any`.
+        if module_surface_calls_unannotated_param_v1(fn_):
+            return None
+        # Owner `declared_callable_type` bails on ordinary untyped params, so
+        # `lowered_const_value_type` leaves the call unsettled and `lower_param`
+        # gives the parameter `Any`.
+        return Some(any_type)
+    if fn_.has_return_type:
+        if parser_type_kind_named_name(fn_.return_type.kind) == "tuple":
+            return None
+        val resolved_ret = _surface_resolve_nongeneric_alias_v1(fn_.return_type, module_local_opt, 0)
+        if _surface_type_is_unit_v1(resolved_ret):
+            return Some(any_type)
+        return if _surface_parser_type_settled(fn_.return_type): Some(fn_.return_type) else: None
+    if _surface_callable_is_provably_unit_v1(fn_, false):
+        return Some(any_type)
+    val sname = _surface_infer_callable_simple_return_name_v1(fn_, module_local_opt, false)
+    if sname != "":
+        return Some(_surface_const_named_type(sname, span))
+    val (tuple_elems, dyn_tuple) = _surface_infer_callable_tuple_return_v1(fn_, module_local_opt, false)
+    if tuple_elems.len() > 0:
+        return Some(Type(kind: TypeKind.Tuple(tuple_elems), span: span))
+    if dyn_tuple:
+        return Some(any_type)
+    None
+
+fn _surface_lookup_local_owner_method_v1(owner_name: text, method_name: text, want_static: bool, module_local: ParserModule) -> ParserFunction?:
+    if module_local.classes.contains_key(owner_name):
+        val cls: ParserClass = module_local.classes[owner_name]
+        if cls.type_params.len() > 0: return None
+        if cls.methods.contains_key(method_name):
+            val m: ParserFunction = cls.methods[method_name]
+            if m.is_static == want_static:
+                return Some(m)
+    for raw_impl in module_local.impls:
+        val impl_: Impl = raw_impl
+        if impl_.has_trait_ or impl_.type_params.len() > 0: continue
+        if parser_type_kind_named_name(impl_.type_.kind) != owner_name: continue
+        if parser_type_kind_named_args(impl_.type_.kind).len() > 0: continue
+        if impl_.methods.contains_key(method_name):
+            val m: ParserFunction = impl_.methods[method_name]
+            if m.is_static == want_static:
+                return Some(m)
+    None
+
+fn _surface_builtin_method_return_type_v1(recv_type: Type, method: text, span: Span) -> Type?:
+    """Settled return type of a built-in method on a known receiver type, matching
+    `lowered_method_call_value_type_v1` in `trait_impl_lowering.spl`."""
+    match recv_type.kind:
+        case TypeKind.Named(name, args):
+            if name == "text" or name == "str":
+                return match method:
+                    case "trim" | "strip" | "trim_start" | "trim_left" | "trim_end" | "trim_right" | "trim_start_matches" | "trim_end_matches" | "to_lower" | "lower" | "to_upper" | "upper" | "replace" | "repeat" | "substring" | "slice" | "char_at":
+                        Some(_surface_const_named_type("text", span))
+                    case "len" | "byte_len" | "char_code_at" | "byte_at":
+                        Some(_surface_const_named_type("i64", span))
+                    case "contains" | "starts_with" | "ends_with" | "is_empty":
+                        Some(_surface_const_named_type("bool", span))
+                    case "split" | "lines":
+                        Some(Type(kind: TypeKind.Array(_surface_const_named_type("text", span), None), span: span))
+                    case _: None
+            if name == "Dict" and args.len() == 2:
+                return match method:
+                    case "len": Some(_surface_const_named_type("i64", span))
+                    case "is_empty" | "has" | "contains" | "contains_key": Some(_surface_const_named_type("bool", span))
+                    case "keys": if _surface_parser_type_settled(args[0]): Some(Type(kind: TypeKind.Array(args[0], None), span: span)) else: None
+                    case "values": if _surface_parser_type_settled(args[1]): Some(Type(kind: TypeKind.Array(args[1], None), span: span)) else: None
+                    case _: None
+            match name:
+                case "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64":
+                    return match method:
+                        case "to_text" | "to_string": Some(_surface_const_named_type("text", span))
+                        case "to_f64": Some(_surface_const_named_type("f64", span))
+                        case "to_i64": Some(_surface_const_named_type("i64", span))
+                        case _: None
+                case "bool" | "char":
+                    return match method:
+                        case "to_text" | "to_string": Some(_surface_const_named_type("text", span))
+                        case _: None
+                case _: None
+        case TypeKind.Array(_, _):
+            return match method:
+                case "len": Some(_surface_const_named_type("i64", span))
+                case "is_empty" | "contains": Some(_surface_const_named_type("bool", span))
+                case "join": Some(_surface_const_named_type("text", span))
+                case _: None
+        case _: None
+    None
+
+fn _surface_default_method_type_v1(receiver: Expr, method: text, args: [CallArg], params: [Param], module_local_opt: ParserModule?, span: Span) -> Type?:
+    # 1. Enum variant constructor or local static method (`Owner.method(...)`),
+    #    unless `owner_name` is shadowed by a parameter of the declaring function.
+    match receiver.kind:
+        case ExprKind.Ident(owner_name):
+            if not _surface_name_is_param_v1(owner_name, params):
+                if val enum_ty = _surface_default_enum_variant_type_v1(owner_name, method, args, module_local_opt, span):
+                    return Some(enum_ty)
+                if val mod_local = module_local_opt:
+                    if _surface_tuple_nongeneric_record_v1(owner_name, mod_local) or (mod_local.enums.contains_key(owner_name) and mod_local.enums[owner_name].type_params.len() == 0):
+                        if val static_m = _surface_lookup_local_owner_method_v1(owner_name, method, true, mod_local):
+                            return _surface_default_fn_return_type_v1(static_m, module_local_opt, span)
+        case ExprKind.ArrayLit(_) | ExprKind.ArrayRepeat(_, _):
+            match method:
+                case "len": return Some(_surface_const_named_type("i64", span))
+                case "is_empty" | "contains": return Some(_surface_const_named_type("bool", span))
+                case "join": return Some(_surface_const_named_type("text", span))
+                case _: ()
+        case ExprKind.DictLit(_):
+            match method:
+                case "len": return Some(_surface_const_named_type("i64", span))
+                case "is_empty" | "has" | "contains" | "contains_key": return Some(_surface_const_named_type("bool", span))
+                case _: ()
+        case _: ()
+    # 2. Local instance method first (matching owner `lowered_method_call_value_type_v1`
+    #    resolution precedence), then built-in method on a known receiver type.
+    val recv_opt = _surface_default_type_v1(receiver, params, module_local_opt)
+    if recv_opt.is_none(): return None
+    val recv_ty = recv_opt.unwrap()
+    if val mod_local = module_local_opt:
+        match recv_ty.kind:
+            case TypeKind.Named(owner_name, type_args):
+                if type_args.len() == 0 and (_surface_tuple_nongeneric_record_v1(owner_name, mod_local) or (mod_local.enums.contains_key(owner_name) and mod_local.enums[owner_name].type_params.len() == 0)):
+                    if val inst_m = _surface_lookup_local_owner_method_v1(owner_name, method, false, mod_local):
+                        return _surface_default_fn_return_type_v1(inst_m, module_local_opt, span)
+            case _: ()
+    if val builtin_ret = _surface_builtin_method_return_type_v1(recv_ty, method, span):
+        return Some(builtin_ret)
+    None
+
 fn _surface_default_type_v1(expr: Expr, params: [Param], module_local_opt: ParserModule?) -> Type?:
     """Type that `lower_param` gives an untyped parameter with this default.
     `any` says that the owner leaves the parameter untyped. None says that the
@@ -700,13 +888,17 @@ fn _surface_default_type_v1(expr: Expr, params: [Param], module_local_opt: Parse
             val call_callee: Expr = callee
             match call_callee.kind:
                 case ExprKind.Ident(name):
+                    if _surface_name_is_param_v1(name, params): return None
                     if _surface_tuple_nongeneric_record_v1(name, module_local):
                         return Some(_surface_const_named_type(name, span))
                     if not module_local.functions.contains_key(name): return None
                     val fn_: ParserFunction = module_local.functions[name]
-                    if fn_.type_params.len() > 0 or not fn_.has_return_type or fn_.params.any(\p: not p.has_type_): return None
-                    if _surface_parser_type_settled(fn_.return_type): Some(fn_.return_type) else: None
+                    _surface_default_fn_return_type_v1(fn_, module_local_opt, span)
                 case _: None
+        case ExprKind.MethodCall(receiver, method, args):
+            val recv_expr: Expr = receiver
+            val method_args: [CallArg] = args
+            _surface_default_method_type_v1(recv_expr, method, method_args, params, module_local_opt, span)
         case ExprKind.Ident(name):
             for raw_other in params:
                 val other: Param = raw_other
@@ -745,6 +937,12 @@ fn _surface_default_tuple_elem_type_v1(expr: Expr, params: [Param], module_local
                         case "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64": inner
                         case "f32" | "f64": if un_op == UnaryOp.Neg: inner else: None
                         case _: None
+                case UnaryOp.Not:
+                    val inner = _surface_default_tuple_elem_type_v1(un_operand, params, module_local_opt)
+                    if inner.is_some() and _surface_const_type_simple_name(inner.unwrap()) == "bool":
+                        Some(_surface_const_named_type("bool", span))
+                    else:
+                        None
                 case _:
                     _surface_default_type_v1(expr, params, module_local_opt)
         case ExprKind.TupleLit(elements):
@@ -761,6 +959,92 @@ fn _surface_default_tuple_elem_type_v1(expr: Expr, params: [Param], module_local
             Some(if settled: Type(kind: TypeKind.Tuple(element_types), span: span) else: _surface_const_named_type("any", span))
         case _:
             _surface_default_type_v1(expr, params, module_local_opt)
+
+fn _surface_default_const_ref_encode_v1(expr: Expr, params: [Param], module_local_opt: ParserModule?, depth: i64, in_tuple: bool) -> text:
+    """AST-free recipe encoding for an untyped parameter default referencing an
+    imported constant, resolved during `module_surfaces_freeze`. Returns "" when
+    the expression does not fit a supported imported-constant recipe."""
+    if depth > 6: return ""
+    val settled_opt = if in_tuple: _surface_default_tuple_elem_type_v1(expr, params, module_local_opt) else: _surface_default_type_v1(expr, params, module_local_opt)
+    if val settled = settled_opt:
+        val sname = _surface_const_type_simple_name(settled)
+        if sname != "":
+            return "ty:" + sname
+        return ""
+    match expr.kind:
+        case ExprKind.Ident(name):
+            if _surface_name_is_param_v1(name, params): return ""
+            if val mod_local = module_local_opt:
+                if mod_local.constants.contains_key(name) or mod_local.functions.contains_key(name):
+                    return ""
+            if name == "" or name.contains(":") or name.contains("|") or name.contains(","):
+                return ""
+            "id:" + name
+        case ExprKind.Unary(op, operand):
+            val un_op: UnaryOp = op
+            val un_operand: Expr = operand
+            val inner = _surface_default_const_ref_encode_v1(un_operand, params, module_local_opt, depth + 1, in_tuple)
+            if inner == "" or not inner.contains("id:"): return ""
+            match un_op:
+                case UnaryOp.Neg: "neg:" + inner
+                case UnaryOp.BitNot: "bitnot:" + inner
+                case UnaryOp.Not: "not:" + inner
+                case _: ""
+        case ExprKind.Binary(op, left, right):
+            val bin_op: BinOp = op
+            val bin_left: Expr = left
+            val bin_right: Expr = right
+            val l_rec = _surface_default_const_ref_encode_v1(bin_left, params, module_local_opt, depth + 1, false)
+            val r_rec = _surface_default_const_ref_encode_v1(bin_right, params, module_local_opt, depth + 1, false)
+            if l_rec == "" or r_rec == "": return ""
+            if not l_rec.contains("id:") and not r_rec.contains("id:"): return ""
+            if l_rec.contains("|") or r_rec.contains("|"): return ""
+            val op_tag = match bin_op:
+                case BinOp.Eq | BinOp.NotEq: "eq"
+                case BinOp.Lt | BinOp.LtEq | BinOp.Gt | BinOp.GtEq: "ord"
+                case BinOp.And | BinOp.Or: "logic"
+                case BinOp.Add: "add"
+                case _: if _surface_binary_folds_int_v1(bin_op): "int" else: ""
+            if op_tag == "": "" else: "bin:" + op_tag + ":" + l_rec + "|" + r_rec
+        case ExprKind.MethodCall(receiver, method, _):
+            val recv_expr: Expr = receiver
+            if method == "" or method.contains(":") or method.contains("|") or method.contains(","):
+                return ""
+            val recv_rec = _surface_default_const_ref_encode_v1(recv_expr, params, module_local_opt, depth + 1, false)
+            if recv_rec == "" or not recv_rec.contains("id:"): return ""
+            "meth:" + method + ":" + recv_rec
+        case ExprKind.ArrayLit(elements):
+            val array_elems: [Expr] = elements
+            if array_elems.len() == 0 or array_elems.len() > 8: return ""
+            var parts: [text] = []
+            var has_id = false
+            for raw_el in array_elems:
+                val el: Expr = raw_el
+                val er = _surface_default_const_ref_encode_v1(el, params, module_local_opt, depth + 1, false)
+                if er == "" or er.contains(",") or er.contains("|"): return ""
+                if er.contains("id:"): has_id = true
+                parts.push(er)
+            if not has_id: return ""
+            "arr:" + parts.join(",")
+        case ExprKind.ArrayRepeat(elem, _):
+            val rep_elem: Expr = elem
+            val er = _surface_default_const_ref_encode_v1(rep_elem, params, module_local_opt, depth + 1, false)
+            if er == "" or not er.contains("id:") or er.contains(",") or er.contains("|"): return ""
+            "arr:" + er
+        case ExprKind.TupleLit(elements):
+            val tuple_elems: [Expr] = elements
+            if tuple_elems.len() == 0 or tuple_elems.len() > 8: return ""
+            var parts: [text] = []
+            var has_id = false
+            for raw_el in tuple_elems:
+                val el: Expr = raw_el
+                val er = _surface_default_const_ref_encode_v1(el, params, module_local_opt, depth + 1, true)
+                if er == "" or er.contains(",") or er.contains("|"): return ""
+                if er.contains("id:"): has_id = true
+                parts.push(er)
+            if not has_id: return ""
+            "tup:" + parts.join(",")
+        case _: ""
 
 fn _surface_optional_type_name_v1(type_: Type?) -> text:
     if type_.is_none(): "" else: _surface_const_type_simple_name(type_.unwrap())
@@ -1482,7 +1766,7 @@ fn _surface_callable_is_provably_unit_v1(function_: ParserFunction, owner_is_gen
         return true
     val tail_index: i64 = stmts.len() - 1
     match stmts[tail_index].kind:
-        case StmtKind.Assign(_, _, _) | StmtKind.Val(_, _, _) | StmtKind.Var(_, _, _) | StmtKind.SharedVal(_, _, _) | StmtKind.SharedVar(_, _, _) | StmtKind.For(_, _, _) | StmtKind.While(_, _) | StmtKind.Loop(_) | StmtKind.Pass | StmtKind.Break | StmtKind.Continue:
+        case StmtKind.Assign(_, _, _) | StmtKind.Val(_, _, _) | StmtKind.Var(_, _, _) | StmtKind.SharedVal(_, _, _) | StmtKind.SharedVar(_, _, _) | StmtKind.For(_, _, _) | StmtKind.While(_, _) | StmtKind.Loop(_) | StmtKind.Break(_) | StmtKind.Continue(_):
             true
         case StmtKind.Return(val_opt):
             val v_opt: Expr? = val_opt
@@ -1502,7 +1786,7 @@ fn _surface_callable_is_provably_unit_v1(function_: ParserFunction, owner_is_gen
                         return _surface_expr_is_unit_literal_v1(v)
                     true
                 case ExprKind.StringLit(_, _):
-                    tail_index == 0
+                    tail_index == 0 and (function_.span.line <= 0 or tail_expr.span.line != function_.span.line)
                 case ExprKind.If(_, _, else_opt) | ExprKind.IfChain(_, else_opt):
                     val e_opt: Block? = else_opt
                     e_opt.is_none()
@@ -1540,8 +1824,41 @@ fn _surface_infer_callable_simple_return_name_v1(
             val tail_expr: Expr = raw_tail_expr
             match tail_expr.kind:
                 case ExprKind.StringLit(_, _):
-                    if tail_index == 0:
+                    if tail_index == 0 and (function_.span.line <= 0 or tail_expr.span.line != function_.span.line):
                         return ""
+                case ExprKind.Ident(tail_ident):
+                    var bound_found = false
+                    var bound_simple = ""
+                    var bi: i64 = 0
+                    while bi < tail_index:
+                        match stmts[bi].kind:
+                            case StmtKind.Val(bname, btype, binit):
+                                if bname == tail_ident or bname.starts_with("("):
+                                    bound_found = true
+                                    bound_simple = ""
+                                if bname == tail_ident:
+                                    val bt_opt: Type? = btype
+                                    if val bt = bt_opt:
+                                        bound_simple = _surface_simple_type_canonical_v1(bt, module_local_opt)
+                                    if bound_simple == "":
+                                        val bi_expr: Expr = binit
+                                        bound_simple = _surface_infer_simple_type_name_v1(bi_expr, function_.params, module_local_opt)
+                            case StmtKind.Var(bname, btype, binit):
+                                if bname == tail_ident or bname.starts_with("("):
+                                    bound_found = true
+                                    bound_simple = ""
+                                if bname == tail_ident:
+                                    val bt_opt: Type? = btype
+                                    if val bt = bt_opt:
+                                        bound_simple = _surface_simple_type_canonical_v1(bt, module_local_opt)
+                                    if bound_simple == "":
+                                        val bi_opt: Expr? = binit
+                                        if val bi_expr = bi_opt:
+                                            bound_simple = _surface_infer_simple_type_name_v1(bi_expr, function_.params, module_local_opt)
+                            case _: ()
+                        bi = bi + 1
+                    if bound_found:
+                        return if _surface_simple_type_is_known_v1(bound_simple): bound_simple else: ""
                 case _: ()
             val params: [Param] = function_.params
             if not _surface_tuple_operand_names_are_params_v1(tail_expr, stmts, tail_index, params):
@@ -1604,6 +1921,7 @@ fn module_surface_callable_from_function_with_context_v1(
         # ANY-transport hazard sweep round 3: annotated rebind.
         val param: Param = raw_param
         val default_type = if param.has_default and not param.has_type_: _surface_default_type_v1(param.default, function_.params, module_local_opt) else: None
+        val default_const_ref = if param.has_default and not param.has_type_ and default_type.is_none(): _surface_default_const_ref_encode_v1(param.default, function_.params, module_local_opt, 0, false) else: ""
         params = params.push(ModuleSurfaceParam(
             name: param.name,
             has_type_: param.has_type_,
@@ -1615,7 +1933,8 @@ fn module_surface_callable_from_function_with_context_v1(
             span: param.span,
             is_mut_ref: parser_type_kind_reference_is_mutable(param.type_.kind),
             default_type_name: _surface_optional_type_name_v1(default_type),
-            default_type: default_type
+            default_type: default_type,
+            default_const_ref_v1: default_const_ref
         ))
     val (inferred_tuple_elems, inferred_dyn_tuple) = _surface_infer_callable_tuple_return_v1(
         function_, module_local_opt, owner_is_generic)
@@ -2080,6 +2399,7 @@ pub fn module_surface_from_owner(
                     val existing_p: ModuleSurfaceParam = callable.params[pi]
                     val src_p: Param = function_.params[pi]
                     val default_type = if src_p.has_default and not src_p.has_type_: _surface_default_type_v1(src_p.default, function_.params, Some(module_local)) else: None
+                    val default_const_ref = if src_p.has_default and not src_p.has_type_ and default_type.is_none(): _surface_default_const_ref_encode_v1(src_p.default, function_.params, Some(module_local), 0, false) else: ""
                     rebuilt_params = rebuilt_params.push(ModuleSurfaceParam(
                         name: existing_p.name,
                         has_type_: existing_p.has_type_,
@@ -2091,7 +2411,8 @@ pub fn module_surface_from_owner(
                         span: existing_p.span,
                         is_mut_ref: existing_p.is_mut_ref,
                         default_type_name: _surface_optional_type_name_v1(default_type),
-                        default_type: default_type
+                        default_type: default_type,
+                        default_const_ref_v1: default_const_ref
                     ))
                     pi = pi + 1
                 callable.params = rebuilt_params

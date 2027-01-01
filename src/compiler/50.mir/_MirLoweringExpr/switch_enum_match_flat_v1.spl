@@ -99,22 +99,18 @@ use compiler.mir._MirLoweringExpr.calls_lambda_lift_v1.*
 use compiler.mir._MirLoweringExpr.calls_direct_invoke_v1.*
 
 impl MirLowering:
-    me open_untyped_match_subject_v1(subject: LocalId, subject_type: HirType?, arms: [HirMatchArm]) -> (LocalId, LocalId):
+    me open_untyped_match_subject_v1(subject: LocalId, subject_type: HirType?, arms: [HirMatchArm]) -> LocalId:
         """HIR opens an optional whose type it knows. Any other subject may still be the box: arms that name
         neither `Some` nor `None` never match that box, so they test the value in it; before, `Ok` took an
         `Err` (match_on_undeclared_optional_result_reads_box_2026-12-31).
 
         `rt_enum_id` answers 1 only for a registered enum object that is an `Option`. A Result (0), a user
         enum (2 and up), a record, a number or nil (-1) stays as it is; `T??` opens to the last box. An absent
-        optional opens to nil: its box holds 0, not nil.
-
-        Returns the subject and its discriminant (-1 when nothing was opened). The match needs that discriminant
-        anyway, so a Result pays no further call: only the keys of `Some` and `None` ask for the enum id."""
-        val unopened = (subject, LocalId(id: -1))
+        optional opens to nil: its box holds 0, not nil."""
         if val known = subject_type:
             match known.kind:
                 case HirTypeKind.Optional(_) | HirTypeKind.TypeParam(_, _) | HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any: ()
-                case _: return unopened
+                case _: return subject
         var names_variant = false
         for raw_arm in arms:
             val arm: HirMatchArm = raw_arm
@@ -122,35 +118,25 @@ impl MirLowering:
                 case Enum(etype, variant, _):
                     val arm_owner = self.enum_match_type_owner_key(etype)
                     val is_option_arm = arm_owner == "" or self.enum_bare_of(arm_owner) == "Option"
-                    if is_option_arm and (variant == "Some" or variant == "None"): return unopened
+                    if is_option_arm and (variant == "Some" or variant == "None"): return subject
                     names_variant = true
                 case _: ()
-        if not names_variant: return unopened
+        if not names_variant: return subject
         val signature = MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)
         val id_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_enum_id"), MirType(kind: MirTypeKind.FuncPtr(signature))), call_origin: MirCallOrigin.Runtime)
-        val disc_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_enum_discriminant"), MirType(kind: MirTypeKind.FuncPtr(signature))), call_origin: MirCallOrigin.Runtime)
         val some_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_is_some"), MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))), call_origin: MirCallOrigin.Runtime)
         val payload_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_enum_payload"), MirType(kind: MirTypeKind.FuncPtr(signature))), call_origin: MirCallOrigin.Runtime)
         var b = self.builder
-        val value = b.new_temp(MirType.i64())
-        val disc = b.new_temp(MirType.i64())
+        # Not a number word: the subject keeps its box, and with it the payload, so the copy counts no references.
+        val value = b.new_temp(MirType(kind: MirTypeKind.Opaque("enum")))
         b.emit_copy(value, subject)
         val test_block = b.new_block(Some("ematch_untyped_test"))
-        val id_block = b.new_block(Some("ematch_untyped_id"))
         val open_block = b.new_block(Some("ematch_untyped_open"))
         val present_block = b.new_block(Some("ematch_untyped_present"))
         val absent_block = b.new_block(Some("ematch_untyped_absent"))
         val done_block = b.new_block(Some("ematch_untyped_done"))
         b.terminate_goto(test_block)
         b.switch_to_block(test_block)
-        b.emit_copy(disc, b.emit_call(disc_fn, [mir_operand_copy(value)], MirType.i64()) ?? value)
-        # The keys of Option: Some and None by position and by hash (RT_DISC_SOME, RT_DISC_NONE).
-        var may_be_box = b.emit_binop(MirBinOp.Eq, mir_operand_copy(disc), mir_operand_copy(b.emit_const_int(0)), MirType.bool())
-        for option_key in [1, 4053299545, 2371748697]:
-            val is_key = b.emit_binop(MirBinOp.Eq, mir_operand_copy(disc), mir_operand_copy(b.emit_const_int(option_key)), MirType.bool())
-            may_be_box = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(may_be_box), mir_operand_copy(is_key), MirType.bool())
-        b.terminate_if(mir_operand_copy(may_be_box), id_block, done_block)
-        b.switch_to_block(id_block)
         val id = b.emit_call(id_fn, [mir_operand_copy(value)], MirType.i64()) ?? value
         val option_id = b.emit_const_int(1)
         val is_box = b.emit_binop(MirBinOp.Eq, mir_operand_copy(id), mir_operand_copy(option_id), MirType.bool())
@@ -163,14 +149,13 @@ impl MirLowering:
         b.terminate_goto(test_block)
         b.switch_to_block(absent_block)
         b.emit_copy(value, b.emit_const_int(3))
-        b.emit_copy(disc, b.emit_const_int(-1))
         b.terminate_goto(done_block)
         b.switch_to_block(done_block)
         self.builder = b
         # The payload types are looked up by local.
         self.copy_enum_slot_extraction_provenance_v1(subject, value)
         self.copy_untyped_result_payload_type(subject.id, value.id)
-        (value, disc)
+        value
 
     me lower_enum_match_flat(scrutinee: HirExpr, source_arms: [HirMatchArm], expected_type: HirType?, semantic_source_indices: [i64] = [], reowned_binding_syms: [i64] = []) -> LocalId:
         """Lower `match e: case Variant(x): ...` for enum patterns. Dispatches on
@@ -182,9 +167,7 @@ impl MirLowering:
         val scrut_word = self.presence_word_as_option_handle(self.lower_expr(scrutinee))
         var scrutinee_enum_type = self.enum_match_subject_type(scrutinee, scrut_word.id)
         # The arms test and read `scrut_local`; a name for the whole subject binds `scrut_word`.
-        val opened: (LocalId, LocalId) = self.open_untyped_match_subject_v1(scrut_word, scrutinee_enum_type, source_arms)
-        val scrut_local: LocalId = opened.0
-        val opened_disc: LocalId = opened.1
+        val scrut_local = self.open_untyped_match_subject_v1(scrut_word, scrutinee_enum_type, source_arms)
         if scrut_local.id != scrut_word.id:
             if val boxed_type = scrutinee_enum_type:
                 scrutinee_enum_type = Some(hir_optional_innermost_v1(boxed_type))
@@ -209,8 +192,10 @@ impl MirLowering:
                     return LocalId(id: -1)
                 enum_semantic_capture = self.enum_semantic_begin_v1(scrut_local, scrutinee.span)
                 if enum_semantic_capture < 0: return LocalId(id: -1)
-        var disc_local = opened_disc
-        if disc_local.id < 0:
+        var disc_local = LocalId(id: 0)
+        # Only arms that name `Some` or `None` read the discriminant, and such a subject was not opened; the
+        # opening has made one lookup already.
+        if scrut_local.id == scrut_word.id:
             var bd = self.builder
             val disc_func = MirOperand(kind: MirOperandKind.Const(
                 MirConstValue.Str("rt_enum_discriminant"),
@@ -1204,27 +1189,91 @@ impl MirLowering:
                 # before #164 -- the raw i64 payload IS the field value.
                 # payload_symbol is rt_enum_payload for every enum except
                 # Option, which uses the dual-lane rt_unwrap_or_self (see the
-                # Option normalization block above).
-                var bp = self.builder
-                val pf = MirOperand(kind: MirOperandKind.Const(
-                    MirConstValue.Str(payload_symbol),
-                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
-                ), call_origin: MirCallOrigin.Runtime)
-                val pr = bp.emit_call(pf, [mir_operand_copy(scrut_local)], MirType.i64())
-                self.builder = bp
+                # Option normalization block above). When the subject has no
+                # static concrete payload type (generic T / untyped Result or
+                # Option), extract with rt_enum_payload_tagged so raw f64 bits
+                # stamped by rt_enum_new_raw_f64 are boxed losslessly into
+                # RtCoreFloat instead of arriving as integer bits at float sinks.
+                val payload_owner_key = if enum_arm_owner_keys[ci] != "": enum_arm_owner_keys[ci] elif enum_key != "": enum_key else: enum_name
+                val payload_key = "{payload_owner_key}::{enum_variants[ci]}"
+                val payload_struct = self.enum_payload_struct_names.get(payload_key)
+                val result_payload_type = self.result_variant_payload_type(scrutinee, enum_variants[ci], scrut_local.id)
+                val pre_err_owner_present = enum_name == "Result" and enum_variants[ci] == "Err" and self.result_err_record_owners.contains(scrut_local.id)
+                val pre_exact_err_record = pre_err_owner_present and ((self.result_err_record_owners.get(scrut_local.id) ?? "") != "" or result_payload_type == None)
+                val pre_exact_optional_record = enum_name == "Option" and enum_variants[ci] == "Some" and self.optional_record_owners.contains(scrut_local.id)
+                val pre_payload_hir_type: HirType? = match result_payload_type:
+                    case Some(known_payload_type): Some(known_payload_type)
+                    case _:
+                        self.ensure_declaration_enum_payloads_v1(payload_key)
+                        var pre_decl_payload: HirType? = self.enum_single_payload_types.get(payload_key)
+                        if pre_decl_payload == None:
+                            pre_decl_payload = self.enum_variant_payload_type_at(payload_key, 0)
+                        match pre_decl_payload:
+                            case Some(known): Some(known)
+                            case _:
+                                val pre_bind_symbol = self.symbols.get_symbol_raw(bind_syms[0].id)
+                                match pre_bind_symbol:
+                                    case Some(found_bind_symbol): found_bind_symbol.type_
+                                    case _: None
+                var pre_effective_payload_type: HirType? = pre_payload_hir_type
+                if pre_effective_payload_type == None:
+                    if val pre_option_inner = self.option_inner_hir_type_for_local(scrutinee, scrut_local):
+                        pre_effective_payload_type = Some(pre_option_inner)
+                var untyped_enum_payload = false
+                if not pre_exact_err_record and not pre_exact_optional_record:
+                    if val pre_eff = pre_effective_payload_type:
+                        val pre_inst = self.enum_arm_payload_instance_v1(arms[enum_arm_srcidx[ci]], scrutinee_enum_type)
+                        val pre_sub = self.substitute_enum_payload_type_params_v1(payload_owner_key, enum_name, pre_eff, pre_inst)
+                        match pre_sub.kind:
+                            case HirTypeKind.TypeParam(_, _) | HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any:
+                                untyped_enum_payload = true
+                            case _: ()
+                    else:
+                        untyped_enum_payload = true
+                var pr: LocalId? = None
+                var bind_is_wildcard = false
+                if val binfo = self.symbols.get_symbol_raw(bind_syms[0].id):
+                    if binfo.name == "_":
+                        bind_is_wildcard = true
+                if untyped_enum_payload and not bind_is_wildcard and payload_symbol == "rt_unwrap_or_self":
+                    var bp_opt = self.builder
+                    val id_fn = MirOperand(kind: MirOperandKind.Const(
+                        MirConstValue.Str("rt_enum_id"),
+                        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                    ), call_origin: MirCallOrigin.Runtime)
+                    val pt_fn = MirOperand(kind: MirOperandKind.Const(
+                        MirConstValue.Str("rt_enum_payload_tagged"),
+                        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                    ), call_origin: MirCallOrigin.Runtime)
+                    val eid = bp_opt.emit_call(id_fn, [mir_operand_copy(scrut_local)], MirType.i64()) ?? scrut_local
+                    val opt_id_c = bp_opt.emit_const_int(1)
+                    val is_opt_box = bp_opt.emit_binop(MirBinOp.Eq, mir_operand_copy(eid), mir_operand_copy(opt_id_c), MirType.bool())
+                    val opt_box_blk = bp_opt.new_block(Some("ematch_opt_untyped_box"))
+                    val opt_flat_blk = bp_opt.new_block(Some("ematch_opt_untyped_flat"))
+                    val opt_merge_blk = bp_opt.new_block(Some("ematch_opt_untyped_merge"))
+                    val opt_pl = bp_opt.new_temp(MirType.i64())
+                    bp_opt.terminate_if(mir_operand_copy(is_opt_box), opt_box_blk, opt_flat_blk)
+                    bp_opt.switch_to_block(opt_box_blk)
+                    val boxed_pl = bp_opt.emit_call(pt_fn, [mir_operand_copy(scrut_local)], MirType.i64()) ?? scrut_local
+                    bp_opt.emit_copy(opt_pl, boxed_pl)
+                    bp_opt.terminate_goto(opt_merge_blk)
+                    bp_opt.switch_to_block(opt_flat_blk)
+                    bp_opt.emit_copy(opt_pl, scrut_local)
+                    bp_opt.terminate_goto(opt_merge_blk)
+                    bp_opt.switch_to_block(opt_merge_blk)
+                    self.builder = bp_opt
+                    pr = Some(opt_pl)
+                else:
+                    val actual_payload_sym = if untyped_enum_payload and not bind_is_wildcard and payload_symbol == "rt_enum_payload": "rt_enum_payload_tagged" else: payload_symbol
+                    var bp = self.builder
+                    val pf = MirOperand(kind: MirOperandKind.Const(
+                        MirConstValue.Str(actual_payload_sym),
+                        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                    ), call_origin: MirCallOrigin.Runtime)
+                    pr = bp.emit_call(pf, [mir_operand_copy(scrut_local)], MirType.i64())
+                    self.builder = bp
                 if val pl = pr:
                     self.builder.enum_semantic_node = self.enum_semantic_child_v1(enum_semantic_capture, semantic_pattern_root, bind_pos_row[0])
-                    # Struct-value chain fix: if this variant's payload was
-                    # constructed from a known struct VALUE (recorded in
-                    # enum_payload_struct_names at the construction site),
-                    # register it here too so `case Ok(p): print(p.y)` resolves
-                    # `p`'s real field index instead of resolve_field_index's
-                    # silent default-to-0 fallback (see that map's own field
-                    # comment for the full landmine this closes).
-                    val payload_owner_key = if enum_arm_owner_keys[ci] != "": enum_arm_owner_keys[ci] elif enum_key != "": enum_key else: enum_name
-                    val payload_key = "{payload_owner_key}::{enum_variants[ci]}"
-                    val payload_struct = self.enum_payload_struct_names.get(payload_key)
-                    val result_payload_type = self.result_variant_payload_type(scrutinee, enum_variants[ci], scrut_local.id)
                     if mir_nominal_profile_take_receipt():
                         var payload_disc: i64 = -1
                         if val payload_hir = result_payload_type:

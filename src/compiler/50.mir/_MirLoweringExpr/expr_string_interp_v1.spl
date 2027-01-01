@@ -453,23 +453,21 @@ impl MirLowering:
             val handle = local
             val is_handle = self.option_value_locals.has(local.id) or (self.local_declared_hir_type_is_optional(local.id) and not self.is_runtime_value_local(local.id))
             var flat_bool = false
+            var flat_float = false
             if not is_handle:
-                # A flat tagged runtime `bool?` word (`d.get(k)` over bool
-                # keeps the raw 11 / 19 / 3 word; a present false printed 19).
-                # Read it in place, allocating nothing: rt_is_none answers 3
-                # (and a None handle), rt_unwrap_or_self leaves the flat word
-                # (or unwraps a handle's 0/1), and enum_payload_value takes
-                # both true forms (1, 11). A `d.get(k)` over f64 / f32 is a
-                # handle (dict_get_f64_option_handle), never a flat word.
+                # A flat tagged runtime `bool?` or `f64?`/`f32?` word (e.g.
+                # `d.get(k)` over bool or generic `mk_pair<A, B>` returning a
+                # flattened scalar-Option tuple slot).
                 if not self.is_runtime_value_local(local.id):
                     return None
                 match option_type.kind:
                     case HirTypeKind.Optional(flat_inner):
                         match flat_inner.kind:
                             case HirTypeKind.Bool: flat_bool = true
+                            case HirTypeKind.Float(_): flat_float = true
                             case _: ()
                     case _: ()
-                if not flat_bool:
+                if not flat_bool and not flat_float:
                     return None
             val scalar_absent = self.scalar_optional_is_none_v1(handle)
             var b_scalar = self.builder
@@ -486,6 +484,10 @@ impl MirLowering:
                 val flat_word = b_flat.emit_call(flat_unwrap_fn, [mir_operand_copy(handle)], MirType.i64()) ?? handle
                 self.builder = b_flat
                 scalar_payload = self.enum_payload_value(flat_word, MirType.bool())
+            elif flat_float:
+                scalar_payload = self.decode_runtime_value(handle, MirType.f64())
+                if is_f32:
+                    scalar_kind = 5
             elif is_f32:
                 # An `f32?` handle stores its payload as f64 bits (the
                 # construction widens before the bitcast); an F32 bitcast of
@@ -532,7 +534,12 @@ impl MirLowering:
         var b_not = self.builder
         val present = b_not.emit_unary(MirUnaryOp.Not, mir_operand_copy(absent), MirType.bool())
         self.builder = b_not
-        val payload = self.option_scalar_payload_of(local)
+        val is_flat_int = self.is_runtime_value_local(local.id) and not self.option_value_locals.contains(local.id) and self.presence_word_bit(local.id) < 0
+        val payload = if is_flat_int:
+            val target_int_ty = if inner_kind == 2: MirType(kind: MirTypeKind.U64) else: MirType.i64()
+            self.decode_runtime_value(local, target_int_ty)
+        else:
+            self.option_scalar_payload_of(local)
         Some(mir_operand_copy(self.render_option_by_presence(present, payload, inner_kind, bare, "")))
 
     me nominal_interp_label(hir_type: HirType) -> text:

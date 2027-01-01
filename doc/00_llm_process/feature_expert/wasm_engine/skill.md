@@ -14,7 +14,9 @@ to the `WebAssembly.*` JS API. Use when work touches
   — `wasm_decode` (binary -> flat `[i64]` code with resolved branches),
   `wasm_exec` (frame-stack run loop, status protocol OK/TRAP/HOST_CALL),
   `wasm_numeric*` (i64-slot value semantics, f32 RNE rounding),
-  `wasm_engine_store` (per-interpreter cache, JS<->slot conversion).
+  `wasm_engine_store` (per-interpreter cache, JS<->slot conversion),
+  `wasm_jir_lower` + `wasm_jir_tier` (hot functions to native through JIR;
+  design: `doc/05_design/compiler/jit/shared_hotspot_execution_service.md` §8.7).
 - JS bridge hook: `_native_webassembly_engine_call` in `interpreter_native.spl`;
   the legacy hex walker (`_native_webassembly_legacy_i32_result_with_args_at`)
   only runs for modules the engine declines.
@@ -61,3 +63,11 @@ to the `WebAssembly.*` JS API. Use when work touches
 - JS-API coverage: `wasm_js_api_spec.spl` (green, V8-oracled) and
   `wasm_js_api_pending_spec.spl` (`@tag:in-development`: trap-as-RuntimeError,
   BigInt, SIMD, tail calls, customSections, error classes, validate).
+- Native tier: `inst.*` stays the state of record. Anything that writes guest
+  memory outside `_wasm_run` must call `mark_dirty` (or `mark_tier_dirty`), or
+  native code reads a stale copy. `WasmJirTier.refusal(func)` says why a
+  function is still interpreted; `native_entries(func)` counts real entries.
+- Under `simple run` (JIT host) the interpreter's own `f64.add`, `sub`, `mul`
+  and `div` return wrong values (both seeds, 2026-12-31): 0.5 + 1.5 gives bits
+  4886401197650477056. Native code is right, so a function's f64 results change
+  when it goes native. Compare f64 results in interpret mode or `simple test`.
