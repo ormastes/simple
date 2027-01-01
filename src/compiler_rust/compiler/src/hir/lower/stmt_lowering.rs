@@ -2437,7 +2437,12 @@ impl Lowerer {
                 _ => {}
             }
             let is_last = index + 1 == block.statements.len();
-            ctx.in_tail_block = block_is_tail && is_last && matches!(node, Node::If(_) | Node::Match(_));
+            ctx.in_tail_block = block_is_tail
+                && is_last
+                && matches!(
+                    node,
+                    Node::If(_) | Node::Match(_) | Node::Expression(Expr::If { .. } | Expr::Match { .. })
+                );
             let tail_has_target_type = block_is_tail
                 && is_last
                 && matches!(node, Node::Expression(_))
@@ -5016,6 +5021,29 @@ impl Lowerer {
                     let is_value_tail = self.value_tail_match == Some(node as *const Node as usize);
                     let form = if is_value_tail { "expression" } else { "statement" };
                     self.lower_match_with(subject, arms, form, ctx)?
+                } else if let Expr::If {
+                    let_pattern,
+                    condition,
+                    then_branch,
+                    else_branch,
+                } = expr
+                {
+                    let enclosing_wants_value = match ctx.lambda_return_expected {
+                        Some(expected_opt) => {
+                            expected_opt.is_some_and(|ty| ty != TypeId::VOID && ty != TypeId::NIL)
+                        }
+                        None => ctx.has_declared_value_return,
+                    };
+                    let is_value_tail = self.value_tail_match == Some(node as *const Node as usize)
+                        || (ctx.in_tail_block && enclosing_wants_value);
+                    self.lower_if_with(
+                        let_pattern.as_ref(),
+                        condition,
+                        then_branch,
+                        else_branch.as_deref(),
+                        is_value_tail,
+                        ctx,
+                    )?
                 } else {
                     self.lower_expr(expr, ctx)?
                 };
