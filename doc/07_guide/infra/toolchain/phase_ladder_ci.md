@@ -384,3 +384,10 @@ To keep early CPU bootstrap fast, deterministic, and free of solver or whole-pro
 | **Optional `T3` deep analyzer plugins** | Packaged statically or loaded dynamically only through the audited plugin boundary (`I12`); a missing optional plugin reduces `T3` diagnostic coverage (`PERF-ANALYSIS-001`) without affecting normal compilation (`§14.3`). |
 
 File-based incremental caching remains the compiler scheduling boundary across all rungs: per-function `FunctionCostSummaryV1` caches operate inside semantic lint/query sessions without introducing a mandatory whole-project HIR/MIR phase barrier (§13.3).
+
+## Windows MSVC, Cross-MinGW & Small-Host Memory Clamps (2027-01-01)
+
+- **Windows MSVC `windows-2025` alignment (PR #22850, #22856):** `windows-msvc-build` and `tools-windows-msvc` compiler-closure builds on 16 GiB `windows-2025` runners clamp to `batch=4`. `scripts/ci/windows-msvc-worker.shs` provides shared `preflight` (x64 PE `0x8664` + clean `env -i` smoke) and Job Object `run-task` deadline enforcement across `windows-build.yml`, `rr-remote-build.yml`, and `platform-wide-rc.yml`.
+- **Cross-MinGW & allocator clamps (PR #22782, #22863):** `cross-compile-platform-rc.shs` and `cross-compile-platform-tools.shs` set `SIMPLE_LINKER_FLAVOR=gnu` for `windows-mingw` and forward `MALLOC_ARENA_MAX=2` / `MALLOC_TRIM_THRESHOLD_=0` + `batch=4` small-host auto-defaults. `native-platform-rc.shs` lowers small-host default `batch` from `8` to `4`.
+- **Withdrawn RC binaries:** `rc-1.0.0-rc.90` and `rc-1.0.0-rc.91` are `[WITHDRAWN]` (slow programs / high memory from value-struct copying); do not use them for new work. Use `rc-1.0.0-rc.86` (or `rc-1.0.0-rc.92` once `53025076329` publishes).
+- **Rust seed Stage-2 timeout fix (PR #22871, `b1710fa4853a`):** Fixed exponential unmemoized/backtracking callee walks from `939746de853` in `stored_array_copy.rs` and `lowering_core.rs` that caused 300s Stage-2 timeouts on `exported_type_visibility_v1.spl`, `param_effects/infer.spl`, and `interpreter_calls.spl`.

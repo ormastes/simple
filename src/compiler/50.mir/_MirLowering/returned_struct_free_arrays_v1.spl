@@ -17,6 +17,7 @@ use compiler.mir._MirLowering.transient_owner_sffi.{promote_and_release_transien
 use compiler.mir._MirLowering.returned_struct_free_structs_v1.*
 use compiler.mir._MirLowering.returned_struct_free_objects_v1.*
 use compiler.mir._MirLowering.returned_struct_owner_token_v1.*
+use compiler.mir._MirLowering.struct_refill_v2.*
 
 fn rsf_fresh_fold_body_ok_v1(body: HirExpr, acc_sym: i64, depth: i64) -> bool:
     """True when a 2-param `fold` lambda body has no statements/early exits and
@@ -144,6 +145,48 @@ fn rsf_elem_is_prim_v1(fn_: HirFunction, el: HirExpr, depth: i64) -> bool:
             match unary_op:
                 case HirUnaryOp.Ref | HirUnaryOp.RefMut | HirUnaryOp.Deref: false
                 case _: rsf_elem_is_prim_v1(fn_, operand, depth + 1)
+        case _: false
+
+fn rsf_ix_elem_is_prim_v1(ix: RsfBodyIndexV1, fn_: HirFunction, el: HirExpr, depth: i64) -> bool:
+    """`rsf_elem_is_prim_v1` that also knows the locals of the body `ix` indexes: a local whose one `Let`
+    declares a primitive type or starts from such a value (a local keeps the type of its first value), and
+    the variable of a `for` over a range."""
+    if depth > 16:
+        return false
+    if rsf_elem_is_prim_v1(fn_, el, depth):
+        return true
+    match el.kind:
+        case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+            if ix.let_pos.has(symbol.id):
+                val p = ix.let_pos[symbol.id]
+                if p < 0:
+                    return false
+                match ix.nodes[p]:
+                    case HirNode.Stmt(let_stmt):
+                        if rsf_let_type_present_v1(let_stmt.kind):
+                            val let_type: HirType = rsf_let_type_v1(let_stmt.kind, rsf_dummy_type_v1())
+                            match let_type.kind:
+                                case HirTypeKind.Infer(_, _): ()
+                                case _: return rsf_type_is_primitive_scalar_v1(let_type)
+                        return rsf_ix_elem_is_prim_v1(ix, fn_, rsf_let_init_v1(let_stmt.kind, rsf_dummy_expr_v1()), depth + 1)
+                    case _: return false
+            var i = 0
+            while i < ix.kind.len():
+                if ix.kind[i] == RSF_IX_FOR_V1 and ix.sym[i] == symbol.id:
+                    match ix.nodes[i]:
+                        case HirNode.Expr(for_expr):
+                            match for_expr.kind:
+                                case HirExprKind.For(_, iterable, _, _): return rsf_is_range_expr_v1(iterable)
+                                case _: return false
+                        case _: return false
+                i = i + 1
+            false
+        case HirExprKind.Binary(bop, left, right):
+            val bin_op: HirBinOp = bop
+            val number_op = match bin_op:
+                case HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod: true
+                case _: false
+            number_op and rsf_ix_elem_is_prim_v1(ix, fn_, left, depth + 1) and rsf_ix_elem_is_prim_v1(ix, fn_, right, depth + 1)
         case _: false
 
 fn rsf_is_range_expr_v1(expr: HirExpr) -> bool:
@@ -431,6 +474,122 @@ impl MirLowering:
         if count != rsf_dropped_push_count_v1(body, sid) + self_assign_pushes:
             return (-1, false)
         (count, owned)
+
+    me rsf_ix_push_scan_v3(fn_: HirFunction, ix: RsfBodyIndexV1, body: HirBlock, sid: i64, layout: text, static_links: bool) -> (i64, bool):
+        """Step Three push scan: under M6 value ownership (`m6_value_ownership_enabled_v1`),
+        `ensure_owned_pushed_struct_v3` copies every pushed value-struct expression of `layout`
+        unless it is on the positive provably-fresh allowlist, so every pushed value struct
+        of `layout` gets an independent block owned by array `sid`."""
+        val (count, base_owned) = self.rsf_ix_push_scan_v1(ix, body, sid, layout, static_links)
+        if count <= 0 or base_owned or layout == "" or rsf_buffer_only_layout_v1(layout):
+            return (count, base_owned)
+        if not self.m6_value_ownership_enabled_v1() or self.m6_in_pointer_identity_context_v1():
+            return (count, false)
+        val eff_layout = self.declared_struct_layout_key(layout)
+        val n = ix.kind.len()
+        var i = 0
+        while i < n:
+            if ix.kind[i] == RSF_IX_MCALL_V1 and ix.aux[i] == RSF_IX_M_PUSH_V1 and ix.sym[i] == sid:
+                match ix.nodes[i]:
+                    case HirNode.Expr(push_expr):
+                        match push_expr.kind:
+                            case HirExprKind.MethodCall(_, _, args, _):
+                                val arg: HirExpr = args[0].value
+                                val link = if static_links: self.rsf_expr_call_link_static_v1(arg, false) else: self.rsf_expr_fresh_call_link_v1(arg)
+                                var arg_owned = self.rsf_fresh_ctor_layout_key_v1(arg) == layout or (link != "" and (self.fresh_struct_returns.get(link) ?? "") == layout)
+                                if not arg_owned:
+                                    val arg_layout = self.rsf_expr_value_struct_layout_v3(fn_, arg)
+                                    if arg_layout != "" and (arg_layout == layout or self.declared_struct_layout_key(arg_layout) == eff_layout):
+                                        arg_owned = true
+                                if not arg_owned:
+                                    return (count, false)
+                            case _: return (count, false)
+                    case _: return (count, false)
+            i = i + 1
+        (count, true)
+
+    me rsf_infer_pushed_struct_layout_v3(fn_: HirFunction, ix: RsfBodyIndexV1, sid: i64) -> text:
+        """Infer value-struct `elem_layout` for an unannotated `var xs = []` when every
+        `xs.push(e)`, `xs = [...]`, and `xs[i] = e` in `ix` uses the exact same value-struct type."""
+        if not self.m6_value_ownership_enabled_v1() or self.m6_in_pointer_identity_context_v1():
+            return ""
+        var layout = ""
+        val n = ix.kind.len()
+        var i = 0
+        while i < n:
+            if ix.kind[i] == RSF_IX_MCALL_V1 and ix.aux[i] == RSF_IX_M_PUSH_V1 and ix.sym[i] == sid:
+                match ix.nodes[i]:
+                    case HirNode.Expr(pexpr):
+                        match pexpr.kind:
+                            case HirExprKind.MethodCall(_, _, args, _):
+                                if args.len() != 1:
+                                    return ""
+                                val al = self.rsf_expr_value_struct_layout_v3(fn_, args[0].value)
+                                if al == "":
+                                    return ""
+                                if layout == "":
+                                    layout = al
+                                elif layout != al and self.declared_struct_layout_key(layout) != self.declared_struct_layout_key(al):
+                                    return ""
+                            case _: return ""
+                    case _: return ""
+            elif ix.kind[i] == RSF_IX_ASSIGN_V1:
+                match ix.nodes[i]:
+                    case HirNode.Stmt(ast):
+                        match ast.kind:
+                            case HirStmtKind.Assign(atgt, aop, arhs):
+                                if rsf_bare_symbol_v1(atgt) == sid:
+                                    if aop.?:
+                                        return ""
+                                    match arhs.kind:
+                                        case HirExprKind.ArrayLit(aelems, _):
+                                            if aelems.len() > 0:
+                                                val ol = self.rsf_array_lit_struct_layout_v3(fn_, arhs, aelems)
+                                                if ol == "":
+                                                    return ""
+                                                if layout == "":
+                                                    layout = ol
+                                                elif layout != ol and self.declared_struct_layout_key(layout) != self.declared_struct_layout_key(ol):
+                                                    return ""
+                                        case _: return ""
+                                else:
+                                    match atgt.kind:
+                                        case HirExprKind.Index(ibase, _):
+                                            if rsf_bare_symbol_v1(ibase) == sid:
+                                                if aop.?:
+                                                    return ""
+                                                val il = self.rsf_expr_value_struct_layout_v3(fn_, arhs)
+                                                if il == "":
+                                                    return ""
+                                                if layout == "":
+                                                    layout = il
+                                                elif layout != il and self.declared_struct_layout_key(layout) != self.declared_struct_layout_key(il):
+                                                    return ""
+                                        case _: ()
+                            case _: ()
+                    case _: ()
+            i = i + 1
+        layout
+
+    me rsf_array_lit_struct_layout_v3(fn_: HirFunction, init_expr: HirExpr, elems: [HirExpr]) -> text:
+        """Resolve value-struct element layout for `[e, ...]` when flat HIR left local
+        place elements untyped (e.g. `val xs = [e]` where `var e = S(..)`)."""
+        if elems.len() == 0:
+            return ""
+        var layout = ""
+        if init_expr.has_type_:
+            layout = self.rsf_array_value_elem_layout_v1(init_expr.type_)
+        for el in elems:
+            var el_layout = self.rsf_expr_value_struct_layout_v3(fn_, el)
+            if el_layout == "":
+                el_layout = self.rsf_array_param_layout_of_v1(fn_, el)
+            if el_layout == "":
+                return ""
+            if layout == "":
+                layout = el_layout
+            elif layout != el_layout and self.declared_struct_layout_key(layout) != self.declared_struct_layout_key(el_layout):
+                return ""
+        layout
 
     fn rsf_ix_push_scan_v1(ix: RsfBodyIndexV1, body: HirBlock, sid: i64, layout: text, static_links: bool) -> (i64, bool):
         """`rsf_push_scan_v1(body, ..)` over the index of `body`. With no push of `sid` there is no dropped push
@@ -1860,25 +2019,35 @@ impl MirLowering:
                     # of the element type (the array owns it), 4 = the buffer only (a pushed place aliases, a
                     # class or primitive element has no block of its own here).
                     var push_type: HirType = rsf_dummy_type_v1()
-                    if rsf_let_type_present_v1(stmt.kind):
+                    val has_let_ty = rsf_let_type_present_v1(stmt.kind)
+                    if has_let_ty:
                         push_type = rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1())
                     elif init_expr.has_type_:
                         push_type = init_expr.type_
+                    val has_concrete_let_ty = has_let_ty and (match push_type.kind:
+                        case HirTypeKind.Infer(_, _) | HirTypeKind.Error: false
+                        case _: true)
                     val text_elements = self.rsf_array_text_elem_v1(push_type)
-                    val type_mode = if text_elements: 3 else: self.rsf_array_type_mode_v1(push_type)
+                    var type_mode = if text_elements: 3 else: self.rsf_array_type_mode_v1(push_type)
+                    var ix_ref = ix
+                    ix_ref.ensure_v1(fn_.body)
+                    if type_mode < 0 and not has_concrete_let_ty:
+                        val inferred_push_l = self.rsf_infer_pushed_struct_layout_v3(fn_, ix, sid)
+                        if inferred_push_l != "":
+                            type_mode = 1
+                            elem_layout = inferred_push_l
                     if type_mode < 0:
                         return
-                    if type_mode == 1:
+                    if type_mode == 1 and elem_layout == "":
                         elem_layout = self.rsf_array_value_elem_layout_v1(push_type)
                     elif type_mode == 3:
                         elem_layout = if text_elements: RSF_TEXT_LAYOUT_V1 else: RSF_PRIM_LAYOUT_V1
-                    var ix_ref = ix
-                    ix_ref.ensure_v1(fn_.body)
-                    val (pushes, all_owned) = self.rsf_ix_push_scan_v1(ix, fn_.body, sid, elem_layout, false)
+                    val (pushes, all_owned) = self.rsf_ix_push_scan_v3(fn_, ix, fn_.body, sid, elem_layout, false)
                     if pushes < 0:
                         return
                     push_count = pushes
-                    mode = if type_mode == 1 and all_owned and pushes > 0: 5 else: 4
+                    val has_owned_elems = pushes > 0 or (type_mode == 1 and self.m6_value_ownership_enabled_v1() and self.rsf_ix_struct_array_extra_events_v3(fn_, ix, sid, elem_layout).1 > 0)
+                    mode = if type_mode == 1 and all_owned and has_owned_elems: 5 else: 4
                 else:
                     if rsf_let_type_present_v1(stmt.kind):
                         val declared_trait_t: HirType = rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1())
@@ -1888,9 +2057,22 @@ impl MirLowering:
                     if mode < 0:
                         mode = self.rsf_array_lit_mode_v1(fn_, init_expr, elems)
                     if mode < 0:
-                        return
-                    if mode == 1:
+                        val inferred_sl = self.rsf_array_lit_struct_layout_v3(fn_, init_expr, elems)
+                        if inferred_sl != "":
+                            mode = 1
+                            elem_layout = inferred_sl
+                    if mode < 0:
+                        # An element is a local (`[i, i + 1]`), which flat HIR leaves without a type.
+                        var ix_ref = ix
+                        ix_ref.ensure_v1(fn_.body)
+                        for el in elems:
+                            if not rsf_ix_elem_is_prim_v1(ix, fn_, el, 0):
+                                return
+                        mode = 3
+                    if mode == 1 and elem_layout == "":
                         elem_layout = self.rsf_array_lit_elem_layout_v1(fn_, init_expr, elems)
+                        if elem_layout == "":
+                            elem_layout = self.rsf_array_lit_struct_layout_v3(fn_, init_expr, elems)
                         if elem_layout == "":
                             return
                     if mode == 3:
@@ -1993,14 +2175,21 @@ impl MirLowering:
         # `for e in x` reads the buffer across its body.
         var overwrites: i64 = 0
         var safe_overwrite_args: i64 = 0
+        var sarr_clears: i64 = 0
+        var sarr_idx_stores: i64 = 0
         var ix_ref = ix
         ix_ref.ensure_v1(fn_.body)
         if elem_layout == RSF_PRIM_LAYOUT_V1 and (rsf_expr_is_array_lit_v1(init_expr) or mode == 6 or mode == 2) and not rsf_ix_iterated_v1(ix, sid):
             overwrites = events.1
             if overwrites > 0:
                 safe_overwrite_args = events.2
+        elif (mode == 1 or mode == 5) and elem_layout != "" and not rsf_buffer_only_layout_v1(elem_layout) and elem_layout != RSF_TRAIT_LAYOUT_V1 and not rsf_ix_iterated_v1(ix, sid):
+            val extra_sarr = self.rsf_ix_struct_array_extra_events_v3(fn_, ix, sid, elem_layout)
+            sarr_clears = extra_sarr.0
+            overwrites = extra_sarr.1
+            sarr_idx_stores = extra_sarr.2
         val bare = rsf_ix_escape_scan_v1(ix, sid, sid, false, overwrites > 0)
-        if bare < 0 or bare != push_count + overwrites + safe_overwrite_args + self.rsf_ix_array_read_exempt_count_v1(ix, sid, elem_layout):
+        if bare < 0 or bare != push_count + overwrites + safe_overwrite_args + sarr_clears + sarr_idx_stores + self.rsf_ix_array_read_exempt_count_v1(ix, sid, elem_layout):
             return
         val total = rsf_ix_count_mentions_v1(ix, 0, ix.kind.len(), sid)
         val later = rsf_ix_tail_mentions_v1(ix, blk, stmt_index, sid)
@@ -2017,6 +2206,10 @@ impl MirLowering:
             self.scope_quiet_links["#{sid}"] = true
         if elem_layout != "" and not rsf_buffer_only_layout_v1(elem_layout) and elem_layout != RSF_TRAIT_LAYOUT_V1:
             _rsf_array_release_elem_layout_v1[sid] = elem_layout
+            if (sarr_clears > 0 or sarr_idx_stores > 0) and not self.struct_refill_plan.contains(sid):
+                val cl_deep = not self.rsf_elem_struct_only_scalar_or_text_v1(elem_layout) and self.rsf_struct_deep_refill_ok_v2(elem_layout, 0, [])
+                val cl_entry = if cl_deep: "#arr_clear:" + elem_layout + "#deep" else: "#arr_clear:" + elem_layout
+                self.struct_refill_plan[sid] = [cl_entry]
         if is_push_copy_candidate:
             self.push_copy_let_syms[sid] = true
 
@@ -2134,6 +2327,8 @@ impl MirLowering:
             self.builder = b
             if elem_layout != "" and (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3":
                 self.emit_guarded_literal_struct_free_rc3_v1(elem_word, elem_layout, inner)
+            elif elem_layout != "" and self.m6_value_ownership_enabled_v1() and self.rsf_struct_deep_refill_ok_v2(elem_layout, 0, []):
+                self.emit_free_deep_struct_v2(elem_word, elem_layout, 0)
             else:
                 self.emit_guarded_struct_free_with_inner_v1(elem_word, inner)
             var b_next = self.builder
@@ -2292,9 +2487,22 @@ impl MirLowering:
             return
         if not self.free_returned_structs or not self.array_overwrite_syms.has(symbol_id) or not self.array_release_owned.has(symbol_id):
             return
-        if self.array_release_owned[symbol_id] or self.object_release_revoked_syms.has(symbol_id):
+        if self.object_release_revoked_syms.has(symbol_id):
             return
         if not self.returned_struct_bound_locals.has(symbol_id) or self.returned_struct_bound_locals[symbol_id] != local.id:
+            return
+        if self.array_release_owned[symbol_id]:
+            val ov_empty_lit = match value_kind:
+                case HirExprKind.ArrayLit(ov_elems, _): ov_elems.len() == 0
+                case _: false
+            val ov_owned_lit = self.array_lit_owned.has(value_local.id) and (self.array_lit_owned[value_local.id] or ov_empty_lit)
+            if not ov_owned_lit:
+                self.revoke_object_release_v1(symbol_id, "owned struct array overwrite is not a proven owned array literal")
+                return
+            self.object_release_emitted_syms[symbol_id] = true
+            if local.id != value_local.id:
+                self.emit_object_release_for_sym_v1(symbol_id)
+                self.rsf_record_object_unscoped_v1(symbol_id, value_local)
             return
         val call_link = self.rsf_prim_array_call_link_v1(value_kind)
         val fresh_call = call_link != "" and self.last_plain_struct_call_local == value_local.id and self.last_plain_struct_call_name == call_link
@@ -2807,11 +3015,27 @@ impl MirLowering:
             self.builder = b_done
 
     me maybe_free_discarded_array_call_v1(expr: HirExpr, result_local: LocalId) -> bool:
-        """A discarded call statement / loop-body value of a fresh-array function: nothing holds the array
-        or its elements. True when released."""
-        if not self.free_returned_structs or self.fresh_array_returns.len() == 0 or result_local.id < 0:
+        """A discarded call statement / loop-body value of a fresh-array function (or owned `[Struct]`
+        array literal under AOT M6): nothing holds the array or its elements. True when released."""
+        if not self.free_returned_structs or result_local.id < 0:
             return false
         if self.builder.current_block_has_explicit_terminator():
+            return false
+        match expr.kind:
+            case HirExprKind.ArrayLit(d_elems, _):
+                if self.m6_value_ownership_enabled_v1() and not self.m6_in_pointer_identity_context_v1() and (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") != "3":
+                    if d_elems.len() == 0 and self.array_lit_owned.has(result_local.id):
+                        self.emit_fresh_array_release_v1(result_local, false)
+                        return true
+                    if d_elems.len() > 0 and self.array_lit_owned.has(result_local.id) and self.array_lit_owned[result_local.id]:
+                        val el_s = self.array_element_struct_syms.get(result_local.id) ?? ""
+                        if el_s != "" and not self.class_type_names.contains(el_s) and not self.mir_layout_or_runtime_key_is_enum(el_s):
+                            val inner_t = self.rsf_array_literal_inner_v1(expr)
+                            self.emit_fresh_array_release_v1(result_local, true, inner_t, el_s)
+                            return true
+                return false
+            case _: ()
+        if self.fresh_array_returns.len() == 0:
             return false
         val link = self.rsf_expr_array_call_link_v1(expr)
         if link == "":
@@ -2826,9 +3050,14 @@ impl MirLowering:
         true
 
     me maybe_free_len_receiver_v1(receiver: HirExpr, receiver_local: LocalId):
-        """`fresh(n).len()`: the array has no name, so nothing holds it once its length is read.
+        """`fresh(n).len()` / `[e].len()`: the array has no name, so nothing holds it once its length is read.
         Level 3 of the native text RC frees it itself."""
-        if self.rsf_prim_array_call_link_v1(receiver.kind) == "" or (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3":
+        if (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3":
+            return
+        val is_arr_lit = match receiver.kind:
+            case HirExprKind.ArrayLit(_, _): true
+            case _: false
+        if not is_arr_lit and self.rsf_prim_array_call_link_v1(receiver.kind) == "":
             return
         _ = self.maybe_free_discarded_array_call_v1(receiver, receiver_local)
 
