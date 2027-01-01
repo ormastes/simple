@@ -1,0 +1,270 @@
+# Heat conduction in a solid block.
+#
+# The block is a grid of box cells, each with its own material, heat source and
+# temperature (finite volumes: what leaves a cell enters its neighbour). One cell along
+# an axis makes the problem flat or one-dimensional. Each of the six sides is
+# insulated until it is given a temperature, a film coefficient or a heat flux.
+#
+# A step is implicit, so any length is stable. SI units; temperatures may be in kelvin
+# or degrees Celsius. There is no radiation, contact resistance or moving fluid, and
+# materials do not depend on temperature.
+
+use std.common.math.{math_sqrt}
+use std.nogc_async_mut.engine.physics.data.float_array.{float_array}
+
+val HEAT_X_LOW: i64 = 0
+val HEAT_X_HIGH: i64 = 1
+val HEAT_Y_LOW: i64 = 2
+val HEAT_Y_HIGH: i64 = 3
+val HEAT_Z_LOW: i64 = 4
+val HEAT_Z_HIGH: i64 = 5
+
+# Film coefficient of a side that is held at a temperature.
+val HELD_FILM: f64 = 1.0e300
+
+class HeatGrid3D:
+    nx: i64
+    ny: i64
+    nz: i64
+    # Size of a cell in metres
+    hx: f64
+    hy: f64
+    hz: f64
+    # Per cell, at index(i, j, k); free to change between steps
+    temperature: [f64]
+    conductivity: [f64]  # W/(m K)
+    capacity: [f64]  # density times specific heat, J/(m3 K)
+    source: [f64]  # W/m3
+    # Per side: W/(m2 K), temperature beyond the film, W/m2 into the block
+    film: [f64]
+    ambient: [f64]
+    flux: [f64]
+    # Part of the new temperature in the flow of a step. 0.5 is accurate to second order;
+    # 1.0 does not ring when a long step follows a sudden change.
+    implicit_part: f64
+    # Largest remaining imbalance of a solve, relative to the heat flows at its start
+    tolerance: f64
+    # Iterations of the last solve
+    iterations: i64
+    # Conductance to the next cell along each axis and to all sides, W/K
+    link_x: [f64]
+    link_y: [f64]
+    link_z: [f64]
+    wall: [f64]
+    diagonal: [f64]
+    change: [f64]
+    rest: [f64]
+    direction: [f64]
+    image: [f64]
+
+fn heat_numbers(count: i64, value: f64) -> [f64]:
+    var numbers = float_array()
+    for _i in 0..count: numbers.push(value)
+    numbers
+
+fn heat_finite(x: f64) -> bool:
+    x - x == 0.0
+
+fn heat_positive(x: f64) -> bool:
+    x > 0.0 and heat_finite(x)
+
+# A block of one material at one temperature. nil when a count is below one or a size,
+# conductivity or capacity is not positive and finite.
+fn heat_grid3d(nx: i64, ny: i64, nz: i64, hx: f64, hy: f64, hz: f64, conductivity: f64, capacity: f64, temperature: f64) -> HeatGrid3D?:
+    if nx < 1 or ny < 1 or nz < 1 or not heat_positive(hx) or not heat_positive(hy) or not heat_positive(hz):
+        return nil
+    if not heat_positive(conductivity) or not heat_positive(capacity) or not heat_finite(temperature):
+        return nil
+    val n = nx * ny * nz
+    Some(HeatGrid3D(
+        nx: nx, ny: ny, nz: nz, hx: hx, hy: hy, hz: hz,
+        temperature: heat_numbers(n, temperature), conductivity: heat_numbers(n, conductivity),
+        capacity: heat_numbers(n, capacity), source: heat_numbers(n, 0.0),
+        film: heat_numbers(6, 0.0), ambient: heat_numbers(6, 0.0), flux: heat_numbers(6, 0.0),
+        implicit_part: 0.5, tolerance: 1.0e-10, iterations: 0,
+        link_x: heat_numbers(n, 0.0), link_y: heat_numbers(n, 0.0), link_z: heat_numbers(n, 0.0),
+        wall: heat_numbers(n, 0.0), diagonal: heat_numbers(n, 0.0), change: heat_numbers(n, 0.0),
+        rest: heat_numbers(n, 0.0), direction: heat_numbers(n, 0.0), image: heat_numbers(n, 0.0)
+    ))
+
+impl HeatGrid3D:
+    fn index(i: i64, j: i64, k: i64) -> i64:
+        i + self.nx * (j + self.ny * k)
+
+    me hold_side(side: i64, temperature: f64):
+        self.cool_side(side, HELD_FILM, temperature)
+
+    # Film coefficient in W/(m2 K) towards surroundings at `ambient`.
+    me cool_side(side: i64, film: f64, ambient: f64):
+        self.film[side] = film
+        self.ambient[side] = ambient
+
+    # Heat in W/m2 into the block, besides that through the film.
+    me heat_side(side: i64, flux: f64):
+        self.flux[side] = flux
+
+    # Heat in joules, counted from temperature 0.
+    fn stored_heat() -> f64:
+        var sum = 0.0
+        for c in 0..self.temperature.len():
+            sum = sum + self.capacity[c] * self.temperature[c]
+        sum * self.hx * self.hy * self.hz
+
+    # Watts that now enter the block through a side; negative when it loses heat.
+    fn side_heat(side: i64) -> f64:
+        var sum = 0.0
+        for c in 0..self.temperature.len():
+            if self.touches(side, c):
+                sum = sum + self.flux[side] * self.side_area(side) + self.side_link(side, c) * (self.ambient[side] - self.temperature[c])
+        sum
+
+    fn touches(side: i64, c: i64) -> bool:
+        if side == HEAT_X_LOW: return c % self.nx == 0
+        if side == HEAT_X_HIGH: return c % self.nx == self.nx - 1
+        val row = c / self.nx
+        if side == HEAT_Y_LOW: return row % self.ny == 0
+        if side == HEAT_Y_HIGH: return row % self.ny == self.ny - 1
+        if side == HEAT_Z_LOW: return row / self.ny == 0
+        row / self.ny == self.nz - 1
+
+    fn side_area(side: i64) -> f64:
+        if side < 2: return self.hy * self.hz
+        if side < 4: return self.hx * self.hz
+        self.hx * self.hy
+
+    # Half a cell in series with the film.
+    fn side_link(side: i64, c: i64) -> f64:
+        if self.film[side] <= 0.0: return 0.0
+        val depth = if side < 2: self.hx else: (if side < 4: self.hy else: self.hz)
+        self.side_area(side) / (0.5 * depth / self.conductivity[c] + 1.0 / self.film[side])
+
+    # Conductance between the centres of two cells that lie `h` apart.
+    fn cell_link(a: i64, b: i64, h: f64, area: f64) -> f64:
+        area / (0.5 * h / self.conductivity[a] + 0.5 * h / self.conductivity[b])
+
+    fn is_valid() -> bool:
+        if not (self.implicit_part >= 0.5 and self.implicit_part <= 1.0) or not heat_positive(self.tolerance): return false
+        for s in 0..6:
+            if not (self.film[s] >= 0.0) or not heat_finite(self.film[s]) or not heat_finite(self.ambient[s]) or not heat_finite(self.flux[s]):
+                return false
+        for c in 0..self.temperature.len():
+            if not heat_positive(self.conductivity[c]) or not heat_positive(self.capacity[c]): return false
+            if not heat_finite(self.source[c]) or not heat_finite(self.temperature[c]): return false
+        true
+
+    # Works out the conductances, and in `rest` the watts that now heat each cell.
+    me prepare():
+        val volume = self.hx * self.hy * self.hz
+        val n = self.temperature.len()
+        for c in 0..n:
+            self.wall[c] = 0.0
+            self.rest[c] = self.source[c] * volume
+        for s in 0..6:
+            if self.film[s] > 0.0 or self.flux[s] != 0.0:
+                for c in 0..n:
+                    if self.touches(s, c):
+                        val link = self.side_link(s, c)
+                        self.wall[c] = self.wall[c] + link
+                        self.rest[c] = self.rest[c] + self.flux[s] * self.side_area(s) + link * (self.ambient[s] - self.temperature[c])
+        var c = 0
+        for k in 0..self.nz:
+            for j in 0..self.ny:
+                for i in 0..self.nx:
+                    if i + 1 < self.nx:
+                        self.link_x[c] = self.cell_link(c, c + 1, self.hx, self.hy * self.hz)
+                        self.exchange(c, c + 1, self.link_x[c])
+                    if j + 1 < self.ny:
+                        self.link_y[c] = self.cell_link(c, c + self.nx, self.hy, self.hx * self.hz)
+                        self.exchange(c, c + self.nx, self.link_y[c])
+                    if k + 1 < self.nz:
+                        self.link_z[c] = self.cell_link(c, c + self.nx * self.ny, self.hz, self.hx * self.hy)
+                        self.exchange(c, c + self.nx * self.ny, self.link_z[c])
+                    c = c + 1
+
+    me exchange(a: i64, b: i64, link: f64):
+        val flow = link * (self.temperature[b] - self.temperature[a])
+        self.rest[a] = self.rest[a] + flow
+        self.rest[b] = self.rest[b] - flow
+
+    # Advances by `dt` seconds. False, with the temperatures unchanged, when dt or a
+    # material, side or temperature is not usable or the solve does not converge.
+    me step(dt: f64) -> bool:
+        if not heat_positive(dt) or not self.is_valid(): return false
+        self.prepare()
+        self.solve(self.hx * self.hy * self.hz / dt, self.implicit_part)
+
+    # Goes to the temperatures that no longer change. Also false when no side has a
+    # temperature or film, because then there is no single answer.
+    me settle() -> bool:
+        if not self.is_valid(): return false
+        self.prepare()
+        var anchored = false
+        for w in self.wall:
+            if w > 0.0: anchored = true
+        if not anchored: return false
+        self.solve(0.0, 1.0)
+
+    # Conjugate gradients, scaled by the diagonal, for the change of temperature x in
+    # inertia * capacity * x + part * (heat that x conducts away) = rest.
+    me solve(inertia: f64, part: f64) -> bool:
+        val n = self.temperature.len()
+        val row = self.nx
+        val layer = self.nx * self.ny
+        for c in 0..n: self.diagonal[c] = inertia * self.capacity[c] + part * self.wall[c]
+        for c in 0..n:
+            # Links at the far sides are zero.
+            if self.link_x[c] > 0.0:
+                self.diagonal[c] = self.diagonal[c] + part * self.link_x[c]
+                self.diagonal[c + 1] = self.diagonal[c + 1] + part * self.link_x[c]
+            if self.link_y[c] > 0.0:
+                self.diagonal[c] = self.diagonal[c] + part * self.link_y[c]
+                self.diagonal[c + row] = self.diagonal[c + row] + part * self.link_y[c]
+            if self.link_z[c] > 0.0:
+                self.diagonal[c] = self.diagonal[c] + part * self.link_z[c]
+                self.diagonal[c + layer] = self.diagonal[c + layer] + part * self.link_z[c]
+        var size = 0.0
+        var weight = 0.0
+        for c in 0..n:
+            self.change[c] = 0.0
+            self.direction[c] = self.rest[c] / self.diagonal[c]
+            size = size + self.rest[c] * self.rest[c]
+            weight = weight + self.rest[c] * self.direction[c]
+        val goal = math_sqrt(size) * self.tolerance
+        self.iterations = 0
+        while math_sqrt(size) > goal:
+            if self.iterations >= 10 * n + 100: return false
+            self.iterations = self.iterations + 1
+            for c in 0..n: self.image[c] = self.diagonal[c] * self.direction[c]
+            for c in 0..n:
+                val here = self.direction[c]
+                var sum = 0.0
+                if self.link_x[c] > 0.0:
+                    sum = sum + self.link_x[c] * self.direction[c + 1]
+                    self.image[c + 1] = self.image[c + 1] - part * self.link_x[c] * here
+                if self.link_y[c] > 0.0:
+                    sum = sum + self.link_y[c] * self.direction[c + row]
+                    self.image[c + row] = self.image[c + row] - part * self.link_y[c] * here
+                if self.link_z[c] > 0.0:
+                    sum = sum + self.link_z[c] * self.direction[c + layer]
+                    self.image[c + layer] = self.image[c + layer] - part * self.link_z[c] * here
+                self.image[c] = self.image[c] - part * sum
+            var bend = 0.0
+            for c in 0..n: bend = bend + self.direction[c] * self.image[c]
+            val along = weight / bend
+            val before = weight
+            size = 0.0
+            weight = 0.0
+            for c in 0..n:
+                self.change[c] = self.change[c] + along * self.direction[c]
+                val left = self.rest[c] - along * self.image[c]
+                self.rest[c] = left
+                size = size + left * left
+                weight = weight + left * left / self.diagonal[c]
+            val turn = weight / before
+            for c in 0..n: self.direction[c] = self.rest[c] / self.diagonal[c] + turn * self.direction[c]
+        # Overflow ends the loop with a number that is not finite.
+        if not heat_finite(size): return false
+        for c in 0..n: self.temperature[c] = self.temperature[c] + self.change[c]
+        true
+
+export HeatGrid3D, heat_grid3d, HEAT_X_LOW, HEAT_X_HIGH, HEAT_Y_LOW, HEAT_Y_HIGH, HEAT_Z_LOW, HEAT_Z_HIGH
