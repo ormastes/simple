@@ -220,7 +220,7 @@ Template: `.spipe/spipe/doc/00_llm_process/template/feature_skill.md`
   the line between two particles it also slowed liquid that slides past. Forces must not
   depend on the unit of length: a tank a thousand times smaller must behave the same, which
   the spec checks.
-- Measured with 1 cm particles in 0.24 m of water: sloshing period 1.6% short, a tenth of the
+- Measured with 1 cm particles in 0.24 m of water: sloshing period 1.1% short, 8% of the
   height lost per period, waves from a paddle a tenth lower than linear theory. With a
   smoothing length of 1.3 spacings instead of 1.8 all three were much worse.
 - `list_pairs` serves many steps (`LIST_MARGIN`) and never pairs wall with wall.
