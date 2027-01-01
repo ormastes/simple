@@ -672,6 +672,55 @@ pub fn module_tldr_fn_header_unbalanced_v1(header_scan: text) -> bool:
         i = i + 1
     saw_arrow and (angle > 0 or paren > 0 or bracket > 0 or brace > 0)
 
+# The code of a member header that starts at lines[start], without comments and
+# joined over a parameter list that spans lines (up to block_end), and its last
+# line.
+fn _tldr_member_header_at_v1(lines: [text], start: i64, block_end: i64) -> (text, i64):
+    var header = module_tldr_strip_line_comment_v1(lines[start]).trim()
+    var depth = module_tldr_paren_delta_v1(lines[start])
+    var i = start
+    while depth > 0 and i + 1 < block_end:
+        i = i + 1
+        header = header + "\n" + module_tldr_strip_line_comment_v1(lines[i]).trim()
+        depth = depth + module_tldr_paren_delta_v1(lines[i])
+    (header, i)
+
+# Whether a function header states its return type. A `->` inside the parameter
+# list (`cb: fn() -> i64`) is not one.
+fn _tldr_header_states_return_v1(header: text) -> bool:
+    val decl = module_tldr_fn_decl_v1(header)
+    val open = decl.index_of("(")
+    if open < 0:
+        return decl.contains("->")
+    val close = module_tldr_params_end_v1(decl, open)
+    if close >= decl.byte_len():
+        return false
+    val rest = decl.substring(close + 1).trim()
+    not rest.starts_with(":") and rest.contains("->")
+
+fn _tldr_indent_v1(line: text) -> i64:
+    var i = 0
+    while i < line.byte_len() and (line.byte_at(i) == 32 or line.byte_at(i) == 9):
+        i = i + 1
+    i
+
+# First line after the body of the member whose header ends at lines[header_end].
+fn _tldr_member_body_end_v1(lines: [text], header_end: i64, indent: i64) -> i64:
+    var i = header_end + 1
+    var end = i
+    var in_triple = false
+    while i < lines.len():
+        val line = lines[i]
+        val t = line.trim()
+        if not in_triple and t != "" and not t.starts_with("#") and _tldr_indent_v1(line) <= indent:
+            break
+        if in_triple or (t != "" and not t.starts_with("#")):
+            end = i + 1
+        if in_triple or line.contains("\"\"\""):
+            in_triple = module_tldr_scan_triple_state_v1(line, in_triple)
+        i = i + 1
+    end
+
 # The section block owned by the top-level declaration at 0-based line `index`
 # (leading `@attribute` lines are skipped to reach the declaration). "" when
 # that line is not a top-level declaration.
@@ -727,15 +776,17 @@ pub fn module_tldr_block_at_v1(lines: [text], index: i64, kind: text) -> text:
             # Keep the continuation lines of a multi-line parameter list, or
             # the stub reads `me f(` followed by the next member and fails
             # to parse (the summary surface then falls back to a full parse).
-            block.push(line)
-            var depth = module_tldr_paren_delta_v1(line)
-            while depth > 0 and j + 1 <= last:
+            # A member without a return type keeps its body too: that body is
+            # its interface, as for the members of a class.
+            val (header, header_end) = _tldr_member_header_at_v1(lines, j, last + 1)
+            var stop = header_end + 1
+            if header.ends_with(":") and not _tldr_header_states_return_v1(header):
+                stop = _tldr_member_body_end_v1(lines, header_end, _tldr_indent_v1(line))
+            while j < stop:
+                block.push(lines[j])
                 j = j + 1
-                val cont = lines[j]
-                if in_triple or cont.contains("\"\"\""):
-                    in_triple = module_tldr_scan_triple_state_v1(cont, in_triple)
-                block.push(cont)
-                depth = depth + module_tldr_paren_delta_v1(cont)
+            in_triple = false
+            continue
         j = j + 1
     block.join("\n")
 
@@ -934,30 +985,33 @@ fn _tldr_ordered_decl_rows_v1(rows: [text]) -> [text]:
         rem = rem + 1
     ordered
 
-# Indented member headers of an impl / trait row get a `pass` body so the stub parses.
-fn _tldr_impl_with_bodies(block: text) -> text:
+# Indented member headers of an impl row get a `pass` body so the stub parses.
+# A member without a return type keeps the body its row carries: its return
+# type is read from it. None when such a row has no body.
+fn _tldr_impl_with_bodies(block: text) -> text?:
+    val lines = block.split("\n")
     var out: [text] = []
-    # Paren depth of a member header still open across lines (multi-line
-    # parameter list); its `pass` goes after the line that closes it.
-    var open_depth = 0
-    for line in block.split("\n"):
-        out.push(line)
-        val t = line.trim()
-        if open_depth > 0:
-            open_depth = open_depth + module_tldr_paren_delta_v1(line)
-            if open_depth <= 0 and t.ends_with(":"):
-                out.push("        pass")
+    var i = 0
+    while i < lines.len():
+        val line = lines[i]
+        if not line.starts_with(" ") or not _tldr_member_header_v1(line):
+            out.push(line)
+            i = i + 1
             continue
-        val d = module_tldr_strip_pub_v1(t)
-        val is_member = d.starts_with("fn ") or d.starts_with("me ") or d.starts_with("static fn ") or d.starts_with("static me ")
-        if not is_member or not line.starts_with(" "):
-            continue
-        val depth = module_tldr_paren_delta_v1(line)
-        if depth > 0:
-            open_depth = depth
-        elif t.ends_with(":"):
+        val (header, last) = _tldr_member_header_at_v1(lines, i, lines.len())
+        while i <= last:
+            out.push(lines[i])
+            i = i + 1
+        if header.ends_with(":") and not _tldr_header_states_return_v1(header):
+            val end = _tldr_member_body_end_v1(lines, last, _tldr_indent_v1(line))
+            if end <= i:
+                return None
+            while i < end:
+                out.push(lines[i])
+                i = i + 1
+        elif header.ends_with(":"):
             out.push("        pass")
-    out.join("\n")
+    Some(out.join("\n"))
 
 # Splits a `cfg=` attribute list on `;` only outside quotes, `(...)`, and `[...]`.
 fn _tldr_split_cfg_attrs_v1(cfg: text) -> [text]:
@@ -1004,7 +1058,7 @@ fn _tldr_split_cfg_attrs_v1(cfg: text) -> [text]:
     attrs
 
 # The interface stub source of a summary and "", or "" and the reason it must
-# fail closed: fallback-row, malformed-decl, untyped-fn, split-return-header
+# fail closed: fallback-row, malformed-decl, untyped-fn, untyped-member, split-return-header
 # or cfg-conditional.
 fn _tldr_stub_source_or_reason_v1(rows: [text]) -> (text, text):
     for row in rows:
@@ -1032,7 +1086,7 @@ fn _tldr_stub_source_or_reason_v1(rows: [text]) -> (text, text):
         # it returns Unit, so its header is the whole contract.
         val sig_decl = module_tldr_strip_pub_v1(sig)
         val sig_code = module_tldr_strip_line_comment_v1(sig)
-        if kind == "fn" and not sig_code.contains("->") and not sig_decl.starts_with("extern fn "):
+        if kind == "fn" and not _tldr_header_states_return_v1(sig_code) and not sig_decl.starts_with("extern fn "):
             return ("", "untyped-fn")
         if kind == "fn" and sig_code.trim().ends_with("->"):
             return ("", "split-return-header")
@@ -1080,13 +1134,19 @@ fn _tldr_stub_source_or_reason_v1(rows: [text]) -> (text, text):
                 val row = rows[i]
                 if not used[i] and row.starts_with("impl|") and _tldr_first_line(row.substring(5)).trim() == want:
                     used[i] = true
-                    parts.push(_tldr_impl_with_bodies(row.substring(5)))
+                    val block = _tldr_impl_with_bodies(row.substring(5))
+                    if block.is_none():
+                        return ("", "untyped-member")
+                    parts.push(block.unwrap())
                     break
                 i = i + 1
     else:
         for row in rows:
             if row.starts_with("impl|"):
-                parts.push(_tldr_impl_with_bodies(row.substring(5)))
+                val block = _tldr_impl_with_bodies(row.substring(5))
+                if block.is_none():
+                    return ("", "untyped-member")
+                parts.push(block.unwrap())
     (parts.join("\n") + "\n", "")
 
 # reason: raw TLDR section rows in, assembled stub source and reject-reason code out
