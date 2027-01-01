@@ -2201,79 +2201,153 @@ impl MirLowering:
         mut-ref write-backs. The deep-copied inner blocks listed in
         `inner_lists` (#13963 twin: every field chain ends in a primitive
         scalar, so none was handed out or replaced) are freed first, each
-        behind its own guard; otherwise only the outer block is freed."""
+        behind its own guard; otherwise only the outer block is freed.
+        When multiple Ret blocks exist, routes compatible exits through one
+        shared cleanup epilogue per return shape so block count stays O(R + F)
+        instead of O(R * F)."""
         var b = self.builder
-        if b.loop_view_capture_v1.?:
+        if b.loop_view_capture_v1.? or copy_words.len() == 0:
             return
-        var ret_ids: [i64] = []
+        b.finalize_block()
+        var void_ret_ids: [i64] = []
+        var val_ret_ids: [i64] = []
+        var val_ret_ops: [MirOperand] = []
+        var val_ret_types: [MirType?] = []
         for block in b.blocks:
             match block.terminator:
-                case MirTerminator.Ret(_):
-                    ret_ids.push(block.id.id)
+                case MirTerminator.Ret(ret_opt):
+                    if val rv = ret_opt:
+                        val_ret_ids.push(block.id.id)
+                        val_ret_ops.push(rv)
+                        val op_ty: MirType? = match rv.kind:
+                            case MirOperandKind.Copy(local) | MirOperandKind.Move(local): b.local_type(local)
+                            case MirOperandKind.Const(_, ty): Some(ty)
+                        val_ret_types.push(op_ty)
+                    else:
+                        void_ret_ids.push(block.id.id)
                 case _: ()
+        if void_ret_ids.len() == 0 and val_ret_ids.len() == 0:
+            self.builder = b
+            return
         # `void rt_free(void*)`: the same (ptr) signature the C runtime and
         # the LLVM runtime-declaration prelude use, so no declaration clashes.
         val free_pointer_type = MirType.ptr(MirType(kind: MirTypeKind.I8), false)
         val free_type = MirType(kind: MirTypeKind.FuncPtr(MirSignature(
             params: [free_pointer_type], return_type: MirType.unit(), is_variadic: false, params_known: true)))
-        for ret_id in ret_ids:
-            var ret_term = MirTerminator.Unreachable
-            for block in b.blocks:
-                if block.id.id == ret_id:
-                    ret_term = block.terminator
-            var tail_id = ret_id
-            var ci = 0
-            while ci < copy_words.len():
-                val check_block = b.new_block(Some("param_copy_free_check"))
-                val free_block = b.new_block(Some("param_copy_free"))
-                val done_block = b.new_block(Some("param_copy_free_done"))
-                b.set_block_terminator_v1(tail_id, MirTerminator.Goto(check_block))
-                b.switch_to_block(check_block)
-                val distinct = b.emit_binop(MirBinOp.Ne, mir_operand_copy(copy_words[ci]), mir_operand_copy(incoming_words[ci]), MirType.bool())
-                b.terminate_if(mir_operand_copy(distinct), free_block, done_block)
-                b.switch_to_block(free_block)
-                val rc3_on = (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3"
-                val copy_layout = if ci < copy_layouts.len(): copy_layouts[ci] else: ""
-                val containers_cloned = if ci < copy_cloned_containers.len(): copy_cloned_containers[ci] else: true
-                if not rc3_on and containers_cloned and self.m6_value_ownership_enabled_v1() and copy_layout != "":
-                    self.builder = b
-                    val has_actual_inner = ci < copy_actual_inner.len()
-                    val actual_inner_tree = if has_actual_inner: copy_actual_inner[ci] else: []
-                    self.m6_emit_copied_struct_container_field_frees_v1(copy_words[ci], copy_layout, actual_inner_tree, has_actual_inner)
-                    b = self.builder
-                if inner_lists[ci].len() > 0:
-                    self.builder = b
-                    val eff_copy = if rc3_on: self.rsf_effective_struct_layout_v1(copy_layout) else: ""
-                    val eff_copy_types: [HirType] = if eff_copy != "" and self.struct_field_hir_type.has(eff_copy): self.struct_field_hir_type[eff_copy] else: []
-                    for node in rsf_tree_split_v1(inner_lists[ci]):
-                        var field_b = self.builder
-                        val inner_word = field_b.emit_get_field(mir_operand_copy(copy_words[ci]), node[0], MirType.i64())
-                        self.builder = field_b
-                        if rc3_on:
-                            var child_layout = ""
-                            if eff_copy != "" and node[0] >= 0 and node[0] < eff_copy_types.len():
-                                child_layout = self.rsf_value_struct_layout_key_v1(self.rsf_rebound_field_type_v1(eff_copy, node[0], eff_copy_types[node[0]]))
-                            self.emit_guarded_literal_struct_free_rc3_v1(inner_word, child_layout, rsf_tree_children_v1(node), true)
-                        else:
-                            self.emit_guarded_struct_free_with_inner_v1(inner_word, rsf_tree_children_v1(node))
-                    b = self.builder
-                if rc3_on and copy_layout != "":
-                    self.builder = b
-                    val copy_rc_fields = self.rsf_rc3_counted_field_indices_v1(copy_layout, true)
-                    b = self.builder
-                    for rc_fi in copy_rc_fields:
-                        val rc_word = b.emit_get_field(mir_operand_copy(copy_words[ci]), rc_fi, MirType.i64())
-                        _ = b.emit_call(rsf_rt_operand_v1("rt_rc_release_value", [MirType.i64()], MirType.i64()),
-                            [mir_operand_copy(rc_word)], MirType.i64())
-                val untag_mask = b.emit_const_int(-8)
-                val untagged = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(copy_words[ci]), mir_operand_copy(untag_mask), MirType.i64())
-                val free_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_free"), free_type), call_origin: MirCallOrigin.Runtime)
-                val untagged_pointer = b.emit_cast(mir_operand_copy(untagged), free_pointer_type)
-                _ = b.emit_call(free_fn, [mir_operand_copy(untagged_pointer)], MirType.unit())
-                b.terminate_goto(done_block)
-                tail_id = done_block.id
-                ci = ci + 1
-            b.set_block_terminator_v1(tail_id, ret_term)
+        if void_ret_ids.len() > 0:
+            self.builder = b
+            val void_chain = _emit_param_copy_free_chain_v1(self,
+                incoming_words, copy_words, inner_lists, copy_layouts, copy_cloned_containers,
+                copy_actual_inner, free_pointer_type, free_type)
+            b = self.builder
+            val void_entry = void_chain.0
+            val void_tail = void_chain.1
+            b.set_block_terminator_v1(void_tail.id, MirTerminator.Ret(None))
+            for vid in void_ret_ids:
+                b.set_block_terminator_v1(vid, MirTerminator.Goto(void_entry))
+        if val_ret_ids.len() == 1:
+            self.builder = b
+            val one_chain = _emit_param_copy_free_chain_v1(self,
+                incoming_words, copy_words, inner_lists, copy_layouts, copy_cloned_containers,
+                copy_actual_inner, free_pointer_type, free_type)
+            b = self.builder
+            b.set_block_terminator_v1(val_ret_ids[0], MirTerminator.Goto(one_chain.0))
+            b.set_block_terminator_v1(one_chain.1.id, MirTerminator.Ret(Some(val_ret_ops[0])))
+        elif val_ret_ids.len() >= 2:
+            # Exclude Unit, Never, and Enum from the shared MirLocal epilogue:
+            # Cranelift skips slot_map flush for Enum (cranelift_codegen_adapter.spl).
+            var declared_ret_ty: MirType? = None
+            if val cur_fn = b.current_function:
+                val rt = cur_fn.signature.return_type
+                match rt.kind:
+                    case MirTypeKind.Unit | MirTypeKind.Never | MirTypeKind.Enum(_): ()
+                    case _: declared_ret_ty = Some(rt)
+            var shared_val_ty: MirType? = None
+            if val dt = declared_ret_ty:
+                var dt_matches = 0
+                var mi = 0
+                while mi < val_ret_types.len():
+                    if val ot = val_ret_types[mi]:
+                        if _mir_clo_types_equal(ot, dt):
+                            dt_matches = dt_matches + 1
+                    mi = mi + 1
+                if dt_matches >= 2:
+                    shared_val_ty = Some(dt)
+            if shared_val_ty == None:
+                var first_cand: MirType? = None
+                var fi = 0
+                while fi < val_ret_types.len():
+                    if val ot = val_ret_types[fi]:
+                        match ot.kind:
+                            case MirTypeKind.Unit | MirTypeKind.Never | MirTypeKind.Enum(_): ()
+                            case _:
+                                first_cand = Some(ot)
+                                break
+                    fi = fi + 1
+                if val fc = first_cand:
+                    var fc_matches = 0
+                    var ci2 = 0
+                    while ci2 < val_ret_types.len():
+                        if val ot = val_ret_types[ci2]:
+                            if _mir_clo_types_equal(ot, fc):
+                                fc_matches = fc_matches + 1
+                        ci2 = ci2 + 1
+                    if fc_matches >= 2:
+                        shared_val_ty = Some(fc)
+            var shared_indices: [i64] = []
+            var fallback_indices: [i64] = []
+            var vi = 0
+            while vi < val_ret_ids.len():
+                var matched = false
+                if val sv_ty = shared_val_ty:
+                    if val ot = val_ret_types[vi]:
+                        if _mir_clo_types_equal(ot, sv_ty):
+                            matched = true
+                if matched:
+                    shared_indices.push(vi)
+                else:
+                    fallback_indices.push(vi)
+                vi = vi + 1
+            if shared_indices.len() >= 2:
+                val sv_ty = shared_val_ty.unwrap()
+                # Use a plain MirLocal (Copy/Move/Const) instead of Alloc+Store
+                # so downstream native_text_rc_v1 does not treat Store as an
+                # escaping +1 retain leak; MirToLlvm's ssa_alloca_transform_blocks
+                # slots multi-def locals after RC passes finish.
+                val ret_val_local = b.new_temp(sv_ty)
+                self.builder = b
+                val val_chain = _emit_param_copy_free_chain_v1(self,
+                    incoming_words, copy_words, inner_lists, copy_layouts, copy_cloned_containers,
+                    copy_actual_inner, free_pointer_type, free_type)
+                b = self.builder
+                val val_entry = val_chain.0
+                val val_tail = val_chain.1
+                b.set_block_terminator_v1(val_tail.id, MirTerminator.Ret(Some(mir_operand_copy(ret_val_local))))
+                for si in shared_indices:
+                    val rid = val_ret_ids[si]
+                    val rv_op = val_ret_ops[si]
+                    for bi in 0..b.blocks.len():
+                        if b.blocks[bi].id.id == rid:
+                            var blk = b.blocks[bi]
+                            val assign_inst = match rv_op.kind:
+                                case MirOperandKind.Copy(src_loc):
+                                    MirInst(kind: MirInstKind.Copy(ret_val_local, src_loc), span: b.current_span)
+                                case MirOperandKind.Move(src_loc):
+                                    MirInst(kind: MirInstKind.Move(ret_val_local, src_loc), span: b.current_span)
+                                case MirOperandKind.Const(cv, cty):
+                                    MirInst(kind: MirInstKind.Const(ret_val_local, cv, cty), span: b.current_span)
+                            blk.instructions = blk.instructions.push(assign_inst)
+                            blk.terminator = MirTerminator.Goto(val_entry)
+                            b.blocks[bi] = blk
+                            break
+            for fbi in fallback_indices:
+                self.builder = b
+                val fb_chain = _emit_param_copy_free_chain_v1(self,
+                    incoming_words, copy_words, inner_lists, copy_layouts, copy_cloned_containers,
+                    copy_actual_inner, free_pointer_type, free_type)
+                b = self.builder
+                b.set_block_terminator_v1(val_ret_ids[fbi], MirTerminator.Goto(fb_chain.0))
+                b.set_block_terminator_v1(fb_chain.1.id, MirTerminator.Ret(Some(val_ret_ops[fbi])))
         self.builder = b
 
     fn apply_function_attr_to_mir(fn_result: MirFunction, fa: FunctionAttr) -> MirFunction:
@@ -3704,6 +3778,67 @@ fn _mir_clo_op_func_sig(op: MirOperand) -> MirSignature?:
                         case _: None
                 case _: None
         case _: None
+
+fn _emit_param_copy_free_chain_v1(ml: MirLowering, incoming_words: [LocalId], copy_words: [LocalId], inner_lists: [[i64]], copy_layouts: [text], copy_cloned_containers: [bool], copy_actual_inner: [[i64]], free_pointer_type: MirType, free_type: MirType) -> (BlockId, BlockId):
+    var b = ml.builder
+    var entry_block = BlockId(id: -1)
+    var tail_id = -1
+    var ci = 0
+    while ci < copy_words.len():
+        val check_block = b.new_block(Some("param_copy_free_check"))
+        val free_block = b.new_block(Some("param_copy_free"))
+        val done_block = b.new_block(Some("param_copy_free_done"))
+        if ci == 0:
+            entry_block = check_block
+        else:
+            b.set_block_terminator_v1(tail_id, MirTerminator.Goto(check_block))
+        b.switch_to_block(check_block)
+        val distinct = b.emit_binop(MirBinOp.Ne, mir_operand_copy(copy_words[ci]), mir_operand_copy(incoming_words[ci]), MirType.bool())
+        b.terminate_if(mir_operand_copy(distinct), free_block, done_block)
+        b.switch_to_block(free_block)
+        val rc3_on = (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3"
+        val copy_layout = if ci < copy_layouts.len(): copy_layouts[ci] else: ""
+        val containers_cloned = if ci < copy_cloned_containers.len(): copy_cloned_containers[ci] else: true
+        if not rc3_on and containers_cloned and ml.m6_value_ownership_enabled_v1() and copy_layout != "":
+            ml.builder = b
+            val has_actual_inner = ci < copy_actual_inner.len()
+            val actual_inner_tree = if has_actual_inner: copy_actual_inner[ci] else: []
+            ml.m6_emit_copied_struct_container_field_frees_v1(copy_words[ci], copy_layout, actual_inner_tree, has_actual_inner)
+            b = ml.builder
+        if inner_lists[ci].len() > 0:
+            ml.builder = b
+            val eff_copy = if rc3_on: ml.rsf_effective_struct_layout_v1(copy_layout) else: ""
+            val eff_copy_types: [HirType] = if eff_copy != "" and ml.struct_field_hir_type.has(eff_copy): ml.struct_field_hir_type[eff_copy] else: []
+            for node in rsf_tree_split_v1(inner_lists[ci]):
+                var field_b = ml.builder
+                val inner_word = field_b.emit_get_field(mir_operand_copy(copy_words[ci]), node[0], MirType.i64())
+                ml.builder = field_b
+                if rc3_on:
+                    var child_layout = ""
+                    if eff_copy != "" and node[0] >= 0 and node[0] < eff_copy_types.len():
+                        child_layout = ml.rsf_value_struct_layout_key_v1(ml.rsf_rebound_field_type_v1(eff_copy, node[0], eff_copy_types[node[0]]))
+                    ml.emit_guarded_literal_struct_free_rc3_v1(inner_word, child_layout, rsf_tree_children_v1(node), true)
+                else:
+                    ml.emit_guarded_struct_free_with_inner_v1(inner_word, rsf_tree_children_v1(node))
+            b = ml.builder
+        if rc3_on and copy_layout != "":
+            ml.builder = b
+            val copy_rc_fields = ml.rsf_rc3_counted_field_indices_v1(copy_layout, true)
+            b = ml.builder
+            for rc_fi in copy_rc_fields:
+                val rc_word = b.emit_get_field(mir_operand_copy(copy_words[ci]), rc_fi, MirType.i64())
+                _ = b.emit_call(rsf_rt_operand_v1("rt_rc_release_value", [MirType.i64()], MirType.i64()),
+                    [mir_operand_copy(rc_word)], MirType.i64())
+        val untag_mask = b.emit_const_int(-8)
+        val untagged = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(copy_words[ci]), mir_operand_copy(untag_mask), MirType.i64())
+        val free_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_free"), free_type), call_origin: MirCallOrigin.Runtime)
+        val untagged_pointer = b.emit_cast(mir_operand_copy(untagged), free_pointer_type)
+        _ = b.emit_call(free_fn, [mir_operand_copy(untagged_pointer)], MirType.unit())
+        b.terminate_goto(done_block)
+        tail_id = done_block.id
+        ci = ci + 1
+    ml.builder = b
+    (entry_block, BlockId(id: tail_id))
 
 fn _mir_clo_types_equal(a: MirType, b: MirType) -> bool:
     match (a.kind, b.kind):
