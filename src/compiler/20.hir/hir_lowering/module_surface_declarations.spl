@@ -15,10 +15,10 @@ use compiler.frontend.core.parser_preprocessor.{pp_declared_target, pp_ensure_ma
 # which would widen two already-wide surfaces (and lint forbids `export use *`).
 # See doc/08_tracking/bug/hir_unresolved_type_owner_missing_import_2026-08-22.md
 use compiler.frontend.parser_types_expr.{Type, TypeKind, Expr, ExprKind, UnaryOp, BinOp, Stmt, StmtKind, Block, CallArg, IfArm, MatchArm, Pattern, PatternKind, EnumPatternPayload, Interpolation, parser_type_named_dependencies, parser_type_kind_function_return, parser_type_kind_is_function, parser_type_kind_named_name, parser_type_kind_named_args, parser_type_kind_array_element_name, parser_type_kind_reference_is_mutable, parser_type_kind_tuple_elements}
-use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface, ModuleSurfaceCallable, ModuleSurfaceTailRef, ModuleSurfaceComposite, ModuleSurfaceCompositeIndex, ModuleSurfaceConst, ModuleSurfaceDeclarationAuthorityIndex, ModuleSurfaceEnum, ModuleSurfaceExportOriginIndex, ModuleSurfaceField, ModuleSurfaceImpl, ModuleSurfaceParam, ModuleSurfaceScalarConstV1, ModuleSurfaceTrait, ModuleSurfaceTypeAlias, module_surface_declaration_authority_index_empty, module_surface_declaration_authority_index_put, module_surface_export_origin_index_empty, module_surface_export_origin_index_put, module_surface_parser_types_equal, module_surface_type_with_self_v1}
+use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface, ModuleSurfaceCallable, ModuleSurfaceTailRef, ModuleSurfaceComposite, ModuleSurfaceCompositeIndex, ModuleSurfaceConst, ModuleSurfaceDeclarationAuthorityIndex, ModuleSurfaceEnum, ModuleSurfaceExportOriginIndex, ModuleSurfaceField, ModuleSurfaceImpl, ModuleSurfaceParam, ModuleSurfaceScalarConstV1, ModuleSurfaceTrait, ModuleSurfaceTypeAlias, module_surface_declaration_authority_index_empty, module_surface_declaration_authority_index_put, module_surface_export_origin_index_empty, module_surface_export_origin_index_put, module_surface_parser_types_equal, module_surface_type_with_self_v1, MODULE_SURFACE_CALLEE_ENTRY_COPY_SHAPE_V1, MODULE_SURFACE_CALLEE_FREE_ME_P0_V1}
 use compiler.hir.hir_lowering.module_surface_source_identity.{module_surface_canonical_path, module_surface_logical_name_from_path, module_surface_fold_std_alias, module_surface_package_name_from_name}
 use compiler.hir.hir_lowering.module_surface_semantic_projection.{module_surface_semantic_projection, module_surface_semantic_hex_limb, module_surface_calls_unannotated_param_v1}
-use compiler.common.attributes.{parse_function_attrs, parse_export_attrs, parse_layout_attrs}
+use compiler.common.attributes.{parse_function_attrs, parse_export_attrs, parse_layout_attrs, parse_driver_manifest_attrs, parse_vhdl_hardware_attrs}
 use compiler.frontend.core.types.{primitive_integer_bit_width_from_name, custom_primitive_integer_bit_width_by_name}
 use compiler.common.assurance.unsafe_capabilities.{UnsafeCapability, unsafe_capability_set_contains, unknown_unsafe_capability_names}
 use compiler.hir.hir_lowering.required_field_init_v1.{hir_async_immutable_attr_v1, hir_requires_ready_attr_v1}
@@ -34,6 +34,58 @@ fn module_surface_attributes_have_unmangled_abi(attributes: [Attribute]) -> bool
         return true
     val fn_attr = parse_function_attrs(attributes)
     fn_attr.is_global or fn_attr.is_entry
+
+fn module_surface_callee_summary_flags_v1(
+    name: text,
+    return_type_name: text,
+    is_extern: bool,
+    is_method: bool,
+    is_static: bool,
+    is_const: bool,
+    is_async: bool,
+    is_kernel: bool,
+    is_mutable: bool,
+    type_param_count: i64,
+    owner_is_generic: bool,
+    params: [ModuleSurfaceParam],
+    attributes: [Attribute]
+) -> i64:
+    if name.starts_with("__async_") or return_type_name == "Future":
+        return 0
+    if is_extern or is_static or is_const or is_async or is_kernel or type_param_count > 0 or owner_is_generic:
+        return 0
+    if attributes.len() > 0:
+        if module_surface_attributes_have_unmangled_abi(attributes):
+            return 0
+        if parse_driver_manifest_attrs(attributes).is_some():
+            return 0
+        if parse_vhdl_hardware_attrs(attributes).is_hardware:
+            return 0
+        val fa = parse_function_attrs(attributes)
+        if fa.is_entry or fa.is_naked or fa.is_noreturn or fa.is_interrupt or fa.is_gpu_kernel or fa.is_global:
+            return 0
+    if is_method:
+        if params.len() == 0 or params[0].name != "self":
+            return 0
+        var pi = 1
+        while pi < params.len():
+            if params[pi].name == "self" or params[pi].name == "me":
+                return 0
+            pi = pi + 1
+        return MODULE_SURFACE_CALLEE_ENTRY_COPY_SHAPE_V1
+    if is_mutable:
+        var pi = 1
+        while pi < params.len():
+            if params[pi].name == "self" or params[pi].name == "me":
+                return 0
+            pi = pi + 1
+        return MODULE_SURFACE_CALLEE_ENTRY_COPY_SHAPE_V1 | MODULE_SURFACE_CALLEE_FREE_ME_P0_V1
+    var pi = 0
+    while pi < params.len():
+        if params[pi].name == "self" or params[pi].name == "me":
+            return 0
+        pi = pi + 1
+    MODULE_SURFACE_CALLEE_ENTRY_COPY_SHAPE_V1
 
 fn module_surface_extern_link_name_v1(is_extern: bool, attributes: [Attribute]) -> text:
     if not is_extern or attributes.len() == 0:
@@ -2336,6 +2388,12 @@ fn module_surface_callable_from_function_with_context_v1(
         function_, module_local_opt, owner_is_generic)
     val inferred_unit = _surface_callable_is_provably_unit_v1(function_, owner_is_generic)
     val inferred_simple_ret = if inferred_unit or inferred_tuple_elems.len() > 0 or inferred_dyn_tuple: "" else: _surface_infer_callable_simple_return_name_v1(function_, module_local_opt, owner_is_generic)
+    val summary_flags = module_surface_callee_summary_flags_v1(
+        function_.name, parser_type_kind_named_name(function_.return_type.kind),
+        function_.is_extern, function_.is_method, function_.is_static,
+        function_.is_const, function_.is_async, function_.is_kernel,
+        function_.is_mutable, function_.type_params.len(), owner_is_generic,
+        params, function_.attributes)
     ModuleSurfaceCallable(
         name: function_.name,
         type_params: function_.type_params,
@@ -2363,7 +2421,8 @@ fn module_surface_callable_from_function_with_context_v1(
         inferred_tuple_elements_v1: inferred_tuple_elems,
         inferred_dynamic_tuple_return_v1: inferred_dyn_tuple,
         inferred_unit_return_v1: inferred_unit,
-        inferred_simple_return_name_v1: inferred_simple_ret
+        inferred_simple_return_name_v1: inferred_simple_ret,
+        callee_summary_flags_v1: summary_flags
     )
 
 fn module_surface_callable_from_function(function_: ParserFunction) -> ModuleSurfaceCallable:
@@ -2375,7 +2434,8 @@ fn module_surface_callable_from_header(
     requires_ready_fields: [text] = [],
     schema_facts_present: bool = false,
     extern_link_name: text = "",
-    signature_type_erasure_grant: bool = false
+    signature_type_erasure_grant: bool = false,
+    callee_summary_flags_v1: i64 = 0
 ) -> ModuleSurfaceCallable:
     var params: [ModuleSurfaceParam] = []
     for raw_param in header.params:
@@ -2416,7 +2476,8 @@ fn module_surface_callable_from_header(
         requires_ready_fields: requires_ready_fields,
         schema_facts_present: schema_facts_present,
         extern_link_name: extern_link_name,
-        signature_type_erasure_grant: signature_type_erasure_grant
+        signature_type_erasure_grant: signature_type_erasure_grant,
+        callee_summary_flags_v1: callee_summary_flags_v1
     )
 
 fn module_surface_trait_from_trait_with_module_v1(trait_: ParserTrait, module_local_opt: ParserModule?) -> ModuleSurfaceTrait:
@@ -2437,6 +2498,7 @@ fn module_surface_trait_from_trait_with_module_v1(trait_: ParserTrait, module_lo
         # `fn check(x) -> bool`.
         if method.body.stmts.is_empty():
             callable.calls_unannotated_param_v1 = false
+        callable.callee_summary_flags_v1 = 0
         methods = methods.push(callable)
         if not method.body.stmts.is_empty():
             default_methods = default_methods.push(method)
@@ -2458,7 +2520,7 @@ fn module_surface_trait_from_trait(trait_: ParserTrait) -> ModuleSurfaceTrait:
 
 fn module_surface_impl_from_impl_with_module_v1(impl_: Impl, module_local_opt: ParserModule?) -> ModuleSurfaceImpl:
     var methods: Dict<text, ModuleSurfaceCallable> = {}
-    val owner_generic = _surface_impl_owner_is_generic_v1(impl_, module_local_opt)
+    val owner_generic = _surface_impl_owner_is_generic_v1(impl_, module_local_opt) or impl_.has_trait_
     for name in impl_.methods.keys():
         var callable = module_surface_callable_from_function_with_context_v1(
             impl_.methods[name], module_local_opt, owner_generic)
@@ -2771,8 +2833,28 @@ pub fn module_surface_from_owner(
             val fn_unmangled = module_surface_attributes_have_unmangled_abi(function_.attributes)
             val fn_requires_ready = hir_requires_ready_attr_v1(function_.attributes)
             val fn_extern_link_name = module_surface_extern_link_name_v1(function_.is_extern, function_.attributes)
+            var hdr_params: [ModuleSurfaceParam] = []
+            for raw_hp in fn_header.params:
+                val hp: ParserParamHeader = raw_hp
+                hdr_params = hdr_params.push(ModuleSurfaceParam(
+                    name: hp.name,
+                    has_type_: hp.has_type_,
+                    type_: hp.type_,
+                    type_name: "",
+                    array_element_name: "",
+                    has_default: hp.has_default,
+                    is_mutable: hp.is_mutable,
+                    span: hp.span,
+                    is_mut_ref: false
+                ))
+            val fn_summary_flags = module_surface_callee_summary_flags_v1(
+                fn_header.name, parser_type_kind_named_name(fn_header.return_type.kind),
+                fn_header.is_extern, fn_header.is_method, fn_header.is_static,
+                fn_header.is_const, fn_header.is_async, fn_header.is_kernel,
+                fn_header.is_mutable, fn_header.type_params.len(), false,
+                hdr_params, function_.attributes)
             module_surface_callable_from_header(fn_header, fn_unmangled, fn_requires_ready, true, fn_extern_link_name,
-                module_surface_signature_type_erasure_grant_v1(function_.attributes))
+                module_surface_signature_type_erasure_grant_v1(function_.attributes), fn_summary_flags)
         else:
             # Compatibility for parser producers without the compact header
             # index.
@@ -3186,6 +3268,7 @@ pub fn module_surface_from_owner(
         semantic_hash3: module_surface_semantic_hex_limb(semantic_hex, 3),
         semantic_cacheable: semantic_cacheable,
         nogc_strict: module_local.nogc_strict,
+        has_mock_decls_v1: module_local.mock_decls.len() > 0,
         visibility_manifest_evidence_v1: module_surface_manifest_snapshot_v1(source),
         imports: module_local.imports,
         exports: module_local.exports,
