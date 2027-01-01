@@ -39,6 +39,7 @@ use compiler.hir.hir_exists_places_v1.*
 use compiler.hir.generated.hir_children.{HirNode, hir_children_of, hir_children_of_block}
 use compiler.mir.mir_data.*
 use compiler.mir.mir_instruction_support.{MirBinOp}
+use compiler.mir._MirLowering.module_lowering.{mir_layout_canonical_module_name}
 use compiler.mir._MirLowering.native_trait_registration.*
 use compiler.mir._MirLowering.returned_struct_free_v1.*
 use compiler.mir._MirLowering.returned_struct_free_structs_v1.*
@@ -1022,6 +1023,13 @@ impl MirLowering:
                     m6_field_hir = Some(reb_fh)
                 if val concrete_fh = m6_field_hir:
                     copied_field = self.m6_deep_clone_struct_field_value_v1(field_val, concrete_fh, active_chain)
+                    if copied_field.id != field_val.id and not self.hir_is_untyped_list_v1(concrete_fh):
+                        match concrete_fh.kind:
+                            case HirTypeKind.Named(_, _):
+                                if self.rsf_value_struct_layout_key_v1(concrete_fh) != "":
+                                    for word in self.rsf_make_tree_node_v1(cfi, self.rsf_last_copied_struct_inner_tree_v1()):
+                                        copied_inner_tree.push(word)
+                            case _: ()
 
             copy_ops.push(mir_operand_copy(copied_field))
             cfi = cfi + 1
@@ -1268,15 +1276,32 @@ impl MirLowering:
         that qualified provenance key, which a bare-name lookup never finds.
         Accept the symbol only when its own provenance key is exactly
         `layout_key`, so a same-named struct from another module never
-        resolves; classes are excluded (reference semantics, no copy)."""
+        resolves; classes are excluded (reference semantics, no copy).
+        Falls back to qualified/exact symbol lookup when a nested value struct
+        from another module is not lexically imported into the consumer's scope."""
         val parts = layout_key.split("::")
         if parts.len() < 2: return None
         val bare: text = parts[parts.len() - 1]
         val candidate = self.symbols.lookup_or_invalid(bare)
-        if not candidate.is_valid(): return None
-        if val info = self.symbols.get_symbol_raw(candidate.id):
-            if info.kind == SymbolKind.Struct and self.struct_value_provenance_key(info) == layout_key:
-                return Some(candidate)
+        if candidate.is_valid():
+            if val info = self.symbols.get_symbol_raw(candidate.id):
+                if info.kind == SymbolKind.Struct and self.struct_value_provenance_key(info) == layout_key:
+                    return Some(candidate)
+        val colon_at = layout_key.last_index_of("::")
+        if colon_at > 0:
+            val owner_module = layout_key.substring(0, colon_at)
+            val canon_module = mir_layout_canonical_module_name(owner_module)
+            var qualified = self.symbols.lookup_qualified_type_raw(canon_module, bare)
+            if qualified < 0 and canon_module != owner_module:
+                qualified = self.symbols.lookup_qualified_type_raw(owner_module, bare)
+            if qualified >= 0:
+                if val qinfo = self.symbols.get_symbol_raw(qualified):
+                    if qinfo.kind == SymbolKind.Struct and (self.struct_value_provenance_key(qinfo) == layout_key or self.symbol_matches_ownership_key(qualified, layout_key)):
+                        return Some(SymbolId(id: qualified))
+        if val exact = self.symbols.lookup_exact_type(bare):
+            if val einfo = self.symbols.get_symbol_raw(exact.id):
+                if einfo.kind == SymbolKind.Struct and (self.struct_value_provenance_key(einfo) == layout_key or self.symbol_matches_ownership_key(exact.id, layout_key)):
+                    return Some(exact)
         None
 
     me maybe_copy_array_value(init_local: LocalId, effective_type: MirType, init_is_place: bool, as_list: bool = false, copy_chain: [text] = []) -> LocalId?:
