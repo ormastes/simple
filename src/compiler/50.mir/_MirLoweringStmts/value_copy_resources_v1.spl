@@ -60,7 +60,7 @@ use compiler.frontend.resource_registry.{resource_is_declared, resource_release_
 use compiler.mir.mir_types.{LocalId, LocalKind}  # explicit: a glob is not an import-origin for surface projection
 use std.io_runtime.{env_get_opt}
 use compiler.hir.hir_operators.{HirBinOp, HirUnaryOp}
-use compiler.mir.array_move.mir_array_move.{am_var_symbol, am_field_base_symbol, am_field_name, am_hir_type_is_array, am_default_is_fresh, am_hir_slot_kind, am_call_name_intercepted, am_collect_ctor_refs, ArrayMoveCtorInfo, ArrayMoveCtorTables, array_borrow_lets_v1, ab_binop_is_quiet}
+use compiler.mir.array_move.mir_array_move.{am_var_symbol, am_field_base_symbol, am_field_name, am_hir_type_is_array, am_default_is_fresh, am_hir_slot_kind, am_call_name_intercepted, am_collect_ctor_refs, ArrayMoveCtorInfo, ArrayMoveCtorTables, array_borrow_lets_v1}
 use compiler.mir.array_move.mir_m6_ownership_v1.{m6_site_key_v1, m6_expr_bare_sym_v1}
 use compiler.mir.mir_lowering_stmts.*
 use compiler.mir._MirLoweringStmts.assignments_v1.*
@@ -68,6 +68,24 @@ use compiler.mir._MirLoweringStmts.call_args_v1.*
 use compiler.mir._MirLoweringStmts.typed_slots_v1.*
 use compiler.mir._MirLoweringStmts.arm_joins_v1.*
 use compiler.mir._MirLoweringStmts.control_flow_loops_v1.*
+
+fn _reader_binop_is_quiet_v1(op: HirBinOp) -> bool:
+    match op:
+        case HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod | HirBinOp.Pow: true
+        case HirBinOp.Eq | HirBinOp.NotEq | HirBinOp.Lt | HirBinOp.LtEq | HirBinOp.Gt | HirBinOp.GtEq: true
+        case HirBinOp.And | HirBinOp.Or: true
+        case HirBinOp.BitAnd | HirBinOp.BitOr | HirBinOp.BitXor | HirBinOp.Shl | HirBinOp.Shr: true
+        case _: false
+
+fn _declared_list_elem_kind_v1(t: HirType) -> i64:
+    match t.kind:
+        case HirTypeKind.Int(_, _): 1
+        case HirTypeKind.Float(_): 2
+        case HirTypeKind.Bool: 3
+        case HirTypeKind.Char | HirTypeKind.Str: 4
+        case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_): 5
+        case HirTypeKind.Tuple(_): 6
+        case _: 0
 
 fn reader_hir_type_safe_kind_v1(t: HirType) -> i64:
     """Fail-closed positive allowlist for pure list-reader expressions:
@@ -120,7 +138,7 @@ fn reader_expr_safe_kind_v1(e: HirExpr, symbols: SymbolTable, sym_kinds: Dict<i6
             if method == "len" and args.len() == 0 and reader_expr_safe_kind_v1(recv, symbols, sym_kinds) >= 2: 1
             else: 0
         case HirExprKind.Binary(op, left, right):
-            if not ab_binop_is_quiet(op):
+            if not _reader_binop_is_quiet_v1(op):
                 return 0
             val lk = reader_expr_safe_kind_v1(left, symbols, sym_kinds)
             val rk = reader_expr_safe_kind_v1(right, symbols, sym_kinds)
@@ -241,7 +259,7 @@ fn assigned_symbols_of_reader_v1(body: HirBlock, symbols: SymbolTable) -> [i64]?
                     case HirExprKind.Binary(op, left, right):
                         val lk = reader_expr_safe_kind_v1(left, symbols, sym_kinds)
                         val rk = reader_expr_safe_kind_v1(right, symbols, sym_kinds)
-                        if not ab_binop_is_quiet(op) or (lk != 1 and lk != 2) or (rk != 1 and rk != 2):
+                        if not _reader_binop_is_quiet_v1(op) or (lk != 1 and lk != 2) or (rk != 1 and rk != 2):
                             return None
                     case HirExprKind.Unary(op, inner):
                         match op:
@@ -2512,25 +2530,44 @@ impl MirLowering:
     fn has_active_typed_declared_list_v1() -> bool:
         self.active_typed_declared_list_count > 0
 
-    fn param_type_keeps_declared_list_kind_v1(param_type: HirType?, is_mut: bool) -> bool:
-        """True only when a callee parameter is a non-`mut`, concrete typed `[T]` / `[T]?`
-        (`T != Any` and free of type parameters), which cannot store elements of another kind into `d`."""
+    fn param_type_keeps_declared_list_elem_v1(param_type: HirType?, is_mut: bool) -> HirType?:
+        """Some(want) only when a callee parameter is a non-`mut`, concrete typed `[want]` / `[want]?`
+        (`want != Any` and free of type parameters)."""
         if is_mut:
-            return false
+            return None
         if val pt = param_type:
             var slot = pt
             match slot.kind:
-                case HirTypeKind.Ref(_, _): return false
+                case HirTypeKind.Ref(_, _): return None
                 case HirTypeKind.Optional(inner): slot = inner
                 case _: ()
             match slot.kind:
                 case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem):
                     match elem.kind:
                         case HirTypeKind.Any | HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.TypeParam(_, _):
-                            return false
+                            return None
                         case _:
-                            return not self.hir_type_mentions_type_param(elem, self.symbols)
+                            if not self.hir_type_mentions_type_param(elem, self.symbols):
+                                return Some(elem)
                 case _: ()
+        None
+
+    fn param_keeps_declared_list_local_v1(local: LocalId, param_type: HirType?, is_mut: bool) -> bool:
+        """True only when `local` is in `state == 3` (never `state == 4` `started_empty`),
+        the parameter is a concrete non-`mut` `[want]` / `[want]?`, and `local`'s known
+        `Array(have, _)` element kind is non-zero and matches `want`'s element kind."""
+        if local.id < 0 or not self.inferred_array_elem_state.contains(local.id) or self.inferred_array_elem_state[local.id] != 3:
+            return false
+        if val want = self.param_type_keeps_declared_list_elem_v1(param_type, is_mut):
+            val want_kind = _declared_list_elem_kind_v1(want)
+            if want_kind == 0:
+                return false
+            if val known = self.find_local_hir_type(local.id):
+                match known.kind:
+                    case HirTypeKind.Array(have, _) | HirTypeKind.Slice(have):
+                        val have_kind = _declared_list_elem_kind_v1(have)
+                        return have_kind != 0 and have_kind == want_kind
+                    case _: ()
         false
 
     me pipe_forward_callee_first_param_type_v1(right: HirExpr) -> HirType?:
@@ -2556,14 +2593,13 @@ impl MirLowering:
     me maybe_degrade_passed_declared_list_arg_v1(arg_expr: HirExpr, param_type: HirType?, is_mut: bool):
         if not self.has_active_typed_declared_list_v1():
             return
-        if self.param_type_keeps_declared_list_kind_v1(param_type, is_mut):
-            return
         val sym = am_var_symbol(arg_expr)
         if sym < 0:
             return
         val local = self.find_local(sym)
         if local.id >= 0 and self.inferred_array_elem_state.contains(local.id) and self.inferred_array_elem_state[local.id] >= 3:
-            self.read_as_list_of_any_v1(local)
+            if not self.param_keeps_declared_list_local_v1(local, param_type, is_mut):
+                self.read_as_list_of_any_v1(local)
 
     me invalidate_declared_lists_referenced_by_lambda_v1(lam: HirExpr):
         """Any outer `state >= 3` declared-`list` referenced by a closure/lambda is degraded to
@@ -2638,16 +2674,18 @@ impl MirLowering:
                                 val carg: HirCallArg = call_args[ai]
                                 val asym = am_var_symbol(carg.value)
                                 if asym >= 0:
+                                    val alocal = self.find_local(asym)
                                     val pty: HirType? = if not carg.has_name and ai < callee_params.len(): Some(callee_params[ai]) else: None
-                                    if not self.param_type_keeps_declared_list_kind_v1(pty, false):
+                                    if not self.param_keeps_declared_list_local_v1(alocal, pty, false):
                                         mutated[asym] = true
                                 ai = ai + 1
                         case HirExprKind.Binary(bop, bleft, bright):
                             if bop == HirBinOp.PipeForward:
                                 val lsym = am_var_symbol(bleft)
                                 if lsym >= 0:
+                                    val llocal = self.find_local(lsym)
                                     val pty = self.pipe_forward_callee_first_param_type_v1(bright)
-                                    if not self.param_type_keeps_declared_list_kind_v1(pty, false):
+                                    if not self.param_keeps_declared_list_local_v1(llocal, pty, false):
                                         mutated[lsym] = true
                         case HirExprKind.Lambda(_, lam_body, _):
                             var lam_open: [HirNode] = [HirNode.Expr(lam_body)]
