@@ -1,0 +1,139 @@
+# @timeout_secs 300
+# P-256 certificates: the key of a server, its signatures, and the check of a chain.
+
+use std.spec.{describe, it, expect}
+use std.common.string_core.{text_to_bytes}
+use std.io.quic.quic_cert_verify.{
+    QuicUnixTime, QuicServerKey, quic_server_key, quic_server_sign, quic_signature_holds,
+    quic_ecdsa_signature_to_der, quic_ecdsa_signature_from_der,
+    quic_verify_peer_cert_chain, quic_build_ed25519_cert_fixture
+}
+use test.fixtures.http3.p256_identity.{P256_LEAF, P256_ROOT, P256_NUMBER, P256_POINT, of_hex, p256_pkcs8, p256_sec1}
+
+# RFC 6979 A.2.5, P-256 with SHA-256: r and s for "sample" and for "test".
+val SAMPLE = "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716" + "f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8"
+val TEST = "f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367" + "019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083"
+val SPKI = "3059301306072a8648ce3d020106082a8648ce3d030107034200" + P256_POINT
+val ORDER = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"
+
+fn hex(data: [u8]) -> text:
+    data.map(\b: "0123456789abcdef".slice(b.to_i64() / 16, b.to_i64() / 16 + 1) + "0123456789abcdef".slice(b.to_i64() % 16, b.to_i64() % 16 + 1)).join("")
+
+fn read(der: text) -> text:
+    match quic_ecdsa_signature_from_der(of_hex(der)):
+        case Ok(fixed): hex(fixed)
+        case Err(_): "refused"
+
+fn key_verdict(leaf: [u8], key: [u8]) -> text:
+    match quic_server_key([leaf], key):
+        case Ok(found): "{found.scheme} {hex(found.public_key)}"
+        case Err(reason): reason
+
+fn altered(data: [u8], at: i64) -> [u8]:
+    var out = data.slice(0, data.len())
+    out[at] = (out[at].to_i64() ^ 1).to_u8()
+    out
+
+fn chain_verdict(chain: [[u8]], root: [u8]) -> text:
+    match quic_verify_peer_cert_chain(chain, [root], "localhost", QuicUnixTime(seconds: 1735689600)):
+        case Verified(key): hex(key)
+        case Rejected(reason): reason
+
+describe "a P-256 signature":
+    it "is written in DER with a zero byte before a first bit that is set, and without others":
+        val none = "00".repeat(31)
+        # r and s with the first bit set; r only; a short r; the smallest.
+        expect(hex(quic_ecdsa_signature_to_der(of_hex(SAMPLE)))).to_equal("3046022100" + SAMPLE.slice(0, 64) + "022100" + SAMPLE.slice(64, 128))
+        expect(hex(quic_ecdsa_signature_to_der(of_hex(TEST)))).to_equal("3045022100" + TEST.slice(0, 64) + "0220" + TEST.slice(64, 128))
+        expect(hex(quic_ecdsa_signature_to_der(of_hex("0000ff" + "11".repeat(29) + none + "80")))).to_equal("3025021f00ff" + "11".repeat(29) + "02020080")
+        expect(hex(quic_ecdsa_signature_to_der(of_hex(none + "01" + none + "00")))).to_equal("3006020101020100")
+
+    it "is read back, and only from its one DER form":
+        for fixed in [SAMPLE, TEST, "0000ff" + "11".repeat(29) + "00".repeat(31) + "80"]:
+            expect(read(hex(quic_ecdsa_signature_to_der(of_hex(fixed))))).to_equal(fixed)
+        val refused = [
+            "",
+            # One number, three numbers, something after the sequence, a cut one.
+            "3003020101", "3009020101020101020101", "300602010102010100", "30060201010201",
+            # A negative number, a zero byte too many, no byte at all.
+            "3006020181020101", "300702020001020101", "30050200020101",
+            # A length that is not in the shortest form, another tag.
+            "308106020101020101", "3006030101020101", "3106020101020101",
+            # 33 bytes that do not fit.
+            "3026022101" + "00".repeat(32) + "020101"]
+        for der in refused:
+            expect("{der} {read(der)}").to_equal("{der} refused")
+
+    it "holds for the vectors of RFC 6979, and not when anything is changed":
+        val key = of_hex(SPKI)
+        for vector in [("sample", SAMPLE), ("test", TEST)]:
+            val message = text_to_bytes(vector.0)
+            val der = quic_ecdsa_signature_to_der(of_hex(vector.1))
+            expect(quic_signature_holds(key, message, der)).to_equal(true)
+            expect(quic_signature_holds(key, text_to_bytes("tess"), der)).to_equal(false)
+            expect(quic_signature_holds(key, message, quic_ecdsa_signature_to_der(altered(of_hex(vector.1), 63)))).to_equal(false)
+            expect(quic_signature_holds(key, message, of_hex(vector.1))).to_equal(false)
+        # r or s zero or not below the order.
+        for pair in ["00".repeat(64), ORDER + TEST.slice(64, 128), TEST.slice(0, 64) + ORDER]:
+            expect(quic_signature_holds(key, text_to_bytes("test"), quic_ecdsa_signature_to_der(of_hex(pair)))).to_equal(false)
+
+    it "never uses a random number for two messages":
+        val key = quic_server_key([of_hex(P256_LEAF)], p256_pkcs8(P256_NUMBER)).unwrap()
+        var seen: [text] = []
+        for i in 0..8:
+            val message = [i.to_u8()]
+            val signature = quic_server_sign(key, message).unwrap()
+            expect(quic_signature_holds(of_hex(SPKI), message, signature)).to_equal(true)
+            # The same number gives the same r.
+            val r = hex(quic_ecdsa_signature_from_der(signature).unwrap()).slice(0, 64)
+            expect(seen.contains(r)).to_equal(false)
+            seen.push(r)
+
+describe "the P-256 key of a server":
+    it "is taken as PKCS#8 and as SEC1, each with and without the public key":
+        val leaf = of_hex(P256_LEAF)
+        for key in [
+            p256_pkcs8(P256_NUMBER), p256_sec1(P256_NUMBER),
+            of_hex("308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b0201010420" + P256_NUMBER + "a144034200" + P256_POINT),
+            of_hex("30250201010420" + P256_NUMBER)]:
+            expect(key_verdict(leaf, key)).to_equal("1027 " + SPKI)
+
+    it "is refused when it is not that of the certificate, zero, or not below the order":
+        val leaf = of_hex(P256_LEAF)
+        # The Rust runtime compares the keys on its own, the C runtime does not.
+        val unfit = "server private key does not "
+        for number in [P256_NUMBER.slice(0, 63) + "2", "00".repeat(31) + "01", "00".repeat(32), ORDER, ORDER.slice(0, 63) + "2", "ff".repeat(32)]:
+            for key in [p256_pkcs8(number), p256_sec1(number)]:
+                expect(key_verdict(leaf, key)).to_start_with(unfit)
+
+    it "is refused when its form is wrong":
+        val leaf = of_hex(P256_LEAF)
+        val malformed = "malformed P-256 private key"
+        expect(key_verdict(leaf, of_hex(P256_NUMBER))).to_contain("InvalidDer")
+        expect(key_verdict(leaf, [])).to_equal(malformed)
+        expect(key_verdict(leaf, p256_pkcs8(P256_NUMBER) + [0u8, 0u8])).to_equal(malformed)
+        # 31 bytes; another version; the private key of another curve, P-384.
+        expect(key_verdict(leaf, of_hex("3024020101041f" + P256_NUMBER.slice(2, 64)))).to_equal(malformed)
+        expect(key_verdict(leaf, of_hex("30250201020420" + P256_NUMBER))).to_equal(malformed)
+        expect(key_verdict(leaf, of_hex("302e0201010420" + P256_NUMBER + "a00706052b81040022"))).to_equal("private key is not of P-256")
+        expect(key_verdict(leaf, of_hex("303e020100301006072a8648ce3d020106052b81040022042730250201010420" + P256_NUMBER))).to_equal("private key is not of P-256")
+
+    it "does not go with the certificate of the other kind":
+        val seed = of_hex("22".repeat(32))
+        val ed25519 = quic_build_ed25519_cert_fixture(of_hex("11".repeat(32)), seed, "localhost", QuicUnixTime(seconds: 1704067200), QuicUnixTime(seconds: 1893456000))
+        expect(key_verdict(ed25519[0], seed)).to_start_with("2055 ")
+        expect(key_verdict(ed25519[0], p256_sec1(P256_NUMBER))).to_equal("ed25519 key must be 32-byte seed or 48-byte PKCS#8 DER")
+        expect(key_verdict(of_hex(P256_LEAF), seed)).to_contain("InvalidDer")
+
+describe "a chain with P-256 keys":
+    it "gives the key of the first certificate, when every signature holds":
+        val leaf = of_hex(P256_LEAF)
+        val root = of_hex(P256_ROOT)
+        expect(chain_verdict([leaf], root)).to_equal(SPKI)
+        # The last byte of s.
+        expect(chain_verdict([altered(leaf, leaf.len() - 1)], root)).to_equal("trust anchor: signature is wrong")
+        # The first letter of the subject's name.
+        expect(chain_verdict([altered(leaf, 100)], root)).to_equal("trust anchor: signature is wrong")
+        # ecdsa-with-SHA384 in both places.
+        val other = of_hex(P256_LEAF.replace("06082a8648ce3d040302", "06082a8648ce3d040303"))
+        expect(chain_verdict([other], root)).to_equal("trust anchor: signatureAlgorithm must be ecdsa-with-SHA256")

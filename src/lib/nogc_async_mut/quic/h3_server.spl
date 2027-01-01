@@ -17,7 +17,7 @@ use nogc_async_mut.quic.quic_connection.{
 use nogc_async_mut.quic.quic_address_token.{quic_token_make, quic_token_open}
 use nogc_async_mut.quic.quic_provider.{quic_provider_check, quic_provider_is_usable}
 use std.io.quic.quic_udp_socket.{QuicUdpSocket, UdpResult}
-use std.io.quic.quic_cert_verify.{QuicUnixTime}
+use std.io.quic.quic_cert_verify.{QuicUnixTime, QuicServerKey}
 use std.io.quic.quic_tls13.{QUIC_MAX_DATAGRAM, QuicTls13Config, quic_tls13_server_new}
 use std.io.quic.quic_crypto.{derive_initial_secrets, quic_csprng_bytes}
 use std.io.quic.quic_packet.{parse_quic_header, quic_retry_packet, quic_retry_tag, unprotect_quic_packet, QUIC_LH_TYPE_INITIAL, QUIC_LONG_HEADER_BIT, QUIC_VERSION_1}
@@ -107,6 +107,8 @@ class _H3Datagram:
 class _H3ServerLive:
     socket: QuicUdpSocket
     cfg: QuicConfig
+    # Of cfg as it was at the start; later changes of its certificates do nothing.
+    keys: [QuicServerKey]
     conns: Dict<i64, _H3Conn>
     # The handle for the connection id of this side, and for that of the first
     # packet of a client together with its address.
@@ -247,11 +249,13 @@ pub fn h3_server_new(bind_addr: text, port: i64, config: QuicConfig) -> H3Server
         initial_max_data: 1048576, initial_max_stream_data: 262144,
         initial_max_streams_bidi: config.max_streams_bidi,
         initial_max_streams_uni: config.max_streams_uni,
-        require_client_cert: false
+        require_client_cert: false,
+        more_identities: config.more_identities
     )
+    var keys: [QuicServerKey] = []
     match quic_tls13_server_new(probe_cfg):
         case Err(_): return _h3_closed_server(bind_addr, port)
-        case Ok(_): pass
+        case Ok(machine): keys = machine.server_keys
     val sock_opt = QuicUdpSocket.bind("{bind_addr}:{port}")
     if sock_opt.is_none():
         return _h3_closed_server(bind_addr, port)
@@ -263,7 +267,7 @@ pub fn h3_server_new(bind_addr: text, port: i64, config: QuicConfig) -> H3Server
         return _h3_closed_server(bind_addr, port)
     # It keeps its key from the first call on, which must not come in a scratch scope.
     quic_retry_tag([], [])
-    _H3_LIVE[sock.fd] = _H3ServerLive(socket: sock, cfg: config, conns: {}, by_id: {}, secret: secret,
+    _H3_LIVE[sock.fd] = _H3ServerLive(socket: sock, cfg: config, keys: keys, conns: {}, by_id: {}, secret: secret,
         counted_since_ms: 0, trials: 0, retries: 0, source_trials: {}, opened_since_ms: 0, opened: 0, is_busy: false, is_full: false)
     H3Server {
         udp_fd: sock.fd,
@@ -405,7 +409,7 @@ fn _h3_open(mut live: _H3ServerLive, cid: [u8], original_cid: [u8], data: [u8], 
     val name = bytes_to_hex(own)
     if own.len() != H3_CID_BYTES or live.by_id.contains(name):
         return
-    val handle = quic_handle_accept(own, cid, original_cid, live.cfg)
+    val handle = quic_handle_accept(own, cid, original_cid, live.cfg, live.keys)
     if handle <= 0 or not quic_handle_feed(handle, data):
         return
     val names = [name, from_addr + " " + bytes_to_hex(cid)]

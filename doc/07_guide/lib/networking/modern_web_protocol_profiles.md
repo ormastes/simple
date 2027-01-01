@@ -106,8 +106,20 @@ then the 30 seconds begin again. A slow link with a receive window far above 64 
 fail the second part although it still takes data. A client that fails is left with H3_EXCESSIVE_LOAD, and
 so is, without a word, one for which the socket takes no packet for 30 seconds.
 
+A certificate has an Ed25519 or a P-256 key. `quic_config_server_tls` takes the chain
+as DER, the server's own certificate first, and its private key: PKCS#8, for P-256 also
+SEC1, for Ed25519 also the 32 bytes alone. A key that does not belong to the certificate
+is refused, and `h3_server_new` returns a closed server. `more_identities` of the
+`QuicConfig` adds certificates of the other kind; a client gets the first one whose
+signature algorithm it offers, and the alert handshake_failure when it offers none.
+The certificates are read once, at the start of the server.
+
+P-256 is the kind that browsers take, but none has been tried. OpenSSL 3.5.5
+has checked such a handshake and its certificate. Our own client also checks P-256
+certificates, with ECDSA and SHA-256; it refuses chains with RSA or P-384 keys, which
+most public authorities use.
+
 Do not put `H3Server` or `QuicServer` in front of clients, and do not advertise H3.
-No browser can connect: the server has only Ed25519 certificates, and browsers do not
-take them. Missing are also key updates, a change of the client's address, and memory that a compiled program gives back when
+Missing are key updates, a change of the client's address, and memory that a compiled program gives back when
 a client leaves. The list is kept in the tracking row
 `http3_server_is_not_complete_2026-12-26`. Use the HTTP/1.1 and HTTP/2 servers.

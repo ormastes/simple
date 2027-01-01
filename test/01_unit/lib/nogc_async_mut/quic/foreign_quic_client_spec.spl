@@ -6,10 +6,36 @@
 use std.spec.{describe, it, expect, pending}
 use std.io_runtime.{env_get, process_run_timeout}
 
+fn has_openssl() -> bool:
+    val (help, more, _) = process_run_timeout("openssl", ["s_client", "-help"], 10000)
+    (help + more).contains("-quic")
+
+# The exit code and what openssl_client.shs prints in this mode.
+fn run(mode: text) -> text:
+    val (out, err, code) = process_run_timeout("sh", ["test/fixtures/http3/openssl_client.shs", env_get("SIMPLE_BINARY") ?? "bin/simple", mode], 120000)
+    "{code} {err}{out.trim()}"
+
 describe "the HTTP/3 server and OpenSSL's QUIC client":
+    it "finish the handshake with a P-256 certificate that OpenSSL checks up to its root":
+        if not has_openssl():
+            pending("BLOCKED: openssl with s_client -quic (3.2 or later) is not installed")
+        else:
+            expect(run("p256")).to_equal("0 request :method=GET :path=/ :scheme=https :authority=localhost\n" +
+                "ALPN protocol: h3\n" +
+                "Peer signing digest: SHA256\n" +
+                "Peer signature type: ecdsa_secp256r1_sha256\n" +
+                "Verification: OK\n" +
+                "answer 1 4 0 0 217 245 0 5 104 101 108 108 111")
+
+    it "end with the alert handshake_failure when the client takes no certificate of the server":
+        if not has_openssl():
+            pending("BLOCKED: openssl with s_client -quic (3.2 or later) is not installed")
+        else:
+            # 0x0100 for TLS alerts and the 40 of handshake_failure.
+            expect(run("refused")).to_equal("0 Received Frame: Connection close (transport)\n    Error Code: 296")
+
     it "finish the handshake, and a request and its answer pass":
-        val (help, more, _) = process_run_timeout("openssl", ["s_client", "-help"], 10000)
-        if not (help + more).contains("-quic"):
+        if not has_openssl():
             pending("BLOCKED: openssl with s_client -quic (3.2 or later) is not installed")
         else:
             val compiler = env_get("SIMPLE_BINARY") ?? "bin/simple"

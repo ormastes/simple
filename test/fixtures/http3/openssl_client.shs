@@ -1,18 +1,30 @@
 #!/bin/sh
-# usage: openssl_client.shs <simple> [crowded]
+# usage: openssl_client.shs <simple> [crowded|p256|refused]
 # OpenSSL's QUIC client sends the bytes of one HTTP/3 request (GET /, authority
 # "localhost") to serve.spl. Prints what the server saw and the bytes that came back.
+# "p256": the server has a P-256 certificate, which OpenSSL checks up to its root.
+# "refused": the same server, and a client that only takes RSA; prints how the server ends it.
 set -u
 dir=$(mktemp -d) || exit 2
 trap 'kill "$server" 2>/dev/null; rm -rf "$dir"' EXIT
 SIMPLE_EXECUTION_MODE=jit "$1" run test/fixtures/http3/serve.spl ${2:-} >"$dir/out" 2>"$dir/err" &
 server=$!
+case ${2:-} in
+    p256) check="-CAfile test/fixtures/http3/p256_root.pem -verify_return_error -verify_hostname localhost -sigalgs ecdsa_secp256r1_sha256" ;;
+    refused) check="-sigalgs rsa_pss_rsae_sha256" ;;
+    *) check="" ;;
+esac
 tries=0
 until port=$(sed -n 's/^port //p' "$dir/err") && [ -n "$port" ]; do
     tries=$((tries + 1))
     [ "$tries" -lt 600 ] && kill -0 "$server" 2>/dev/null || { echo "no server"; cat "$dir/err"; exit 1; }
     sleep 0.1
 done
+if [ "${2:-}" = refused ]; then
+    timeout 30 openssl s_client -quic -alpn h3 -connect "127.0.0.1:$port" -servername localhost $check -trace </dev/null >"$dir/client" 2>&1
+    grep -a -A1 "^Received Frame: Connection close" "$dir/client"
+    exit 0
+fi
 # With -adv the text {fin} alone ends the stream, end of input ends the connection.
 {
     until grep -q "Early Data" "$dir/client" 2>/dev/null || [ "$tries" -gt 700 ]; do tries=$((tries + 1)); sleep 0.1; done
@@ -20,9 +32,10 @@ done
     sleep 0.5
     printf '{fin}'
     sleep 2
-} | timeout 30 openssl s_client -quic -alpn h3 -adv -connect "127.0.0.1:$port" -servername localhost >"$dir/client" 2>"$dir/log"
+} | timeout 30 openssl s_client -quic -alpn h3 -adv -connect "127.0.0.1:$port" -servername localhost $check >"$dir/client" 2>"$dir/log"
 wait "$server"
 cat "$dir/out"
 grep -a "ALPN" "$dir/client"
+[ -z "$check" ] || grep -a "^Peer sign\|^Verification:" "$dir/client"
 # The answer follows the last line that s_client writes about the connection.
 echo "answer$(sed '1,/Early Data/d' "$dir/client" | tail -n +2 | od -An -v -tu1 | tr -s ' \n' ' ')"

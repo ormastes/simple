@@ -1,15 +1,18 @@
-# QUIC Ed25519 X.509 Certificate Verification and Fixture Builder
+# QUIC certificates and their keys: Ed25519, and ECDSA with P-256 and SHA-256
 #
 # Delegates X.509 DER parsing and RFC 5280 / RFC 6125 chain validation to the
 # shared library owners (`std.cert.x509_typed` and `std.common.net.cert_chain_policy`),
-# enforcing QUIC's Ed25519-only (OID 1.3.101.112) signature and key policy.
+# and enforces that every key and signature is of one of these two kinds.
 #
-# Zero C FFI, zero extern declarations, zero imports from src/os/tls13/*.
+# Ed25519 is pure Simple. P-256 signatures are made and checked by the runtime,
+# through std.common.crypto.ecdsa_p256. No imports from src/os/tls13/*.
 
 use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign, pure_ed25519_verify}
-use std.cert.x509_typed.{X509Cert}
+use std.common.crypto.ecdsa_p256.{ecdsa_p256_sign, ecdsa_p256_verify}
+use std.cert.x509_typed.{X509Cert, X509DerField, X509ParseResult, x509_der_fields, x509_parse_der}
 use std.common.net.cert_chain_policy.{CertRole, cert_chain_check}
 use std.common.string_core.{text_to_bytes}
+use nogc_async_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end}
 
 # Single-field numeric newtype (RFC 5280 validity comparisons; Unix seconds).
 pub struct QuicUnixTime:
@@ -17,7 +20,8 @@ pub struct QuicUnixTime:
 
 enum QuicCertVerifyOutcome:
     """Fail-closed result of verifying a peer certificate chain."""
-    Verified(leaf_ed25519_pub: [u8])
+    # 32 bytes of Ed25519, or the SubjectPublicKeyInfo of a P-256 key.
+    Verified(leaf_key: [u8])
     Rejected(reason: text)
 
 # PKCS#8 v1 Ed25519 Seed Extraction (RFC 8410)
@@ -89,14 +93,160 @@ fn _qcert_is_ed25519_sig_alg(cert: X509Cert) -> bool:
 fn _qcert_is_ed25519_spki(cert: X509Cert) -> bool:
     _qcert_is_ed25519_oid(cert.spki_alg_oid) and cert.spki_params.len() == 0 and cert.spki_key.len() == 32
 
-fn _quic_verify_ed25519_link(child: X509Cert, issuer: X509Cert) -> Result<bool, text>:
+# A P-256 key as SubjectPublicKeyInfo, up to the 64 bytes of its point.
+val _QCERT_P256_SPKI_HEAD: [u8] = [
+    0x30u8, 0x59u8, 0x30u8, 0x13u8, 0x06u8, 0x07u8, 0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x02u8, 0x01u8,
+    0x06u8, 0x08u8, 0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x03u8, 0x01u8, 0x07u8,
+    0x03u8, 0x42u8, 0x00u8, 0x04u8
+]
+
+fn _qcert_is_p256_spki(cert: X509Cert) -> bool:
+    cert.spki.len() == 91 and _qcert_bytes_eq(_qcert_slice(cert.spki, 0, 27), _QCERT_P256_SPKI_HEAD)
+
+fn _qcert_is_p256_sig_alg(cert: X509Cert) -> bool:
+    # ecdsa-with-SHA256, without parameters (RFC 5758 3.2).
+    _qcert_bytes_eq(cert.sig_alg, [0x06u8, 0x08u8, 0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x04u8, 0x03u8, 0x02u8])
+
+fn quic_ecdsa_signature_to_der(fixed: [u8]) -> [u8]:
+    """r and s, 32 bytes each, as TLS and X.509 write them (RFC 3279 2.2.3)."""
+    var body: [u8] = []
+    for start in [0, 32]:
+        var at = start
+        while at < start + 31 and fixed[at] == 0u8:
+            at = at + 1
+        # A number whose first bit is set would be negative.
+        var number: [u8] = if fixed[at] >= 0x80u8: [0u8] else: []
+        _qcert_append(number, _qcert_slice(fixed, at, start + 32 - at))
+        _qcert_append(body, _qcert_der_wrap(0x02, number))
+    _qcert_der_wrap(0x30, body)
+
+fn quic_ecdsa_signature_from_der(der: [u8]) -> Result<[u8], text>:
+    """r and s, 32 bytes each. Only the one DER form of a signature is taken."""
+    val outer = x509_der_fields(der)?
+    if outer.len() != 1 or outer[0].tag != 0x30u8:
+        return Err("malformed ECDSA signature")
+    val numbers = x509_der_fields(outer[0].value)?
+    if numbers.len() != 2:
+        return Err("malformed ECDSA signature")
+    var fixed: [u8] = []
+    for number in numbers:
+        val v = number.value
+        if number.tag != 0x02u8 or v.len() == 0 or v.len() > 33 or v[0] >= 0x80u8:
+            return Err("malformed ECDSA signature")
+        if v.len() > 1 and v[0] == 0u8 and v[1] < 0x80u8:
+            return Err("malformed ECDSA signature")
+        if v.len() == 33 and v[0] != 0u8:
+            return Err("malformed ECDSA signature")
+        for _ in 0..32 - v.len():
+            fixed.push(0u8)
+        val extra = if v.len() == 33: 1 else: 0
+        _qcert_append(fixed, _qcert_slice(v, extra, v.len() - extra))
+    Ok(fixed)
+
+fn quic_signature_holds(key: [u8], message: [u8], signature: [u8]) -> bool:
+    """Whether the owner of this key, as QuicCertVerifyOutcome.Verified has it, signed the message."""
+    if key.len() == 32:
+        return signature.len() == 64 and pure_ed25519_verify(key, message, signature)
+    # Of the check of the point nothing is kept.
+    val is_scratch = transient_scope_begin()
+    val holds = match quic_ecdsa_signature_from_der(signature):
+        case Err(_): false
+        case Ok(fixed): ecdsa_p256_verify(key, message, fixed) ?? false
+    if is_scratch:
+        transient_scope_pause()
+        transient_scope_end()
+    holds
+
+fn _quic_verify_link(child: X509Cert, issuer: X509Cert) -> Result<bool, text>:
+    if _qcert_is_p256_spki(issuer):
+        if not _qcert_is_p256_sig_alg(child):
+            return Err("signatureAlgorithm must be ecdsa-with-SHA256")
+        return Ok(quic_signature_holds(issuer.spki, child.signed, child.sig_value))
     if not _qcert_is_ed25519_spki(issuer):
-        return Err("issuer SPKI algorithm must be Ed25519")
+        return Err("issuer SPKI algorithm must be Ed25519 or P-256")
     if not _qcert_is_ed25519_sig_alg(child):
         return Err("signatureAlgorithm must be Ed25519")
     if child.sig_value.len() != 64:
         return Err("Ed25519 signatureValue must be 64 aligned bytes")
-    Ok(pure_ed25519_verify(issuer.spki_key, child.signed, child.sig_value))
+    Ok(quic_signature_holds(issuer.spki_key, child.signed, child.sig_value))
+
+# The key that a server signs its handshakes with
+
+class QuicServerKey:
+    # Of TLS 1.3 (RFC 8446 4.2.3): 0x0807 ed25519, 0x0403 ecdsa_secp256r1_sha256.
+    scheme: i64
+    # 32 bytes of Ed25519, or PKCS#8 with the public key of the certificate.
+    private_key: [u8]
+    public_key: [u8]
+    # What is sent with it, the certificate of this key first.
+    cert_chain: [[u8]]
+
+fn _qcert_p256_scalar(key: [u8]) -> Result<[u8], text>:
+    """The private number in PKCS#8 or SEC1 DER (RFC 5958, RFC 5915)."""
+    val outer = x509_der_fields(key)?
+    if outer.len() != 1 or outer[0].tag != 0x30u8:
+        return Err("malformed P-256 private key")
+    var fields = x509_der_fields(outer[0].value)?
+    if fields.len() >= 3 and fields[1].tag == 0x30u8:
+        # The algorithm is the one that a SubjectPublicKeyInfo names.
+        if fields[0].tag != 0x02u8 or fields[0].value.len() != 1 or fields[0].value[0] > 1u8:
+            return Err("malformed P-256 private key")
+        if not _qcert_bytes_eq(fields[1].value, _qcert_slice(_QCERT_P256_SPKI_HEAD, 4, 19)) or fields[2].tag != 0x04u8:
+            return Err("private key is not of P-256")
+        val inner = x509_der_fields(fields[2].value)?
+        if inner.len() != 1 or inner[0].tag != 0x30u8:
+            return Err("malformed P-256 private key")
+        fields = x509_der_fields(inner[0].value)?
+    if fields.len() < 2 or fields[0].tag != 0x02u8 or not _qcert_bytes_eq(fields[0].value, [1u8]):
+        return Err("malformed P-256 private key")
+    if fields[1].tag != 0x04u8 or fields[1].value.len() != 32:
+        return Err("malformed P-256 private key")
+    for field in fields:
+        if field.tag == 0xa0u8 and not _qcert_bytes_eq(field.value, _qcert_slice(_QCERT_P256_SPKI_HEAD, 13, 10)):
+            return Err("private key is not of P-256")
+    Ok(fields[1].value)
+
+fn _qcert_p256_pkcs8(scalar: [u8], spki: [u8]) -> [u8]:
+    """The one form that both runtimes read: PKCS#8 with the public key."""
+    var out: [u8] = [0x30u8, 0x81u8, 0x87u8, 0x02u8, 0x01u8, 0x00u8]
+    _qcert_append(out, _qcert_slice(spki, 2, 21))
+    _qcert_append(out, [0x04u8, 0x6du8, 0x30u8, 0x6bu8, 0x02u8, 0x01u8, 0x01u8, 0x04u8, 0x20u8])
+    _qcert_append(out, scalar)
+    _qcert_append(out, [0xa1u8, 0x44u8])
+    _qcert_append(out, _qcert_slice(spki, 23, 68))
+    out
+
+fn quic_server_key(cert_chain: [[u8]], private_key: [u8]) -> Result<QuicServerKey, text>:
+    """The key of the first certificate. Err unless the private key belongs to it."""
+    if cert_chain.len() == 0:
+        return Err("server cert_chain and ALPN must be non-empty")
+    match x509_parse_der(cert_chain[0]):
+        case X509ParseResult.Err(e): Err("server leaf cert invalid: {e}")
+        case X509ParseResult.Ok(leaf):
+            if _qcert_is_ed25519_spki(leaf):
+                val seed = quic_extract_ed25519_seed(private_key)?
+                if not _qcert_bytes_eq(ed25519_pubkey(seed), leaf.spki_key):
+                    return Err("server private key does not match leaf certificate")
+                return Ok(QuicServerKey(scheme: 0x0807, private_key: seed, public_key: leaf.spki_key, cert_chain: cert_chain))
+            if not _qcert_is_p256_spki(leaf):
+                return Err("server leaf cert invalid: SPKI algorithm must be Ed25519 or P-256")
+            val scalar = _qcert_p256_scalar(private_key)?
+            val key = QuicServerKey(scheme: 0x0403, private_key: _qcert_p256_pkcs8(scalar, leaf.spki), public_key: leaf.spki, cert_chain: cert_chain)
+            # The runtime refuses zero and what is not below the order of the curve. Not
+            # every runtime compares the two keys: the signature shows that they fit.
+            val message = text_to_bytes("does the key fit")
+            match quic_server_sign(key, message):
+                case Err(e): Err("server private key does not fit the leaf certificate: {e}")
+                case Ok(signature):
+                    if quic_signature_holds(key.public_key, message, signature): Ok(key) else: Err("server private key does not match leaf certificate")
+
+fn quic_server_sign(key: QuicServerKey, message: [u8]) -> Result<[u8], text>:
+    """The signature as CertificateVerify has it. The random number of a P-256
+    signature comes from the runtime: RFC 6979 in the C runtime, the system's
+    random source and the key in the Rust runtime."""
+    if key.scheme == 0x0807:
+        return Ok(pure_ed25519_sign(key.private_key, key.public_key, message))
+    Ok(quic_ecdsa_signature_to_der(ecdsa_p256_sign(key.private_key, message)?))
 
 pub fn quic_verify_peer_cert_chain(
     chain: [[u8]],
@@ -104,7 +254,7 @@ pub fn quic_verify_peer_cert_chain(
     expected_host: text,
     now: QuicUnixTime
 ) -> QuicCertVerifyOutcome:
-    """Verify an Ed25519 X.509 certificate chain against trust anchors and host."""
+    """Verify an X.509 certificate chain of Ed25519 and P-256 keys against trust anchors and host."""
     if chain.len() == 0:
         return QuicCertVerifyOutcome.Rejected(reason: "empty certificate chain")
     if trust_anchors.len() == 0:
@@ -114,15 +264,15 @@ pub fn quic_verify_peer_cert_chain(
     if expected_host.len() == 0:
         return QuicCertVerifyOutcome.Rejected(reason: "empty expected hostname")
 
-    match cert_chain_check(chain, trust_anchors, CertRole.Server(host: expected_host), now.seconds, _quic_verify_ed25519_link):
+    match cert_chain_check(chain, trust_anchors, CertRole.Server(host: expected_host), now.seconds, _quic_verify_link):
         case Err(reason):
             return QuicCertVerifyOutcome.Rejected(reason: reason)
         case Ok(leaf):
+            if _qcert_is_p256_spki(leaf):
+                return QuicCertVerifyOutcome.Verified(leaf_key: leaf.spki)
             if not _qcert_is_ed25519_spki(leaf):
-                return QuicCertVerifyOutcome.Rejected(reason: "certificate 0: SPKI algorithm must be Ed25519")
-            if not _qcert_is_ed25519_sig_alg(leaf):
-                return QuicCertVerifyOutcome.Rejected(reason: "certificate 0: signatureAlgorithm must be Ed25519")
-            return QuicCertVerifyOutcome.Verified(leaf_ed25519_pub: leaf.spki_key)
+                return QuicCertVerifyOutcome.Rejected(reason: "certificate 0: SPKI algorithm must be Ed25519 or P-256")
+            return QuicCertVerifyOutcome.Verified(leaf_key: leaf.spki_key)
 
 # Deterministic DER Ed25519 X.509 Fixture Builder (tests/self-signed servers)
 
@@ -266,4 +416,6 @@ pub fn quic_build_ed25519_cert_fixture(
 
 export QuicUnixTime, QuicCertVerifyOutcome
 export quic_extract_ed25519_seed
+export QuicServerKey, quic_server_key, quic_server_sign, quic_signature_holds
+export quic_ecdsa_signature_to_der, quic_ecdsa_signature_from_der
 export quic_verify_peer_cert_chain, quic_build_ed25519_cert_fixture

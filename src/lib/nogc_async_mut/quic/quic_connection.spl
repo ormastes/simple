@@ -20,10 +20,10 @@ use std.io.quic.quic_crypto.{
     derive_initial_secrets, quic_csprng_bytes,
     extract_raw_handshake_messages, quic_pn_replay_check
 }
-use std.io.quic.quic_cert_verify.{QuicUnixTime}
+use std.io.quic.quic_cert_verify.{QuicUnixTime, QuicServerKey}
 use std.io.quic.quic_tls13.{
-    QUIC_MAX_DATAGRAM, QuicPeerLimits, QuicTls13Config, QuicTls13Machine, QuicTls13FlightChunk,
-    quic_tls13_client_start, quic_tls13_server_new, quic_tls13_on_handshake_msg
+    QUIC_MAX_DATAGRAM, QuicPeerLimits, QuicTlsIdentity, QuicTls13Config, QuicTls13Machine, QuicTls13FlightChunk,
+    quic_tls13_client_start, quic_tls13_server_new, quic_tls13_server_with, quic_tls13_on_handshake_msg
 }
 use std.common.binary_inspect.{hex_to_bytes}
 use std.common.string_core.{text_to_bytes}
@@ -48,6 +48,8 @@ class QuicConfig:
     private_key_der_or_seed: [u8]
     trust_anchors: [[u8]]
     now_unix_seconds: i64
+    # More certificates of a server, for clients that do not take the one above.
+    more_identities: [QuicTlsIdentity] = []
 
 class QuicOutgoing:
     conn: QuicConnection
@@ -1225,13 +1227,14 @@ pub fn quic_connection_is_usable(conn: QuicConnection) -> bool:
 pub fn quic_accept(scid: text, config: QuicConfig) -> QuicConnection:
     """A server connection with one connection id for both sides of its packets."""
     val cid = _qfac_decode_cid(scid)
-    val handle = quic_handle_accept(cid, cid, [], config)
+    val handle = quic_handle_accept(cid, cid, [], config, [])
     if handle <= 0: _qfac_closed(true) else: QuicConnection { handle: handle, is_server: true, established: false, closed: false }
 
-fn quic_handle_accept(local_cid: [u8], first_cid: [u8], original_cid: [u8], config: QuicConfig) -> i64:
+fn quic_handle_accept(local_cid: [u8], first_cid: [u8], original_cid: [u8], config: QuicConfig, keys: [QuicServerKey]) -> i64:
     """A server connection that goes by local_cid, for a client whose first packet
     named first_cid. original_cid is what the client chose before a Retry packet told
-    it first_cid, whose token has proven its address; else nothing. 0 without one."""
+    it first_cid, whose token has proven its address; else nothing. keys are those of an
+    earlier server with this config, or none. 0 without a connection."""
     if not quic_provider_is_usable(quic_provider_check()) or _qfac_is_full():
         return 0
     if local_cid.len() == 0 or first_cid.len() == 0 or config.cert_chain.len() == 0 or config.private_key_der_or_seed.len() == 0 or config.now_unix_seconds <= 0:
@@ -1244,9 +1247,11 @@ fn quic_handle_accept(local_cid: [u8], first_cid: [u8], original_cid: [u8], conf
         local_cid: local_cid, expected_peer_cid: [],
         max_idle_timeout_ms: if config.max_idle_timeout > 0: config.max_idle_timeout else: 30000,
         initial_max_data: QUIC_CONNECTION_WINDOW, initial_max_stream_data: QUIC_STREAM_WINDOW,
-        initial_max_streams_bidi: QUIC_MAX_STREAMS, initial_max_streams_uni: QUIC_MAX_STREAMS, require_client_cert: false
+        initial_max_streams_bidi: QUIC_MAX_STREAMS, initial_max_streams_uni: QUIC_MAX_STREAMS, require_client_cert: false,
+        more_identities: config.more_identities
     )
-    match quic_tls13_server_new(tcfg):
+    val made: Result<QuicTls13Machine, text> = if keys.len() > 0: Ok(quic_tls13_server_with(tcfg, keys)) else: quic_tls13_server_new(tcfg)
+    match made:
         case Err(_): return 0
         case Ok(machine):
             var m = machine
