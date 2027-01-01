@@ -61,8 +61,9 @@ server keeps nothing for it, and the client comes again with the token, which is
 for its address and 10 seconds. At most 1000 Retry packets go out in a second. A client
 gets at most 25 datagrams read before its address is proven. What a stranger's datagram
 allocates goes into a scratch scope (`std.nogc_async_mut.sffi.transient`) and is given
-back at once, also in a compiled program. That works only while the application has no
-such scope open around `h3_server_process`.
+back at once, also in a compiled program. The application must not have such a scope open
+around `h3_server_process`: what the server keeps would be freed with it, and a later
+request would crash the process.
 Before a Handshake packet arrives, the server sends at most three times the bytes
 it got. A connection keeps at most 16 KiB of ClientHello and 128 gaps for each
 stream. The peer may send 64 KiB on a stream and 1 MiB in all ahead of what the
@@ -101,7 +102,8 @@ have more than 4 MiB. When all connections together have 32 MiB waiting, or thos
 address 8 MiB, each of them may have 512 KiB, for requests and again for answers, so each
 of the two stays below 64 MiB. A client has 30 seconds to take the next 16 KiB of what
 waits for it, or all of it when that is less, and to acknowledge what was sent before;
-then the 30 seconds begin again. One that does not is left with H3_EXCESSIVE_LOAD, and
+then the 30 seconds begin again. A slow link with a receive window far above 64 KiB can
+fail the second part although it still takes data. A client that fails is left with H3_EXCESSIVE_LOAD, and
 so is, without a word, one for which the socket takes no packet for 30 seconds.
 
 Do not put `H3Server` or `QuicServer` in front of clients, and do not advertise H3.
