@@ -1,0 +1,80 @@
+# @cover src/lib/nogc_sync_mut/js/wasm/wasm_numeric.spl
+# @cover src/lib/nogc_sync_mut/js/wasm/wasm_numeric_ops.spl
+# Prevention spec for wasm_interp_float_oracle_mismatch_2026-12-31:
+# Verifies f64 comparisons, min/max, copysign, rounding, sqrt, trunc/trunc_sat,
+# integer conversions (including non-canonical i32 slots), and f32 binary ops.
+
+use std.spec.*
+use std.nogc_sync_mut.js.wasm.wasm_numeric.{
+    WASM_I64_MIN, WASM_F64_CANON_NAN, wasm_f64_is_nan_bits
+}
+use std.nogc_sync_mut.js.wasm.wasm_numeric_ops.{wasm_numeric_unary, wasm_numeric_binary}
+
+describe "wasm_interp_float_oracle_mismatch_2026-12-31 prevention":
+    it "agrees with IEEE-754 on f64 comparisons including NaN and signed zeros":
+        var trap: [text] = [""]
+        val pos_zero: i64 = 0
+        val neg_zero: i64 = WASM_I64_MIN
+        val nan: i64 = WASM_F64_CANON_NAN
+        val one: i64 = 0x3FF0000000000000
+        val two: i64 = 0x4000000000000000
+        expect(wasm_numeric_binary(0x61, pos_zero, neg_zero, trap)).to_equal(1)
+        expect(wasm_numeric_binary(0x62, pos_zero, neg_zero, trap)).to_equal(0)
+        expect(wasm_numeric_binary(0x61, nan, nan, trap)).to_equal(0)
+        expect(wasm_numeric_binary(0x62, nan, nan, trap)).to_equal(1)
+        expect(wasm_numeric_binary(0x63, one, two, trap)).to_equal(1)
+        expect(wasm_numeric_binary(0x64, one, two, trap)).to_equal(0)
+        expect(wasm_numeric_binary(0x65, one, one, trap)).to_equal(1)
+        expect(wasm_numeric_binary(0x66, two, one, trap)).to_equal(1)
+
+    it "agrees with WebAssembly on f64 min, max, copysign, abs, neg":
+        var trap: [text] = [""]
+        val pos_zero: i64 = 0
+        val neg_zero: i64 = WASM_I64_MIN
+        val one: i64 = 0x3FF0000000000000
+        val neg_one: i64 = WASM_I64_MIN | 0x3FF0000000000000
+        expect(wasm_numeric_binary(0xA4, pos_zero, neg_zero, trap)).to_equal(neg_zero)
+        expect(wasm_numeric_binary(0xA5, pos_zero, neg_zero, trap)).to_equal(pos_zero)
+        expect(wasm_numeric_binary(0xA4, one, WASM_F64_CANON_NAN, trap)).to_equal(WASM_F64_CANON_NAN)
+        expect(wasm_numeric_binary(0xA5, WASM_F64_CANON_NAN, one, trap)).to_equal(WASM_F64_CANON_NAN)
+        expect(wasm_numeric_binary(0xA6, one, neg_zero, trap)).to_equal(neg_one)
+        expect(wasm_numeric_unary(0x99, neg_one, trap)).to_equal(one)
+        expect(wasm_numeric_unary(0x9A, one, trap)).to_equal(neg_one)
+
+    it "agrees with WebAssembly on f64 rounding, sqrt, and trunc/trunc_sat edge cases":
+        var trap: [text] = [""]
+        val neg_half: i64 = -4620693217682128896 # -0.5
+        val neg_zero: i64 = WASM_I64_MIN
+        val neg_one: i64 = WASM_I64_MIN | 0x3FF0000000000000
+        val two_half: i64 = 0x4004000000000000 # 2.5
+        val two: i64 = 0x4000000000000000
+        val four: i64 = 0x4010000000000000
+        expect(wasm_numeric_unary(0x9B, neg_half, trap)).to_equal(neg_zero)
+        expect(wasm_numeric_unary(0x9C, neg_half, trap)).to_equal(neg_one)
+        expect(wasm_numeric_unary(0x9D, neg_half, trap)).to_equal(neg_zero)
+        expect(wasm_numeric_unary(0x9E, neg_half, trap)).to_equal(neg_zero)
+        expect(wasm_numeric_unary(0x9E, two_half, trap)).to_equal(two)
+        expect(wasm_numeric_unary(0x9F, four, trap)).to_equal(two)
+        expect(wasm_f64_is_nan_bits(wasm_numeric_unary(0x9F, neg_one, trap))).to_equal(true)
+        # Non-trapping trunc_sat on NaN and +/-inf
+        val pos_inf: i64 = 0x7FF0000000000000
+        val neg_inf: i64 = WASM_I64_MIN | 0x7FF0000000000000
+        expect(wasm_numeric_unary(0x102, WASM_F64_CANON_NAN, trap)).to_equal(0)
+        expect(wasm_numeric_unary(0x102, pos_inf, trap)).to_equal(2147483647)
+        expect(wasm_numeric_unary(0x102, neg_inf, trap)).to_equal(-2147483648)
+        expect(wasm_numeric_unary(0x106, pos_inf, trap)).to_equal(9223372036854775807)
+        expect(wasm_numeric_unary(0x106, neg_inf, trap)).to_equal(WASM_I64_MIN)
+
+    it "wraps i32 slots on f64.convert_i32_s/f32.convert_i32_s and handles f32 binary ops":
+        var trap: [text] = [""]
+        # Non-canonical upper bits in an i32 slot holding 0 in low 32 bits must still convert to 0.0
+        val dirty_zero: i64 = 0x100000000
+        expect(wasm_numeric_unary(0xB7, dirty_zero, trap)).to_equal(0)
+        expect(wasm_numeric_unary(0xB2, dirty_zero, trap)).to_equal(0)
+        # f32 1.5 op 2.0
+        val f32_1_5: i64 = 0x3FC00000
+        val f32_2_0: i64 = 0x40000000
+        expect(wasm_numeric_binary(0x92, f32_1_5, f32_2_0, trap)).to_equal(0x40600000)
+        expect(wasm_numeric_binary(0x93, f32_1_5, f32_2_0, trap)).to_equal(0xBF000000)
+        expect(wasm_numeric_binary(0x94, f32_1_5, f32_2_0, trap)).to_equal(0x40400000)
+        expect(wasm_numeric_binary(0x95, f32_1_5, f32_2_0, trap)).to_equal(0x3F400000)

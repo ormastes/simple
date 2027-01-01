@@ -1,0 +1,34 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/kernel_launch.spl
+# Reproducer for kernel_launch_dim_needs_annotation_2026-12-31:
+# `block: f.to_i64() / 2` and `val g = if c: 2 else: 3` followed by `grid: g`
+# must be accepted without an explicit type annotation.
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+
+val HEADER = "fn gpu_launch_emulated(grid: (i64, i64, i64), block: (i64, i64, i64), kernel: fn()) -> i64:\n    0\n" +
+    "fn k(n: i64):\n    print \"k\"\n"
+
+fn hard_errors(params: text, body: text) -> text:
+    val src = HEADER + "fn probe(" + params + "):\n    " + body + "\n"
+    val parsed = parse_full_frontend(src, "testdata/kl_repro.spl", "kl_repro", Logger(level: 0))
+    var lowering = HirLowering.with_filename("testdata/kl_repro.spl")
+    val _ = lowering.lower_module(parsed)
+    var hard: [text] = []
+    for i in 0..lowering.diagnostic_recovered.len():
+        if not lowering.diagnostic_recovered[i]:
+            hard.push(lowering.errors[i].message)
+    hard.join("; ")
+
+describe "kernel_launch_dim_needs_annotation_2026-12-31 reproducer":
+    it "accepts block: f.to_i64() / 2 without an annotation":
+        expect(hard_errors("f: f64", "k<<<grid: 2, block: f.to_i64() / 2>>>(5)")).to_equal("")
+
+    it "accepts val g = if c: 2 else: 3 followed by grid: g without an annotation":
+        expect(hard_errors("c: bool", "val g = if c: 2 else: 3\n    k<<<grid: g, block: 1>>>(5)")).to_equal("")
+
+    it "accepts inline if-else and local bound to f.to_i64() / 2":
+        expect(hard_errors("c: bool, f: f64", "val b = f.to_i64() / 2\n    k<<<grid: if c: 2 else: 3, block: b>>>(5)")).to_equal("")

@@ -1,0 +1,84 @@
+# @cover src/compiler/80.driver/driver_api_interpret.spl
+# Prevention spec for smf_stale_row_stops_simple_run_2026-12-31:
+# Verifies that while stale rows after source edits (body or interface) cleanly
+# miss for full interpret fallback, unchanged sources whose manifest row carries
+# a wrong or missing interface digest are STILL refused fail-closed.
+
+use std.spec.*
+use std.io_runtime.{dir_create_all, hash_text}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_write_bytes, file_delete}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_sync_mut.script_cache.bg_cache_builder.{script_cache_host_triple}
+use compiler.driver.smf_writer.{SmfBuildOptions, SmfDependencyEntry, Target, generate_smf_with_options}
+use compiler.driver.driver_aot_smf_output.{smf_unit_identity_bytes_v1}
+use compiler.driver.cache.cache_validator.{get_source_content_hash}
+use compiler.driver.watcher.smf_manifest.{
+    update_smf_manifest_entry, load_smf_manifest_default_checked,
+    smf_manifest_find, smf_manifest_remove, save_smf_manifest
+}
+use compiler.driver.driver_api_interpret.{smf_cached_admit_path}
+
+val DIR: text = "build/smf"
+val TRIPLE: text = script_cache_host_triple()
+val BASE_SRC: text = "fn calc(x: i64) -> i64:\n    x * 2\n"
+
+fn _src(tag: text) -> text:
+    "{DIR}/stale_prev_{getpid()}_{tag}.spl"
+
+fn _smf(tag: text) -> text:
+    "{DIR}/stale_prev_{getpid()}_{tag}.smf"
+
+fn _record(tag: text) -> bool:
+    dir_create_all(DIR)
+    file_atomic_write(_src(tag), BASE_SRC)
+    var opts = SmfBuildOptions.create(Target.host())
+    opts.source_hash = hash_text(BASE_SRC)
+    opts.deps = [SmfDependencyEntry(module_path: _src(tag), content_hash: get_source_content_hash(_src(tag)))]
+    opts.unit_identity_bytes = smf_unit_identity_bytes_v1(BASE_SRC, TRIPLE, "dev", [])
+    file_write_bytes(_smf(tag), generate_smf_with_options([0xC3], opts))
+    update_smf_manifest_entry(_src(tag), _smf(tag), hash_text(BASE_SRC), "llvm", 2,
+        false, true, false, "dev", [], TRIPLE)
+
+fn _tamper_iface(tag: text, bad_digest: text) -> bool:
+    if val Ok(m0) = load_smf_manifest_default_checked():
+        if val Some(existing) = smf_manifest_find(m0, _src(tag)):
+            var tampered = existing
+            tampered.iface_digest = bad_digest
+            var m1 = m0
+            m1.entries[_src(tag)] = tampered
+            return save_smf_manifest(m1, "{DIR}/manifest.sdn")
+    false
+
+fn _cleanup(tag: text):
+    file_delete(_src(tag))
+    file_delete(_smf(tag))
+    if val Ok(manifest) = load_smf_manifest_default_checked():
+        val _ = save_smf_manifest(smf_manifest_remove(manifest, _src(tag)), "{DIR}/manifest.sdn")
+
+describe "smf_stale_row_stops_simple_run_2026-12-31 prevention":
+    it "refuses unchanged source when manifest row carries a corrupted iface digest":
+        expect(_record("corrupt")).to_equal(true)
+        expect(_tamper_iface("corrupt", "sha256:deadbeef")).to_equal(true)
+        val r = smf_cached_admit_path(_src("corrupt"))
+        expect(r.is_err()).to_equal(true)
+        expect(r.unwrap_err().contains("SMF-E-IFACE-MISMATCH")).to_equal(true)
+        _cleanup("corrupt")
+
+    it "refuses unchanged source when manifest row has an absent iface digest":
+        expect(_record("absent")).to_equal(true)
+        expect(_tamper_iface("absent", "")).to_equal(true)
+        val r = smf_cached_admit_path(_src("absent"))
+        expect(r.is_err()).to_equal(true)
+        expect(r.unwrap_err().contains("SMF-E-IFACE-MISSING")).to_equal(true)
+        _cleanup("absent")
+
+    it "misses on body-only edit and admits unchanged valid row":
+        expect(_record("valid")).to_equal(true)
+        val ok_r = smf_cached_admit_path(_src("valid"))
+        expect(ok_r.is_ok()).to_equal(true)
+        expect(ok_r.unwrap()).to_equal(Some(_smf("valid")))
+        file_atomic_write(_src("valid"), "fn calc(x: i64) -> i64:\n    x * 3\n")
+        val miss_r = smf_cached_admit_path(_src("valid"))
+        expect(miss_r.is_ok()).to_equal(true)
+        expect(miss_r.unwrap().?).to_equal(false)
+        _cleanup("valid")
