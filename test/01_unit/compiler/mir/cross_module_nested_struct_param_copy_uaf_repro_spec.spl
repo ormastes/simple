@@ -1,0 +1,129 @@
+# @cover src/compiler/50.mir/_MirLoweringStmts/value_copy_resources_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+# @req REQ-SSPEC-LOCAL-001
+"""
+# Cross-module unimported nested value-struct entry copy must not UAF caller arrays
+
+Reproducer spec for the native LLVM SIGSEGV uncovered in DBFS
+(`DbFsDriver._commit_inode_bytes_to_device_locked` crashing at `0x63`/`0x66`
+after `DbFsDriver._check_change` in `namespace_io.spl` freed `self.wal.entries`).
+
+Root cause:
+  - `struct_symbol_for_layout_key` only checked `self.symbols.lookup_or_invalid(bare)`
+    (lexical scope of the current module). When a consumer module imported `Outer`
+    (e.g. `DbFsDriver`) without also importing nested value-struct `Inner` (e.g.
+    `SharedWal` behind `type DbfsWal = SharedWal`), `copy_struct_value_recursive`
+    failed to resolve `Inner` and shallow-aliased `outer.inner`.
+  - On exit, `m6_emit_copied_struct_container_field_frees_depth_v1` resolved `Inner`
+    via `rsf_rebound_field_type_v1` (`lookup_qualified_type_raw`) without checking
+    whether entry copy had actually cloned `Inner`, freeing the caller's
+    `outer.inner.entries` via `rt_array_free` and leaving a dangling pointer.
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.{describe, it, expect, step}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val MOD_WAL = """
+pub struct WalEntry:
+    id: i64
+    tag: text
+
+pub struct SharedWal:
+    entries: [WalEntry]
+    seq: i64
+
+impl SharedWal:
+    static fn new() -> SharedWal:
+        SharedWal(entries: [], seq: 1)
+
+    static fn with_seed() -> SharedWal:
+        SharedWal(entries: [WalEntry(id: 1, tag: "seed")], seq: 2)
+"""
+
+val MOD_ALIAS = """
+use cm_uaf_wal.{SharedWal}
+
+pub type DbfsWal = SharedWal
+"""
+
+val MOD_DRIVER = """
+use cm_uaf_wal.{SharedWal}
+use cm_uaf_alias.{DbfsWal}
+
+pub struct MiniDriver:
+    name: text
+    inst_id: i64
+    wal: DbfsWal
+    read_only: bool
+
+impl MiniDriver:
+    static fn open_empty() -> MiniDriver:
+        MiniDriver(name: "d", inst_id: 1, wal: SharedWal.new(), read_only: false)
+
+    static fn open_seeded() -> MiniDriver:
+        MiniDriver(name: "s", inst_id: 2, wal: SharedWal.with_seed(), read_only: false)
+
+    fn commit_like(payload: text) -> i64:
+        # Runs inside the defining module where SharedWal IS lexically imported,
+        # so entry copy deep-clones self.wal and self.wal.entries.
+        self.inst_id * 100 + self.wal.entries.len() * 10 + payload.len()
+"""
+
+# Extension module: imports ONLY MiniDriver (not SharedWal, DbfsWal, or WalEntry),
+# mirroring src/lib/nogc_sync_mut/db/dbfs_driver/namespace_io.spl.
+val MOD_EXT = """
+use cm_uaf_driver.{MiniDriver}
+
+impl MiniDriver:
+    fn check_change() -> Result<bool, text>:
+        if self.read_only:
+            return Err("ro")
+        Ok(true)
+
+    fn write_step(payload: text) -> i64:
+        val ok = self.check_change()
+        if ok.is_err():
+            return -1
+        # Allocate strings and byte buffers that reuse any prematurely freed array slot.
+        var scratch: [u8] = []
+        var i: i64 = 0
+        while i < payload.len():
+            scratch.push(0x66u8)
+            i = i + 1
+        val dummy = "/" + payload + "/extra"
+        self.commit_like(payload) + scratch.len() - dummy.len() + dummy.len()
+"""
+
+val MOD_MAIN = """
+use cm_uaf_driver.{MiniDriver}
+use cm_uaf_ext.*
+
+fn main() -> i64:
+    val d1 = MiniDriver.open_empty()
+    val a1 = d1.write_step("first")
+    val a2 = d1.write_step("content")
+    val a3 = d1.write_step("third")
+    print "empty {a1} {a2} {a3}"
+
+    val d2 = MiniDriver.open_seeded()
+    var sum: i64 = 0
+    for i in 0..20:
+        sum = sum + d2.write_step("first")
+    print "seeded {sum}"
+    0
+"""
+
+describe "Cross-module unimported nested struct param copy UAF reproducer":
+    it "does not free caller nested-struct array when consumer module omits nested struct import":
+        step("Compile 5-module DBFS-shaped program natively and execute under glibc M_PERTURB")
+        val out = native_modules_output(
+            ["cm_uaf_wal", "cm_uaf_alias", "cm_uaf_driver", "cm_uaf_ext", "cm_uaf_main"],
+            [MOD_WAL, MOD_ALIAS, MOD_DRIVER, MOD_EXT, MOD_MAIN],
+            "cm_nested_struct_uaf_repro"
+        )
+        # empty: inst_id=1, entries.len=0 -> commit_like(p) + p.len() = 100 + 2*p.len()
+        # "first"(5)->110, "content"(7)->114, "third"(5)->110
+        # seeded: inst_id=2, entries.len=1 -> 200 + 10 + 5 + 5 = 220 * 20 = 4400
+        expect(out).to_equal("empty 110 114 110\nseeded 4400\n")

@@ -658,3 +658,18 @@ Admission half fixed the same day; see the next section.
   `moduleloader_load_validated` have no callers). Spec:
   `test/01_unit/compiler/80.driver/smf_interpret_cache_default_writer_admit_spec.spl`.
   Bug: `doc/08_tracking/bug/smf_interpret_cache_never_admits_default_writer_rows_2026-12-12.md`.
+
+## Seed link of a binary with the SMF loader (2026-12-31)
+
+- The host symbol table in `src/runtime/runtime_alloc_observer.c` holds weak
+  references, and a weak reference does not extract an archive member. A lazy
+  link therefore leaves listed names without an address, and the loaded module
+  fails only when it looks one up.
+- `linker.rs` decides by symbol table (`objects_reference_smf_host_table`): the
+  core-C archive is then linked with `--whole-archive`, native-all with exact
+  `-u` roots, because its LLVM registration constructors must stay out. A
+  program without the loader links exactly as before (hello world:
+  byte-identical).
+- Count after a link: `nm <binary>`, listed names of kind `w`. `smf_run` on
+  core-C: 495 before, 286 after. The rest is not in the seed's core-C archive:
+  `doc/08_tracking/bug/db/seed_core_c_archive_lacks_listed_host_symbols_2026-12-31.sdn`.

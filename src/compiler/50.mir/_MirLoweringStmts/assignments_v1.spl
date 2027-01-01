@@ -636,7 +636,7 @@ impl MirLowering:
                                     # already-tagged/str/array/dict local, and
                                     # it marks its result so the marker
                                     # propagation below re-marks the target.
-                                    assigned_value = self.box_runtime_value(self.box_unit_for_any_v1(assigned_value))
+                                    assigned_value = self.box_runtime_value(self.box_value_for_any_v1(assigned_value, assigned_expression_v1(value_kind, span)))
                                 case HirTypeKind.TypeParam(_, _):
                                     if not self.current_fn_is_class_erased_container_method_v1():
                                         assigned_value = self.box_runtime_value(self.box_unit_for_any_v1(assigned_value))
@@ -662,9 +662,11 @@ impl MirLowering:
                 # inferred as one from its literal, was decoded with the full
                 # check above. What gets here has only a carrier type, and an
                 # i64 carrier may hold a handle.
-                if assign_keep_declared_any == None and not local_was_runtime_value and self.local_is_unbound_type_param_word(assigned_value):
+                if assign_keep_declared_any == None and not local_was_runtime_value:
                     if val scalar_slot_type = self.local_mir_type_of(local):
-                        if self.mir_type_is_scalar_numeric(Some(scalar_slot_type)) or self.mir_type_is_bool_or_char_v1(scalar_slot_type):
+                        if self.local_is_unbound_type_param_word(assigned_value) and (self.mir_type_is_scalar_numeric(Some(scalar_slot_type)) or self.mir_type_is_bool_or_char_v1(scalar_slot_type)):
+                            assigned_value = self.decode_erased_word_v1(assigned_value, scalar_slot_type)
+                        elif scalar_slot_type.kind == MirTypeKind.F64 or scalar_slot_type.kind == MirTypeKind.F32:
                             assigned_value = self.decode_erased_word_v1(assigned_value, scalar_slot_type)
                 # If `local` already uses the tagged-text contract (e.g. an i64
                 # slice/renderer var), normalize any untagged text RHS so the
@@ -1125,8 +1127,22 @@ impl MirLowering:
                                             val opt_is_place = mir_expr_kind_may_alias_place(opt_rhs_expr.kind) or self.local_is_symbol_bound(assigned_field_value)
                                             if opt_inner_layout != "" and opt_is_place and not self.m6_store_source_is_dead_movable_v1(opt_rhs_expr):
                                                 assigned_field_value = self.copy_optional_struct_handle_v1(assigned_field_value, declared_field_type, opt_inner_layout)
+                                    val field_was_erased_opt = self.local_is_erased_type_param_option_v1(assigned_field_value)
                                     assigned_field_value = self.ensure_option_handle(assigned_field_value, declared_field_type)
                                     assigned_field_value = self.coerce_int_option_to_float_option_v1(field_before_opt, assigned_field_value, declared_field_type, field_int_opt_src_hir)
+                                    if not self.is_class_erased_container_owner_v1(owner_name) and self.hir_type_is_bare_type_param(opt_inner) and not field_was_erased_opt:
+                                        var field_enc_inner: HirType? = None
+                                        if val prev_fsrc = field_int_opt_src_hir:
+                                            match prev_fsrc.kind:
+                                                case HirTypeKind.Optional(fi_inner): field_enc_inner = Some(fi_inner)
+                                                case _: field_enc_inner = Some(prev_fsrc)
+                                        if field_enc_inner == None:
+                                            if val sub_field = self.generic_instance_field_substituted(owner_name, receiver, field_index):
+                                                match sub_field.kind:
+                                                    case HirTypeKind.Optional(si_inner): field_enc_inner = Some(si_inner)
+                                                    case _: ()
+                                        if field_enc_inner != None:
+                                            assigned_field_value = self.encode_option_handle_for_erased_param_field_v1(assigned_field_value, field_enc_inner, declared_field_type)
                                 case HirTypeKind.TypeParam(_, _):
                                     assigned_field_value = self.adapt_class_erased_field_store_v1(owner_name, assigned_field_value, base, receiver, declared_field_type)
                                     if not self.is_class_erased_container_owner_v1(owner_name):
@@ -1227,10 +1243,14 @@ impl MirLowering:
                                             self.check_result_slot_payload_records(value_local, slot, "Result dict value", target.span)
                                             if slot.kind == HirTypeKind.Char:
                                                 dict_value = self.coerce_local_to_char_v1(dict_value, target.span)
-                                            elif slot.kind == HirTypeKind.Any or (self.hir_type_is_bare_type_param(slot) and not self.current_fn_is_class_erased_container_method_v1()):
+                                            elif slot.kind == HirTypeKind.Any:
+                                                dict_value = self.box_value_for_any_v1(dict_value, assigned_expression_v1(value_kind, target.span))
+                                            elif (self.hir_type_is_bare_type_param(slot) and not self.current_fn_is_class_erased_container_method_v1()):
                                                 dict_value = self.box_unit_for_any_v1(dict_value)
                                             elif self.is_scalar_optional_type(slot):
                                                 dict_value = self.scalar_option_slot_word_v1(dict_value, slot)
+                                            elif self.is_text_optional_type_v1(slot):
+                                                dict_value = self.scalar_option_word_v1(dict_value, false)
                                             else:
                                                 dict_value = self.option_payload_for_slot_v1(assigned_expression_v1(value_kind, target.span), dict_value, slot)
                                 case _: ()
@@ -1346,7 +1366,9 @@ impl MirLowering:
                             case HirTypeKind.Array(elem_ty, _):
                                 self.check_result_slot_payload_records(value_local, elem_ty, "Result array element", target.span)
                             case _: ()
-                var elem_value = if op.?: value_local else: self.option_record_element_payload_v1(receiver, assigned_expression_v1(value_kind, target.span), value_local)
+                # `var q: [any] = [7]` still has the integer type of its literal here.
+                val any_place = self.place_is_list_v1(base) and not self.local_is_untyped_list_v1(receiver.id)
+                var elem_value = if op.? or any_place: value_local else: self.option_record_element_payload_v1(receiver, assigned_expression_v1(value_kind, target.span), value_local)
                 if op.? and self.array_receiver_is_u64_v1(receiver):
                     # A `[u64]` slot is a raw word; the tagged read below would
                     # shift it. This also needs no box for a wide value.
@@ -1421,7 +1443,7 @@ impl MirLowering:
                         self.remember_local_hir_type(elem_value.id, HirType(kind: HirTypeKind.Any, span: target.span), 0, 0)
                     elif self.place_is_list_v1(base) or self.local_is_untyped_list_v1(receiver.id):
                         self.warn_any_record_local_v1(elem_value, "index store", Some(target.span))
-                        elem_value = self.box_unit_for_any_v1(elem_value)
+                        elem_value = self.box_value_for_any_v1(elem_value, assigned_expression_v1(value_kind, target.span))
                 self.note_container_elem_type(receiver, elem_value)
                 if self.array_receiver_is_f64_v1(receiver) and self.local_is_raw_f64_v1(elem_value):
                     # Packed f64 lane: the provider stores the raw double in a

@@ -178,6 +178,14 @@ impl MirLowering:
     fn local_is_untyped_list_v1(local_id: i64) -> bool:
         if val known = self.find_local_hir_type(local_id): self.hir_is_untyped_list_v1(known) else: false
 
+    fn local_holds_any_values_v1(local_id: i64) -> bool:
+        """An untyped list, or a dict declared with `any` values."""
+        if val known = self.find_local_hir_type(local_id):
+            match known.kind:
+                case HirTypeKind.Dict(_, value): return value.kind == HirTypeKind.Any
+                case _: return self.hir_is_untyped_list_v1(known)
+        false
+
     fn literal_element_word_v1(local: LocalId) -> text:
         """What a lowered element is, as far as its local tells."""
         if self.local_is_str(local): return "text"
@@ -288,7 +296,7 @@ impl MirLowering:
         # A `list` holds elements of any kind: one store says nothing about the others.
         # Bug: native_declared_list_local_takes_first_element_kind_2026-12-24
         self.infer_empty_array_elem_hir_type(container, value_local)
-        val holds_any = self.local_is_untyped_list_v1(container.id)
+        val holds_any = self.local_holds_any_values_v1(container.id)
         val vt = if holds_any: None else: self.local_mir_type_of(value_local)
         # Presence test does not unwrap; .kind and the concrete
         # runtime_elem_value_type slot need the payload (4710b22a991 class).
@@ -964,6 +972,15 @@ impl MirLowering:
             if self.local_is_list_element_word_v1(left) and self.local_is_list_element_word_v1(right):
                 return (self.decode_erased_word_v1(left, MirType.i64()), self.decode_erased_word_v1(right, MirType.i64()))
         if left_erased == right_erased:
+            if not left_erased:
+                val lm = self.local_mir_type_of(left) ?? MirType.unit()
+                val rm = self.local_mir_type_of(right) ?? MirType.unit()
+                val left_is_f = lm.kind == MirTypeKind.F64 or lm.kind == MirTypeKind.F32
+                val right_is_f = rm.kind == MirTypeKind.F64 or rm.kind == MirTypeKind.F32
+                if left_is_f and rm.kind == MirTypeKind.I64:
+                    return (left, self.decode_erased_word_v1(right, lm))
+                if right_is_f and lm.kind == MirTypeKind.I64:
+                    return (self.decode_erased_word_v1(left, rm), right)
             return (left, right)
         val other = if left_erased: right else: left
         if self.is_runtime_value_local(other.id) or self.local_is_str(other) or self.runtime_array_locals.contains(other.id) or self.runtime_dict_locals.contains(other.id):
@@ -1592,7 +1609,10 @@ impl MirLowering:
                     case _: ()
                 val hir_v_concrete = not hir_v_skip and not self.hir_type_mentions_type_param(hir_v, self.symbols)
                 val hir_v_disc = _sffi_enum_discriminant<MirTypeKind>(hir_v_mir.kind)
-                if hir_v_concrete and (hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Bool) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Array(MirType.i64(), 0)) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Slice(MirType.i64())) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Dict(MirType.i64(), MirType.i64())) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.F64) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.F32) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Char) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.U64) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Struct(SymbolId(id: 0))) or self.mir_type_is_str(hir_v_mir)):
+                val hir_v_is_fnptr = match hir_v_mir.kind:
+                    case MirTypeKind.FuncPtr(_): true
+                    case _: false
+                if hir_v_concrete and (hir_v_is_fnptr or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Bool) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Array(MirType.i64(), 0)) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Slice(MirType.i64())) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Dict(MirType.i64(), MirType.i64())) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.F64) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.F32) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Char) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.U64) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Struct(SymbolId(id: 0))) or self.mir_type_is_str(hir_v_mir)):
                     dict_result_type = hir_v_mir
         if _sffi_enum_discriminant<MirTypeKind>(dict_result_type.kind) == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.I64):
             if val noted_value_type = self.noted_runtime_elem_type(base_local):

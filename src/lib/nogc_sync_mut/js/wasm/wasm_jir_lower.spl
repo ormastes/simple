@@ -1,0 +1,1165 @@
+# reason: WebAssembly opcodes, code indices and JIR register indices are wire
+# scalars by specification; a newtype per slot would box every one of them.
+#![allow(primitive_api)]
+# WebAssembly -> JIR v1 producer (todo 584).
+#
+# Lowers the decoder's flat code (wasm_module.spl) to the shared JIR container
+# (std.common.exec_contract.jir_v1). It never goes through Simple source.
+# Design: doc/05_design/compiler/jit/shared_hotspot_execution_service.md §8.7.
+#
+# The decoder checks stack heights but not operand types, so this file types
+# every operand itself, over reachable code only. A function that does not
+# type-check, or that needs something JIR lacks, is refused with a named
+# reason ("wasm-jir-..."); the caller keeps it in the interpreter.
+#
+# Module layout: lowered functions, then one entry thunk per published
+# function, then the host's memory accessors.
+#
+# Linear memory: page 0 of the JIR memory is a mailbox; WebAssembly address `a`
+# is JIR address `a + 65536`, and the offset is added without wrapping, so
+# guest code can not name the mailbox and an access past the guest's memory is
+# an access past the JIR memory. Mailbox slots: see MAILBOX_* below.
+#
+# Fuel: each function counts the interpreter's steps in a register, one
+# constant per block. A function that returns i32 or nothing hands its count
+# back in the high half of its i64 result; the others add it to the mailbox.
+
+use std.common.exec_contract.jir_v1.*
+use std.nogc_sync_mut.js.wasm.wasm_module.*
+
+pub val WASM_JIR_MAX_PARAMS: i64 = 5
+pub val WASM_JIR_MAX_FUNCS: i64 = 96
+pub val WASM_JIR_MAX_MEMORY_PAGES: i64 = 256
+# Per function: registers * blocks bounds the validator's work.
+val MAX_REGS: i64 = 256
+val MAX_BLOCKS: i64 = 512
+# Per function, and per module.
+val MAX_INSTS: i64 = 8192
+# local slots + operand slots; 12001 such frames fit in WASM_MAX_STACK_SLOTS,
+# so only the call depth can exhaust the interpreter's stack.
+val MAX_FRAME_SLOTS: i64 = 340
+# Per module as well as per function. Lowering, encoding and compiling this much
+# takes about a second at worst (hostile bodies, seed JIT host, 2026-12-31).
+val MAX_CODE_SLOTS: i64 = 8192
+val MAX_BR_TABLE: i64 = 256
+val MAX_CALL_DEPTH: i64 = 12000
+val MAX_USED_GLOBALS: i64 = 16
+
+pub val MAILBOX_STEPS: i64 = 0
+pub val MAILBOX_DIRTY_LO: i64 = 8
+pub val MAILBOX_DIRTY_HI: i64 = 16
+val MAILBOX_SCRATCH: i64 = 24
+pub val MAILBOX_GLOBALS: i64 = 1024
+pub val MAILBOX_BYTES: i64 = 65536
+val MAILBOX_GLOBAL_COUNT: i64 = 1024
+
+# Producer trap codes, clear of the sandbox's own 1..8 and of 256.
+pub val WASM_JIR_TRAP_UNREACHABLE: i64 = 257
+pub val WASM_JIR_TRAP_CONVERSION: i64 = 258
+pub val WASM_JIR_TRAP_DEPTH: i64 = 259
+pub val WASM_JIR_TRAP_STEPS: i64 = 260
+val MAX_PACKED_STEPS: i64 = 2147483647
+
+# How an operand is held: in a register of its own type, or as a Bool register
+# that is true for 1, or true for 0.
+val HELD_VALUE: i64 = 0
+val HELD_TRUE: i64 = 1
+val HELD_FALSE: i64 = 2
+
+pub struct WasmJirEntry:
+    func: i64            # index into WasmModule.funcs
+    jir_index: i64       # thunk
+    signature: JirSignature
+    packed: bool         # result is steps << 32 | i32
+    stores: bool
+
+pub struct WasmJirProgram:
+    error: text
+    module: JirModule
+    memories: [JirMemory]
+    entries: [WasmJirEntry]
+    refusals: [text]         # per WasmModule.funcs; "" = lowered or not tried
+    used_globals: [i64]
+    written_globals: [i64]
+    uses_step_cell: bool
+    read_index: i64          # (address i32) -> i64
+    read_signature: JirSignature
+    write_index: i64         # (address i32, 5 words) -> unit
+    write_signature: JirSignature
+
+fn _jir_type(wasm_type: i64) -> i64:
+    if wasm_type == WASM_T_I32: return JIR_TYPE_I32
+    if wasm_type == WASM_T_I64: return JIR_TYPE_I64
+    if wasm_type == WASM_T_F64: return JIR_TYPE_F64
+    0
+
+# Slots of one instruction in the flat code, or 0 when it is unknown.
+fn _width(code: [i64], pc: i64) -> i64:
+    val op = code[pc]
+    if op >= 0x200 and op <= 0x202: return 3
+    if op >= 0x203 and op <= 0x205: return 4
+    if op == 0x206 or op == 0x207: return 3
+    if op == 0x208 or op == 0x209: return 4
+    if op == 0x20A or op == 0x20B: return 7
+    if op == 0x0C or op == 0x0D: return 4
+    if op == 0x0E:
+        if pc + 1 >= code.len(): return 0
+        return 2 + (code[pc + 1] + 1) * 3
+    if op == 0x04 or op == 0x05 or op == 0x10: return 2
+    if op == 0x11: return 3
+    if op >= 0x20 and op <= 0x26: return 2
+    if op >= 0x28 and op <= 0x3E: return 2
+    if op == 0x41 or op == 0x42: return 2
+    if op == 0x10C or op == 0x10E: return 3
+    if op == 0x108 or op == 0x109 or op == 0x10D: return 2
+    if op >= 0x10F and op <= 0x111: return 2
+    if op == 0 or op == 0x0F or op == 0x1A or op == 0x1B or op == 0x3F or op == 0x40: return 1
+    if op >= 0x45 and op <= 0xC4: return 1
+    if op == 0xD1 or (op >= 0x100 and op <= 0x107) or op == 0x10A or op == 0x10B: return 1
+    0
+
+# What one linear pass over a body finds, dead code included.
+struct WasmJirScan:
+    error: text
+    is_target: [bool]
+    calls: [i64]
+    stores: bool
+
+fn _scan(m: WasmModule, func: WasmFunc) -> WasmJirScan:
+    val code = func.code
+    var is_target: [bool] = []
+    for _slot in 0..code.len():
+        is_target.push(false)
+    var calls: [i64] = []
+    var stores = false
+    var error = ""
+    var pc = 0
+    while pc < code.len() and error == "":
+        val op = code[pc]
+        val width = _width(code, pc)
+        if width <= 0 or pc + width > code.len():
+            error = "wasm-jir-malformed-code"
+            break
+        var targets: [i64] = []
+        if op == 0x04 or op == 0x05 or op == 0x0C or op == 0x0D: targets.push(code[pc + 1])
+        if op == 0x20A or op == 0x20B: targets.push(code[pc + 4])
+        if op == 0x0E:
+            if code[pc + 1] > MAX_BR_TABLE:
+                error = "wasm-jir-br-table-too-large"
+            else:
+                for arm in 0..code[pc + 1] + 1:
+                    targets.push(code[pc + 2 + arm * 3])
+        for target in targets:
+            if target < 0 or target >= code.len():
+                error = "wasm-jir-malformed-code"
+            else:
+                is_target[target] = true
+        if op == 0x10: calls.push(code[pc + 1])
+        if op >= 0x36 and op <= 0x3E: stores = true
+        if op == 0x40: error = "wasm-jir-memory-grow"
+        if op == 0x11: error = "wasm-jir-call-indirect"
+        if op == 0x25 or op == 0x26 or op >= 0x108 and op <= 0x111: error = "wasm-jir-bulk-or-table-op"
+        pc = pc + width
+    for callee in calls:
+        if error == "" and callee < m.func_import_count: error = "wasm-jir-import-call"
+    WasmJirScan(error: error, is_target: is_target, calls: calls, stores: stores)
+
+# Refusals that need no look at the body.
+fn _shape_error(m: WasmModule, func: WasmFunc) -> text:
+    val ft = m.types[func.type_index]
+    if ft.results.len() > 1: return "wasm-jir-multi-value"
+    if ft.params.len() > WASM_JIR_MAX_PARAMS: return "wasm-jir-too-many-params"
+    if func.local_count + func.max_height > MAX_FRAME_SLOTS: return "wasm-jir-frame-too-large"
+    if func.code.len() > MAX_CODE_SLOTS: return "wasm-jir-code-too-large"
+    for kind in ft.params:
+        if _jir_type(kind) == 0: return "wasm-jir-value-type"
+    for kind in ft.results:
+        if _jir_type(kind) == 0: return "wasm-jir-value-type"
+    ""
+
+struct WasmJirOperand:
+    kind: i64      # JIR type of the WebAssembly value
+    reg: i64
+    held: i64
+
+class WasmJirBody:
+    m: WasmModule
+    func: WasmFunc
+    is_target: [bool]
+    stores: bool
+    error: text
+    code_types: Dict<i64, i64>     # code index -> type of an untyped constant
+    regs: [i64]                    # JIR types, parameters first
+    param_count: i64
+    local_regs: [i64]
+    canon: Dict<i64, i64>          # height * 8 + type -> register
+    stack: [WasmJirOperand]
+    insts: [JirInst]
+    inst_total: i64
+    blocks: [JirBlock]
+    block_of: Dict<i64, i64>       # code index -> block
+    entry_types: Dict<i64, [i64]>
+    work: [i64]
+    trap_blocks: Dict<i64, i64>
+    cost: i64
+    globals_read: [i64]
+    globals_written: [i64]
+    # fixed registers
+    r_steps: i64
+    r_zero: i64
+    r_one: i64
+    r_zero64: i64
+    r_i32: i64
+    r_i64: i64
+    r_word: i64
+    r_f64: i64
+    r_bool: i64
+    r_lo: i64
+    r_hi: i64
+    r_depth: i64                   # depth of a callee
+    r_ret: i64
+    epilogue: i64
+
+    me refuse(reason: text):
+        if self.error == "": self.error = reason
+
+    me new_reg(kind: i64) -> i64:
+        if self.regs.len() >= MAX_REGS:
+            self.refuse("wasm-jir-too-many-registers")
+            return 0
+        self.regs.push(kind)
+        self.regs.len() - 1
+
+    me emit(inst: JirInst):
+        self.inst_total = self.inst_total + 1
+        if self.inst_total > MAX_INSTS:
+            self.refuse("wasm-jir-too-many-instructions")
+            return
+        self.insts.push(inst)
+
+    me new_block() -> i64:
+        if self.blocks.len() >= MAX_BLOCKS:
+            self.refuse("wasm-jir-too-many-blocks")
+            return 0
+        self.blocks.push(JirBlock(insts: [], term: jir_trap(WASM_JIR_TRAP_UNREACHABLE)))
+        self.blocks.len() - 1
+
+    me end_block(index: i64, term: JirTerminator):
+        self.blocks[index] = JirBlock(insts: self.insts, term: term)
+        self.insts = []
+
+    me trap_block(code: i64) -> i64:
+        if self.trap_blocks.contains_key(code): return self.trap_blocks[code]
+        val index = self.new_block()
+        self.blocks[index] = JirBlock(insts: [], term: jir_trap(code))
+        self.trap_blocks[code] = index
+        index
+
+    # The register that holds height `h` at block boundaries.
+    me canon_reg(h: i64, kind: i64) -> i64:
+        val key = h * 8 + kind
+        if self.canon.contains_key(key): return self.canon[key]
+        val reg = self.new_reg(kind)
+        self.canon[key] = reg
+        reg
+
+    me push(kind: i64, reg: i64, held: i64):
+        self.stack.push(WasmJirOperand(kind: kind, reg: reg, held: held))
+
+    # A result register for the next push.
+    me result(kind: i64) -> i64:
+        self.canon_reg(self.stack.len(), kind)
+
+    me take() -> WasmJirOperand:
+        if self.stack.len() == 0:
+            self.refuse("wasm-jir-type-mismatch")
+            return WasmJirOperand(kind: 0, reg: 0, held: 0)
+        val top = self.stack[self.stack.len() - 1]
+        self.stack.pop()
+        top
+
+    me as_value(operand: WasmJirOperand, h: i64) -> i64:
+        if operand.held == HELD_VALUE: return operand.reg
+        val dst = self.canon_reg(h, JIR_TYPE_I32)
+        if operand.held == HELD_TRUE:
+            self.emit(jir_select(dst, operand.reg, self.r_one, self.r_zero))
+        else:
+            self.emit(jir_select(dst, operand.reg, self.r_zero, self.r_one))
+        dst
+
+    me pop(kind: i64) -> i64:
+        val top = self.take()
+        if top.kind != kind:
+            self.refuse("wasm-jir-type-mismatch")
+            return 0
+        self.as_value(top, self.stack.len())
+
+    # An i32 condition as a Bool register; HELD_FALSE means "true is zero".
+    me pop_condition() -> WasmJirOperand:
+        val top = self.take()
+        if top.kind != JIR_TYPE_I32: self.refuse("wasm-jir-type-mismatch")
+        if top.held != HELD_VALUE: return top
+        val dst = self.canon_reg(self.stack.len(), JIR_TYPE_BOOL)
+        self.emit(jir_op(JIR_OP_NE, dst, top.reg, self.r_zero))
+        WasmJirOperand(kind: JIR_TYPE_I32, reg: dst, held: HELD_TRUE)
+
+    # Before a write to a local: operands that still name it get their own copy.
+    me release_local(reg: i64):
+        for h in 0..self.stack.len():
+            val operand = self.stack[h]
+            if operand.reg == reg and operand.held == HELD_VALUE:
+                val copy = self.canon_reg(h, operand.kind)
+                self.emit(jir_copy(copy, reg))
+                self.stack[h] = WasmJirOperand(kind: operand.kind, reg: copy, held: HELD_VALUE)
+
+    # Every operand into the register of its height.
+    me settle():
+        for h in 0..self.stack.len():
+            val operand = self.stack[h]
+            val home = self.canon_reg(h, operand.kind)
+            val reg = self.as_value(operand, h)
+            if reg != home: self.emit(jir_copy(home, reg))
+            self.stack[h] = WasmJirOperand(kind: operand.kind, reg: home, held: HELD_VALUE)
+
+    me charge_block():
+        if self.cost > 0:
+            self.emit(jir_const_i64(self.r_i64, self.cost))
+            self.emit(jir_op(JIR_OP_ADD, self.r_steps, self.r_steps, self.r_i64))
+            self.cost = 0
+
+    # The block of code index `pc`, entered with operand types `types`.
+    me flow(pc: i64, types: [i64]) -> i64:
+        if self.block_of.contains_key(pc):
+            val known = self.entry_types[pc]
+            if known.len() != types.len():
+                self.refuse("wasm-jir-type-mismatch")
+                return 0
+            for h in 0..types.len():
+                if known[h] != types[h]: self.refuse("wasm-jir-type-mismatch")
+            return self.block_of[pc]
+        val index = self.new_block()
+        self.block_of[pc] = index
+        self.entry_types[pc] = types
+        self.work.push(pc)
+        index
+
+    fn stack_types() -> [i64]:
+        var out: [i64] = []
+        for operand in self.stack:
+            out.push(operand.kind)
+        out
+
+    # The block a settled branch reaches: `arity` operands move down to the
+    # frame slot `dst`. A move gets a block of its own, so the operands the
+    # other arm needs stay put.
+    me branch_block(pc: i64, arity: i64, dst: i64) -> i64:
+        val sp = self.stack.len()
+        val base = dst - self.func.local_count
+        if arity < 0 or base < 0 or base + arity > sp:
+            self.refuse("wasm-jir-malformed-code")
+            return 0
+        var types: [i64] = []
+        for h in 0..base:
+            types.push(self.stack[h].kind)
+        for k in 0..arity:
+            types.push(self.stack[sp - arity + k].kind)
+        val target = self.flow(pc, types)
+        if arity == 0 or base + arity == sp: return target
+        val edge = self.new_block()
+        var moves: [JirInst] = []
+        for k in 0..arity:
+            val kind = self.stack[sp - arity + k].kind
+            moves.push(jir_copy(self.canon_reg(base + k, kind), self.canon_reg(sp - arity + k, kind)))
+        self.inst_total = self.inst_total + moves.len()
+        self.blocks[edge] = JirBlock(insts: moves, term: jir_jump(target))
+        edge
+
+    me end_conditional(index: i64, cond: WasmJirOperand, taken: i64, other: i64):
+        if cond.held == HELD_TRUE:
+            self.end_block(index, jir_branch(cond.reg, taken, other))
+        else:
+            self.end_block(index, jir_branch(cond.reg, other, taken))
+
+    me binary(op: i64, kind: i64):
+        val b = self.pop(kind)
+        val a = self.pop(kind)
+        val dst = self.result(kind)
+        self.emit(jir_op(op, dst, a, b))
+        self.push(kind, dst, HELD_VALUE)
+
+    me compare(op: i64, kind: i64):
+        val b = self.pop(kind)
+        val a = self.pop(kind)
+        val dst = self.result(JIR_TYPE_BOOL)
+        self.emit(jir_op(op, dst, a, b))
+        self.push(JIR_TYPE_I32, dst, HELD_TRUE)
+
+    me convert(op: i64, from_kind: i64, to_kind: i64):
+        val a = self.pop(from_kind)
+        val dst = self.result(to_kind)
+        self.emit(jir_unary(op, dst, a))
+        self.push(to_kind, dst, HELD_VALUE)
+
+    # rotl by n = a << n | a >>> -n; both counts are masked to the width.
+    me rotate(kind: i64, left: bool):
+        val n = self.pop(kind)
+        val a = self.pop(kind)
+        val dst = self.result(kind)
+        val back = if kind == JIR_TYPE_I32: self.r_i32 else: self.r_i64
+        val part = if kind == JIR_TYPE_I32: self.canon_reg(self.stack.len() + 2, kind) else: self.r_word
+        val zero = if kind == JIR_TYPE_I32: self.r_zero else: self.r_zero64
+        self.emit(jir_op(JIR_OP_SUB, back, zero, n))
+        self.emit(jir_op(if left: JIR_OP_SHR_U else: JIR_OP_SHL, part, a, back))
+        self.emit(jir_op(if left: JIR_OP_SHL else: JIR_OP_SHR_U, dst, a, n))
+        self.emit(jir_op(JIR_OP_OR, dst, dst, part))
+        self.push(kind, dst, HELD_VALUE)
+
+    me sign_extend(kind: i64, unused_bits: i64):
+        val a = self.pop(kind)
+        val dst = self.result(kind)
+        val count = if kind == JIR_TYPE_I32: self.r_i32 else: self.r_i64
+        self.emit(if kind == JIR_TYPE_I32: jir_const_i32(count, unused_bits) else: jir_const_i64(count, unused_bits))
+        self.emit(jir_op(JIR_OP_SHL, dst, a, count))
+        self.emit(jir_op(JIR_OP_SHR_S, dst, dst, count))
+        self.push(kind, dst, HELD_VALUE)
+
+    # Same bits, other type, through the mailbox.
+    me reinterpret(from_kind: i64, dst: i64, src: i64):
+        val store = if from_kind == JIR_TYPE_F64: JIR_OP_F64_STORE else: JIR_OP_I64_STORE
+        val load = if from_kind == JIR_TYPE_F64: JIR_OP_I64_LOAD else: JIR_OP_F64_LOAD
+        self.emit(jir_store(store, self.r_zero, src, MAILBOX_SCRATCH))
+        self.emit(jir_load(load, dst, self.r_zero, MAILBOX_SCRATCH))
+
+    me sign_op(op: i64, mask: i64):
+        val a = self.pop(JIR_TYPE_F64)
+        val dst = self.result(JIR_TYPE_F64)
+        self.reinterpret(JIR_TYPE_F64, self.r_word, a)
+        self.emit(jir_const_i64(self.r_i64, mask))
+        self.emit(jir_op(op, self.r_word, self.r_word, self.r_i64))
+        self.reinterpret(JIR_TYPE_I64, dst, self.r_word)
+        self.push(JIR_TYPE_F64, dst, HELD_VALUE)
+
+    # Splits the current block: go on when `cond` holds, else trap.
+    me require(index: i64, cond: i64, code: i64) -> i64:
+        val next = self.new_block()
+        self.end_block(index, jir_branch(cond, next, self.trap_block(code)))
+        next
+
+    # f64 -> int with the interpreter's range check. JIR's own conversion
+    # saturates. Bounds are exclusive on both sides, as f64 bits.
+    me truncate(index: i64, low_bits: i64, low_op: i64, high_bits: i64, to_kind: i64) -> i64:
+        val a = self.pop(JIR_TYPE_F64)
+        self.emit(jir_const_f64_bits(self.r_f64, low_bits))
+        self.emit(jir_op(low_op, self.r_bool, a, self.r_f64))
+        var at = self.require(index, self.r_bool, WASM_JIR_TRAP_CONVERSION)
+        self.emit(jir_const_f64_bits(self.r_f64, high_bits))
+        self.emit(jir_op(JIR_OP_FLT, self.r_bool, a, self.r_f64))
+        at = self.require(at, self.r_bool, WASM_JIR_TRAP_CONVERSION)
+        val dst = self.result(to_kind)
+        if to_kind == JIR_TYPE_I32:
+            self.emit(jir_unary(JIR_OP_I64_TRUNC_F64_S, self.r_i64, a))
+            self.emit(jir_unary(JIR_OP_I32_WRAP_I64, dst, self.r_i64))
+        else:
+            self.emit(jir_unary(JIR_OP_I64_TRUNC_F64_S, dst, a))
+        self.push(to_kind, dst, HELD_VALUE)
+        at
+
+    # lo = min(lo, address), hi = max(hi, address + width), without a branch.
+    me note_store(address: i64, offset: i64, width: i64):
+        self.emit(jir_unary(JIR_OP_I64_EXTEND_I32_U, self.r_word, address))
+        self.emit(jir_const_i64(self.r_i64, offset))
+        self.emit(jir_op(JIR_OP_ADD, self.r_word, self.r_word, self.r_i64))
+        self.move_bound(self.r_lo, false)
+        self.emit(jir_const_i64(self.r_i64, width))
+        self.emit(jir_op(JIR_OP_ADD, self.r_word, self.r_word, self.r_i64))
+        self.move_bound(self.r_hi, true)
+
+    # bound = min or max(bound, r_word); both are non-negative.
+    # d = word - bound; min adds d & (d >> 63), max adds d & ~(d >> 63).
+    me move_bound(bound: i64, upward: bool):
+        val sign = self.canon_reg(MAX_FRAME_SLOTS, JIR_TYPE_I64)
+        val delta = self.canon_reg(MAX_FRAME_SLOTS + 1, JIR_TYPE_I64)
+        self.emit(jir_op(JIR_OP_SUB, delta, self.r_word, bound))
+        self.emit(jir_const_i64(self.r_i64, 63))
+        self.emit(jir_op(JIR_OP_SHR_S, sign, delta, self.r_i64))
+        if upward:
+            self.emit(jir_const_i64(self.r_i64, -1))
+            self.emit(jir_op(JIR_OP_XOR, sign, sign, self.r_i64))
+        self.emit(jir_op(JIR_OP_AND, delta, delta, sign))
+        self.emit(jir_op(JIR_OP_ADD, bound, bound, delta))
+
+    fn global_type(index: i64) -> i64:
+        if index < 0 or index >= self.m.globals.len() or index >= MAILBOX_GLOBAL_COUNT: return 0
+        _jir_type(self.m.globals[index].value_type)
+
+    me local_reg(index: i64) -> i64:
+        if index < 0 or index >= self.local_regs.len():
+            self.refuse("wasm-jir-malformed-code")
+            return 0
+        self.local_regs[index]
+
+    me i32_local(index: i64) -> i64:
+        val reg = self.local_reg(index)
+        if self.regs[reg] != JIR_TYPE_I32: self.refuse("wasm-jir-type-mismatch")
+        reg
+
+    me lower_call(callee: i64, track_depth: bool):
+        val local = callee - self.m.func_import_count
+        if local < 0 or local >= self.m.funcs.len():
+            self.refuse("wasm-jir-import-call")
+            return
+        val ft = self.m.types[self.m.funcs[local].type_index]
+        if ft.results.len() > 1 or ft.params.len() > WASM_JIR_MAX_PARAMS:
+            self.refuse("wasm-jir-callee-signature")
+            return
+        var reversed_args: [i64] = []
+        for k in 0..ft.params.len():
+            reversed_args.push(self.pop(_jir_type(ft.params[ft.params.len() - 1 - k])))
+        var args: [i64] = []
+        for k in 0..reversed_args.len():
+            args.push(reversed_args[reversed_args.len() - 1 - k])
+        if track_depth: args.push(self.r_depth)
+        val kind = if ft.results.len() == 1: _jir_type(ft.results[0]) else: JIR_TYPE_UNIT
+        if kind == JIR_TYPE_I64 or kind == JIR_TYPE_F64:
+            val dst = self.result(kind)
+            self.emit(jir_call(dst, local, args))
+            self.push(kind, dst, HELD_VALUE)
+            return
+        self.emit(jir_call(self.r_word, local, args))
+        self.emit(jir_const_i64(self.r_i64, 32))
+        self.emit(jir_op(JIR_OP_SHR_U, self.r_i64, self.r_word, self.r_i64))
+        self.emit(jir_op(JIR_OP_ADD, self.r_steps, self.r_steps, self.r_i64))
+        if kind == JIR_TYPE_I32:
+            val dst = self.result(kind)
+            self.emit(jir_unary(JIR_OP_I32_WRAP_I64, dst, self.r_word))
+            self.push(kind, dst, HELD_VALUE)
+
+    me lower_return(index: i64):
+        val ft = self.m.types[self.func.type_index]
+        if ft.results.len() == 1:
+            val value = self.pop(_jir_type(ft.results[0]))
+            self.emit(jir_copy(self.r_ret, value))
+        self.charge_block()
+        self.end_block(index, jir_jump(self.epilogue))
+
+    me lower_epilogue():
+        var at = self.epilogue
+        if self.stores:
+            self.emit(jir_op(JIR_OP_NE, self.r_bool, self.r_hi, self.r_zero64))
+            val flush = self.new_block()
+            val rest = self.new_block()
+            self.end_block(at, jir_branch(self.r_bool, flush, rest))
+            self.emit(jir_load(JIR_OP_I64_LOAD, self.r_word, self.r_zero, MAILBOX_DIRTY_LO))
+            self.move_bound(self.r_lo, false)
+            self.emit(jir_store(JIR_OP_I64_STORE, self.r_zero, self.r_lo, MAILBOX_DIRTY_LO))
+            self.emit(jir_load(JIR_OP_I64_LOAD, self.r_word, self.r_zero, MAILBOX_DIRTY_HI))
+            self.move_bound(self.r_hi, true)
+            self.emit(jir_store(JIR_OP_I64_STORE, self.r_zero, self.r_hi, MAILBOX_DIRTY_HI))
+            self.end_block(flush, jir_jump(rest))
+            at = rest
+        val ft = self.m.types[self.func.type_index]
+        val kind = if ft.results.len() == 1: _jir_type(ft.results[0]) else: JIR_TYPE_UNIT
+        if kind == JIR_TYPE_I64 or kind == JIR_TYPE_F64:
+            self.emit(jir_load(JIR_OP_I64_LOAD, self.r_i64, self.r_zero, MAILBOX_STEPS))
+            self.emit(jir_op(JIR_OP_ADD, self.r_i64, self.r_i64, self.r_steps))
+            self.emit(jir_store(JIR_OP_I64_STORE, self.r_zero, self.r_i64, MAILBOX_STEPS))
+            self.end_block(at, jir_ret(self.r_ret))
+            return
+        self.emit(jir_const_i64(self.r_i64, MAX_PACKED_STEPS))
+        self.emit(jir_op(JIR_OP_LE_S, self.r_bool, self.r_steps, self.r_i64))
+        at = self.require(at, self.r_bool, WASM_JIR_TRAP_STEPS)
+        self.emit(jir_const_i64(self.r_i64, 32))
+        self.emit(jir_op(JIR_OP_SHL, self.r_steps, self.r_steps, self.r_i64))
+        if kind == JIR_TYPE_I32:
+            self.emit(jir_unary(JIR_OP_I64_EXTEND_I32_U, self.r_word, self.r_ret))
+            self.emit(jir_op(JIR_OP_OR, self.r_steps, self.r_steps, self.r_word))
+        self.end_block(at, jir_ret(self.r_steps))
+
+    # Lowers from code index `start` to the end of its block.
+    me lower_block(start: i64, track_depth: bool):
+        val code = self.func.code
+        var at = self.block_of[start]
+        self.stack = []
+        self.insts = []
+        self.cost = 0
+        val types = self.entry_types[start]
+        for h in 0..types.len():
+            self.push(types[h], self.canon_reg(h, types[h]), HELD_VALUE)
+        var pc = start
+        while self.error == "":
+            if pc >= code.len():
+                self.refuse("wasm-jir-malformed-code")
+                return
+            if pc != start and self.is_target[pc]:
+                self.settle()
+                self.charge_block()
+                val next = self.flow(pc, self.stack_types())
+                self.end_block(at, jir_jump(next))
+                return
+            val op = code[pc]
+            self.cost = self.cost + 1
+            if op == 0x20:
+                val reg = self.local_reg(code[pc + 1])
+                self.push(self.regs[reg], reg, HELD_VALUE)
+            elif op == 0x21 or op == 0x22:
+                val reg = self.local_reg(code[pc + 1])
+                val kind = self.regs[reg]
+                val value = self.pop(kind)
+                self.release_local(reg)
+                if value != reg: self.emit(jir_copy(reg, value))
+                if op == 0x22: self.push(kind, value, HELD_VALUE)
+            elif op == 0x41 or op == 0x42:
+                var kind = if op == 0x41: JIR_TYPE_I32 else: JIR_TYPE_I64
+                if self.code_types.contains_key(pc): kind = _jir_type(self.code_types[pc])
+                val dst = self.result(kind)
+                if kind == JIR_TYPE_I32: self.emit(jir_const_i32(dst, code[pc + 1]))
+                elif kind == JIR_TYPE_I64: self.emit(jir_const_i64(dst, code[pc + 1]))
+                elif kind == JIR_TYPE_F64: self.emit(jir_const_f64_bits(dst, code[pc + 1]))
+                else: self.refuse("wasm-jir-value-type")
+                self.push(kind, dst, HELD_VALUE)
+            elif op >= 0x200 and op <= 0x209:
+                # fused: two sources, an i32 operation, a push or a local.set
+                val a = self.i32_local(code[pc + 1])
+                var b = self.r_i32
+                val is_const = op >= 0x206
+                if is_const: self.emit(jir_const_i32(b, code[pc + 2]))
+                else: b = self.i32_local(code[pc + 2])
+                val sets = (op >= 0x203 and op <= 0x205) or op >= 0x208
+                val which = if is_const: op & 1 else: (op - 0x200) % 3
+                val jop = if which == 0: JIR_OP_ADD elif which == 1: JIR_OP_SUB else: JIR_OP_MUL
+                self.cost = self.cost + (if sets: 3 else: 2)
+                if sets:
+                    val reg = self.i32_local(code[pc + 3])
+                    self.release_local(reg)
+                    self.emit(jir_op(jop, reg, a, b))
+                else:
+                    val dst = self.result(JIR_TYPE_I32)
+                    self.emit(jir_op(jop, dst, a, b))
+                    self.push(JIR_TYPE_I32, dst, HELD_VALUE)
+            elif op == 0x20A or op == 0x20B:
+                self.cost = self.cost + 3
+                val a = self.i32_local(code[pc + 2])
+                var b = self.r_i32
+                if op == 0x20B: self.emit(jir_const_i32(b, code[pc + 3]))
+                else: b = self.i32_local(code[pc + 3])
+                self.emit(jir_op(_compare_op(code[pc + 1] - 0x46), self.r_bool, a, b))
+                self.settle()
+                self.charge_block()
+                val taken = self.branch_block(code[pc + 4], code[pc + 5], code[pc + 6])
+                val other = self.flow(pc + 7, self.stack_types())
+                self.end_block(at, jir_branch(self.r_bool, taken, other))
+                return
+            elif op == 0x0D or op == 0x04:
+                val cond = self.pop_condition()
+                self.settle()
+                self.charge_block()
+                if op == 0x0D:
+                    val taken = self.branch_block(code[pc + 1], code[pc + 2], code[pc + 3])
+                    val other = self.flow(pc + 4, self.stack_types())
+                    self.end_conditional(at, cond, taken, other)
+                else:
+                    val types_here = self.stack_types()
+                    val then_block = self.flow(pc + 2, types_here)
+                    val else_block = self.flow(code[pc + 1], types_here)
+                    self.end_conditional(at, cond, then_block, else_block)
+                return
+            elif op == 0x05 or op == 0x0C:
+                self.settle()
+                self.charge_block()
+                val target = if op == 0x05: self.flow(code[pc + 1], self.stack_types()) else: self.branch_block(code[pc + 1], code[pc + 2], code[pc + 3])
+                self.end_block(at, jir_jump(target))
+                return
+            elif op == 0x0E:
+                val selector = self.pop(JIR_TYPE_I32)
+                self.emit(jir_copy(self.r_i32, selector))
+                self.settle()
+                self.charge_block()
+                var values: [i64] = []
+                var targets: [i64] = []
+                val arms = code[pc + 1]
+                for arm in 0..arms + 1:
+                    val slot = pc + 2 + arm * 3
+                    val target = self.branch_block(code[slot], code[slot + 1], code[slot + 2])
+                    if arm < arms:
+                        values.push(arm)
+                        targets.push(target)
+                    else:
+                        self.end_block(at, jir_switch(self.r_i32, values, targets, target))
+                return
+            elif op == 0x0F:
+                self.lower_return(at)
+                return
+            elif op == 0x00:
+                self.end_block(at, jir_trap(WASM_JIR_TRAP_UNREACHABLE))
+                return
+            elif op == 0x10:
+                self.lower_call(code[pc + 1], track_depth)
+            elif op == 0x1A:
+                val _dropped = self.take()
+            elif op == 0x1B:
+                val cond = self.pop_condition()
+                val kind = if self.stack.len() > 0: self.stack[self.stack.len() - 1].kind else: 0
+                val b = self.pop(kind)
+                val a = self.pop(kind)
+                if self.error != "": return
+                val dst = self.result(kind)
+                self.emit(if cond.held == HELD_TRUE: jir_select(dst, cond.reg, a, b) else: jir_select(dst, cond.reg, b, a))
+                self.push(kind, dst, HELD_VALUE)
+            elif op == 0x23 or op == 0x24:
+                val index = code[pc + 1]
+                val kind = self.global_type(index)
+                if kind == 0:
+                    self.refuse("wasm-jir-global-type")
+                    return
+                val slot = MAILBOX_GLOBALS + index * 8
+                if op == 0x23:
+                    val dst = self.result(kind)
+                    val load = if kind == JIR_TYPE_I32: JIR_OP_I32_LOAD elif kind == JIR_TYPE_I64: JIR_OP_I64_LOAD else: JIR_OP_F64_LOAD
+                    self.emit(jir_load(load, dst, self.r_zero, slot))
+                    self.push(kind, dst, HELD_VALUE)
+                    self.globals_read.push(index)
+                else:
+                    val value = self.pop(kind)
+                    val store = if kind == JIR_TYPE_I32: JIR_OP_I32_STORE elif kind == JIR_TYPE_I64: JIR_OP_I64_STORE else: JIR_OP_F64_STORE
+                    self.emit(jir_store(store, self.r_zero, value, slot))
+                    self.globals_written.push(index)
+            elif op >= 0x28 and op <= 0x3E:
+                val is_store = op >= 0x36
+                if op == 0x2A or op == 0x38:
+                    self.refuse("wasm-jir-f32")
+                    return
+                val offset = code[pc + 1]
+                val kind = _memory_kind(op)
+                val value = if is_store: self.pop(kind) else: 0
+                val address = self.pop(JIR_TYPE_I32)
+                if offset + MAILBOX_BYTES > 4294967295:
+                    # past any memory the engine creates
+                    self.end_block(at, jir_trap(JIR_TRAP_MEMORY_OUT_OF_BOUNDS))
+                    return
+                if is_store:
+                    self.emit(jir_store(JIR_OP_I32_STORE + op - 0x36, address, value, offset + MAILBOX_BYTES))
+                    self.note_store(address, offset, _store_width(op))
+                else:
+                    val dst = self.result(kind)
+                    self.emit(jir_load(JIR_OP_I32_LOAD + op - 0x28, dst, address, offset + MAILBOX_BYTES))
+                    self.push(kind, dst, HELD_VALUE)
+            elif op == 0x3F:
+                val dst = self.result(JIR_TYPE_I32)
+                self.emit(jir_memory_size(dst))
+                self.emit(jir_op(JIR_OP_SUB, dst, dst, self.r_one))
+                self.push(JIR_TYPE_I32, dst, HELD_VALUE)
+            elif op == 0x45:
+                val top = self.take()
+                if top.kind != JIR_TYPE_I32: self.refuse("wasm-jir-type-mismatch")
+                if top.held == HELD_VALUE:
+                    val dst = self.result(JIR_TYPE_BOOL)
+                    self.emit(jir_op(JIR_OP_EQ, dst, top.reg, self.r_zero))
+                    self.push(JIR_TYPE_I32, dst, HELD_TRUE)
+                else:
+                    self.push(JIR_TYPE_I32, top.reg, if top.held == HELD_TRUE: HELD_FALSE else: HELD_TRUE)
+            elif op == 0x50:
+                val a = self.pop(JIR_TYPE_I64)
+                val dst = self.result(JIR_TYPE_BOOL)
+                self.emit(jir_op(JIR_OP_EQ, dst, a, self.r_zero64))
+                self.push(JIR_TYPE_I32, dst, HELD_TRUE)
+            elif op >= 0x46 and op <= 0x4F: self.compare(_compare_op(op - 0x46), JIR_TYPE_I32)
+            elif op >= 0x51 and op <= 0x5A: self.compare(_compare_op(op - 0x51), JIR_TYPE_I64)
+            elif op >= 0x61 and op <= 0x66:
+                val fops = [JIR_OP_FEQ, JIR_OP_FNE, JIR_OP_FLT, JIR_OP_FGT, JIR_OP_FLE, JIR_OP_FGE]
+                self.compare(fops[op - 0x61], JIR_TYPE_F64)
+            elif op >= 0x6A and op <= 0x76: self.binary(JIR_OP_ADD + op - 0x6A, JIR_TYPE_I32)
+            elif op >= 0x7C and op <= 0x88: self.binary(JIR_OP_ADD + op - 0x7C, JIR_TYPE_I64)
+            elif op == 0x77 or op == 0x78: self.rotate(JIR_TYPE_I32, op == 0x77)
+            elif op == 0x89 or op == 0x8A: self.rotate(JIR_TYPE_I64, op == 0x89)
+            elif op >= 0xA0 and op <= 0xA3: self.binary(JIR_OP_FADD + op - 0xA0, JIR_TYPE_F64)
+            elif op == 0x99: self.sign_op(JIR_OP_AND, 9223372036854775807)
+            elif op == 0x9A: self.sign_op(JIR_OP_XOR, -9223372036854775807 - 1)
+            elif op == 0xA7: self.convert(JIR_OP_I32_WRAP_I64, JIR_TYPE_I64, JIR_TYPE_I32)
+            elif op == 0xAC: self.convert(JIR_OP_I64_EXTEND_I32_S, JIR_TYPE_I32, JIR_TYPE_I64)
+            elif op == 0xAD: self.convert(JIR_OP_I64_EXTEND_I32_U, JIR_TYPE_I32, JIR_TYPE_I64)
+            elif op == 0xB7: self.convert(JIR_OP_F64_CONVERT_I32_S, JIR_TYPE_I32, JIR_TYPE_F64)
+            elif op == 0xB8: self.convert(JIR_OP_F64_CONVERT_I32_U, JIR_TYPE_I32, JIR_TYPE_F64)
+            elif op == 0xB9: self.convert(JIR_OP_F64_CONVERT_I64_S, JIR_TYPE_I64, JIR_TYPE_F64)
+            elif op == 0xBA: self.convert(JIR_OP_F64_CONVERT_I64_U, JIR_TYPE_I64, JIR_TYPE_F64)
+            # -2147483649.0 < x < 2147483648.0
+            elif op == 0xAA: at = self.truncate(at, -4476578029604175872, JIR_OP_FGT, 4746794007248502784, JIR_TYPE_I32)
+            # -1.0 < x < 4294967296.0
+            elif op == 0xAB: at = self.truncate(at, -4616189618054758400, JIR_OP_FGT, 4751297606875873280, JIR_TYPE_I32)
+            # -9223372036854775808.0 <= x < 9223372036854775808.0
+            elif op == 0xB0: at = self.truncate(at, -4332462841530417152, JIR_OP_FGE, 4890909195324358656, JIR_TYPE_I64)
+            elif op == 0xBD or op == 0xBF:
+                val from_kind = if op == 0xBD: JIR_TYPE_F64 else: JIR_TYPE_I64
+                val to_kind = if op == 0xBD: JIR_TYPE_I64 else: JIR_TYPE_F64
+                val a = self.pop(from_kind)
+                val dst = self.result(to_kind)
+                self.reinterpret(from_kind, dst, a)
+                self.push(to_kind, dst, HELD_VALUE)
+            elif op == 0xC0: self.sign_extend(JIR_TYPE_I32, 24)
+            elif op == 0xC1: self.sign_extend(JIR_TYPE_I32, 16)
+            elif op == 0xC2: self.sign_extend(JIR_TYPE_I64, 56)
+            elif op == 0xC3: self.sign_extend(JIR_TYPE_I64, 48)
+            elif op == 0xC4: self.sign_extend(JIR_TYPE_I64, 32)
+            elif _is_f32_op(op): self.refuse("wasm-jir-f32")
+            else: self.refuse("wasm-jir-opcode-{op}")
+            pc = pc + _width(code, pc)
+
+# 0..9 = eq ne lt_s lt_u gt_s gt_u le_s le_u ge_s ge_u
+fn _compare_op(index: i64) -> i64:
+    val ops = [JIR_OP_EQ, JIR_OP_NE, JIR_OP_LT_S, JIR_OP_LT_U, JIR_OP_GT_S, JIR_OP_GT_U, JIR_OP_LE_S, JIR_OP_LE_U, JIR_OP_GE_S, JIR_OP_GE_U]
+    if index < 0 or index > 9: return 0
+    ops[index]
+
+fn _memory_kind(op: i64) -> i64:
+    if op == 0x2B or op == 0x39: return JIR_TYPE_F64
+    if op == 0x29 or op == 0x37 or (op >= 0x30 and op <= 0x35) or op >= 0x3C: return JIR_TYPE_I64
+    JIR_TYPE_I32
+
+fn _store_width(op: i64) -> i64:
+    if op == 0x37 or op == 0x39: return 8
+    if op == 0x36 or op == 0x3E: return 4
+    if op == 0x3B or op == 0x3D: return 2
+    1
+
+fn _is_f32_op(op: i64) -> bool:
+    if (op >= 0x5B and op <= 0x60) or (op >= 0x8B and op <= 0x98): return true
+    if op == 0xA8 or op == 0xA9 or op == 0xAE or op == 0xAF or (op >= 0xB2 and op <= 0xB6): return true
+    op == 0xBB or op == 0xBC or op == 0xBE or op == 0x100 or op == 0x101 or op == 0x104 or op == 0x105
+
+struct WasmJirLowered:
+    error: text
+    function: JirFunction
+    signature: JirSignature
+    stores: bool
+    globals_read: [i64]
+    globals_written: [i64]
+
+fn _no_function(error: text) -> WasmJirLowered:
+    WasmJirLowered(error: error, function: JirFunction(signature: 0, locals: [], blocks: [], entry_counter: false),
+        signature: JirSignature(params: [], result: JIR_TYPE_UNIT), stores: false, globals_read: [], globals_written: [])
+
+# Types of a function's own locals, expanded from the decoder's groups.
+fn _local_types(m: WasmModule, local: i64) -> [i64]:
+    var out: [i64] = []
+    for kind in m.types[m.funcs[local].type_index].params:
+        out.push(kind)
+    val groups = m.body_types[local].local_groups
+    var g = 0
+    while g + 1 < groups.len():
+        for _count in 0..groups[g]:
+            out.push(groups[g + 1])
+        g = g + 2
+    out
+
+fn _packs_steps(kind: i64) -> bool:
+    kind == JIR_TYPE_I32 or kind == JIR_TYPE_UNIT
+
+fn _lower_function(m: WasmModule, local: i64, scan: WasmJirScan, track_depth: bool) -> WasmJirLowered:
+    val func = m.funcs[local]
+    val ft = m.types[func.type_index]
+    var code_types: Dict<i64, i64> = {}
+    val marks = m.body_types[local].const_types
+    var k = 0
+    while k + 1 < marks.len():
+        code_types[marks[k]] = marks[k + 1]
+        k = k + 2
+    var params: [i64] = []
+    for kind in ft.params:
+        params.push(_jir_type(kind))
+    if track_depth: params.push(JIR_TYPE_I64)
+    var regs: [i64] = []
+    for kind in params:
+        regs.push(kind)
+    var b = WasmJirBody(m: m, func: func, is_target: scan.is_target, stores: scan.stores, error: "",
+        code_types: code_types, regs: regs, param_count: params.len(), local_regs: [], canon: {}, stack: [],
+        insts: [], inst_total: 0, blocks: [], block_of: {}, entry_types: {}, work: [], trap_blocks: {}, cost: 0,
+        globals_read: [], globals_written: [], r_steps: 0, r_zero: 0, r_one: 0, r_zero64: 0, r_i32: 0, r_i64: 0,
+        r_word: 0, r_f64: 0, r_bool: 0, r_lo: 0, r_hi: 0, r_depth: 0, r_ret: 0, epilogue: 0)
+    val kinds = _local_types(m, local)
+    if kinds.len() != func.local_count: return _no_function("wasm-jir-untyped-body")
+    for index in 0..kinds.len():
+        val kind = _jir_type(kinds[index])
+        if kind == 0: return _no_function("wasm-jir-value-type")
+        if index < ft.params.len(): b.local_regs.push(index)
+        else: b.local_regs.push(b.new_reg(kind))
+    val result = if ft.results.len() == 1: _jir_type(ft.results[0]) else: JIR_TYPE_UNIT
+    b.r_steps = b.new_reg(JIR_TYPE_I64)
+    b.r_zero = b.new_reg(JIR_TYPE_I32)
+    b.r_one = b.new_reg(JIR_TYPE_I32)
+    b.r_zero64 = b.new_reg(JIR_TYPE_I64)
+    b.r_i32 = b.new_reg(JIR_TYPE_I32)
+    b.r_i64 = b.new_reg(JIR_TYPE_I64)
+    b.r_word = b.new_reg(JIR_TYPE_I64)
+    b.r_f64 = b.new_reg(JIR_TYPE_F64)
+    b.r_bool = b.new_reg(JIR_TYPE_BOOL)
+    b.r_lo = b.new_reg(JIR_TYPE_I64)
+    b.r_hi = b.new_reg(JIR_TYPE_I64)
+    b.r_depth = b.new_reg(JIR_TYPE_I64)
+    b.r_ret = b.new_reg(if result == JIR_TYPE_UNIT: JIR_TYPE_I32 else: result)
+    val prologue = b.new_block()
+    b.epilogue = b.new_block()
+    val body_start = b.flow(0, [])
+    while b.work.len() > 0 and b.error == "":
+        val pc = b.work[b.work.len() - 1]
+        b.work.pop()
+        b.lower_block(pc, track_depth)
+    if b.error == "": b.lower_epilogue()
+    # The prologue comes last: it defines every register, so no path can read
+    # an undefined one and the validator needs a single pass.
+    b.insts = []
+    for reg in b.param_count..b.regs.len():
+        val kind = b.regs[reg]
+        if reg == b.r_one: b.emit(jir_const_i32(reg, 1))
+        elif reg == b.r_lo: b.emit(jir_const_i64(reg, 9223372036854775807))
+        elif kind == JIR_TYPE_I32: b.emit(jir_const_i32(reg, 0))
+        elif kind == JIR_TYPE_I64: b.emit(jir_const_i64(reg, 0))
+        elif kind == JIR_TYPE_F64: b.emit(jir_const_f64_bits(reg, 0))
+        else: b.emit(jir_const_bool(reg, false))
+    var at = prologue
+    if track_depth:
+        val depth = b.param_count - 1
+        b.emit(jir_const_i64(b.r_i64, MAX_CALL_DEPTH))
+        b.emit(jir_op(JIR_OP_LE_S, b.r_bool, depth, b.r_i64))
+        at = b.require(at, b.r_bool, WASM_JIR_TRAP_DEPTH)
+        b.emit(jir_const_i64(b.r_i64, 1))
+        b.emit(jir_op(JIR_OP_ADD, b.r_depth, depth, b.r_i64))
+    b.end_block(at, jir_jump(body_start))
+    if b.error != "": return _no_function(b.error)
+    var locals: [i64] = []
+    for reg in b.param_count..b.regs.len():
+        locals.push(b.regs[reg])
+    WasmJirLowered(error: "", function: JirFunction(signature: 0, locals: locals, blocks: b.blocks, entry_counter: false),
+        signature: JirSignature(params: params, result: if _packs_steps(result): JIR_TYPE_I64 else: result),
+        stores: scan.stores, globals_read: b.globals_read, globals_written: b.globals_written)
+
+# Whether the static calls of the module form a cycle.
+fn _is_recursive(calls: [[i64]], imported: i64) -> bool:
+    var waiting: [i64] = []
+    for _func in calls:
+        waiting.push(0)
+    for list in calls:
+        for callee in list:
+            if callee >= imported and callee - imported < calls.len():
+                waiting[callee - imported] = waiting[callee - imported] + 1
+    var ready: [i64] = []
+    for index in 0..calls.len():
+        if waiting[index] == 0: ready.push(index)
+    var removed = 0
+    while ready.len() > 0:
+        val index = ready[ready.len() - 1]
+        ready.pop()
+        removed = removed + 1
+        for callee in calls[index]:
+            val local = callee - imported
+            if local >= 0 and local < calls.len():
+                waiting[local] = waiting[local] - 1
+                if waiting[local] == 0: ready.push(local)
+    removed < calls.len()
+
+# Entry thunk: clears the mailbox, calls the function at depth 0 and adds the
+# steps that i64 and f64 callees left in the mailbox.
+fn _entry_thunk(func: i64, ft: WasmFuncType, track_depth: bool, stores: bool, uses_step_cell: bool) -> JirFunction:
+    val n = ft.params.len()
+    val kind = if ft.results.len() == 1: _jir_type(ft.results[0]) else: JIR_TYPE_UNIT
+    val result = if _packs_steps(kind): JIR_TYPE_I64 else: kind
+    val zero = n
+    val word = n + 1
+    val total = n + 2
+    val shift = n + 3
+    val small = n + 4
+    val out = n + 5
+    var insts = [jir_const_i32(zero, 0), jir_const_i64(word, 0)]
+    if uses_step_cell: insts.push(jir_store(JIR_OP_I64_STORE, zero, word, MAILBOX_STEPS))
+    if stores:
+        insts.push(jir_store(JIR_OP_I64_STORE, zero, word, MAILBOX_DIRTY_HI))
+        insts.push(jir_const_i64(total, 9223372036854775807))
+        insts.push(jir_store(JIR_OP_I64_STORE, zero, total, MAILBOX_DIRTY_LO))
+    var args: [i64] = []
+    for index in 0..n:
+        args.push(index)
+    if track_depth: args.push(word)
+    insts.push(jir_call(out, func, args))
+    val locals = [JIR_TYPE_I32, JIR_TYPE_I64, JIR_TYPE_I64, JIR_TYPE_I64, JIR_TYPE_BOOL, result]
+    if not _packs_steps(kind) or not uses_step_cell:
+        return JirFunction(signature: 0, locals: locals, blocks: [JirBlock(insts: insts, term: jir_ret(out))], entry_counter: true)
+    insts.push(jir_const_i64(shift, 32))
+    insts.push(jir_load(JIR_OP_I64_LOAD, total, zero, MAILBOX_STEPS))
+    insts.push(jir_op(JIR_OP_SHR_U, word, out, shift))
+    insts.push(jir_op(JIR_OP_ADD, word, word, total))
+    insts.push(jir_const_i64(total, MAX_PACKED_STEPS))
+    insts.push(jir_op(JIR_OP_LE_S, small, word, total))
+    val pack = [
+        jir_op(JIR_OP_SHL, word, word, shift),
+        jir_const_i64(total, 4294967295),
+        jir_op(JIR_OP_AND, out, out, total),
+        jir_op(JIR_OP_OR, out, out, word)]
+    JirFunction(signature: 0, locals: locals, blocks: [
+        JirBlock(insts: insts, term: jir_branch(small, 1, 2)),
+        JirBlock(insts: pack, term: jir_ret(out)),
+        JirBlock(insts: [], term: jir_trap(WASM_JIR_TRAP_STEPS))], entry_counter: true)
+
+fn _with_signature(function: JirFunction, signature: i64) -> JirFunction:
+    JirFunction(signature: signature, locals: function.locals, blocks: function.blocks, entry_counter: function.entry_counter)
+
+# Calls were lowered with the callee's index in WasmModule.funcs.
+fn _with_callees(function: JirFunction, jir_index: [i64]) -> JirFunction:
+    var blocks: [JirBlock] = []
+    for block in function.blocks:
+        var insts: [JirInst] = []
+        for inst in block.insts:
+            insts.push(if inst.op == JIR_OP_CALL: jir_call(inst.dst, jir_index[inst.a], inst.args) else: inst)
+        blocks.push(JirBlock(insts: insts, term: block.term))
+    JirFunction(signature: function.signature, locals: function.locals, blocks: blocks, entry_counter: function.entry_counter)
+
+fn _push_new(list: [i64], more: [i64]) -> [i64]:
+    var out = list
+    for value in more:
+        if not out.contains(value): out.push(value)
+    out
+
+fn _empty_program(error: text, refusals: [text]) -> WasmJirProgram:
+    val none = JirSignature(params: [], result: JIR_TYPE_UNIT)
+    WasmJirProgram(error: error, module: JirModule(language: 4, semantic_version: 1, target_id: 0, host_abi_id: 0, signatures: [], functions: []),
+        memories: [], entries: [], refusals: refusals, used_globals: [], written_globals: [], uses_step_cell: false,
+        read_index: -1, read_signature: none, write_index: -1, write_signature: none)
+
+# Lowers `hot` (an index into m.funcs) with every function it reaches and, when
+# they fit as well, the module's exported functions, for a guest memory of
+# `pages` pages. `error` is set when `hot` itself is refused.
+pub fn wasm_jir_lower(m: WasmModule, hot: i64, pages: i64) -> WasmJirProgram:
+    if m.error != "": return _empty_program("wasm-jir-invalid-module", [])
+    if hot < 0 or hot >= m.funcs.len(): return _empty_program("wasm-jir-unknown-function", [])
+    if m.body_types.len() != m.funcs.len(): return _empty_program("wasm-jir-untyped-body", [])
+    if pages > WASM_JIR_MAX_MEMORY_PAGES: return _empty_program("wasm-jir-memory-too-large", [])
+    var refusals: [text] = []
+    for _func in m.funcs:
+        refusals.push("")
+    val wide = _lower_group(m, _roots(m, hot), pages, refusals)
+    if wide.error == "": return wide
+    _lower_group(m, [hot], pages, refusals)
+
+fn _roots(m: WasmModule, hot: i64) -> [i64]:
+    var roots = [hot]
+    for item in m.exports:
+        val local = item.index - m.func_import_count
+        if item.kind == WASM_EXT_FUNC and local >= 0 and roots.len() < WASM_JIR_MAX_FUNCS and not roots.contains(local):
+            roots.push(local)
+    roots
+
+fn _lower_group(m: WasmModule, roots: [i64], pages: i64, blank: [text]) -> WasmJirProgram:
+    val imported = m.func_import_count
+    var refusals: [text] = []
+    for reason in blank:
+        refusals.push(reason)
+    # 1. everything the roots reach, breadth first, within the code budget
+    var group: [i64] = []
+    var seen: Dict<i64, bool> = {}
+    for root in roots:
+        group.push(root)
+        seen[root] = true
+    var scans: [WasmJirScan] = []
+    var calls: [[i64]] = []
+    var slots = 0
+    var at = 0
+    while at < group.len():
+        val local = group[at]
+        val func = m.funcs[local]
+        var error = _shape_error(m, func)
+        slots = slots + func.code.len()
+        if error == "" and (at >= WASM_JIR_MAX_FUNCS or slots > MAX_CODE_SLOTS): error = "wasm-jir-code-budget"
+        var scan = WasmJirScan(error: error, is_target: [], calls: [], stores: false)
+        if error == "": scan = _scan(m, func)
+        refusals[local] = scan.error
+        if scan.error == "":
+            for callee in scan.calls:
+                val next = callee - imported
+                if not seen.contains_key(next):
+                    seen[next] = true
+                    group.push(next)
+        scans.push(scan)
+        at = at + 1
+    # 2. bodies
+    for _func in m.funcs:
+        calls.push([])
+    for index in 0..group.len():
+        if refusals[group[index]] == "": calls[group[index]] = scans[index].calls
+    val track_depth = _is_recursive(calls, imported)
+    var lowered: [WasmJirLowered] = []
+    var inst_total = 0
+    for index in 0..group.len():
+        val local = group[index]
+        val one = if refusals[local] == "" and inst_total <= MAX_INSTS: _lower_function(m, local, scans[index], track_depth) else: _no_function(if refusals[local] == "": "wasm-jir-code-budget" else: refusals[local])
+        refusals[local] = one.error
+        for block in one.function.blocks:
+            inst_total = inst_total + block.insts.len()
+        if inst_total > MAX_INSTS and refusals[local] == "": refusals[local] = "wasm-jir-code-budget"
+        lowered.push(one)
+    # 3. a caller of a refused function is refused too
+    var changed = true
+    while changed:
+        changed = false
+        for local in group:
+            if refusals[local] == "":
+                for callee in calls[local]:
+                    val why = refusals[callee - imported]
+                    if why != "" and refusals[local] == "":
+                        refusals[local] = if why.starts_with("wasm-jir-callee"): why else: "wasm-jir-callee({why})"
+                        changed = true
+    val hot = roots[0]
+    if refusals[hot] != "": return _empty_program(refusals[hot], refusals)
+    # 4. one module
+    var jir_index: [i64] = []
+    for _func in m.funcs:
+        jir_index.push(-1)
+    var kept: [i64] = []
+    for index in 0..group.len():
+        if refusals[group[index]] == "":
+            jir_index[group[index]] = kept.len()
+            kept.push(index)
+    var signatures: [JirSignature] = []
+    var functions: [JirFunction] = []
+    var used: [i64] = []
+    var written: [i64] = []
+    var stores = false
+    var uses_step_cell = false
+    for index in kept:
+        val one = lowered[index]
+        val ft = m.types[m.funcs[group[index]].type_index]
+        functions.push(_with_signature(_with_callees(one.function, jir_index), signatures.len()))
+        signatures.push(one.signature)
+        used = _push_new(_push_new(used, one.globals_read), one.globals_written)
+        written = _push_new(written, one.globals_written)
+        if one.stores: stores = true
+        if ft.results.len() == 1 and not _packs_steps(_jir_type(ft.results[0])): uses_step_cell = true
+    if used.len() > MAX_USED_GLOBALS: return _empty_program("wasm-jir-too-many-globals", refusals)
+    var entries: [WasmJirEntry] = []
+    for root in roots:
+        if refusals[root] == "":
+            val ft = m.types[m.funcs[root].type_index]
+            var params: [i64] = []
+            for kind in ft.params:
+                params.push(_jir_type(kind))
+            val kind = if ft.results.len() == 1: _jir_type(ft.results[0]) else: JIR_TYPE_UNIT
+            val signature = JirSignature(params: params, result: if _packs_steps(kind): JIR_TYPE_I64 else: kind)
+            entries.push(WasmJirEntry(func: root, jir_index: functions.len(), signature: signature, packed: _packs_steps(kind), stores: stores))
+            functions.push(_with_signature(_entry_thunk(jir_index[root], ft, track_depth, stores, uses_step_cell), signatures.len()))
+            signatures.push(signature)
+    val read_signature = JirSignature(params: [JIR_TYPE_I32], result: JIR_TYPE_I64)
+    val read_index = functions.len()
+    functions.push(JirFunction(signature: signatures.len(), locals: [JIR_TYPE_I64],
+        blocks: [JirBlock(insts: [jir_load(JIR_OP_I64_LOAD, 1, 0, 0)], term: jir_ret(1))], entry_counter: false))
+    signatures.push(read_signature)
+    var writes: [JirInst] = []
+    for word in 0..5:
+        writes.push(jir_store(JIR_OP_I64_STORE, 0, word + 1, word * 8))
+    val write_signature = JirSignature(params: [JIR_TYPE_I32, JIR_TYPE_I64, JIR_TYPE_I64, JIR_TYPE_I64, JIR_TYPE_I64, JIR_TYPE_I64], result: JIR_TYPE_UNIT)
+    functions.push(JirFunction(signature: signatures.len(), locals: [], blocks: [JirBlock(insts: writes, term: jir_ret_unit())], entry_counter: false))
+    signatures.push(write_signature)
+    val module = JirModule(language: 4, semantic_version: 1, target_id: 0, host_abi_id: 0, signatures: signatures, functions: functions)
+    val memories = [JirMemory(min_pages: pages + 1, max_pages: pages + 1)]
+    val refused = jir_validate_with_memory(module, [], memories, jir_limits_hard())
+    if refused != 0: return _empty_program("wasm-jir-{jir_error_text(refused)}", refusals)
+    WasmJirProgram(error: "", module: module, memories: memories, entries: entries, refusals: refusals,
+        used_globals: used, written_globals: written, uses_step_cell: uses_step_cell,
+        read_index: read_index, read_signature: read_signature, write_index: read_index + 1, write_signature: write_signature)
+
+export WasmJirProgram, WasmJirEntry, wasm_jir_lower

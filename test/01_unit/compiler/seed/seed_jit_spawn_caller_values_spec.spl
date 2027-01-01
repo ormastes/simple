@@ -1,0 +1,179 @@
+# Repro and prevention spec for seed_jit_spawn_function_call_illegal_instruction_2026-12-31
+# (reopened: the spawned body read the caller's variables from empty slots)
+#
+# Receiver and arguments of `spawn f(..)` are evaluated in the caller, at the
+# spawn; the thread gets its own copies. The programs run in the seed's strict
+# JIT: a spawned thread of the seed interpreter has its own module globals.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_exists, file_write, file_delete, env_set, getpid}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+val SCV_HEAD: text = "var G = 0\nvar T = \"\"\nvar N = 0\n" +
+    "struct Row:\n    n: i64\n    name: text\n" +
+    "class Box:\n    v: i64\n    fn show(pre: text):\n        spin()\n        T = pre + \"{{self.v}}\"\n" +
+    "fn spin():\n    var k = 0\n    for i in 0..300000:\n        k = k + i % 7\n    N = N + k\n" +
+    "fn gset(x: i64) -> i64:\n    G = x\n    x\n" +
+    "fn tick() -> i64:\n    N = N + 1\n    N\n" +
+    "fn show(t: text):\n    spin()\n    T = t\n" +
+    "fn show_row(r: Row):\n    spin()\n    T = \"{{r.name}}:{{r.n}}\"\n" +
+    "fn show_list(xs: [i64]):\n    spin()\n    T = \"{{xs}}\"\n" +
+    "fn show_rows(rs: [Row]):\n    spin()\n    T = \"{{rs[0].n}} {{rs[1].name}}\"\n" +
+    "fn show_dict(d: Dict<text, i64>):\n    spin()\n    val a = d[\"a\"]\n    T = \"{{a}} {{d.len()}}\"\n" +
+    "fn show_all(f: f64, b: bool, u: u8):\n    T = \"{{f}} {{b}} {{u}}\"\n" +
+    "fn churn() -> i64:\n    var t = 0\n    for i in 0..5000:\n        val r = Row(n: i, name: \"junk {{i}} \" + \"more\")\n        val x = [i, i, i]\n        t = t + r.name.len() + x.len()\n    t\n"
+
+var SCV_RUNS: i64 = 0
+
+fn scv_seed_bin() -> text:
+    var b = env_get("SIMPLE_SEED_BIN") ?? ""
+    if b == "":
+        b = env_get("SIMPLE_BINARY") ?? ""
+    if b == "" or not file_exists(b):
+        return ""
+    val prev = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+    env_set("SIMPLE_RUST_SEED_WARNING", "1")
+    val (out, err, _code) = process_run_bounded(b, ["--version"], 30000, 4096)
+    env_set("SIMPLE_RUST_SEED_WARNING", prev)
+    if (out + err).contains("bootstrap seed"): b else: ""
+
+val SCV_REFUSED_TYPES: text = "class Cell:\n    xs: [i64]\n    fn run(k: i64):\n        G = k\nclass Outer:\n    c: Cell\nclass Slot:\n    x: any\nstruct Hold:\n    f: fn() -> i64\nstruct Link:\n    n: i64\n    next: Link?\n" +
+    "enum Even:\n    E(o: Odd)\n    No\nenum Odd:\n    O(e: Even)\n    L(xs: [i64])\n" +
+    "fn give(k: i64) -> fn() -> i64:\n    \\: k\n"
+
+# `spawn take(v)` for a `v` whose inner parts the thread would share.
+fn scv_refused(params: text, launch: text):
+    val bin = scv_seed_bin()
+    if bin == "":
+        print("no seed binary: set SIMPLE_SEED_BIN to run this case")
+        return
+    val shown = scv_case(bin, launch + "    val h = spawn take(v)\n", "ran", "struct Bag:\n    xs: [i64]\n" + SCV_REFUSED_TYPES + "fn take(v: " + params + "):\n    G = 1\n")
+    expect(shown).to_contain("`spawn` cannot copy")
+
+# What `launch(n)` started shows after the caller has returned and has used
+# its memory again.
+fn scv_case(bin: text, launch: text, shown: text, more: text) -> text:
+    val prog = SCV_HEAD + more + "fn launch(n: i64) -> any:\n" + launch + "    h\n" +
+        "fn main():\n    val h = launch(40)\n    val c = churn()\n    val j = join(h)\n    print(\"" + shown + "\")\n"
+    # A file, not `-c`: the seed always interprets `-c`. `env`, because
+    # process_run_bounded takes the mode variables away from its child.
+    SCV_RUNS = SCV_RUNS + 1
+    val path = "/tmp/seed_jit_spawn_caller_values_{getpid()}_{SCV_RUNS}.spl"
+    file_write(path, prog)
+    val (out, err, code) = process_run_bounded("/usr/bin/env", ["SIMPLE_RUST_SEED_WARNING=0",
+        "SIMPLE_EXECUTION_MODE=jit", "SIMPLE_JIT_STRICT=1", bin, "run", path], 60000, 65536)
+    file_delete(path)
+    if code != 0:
+        return "rc={code} {err.trim()}"
+    out.trim()
+
+fn scv_check(launch: text, shown: text, want: text):
+    scv_check_with("", launch, shown, want)
+
+fn scv_check_with(more: text, launch: text, shown: text, want: text):
+    val bin = scv_seed_bin()
+    if bin == "":
+        print("no seed binary: set SIMPLE_SEED_BIN to run this case")
+        return
+    expect(scv_case(bin, launch, shown, more)).to_equal(want)
+
+describe "spawn in the seed JIT":
+    it "passes a parameter and a local":
+        scv_check("    val h = spawn gset(n)\n", "{{G}}", "40")
+        scv_check("    val x = n + 2\n    val h = spawn gset(x)\n", "{{G}}", "42")
+
+    it "evaluates an argument at the spawn, once":
+        scv_check("    var x = n\n    val h = spawn gset(tick() * 100 + x)\n    val seen = N\n    x = 0\n    N = seen * 7\n", "{{G}}", "140")
+
+    it "passes text, float, bool and u8":
+        scv_check("    val t = \"a{{n}}-\" + \"b\"\n    val h = spawn show(t)\n", "{{T}}", "a40-b")
+        scv_check("    val h = spawn show(\"a{{n}}-\" + \"b\")\n", "{{T}}", "a40-b")
+        scv_check("    val f = n.to_f64() + 0.5\n    val h = spawn show_all(f, n > 3, 200)\n", "{{T}}", "40.5 true 200")
+
+    it "gives the thread its own struct, list, struct list and dict":
+        scv_check("    var r = Row(n: n, name: \"r{{n}}\")\n    val h = spawn show_row(r)\n    r.n = 9\n", "{{T}}", "r40:40")
+        scv_check("    var xs = [n, n + 1]\n    val h = spawn show_list(xs)\n    xs[0] = 9\n    xs.push(5)\n", "{{T}}", "[40, 41]")
+        scv_check("    var rs = [Row(n: n, name: \"a\"), Row(n: 2, name: \"b{{n}}\")]\n    val h = spawn show_rows(rs)\n    rs[0].n = 9\n", "{{T}}", "40 b40")
+        scv_check("    var d: Dict<text, i64> = {{\"a\": n}}\n    val h = spawn show_dict(d)\n    d[\"a\"] = 9\n    d[\"b\"] = 1\n", "{{T}}", "40 1")
+
+    it "calls a method on its receiver":
+        scv_check("    val b = Box(v: n)\n    val h = spawn b.show(\"box{{n}}-\")\n", "{{T}}", "box40-40")
+
+    it "passes the loop variable of every turn":
+        scv_check("    val rs = [0, 0, 0, 0]\n    var h = spawn gset(0)\n    var s = 0\n    for i in 0..4:\n        val j0 = join(h)\n        s = s * 100 + G\n        h = spawn gset(i * 10 + 1)\n    N = s\n    val j1 = join(h)\n    G = N * 100 + G\n", "{{G}}", "1112131")
+
+    it "waits for a handle that was returned or kept in a list":
+        scv_check("    var hs = []\n    hs.push(spawn show(\"k{{n}}\"))\n    var h = spawn gset(0)\n    var s = 0\n    for q in hs:\n        s = s + join(q)\n    val j0 = join(h)\n    h = spawn gset(s)\n", "{{T}} {{G}}", "k40 1")
+
+    it "refuses what it could only copy in part":
+        scv_refused("[[i64]]", "    var v = [[n]]\n")
+        scv_refused("Bag", "    var v = Bag(xs: [n])\n")
+        scv_refused("[Bag]", "    var v = [Bag(xs: [n])]\n")
+        scv_refused("Dict<text, Row>", "    var v: Dict<text, Row> = {{\"a\": Row(n: n, name: \"\")}}\n")
+        scv_refused("Bag?", "    var v: Bag? = Bag(xs: [n])\n")
+        scv_refused("(i64, [i64])", "    var v = (n, [n])\n")
+        scv_refused("any", "    var v: any = [n]\n")
+
+    it "refuses a function value that may share what it captured":
+        scv_refused("fn() -> i64", "    var l = [[n]]\n    val v = \\: l[0][0]\n")
+        scv_refused("fn() -> i64", "    var l = [[n]]\n    val f = \\: l[0][0]\n    val v = \\: f()\n")
+        scv_refused("fn() -> i64", "    val l = [n]\n    var v = \\: l[0]\n")
+        scv_refused("[fn() -> i64]", "    val v = [\\: n]\n")
+        scv_refused("Hold", "    val v = Hold(f: \\: n)\n")
+        scv_refused("fn() -> i64", "    val v = give(n)\n")
+
+    it "passes a top-level function, and a lambda that captures plain values":
+        val call = "fn call(f: fn() -> i64):\n    G = f()\n"
+        scv_check_with(call, "    val f = \\: n + 1\n    val g = \\: f() * 2\n    val h = spawn call(g)\n", "{{G}}", "82")
+        scv_check_with(call, "    val f = tick\n    val h = spawn call(f)\n", "{{G}}", "1")
+        scv_check_with(call, "    var l = [[n]]\n    val c = l[0][0]\n    val h = spawn call(\\: c + 2)\n    l[0][0] = 0\n", "{{G}}", "42")
+
+    it "passes a value of a recursive type":
+        val tree = "enum Tree:\n    Node(a: Tree, b: Tree)\n    Leaf(n: i64)\n" +
+            "fn sum(t: Tree) -> i64:\n    match t:\n        case Tree.Node(a, b): sum(a) + sum(b)\n        case Tree.Leaf(k): k\n" +
+            "fn put(t: Tree):\n    G = sum(t)\n"
+        scv_check_with(tree, "    val t = Tree.Node(Tree.Leaf(n), Tree.Leaf(2))\n    val h = spawn put(t)\n", "{{G}}", "42")
+
+    it "refuses a recursive type that holds a list or a struct":
+        scv_refused("Even", "    val v = Even.E(Odd.L([n]))\n")
+        scv_refused("Link", "    val v = Link(n: n, next: nil)\n")
+
+    it "says what to pass instead":
+        val bin = scv_seed_bin()
+        if bin == "":
+            print("no seed binary: set SIMPLE_SEED_BIN to run this case")
+        else:
+            val shown = scv_case(bin, "    val l = [[n]]\n    val h = spawn deep(l)\n", "ran", "fn deep(v: [[i64]]):\n    G = 1\n")
+            expect(shown).to_contain("pass the parts it needs as plain values or text")
+            val held = "class Holder<X>:\n    v: X?\n    count: i64\n    fn put():\n        G = self.count\n    fn run() -> any:\n"
+            val whole = scv_case(bin, "    val b = Holder(v: 1, count: n)\n    val h = b.run()\n", "ran", held + "        go \\: self.put()\n")
+            expect(whole).to_contain("`val n = self.count` before the `spawn`")
+            val part = scv_case(bin, "    val b = Holder(v: 1, count: n)\n    val h = b.run()\n", "{{G}}", held + "        val c = self.count\n        go \\: gset(c)\n")
+            expect(part).to_equal("40")
+
+    it "refuses a class object that holds a list, a dict or an any":
+        scv_refused("Cell", "    val v = Cell(xs: [n])\n")
+        scv_refused("Outer", "    val v = Outer(c: Cell(xs: [n]))\n")
+        scv_refused("Slot", "    val v = Slot(x: n)\n")
+        scv_refused("i64", "    val c = Cell(xs: [n])\n    val v = 1\n    val h1 = spawn c.run(2)\n")
+
+    it "passes a channel and an atomic":
+        scv_check_with("use std.nogc_sync_mut.concurrent.channel.{{Channel, channel_new}}\nfn put(c: Channel, k: i64):\n    c.send(k)\n",
+            "    val c = channel_new()\n    val h = spawn put(c, n)\n    val j0 = join(h)\n    val m: i64? = c.recv()\n    G = m ?? 0\n", "{{G}}", "40")
+
+    it "shares a class object of plain values, as every call does":
+        scv_check("    val b = Box(v: n)\n    val h0 = spawn (\\: b.show(\"\"))\n    val j0 = join(h0)\n    b.v = 7\n    val h = spawn b.show(T + \"-\")\n", "{{T}}", "40-7")
+
+    it "passes an optional, an enum and a tuple":
+        scv_check("    val o: i64? = n\n    val h = spawn gset(o ?? 0)\n", "{{G}}", "40")
+        scv_check("    val p = (n, \"x{{n}}\")\n    val h = spawn show(p.1)\n", "{{T}}", "x40")
+
+    it "joins a handle twice, and refuses to join what is no actor":
+        scv_check("    val h = spawn gset(3)\n    val a = join(h)\n    G = a * 10 + join(h)\n", "{{G}}", "11")
+        scv_check("    val h = 42\n", "{{G}}", "rc=1 error: join target must be an actor")
+
+    it "runs a constant call, a lambda and a function given by name":
+        scv_check("    val h = spawn gset(42)\n", "{{G}}", "42")
+        scv_check("    val h = spawn (\\: gset(n + 3))\n", "{{G}}", "43")
+        scv_check("    val h = spawn tick\n", "{{N > 0}}", "true")

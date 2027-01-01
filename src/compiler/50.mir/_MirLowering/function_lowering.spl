@@ -638,6 +638,7 @@ impl MirLowering:
         self.fresh_text_temps = {}
         self.decoded_text_option_locals = {}
         self.erased_scalar_result_types = {}
+        self.any_tuple_views = {}
         self.exists_collection_locals = {}
         self.option_none_locals = {}
         self.empty_array_lit_locals = {}
@@ -1195,6 +1196,7 @@ impl MirLowering:
         var freed_copy_words: [LocalId] = []
         var freed_copy_sids: [i64] = []
         var freed_copy_inner: [[i64]] = []
+        var freed_copy_actual_inner: [[i64]] = []
         var freed_copy_layouts: [text] = []
         var freed_copy_cloned_containers: [bool] = []
         var entry_copied_param_syms: Dict<i64, bool> = {}
@@ -1521,6 +1523,7 @@ impl MirLowering:
                                 self.builder = word_bldr
                                 freed_copy_sids.push(param_symbol_id)
                                 freed_copy_inner.push(self.rsf_intersect_inner_trees_v1(copy_plan.1, actual_copy_inner))
+                                freed_copy_actual_inner.push(actual_copy_inner)
                                 freed_copy_layouts.push(param_layout)
                                 val plain_copy_frame = not fn_.has_suspension and not fn_.is_async and not self.rsf_fn_has_transient_scope_control_v1(fn_)
                                 val free_cloned_containers = entry_clone_containers and plain_copy_frame and rsf_param_cloned_containers_can_free_on_exit_v1(
@@ -1616,6 +1619,10 @@ impl MirLowering:
                         fn_tail_into_trait = true
                     else:
                         tail_plain_expected = declared_tail_return
+                        match declared_tail_return.kind:
+                            # Erased to i64 under SIMPLE_BOOTSTRAP=1 like an optional.
+                            case HirTypeKind.Any | HirTypeKind.Tuple(_): tail_return_type = declared_tail_return
+                            case _: ()
         match tail_return_type.kind:
             case HirTypeKind.Optional(tail_optional_inner):
                 if hir_type_is_plain_scalar(tail_optional_inner) and fn_.body.has and fn_.body.value != None:
@@ -1789,7 +1796,9 @@ impl MirLowering:
                             returned_tail_local = narrowed_tail
                 match tail_return_type.kind:
                     case HirTypeKind.Any:
-                        returned_tail_local = self.box_runtime_value(self.box_unit_for_any_v1(if fn_.body.has: self.returned_any_word_v1(fn_.body.value, tail_local) else: tail_local))
+                        returned_tail_local = self.box_runtime_value(if fn_.body.has: self.box_value_for_any_v1(self.returned_any_word_v1(fn_.body.value, tail_local), fn_.body.value) else: self.box_unit_for_any_v1(tail_local))
+                    case HirTypeKind.Tuple(_):
+                        returned_tail_local = self.tuple_of_any_v1(returned_tail_local, tail_return_type)
                     case HirTypeKind.TypeParam(_, _):
                         # `-> Any` and free/Dict-erased `-> T` share the tagged
                         # ABI boundary; non-Dict class-erased containers return
@@ -1827,6 +1836,10 @@ impl MirLowering:
                                     case HirTypeKind.Int(64, false): MirType(kind: MirTypeKind.U64)
                                     case _: return_type
                                 returned_tail_local = self.decode_runtime_value(returned_tail_local, tail_decode_type)
+                        match tail_plain_expected.kind:
+                            case HirTypeKind.Float(_):
+                                returned_tail_local = self.decode_erased_word_v1(returned_tail_local, return_type, true)
+                            case _: ()
                         if tail_plain_expected.kind == HirTypeKind.Char:
                             returned_tail_local = self.coerce_local_to_char_v1(returned_tail_local, fn_.span)
                         returned_tail_local = self.float_to_int_slot_local_v1(returned_tail_local, tail_plain_expected)
@@ -1907,6 +1920,7 @@ impl MirLowering:
             var kept_incoming: [LocalId] = []
             var kept_words: [LocalId] = []
             var kept_inner: [[i64]] = []
+            var kept_actual_inner: [[i64]] = []
             var kept_layouts: [text] = []
             var kept_cloned_containers: [bool] = []
             var fci = 0
@@ -1915,11 +1929,12 @@ impl MirLowering:
                     kept_incoming.push(freed_copy_incoming_words[fci])
                     kept_words.push(freed_copy_words[fci])
                     kept_inner.push(freed_copy_inner[fci])
+                    kept_actual_inner.push(freed_copy_actual_inner[fci])
                     kept_layouts.push(freed_copy_layouts[fci])
                     kept_cloned_containers.push(freed_copy_cloned_containers[fci])
                 fci = fci + 1
             if kept_words.len() > 0 and not fn_is_noalloc:
-                self.emit_param_copy_frees_v1(kept_incoming, kept_words, kept_inner, kept_layouts, kept_cloned_containers)
+                self.emit_param_copy_frees_v1(kept_incoming, kept_words, kept_inner, kept_layouts, kept_cloned_containers, kept_actual_inner)
         if self.struct_refill_plan.len() > 0 and not fn_is_noalloc:
             self.emit_struct_refill_exit_frees_v2()
 
@@ -1972,7 +1987,7 @@ impl MirLowering:
                     case _: ()
         val text_rc_fn = if frees_structs: native_text_rc_v1(elem_released_fn, self.fresh_rc_tuple_returns, rc_tuples_ok) else: elem_released_fn
         val frees_boxed_nums = (self.free_returned_structs or self.free_boxed_numbers) and not fn_is_noalloc
-        val num_rc_fn = if frees_boxed_nums: boxed_number_rc_v1(text_rc_fn, self.noalloc_callee_names) else: text_rc_fn
+        val num_rc_fn = if frees_boxed_nums: boxed_number_rc_v1(text_rc_fn, self.noalloc_callee_names, self.locals_typed_v1(false), self.locals_typed_v1(true)) else: text_rc_fn
         var fn_result = if frees_boxed_nums: text_literal_box_v1(num_rc_fn) else: num_rc_fn
         # Cold record (driver manifest, VHDL metadata, contract) carried as one
         # value; MIR keeps @export as is_export_c/export_name below.
@@ -2173,7 +2188,7 @@ impl MirLowering:
             return MirType.ptr(self.lower_type(element), param.is_mutable)
         self.lower_type(param.type_)
 
-    me emit_param_copy_frees_v1(incoming_words: [LocalId], copy_words: [LocalId], inner_lists: [[i64]], copy_layouts: [text] = [], copy_cloned_containers: [bool] = []):
+    me emit_param_copy_frees_v1(incoming_words: [LocalId], copy_words: [LocalId], inner_lists: [[i64]], copy_layouts: [text] = [], copy_cloned_containers: [bool] = [], copy_actual_inner: [[i64]] = []):
         """Site-J free-on-exit, twin of the seed's emit_param_copy_frees
         (lowering_core.rs). Rewrites every block whose terminator is Ret, so
         early returns and every tail form are covered without per-exit hooks;
@@ -2220,7 +2235,9 @@ impl MirLowering:
                 val containers_cloned = if ci < copy_cloned_containers.len(): copy_cloned_containers[ci] else: true
                 if not rc3_on and containers_cloned and self.m6_value_ownership_enabled_v1() and copy_layout != "":
                     self.builder = b
-                    self.m6_emit_copied_struct_container_field_frees_v1(copy_words[ci], copy_layout)
+                    val has_actual_inner = ci < copy_actual_inner.len()
+                    val actual_inner_tree = if has_actual_inner: copy_actual_inner[ci] else: []
+                    self.m6_emit_copied_struct_container_field_frees_v1(copy_words[ci], copy_layout, actual_inner_tree, has_actual_inner)
                     b = self.builder
                 if inner_lists[ci].len() > 0:
                     self.builder = b
@@ -2316,8 +2333,32 @@ impl MirLowering:
     me folded_binding_v1(const_: HirConst) -> MirConstValue?:
         """The compile-time constant of a module binding, if it has one. A scalar
         optional has none: the plain word 3 is also the word of nil.
-        Bug: native_module_value_of_scalar_optional_reads_three_as_absent_2026-12-25"""
-        if hir_type_is_scalar_option_v1(const_.type_): None else: self.lower_const_expr(const_.value)
+        Bug: native_module_value_of_scalar_optional_reads_three_as_absent_2026-12-25
+        Bug: native_module_char_variable_does_not_build_2026-12-31"""
+        if hir_type_is_scalar_option_v1(const_.type_):
+            return None
+        if const_.type_.kind == HirTypeKind.Char:
+            match const_.value.kind:
+                case HirExprKind.CharLit(ch):
+                    return Some(MirConstValue.Int(ch as i64))
+                case HirExprKind.StringLit(text_val, interps):
+                    var has_interps = false
+                    if val parts = interps:
+                        has_interps = parts.len() > 0
+                    if not has_interps:
+                        if val cp = mir_single_scalar_code_point(text_val):
+                            return Some(MirConstValue.Int(cp))
+                    return None
+                case _: ()
+            if val folded_char = self.lower_const_expr(const_.value):
+                match folded_char:
+                    case MirConstValue.Str(text_val):
+                        if val cp = mir_single_scalar_code_point(text_val):
+                            return Some(MirConstValue.Int(cp))
+                        return None
+                    case _: return Some(folded_char)
+            return None
+        self.lower_const_expr(const_.value)
 
     me lower_const(const_: HirConst):
         """Lower HIR constant to MIR static."""
@@ -2931,6 +2972,7 @@ impl MirLowering:
             var tail_bool_position = false
             var tail_optional_position = false
             var tail_result_position = false
+            var tail_any_position = false
             if val tail_expected = expected_type:
                 match tail_expected.kind:
                     case HirTypeKind.Bool:
@@ -2939,6 +2981,8 @@ impl MirLowering:
                         tail_optional_position = true
                     case HirTypeKind.Result(_, _):
                         tail_result_position = true
+                    case HirTypeKind.Any:
+                        tail_any_position = true
                     case _:
                         ()
             var tail_coerced_to_bool = false
@@ -2978,7 +3022,7 @@ impl MirLowering:
                         # into a `-> Trait`, `bool`, `T?`, or `Result<T, E>` tail: keep the
                         # expected type so every arm converts; lower_expr's Block arm would drop it.
                         # The same for a scalar `T?`, which each arm has to make itself.
-                        if tail_trait_expected or tail_bool_position or tail_optional_position or tail_result_position or hir_type_is_scalar_option_v1(arms_type):
+                        if tail_trait_expected or tail_bool_position or tail_optional_position or tail_result_position or tail_any_position or hir_type_is_scalar_option_v1(arms_type):
                             self.vm_check_desugared_match_block(value, inner_block)
                             val inner_local = self.lower_block_expected(inner_block, arms_type)
                             local = inner_local ?? LocalId(id: 0)
@@ -3112,6 +3156,12 @@ impl MirLowering:
                                 case HirExprKind.If(_, _, _) | HirExprKind.IfChain(_, _) | HirExprKind.MatchCase(_, _):
                                     tail_tuple_narrowed = true
                                 case _: ()
+                    case HirTypeKind.Any:
+                        # The join of a conditional already is a tagged word.
+                        match value.kind:
+                            case HirExprKind.If(_, _, _) | HirExprKind.IfChain(_, _) | HirExprKind.MatchCase(_, _) | HirExprKind.Block(_):
+                                tail_tuple_narrowed = true
+                            case _: ()
                     case _:
                         # A `-> Trait` tail (threaded by lower_function) converts
                         # each concrete arm here; a conditional's arms already
@@ -4040,7 +4090,7 @@ impl MirLowering:
         bdc.switch_to_block(done_blk)
         self.builder = bdc
 
-    me m6_emit_copied_struct_container_field_frees_depth_v1(struct_word: LocalId, layout: text, depth: i64, free_chain: [text]):
+    me m6_emit_copied_struct_container_field_frees_depth_v1(struct_word: LocalId, layout: text, depth: i64, free_chain: [text], copied_inner_tree: [i64] = [], use_copied_tree: bool = false):
         if depth >= 2:
             return
         val eff = self.rsf_effective_struct_layout_v1(layout)
@@ -4069,7 +4119,14 @@ impl MirLowering:
                         self.m6_emit_copied_dict_word_free_v1(dict_w, Some(val_t), depth, free_chain)
                     case HirTypeKind.Named(_, _):
                         if depth == 0:
-                            val sub_layout = self.rsf_value_struct_layout_key_v1(ft)
+                            var sub_cloned = not use_copied_tree
+                            var sub_copied_tree: [i64] = []
+                            if use_copied_tree:
+                                for node in rsf_tree_split_v1(copied_inner_tree):
+                                    if node[0] == fi:
+                                        sub_cloned = true
+                                        sub_copied_tree = rsf_tree_children_v1(node)
+                            val sub_layout = if sub_cloned: self.rsf_value_struct_layout_key_v1(ft) else: ""
                             if sub_layout != "" and not self.layout_is_unit_v1(sub_layout) and not free_chain.contains(sub_layout):
                                 var bs = self.builder
                                 val sub_w = bs.emit_get_field(mir_operand_copy(struct_word), fi, MirType.i64())
@@ -4090,7 +4147,7 @@ impl MirLowering:
                                 for sc in free_chain:
                                     sub_chain.push(sc)
                                 sub_chain.push(sub_layout)
-                                self.m6_emit_copied_struct_container_field_frees_depth_v1(sub_w, sub_layout, depth, sub_chain)
+                                self.m6_emit_copied_struct_container_field_frees_depth_v1(sub_w, sub_layout, depth, sub_chain, sub_copied_tree, use_copied_tree)
                                 var bse = self.builder
                                 bse.terminate_goto(sub_done)
                                 bse.switch_to_block(sub_done)
@@ -4098,11 +4155,12 @@ impl MirLowering:
                     case _: ()
             fi = fi + 1
 
-    me m6_emit_copied_struct_container_field_frees_v1(struct_word: LocalId, layout: text):
+    me m6_emit_copied_struct_container_field_frees_v1(struct_word: LocalId, layout: text, copied_inner_tree: [i64] = [], use_copied_tree: bool = false):
         """Release deep-cloned array/dict container fields (and their deep-cloned
         value-struct elements) of a non-escaping entry-copied value struct right
-        before its inner/outer `rt_free`."""
-        self.m6_emit_copied_struct_container_field_frees_depth_v1(struct_word, layout, 0, [layout])
+        before its inner/outer `rt_free`. Only descends into nested value-struct
+        fields that entry copy actually cloned (`copied_inner_tree`)."""
+        self.m6_emit_copied_struct_container_field_frees_depth_v1(struct_word, layout, 0, [layout], copied_inner_tree, use_copied_tree)
 
     fn run_m6_drop_insertion_for_fn_v1(func: MirFunction) -> MirFunction:
         var class_canon: Dict<i64, bool> = {}
@@ -4135,6 +4193,9 @@ impl MirLowering:
         for link in self.fresh_array_returns.keys():
             if self.fresh_array_returns[link] == "#prim":
                 prim_links[link] = true
+                prim_links[link.replace("::", ".")] = true
+        for mlink in self.m6_fresh_prim_array_returns.keys():
+            prim_links[mlink] = true
         var fresh_structs: Dict<text, bool> = {}
         for slink in self.fresh_struct_returns.keys():
             fresh_structs[slink.replace("::", ".")] = true
@@ -4212,7 +4273,9 @@ impl MirLowering:
             record_prim_array_fields,
             self.m6_fresh_struct_prim_fields,
             self.m6_struct_ctor_copy_params,
-            self.m6_fresh_dict_returns
+            self.m6_fresh_dict_returns,
+            self.m6_fresh_text_array_returns,
+            self.m6_fresh_tuple_returns
         )
 
 fn _mir_clo_term_succs(term: MirTerminator) -> [i64]:

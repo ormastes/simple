@@ -678,6 +678,7 @@ impl MirLowering:
                                                         recovered_tuple_param = true
                                                 case _: ()
                                     elif val bound_hir = erased_callback_hir_binding_lookup_v1(binder_name):
+                                        if bound_hir.kind == HirTypeKind.Any: param_hir = bound_hir
                                         if not lw.struct_value_syms.contains(argument_local.id):
                                             val bound_record = self.optional_payload_struct_name(bound_hir)
                                             if bound_record != "":
@@ -705,6 +706,7 @@ impl MirLowering:
                                             lw.struct_value_syms[argument_local.id] = declared_record
                                     case _: ()
                             lw.remember_local_hir_type(argument_local.id, param_hir, 0, 0)
+                            if param_hir.kind == HirTypeKind.Any: lw.mark_any_word_v1(argument_local)
                         else:
                             var param_ann = params[qi].type_
                             if qi < param_records.len() and (param_records[qi] == "u64" or param_records[qi] == "text"):
@@ -717,6 +719,7 @@ impl MirLowering:
                             if param_ann != None:
                                 match param_ann.kind:
                                     case HirTypeKind.Infer(_, _): ()
+                                    case HirTypeKind.Any: lw.mark_any_word_v1(argument_local)
                                     case HirTypeKind.Str:
                                         lw.mark_tagged_text_local(argument_local.id)
                                         lw.remember_local_hir_type(argument_local.id, param_ann, 0, 0)
@@ -867,6 +870,7 @@ impl MirLowering:
                     ()
                 elif val typed_return = declared_return:
                     lw.check_result_slot_payload_records(result, typed_return, "Result return", body.span)
+                    result = lw.coerce_native_trait_object(result, body, typed_return)
                     match typed_return.kind:
                         case HirTypeKind.Optional(_):
                             val pre_det_tail = if erased_opt_ret_inner == None and erased_opt_ret_auto: lw.option_inner_hir_type_for_local(body, result) else: None
@@ -890,7 +894,9 @@ impl MirLowering:
                                 result = lw.decode_any_result_word_v1(result, return_type)
                             else:
                                 result = lw.decode_erased_word_v1(lw.option_scalar_payload_of(result), return_type, true)
-                        case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
+                        case HirTypeKind.Any:
+                            result = lw.box_runtime_value(lw.box_value_for_any_v1(result, body))
+                        case HirTypeKind.TypeParam(_, _):
                             # A lambda lifted for `fn(.., C) -> C` (walker
                             # callbacks) returns into a tagged slot: box the
                             # raw tail, else the caller reads a raw word as
@@ -980,7 +986,7 @@ impl MirLowering:
                     val no_tuples: Dict<text, i64> = {}
                     mir_fn = native_text_rc_v1(mir_fn, no_tuples, false)
                 if (self.free_returned_structs or self.free_boxed_numbers or self.native_rc_lifts or self.native_bnr_lifts) and not lift_noalloc:
-                    mir_fn = boxed_number_rc_v1(mir_fn, self.noalloc_callee_names)
+                    mir_fn = boxed_number_rc_v1(mir_fn, self.noalloc_callee_names, lw.locals_typed_v1(false))
                 lw.builder = b3
                 mir_fn.name = gen_name
                 mir_fn.symbol = gen_symbol
@@ -1245,13 +1251,33 @@ impl MirLowering:
         out
 
     me resolve_callable_arg_actual_hir_type_v1(arg_value: HirExpr) -> HirType?:
+        var is_free_fn_ref = false
+        match arg_value.kind:
+            case HirExprKind.Var(s) | HirExprKind.NamedVar(s, _):
+                if self.find_local(mir_expr_symbol_id_value(s)).id < 0:
+                    if s.is_valid():
+                        if val si = self.symbols.get_symbol_raw(s.id):
+                            is_free_fn_ref = si.kind == SymbolKind.Function
+                    if not is_free_fn_ref:
+                        match arg_value.kind:
+                            case HirExprKind.NamedVar(_, fn_nm):
+                                val bn = self.symbols.lookup_or_invalid(fn_nm)
+                                if bn.is_valid():
+                                    if val bni = self.symbols.get_symbol_raw(bn.id):
+                                        is_free_fn_ref = bni.kind == SymbolKind.Function
+                            case _: ()
+            case _: ()
         if arg_value.has_type_ and arg_value.type_ != None:
             match arg_value.type_.kind:
-                case HirTypeKind.Function(_, _, _): return Some(arg_value.type_)
+                case HirTypeKind.Function(ap, ar, ae):
+                    val eff_ap = if is_free_fn_ref: self.native_bounded_param_types(ap, ar) else: ap
+                    return Some(HirType(kind: HirTypeKind.Function(eff_ap, ar, ae), span: arg_value.type_.span))
                 case _: ()
         if val expr_ty = self.enum_match_expr_type(arg_value):
             match expr_ty.kind:
-                case HirTypeKind.Function(_, _, _): return Some(expr_ty)
+                case HirTypeKind.Function(ep, er, ee):
+                    val eff_ep = if is_free_fn_ref: self.native_bounded_param_types(ep, er) else: ep
+                    return Some(HirType(kind: HirTypeKind.Function(eff_ep, er, ee), span: expr_ty.span))
                 case _: ()
         match arg_value.kind:
             case HirExprKind.Var(s) | HirExprKind.NamedVar(s, _):
@@ -1266,7 +1292,9 @@ impl MirLowering:
                         if sym_info.type_.?:
                             val st = sym_info.type_ ?? HirType(kind: HirTypeKind.Error, span: arg_value.span)
                             match st.kind:
-                                case HirTypeKind.Function(_, _, _): return Some(st)
+                                case HirTypeKind.Function(sp, sr, se):
+                                    val eff_p = if sym_info.kind == SymbolKind.Function: self.native_bounded_param_types(sp, sr) else: sp
+                                    return Some(HirType(kind: HirTypeKind.Function(eff_p, sr, se), span: st.span))
                                 case _: ()
                     val resolved_params = self.resolved_call_hir_param_types(s)
                     val resolved_ret = self.resolved_call_hir_return_type(s)
@@ -1280,7 +1308,9 @@ impl MirLowering:
                                 if by_name_info.type_.?:
                                     val bnt = by_name_info.type_ ?? HirType(kind: HirTypeKind.Error, span: arg_value.span)
                                     match bnt.kind:
-                                        case HirTypeKind.Function(_, _, _): return Some(bnt)
+                                        case HirTypeKind.Function(bsp, bsr, bse):
+                                            val by_name_eff_p = if by_name_info.kind == SymbolKind.Function: self.native_bounded_param_types(bsp, bsr) else: bsp
+                                            return Some(HirType(kind: HirTypeKind.Function(by_name_eff_p, bsr, bse), span: bnt.span))
                                         case _: ()
                             val by_name_params = self.resolved_call_hir_param_types(by_name)
                             val by_name_ret = self.resolved_call_hir_return_type(by_name)
@@ -1391,12 +1421,18 @@ impl MirLowering:
         val bounded_actual_params = self.native_bounded_param_types(actual_params, actual_ret)
         var pi = 0
         while pi < expected_params.len():
-            if self.erased_type_param_name_v1(expected_params[pi]) != "" and self.erased_type_param_name_v1(actual_params[pi]) == "":
-                if hir_type_is_plain_scalar(actual_params[pi]):
+            val expected_binder = self.erased_type_param_name_v1(expected_params[pi])
+            if expected_binder != "":
+                if self.erased_type_param_name_v1(actual_params[pi]) == "" and hir_type_is_plain_scalar(actual_params[pi]):
                     needs_adapt = true
-            elif self.erased_type_param_name_v1(expected_params[pi]) == "" and actual_params[pi].kind == HirTypeKind.Any and expected_params[pi].kind != HirTypeKind.Any:
+                if val bound_hir = erased_callback_hir_binding_lookup_v1(expected_binder):
+                    if self.callable_slot_needs_native_trait_adapt_v1(bound_hir, bounded_actual_params[pi]):
+                        needs_adapt = true
+            elif actual_params[pi].kind == HirTypeKind.Any and expected_params[pi].kind != HirTypeKind.Any:
                 needs_adapt = true
-            elif self.native_trait_value_type(bounded_actual_params[pi]) and not self.native_trait_value_type(expected_params[pi]):
+            elif self.callable_slot_needs_native_trait_adapt_v1(expected_params[pi], bounded_actual_params[pi]):
+                needs_adapt = true
+            if self.tuple_callback_slot_differs_v1(expected_params[pi], actual_params[pi]):
                 needs_adapt = true
             pi = pi + 1
         var decode_any_ret = false
@@ -1409,6 +1445,8 @@ impl MirLowering:
                     needs_adapt = true
                     decode_any_ret = true
                 case _: ()
+        elif self.erased_type_param_name_v1(expected_ret) == "" and self.callable_slot_needs_native_trait_adapt_v1(actual_ret, expected_ret):
+            needs_adapt = true
         if not needs_adapt:
             return None
         var adapter_params: [HirParam] = []
@@ -1417,13 +1455,55 @@ impl MirLowering:
         while ai < expected_params.len():
             val lift_peek = _mir_lambda_lift_peek_index(self.current_module_id)
             val p_sym = SymbolId(id: 1060000000 + lift_peek * 1024 + ai)
-            val arg_expr = HirExpr(kind: HirExprKind.Var(p_sym), has_type_: true, type_: expected_params[ai], span: arg_value.span)
+            var arg_expr_ty = expected_params[ai]
+            val ai_binder = self.erased_type_param_name_v1(expected_params[ai])
+            if ai_binder != "":
+                if val ai_bound = erased_callback_hir_binding_lookup_v1(ai_binder):
+                    if self.callable_slot_needs_native_trait_adapt_v1(ai_bound, bounded_actual_params[ai]):
+                        arg_expr_ty = ai_bound
+            val arg_expr = HirExpr(kind: HirExprKind.Var(p_sym), has_type_: true, type_: arg_expr_ty, span: arg_value.span)
             adapter_params = adapter_params.push(HirParam(symbol: p_sym, name: "__erased_tp_arg_{ai}", type_: expected_params[ai], has_default: false, default: arg_expr, span: arg_value.span, is_mutable: false))
             adapter_args = adapter_args.push(HirCallArg(has_name: false, name: "", value: arg_expr, span: arg_value.span))
             ai = ai + 1
         val adapter_body = HirExpr(kind: HirExprKind.Call(arg_value, adapter_args, []), has_type_: true, type_: actual_ret, span: arg_value.span)
         val adapter = HirExpr(kind: HirExprKind.Lambda(adapter_params, adapter_body, []), has_type_: false, type_: expected_fn_type, span: arg_value.span)
         self.lower_lambda_value_for_type(adapter, Some(expected_fn_type), false, [], None, false, -1, decode_any_ret)
+
+    me tuple_callback_slot_differs_v1(slot: HirType, param: HirType) -> bool:
+        """`slot` is a `T` this call binds to a tuple where the function takes an
+        `any`, or to an `any` where it takes a tuple: the two forms differ."""
+        val binder = self.erased_type_param_name_v1(slot)
+        if binder == "": return false
+        if val bound = erased_callback_hir_binding_lookup_v1(binder):
+            return match (bound.kind, param.kind):
+                case (HirTypeKind.Tuple(_), HirTypeKind.Any): true
+                case (HirTypeKind.Any, HirTypeKind.Tuple(_)): true
+                case _: false
+        false
+
+    me tuple_callback_bindings_v1(callback: HirExpr, slot: HirType, bindings: Dict<text, HirType>) -> Dict<text, HirType>:
+        """`bindings` when the function value `callback` needs an adapter for a
+        tuple (`tuple_callback_slot_differs_v1`) or a native trait parameter
+        bound through an erased type parameter, else none."""
+        val none: Dict<text, HirType> = {}
+        if bindings.len() == 0: return none
+        if val actual = self.resolve_callable_arg_actual_hir_type_v1(callback):
+            match (slot.kind, actual.kind):
+                case (HirTypeKind.Function(expected, _, _), HirTypeKind.Function(params, actual_ret, _)):
+                    val bounded_params = self.native_bounded_param_types(params, actual_ret)
+                    val outer = erased_callback_hir_bindings_swap_v1(bindings)
+                    var differs = false
+                    for i in 0..expected.len():
+                        if i < params.len() and self.tuple_callback_slot_differs_v1(expected[i], params[i]): differs = true
+                        val binder = self.erased_type_param_name_v1(expected[i])
+                        if binder != "" and i < bounded_params.len():
+                            if val bound = erased_callback_hir_binding_lookup_v1(binder):
+                                if self.callable_slot_needs_native_trait_adapt_v1(bound, bounded_params[i]):
+                                    differs = true
+                    val _ = erased_callback_hir_bindings_swap_v1(outer)
+                    if differs: return bindings
+                case _: ()
+        none
 
     me adapt_any_param_callable_arg_v1(arg_value: HirExpr, expected_params: [HirType], expected_fn_type: HirType) -> MirOperand?:
         """A named function whose body reads a tagged word for an untyped
@@ -1521,26 +1601,26 @@ impl MirLowering:
         # returns the boxed pointer in rax while the caller reads xmm0). In
         # every other slot it is handed over as it is unless trailing defaults
         # require an adapter.
-        var needs_adapt = has_trailing_defaults
+        val expected_ret = self.callable_slot_result_type_v1(expected_fn_type)
+        var has_trait_adapt = self.callable_slot_needs_native_trait_adapt_v1(actual_ret, expected_ret)
+        var ti = 0
+        while ti < expected_params.len():
+            if self.callable_slot_needs_native_trait_adapt_v1(expected_params[ti], actual_params[ti]):
+                has_trait_adapt = true
+            ti = ti + 1
+        var needs_adapt = has_trailing_defaults or has_trait_adapt
         var decode_any_ret = false
         if actual_ret.kind == HirTypeKind.Any:
-            match self.callable_slot_result_type_v1(expected_fn_type).kind:
+            match expected_ret.kind:
                 case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool:
                     needs_adapt = true
                     decode_any_ret = true
                 case _:
-                    if not has_trailing_defaults:
+                    if not has_trailing_defaults and not has_trait_adapt:
                         return None
         var pi = 0
         while pi < expected_params.len():
             if actual_params[pi].kind == HirTypeKind.Any and expected_params[pi].kind != HirTypeKind.Any:
-                needs_adapt = true
-            elif self.native_trait_value_type(actual_params[pi]) and not self.native_trait_value_type(expected_params[pi]):
-                # A trait-bounded generic (`fn k<T: Area>(x: T)`) or trait-parameter
-                # function takes a native trait object `{data, vtable}` at its ABI;
-                # storing it in a concrete function slot (`fn(Sq) -> f64`) needs a
-                # direct-call adapter that coerces `Sq` into `Area`.
-                # Bug: native_bounded_generic_function_value_crash_2026-12-31
                 needs_adapt = true
             pi = pi + 1
         if not needs_adapt:
@@ -1558,6 +1638,19 @@ impl MirLowering:
         val adapter_body = HirExpr(kind: HirExprKind.Call(arg_value, adapter_args, []), has_type_: true, type_: actual_ret, span: arg_value.span)
         val adapter = HirExpr(kind: HirExprKind.Lambda(adapter_params, adapter_body, []), has_type_: false, type_: expected_fn_type, span: arg_value.span)
         self.lower_lambda_value_for_type(adapter, Some(expected_fn_type), false, [], None, false, -1, decode_any_ret)
+
+    me callable_slot_needs_native_trait_adapt_v1(source_type: HirType, target_type: HirType) -> bool:
+        """True when passing `source_type` into `target_type` crosses a native
+        trait object boundary (`Concrete -> Trait`, `Concrete? -> Trait?`,
+        `Concrete -> Trait?`, `Trait -> Trait?`, or `[Concrete] -> [Trait]`),
+        requiring an adapter thunk so the direct call boxes/wraps the concrete
+        value into the expected trait object ABI
+        (bug native_bounded_generic_function_value_crash_2026-12-31)."""
+        if source_type.kind == HirTypeKind.Any or self.erased_type_param_name_v1(source_type) != "":
+            return false
+        if not self.native_trait_value_type(target_type) and not self.native_trait_array_target_v1(target_type):
+            return false
+        not self.native_trait_type_already_matches_v1(source_type, target_type)
 
     me decode_any_result_word_v1(word: LocalId, target: MirType) -> LocalId:
         """The number or bool in the word a function with an `any` result gave

@@ -102,6 +102,10 @@ val BNR_NON_BOX_RETURN_FNS: [text] = [
     "rt_value_is_nil",
     "rt_value_is_bool",
     "rt_value_is_array",
+    "rt_value_is_unit",
+    "rt_tuple_len",
+    "rt_string_data",
+    "rt_array_join_any",
     "rt_is_none",
     "rt_is_some",
     "rt_is_present",
@@ -147,6 +151,21 @@ val BNR_NON_BOX_RETURN_FNS: [text] = [
     "rt_tuple_new",
     "rt_tuple_set",
     "rt_string_new",
+    "rt_string_new_literal",
+    "rt_string_concat",
+    "rt_string_slice_fresh",
+    "rt_slice_text_bytes",
+    "rt_string_trim",
+    "rt_char_from_code",
+    "rt_string_eq",
+    "rt_string_starts_with",
+    "rt_string_ends_with",
+    "rt_string_contains",
+    "rt_string_find",
+    "rt_string_byte_at",
+    "__simple_rt_string_byte_at",
+    "__simple_rt_string_char_code_at",
+    "rt_native_eq",
     "rt_string_len",
     "rt_string_char_count",
     "rt_string_unscoped",
@@ -166,6 +185,9 @@ val BNR_NON_BOX_RETURN_FNS: [text] = [
     "rt_to_string",
     "rt_enum_new",
     "rt_enum_new_none",
+    "rt_enum_new_raw_f64",
+    "rt_enum_payload_tagged",
+    "rt_unwrap_or_trap_tagged",
     "rt_enum_id",
     "rt_enum_discriminant",
     "rt_enum_check_variant",
@@ -273,6 +295,38 @@ val BNR_BORROW_CALL_FNS: [text] = [
     "rt_value_is_nil",
     "rt_value_is_bool",
     "rt_value_is_array",
+    "rt_value_is_unit",
+    "rt_tuple_len",
+    "rt_tuple_new",
+    "rt_string_new",
+    "rt_string_new_literal",
+    "rt_string_len",
+    "rt_string_char_count",
+    "rt_string_data",
+    "rt_string_eq",
+    "rt_string_concat",
+    "rt_string_slice_fresh",
+    "rt_slice_text_bytes",
+    "rt_string_trim",
+    "rt_string_starts_with",
+    "rt_string_ends_with",
+    "rt_string_contains",
+    "rt_string_find",
+    "rt_string_byte_at",
+    "__simple_rt_string_byte_at",
+    "__simple_rt_string_char_code_at",
+    "rt_string_to_float",
+    "rt_string_unscoped",
+    "rt_string_release_fresh",
+    "rt_strlen",
+    "rt_strcat_tagged",
+    "rt_interp_cstr",
+    "rt_text_eq_any",
+    "rt_native_eq",
+    "rt_char_from_code",
+    "rt_array_join_any",
+    "rt_raw_i64_to_string",
+    "rt_raw_f64_to_string",
     "rt_is_none",
     "rt_is_some",
     "rt_is_present",
@@ -910,15 +964,18 @@ fn bnr_compute_block_in_loop(succs: [[i64]]) -> [bool]:
         root = root + 1
     in_loop
 
-fn boxed_number_rc_v1(func: MirFunction, noalloc_callees: Dict<text, bool> = {}) -> MirFunction:
+fn boxed_number_rc_v1(func: MirFunction, noalloc_callees: Dict<text, bool> = {}, handle_locals: Dict<i64, bool> = {}, scalar_locals: Dict<i64, bool> = {}) -> MirFunction:
     """Emit dedicated boxed-number RC (share_fresh / retain / release) for
     RtCoreFloat, RtCoreWideInt, and RtCoreUInt values across dict operations,
-    erased-word generic fields, aggregates, copies, calls, and returns."""
+    erased-word generic fields, aggregates, copies, calls, and returns.
+    `handle_locals`: locals typed text / array / dict / tuple, never a number.
+    `scalar_locals`: locals typed i64 / bool / char; such an argument is raw."""
     if func.blocks.len() == 0 or func.is_kernel:
         return func
 
     var local_types: Dict<i64, MirType> = {}
     var word_locals: Dict<i64, bool> = {}
+    var has_word_local = false
     var arg_locals: Dict<i64, bool> = {}
     var max_id: i64 = -1
     for l in func.locals:
@@ -926,11 +983,13 @@ fn boxed_number_rc_v1(func: MirFunction, noalloc_callees: Dict<text, bool> = {})
         if l.id.id > max_id:
             max_id = l.id.id
         if bnr_is_word_type(l.type_):
-            word_locals[l.id.id] = true
+            has_word_local = true
+            if not handle_locals.contains(l.id.id):
+                word_locals[l.id.id] = true
         if bnr_is_arg(l):
             arg_locals[l.id.id] = true
 
-    if word_locals.len() == 0:
+    if not has_word_local:
         return func
 
     # Pass 1: gather def/use counts, written args, word SetField/Aggregate sites,
@@ -947,10 +1006,13 @@ fn boxed_number_rc_v1(func: MirFunction, noalloc_callees: Dict<text, bool> = {})
     var may_box: Dict<i64, bool> = {}
     var alloc_word_slots: Dict<i64, bool> = {}
     var alloc_disqualified: Dict<i64, bool> = {}
+    var alloc_slots: Dict<i64, bool> = {}
+    var nonword_stored: Dict<i64, bool> = {}
+    var slot_loads: [(i64, i64)] = []
 
     # Seed arguments of word type (generic T parameters may carry boxed numbers).
     for l in func.locals:
-        if arg_locals.contains(l.id.id) and word_locals.contains(l.id.id):
+        if arg_locals.contains(l.id.id) and word_locals.contains(l.id.id) and not scalar_locals.contains(l.id.id):
             may_box[l.id.id] = true
 
     var bi: i64 = 0
@@ -988,10 +1050,16 @@ fn boxed_number_rc_v1(func: MirFunction, noalloc_callees: Dict<text, bool> = {})
                 if arg_locals.contains(d):
                     written_args[d] = true
                 if word_locals.contains(d):
-                    if bnr_is_birth_call(inst) or bnr_is_borrow_read_inst(inst, noalloc_callees) or bnr_is_adopting_call(inst, noalloc_callees):
+                    val load_slot = match inst.kind:
+                        case Load(_, ptr): bnr_operand_local(ptr)
+                        case _: -1
+                    if load_slot >= 0:
+                        slot_loads.push((d, load_slot))
+                    elif bnr_is_birth_call(inst) or bnr_is_borrow_read_inst(inst, noalloc_callees) or bnr_is_adopting_call(inst, noalloc_callees):
                         may_box[d] = true
             match inst.kind:
                 case Alloc(dest, ty):
+                    alloc_slots[dest.id] = true
                     if bnr_is_word_type(ty) and not arg_locals.contains(dest.id):
                         alloc_word_slots[dest.id] = true
                 case Load(_, _):
@@ -1002,7 +1070,7 @@ fn boxed_number_rc_v1(func: MirFunction, noalloc_callees: Dict<text, bool> = {})
                     if vid >= 0:
                         alloc_disqualified[vid] = true
                     if pid >= 0 and not bnr_operand_is_word(v, local_types):
-                        alloc_disqualified[pid] = true
+                        nonword_stored[pid] = true
                 case SetField(_, _, v):
                     for r in info.reads:
                         alloc_disqualified[r] = true
@@ -1022,6 +1090,17 @@ fn boxed_number_rc_v1(func: MirFunction, noalloc_callees: Dict<text, bool> = {})
                         alloc_disqualified[r] = true
             ii = ii + 1
         bi = bi + 1
+
+    # A load from a local slot that is only loaded and stored may hold a number
+    # only when one of the stored values may.
+    var tracked_loads: [(i64, i64)] = []
+    for site in slot_loads:
+        val slot = site.1
+        if alloc_slots.contains(slot) and not arg_locals.contains(slot) and not alloc_disqualified.contains(slot) and (def_count.get(slot) ?? 0) == 1:
+            tracked_loads.push(site)
+        else:
+            may_box[site.0] = true
+    var slot_holds: Dict<i64, bool> = {}
 
     # Immediate-unbox peephole: single-def, single-use borrowing read whose
     # sole use is an unbox call in the same block with no intervening releasing
@@ -1083,6 +1162,18 @@ fn boxed_number_rc_v1(func: MirFunction, noalloc_callees: Dict<text, bool> = {})
                     if d >= 0 and word_locals.contains(d) and not peephole_unboxed.contains(d) and not may_box.contains(d):
                         may_box[d] = true
                         propagated = true
+                match inst.kind:
+                    case Store(ptr, v):
+                        val pid = bnr_operand_local(ptr)
+                        val vid = bnr_operand_local(v)
+                        if pid >= 0 and vid >= 0 and may_box.contains(vid) and not slot_holds.contains(pid):
+                            slot_holds[pid] = true
+                            propagated = true
+                    case _: ()
+        for site in tracked_loads:
+            if slot_holds.contains(site.1) and not peephole_unboxed.contains(site.0) and not may_box.contains(site.0):
+                may_box[site.0] = true
+                propagated = true
 
     # Compute owned_locals: every non-Arg local in may_box, plus any written Arg in may_box.
     var owned_locals: Dict<i64, bool> = {}
@@ -1114,7 +1205,7 @@ fn boxed_number_rc_v1(func: MirFunction, noalloc_callees: Dict<text, bool> = {})
                 case Store(ptr, v):
                     val pid = bnr_operand_local(ptr)
                     val vid = bnr_operand_local(v)
-                    if pid >= 0 and vid >= 0 and may_box.contains(vid) and alloc_word_slots.contains(pid) and (def_count.get(pid) ?? 0) == 1 and not alloc_disqualified.contains(pid):
+                    if pid >= 0 and vid >= 0 and may_box.contains(vid) and alloc_word_slots.contains(pid) and (def_count.get(pid) ?? 0) == 1 and not alloc_disqualified.contains(pid) and not nonword_stored.contains(pid):
                         if not active_alloc_seen.contains(pid):
                             active_alloc_seen[pid] = true
                             active_alloc_slots.push(pid)
@@ -1177,6 +1268,28 @@ fn boxed_number_rc_v1(func: MirFunction, noalloc_callees: Dict<text, bool> = {})
         b_i = b_i + 1
     val block_in_loop = bnr_compute_block_in_loop(succs)
     val entry_bi = blk_idx_of.get(func.entry_block.id) ?? 0
+
+    # A single-def copy of a value that lives until Ret (an unwritten argument,
+    # or a single-def local outside every loop) borrows it: no count of its own.
+    var borrowed: Dict<i64, bool> = {}
+    propagated = true
+    while propagated:
+        propagated = false
+        for block in func.blocks:
+            for inst in block.instructions:
+                val src = bnr_is_pass_through_src(inst)
+                val d = if src >= 0: bnr_inst_info(inst).def_id else: -1
+                if d >= 0 and owned_locals.contains(d) and not arg_locals.contains(d) and (def_count.get(d) ?? 0) == 1 and may_box.contains(src) and not borrowed.contains(d):
+                    val src_block = def_block.get(src) ?? -1
+                    val src_outlives = borrowed.contains(src) or (arg_locals.contains(src) and not written_args.contains(src)) or (owned_locals.contains(src) and not arg_locals.contains(src) and (def_count.get(src) ?? 0) == 1 and src_block >= 0 and not block_in_loop[src_block])
+                    if src_outlives:
+                        borrowed[d] = true
+                        propagated = true
+    if borrowed.len() > 0:
+        for id in borrowed.keys():
+            owned_locals.remove(id)
+        owned_non_args = owned_non_args.filter(\id: not borrowed.contains(id))
+        owned_all = owned_all.filter(\id: not borrowed.contains(id))
 
     # Pass 2: rewrite blocks with entry init, birth share_fresh, SetField
     # retain-before-release, local-Alloc shadow-slot release, aggregate/escape

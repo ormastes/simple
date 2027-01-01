@@ -1,0 +1,146 @@
+# @cover src/compiler/20.hir/hir_lowering/module_surface_declarations.spl 5%
+#
+# native_importer_untyped_default_param_wrong_value_2026-12-31: a default that is no plain
+# literal hid the whole signature from an importer, which then read the result as an i64.
+
+use std.spec.{describe, it, expect}
+use test.helpers.native_modules_run.{native_modules_output}
+
+fn imported(name: text, own: text, app: text) -> text:
+    # The defaults of a function are kept per process under its module and name.
+    val module = "own_" + name
+    native_modules_output([module, "app_" + name], [own, app.replace("use own.", "use " + module + ".")], "importer_untyped_" + name)
+
+val CAST_OWN = r"""
+pub fn h(s = 2 as f64) -> f64:
+    s + 1.0
+
+pub fn k(n = 10u8) -> i64:
+    n as i64 + 1
+
+pub fn m(n = -5i8) -> text:
+    "{n}"
+
+pub fn g(on = not true) -> text:
+    if on: "true" else: "false"
+"""
+val CAST_APP = r"""
+use own.{h, k, m, g}
+
+fn main():
+    print("{h()} {h(3.5)} {k()} {k(300)} {m()} {m(7i8)} {g()} {g(true)}")
+"""
+
+val NAMED_OWN = r"""
+val K = 10
+val F = 1.5
+val U = 10u64
+
+pub fn k(n = K) -> i64:
+    n as i64 + 1
+
+pub fn f(n = F) -> f64:
+    n + 1.0
+
+pub fn u(n = U) -> i64:
+    n as i64 + 1
+"""
+val NAMED_APP = r"""
+use own.{k, f, u}
+
+fn main():
+    print("{k()} {k(5)} {f()} {u()} {u(5)}")
+"""
+
+val PLACES_OWN = r"""
+pub fn a(n = nil) -> text:
+    "{n}"
+
+pub fn b(n = []) -> text:
+    "{n}"
+
+pub fn c(n = ["a", "b"]) -> text:
+    "{n}"
+
+pub fn d(n = (1, "a")) -> text:
+    "{n}"
+
+pub fn e(n = [1u8, 200u8]) -> text:
+    "{n}"
+
+pub fn f(n = [1.5, 2.0]) -> f64:
+    n[0]
+"""
+val PLACES_APP = r"""
+use own.{a, b, c, d, e, f}
+
+fn main():
+    print("{a()} {a(5)} {b()} {b([1, 2])} {c()} {c(["c"])} {d()} {d((2, "b"))} {e()} {e([3u8])} {f()} {f([3.5])}")
+"""
+
+val DECLARED_OWN = r"""
+pub struct Rec:
+    x: f64
+
+pub enum Color:
+    Red
+    Blue
+
+fn three() -> f64:
+    3.5
+
+pub fn r(n = Rec(x: 7.5)) -> f64:
+    n.x
+
+pub fn c(n = Color.Red) -> text:
+    match n:
+        case Color.Red: "red"
+        case Color.Blue: "blue"
+
+pub fn t(n = three()) -> f64:
+    n + 1.0
+
+pub fn s(n = 1.5 + 1.5) -> text:
+    "{n}"
+
+pub fn d(n = {"a": 2.5}) -> f64:
+    n["a"]
+"""
+val DECLARED_APP = r"""
+use own.{Rec, Color, r, c, t, s, d}
+
+fn main():
+    print("{r()} {r(Rec(x: 8.5))} {c()} {c(Color.Blue)} {t()} {t(5.0)} {s()} {s(2.5)} {d()} {d({"a": 1.5})}")
+"""
+
+val VALUE_OWN = r"""
+pub fn k(n = [1.5, 2.0]) -> f64:
+    n[0]
+
+pub fn plain(n: f64) -> f64:
+    n
+"""
+val VALUE_APP = r"""
+use own.{k, plain}
+
+fn main():
+    val f = k
+    val p = plain
+    print("{k()} {f([3.5])} {plain(1.5)} {p(3.5)}")
+"""
+
+describe "an importer of a function with an untyped default":
+    it "gets the result of its written type when the default is a cast, a signed cast or a not":
+        expect(imported("cast", CAST_OWN, CAST_APP)).to_equal("3.0 4.5 11 301 -5 7 false true\n")
+
+    it "passes the value of a constant that the default names":
+        expect(imported("named", NAMED_OWN, NAMED_APP)).to_equal("11 6 2.5 11 6\n")
+
+    it "passes nil, lists and a tuple in the form the owner reads":
+        expect(imported("places", PLACES_OWN, PLACES_APP)).to_equal("nil 5 [] [1, 2] [a, b] [c] (1, a) (2, b) [1, 200] [3] 1.5 3.5\n")
+
+    it "passes a record, an enum value, the result of a call, a sum and a dictionary":
+        expect(imported("declared", DECLARED_OWN, DECLARED_APP)).to_equal("7.5 8.5 red blue 4.5 6.0 3.0 2.5 2.5 1.5\n")
+
+    it "calls a function directly after naming it as a value":
+        expect(imported("value", VALUE_OWN, VALUE_APP)).to_equal("1.5 3.5 1.5 3.5\n")
