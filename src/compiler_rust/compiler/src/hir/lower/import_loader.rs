@@ -884,6 +884,7 @@ impl Lowerer {
         methods: &[simple_parser::ast::FunctionDef],
         declared_aliases: &std::collections::HashMap<String, simple_parser::ast::Type>,
     ) {
+        self.register_generic_identity_methods(owner, owner_generic_params, methods);
         let prev_class = self.current_class_type;
         if let Some(id) = owner_type_id.or_else(|| self.module.types.lookup(owner)) {
             self.current_class_type = Some(id);
@@ -3156,7 +3157,7 @@ impl Lowerer {
 
     /// Expand declaring-module aliases inside a field type. Depth-bounded so a
     /// self-referential alias cannot recurse forever.
-    fn expand_declared_aliases(
+    pub(super) fn expand_declared_aliases(
         ty: &simple_parser::ast::Type,
         aliases: &std::collections::HashMap<String, simple_parser::ast::Type>,
         depth: usize,

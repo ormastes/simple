@@ -1,0 +1,94 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_structs_v1.spl
+"""
+# The entry copy of a struct receiver is freed when the method calls another method on it
+
+`fn far() -> i64: self.peek() + self.b` copies `self` on entry, because it runs
+user code. The bare receiver of `self.peek()` counted as an escape, so the copy
+was kept: a native program lost about 125 bytes for every call.
+The callee never keeps that block: it copies its own receiver, or only reads
+scalar, text and array fields through it.
+See doc/08_tracking/bug/readonly_struct_receiver_copy_registry_exhaustion_2026-08-12.md
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.*
+use std.spec.step
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instructions.*
+
+val SOURCE = "struct Inner:\n    v: i64\n\nstruct Lex:\n    name: text\n    pos: i64\n    b: i64\n    inner: Inner\n\n    fn peek() -> i64:\n        self.pos + self.b\n\n    fn same() -> Lex:\n        self\n\n    fn part() -> Inner:\n        self.inner\n\n    me bump():\n        self.pos = self.pos + 1\n\n    fn far() -> i64:\n        self.peek() + self.b\n\n    fn further() -> i64:\n        if self.b > 3:\n            return self.far()\n        self.far() + self.peek()\n\n    fn twice_kept() -> Lex:\n        self.peek()\n        self\n\n    fn stored() -> i64:\n        KEPT.push(self)\n        self.peek()\n\n    fn changed() -> i64:\n        self.bump()\n        self.pos\n\nvar KEPT: [Lex] = []\n\nfn outside(l: Lex) -> i64:\n    l.peek() + l.far()\n\nfn sum(l: Lex) -> i64:\n    l.pos + l.b\n\nfn lends_to_sum(l: Lex) -> i64:\n    sum(l) + l.b\n\nfn hands_out_part(l: Lex) -> Inner:\n    l.peek()\n    l.inner\n"
+
+fn lower_source() -> MirModule:
+    val ast = parse_full_frontend(SOURCE, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: SOURCE, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.free_param_struct_copies = true
+    mir_lowering.free_returned_structs = true
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    mir_lowering.lower_module(hir)
+
+var LOWERED: MirModule? = None
+
+fn frees(name: text) -> i64:
+    """Calls to rt_free in the named function; -1 when it is missing."""
+    if not LOWERED.?:
+        LOWERED = Some(lower_source())
+    var count = -1
+    for function in LOWERED.unwrap().functions.values():
+        if function.name == name or function.name.ends_with(".{name}") or function.name.ends_with("__{name}"):
+            count = 0
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(called), _):
+                                    if called == "rt_free":
+                                        count = count + 1
+                                case _: ()
+                        case _: ()
+    count
+
+describe "entry copy of a struct receiver":
+    it "is not made by a method that only reads fields":
+        expect(frees("peek")).to_equal(0)
+
+    it "is freed when the method calls a reading method on self":
+        step("One return: the outer block and the copied inner block")
+        expect(frees("far")).to_equal(2)
+
+    it "is freed on every return when the callee copies its receiver too":
+        expect(frees("further")).to_equal(4)
+
+    it "is freed when the receiver is an ordinary parameter":
+        expect(frees("outside")).to_equal(2)
+
+    it "is freed when the parameter is passed to a function that only reads it":
+        expect(frees("sum")).to_equal(0)
+        expect(frees("lends_to_sum")).to_equal(2)
+
+    it "is kept when the method returns, stores or changes it":
+        for name in ["same", "twice_kept", "stored", "changed"]:
+            expect(frees(name)).to_equal(0)
+
+    it "keeps an inner block that is handed out":
+        step("Only the outer block goes")
+        expect(frees("hands_out_part")).to_equal(1)

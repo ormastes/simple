@@ -1259,7 +1259,7 @@ impl Lowerer {
         let recv_hir = self.lower_expr(receiver, ctx)?;
         let recv_hir = Box::new(self.guarded_sequence_read(recv_hir, ctx));
         self.reject_uninferred(&recv_hir, "an index expression", ctx)?;
-        let idx_hir = Box::new(self.lower_expr(index, ctx)?);
+        let idx_hir = Box::new(self.lower_present_operand(index, ctx)?);
         // A float is never an index: the int -> float value join (see
         // `join_value_arms`) must not reach this integer slot silently.
         if self.index_type_must_be_integer(recv_hir.ty) {

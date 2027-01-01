@@ -1889,12 +1889,32 @@ fn compile_inline_array_set<M: Module>(
     }
 
     if let Some(byte_block) = byte_block {
+        // `value` is a tagged word, as `rt_array_set` takes it: decode an inline
+        // int before the byte store. Its raw low byte used to be stored, so
+        // `bytes.set(1, 9)` wrote 72. Anything else goes to the runtime, which
+        // decodes a wide integer and stops on a non-integer.
         builder.switch_to_block(byte_block);
+        let value_tag = builder.ins().band(value, tag_mask);
+        let is_inline_int = builder.ins().icmp_imm(IntCC::Equal, value_tag, 0);
+        let byte_store_block = builder.create_block();
+        let byte_call_block = builder.create_block();
+        builder
+            .ins()
+            .brif(is_inline_int, byte_store_block, &[], byte_call_block, &[]);
+        builder.seal_block(byte_block);
+        builder.switch_to_block(byte_store_block);
         let byte_ptr = builder.ins().iadd(data_ptr, normalized_index);
-        let byte_value = builder.ins().ireduce(types::I8, value);
+        let decoded = builder.ins().sshr_imm(value, 3);
+        let byte_value = builder.ins().ireduce(types::I8, decoded);
         builder.ins().store(MemFlags::new(), byte_value, byte_ptr, 0);
         builder.ins().jump(done_block, &[one]);
-        builder.seal_block(byte_block);
+        builder.seal_block(byte_store_block);
+        builder.set_cold_block(byte_call_block);
+        builder.switch_to_block(byte_call_block);
+        let set_ok = call_runtime_3(ctx, builder, "rt_array_set", array, index, value);
+        let set_ok64 = builder.ins().uextend(types::I64, set_ok);
+        builder.ins().jump(done_block, &[set_ok64]);
+        builder.seal_block(byte_call_block);
     }
 
     builder.switch_to_block(word_block);

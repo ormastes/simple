@@ -426,7 +426,9 @@ fn workspace_root_enclosing_src(nearest: &Path) -> Option<PathBuf> {
 /// can never be reached from — nor reach into — the parent project.
 ///
 /// Returns `None` for sources that live outside any repository (e.g. a script
-/// under `/tmp`); callers then keep the historical unbounded behaviour.
+/// under `/tmp`); a module search then stops at the project root, because no
+/// folder above it is known to belong to the program. Only the stdlib search
+/// (`std.*`, `lib.*`) keeps climbing there.
 fn find_workspace_boundary(start: &Path) -> Option<PathBuf> {
     let cached = WORKSPACE_BOUNDARY_CACHE.with(|cache| cache.borrow().get(start).cloned());
     if let Some(result) = cached {
@@ -795,8 +797,10 @@ fn resolve_module_path_uncached_with(
 
     // Determine project root once for early break in parent traversal
     let project_root = find_project_root(base_dir);
-    // Outermost directory any ancestor climb below may examine.
-    let boundary = find_workspace_boundary(base_dir);
+    // Outermost directory any ancestor climb below may examine. Without a
+    // repository that is the project root: nothing above it is known to belong
+    // to the program.
+    let boundary = find_workspace_boundary(base_dir).or_else(|| project_root.clone());
 
     // `std.*` / `lib.*` / `std_lib.*` name the *project's own* stdlib and must
     // resolve from its stdlib roots (`src/lib`, `src/std`) and nothing else.
@@ -847,7 +851,8 @@ fn resolve_module_path_uncached_with(
     // Try resolving from parent directories (for project-root-relative imports)
     let mut parent_dir = base_dir.to_path_buf();
     for _ in 0..10 {
-        if anchored_stdlib {
+        // The importer may sit in the boundary directory itself.
+        if anchored_stdlib || at_search_boundary(&parent_dir, &boundary) {
             break;
         }
         if let Some(parent) = parent_dir.parent() {
@@ -944,7 +949,10 @@ fn resolve_module_path_uncached_with(
     }
 
     for search_start in &search_roots {
-        let search_boundary = find_workspace_boundary(search_start);
+        // No repository: stop at the root itself, like the compiled resolver
+        // (seed_import_binds_to_unrelated_src_without_repository_2026-12-24).
+        let search_boundary =
+            find_workspace_boundary(search_start).or_else(|| (!is_stdlib).then(|| search_start.to_path_buf()));
         let mut current = search_start.to_path_buf();
         for _ in 0..10 {
             // Only search stdlib paths if this looks like a stdlib import
@@ -1132,7 +1140,10 @@ fn resolve_module_path_uncached_with(
     }
 
     for search_start in &search_roots {
-        let search_boundary = find_workspace_boundary(search_start);
+        // No repository: stop at the root itself, like the compiled resolver
+        // (seed_import_binds_to_unrelated_src_without_repository_2026-12-24).
+        let search_boundary =
+            find_workspace_boundary(search_start).or_else(|| (!is_stdlib).then(|| search_start.to_path_buf()));
         let mut current = search_start.to_path_buf();
         for _ in 0..10 {
             // Final fallback for non-stdlib imports: search lib subdirectories

@@ -1,6 +1,6 @@
 # Generated theme snapshots were stale against their packages
 
-- **Status:** fix-implemented-verification-pending (P2) — regenerated on `work/rel100-theme-css-20261222`, and again for the final four-theme design at `519515012af7a`; no gate keeps them in step. The row in `bug_db.sdn` said P3 open until 2026-12-24; it now says the same as this line.
+- **Status:** closed (P2) — 2026-12-31: the snapshot compiler is its own module and builds natively, and `scripts/check/check-theme-snapshot-freshness.shs` compares every package with its snapshot.
 - **Found:** 2026-12-22, theme-css lane, before any theme edit (commit `9d5a46d3200a2`)
 
 ## Evidence

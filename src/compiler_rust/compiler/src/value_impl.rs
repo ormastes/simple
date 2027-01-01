@@ -10,6 +10,18 @@ fn is_dict_entry_marker(items: &[Value]) -> bool {
     items.len() == 3 && matches!(&items[0], Value::Symbol(s) if s == DICT_ENTRY_MARKER)
 }
 
+/// Marks a composite key that directly holds a NaN with the address of its
+/// storage. NaN is not equal to itself, so such a key only equals the very
+/// same object; the dict entry keeps the key, so the address stays its own.
+fn nan_identity<T: ?Sized>(parts: impl IntoIterator<Item = impl std::borrow::Borrow<Value>>, storage: *const T) -> String {
+    let nan = parts.into_iter().any(|part| match part.borrow() {
+        Value::Float(f) => f.is_nan(),
+        Value::Float32(f) => f.is_nan(),
+        _ => false,
+    });
+    if nan { format!("@{:p}", storage) } else { String::new() }
+}
+
 /// The single iteration-order helper for `Value::Dict` / `Value::FrozenDict`.
 ///
 /// **Contract: `Dict` iterates in INSERTION order on every engine** (owner
@@ -24,6 +36,109 @@ fn is_dict_entry_marker(items: &[Value]) -> bool {
 /// `runtime/src/value/dict.rs`) and the C runtime's `RtCoreDict`.
 pub fn dict_entries_ordered(map: &DictMap) -> Vec<(&String, &Value)> {
     map.iter().collect()
+}
+
+/// Field names of every struct and class declaration, by type name, in
+/// declaration order. Same-named types of several modules keep one entry each.
+/// Process-wide so that interpreter threads render like the thread that loaded
+/// the module.
+static DECLARED_FIELD_ORDERS: std::sync::RwLock<std::collections::BTreeMap<String, Vec<Vec<String>>>> =
+    std::sync::RwLock::new(std::collections::BTreeMap::new());
+
+/// Remember the declared field order of the structs and classes in `items`.
+pub(crate) fn record_declared_field_orders(items: &[simple_parser::ast::Node]) {
+    use simple_parser::ast::Node;
+    let mut orders = DECLARED_FIELD_ORDERS
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for item in items {
+        let (name, fields) = match item {
+            Node::Struct(d) => (&d.name, &d.fields),
+            Node::Class(d) => (&d.name, &d.fields),
+            _ => continue,
+        };
+        let layout: Vec<String> = fields.iter().map(|field| field.name.clone()).collect();
+        let layouts = orders.entry(name.clone()).or_default();
+        // Last, so that the newest of two equal candidates is taken when one
+        // process runs several programs.
+        layouts.retain(|known| *known != layout);
+        layouts.push(layout);
+    }
+}
+
+/// Entries of a struct or class value in declaration order. The field map is a
+/// hash map, so its own order changes from run to run. Fields that no recorded
+/// declaration has follow by name.
+fn fields_in_declared_order<'a>(
+    class: &str,
+    fields: impl Iterator<Item = (&'a String, &'a Value)>,
+) -> Vec<(&'a String, &'a Value)> {
+    let mut entries: Vec<(&String, &Value)> = fields.collect();
+    if entries.len() < 2 {
+        return entries;
+    }
+    let orders = DECLARED_FIELD_ORDERS
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let layout = orders
+        .get(class)
+        .or_else(|| orders.get(crate::interpreter::flatten_owner_source_name(class)))
+        .and_then(|layouts| {
+            let known = |layout: &&Vec<String>| entries.iter().filter(|(name, _)| layout.contains(name)).count();
+            // Most fields in common; of those the declaration with no field left over.
+            layouts.iter().max_by_key(|layout| (known(layout), std::cmp::Reverse(layout.len())))
+        });
+    entries.sort_by_key(|(name, _)| {
+        let declared = layout.and_then(|layout| layout.iter().position(|field| field == *name));
+        (declared.unwrap_or(usize::MAX), *name)
+    });
+    entries
+}
+
+/// What stands for a value below [`MAX_DISPLAY_LEVELS`].
+const DISPLAY_TOO_DEEP: &str = "...";
+
+/// Levels of structs, classes and the enums inside them that a rendered value
+/// shows, the same number as in native code (decision 2026-12-26).
+/// Bug: interpolation_struct_tuple_dict_print_labels_not_values_2026-12-26.
+const MAX_DISPLAY_LEVELS: usize = 32;
+
+thread_local! {
+    /// The open levels: the address of a class instance, 0 for a plain value.
+    static DISPLAY_LEVELS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// One open level of `to_display_string`, closed when it is dropped.
+struct DisplayLevel;
+
+impl DisplayLevel {
+    /// `None` when the limit is reached.
+    fn enter(addr: usize) -> Option<Self> {
+        DISPLAY_LEVELS.with(|cell| {
+            let mut levels = cell.borrow_mut();
+            if levels.len() >= MAX_DISPLAY_LEVELS {
+                return None;
+            }
+            levels.push(addr);
+            Some(Self)
+        })
+    }
+
+    fn is_open(addr: usize) -> bool {
+        DISPLAY_LEVELS.with(|cell| cell.borrow().contains(&addr))
+    }
+
+    fn in_record() -> bool {
+        DISPLAY_LEVELS.with(|cell| !cell.borrow().is_empty())
+    }
+}
+
+impl Drop for DisplayLevel {
+    fn drop(&mut self) {
+        DISPLAY_LEVELS.with(|cell| {
+            cell.borrow_mut().pop();
+        });
+    }
 }
 
 /// Whether a rendered float came out looking like a plain integer (`1`, `-3`,
@@ -227,9 +342,9 @@ impl Value {
                 names.sort();
                 let parts: Vec<String> = names
                     .into_iter()
-                    .map(|name| format!("{}={}", name, fields.get(name).unwrap().to_key_string()))
+                    .map(|name| format!("{}={}", name, fields.get(name).unwrap().part_key_string()))
                     .collect();
-                format!("{}{{{}}}", class, parts.join(","))
+                format!("{}{{{}}}{}", class, parts.join(","), nan_identity(fields.values(), Arc::as_ptr(fields)))
             }
             // Reference-class instances are keyed identically to value structs:
             // the same canonical sorted-field form the `Value::Object` arm
@@ -248,33 +363,34 @@ impl Value {
                 names.sort();
                 let parts: Vec<String> = names
                     .into_iter()
-                    .map(|name| format!("{}={}", name, fields.get(name).unwrap().to_key_string()))
+                    .map(|name| format!("{}={}", name, fields.get(name).unwrap().part_key_string()))
                     .collect();
-                format!("{}{{{}}}", instance.class(), parts.join(","))
+                let nan = nan_identity(fields.values(), Arc::as_ptr(instance));
+                format!("{}{{{}}}{nan}", instance.class(), parts.join(","))
             }
             Value::Enum {
                 enum_name,
                 variant,
                 payload,
             } => match payload {
-                Some(p) => format!("{}::{}({})", enum_name, variant, p.to_key_string()),
+                Some(p) => format!("{}::{}({})", enum_name, variant, p.part_key_string()),
                 None => format!("{}::{}", enum_name, variant),
             },
             Value::Tuple(items) => {
-                let parts: Vec<String> = items.iter().map(|v| v.to_key_string()).collect();
+                let parts: Vec<String> = items.iter().map(|v| v.part_key_string()).collect();
                 format!("({})", parts.join(","))
             }
             Value::LabeledTuple { labels, values } => {
                 let parts: Vec<String> = labels
                     .iter()
                     .zip(values.iter())
-                    .map(|(l, v)| format!("{}={}", l, v.to_key_string()))
+                    .map(|(l, v)| format!("{}={}", l, v.part_key_string()))
                     .collect();
                 format!("({})", parts.join(","))
             }
             Value::Array(items) | Value::FrozenArray(items) => {
-                let parts: Vec<String> = items.iter().map(|v| v.to_key_string()).collect();
-                format!("[{}]", parts.join(","))
+                let parts: Vec<String> = items.iter().map(|v| v.part_key_string()).collect();
+                format!("[{}]{}", parts.join(","), nan_identity(items.iter(), Arc::as_ptr(items)))
             }
             Value::ByteArray(items) | Value::FrozenByteArray(items) => {
                 let parts: Vec<String> = items.iter().map(u8::to_string).collect();
@@ -284,11 +400,23 @@ impl Value {
             // entries), since `==` on dicts ignores insertion order.
             Value::Dict(map) | Value::FrozenDict(map) => {
                 let mut parts: Vec<String> =
-                    map.iter().map(|(k, v)| format!("{}:{}", k, v.to_key_string())).collect();
+                    map.iter().map(|(k, v)| format!("{}:{}", k, v.part_key_string())).collect();
                 parts.sort();
                 format!("{{{}}}", parts.join(","))
             }
             other => format!("{other:?}"),
+        }
+    }
+
+    /// The text of a value inside a composite key. Composite keys are equal
+    /// when `==` says so, and there `-0.0 == 0.0`. A float that is itself the
+    /// key is compared by its bits, as compiled code does.
+    /// Bug: interpreter_struct_dict_key_float_not_compared_as_eq_2026-12-24.
+    fn part_key_string(&self) -> String {
+        match self {
+            Value::Float(f) if *f == 0.0 => "0".to_string(),
+            Value::Float32(f) if *f == 0.0 => "0".to_string(),
+            other => other.to_key_string(),
         }
     }
 
@@ -522,14 +650,22 @@ impl Value {
             Value::Dict(map) => {
                 let parts: Vec<String> = dict_entries_ordered(map)
                     .into_iter()
-                    .map(|(k, v)| format!("{}: {}", k, Value::dict_entry_value_ref(v).to_display_string()))
+                    .map(|(k, v)| {
+                        // The key as it was written, not its canonical map text.
+                        let key = Value::dict_entry_key_for_iteration(v, k).to_display_string();
+                        format!("{key}: {}", Value::dict_entry_value_ref(v).to_display_string())
+                    })
                     .collect();
                 format!("{{{}}}", parts.join(", "))
             }
             Value::FrozenDict(map) => {
                 let parts: Vec<String> = dict_entries_ordered(map)
                     .into_iter()
-                    .map(|(k, v)| format!("{}: {}", k, Value::dict_entry_value_ref(v).to_display_string()))
+                    .map(|(k, v)| {
+                        // The key as it was written, not its canonical map text.
+                        let key = Value::dict_entry_key_for_iteration(v, k).to_display_string();
+                        format!("{key}: {}", Value::dict_entry_value_ref(v).to_display_string())
+                    })
                     .collect();
                 format!("{{{}}}", parts.join(", "))
             }
@@ -557,44 +693,27 @@ impl Value {
             Value::BorrowMut(b) => format!("&mut {}", b.inner().to_display_string()),
             Value::NativeFunction(native) => format!("<native:{}>", native.name),
             Value::Object { class, fields } => {
-                let parts: Vec<String> = fields
-                    .iter()
+                let Some(_level) = DisplayLevel::enter(0) else {
+                    return DISPLAY_TOO_DEEP.to_string();
+                };
+                let parts: Vec<String> = fields_in_declared_order(class, fields.iter())
+                    .into_iter()
                     .map(|(k, v)| format!("{}: {}", k, Value::dict_entry_value_ref(v).to_display_string()))
                     .collect();
                 format!("{}({})", crate::interpreter::flatten_owner_source_name(class), parts.join(", "))
             }
             Value::ClassInstance(instance) => {
-                thread_local! {
-                    static INTERP_CLASS_DISPLAY_VISITED: std::cell::RefCell<Vec<usize>> =
-                        const { std::cell::RefCell::new(Vec::new()) };
-                }
-                struct InterpDisplayVisitGuard;
-                impl Drop for InterpDisplayVisitGuard {
-                    fn drop(&mut self) {
-                        INTERP_CLASS_DISPLAY_VISITED.with(|v| {
-                            v.borrow_mut().pop();
-                        });
-                    }
-                }
-                const MAX_CLASS_DISPLAY_DEPTH: usize = 32;
-                let addr = std::sync::Arc::as_ptr(instance) as usize;
+                let addr = Arc::as_ptr(instance) as usize;
                 let class_name = crate::interpreter::flatten_owner_source_name(instance.class());
-                let cycle_or_deep = INTERP_CLASS_DISPLAY_VISITED.with(|cell| {
-                    let mut visited = cell.borrow_mut();
-                    if visited.len() >= MAX_CLASS_DISPLAY_DEPTH || visited.contains(&addr) {
-                        true
-                    } else {
-                        visited.push(addr);
-                        false
-                    }
-                });
-                if cycle_or_deep {
+                if DisplayLevel::is_open(addr) {
                     return format!("{class_name}(...)");
                 }
-                let _visit_guard = InterpDisplayVisitGuard;
+                let Some(_level) = DisplayLevel::enter(addr) else {
+                    return DISPLAY_TOO_DEEP.to_string();
+                };
                 let fields = instance.fields_snapshot();
-                let parts: Vec<String> = fields
-                    .iter()
+                let parts: Vec<String> = fields_in_declared_order(instance.class(), fields.iter())
+                    .into_iter()
                     .map(|(k, v)| format!("{}: {}", k, Value::dict_entry_value_ref(v).to_display_string()))
                     .collect();
                 format!("{class_name}({})", parts.join(", "))
@@ -604,6 +723,16 @@ impl Value {
                 variant,
                 payload,
             } => {
+                // As in native code, a user enum is a level of the record
+                // around it; `Option` and `Result` are not.
+                let _level = if DisplayLevel::in_record() && SpecialEnumType::from_name(enum_name).is_none() {
+                    match DisplayLevel::enter(0) {
+                        Some(level) => Some(level),
+                        None => return DISPLAY_TOO_DEEP.to_string(),
+                    }
+                } else {
+                    None
+                };
                 if let Some(val) = payload {
                     // Multiple constructor arguments share a tuple for storage.
                     // Only reuse its delimiters when the declaration confirms
@@ -657,8 +786,8 @@ impl Value {
             Value::Symbol(s) => format!(":{}", s),
             Value::Nil => "nil".into(),
             Value::Object { class, fields } => {
-                let parts: Vec<String> = fields
-                    .iter()
+                let parts: Vec<String> = fields_in_declared_order(class, fields.iter())
+                    .into_iter()
                     .map(|(k, v)| format!("{}: {}", k, Value::dict_entry_value_ref(v).to_debug_string()))
                     .collect();
                 format!("{}({})", crate::interpreter::flatten_owner_source_name(class), parts.join(", "))

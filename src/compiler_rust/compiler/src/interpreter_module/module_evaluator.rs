@@ -103,7 +103,11 @@ fn evaluate_module_exports_body(
         }
     }
 
+    crate::value::record_declared_field_orders(items);
     if let Some(message) = crate::impl_duplicate_check::find_duplicate_top_level_function(items) {
+        return Err(CompileError::semantic(message));
+    }
+    if let Some(message) = crate::impl_duplicate_check::find_duplicate_top_level_decl(items) {
         return Err(CompileError::semantic(message));
     }
     if let Some(message) = crate::impl_duplicate_check::find_unit_me_method(items) {

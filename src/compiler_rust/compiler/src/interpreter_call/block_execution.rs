@@ -287,6 +287,14 @@ fn inject_mixins(class_def: &ClassDef) -> ClassDef {
     updated
 }
 
+/// The values a `for` loop visits; `1..` yields them one at a time.
+fn loop_values(iterable: &Value) -> Result<Box<dyn Iterator<Item = Value>>, CompileError> {
+    match crate::interpreter::interpreter_helpers::open_range_values(iterable) {
+        Some(values) => Ok(values),
+        None => Ok(Box::new(get_iterator_values(iterable)?.into_iter())),
+    }
+}
+
 fn get_iterator_values(iterable: &Value) -> Result<Vec<Value>, CompileError> {
     // `List<T>` is a plain class whose payload is the `items` array.
     if iterable.aggregate_class() == Some("List") {
@@ -1017,7 +1025,7 @@ pub(super) fn exec_block_closure_into(
                     enums,
                     impl_methods,
                 )?;
-                let iter_values = get_iterator_values(&iterable)?;
+                let iter_values = loop_values(&iterable)?;
                 // Loop variable is SCOPED TO THE LOOP — see the sibling site
                 // below and `exec_for` in interpreter_control.rs. This is the
                 // closure/block executor, which is the path an `it` block body
@@ -1026,7 +1034,7 @@ pub(super) fn exec_block_closure_into(
                 // variable" stayed red while a top-level repro passed.
                 // doc/08_tracking/bug/for_loop_variable_leaks_into_enclosing_scope_2026-08-04.md
                 let for_saved_scope = save_pattern_scope(&for_stmt.pattern, &mut local_env);
-                'for_loop_own: for val in iter_values.into_iter() {
+                'for_loop_own: for val in iter_values {
                     // A comma loop pattern is ALWAYS a tuple destructure,
                     // whatever the iterable is; there is no enumerate
                     // shorthand. See `bind_for_pattern_value` and
@@ -1904,12 +1912,12 @@ fn exec_block_closure_mut_inner<'a>(
             }
             Node::For(for_stmt) => {
                 let iterable = evaluate_expr(&for_stmt.iterable, local_env, functions, classes, enums, impl_methods)?;
-                let iter_values = get_iterator_values(&iterable)?;
+                let iter_values = loop_values(&iterable)?;
                 // Loop variable is SCOPED TO THE LOOP — sibling of the
                 // `'for_loop_own` site above; both are closure/block executors.
                 // doc/08_tracking/bug/for_loop_variable_leaks_into_enclosing_scope_2026-08-04.md
                 let for_saved_scope = save_pattern_scope(&for_stmt.pattern, local_env);
-                'for_loop: for val in iter_values.into_iter() {
+                'for_loop: for val in iter_values {
                     // A comma loop pattern is ALWAYS a tuple destructure,
                     // whatever the iterable is; there is no enumerate
                     // shorthand. See `bind_for_pattern_value` and

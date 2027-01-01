@@ -85,6 +85,7 @@ impl Lowerer {
             generic_param_pos: None,
             same_type_params: Vec::new(),
             wrapper: false,
+            ambiguous: false,
         })
     }
 

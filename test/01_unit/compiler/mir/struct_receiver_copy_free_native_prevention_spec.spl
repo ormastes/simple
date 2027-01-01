@@ -1,0 +1,39 @@
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_structs_v1.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Native: the entry copy of a lent struct is freed once, and not before its last use
+
+A method or function that lends its struct parameter to another method frees its
+entry copy on return. The programs keep what the callee gave them (the whole
+struct, an inner struct, a list, a text, an option, a closure, a tuple, a trait
+value), store the struct in module lists and class objects, then allocate over
+the freed memory. Freed memory is overwritten, so an early free shows as `BAD`.
+
+Prevention spec of the entry-copy release, see
+doc/08_tracking/bug/readonly_struct_receiver_copy_registry_exhaustion_2026-08-12.md
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os, file_read}
+use test.helpers.native_program_run.{native_program_output}
+
+val DIR = "test/fixtures/native/struct_receiver_copy_free/"
+
+describe "Native release of a lent struct's entry copy":
+    if host_os() != "linux":
+        skip("keeps every value that outlives the call", "the link line uses Linux linker flags")
+    else:
+        it "keeps every value that outlives the call":
+            expect(native_program_output(file_read(DIR + "escapes.spl"), "receiver_copy_escapes")).to_equal("done total=4593087 kept=398 inners=398\n")
+
+        it "keeps optional, enum, tuple, dictionary, class and trait payloads":
+            expect(native_program_output(file_read(DIR + "payloads.spl"), "receiver_copy_payloads")).to_equal("done2 298\n")
+
+        it "does not grow with the number of calls":
+            step("Four million copies of about 125 bytes would keep 500 MB")
+            val out = native_program_output(file_read(DIR + "bounded.spl"), "receiver_copy_bounded")
+            expect(out.starts_with("s=8000000 hwm=")).to_equal(true)
+            val peak_kib = (out.split("hwm=")[1].trim()).to_int() ?? 0
+            expect(peak_kib).to_be_greater_than(0)
+            expect(peak_kib).to_be_less_than(16384)

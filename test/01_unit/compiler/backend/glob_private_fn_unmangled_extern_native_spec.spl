@@ -66,8 +66,11 @@ use std.spec.{describe, it, expect}
 use std.nogc_sync_mut.io.process_ops.{env_mode_pin_save, env_mode_pin_restore}
 use std.spec.step
 use std.io_runtime.{write_file, env_get, env_set_process, env_remove_process, mkdir_p}
-use std.nogc_sync_mut.env.platform.{get_temp_dir}
 use app.io.process_ops.{process_run_timeout}
+
+# Inside the checkout: native-build refuses an entry outside it
+# (SCV-E-ADMISSION source-inventory-scope-unsupported).
+val FIXTURE_BASE = "build/test_tmp"
 
 fn binary() -> text:
     val env_bin = env_get("SIMPLE_BINARY") ?? ""
@@ -98,7 +101,7 @@ fn write_single_def_fixture(root: text):
         "use app.ma.*\n\nfn main() -> i64:\n    print(\"R={{_helper(1)}}\")\n    return 0\n")
 
 fn native_build(tag: text) -> (text, text, i64):
-    val root = get_temp_dir().replace("\\", "/") + "/glob_priv_extern_" + tag
+    val root = FIXTURE_BASE + "/glob_priv_extern_" + tag
     if tag == "twodef":
         write_two_def_fixture(root)
     else:
@@ -151,7 +154,10 @@ describe "glob-imported private fn must not lower to an unmangled extern":
         val combined = out + "\n" + err
         if rc != 0:
             step("a failed build must be the compile-time unresolved-private-name error")
-            expect(combined.contains("ambiguous private call `_helper`")).to_equal(true)
+            # The seed names the call; the self-hosted compiler names both givers.
+            val seed_error = combined.contains("ambiguous private call `_helper`")
+            val self_hosted_error = combined.contains("[E-HIR-IMPORT-NAME-002] `_helper` is used here and two glob imports give it")
+            expect(seed_error or self_hosted_error).to_equal(true)
             step("the bare private name must never surface as a link-stage undefined symbol")
             expect(combined.contains("undefined reference to")).to_equal(false)
             expect(combined.contains("unresolved external symbol")).to_equal(false)
@@ -163,7 +169,7 @@ describe "glob-imported private fn must not lower to an unmangled extern":
         val (out, err, rc) = native_build("onedef")
         expect(rc).to_equal(0)
         step("the built binary resolved the unique private name and prints R=2")
-        val exe = get_temp_dir().replace("\\", "/") + "/glob_priv_extern_onedef/work/app.exe"
+        val exe = FIXTURE_BASE + "/glob_priv_extern_onedef/work/app.exe"
         val (run_out, run_err, run_rc) = process_run_timeout(exe, [], 120000)
         expect(run_rc).to_equal(0)
         expect((run_out + run_err).contains("R=2")).to_equal(true)

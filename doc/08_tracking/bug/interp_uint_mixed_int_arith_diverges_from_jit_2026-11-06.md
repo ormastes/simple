@@ -1,6 +1,6 @@
 # Interpreter `uN op Int` arithmetic vs JIT: the JIT is the divergent lane, no HIR rule to copy (2026-11-06)
 
-**Status:** OPEN (2026-12-23): the self-hosted routes agree; the Rust seed interpreter and JIT each give one different value. Evidence: `doc/08_tracking/evidence/vpclean_l4_2026-12-23.md`
+**Status:** CLOSED (2026-12-31): see the log in the database row
 
 ## Measurement (seed from release tip, `SIMPLE_EXECUTION_MODE=jit`)
 

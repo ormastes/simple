@@ -1387,7 +1387,7 @@ pub(crate) fn exec_function(
     impl_methods: &ImplMethods,
     self_ctx: Option<(&str, &Arc<HashMap<String, Value>>)>,
 ) -> Result<Value, CompileError> {
-    super::reject_accessor_args(&func.name, &func.params, args, outer_env, classes, enums)?;
+    super::reject_accessor_args(&func.name, &func.params, args, outer_env, functions, classes, enums)?;
     with_effect_check!(func, {
         exec_function_inner(func, args, outer_env, functions, classes, enums, impl_methods, self_ctx)
     })
@@ -1634,7 +1634,7 @@ pub(crate) fn exec_function_with_captured_env(
     enums: &Enums,
     impl_methods: &ImplMethods,
 ) -> Result<Value, CompileError> {
-    super::reject_accessor_args(&func.name, &func.params, args, outer_env, classes, enums)?;
+    super::reject_accessor_args(&func.name, &func.params, args, outer_env, functions, classes, enums)?;
     with_effect_check!(func, {
         publish_and_repoint(outer_env);
         let mut local_env = captured_env_with_live_globals(func, captured_env);

@@ -68,6 +68,7 @@ use std.nogc_sync_mut.sffi.io.{file_size as sffi_io_file_size, file_delete as sf
     dir_remove as sffi_io_dir_remove, dir_remove_all as sffi_io_dir_remove_all,
     path_join_raw as sffi_io_path_join_raw, path_absolute_nullable as sffi_io_path_absolute_nullable,
     path_basename as sffi_io_path_basename, path_parent as sffi_io_path_parent,
+    path_dirname_raw as sffi_io_path_dirname_raw,
     path_filename as sffi_io_path_filename, path_extension as sffi_io_path_extension,
     path_normalize as sffi_io_path_normalize}
 use std.nogc_sync_mut.sffi.file_bytes.{file_write_bytes_tagged_native, file_atomic_write_bytes_tagged_native}
@@ -1086,6 +1087,8 @@ fn interpreter_payload_root_open_abi(args: [Value]) -> Result<Value, BackendErro
 
 @unsafe(reason: "runtime-engine probe without arguments; true on the interpreters", capabilities: [ffi])
 extern fn rt_is_interpreter_runtime() -> bool
+@unsafe(reason: "raw runtime ABI for rt_is_debug_mode_enabled", capabilities: [ffi])
+extern fn rt_is_debug_mode_enabled() -> bool
 @unsafe(reason: "runtime-engine probe without arguments; true on the JIT lane", capabilities: [ffi])
 extern fn rt_is_jit_runtime() -> bool
 
@@ -1928,6 +1931,8 @@ fn _io_rt_arity(name: text) -> i64:
         _io_rt_arity_map["rt_file_canonicalize"] = 1
         _io_rt_arity_map["rt_path_basename"] = 1
         _io_rt_arity_map["rt_path_parent"] = 1
+        _io_rt_arity_map["rt_path_dirname"] = 1
+        _io_rt_arity_map["rt_string_byte_at"] = 2
         _io_rt_arity_map["rt_path_filename"] = 1
         _io_rt_arity_map["rt_path_extension"] = 1
         _io_rt_arity_map["rt_path_normalize"] = 1
@@ -2337,6 +2342,14 @@ fn _io_rt_call(name: text, args: [Value]) -> Result<Value, BackendError>:
     if name == "rt_path_parent":
         val parent = unsafe(capabilities: [ffi]): sffi_io_path_parent(a)
         return Ok(Value.String(parent))
+    # The core interpreter calls these two directly: its module resolver and its text index.
+    if name == "rt_path_dirname":
+        val dirname = unsafe(capabilities: [ffi]): sffi_io_path_dirname_raw(a)
+        return Ok(Value.String(dirname))
+    if name == "rt_string_byte_at":
+        # Outside the text the runtime answers 0.
+        val at = _io_rt_int(name, args, 1)?
+        return Ok(Value.Int(if at < 0 or at >= a.byte_len(): 0 else: a.byte_at(at)))
     if name == "rt_path_filename":
         val fname = unsafe(capabilities: [ffi]): sffi_io_path_filename(a)
         return Ok(Value.String(fname))
@@ -3959,6 +3972,11 @@ fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Val
         match getpid_checked():
             case Ok(pid): return Some(Ok(Value.Int(pid)))
             case Err(_): return Some(Ok(Value.Int(-1)))
+    if name == "rt_is_debug_mode_enabled":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("{name} takes no arguments", None)))
+        val debug_mode = unsafe(capabilities: [ffi]): rt_is_debug_mode_enabled()
+        return Some(Ok(Value.Bool(debug_mode)))
     if name == "rt_crc32_text":
         if args.len() != 1:
             return Some(Err(BackendError.runtime_error("rt_crc32_text takes one argument", None)))

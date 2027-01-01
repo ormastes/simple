@@ -1,0 +1,108 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/struct_refill_v2.spl
+"""
+# Every way into a refill slot leaves the box of an optional source alone
+
+Prevention for doc/08_tracking/bug/native_struct_refill_frees_boxed_source_2026-12-31.md
+
+A slot may own a block only when a store or a binding really made one. Each function here
+brings an optional value to a slot in another way: a holder field, a struct with a struct
+inside, an absent value, a binding that a loop enters again, and guards that the type
+check of `native-build` accepts. More than 4,096 option boxes are made first, because the
+runtime never frees the first ones. The `.?` and `is_none()` guards have a fault of their own
+(native_struct_store_after_presence_guard_shares_option_2026-12-31). Every source is read again after many later allocations.
+"""
+
+# @tag: unit, compiler, native, memory
+
+use std.spec.*
+use test.helpers.native_program_run.{native_program_output}
+
+val PROGRAM = r"""struct S:
+    a: i64
+    b: i64
+    c: i64
+    d: i64
+struct H:
+    s: S
+    n: i64
+struct D:
+    s: S
+    k: i64
+fn maybe_s(i: i64) -> S?:
+    if i >= 0: Some(S(a: i, b: 1, c: 1, d: 1)) else: None
+fn maybe_d(i: i64) -> D?:
+    if i >= 0: Some(D(s: S(a: i, b: 1, c: 1, d: 1), k: i)) else: None
+fn show(x: S?) -> i64:
+    if val y = x: y.a else: 99
+fn show_d(x: D?) -> i64:
+    if val y = x: y.s.a + y.k else: 99
+fn field_slot(i: i64) -> [S?]:
+    val mixed = [maybe_s(21), S(a: 22, b: 2, c: 2, d: 2)]
+    var h = H(s: S(a: 0, b: 0, c: 0, d: 0), n: 1)
+    for k in 0..2:
+        h.s = mixed[k]
+    h.s = mixed[0]
+    h.n = i
+    mixed
+fn inner_struct(i: i64) -> [D?]:
+    val mixed = [maybe_d(31), D(s: S(a: 32, b: 2, c: 2, d: 2), k: 2)]
+    var f = D(s: S(a: 0, b: 0, c: 0, d: 0), k: 0)
+    for k in 0..2:
+        f = mixed[k]
+    f.k = i
+    f = mixed[0]
+    mixed
+fn absent(i: i64) -> [S?]:
+    val mixed = [maybe_s(-1), S(a: 42, b: 2, c: 2, d: 2), maybe_s(43)]
+    var f = S(a: 0, b: 0, c: 0, d: 0)
+    for k in 0..3:
+        f = mixed[k]
+    mixed
+fn bound_in_loop(i: i64) -> [S?]:
+    val mixed = [maybe_s(51), S(a: 52, b: 2, c: 2, d: 2), maybe_s(53)]
+    for k in 0..3:
+        var f = mixed[k]
+        if k == 1: continue
+        f = mixed[(k + 1) % 3]
+    mixed
+fn guarded(o: S?, p: S?, e: S, i: i64) -> i64:
+    var f = S(a: 0, b: 0, c: 0, d: 0)
+    f = e
+    if val y = o:
+        f = y
+        f.a = f.a + i
+    match o:
+        case Some(v): f = v
+        case None: ()
+    f = p ?? f
+    f.a = f.a + i
+    f.a
+fn main() -> i64:
+    var fill: [S?] = []
+    for k in 0..5000: fill.push(maybe_s(k))
+    val a = field_slot(1)
+    val b = inner_struct(1)
+    val c = absent(1)
+    val d = bound_in_loop(1)
+    val o = maybe_s(7)
+    val p = maybe_s(8)
+    val n = maybe_s(-1)
+    val e = S(a: 5, b: 6, c: 7, d: 8)
+    var t = 0
+    for i in 0..4: t = t + guarded(o, p, e, i) * 1000 + guarded(n, n, e, i)
+    var later: [S?] = []
+    for k in 0..200: later.push(maybe_s(1000 + k))
+    print "{show(a[0])} {show(a[1])}"
+    print "{show_d(b[0])} {show_d(b[1])}"
+    print "{show(c[0])} {show(c[1])} {show(c[2])}"
+    print "{show(d[0])} {show(d[1])} {show(d[2])}"
+    print "{t} {show(o)} {show(p)} {show(n)} {e.a}"
+    0
+"""
+
+describe "option boxes that come near a refill slot":
+    it "stay with the place that holds them":
+        # guarded: p + i = 38 over four rounds, and e + i = 26 without values.
+        expect(native_program_output(PROGRAM, "struct_refill_boxed_prevention")).to_equal(
+            "21 22\n62 34\n99 42 43\n51 52 53\n38026 7 8 99 5\n")
