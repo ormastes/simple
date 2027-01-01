@@ -74,11 +74,32 @@ scs_sdn_escape() {
 }
 
 scs_has_ctrl_or_nl() {
+    case "$1" in
+        *'
+'*) return 0 ;;
+    esac
     printf '%s' "$1" | awk '
         NR > 1 { found = 1; exit }
         /[\001-\037\177]/ { found = 1; exit }
         END { exit(found ? 0 : 1) }
     '
+}
+
+scs_systemd_path() { # unquoted path with % escaped for systemd WorkingDirectory=
+    _sp_val=$1
+    if scs_has_ctrl_or_nl "$_sp_val"; then
+        scs_fail "control character or newline rejected in systemd WorkingDirectory"
+    fi
+    printf '%s' "$_sp_val" | awk '
+        BEGIN { ORS="" }
+        {
+            n = length($0)
+            for (i = 1; i <= n; i++) {
+                c = substr($0, i, 1)
+                if (c == "%") printf "%%%%"
+                else printf "%s", c
+            }
+        }'
 }
 
 scs_systemd_arg() { # quote and escape % for systemd ExecStart/ExecReload/ReadWritePaths
@@ -119,11 +140,11 @@ scs_xml_escape() {
         }'
 }
 
-scs_abs_path() { # <path> -> absolute POSIX path (relative paths resolved from SCS_REPO_ROOT)
+scs_abs_path() { # <path> -> absolute POSIX path (relative paths resolved from caller cwd)
     _ap_in=$(host_path_posix "$1" 2>/dev/null || printf '%s' "$1")
     case "$_ap_in" in
         /*) printf '%s\n' "$_ap_in" ;;
-        *) printf '%s/%s\n' "$SCS_REPO_ROOT" "$_ap_in" ;;
+        *) printf '%s/%s\n' "$(pwd -P)" "$_ap_in" ;;
     esac
 }
 
@@ -254,7 +275,7 @@ scs_render_systemd() { # <root> <config> <policy>
     _rs_root_q=$(scs_systemd_arg "$1")
     _rs_cfg_q=$(scs_systemd_arg "$2")
     _rs_pol_q=$(scs_systemd_arg "$3")
-    _rs_repo_q=$(scs_systemd_arg "$SCS_REPO_ROOT")
+    _rs_repo_dir=$(scs_systemd_path "$SCS_REPO_ROOT")
     _rs_script_q=$(scs_systemd_arg "$SCS_REPO_ROOT/scripts/ci/setup-ci-server.shs")
     _rs_plan_q=$(scs_systemd_arg "$SCS_REPO_ROOT/scripts/ci/simple-ci-plan.shs")
     _rs_ledger_q=$(scs_systemd_arg "$1/ledger")
@@ -275,7 +296,7 @@ Type=oneshot
 RemainAfterExit=yes
 User=simple-ci
 Group=simple-ci
-WorkingDirectory=${_rs_repo_q}
+WorkingDirectory=${_rs_repo_dir}
 # EnvironmentFile=/etc/simple-ci/coordinator.env
 ExecStart=/bin/sh ${_rs_script_q} --root ${_rs_root_q} --check --config ${_rs_cfg_q} --policy ${_rs_pol_q}
 ExecReload=/bin/sh ${_rs_plan_q} slot-reconcile --ledger ${_rs_ledger_q} --policy ${_rs_pol_q}
