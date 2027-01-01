@@ -1273,14 +1273,37 @@ impl MirLowering:
         self.builder = bf
 
     me emit_free_refill_own_v2(own: LocalId, scope: LocalId, layout: text, is_deep: bool, keep_word: LocalId?):
-        """Free `own` if `own != 0`, `(own & -8) != (keep_word & -8)`, and its scope is still live."""
+        """Free `own` if `own != 0`, `(own & -8) != (keep_word & -8)`, and its scope is still live.
+        Plain structs (`not is_deep`) use a branchless straight-line release:
+        `rt_free((own_ptr * ok) as *i8)` where `ok` is 0 or 1 from `rt_object_release_ok(scope)`
+        masked with `(own_ptr != keep_ptr)` when `keep_word` is present."""
         var b = self.builder
         if b.current_block_has_explicit_terminator() or b.loop_view_capture_v1.?:
             return
         val word = MirType.i64()
+        val mask = b.emit_const_int(-8)
+        if not is_deep:
+            val tags_structs = self.target_context.backend.trim().lower() == "cranelift"
+            val ok_fn = rsf_rt_operand_v1("rt_object_release_ok", [word], word)
+            val free_pointer_type = MirType.ptr(MirType(kind: MirTypeKind.I8), false)
+            val free_type = MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                params: [free_pointer_type], return_type: MirType.unit(), is_variadic: false, params_known: true)))
+            val free_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_free"), free_type), call_origin: MirCallOrigin.Runtime)
+            val own_ptr = if tags_structs or keep_word.?: b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(own), mir_operand_copy(mask), word) else: own
+            var ok = b.emit_call(ok_fn, [mir_operand_copy(scope)], word) ?? own
+            if val kw = keep_word:
+                val k_w = b.emit_bitcast(mir_operand_copy(kw), word)
+                val k_ptr = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(k_w), mir_operand_copy(mask), word)
+                val diff = b.emit_binop(MirBinOp.Ne, mir_operand_copy(own_ptr), mir_operand_copy(k_ptr), MirType.bool())
+                val diff_w = b.emit_cast(mir_operand_copy(diff), word)
+                ok = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(ok), mir_operand_copy(diff_w), word)
+            val free_word = b.emit_binop(MirBinOp.Mul, mir_operand_copy(own_ptr), mir_operand_copy(ok), word)
+            val free_ptr = b.emit_cast(mir_operand_copy(free_word), free_pointer_type)
+            _ = b.emit_call(free_fn, [mir_operand_copy(free_ptr)], MirType.unit())
+            self.builder = b
+            return
         val zero = b.emit_const_int(0)
         val one = b.emit_const_int(1)
-        val mask = b.emit_const_int(-8)
         val own_ptr = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(own), mir_operand_copy(mask), word)
         var should_check = b.emit_binop(MirBinOp.Ne, mir_operand_copy(own_ptr), mir_operand_copy(zero), MirType.bool())
         if val kw = keep_word:
@@ -1302,10 +1325,7 @@ impl MirLowering:
         b.terminate_if(mir_operand_copy(still_live), free_blk, done_blk)
         b.switch_to_block(free_blk)
         self.builder = b
-        if is_deep:
-            self.emit_free_deep_struct_v2(own, layout, 0)
-        else:
-            self.emit_guarded_struct_free_v1(own)
+        self.emit_free_deep_struct_v2(own, layout, 0)
         var bd = self.builder
         bd.terminate_goto(done_blk)
         bd.switch_to_block(done_blk)
@@ -1594,6 +1614,21 @@ impl MirLowering:
         if ret_ids.len() == 0:
             return
         val word = MirType.i64()
+        val tags_structs = self.target_context.backend.trim().lower() == "cranelift"
+        val ok_fn = rsf_rt_operand_v1("rt_object_release_ok", [word], word)
+        val free_pointer_type = MirType.ptr(MirType(kind: MirTypeKind.I8), false)
+        val free_type = MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+            params: [free_pointer_type], return_type: MirType.unit(), is_variadic: false, params_known: true)))
+        val free_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_free"), free_type), call_origin: MirCallOrigin.Runtime)
+        var plain_indices: [i64] = []
+        var complex_indices: [i64] = []
+        var idx = 0
+        while idx < slot_owns.len():
+            if not slot_is_dicts[idx] and not slot_deeps[idx]:
+                plain_indices.push(idx)
+            else:
+                complex_indices.push(idx)
+            idx = idx + 1
         for ret_id in ret_ids:
             var ret_term = MirTerminator.Unreachable
             for block in b.blocks:
@@ -1608,8 +1643,39 @@ impl MirLowering:
                         case _: ()
                 case _: ()
             var tail_id = ret_id
-            var si = 0
-            while si < slot_owns.len():
+            if plain_indices.len() > 0:
+                val plain_blk = b.new_block(Some("struct_refill_exit_free"))
+                b.set_block_terminator_v1(tail_id, MirTerminator.Goto(plain_blk))
+                b.switch_to_block(plain_blk)
+                var any_keep_check = false
+                if ret_local_id >= 0:
+                    for pi in plain_indices:
+                        if slot_keep_locals[pi] >= 0:
+                            any_keep_check = true
+                var mask_local = slot_owns[plain_indices[0]]
+                var ret_ptr_local = mask_local
+                if tags_structs or any_keep_check:
+                    mask_local = b.emit_const_int(-8)
+                if any_keep_check:
+                    val ret_w = b.emit_bitcast(mir_operand_copy(LocalId(id: ret_local_id)), word)
+                    ret_ptr_local = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(ret_w), mir_operand_copy(mask_local), word)
+                for pi in plain_indices:
+                    val own = slot_owns[pi]
+                    val scope = slot_scopes[pi]
+                    val keep_lid = slot_keep_locals[pi]
+                    val own_ptr = if tags_structs: b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(own), mir_operand_copy(mask_local), word) else: own
+                    var ok = b.emit_call(ok_fn, [mir_operand_copy(scope)], word) ?? own
+                    if keep_lid >= 0 and ret_local_id >= 0:
+                        val keep_w = b.emit_bitcast(mir_operand_copy(LocalId(id: keep_lid)), word)
+                        val keep_ptr = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(keep_w), mir_operand_copy(mask_local), word)
+                        val not_ret = b.emit_binop(MirBinOp.Ne, mir_operand_copy(keep_ptr), mir_operand_copy(ret_ptr_local), MirType.bool())
+                        val not_ret_w = b.emit_cast(mir_operand_copy(not_ret), word)
+                        ok = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(ok), mir_operand_copy(not_ret_w), word)
+                    val free_word = b.emit_binop(MirBinOp.Mul, mir_operand_copy(own_ptr), mir_operand_copy(ok), word)
+                    val free_ptr = b.emit_cast(mir_operand_copy(free_word), free_pointer_type)
+                    _ = b.emit_call(free_fn, [mir_operand_copy(free_ptr)], MirType.unit())
+                tail_id = plain_blk.id
+            for si in complex_indices:
                 val own = slot_owns[si]
                 val scope = slot_scopes[si]
                 val vscope_id = slot_vscopes[si]
@@ -1647,21 +1713,18 @@ impl MirLowering:
                 val is_unscoped = b.emit_binop(MirBinOp.Eq, mir_operand_copy(scope), mir_operand_copy(one), MirType.bool())
                 b.terminate_if(mir_operand_copy(is_unscoped), free_blk, scope_blk)
                 b.switch_to_block(scope_blk)
-                val ok_val = b.emit_call(rsf_rt_operand_v1("rt_object_release_ok", [word], word), [mir_operand_copy(scope)], word) ?? zero
+                val ok_val = b.emit_call(ok_fn, [mir_operand_copy(scope)], word) ?? zero
                 val still_live = b.emit_binop(MirBinOp.Eq, mir_operand_copy(ok_val), mir_operand_copy(one), MirType.bool())
                 b.terminate_if(mir_operand_copy(still_live), free_blk, done_blk)
                 b.switch_to_block(free_blk)
                 self.builder = b
                 if is_dict:
                     self.emit_free_owned_dict_v3(own, layout, is_deep, vscope_id, is_s4_slot)
-                elif is_deep:
-                    self.emit_free_deep_struct_v2(own, layout, 0)
                 else:
-                    self.emit_guarded_struct_free_v1(own)
+                    self.emit_free_deep_struct_v2(own, layout, 0)
                 b = self.builder
                 b.terminate_goto(done_blk)
                 tail_id = done_blk.id
-                si = si + 1
             b.set_block_terminator_v1(tail_id, ret_term)
         self.builder = b
 

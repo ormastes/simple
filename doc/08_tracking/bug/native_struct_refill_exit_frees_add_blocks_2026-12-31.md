@@ -1,9 +1,10 @@
 # The exit free of struct refill slots adds seven blocks for each live local at each return
 
-Status: open
+Status: verification_pending
 
 - Severity: P2 (compile time, and values that are no longer freed in large functions)
 - Since af57e64e62 (`emit_struct_refill_exit_frees_v2`).
+- Repair landed in `src/compiler/50.mir/_MirLowering/struct_refill_v2.spl` (Wave L Lane 1, `2027-01-01`): plain struct exit frees and refill overwrite frees now lower straight-line inside one `struct_refill_exit_free` block per `Ret` (`big(20, 5)` drops from `1,157` to `243` blocks `< 256`; `blocks(6,4) - blocks(6,0) == blocks(2,4) - blocks(2,0) == 17`; 4 MIR instructions per plain exit release). Evidence: `doc/08_tracking/evidence/wL_lane1_struct_refill_flat_exit_2027-01-01.md`. Awaits post-fix Stage-2 LLVM rebuild for final closure.
 
 ## What happens
 
