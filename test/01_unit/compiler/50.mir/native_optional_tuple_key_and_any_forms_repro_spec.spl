@@ -1,0 +1,147 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/tuple_dict_key_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_collection_literals_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_array_ops_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_binary_ops_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+Reproducer for `native_optional_tuple_key_and_any_forms_wrong_2026-12-31`:
+Covers all 6 reported forms on native LLVM:
+1. Sum expression `(n + 1, "a")` as key in `Dict<(i64?, text), i64>`
+2. Stored with pushed tuple `ys[0]`, read with declared tuple `k`
+3. Stored with declared tuple `k`, read with pushed tuple `ys[0]`
+4. Empty `i64?` (`nil`) as key of `Dict<any, text>` (checked against HIR interpreter & Decision 32)
+5. Tuple `(i64?, text)` in `[any]` list printed
+6. `<` on two tuples `(i64?, text)` refused cleanly
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn run_hir_interp_str(name: text, src: text) -> text:
+    val ast = parse_full_frontend(src, name + ".spl", name, Logger(level: 0))
+    var hl = HirLowering.with_filename(name + ".spl")
+    val hir = hl.lower_module(ast)
+    if hl.errors.len() > 0:
+        return "hir:" + hl.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(BackendResult.Value(Value.Int(n))): "int:{n}"
+        case Ok(_): "ok"
+        case Err(e): "err:" + e.message
+
+describe "Reproducer: optional tuple dict keys, any forms, and tuple ordering":
+    if host_os() != "linux":
+        skip("native optional tuple key and any forms", "the link line uses Linux linker flags")
+    else:
+        it "Form 1: finds and updates Dict<(i64?, text), i64> with sum expression tuple key":
+            val src = r"""
+fn main() -> i64:
+    var d: Dict<(i64?, text), i64> = {}
+    d[(3, "a")] = 1
+    val n = 2
+    print "{d.contains_key((n + 1, "a"))}"
+    print "{d[(n + 1, "a")]}"
+    d[(n + 1, "a")] = 5
+    print "{d.len()} {d[(3, "a")]}"
+    0
+"""
+            val out = native_program_output(src, "wg2_repro_f1").trim()
+            expect(out).to_equal("true\n1\n1 5")
+
+        it "Form 2: finds declared tuple key after storing pushed tuple into Dict<(i64?, text), i64>":
+            val src = r"""
+fn main() -> i64:
+    var ys: [(i64?, text)] = []
+    ys.push((4, "p"))
+    val k: (i64?, text) = (4, "p")
+    var d: Dict<(i64?, text), i64> = {}
+    d[ys[0]] = 7
+    print "{d[ys[0]]} {d[k]} {d.len()}"
+    0
+"""
+            val out = native_program_output(src, "wg2_repro_f2").trim()
+            expect(out).to_equal("7 7 1")
+
+        it "Form 3: finds pushed tuple key after storing declared tuple into Dict<(i64?, text), i64>":
+            val src = r"""
+fn main() -> i64:
+    var ys: [(i64?, text)] = []
+    ys.push((4, "p"))
+    val k: (i64?, text) = (4, "p")
+    var d: Dict<(i64?, text), i64> = {}
+    d[k] = 7
+    print "{d[k]} {d[ys[0]]} {d.len()}"
+    0
+"""
+            val out = native_program_output(src, "wg2_repro_f3").trim()
+            expect(out).to_equal("7 7 1")
+
+        it "Form 4: enforces Decision 32 absent-key parity on Dict<any, text> and matches present i64? keys":
+            step("Verify absent i64? (nil) stops with dictionary key is absent on both native and HIR interpreter (Decision 32)")
+            val absent_src = r"""
+fn main() -> i64:
+    var d: Dict<any, text> = {}
+    val o: i64? = nil
+    d[o] = "n"
+    d[3] = "t"
+    print "{d[o]} {d[nil]} {d[3]} {d.len()}"
+    0
+"""
+            val absent_hir = r"""
+fn main() -> text:
+    var d: Dict<any, text> = {}
+    val o: i64? = nil
+    d[o] = "n"
+    d[3] = "t"
+    "{d[o]} {d[nil]} {d[3]} {d.len()}"
+"""
+            val native_absent = native_program_output(absent_src, "wg2_repro_f4_absent").trim()
+            val hir_absent = run_hir_interp_str("wg2_repro_f4_hir", absent_hir)
+            expect(native_absent).to_start_with("exit ")
+            expect(native_absent).to_contain("dictionary key is absent")
+            expect(hir_absent).to_equal("err:dictionary key is absent")
+
+            step("Verify present i64? keys (3 and Some(3)) match plain 3 on Dict<any, text>")
+            val present_src = r"""
+fn main() -> i64:
+    var d: Dict<any, text> = {}
+    val o3: i64? = 3
+    val o4: i64? = Some(3)
+    d[o3] = "t"
+    print "{d[o3]} {d[o4]} {d[3]} {d.contains_key(o3)} {d.contains_key(3)} {d.len()}"
+    0
+"""
+            val native_present = native_program_output(present_src, "wg2_repro_f4_present").trim()
+            expect(native_present).to_equal("t t t true true 1")
+
+        it "Form 5: prints tuple (i64?, text) inside [any] list":
+            val src = r"""
+fn main() -> i64:
+    val t: (i64?, text) = (3, "a")
+    val xs: [any] = [t, 5]
+    print "{xs}"
+    0
+"""
+            val out = native_program_output(src, "wg2_repro_f5").trim()
+            expect(out).to_equal("[(3, a), 5]")
+
+        it "Form 6: refuses < ordering on two tuples":
+            val src = r"""
+fn main() -> i64:
+    val a: (i64?, text) = (3, "a")
+    val b: (i64?, text) = (4, "a")
+    print "{a < b} {b < a}"
+    0
+"""
+            val out = native_program_output(src, "wg2_repro_f6").trim()
+            expect(out).to_contain("E-MIR-TUPLE-ORDER")
+            expect(out).to_contain("`<`")

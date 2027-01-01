@@ -573,9 +573,12 @@ for a in "$@"; do
   if [ "$prev" = "-o" ]; then out="$a"; fi
   prev="$a"
 done
-printf 'SEEN_FW=%s\nSEEN_HS=%s\nSEEN_WP=%s\nSEEN_BUDGET=%s\n' \
-  "${SIMPLE_FILE_WORKERS:-unset}" "${SIMPLE_HIR_SHARDING:-unset}" "${SIMPLE_BOOTSTRAP_WHOLE_PROGRAM:-unset}" \
+printf 'SEEN_FW=%s\nSEEN_BATCH=%s\nSEEN_HS=%s\nSEEN_WP=%s\nSEEN_BUDGET=%s\n' \
+  "${SIMPLE_FILE_WORKERS:-unset}" "${SIMPLE_FILE_WORKER_BATCH:-unset}" "${SIMPLE_HIR_SHARDING:-unset}" "${SIMPLE_BOOTSTRAP_WHOLE_PROGRAM:-unset}" \
   "${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB:-unset}"
+printf 'SEEN_WIN_ABI=%s\nSEEN_LINKER_FLAVOR=%s\nSEEN_MALLOC=%s/%s\n' \
+  "${SIMPLE_WINDOWS_ABI:-unset}" "${SIMPLE_LINKER_FLAVOR:-unset}" \
+  "${MALLOC_ARENA_MAX:-unset}" "${MALLOC_TRIM_THRESHOLD_:-unset}"
 printf 'SEEN_RECLAIM=%s/%s/%s\n' "${SIMPLE_BATCH_MIR_RECLAIM:-unset}" \
   "${SIMPLE_RC_RAW_GRAPH:-unset}" "${SIMPLE_MIR_RETRACT_PROVIDER_TYPES:-unset}"
 printf 'SEEN_RT=%s\n' "${SIMPLE_RUNTIME_PATH:-unset}"
@@ -845,7 +848,27 @@ EOF
       exit 1
     }
   done
-  echo "PASS — cross-compile-platform-rc selftest (excluded msvc/mac rejected, 10 cross platforms + release/debug dry-run + env-i HIR sharding, whole-program and MIR reclaim knob forwarding, Stage 4 runtime-path early-fail and forwarding, dynlib runtime bundle, windows-x86_64/windows-aarch64 libunwind.dll handover verified)"
+  # Verify MinGW ABI/linker parity, allocator defaults, and small-host batch=4 default across env -i.
+  for _wflag in "" "--stream-log"; do
+    _wout="$_st_tmp/out-win-env-$( [ -n "$_wflag" ] && echo stream || echo nonstream )"
+    env -u SIMPLE_FILE_WORKER_BATCH -u MALLOC_ARENA_MAX -u MALLOC_TRIM_THRESHOLD_ \
+      SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=10485760 \
+      sh "$0" --platform windows-x86_64 --compiler "$_st_tmp/mock-compiler" \
+      --llvm-bin "$_st_tmp/llvm" --llvm-mingw "$_st_tmp/mingw" \
+      --out "$_wout" --variant release --skip-dynlibs --threads 1 $_wflag >/dev/null || {
+      echo "SELFTEST FAIL: windows-x86_64 mock env build failed ($_wflag)" >&2
+      exit 1
+    }
+    grep -Fxq 'SEEN_WIN_ABI=gnu' "$_wout/logs/simple-bin.log" &&
+    grep -Fxq 'SEEN_LINKER_FLAVOR=gnu' "$_wout/logs/simple-bin.log" &&
+    grep -Fxq 'SEEN_MALLOC=2/0' "$_wout/logs/simple-bin.log" &&
+    grep -Fxq 'SEEN_BATCH=4' "$_wout/logs/simple-bin.log" || {
+      echo "SELFTEST FAIL: windows-x86_64 env-i missing gnu ABI/linker, malloc defaults, or batch=4 ($_wflag)" >&2
+      cat "$_wout/logs/simple-bin.log" >&2
+      exit 1
+    }
+  done
+  echo "PASS — cross-compile-platform-rc selftest (excluded msvc/mac rejected, 10 cross platforms + release/debug dry-run + env-i HIR sharding, whole-program and MIR reclaim knob forwarding, Stage 4 runtime-path early-fail and forwarding, dynlib runtime bundle, windows-x86_64 gnu ABI/linker + malloc defaults + batch=4, windows-x86_64/windows-aarch64 libunwind.dll handover verified)"
   exit 0
 }
 
@@ -1199,17 +1222,19 @@ run_clean_native_build() {
   mkdir -p "$_cdir/frontend" "$_cdir/hir" "$OUT_DIR/tmp/$_label"
   _win_env=""
   if [ "$T_FAMILY" = "windows-mingw" ]; then
-    _win_env="SIMPLE_WINDOWS_ABI=gnu"
+    _win_env="SIMPLE_WINDOWS_ABI=gnu SIMPLE_LINKER_FLAVOR=gnu"
   fi
   _single_low_mem=""
   if [ "$THREADS" -le 1 ]; then
     _single_low_mem="SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1"
   fi
+  _tree_budget_kib="${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB:-}"
+  if [ -z "$_tree_budget_kib" ] && [ "$THREADS" -gt 1 ]; then
+    _tree_budget_kib=$(resolve_release_tree_memory_budget_kib)
+  fi
   _budget_env=""
-  if [ -n "${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB:-}" ]; then
-    _budget_env="SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB}"
-  elif [ "$THREADS" -gt 1 ]; then
-    _budget_env="SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$(resolve_release_tree_memory_budget_kib)"
+  if [ -n "$_tree_budget_kib" ]; then
+    _budget_env="SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=${_tree_budget_kib}"
   fi
   # Opt-in MIR batch reclaim knobs (mir_shard_staged_batch_rss_growth bug doc):
   # forwarded only when set, never defaulted.
@@ -1220,7 +1245,12 @@ run_clean_native_build() {
       _reclaim_env="$_reclaim_env $_rk=$_rv"
     fi
   done
-  _mode_env="SIMPLE_FILE_WORKERS=1${SIMPLE_FILE_WORKER_BATCH:+ SIMPLE_FILE_WORKER_BATCH=$SIMPLE_FILE_WORKER_BATCH}"
+  _mode_env="SIMPLE_FILE_WORKERS=1"
+  if [ -n "${SIMPLE_FILE_WORKER_BATCH:-}" ]; then
+    _mode_env="$_mode_env SIMPLE_FILE_WORKER_BATCH=$SIMPLE_FILE_WORKER_BATCH"
+  elif [ -n "$_tree_budget_kib" ] && [ "$_tree_budget_kib" -le 12582912 ] 2>/dev/null && [ "$THREADS" -le 1 ] 2>/dev/null; then
+    _mode_env="$_mode_env SIMPLE_FILE_WORKER_BATCH=4"
+  fi
   if [ "${SIMPLE_HIR_SHARDING:-}" = "0" ]; then
     _mode_env="$_mode_env SIMPLE_HIR_SHARDING=0"
   fi
@@ -1270,6 +1300,8 @@ run_clean_native_build() {
         SIMPLE_CC="$CC_WRAPPER" \
         SIMPLE_LIB="$SOURCE_ROOT/src" \
         SIMPLE_CACHE_SCOPE="$_scope" \
+        MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}" \
+        MALLOC_TRIM_THRESHOLD_="${MALLOC_TRIM_THRESHOLD_:-0}" \
         SIMPLE_FRONTEND_CACHE="1" \
         SIMPLE_FRONTEND_CACHE_DIR="${SIMPLE_FRONTEND_CACHE_DIR:-$CACHE_DIR/frontend}" \
         SIMPLE_HIR_CACHE="1" \
@@ -1316,6 +1348,8 @@ run_clean_native_build() {
         SIMPLE_CC="$CC_WRAPPER" \
         SIMPLE_LIB="$SOURCE_ROOT/src" \
         SIMPLE_CACHE_SCOPE="$_scope" \
+        MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}" \
+        MALLOC_TRIM_THRESHOLD_="${MALLOC_TRIM_THRESHOLD_:-0}" \
         SIMPLE_FRONTEND_CACHE="1" \
         SIMPLE_FRONTEND_CACHE_DIR="${SIMPLE_FRONTEND_CACHE_DIR:-$CACHE_DIR/frontend}" \
         SIMPLE_HIR_CACHE="1" \

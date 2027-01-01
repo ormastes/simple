@@ -14,6 +14,13 @@
 # Reference: RFC 9114 (HTTP/3), RFC 9204 (QPACK)
 
 use std.common.string_core.{text_to_bytes}
+use std.common.hpack.huffman_h2.{hpack_huffman_decode}
+use std.nogc_sync_mut.http.h3.qpack_static.{QpackStaticEntry, qpack_static_table}
+use std.nogc_sync_mut.http.h3.qpack_encoder.{qpack_encode_prefixed_int}
+use std.nogc_sync_mut.http.h3.qpack_decoder.{QpackIntResult, qpack_decode_prefixed_int}
+use std.nogc_async_mut.http_server.h2_request_headers.{h2_request_authority_error, h2_validate_request_headers}
+use std.common.hpack.encoder.{HpackHeader}
+use std.common.net.http_core.{content_length_from_text, header_field_injects}
 use std.common.encoding.external_text.{bytes_to_text_checked}
 
 # ============================================================================
@@ -27,6 +34,11 @@ val H3_FRAME_SETTINGS: i64 = 0x04
 val H3_FRAME_PUSH_PROMISE: i64 = 0x05
 val H3_FRAME_GOAWAY: i64 = 0x07
 val H3_FRAME_MAX_PUSH_ID: i64 = 0x0d
+
+# Control stream frames, PUSH_PROMISE of a client, and the HTTP/2 frame types
+# that HTTP/3 reserves (RFC 9114 §7.2 and §7.2.8).
+val H3_NOT_ON_REQUEST_STREAM: [i64] = [0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0d]
+val H3_CONNECTION_FIELDS: [text] = ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade"]
 
 # ============================================================================
 # HTTP/3 Settings — RFC 9114 §7.2.4.1
@@ -47,306 +59,139 @@ val H3_STREAM_QPACK_ENCODER: i64 = 0x02
 val H3_STREAM_QPACK_DECODER: i64 = 0x03
 
 # ============================================================================
-# QPACK Static Table — RFC 9204 §Appendix A (subset)
+# QPACK Encoder/Decoder — static table only (RFC 9204)
 # ============================================================================
 
-struct QpackEntry:
-    """One entry in the QPACK static table."""
-    index: i64
-    name: text
-    value: text
-
-fn qpack_static_table() -> [QpackEntry]:
-    """Return the QPACK static table (subset of commonly used entries).
-
-    Full table has 99 entries; we include the most common ones for
-    HTTP request/response headers.
-    """
-    var table: [QpackEntry] = []
-    table.push(QpackEntry(index: 0, name: ":authority", value: ""))
-    table.push(QpackEntry(index: 1, name: ":path", value: "/"))
-    table.push(QpackEntry(index: 2, name: "age", value: "0"))
-    table.push(QpackEntry(index: 3, name: "content-disposition", value: ""))
-    table.push(QpackEntry(index: 4, name: "content-length", value: "0"))
-    table.push(QpackEntry(index: 5, name: "content-type", value: ""))
-    table.push(QpackEntry(index: 6, name: "cookie", value: ""))
-    table.push(QpackEntry(index: 7, name: "date", value: ""))
-    table.push(QpackEntry(index: 8, name: "etag", value: ""))
-    table.push(QpackEntry(index: 9, name: "if-modified-since", value: ""))
-    table.push(QpackEntry(index: 10, name: "if-none-match", value: ""))
-    table.push(QpackEntry(index: 11, name: "last-modified", value: ""))
-    table.push(QpackEntry(index: 12, name: "link", value: ""))
-    table.push(QpackEntry(index: 13, name: "location", value: ""))
-    table.push(QpackEntry(index: 14, name: "referer", value: ""))
-    table.push(QpackEntry(index: 15, name: "set-cookie", value: ""))
-    table.push(QpackEntry(index: 16, name: ":method", value: "CONNECT"))
-    table.push(QpackEntry(index: 17, name: ":method", value: "DELETE"))
-    table.push(QpackEntry(index: 18, name: ":method", value: "GET"))
-    table.push(QpackEntry(index: 19, name: ":method", value: "HEAD"))
-    table.push(QpackEntry(index: 20, name: ":method", value: "OPTIONS"))
-    table.push(QpackEntry(index: 21, name: ":method", value: "POST"))
-    table.push(QpackEntry(index: 22, name: ":method", value: "PUT"))
-    table.push(QpackEntry(index: 23, name: ":scheme", value: "http"))
-    table.push(QpackEntry(index: 24, name: ":scheme", value: "https"))
-    table.push(QpackEntry(index: 25, name: ":status", value: "103"))
-    table.push(QpackEntry(index: 26, name: ":status", value: "200"))
-    table.push(QpackEntry(index: 27, name: ":status", value: "304"))
-    table.push(QpackEntry(index: 28, name: ":status", value: "404"))
-    table.push(QpackEntry(index: 29, name: ":status", value: "503"))
-    table.push(QpackEntry(index: 30, name: "accept", value: "*/*"))
-    table.push(QpackEntry(index: 31, name: "accept", value: "application/dns-message"))
-    table.push(QpackEntry(index: 32, name: "accept-encoding", value: "gzip, deflate, br"))
-    table.push(QpackEntry(index: 33, name: "accept-ranges", value: "bytes"))
-    table.push(QpackEntry(index: 34, name: "access-control-allow-headers", value: "cache-control"))
-    table.push(QpackEntry(index: 35, name: "access-control-allow-headers", value: "content-type"))
-    table.push(QpackEntry(index: 36, name: "access-control-allow-origin", value: "*"))
-    table.push(QpackEntry(index: 37, name: "cache-control", value: "max-age=0"))
-    table.push(QpackEntry(index: 38, name: "cache-control", value: "max-age=2592000"))
-    table.push(QpackEntry(index: 39, name: "cache-control", value: "max-age=604800"))
-    table.push(QpackEntry(index: 40, name: "cache-control", value: "no-cache"))
-    table.push(QpackEntry(index: 41, name: "cache-control", value: "no-store"))
-    table.push(QpackEntry(index: 42, name: "cache-control", value: "public, max-age=31536000"))
-    table.push(QpackEntry(index: 43, name: "content-encoding", value: "br"))
-    table.push(QpackEntry(index: 44, name: "content-encoding", value: "gzip"))
-    table.push(QpackEntry(index: 45, name: "content-type", value: "application/dns-message"))
-    table.push(QpackEntry(index: 46, name: "content-type", value: "application/javascript"))
-    table.push(QpackEntry(index: 47, name: "content-type", value: "application/json"))
-    table.push(QpackEntry(index: 48, name: "content-type", value: "application/x-www-form-urlencoded"))
-    table.push(QpackEntry(index: 49, name: "content-type", value: "image/gif"))
-    table.push(QpackEntry(index: 50, name: "content-type", value: "image/jpeg"))
-    table.push(QpackEntry(index: 51, name: "content-type", value: "image/png"))
-    table.push(QpackEntry(index: 52, name: "content-type", value: "text/css"))
-    table.push(QpackEntry(index: 53, name: "content-type", value: "text/html; charset=utf-8"))
-    table.push(QpackEntry(index: 54, name: "content-type", value: "text/plain"))
-    table.push(QpackEntry(index: 55, name: "content-type", value: "text/plain;charset=utf-8"))
-    table.push(QpackEntry(index: 56, name: "range", value: "bytes=0-"))
-    table.push(QpackEntry(index: 57, name: "strict-transport-security", value: "max-age=31536000"))
-    table.push(QpackEntry(index: 58, name: "strict-transport-security", value: "max-age=31536000; includesubdomains"))
-    table.push(QpackEntry(index: 59, name: "strict-transport-security", value: "max-age=31536000; includesubdomains; preload"))
-    table.push(QpackEntry(index: 60, name: "vary", value: "accept-encoding"))
-    table.push(QpackEntry(index: 61, name: "vary", value: "origin"))
-    table.push(QpackEntry(index: 62, name: "x-content-type-options", value: "nosniff"))
-    table.push(QpackEntry(index: 63, name: "x-xss-protection", value: "1; mode=block"))
-    return table
-
-# ============================================================================
-# QPACK Encoder/Decoder — static-table-only (RFC 9204)
-# ============================================================================
+# Names, values and 32 bytes per field (RFC 9114 §4.2.2) of one header block.
+val H3_MAX_FIELD_SECTION_BYTES: i64 = 65536
 
 class QpackCodec:
-    """QPACK codec using static table only (no dynamic table).
+    """QPACK codec using the static table only (no dynamic table).
 
-    Encodes headers as:
-      - Static table index match: 0xff mask + index (indexed field line)
-      - Literal with name reference: 0x5f mask + index + value length + value
-      - Literal: 0x2f mask + name length + name + value length + value
+    Reads raw and Huffman strings, writes raw strings. A block that refers to
+    the dynamic table or to an unknown static index, or a field that HTTP/3
+    does not permit, is an error: a field that is left out would change the
+    request.
     """
-    static_table: [QpackEntry]
+    static_table: [QpackStaticEntry]
 
     static fn create() -> QpackCodec:
         return QpackCodec(static_table: qpack_static_table())
 
     fn encode_headers(headers: [(text, text)]) -> [u8]:
-        """Encode a list of (name, value) header pairs using QPACK.
-
-        Returns the encoded header block (without the Required Insert Count
-        and Delta Base prefix bytes, which are both 0 for static-only).
-        """
-        var encoded: [u8] = []
-        # Required Insert Count = 0 (no dynamic table)
-        encoded.push(0x00)
-        # Delta Base = 0
-        encoded.push(0x00)
-
-        var i = 0
-        loop:
-            if i >= headers.len():
-                break
-            val hdr = headers[i]
-            val name = hdr.0
-            val value = hdr.1
-
-            # Try exact match in static table
-            val exact_idx = self._find_exact(name, value)
+        """Encode (name, value) pairs as one header block with its prefix."""
+        # Required Insert Count = 0 and Delta Base = 0 (no dynamic table).
+        var encoded: [u8] = [0x00u8, 0x00u8]
+        for hdr in headers:
+            val exact_idx = self._find(hdr.0, hdr.1, true)
             if exact_idx >= 0:
-                # Indexed field line (static): 1xxxxxxx with T=1
-                # 0xc0 | index (for indices < 64)
-                encoded.push(0xc0 | (exact_idx & 0x3f))
-                i = i + 1
+                # Indexed field line, static: 11 + index(6+)
+                _h3_append(encoded, qpack_encode_prefixed_int(exact_idx, 6, 0xc0))
                 continue
-
-            # Try name match in static table (4-bit prefix holds indices 0..15)
-            val name_idx = self._find_name(name)
-            if name_idx >= 0 and name_idx < 16:
-                # Literal with name reference (static): 01NTxxxx
-                # N=0 (not never-indexed), T=1 (static), index < 16
-                encoded.push(0x50 | (name_idx & 0x0f))
-                # Value: length-prefixed, no Huffman (H=0)
-                val vbytes = text_to_bytes(value)
-                self._encode_length(encoded, vbytes.len())
-                _h3_append(encoded, vbytes)
-                i = i + 1
-                continue
-
-            # Literal without name reference: 001NXXXX
-            encoded.push(0x20)
-            val nbytes = text_to_bytes(name)
-            self._encode_length(encoded, nbytes.len())
-            _h3_append(encoded, nbytes)
-            val vbytes2 = text_to_bytes(value)
-            self._encode_length(encoded, vbytes2.len())
-            _h3_append(encoded, vbytes2)
-            i = i + 1
-
+            val name_idx = self._find(hdr.0, "", false)
+            if name_idx >= 0:
+                # Literal with static name reference: 0101 + index(4+)
+                _h3_append(encoded, qpack_encode_prefixed_int(name_idx, 4, 0x50))
+            else:
+                # Literal with literal name: 001, N=0, H=0, length(3+)
+                self._encode_string(encoded, hdr.0, 3, 0x20)
+            self._encode_string(encoded, hdr.1, 7, 0x00)
         return encoded
 
     fn decode_headers(data: [u8]) -> Result<[(text, text)], text>:
-        """Decode a QPACK-encoded header block into (name, value) pairs.
-
-        Handles static-table-only encoding. Dynamic table references
-        are not supported and will be skipped.
-        """
+        """Decode a QPACK header block into (name, value) pairs."""
         var headers: [(text, text)] = []
-        if data.len() < 2:
-            return Ok(headers)
-
-        # Skip Required Insert Count (byte 0) and Delta Base (byte 1)
-        var pos = 2
-
-        loop:
-            if pos >= data.len():
-                break
-
+        if data.len() < 2 or data[0] != 0:
+            return Err("qpack prefix is cut off or needs a dynamic table")
+        # Without dynamic references any Base will do, but it is not negative
+        # (RFC 9204 §4.5.1.2): the sign bit is refused.
+        val (delta_base, first_line) = self._decode_int(data, 1, 7)
+        if delta_base < 0 or (data[1] & 0x80) != 0:
+            return Err("qpack base is cut off or negative")
+        var pos = first_line
+        var section_bytes = 0
+        while pos < data.len():
             val byte0 = data[pos]
-
+            var name = ""
+            var value = ""
             if (byte0 & 0xc0) == 0xc0:
-                # Indexed field line (static): 11xxxxxx
-                val idx = byte0 & 0x3f
-                if idx < self.static_table.len():
-                    val entry = self.static_table[idx]
-                    headers.push((entry.name, entry.value))
-                pos = pos + 1
-
-            elif (byte0 & 0xf0) == 0x50:
-                # Literal with static name reference: 0101xxxx
-                val idx = byte0 & 0x0f
-                pos = pos + 1
-                val vr = self._decode_length(data, pos)
-                val vlen = vr.0
-                pos = vr.1
-                val value: text = match self._extract_text(data, pos, vlen):
-                    case Ok(t): t
+                # Indexed field line, static
+                val (idx, next) = self._decode_int(data, pos, 6)
+                if idx < 0 or idx >= self.static_table.len():
+                    return Err("qpack static index out of range")
+                name = self.static_table[idx].name
+                value = self.static_table[idx].value
+                pos = next
+            elif (byte0 & 0xd0) == 0x50 or (byte0 & 0xe0) == 0x20:
+                if (byte0 & 0xd0) == 0x50:
+                    # Literal with static name reference
+                    val (idx, next) = self._decode_int(data, pos, 4)
+                    if idx < 0 or idx >= self.static_table.len():
+                        return Err("qpack static name index out of range")
+                    name = self.static_table[idx].name
+                    pos = next
+                else:
+                    # Literal with literal name
+                    match self._decode_string(data, pos, 3):
+                        case Ok(r):
+                            name = r.0
+                            pos = r.1
+                        case Err(e): return Err(e)
+                match self._decode_string(data, pos, 7):
+                    case Ok(r):
+                        value = r.0
+                        pos = r.1
                     case Err(e): return Err(e)
-                pos = pos + vlen
-                if idx < self.static_table.len():
-                    headers.push((self.static_table[idx].name, value))
-
-            elif (byte0 & 0xe0) == 0x20:
-                # Literal without name reference: 001xxxxx
-                pos = pos + 1
-                val nr = self._decode_length(data, pos)
-                val nlen = nr.0
-                pos = nr.1
-                val name: text = match self._extract_text(data, pos, nlen):
-                    case Ok(t): t
-                    case Err(e): return Err(e)
-                pos = pos + nlen
-                val vr2 = self._decode_length(data, pos)
-                val vlen2 = vr2.0
-                pos = vr2.1
-                val value2: text = match self._extract_text(data, pos, vlen2):
-                    case Ok(t): t
-                    case Err(e): return Err(e)
-                pos = pos + vlen2
-                headers.push((name, value2))
-
             else:
-                # Unknown or dynamic table reference — skip byte
-                pos = pos + 1
-
+                return Err("qpack dynamic table reference is not supported")
+            if not _h3_field_is_valid(name, value):
+                return Err("field name or value is not valid in HTTP/3")
+            section_bytes = section_bytes + name.byte_len() + value.byte_len() + 32
+            if section_bytes > H3_MAX_FIELD_SECTION_BYTES:
+                return Err("qpack header block is too large")
+            headers.push((name, value))
         return Ok(headers)
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
 
-    fn _find_exact(name: text, value: text) -> i64:
-        """Find an exact (name, value) match in the static table. Returns -1 if not found."""
+    fn _find(name: text, value: text, with_value: bool) -> i64:
+        """First static index with this name (and value). Returns -1 if not found."""
         var i = 0
-        loop:
-            if i >= self.static_table.len():
-                break
+        while i < self.static_table.len():
             val entry = self.static_table[i]
-            if entry.name == name and entry.value == value:
-                return entry.index
+            if entry.name == name and (not with_value or entry.value == value):
+                return i
             i = i + 1
         return -1
 
-    fn _find_name(name: text) -> i64:
-        """Find the first name match in the static table. Returns -1 if not found."""
-        var i = 0
-        loop:
-            if i >= self.static_table.len():
-                break
-            if self.static_table[i].name == name:
-                return self.static_table[i].index
-            i = i + 1
-        return -1
+    fn _encode_string(mut buf: [u8], value: text, prefix_bits: i64, prefix_byte: i64):
+        """String without Huffman: length in the prefix, then the bytes."""
+        val raw = text_to_bytes(value)
+        _h3_append(buf, qpack_encode_prefixed_int(raw.len(), prefix_bits, prefix_byte))
+        _h3_append(buf, raw)
 
-    fn _encode_length(mut buf: [u8], length: i64):
-        """Encode a length prefix (7-bit prefix, no Huffman)."""
-        if length < 0:
-            return
-        if length < 127:
-            buf.push(length & 0x7f)
-        else:
-            buf.push(0x7f)
-            var remaining = length - 127
-            loop:
-                if remaining < 128:
-                    buf.push(remaining & 0xff)
-                    break
-                buf.push((remaining & 0x7f) | 0x80)
-                remaining = remaining >> 7
+    fn _decode_int(data: [u8], start: i64, prefix_bits: i64) -> (i64, i64):
+        """Returns (value, new_position); value -1 when it is cut off or too long."""
+        match qpack_decode_prefixed_int(data, start, prefix_bits):
+            case QpackIntResult.Ok(r): (r.value, start + r.consumed)
+            case QpackIntResult.Err(_): (-1, start)
 
-    fn _decode_length(data: [u8], start: i64) -> (i64, i64):
-        """Decode a length prefix. Returns (length, new_position); length -1 when
-        it is cut off or longer than five continuation bytes (before the sum
-        could wrap)."""
-        if start < 0 or start >= data.len():
-            return (-1, start)
-        val first = data[start] & 0x7f
-        if first < 127:
-            return (first, start + 1)
-        var length = 127
-        var pos = start + 1
-        var shift = 0
-        loop:
-            if pos >= data.len():
-                return (-1, pos)
-            val b = data[pos]
-            length = length + ((b & 0x7f) << shift)
-            pos = pos + 1
-            if (b & 0x80) == 0:
-                break
-            shift = shift + 7
-            if shift > 28:
-                return (-1, pos)
-        return (length, pos)
-
-    fn _extract_text(data: [u8], start: i64, length: i64) -> Result<text, text>:
-        """Extract a text string from data[start..start+length]."""
-        if start < 0 or start > data.len() or length < 0 or length > data.len() - start:
+    fn _decode_string(data: [u8], start: i64, prefix_bits: i64) -> Result<(text, i64), text>:
+        """String whose length has `prefix_bits` bits, with the Huffman flag above them."""
+        val (length, pos) = self._decode_int(data, start, prefix_bits)
+        if length < 0 or length > data.len() - pos:
             return Err("qpack string length out of range")
-        var bytes: [u8] = []
-        var i = 0
-        loop:
-            if i >= length:
-                break
-            bytes.push(data[start + i])
-            i = i + 1
-        match bytes_to_text_checked(bytes):
-            case Ok(t): Ok(t)
+        var raw: [u8] = []
+        if (data[start].to_i64() & (1 << prefix_bits)) != 0:
+            match hpack_huffman_decode(data, pos, length):
+                case Ok(plain): raw = plain
+                case Err(e): return Err(e)
+        else:
+            raw = data.slice(pos, pos + length)
+        match bytes_to_text_checked(raw):
+            case Ok(t): Ok((t, pos + length))
             case Err(_): Err("qpack field is not valid UTF-8")
 
 # ============================================================================
@@ -537,11 +382,18 @@ class H3Stream:
             i = i + 1
         return true
 
+    me _reject() -> H3Request?:
+        """End a malformed request (RFC 9114 §4.1.2)."""
+        self.rejected = true
+        self.recv_buf = []
+        None
+
     me try_decode_request() -> H3Request?:
         """Decode the HTTP/3 request of a stream that has ended.
 
-        Parses HEADERS frame, decodes via QPACK, then collects DATA frames.
-        Returns None, and rejects the stream, when it is no whole request.
+        Reads HEADERS, then DATA frames, then trailers, which are checked and
+        dropped. Returns None, and rejects the stream, when it is no whole
+        request or when a field is not permitted.
         """
         if self.request.is_some():
             return self.request
@@ -550,12 +402,13 @@ class H3Stream:
 
         var pos = 0
         var method = ""
-        var path = "/"
-        var scheme = "https"
+        var path = ""
+        var scheme = ""
         var authority = ""
         var req_headers: [(text, text)] = []
         var body: [u8] = []
         var got_headers = false
+        var got_trailers = false
 
         # Parse H3 frames from recv buffer
         loop:
@@ -565,18 +418,25 @@ class H3Stream:
             val frame = fr.0
             pos = fr.1
 
-            if frame.frame_type == H3_FRAME_HEADERS and not got_headers:
-                # Decode QPACK headers
+            if frame.frame_type == H3_FRAME_HEADERS:
+                if got_trailers:
+                    return self._reject()
                 val decoded: [(text, text)] = match self.codec.decode_headers(frame.payload):
                     case Ok(h): h
-                    case Err(_):
-                        self.rejected = true
-                        return None
-                var k = 0
-                loop:
-                    if k >= decoded.len():
-                        break
-                    val hdr = decoded[k]
+                    case Err(_): return self._reject()
+                if got_headers:
+                    for hdr in decoded:
+                        if hdr.0.starts_with(":"):
+                            return self._reject()
+                    got_trailers = true
+                    continue
+                # HTTP/2 and HTTP/3 have the same rules for the request fields
+                # (RFC 9113 §8.3.1, RFC 9114 §4.3.1).
+                val fields = decoded.map(\h: HpackHeader(name: h.0, value: h.1))
+                if not h2_validate_request_headers(fields).valid or h2_request_authority_error(fields) != "":
+                    return self._reject()
+                var host = ""
+                for hdr in decoded:
                     if hdr.0 == ":method":
                         method = hdr.1
                     elif hdr.0 == ":path":
@@ -586,18 +446,27 @@ class H3Stream:
                     elif hdr.0 == ":authority":
                         authority = hdr.1
                     else:
+                        if hdr.0 == "host": host = hdr.1
                         req_headers.push(hdr)
-                    k = k + 1
+                # http and https need an authority, also for OPTIONS *.
+                if authority == "" and host == "":
+                    return self._reject()
                 got_headers = true
 
             elif frame.frame_type == H3_FRAME_DATA:
+                if not got_headers or got_trailers:
+                    return self._reject()
                 _h3_append(body, frame.payload)
+
+            elif H3_NOT_ON_REQUEST_STREAM.contains(frame.frame_type):
+                return self._reject()
 
         # The stream must end with a frame, not inside one.
         if not got_headers or pos != self.recv_buf.len():
-            self.rejected = true
-            self.recv_buf = []
-            return None
+            return self._reject()
+        for hdr in req_headers:
+            if hdr.0 == "content-length" and content_length_from_text(hdr.1) != body.len():
+                return self._reject()
         self.recv_buf = []
 
         val req = H3Request(
@@ -614,7 +483,10 @@ class H3Stream:
     me encode_response(resp: H3Response) -> [u8]:
         """Encode an H3Response into HEADERS + DATA frames for transmission.
 
-        Returns the concatenated frame bytes to send on the QUIC stream.
+        Names are sent in lowercase and connection-specific fields are left out
+        (RFC 9114 §4.2). Returns the concatenated frame bytes to send on the QUIC
+        stream, or no bytes when a header is not a valid field or is a
+        pseudo-header.
         """
         var result: [u8] = []
 
@@ -625,7 +497,12 @@ class H3Stream:
         loop:
             if i >= resp.headers.len():
                 break
-            resp_headers.push(resp.headers[i])
+            val name = resp.headers[i].0.lower()
+            val value = resp.headers[i].1
+            if name.starts_with(":") or not _h3_field_is_valid(name, value):
+                return []
+            if not H3_CONNECTION_FIELDS.contains(name):
+                resp_headers.push((name, value))
             i = i + 1
 
         # Encode HEADERS frame
@@ -644,6 +521,12 @@ class H3Stream:
 # ============================================================================
 # Internal helpers
 # ============================================================================
+
+fn _h3_field_is_valid(name: text, value: text) -> bool:
+    """A lowercase token, with ":" before it for a pseudo-header, and a value
+    without control characters (RFC 9114 §4.2 and §10.3)."""
+    val token = if name.starts_with(":"): name.slice(1, name.len()) else: name
+    token == token.lower() and not header_field_injects(token, value)
 
 fn _h3_append(mut dest: [u8], src: [u8]):
     """Append src bytes to dest."""
@@ -706,3 +589,5 @@ fn _h3_varint_decode(data: [u8], offset: i64) -> (i64, i64)?:
             return nil
         val v = ((first & 0x3f) << 56) | (data[offset + 1] << 48) | (data[offset + 2] << 40) | (data[offset + 3] << 32) | (data[offset + 4] << 24) | (data[offset + 5] << 16) | (data[offset + 6] << 8) | data[offset + 7]
         return (v, offset + 8)
+
+export h3_encode_frame, h3_decode_frame, h3_encode_settings

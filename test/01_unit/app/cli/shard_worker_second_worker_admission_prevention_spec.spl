@@ -1,0 +1,167 @@
+# Purpose and audience: maintainers verifying file-worker pool admission under an 11.0 GB budget.
+# @cover src/app/cli/shard_mem_clamp.spl
+# @cover src/app/cli/shard_pool_admission_note.spl
+# @cover src/app/cli/shard_worker_reap_v1.spl
+# Tracks: file_worker_peak_far_above_estimate_second_worker_idle_2026-12-30
+# @req REQ-SSPEC-UNIT
+"""
+# Second file-worker admission prevention under 11.0 GB worker budget
+
+Prevents fork-to-exec COW /proc overcounts from pricing a file worker at 4x its
+estimate (13.7 GB vs 11.0 GB budget) and holding the pool at 1/2 workers.
+"""
+use std.spec.{describe, it, expect}
+use app.cli.shard_mem_clamp.{
+    shard_worker_held_subtree_kib_v1,
+    shard_worker_slots_compact_kib_v1,
+    shard_worker_subtree_peak_kib_v1,
+    shard_pool_round_measured_peak_kib_v1,
+    shard_pool_live_estimate_kib_v1,
+    shard_pool_estimate_budget_cap_kib_v1,
+    shard_pool_unmeasured_window_v1,
+    shard_pool_live_window_target_v1,
+    shard_pool_spawn_admit_v1}
+use app.cli.shard_pool_admission_note.{
+    ShardPoolAdmissionV1,
+    shard_pool_held_by_v1,
+    shard_pool_admission_note_v1}
+use app.cli.shard_worker_reap_v1.{
+    shard_proc_children_from_text_v1,
+    shard_proc_work_append_unique_v1}
+
+val GIB: i64 = 1048576
+val BUDGET_11GB_KIB: i64 = 11038668
+val STATIC_EST_KIB: i64 = 3250585
+val SPIKE_13_7GB_KIB: i64 = 13726639
+
+fn simulate_held_peak(samples: [i64], root_hwm_kib: i64, cgroup_used_kib: i64) -> i64:
+    var prev_kib: i64 = 0
+    var pid_peak_kib: i64 = 0
+    for cur in samples:
+        var held = shard_worker_held_subtree_kib_v1(prev_kib, cur, 0)
+        if held > pid_peak_kib:
+            held = shard_worker_held_subtree_kib_v1(prev_kib, cur, cgroup_used_kib)
+        val slot_peak = shard_worker_subtree_peak_kib_v1(root_hwm_kib, held)
+        if slot_peak > pid_peak_kib:
+            pid_peak_kib = slot_peak
+        prev_kib = cur
+    pid_peak_kib
+
+fn build_11gb_admission(est_kib: i64, live_private: [i64], live_grants: [i64], no_peak: bool) -> ShardPoolAdmissionV1:
+    ShardPoolAdmissionV1(
+        asked: 2,
+        live: 1,
+        host_max: 0,
+        cpus: 4,
+        idle_cpu: 2,
+        avail_kib: 16 * GIB,
+        cgroup_spare_kib: -1,
+        headroom_kib: 16 * GIB,
+        reserve_kib: 1500000,
+        tree_budget_kib: BUDGET_11GB_KIB,
+        price_kib: est_kib,
+        no_peak: no_peak,
+        live_private_kib: live_private,
+        live_grants_kib: live_grants)
+
+describe "second file-worker admission under 11.0 GB budget":
+    it "admits the second worker after a single-sample 13.7 GB fork-to-exec COW spike":
+        val observed_peak = simulate_held_peak([3100000, SPIKE_13_7GB_KIB, 3200000, 3400000], 3200000, 5200000)
+        expect(observed_peak).to_equal(3200000)
+
+        val completed_peak = shard_pool_round_measured_peak_kib_v1(0, observed_peak, true)
+        expect(completed_peak).to_equal(3200000)
+
+        val cap_kib = shard_pool_estimate_budget_cap_kib_v1(16 * GIB - 1500000, BUDGET_11GB_KIB)
+        val est_kib = shard_pool_live_estimate_kib_v1(STATIC_EST_KIB, 0, completed_peak, observed_peak, 0, cap_kib)
+        # 3200000 + 25% margin = 4000000 kB, well below half of 11038668 kB.
+        expect(est_kib).to_be_less_than(BUDGET_11GB_KIB / 2)
+
+        val window = shard_pool_unmeasured_window_v1(
+            shard_pool_live_window_target_v1(2, 0, 4, 2, 1, 16 * GIB, -1, 1500000, est_kib),
+            0, completed_peak, 0, false)
+        expect(window).to_equal(2)
+
+        val admission = build_11gb_admission(est_kib, [3200000], [0], false)
+        expect(shard_pool_held_by_v1(admission)).to_equal(0)
+        expect(shard_pool_spawn_admit_v1(
+            admission.headroom_kib, admission.reserve_kib, admission.tree_budget_kib,
+            admission.price_kib, admission.live_private_kib, admission.live, admission.live_grants_kib)).to_equal(true)
+
+    it "would refuse the second worker if an unheld 13.7 GB spike bypassed the hold":
+        val cap_kib = shard_pool_estimate_budget_cap_kib_v1(16 * GIB - 1500000, BUDGET_11GB_KIB)
+        val inflated_est = shard_pool_live_estimate_kib_v1(STATIC_EST_KIB, 0, SPIKE_13_7GB_KIB, SPIKE_13_7GB_KIB, 0, cap_kib)
+        val blocked = build_11gb_admission(inflated_est, [3200000], [0], false)
+        val held = shard_pool_held_by_v1(blocked)
+        expect(held).to_be_greater_than(0)
+        val note = shard_pool_admission_note_v1(blocked, held)
+        expect(note).to_contain("memory budget for workers 11038668 kB")
+
+    it "clamps a sustained two-sample COW overcount to cgroup usage and still admits worker 2":
+        # Even if two consecutive /proc walks overcount 13.7 GB while cgroup non-reclaimable is 4.2 GB:
+        val observed_peak = simulate_held_peak([SPIKE_13_7GB_KIB, SPIKE_13_7GB_KIB], 300000, 4200000)
+        expect(observed_peak).to_equal(4200000)
+
+        val completed_peak = shard_pool_round_measured_peak_kib_v1(0, observed_peak, true)
+        val cap_kib = shard_pool_estimate_budget_cap_kib_v1(16 * GIB - 1500000, BUDGET_11GB_KIB)
+        val est_kib = shard_pool_live_estimate_kib_v1(STATIC_EST_KIB, 0, completed_peak, observed_peak, 0, cap_kib)
+        # 4200000 + 25% = 5250000 kB; 2 * 5250000 = 10500000 <= 11038668 kB.
+        expect(est_kib).to_be_less_than(BUDGET_11GB_KIB / 2)
+
+        val admission = build_11gb_admission(est_kib, [4200000], [0], false)
+        expect(shard_pool_held_by_v1(admission)).to_equal(0)
+
+    it "opens the fresh-cache default 6 GiB pool to 2 workers once round 1 measures a realistic peak":
+        val default_worker_budget: i64 = 5795816
+        val static_2g: i64 = 2097152
+
+        # Before round 1 finishes on a fresh cache, default budget holds at 1 worker.
+        val pre_window = shard_pool_unmeasured_window_v1(2, 0, 0, 0, true)
+        expect(pre_window).to_equal(1)
+
+        # Round 1 completes with a realistic held peak (~888 MB); price drops to the 1 GiB floor.
+        val held_peak = simulate_held_peak([495640, SPIKE_13_7GB_KIB, 888276], 495640, 1534012)
+        expect(held_peak).to_equal(888276)
+        val round1_peak = shard_pool_round_measured_peak_kib_v1(0, held_peak, true)
+        val post_window = shard_pool_unmeasured_window_v1(2, 0, round1_peak, 0, true)
+        expect(post_window).to_equal(2)
+
+        val cap_kib = shard_pool_estimate_budget_cap_kib_v1(16 * GIB - 1500000, default_worker_budget)
+        val est_kib = shard_pool_live_estimate_kib_v1(static_2g, 0, round1_peak, held_peak, 0, cap_kib)
+        expect(est_kib).to_be_less_than(default_worker_budget / 2)
+
+        val admission = ShardPoolAdmissionV1(
+            asked: 2,
+            live: 1,
+            host_max: 0,
+            cpus: 4,
+            idle_cpu: 2,
+            avail_kib: 16 * GIB,
+            cgroup_spare_kib: -1,
+            headroom_kib: 16 * GIB,
+            reserve_kib: 1500000,
+            tree_budget_kib: default_worker_budget,
+            price_kib: est_kib,
+            no_peak: false,
+            live_private_kib: [888276],
+            live_grants_kib: [4194304])
+        expect(shard_pool_held_by_v1(admission)).to_equal(0)
+
+describe "slot compaction and PID dedup prevention":
+    it "prevents a reaped worker's high sample from leaking into a respawned worker":
+        var slots: [i64] = [4200000, 1200000]
+        slots = shard_worker_slots_compact_kib_v1(slots, [true, false])
+        expect(slots).to_equal([1200000])
+        slots = slots.push(0)
+        # Respawned slot 1 starts at 0 so a sample-1 COW spike cannot latch.
+        expect(shard_worker_held_subtree_kib_v1(slots[1], SPIKE_13_7GB_KIB, 5200000)).to_equal(0)
+        # Surviving slot 0 keeps its prior history.
+        expect(shard_worker_held_subtree_kib_v1(slots[0], 1300000, 5200000)).to_equal(1200000)
+
+    it "deduplicates repeated child PIDs and prevents cyclic BFS double counting":
+        val parsed = shard_proc_children_from_text_v1("500 501 500 502 1 0 -9 501")
+        expect(parsed).to_equal([500, 501, 502])
+        var queue: [i64] = [499]
+        queue = shard_proc_work_append_unique_v1(queue, parsed)
+        queue = shard_proc_work_append_unique_v1(queue, [499, 500, 503, 502, 503])
+        expect(queue).to_equal([499, 500, 501, 502, 503])

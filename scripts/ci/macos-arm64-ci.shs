@@ -1,0 +1,1672 @@
+#!/bin/sh
+# macos-arm64-ci.shs — Shared Apple Silicon (aarch64-apple-darwin) CI entry point.
+#
+# Both GitHub-hosted `macos-15` runners and qualified local Apple Silicon Macs
+# (Mac Studio / protected-ref workers) execute this exact SHS entry point and
+# emit identical SDN receipts and evidence.
+#
+# Protected policy: config/ci/macos_arm64_ci.sdn
+# Plan & cutover:   doc/03_plan/infra/macos_arm64_ci_plan_2027-01-01.md
+#
+# Subcommands:
+#   policy-deployment-target               Print protected macOS deployment target (15.0)
+#   policy-digest                          Print SHA-256 of protected policy config
+#   slot-timeout <slot>                    Print configured timeout_seconds for <slot>
+#   select-pr --base SHA --head SHA [--pr-trust public|fork|protected] [--capabilities CSV] [--out FILE]
+#   inventory [--worker-id ID] [--out FILE]
+#   toolchain-receipt [--out FILE]
+#   check-binary <path> [--deployment-target VER] [--profile debug|release] [--out FILE]
+#   run-checks --checks CSV [--variant debug|release] [--out DIR]
+#   capacity-guard [--profile hosted_macos_15|local_mac_protected] [--temp-dir DIR] [--out FILE]
+#   cache-key --set SET --member NAME --target TRIPLE --profile PROF --toolchain-digest D --deployment-min V --deps-digest D --source-digest D
+#   cache-restore --store DIR --set SET --dest DIR
+#   cache-commit --store DIR --set SET --gen GEN --src DIR [--fail-partial]
+#   sign-check [--signer-cmd CMD] [--required 1|0] [--tag TAG] [--latest-tag TAG] [--out FILE]
+#   simply-receipt --tag TAG --sha SHA --artifact-digest D --version VER --test-count N --smoke-count N --duration-s S --variant V --signature-status ST [--target TRIPLE] [--latest-tag TAG] [--outbox DIR] [--out FILE]
+#   run-job --job-file FILE --out DIR [--worker-class hosted_macos_15|local_mac_protected] [--deadline-seconds N] [--queue-delay-seconds N] [--cancel-flag FILE] [--latest-tag-file FILE]
+#   compare-receipts <hosted_receipt.sdn> <local_receipt.sdn> [--out FILE]
+#   launchd-plist --user USER --worker-id ID --repo DIR --state-dir DIR [--out FILE]
+#   worker-loop --worker-id ID --repo DIR --state-dir DIR [--once]
+#   --selftest
+#
+# Exit codes: 0 pass/ok, 1 verification/job fail, 2 usage/config error,
+#             3 waiting_signer/incomplete, 124 timed_out.
+set -u
+
+MACCI_SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+MACCI_ROOT=$(CDPATH= cd -- "$MACCI_SCRIPT_DIR/../.." && pwd -P)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$MACCI_SCRIPT_DIR/../lib/host.shs"
+
+MACCI_CONFIG=${SIMPLE_MACOS_CI_CONFIG:-$MACCI_ROOT/config/ci/macos_arm64_ci.sdn}
+case "$MACCI_CONFIG" in /*) ;; *) MACCI_CONFIG="$PWD/$MACCI_CONFIG" ;; esac
+
+macci_die() { printf 'macos-arm64-ci: %s\n' "$*" >&2; exit 2; }
+macci_now() { date -u +%s; }
+
+macci_sha256_str() {
+    _ms_tmp=$(mktemp "${TMPDIR:-/tmp}/macci-sha.XXXXXX") || return 1
+    printf '%s' "$1" > "$_ms_tmp"
+    host_sha256_file "$_ms_tmp"
+    _ms_rc=$?
+    rm -f "$_ms_tmp"
+    return $_ms_rc
+}
+
+# Read key from section (section, name or "-", key, default).
+macci_cfg() {
+    awk -v s="$1" -v n="$2" -v k="$3" -v d="${4-}" '
+        /^[ \t]*#/ || /^[ \t]*$/ { next }
+        /^[^ \t]/ {
+            line = $0; sub(/:[ \t]*$/, "", line)
+            cnt = split(line, a, /[ \t]+/)
+            cur_s = a[1]; cur_n = (cnt > 1) ? a[2] : "-"
+            next
+        }
+        cur_s == s && cur_n == n {
+            line = $0; sub(/^[ \t]+/, "", line)
+            key = line; sub(/:.*/, "", key)
+            if (key == k) {
+                sub(/^[^:]*:[ \t]*/, "", line)
+                print line; found = 1; exit
+            }
+        }
+        END { if (!found && d != "") print d }
+    ' "$MACCI_CONFIG"
+}
+
+macci_policy_deployment_target() {
+    [ -f "$MACCI_CONFIG" ] || macci_die "policy config missing: $MACCI_CONFIG"
+    _dt=$(macci_cfg policy - macos_deployment_target "")
+    printf '%s' "$_dt" | grep -Eqx '[0-9]+\.[0-9]+(\.[0-9]+)?' || macci_die "invalid macos_deployment_target '$_dt' in $MACCI_CONFIG"
+    printf '%s\n' "$_dt"
+}
+
+macci_policy_digest() {
+    [ -f "$MACCI_CONFIG" ] || macci_die "policy config missing: $MACCI_CONFIG"
+    host_sha256_file "$MACCI_CONFIG"
+}
+
+macci_slot_timeout() {
+    _st_slot=${1:-}
+    [ -n "$_st_slot" ] || macci_die "slot-timeout requires <slot>"
+    [ -f "$MACCI_CONFIG" ] || macci_die "policy config missing: $MACCI_CONFIG"
+    _st_t=$(macci_cfg slot "$_st_slot" timeout_seconds "")
+    [ -n "$_st_t" ] || macci_die "slot-timeout: unknown slot or missing timeout_seconds for '$_st_slot'"
+    printf '%s\n' "$_st_t"
+}
+
+# Compare dotted numeric versions: return 0 if $1 <= $2.
+macci_ver_le() {
+    awk -v a="$1" -v b="$2" 'BEGIN {
+        na = split(a, A, "."); nb = split(b, B, "."); m = (na > nb) ? na : nb
+        for (i = 1; i <= m; i++) {
+            va = (i <= na) ? A[i] + 0 : 0
+            vb = (i <= nb) ? B[i] + 0 : 0
+            if (va < vb) exit 0
+            if (va > vb) exit 1
+        }
+        exit 0
+    }'
+}
+
+# Semantic tag ordering: returns 0 if candidate tag $1 is strictly older than latest tag $2.
+# Handles forms like v1.0.2, v1.0.2-rc.1, rc-1.0.2-rc.1, sdk-1.0.2-rc.2.1.
+macci_tag_is_older() {
+    awk -v a="$1" -v b="$2" '
+        function parse(t, out,   v, parts, base, nums, rcs) {
+            v = t
+            sub(/^(rc-|sdk-|tools-|v)/, "", v)
+            sub(/^v/, "", v)
+            out["stable"] = 1; out["rc1"] = 0; out["rc2"] = 0
+            if (v ~ /-rc\./) {
+                out["stable"] = 0
+                split(v, parts, "-rc\\.")
+                base = parts[1]
+                split(parts[2], rcs, "\\.")
+                out["rc1"] = rcs[1] + 0
+                out["rc2"] = (rcs[2] != "") ? (rcs[2] + 0) : 0
+            } else {
+                base = v
+            }
+            split(base, nums, "\\.")
+            out["maj"] = nums[1] + 0; out["min"] = nums[2] + 0; out["pat"] = nums[3] + 0
+        }
+        BEGIN {
+            if (a == "" || b == "" || a == b) exit 1
+            parse(a, A); parse(b, B)
+            keys[1]="maj"; keys[2]="min"; keys[3]="pat"; keys[4]="stable"; keys[5]="rc1"; keys[6]="rc2"
+            for (i = 1; i <= 6; i++) {
+                k = keys[i]
+                if (A[k] < B[k]) exit 0
+                if (A[k] > B[k]) exit 1
+            }
+            exit 1
+        }
+    '
+}
+
+macci_safe_relpath() {
+    case "$1" in
+        ""|/*|*..*|*"	"*|*"
+"*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+# ------------------------------------------------------ select-pr ----------
+macci_select_pr() {
+    _sp_base="" _sp_head="" _sp_trust="public" _sp_caps="darwin_sdk_loader" _sp_out="" _sp_changed_file=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --base) _sp_base=$2; shift ;;
+            --head) _sp_head=$2; shift ;;
+            --pr-trust) _sp_trust=$2; shift ;;
+            --capabilities) _sp_caps=$2; shift ;;
+            --changed-files) _sp_changed_file=$2; shift ;;
+            --out) _sp_out=$2; shift ;;
+            *) macci_die "select-pr: unknown option $1" ;;
+        esac
+        shift
+    done
+    [ -f "$MACCI_CONFIG" ] || macci_die "policy config missing: $MACCI_CONFIG"
+    _sp_tmp=$(mktemp -d "${TMPDIR:-/tmp}/macci-select.XXXXXX") || macci_die "mktemp failed"
+    if [ -n "$_sp_changed_file" ]; then
+        [ -f "$_sp_changed_file" ] || { rm -rf "$_sp_tmp"; macci_die "changed-files missing: $_sp_changed_file"; }
+        cp "$_sp_changed_file" "$_sp_tmp/changed.txt"
+    else
+        [ -n "$_sp_base" ] && [ -n "$_sp_head" ] || { rm -rf "$_sp_tmp"; macci_die "select-pr requires --base and --head (or --changed-files)"; }
+        # Prefer three-dot merge-base diff so unrelated base-branch Darwin commits do not
+        # falsely trigger Mac jobs on portable PRs; fall back to two-dot only if no merge-base exists.
+        if git -C "$MACCI_ROOT" merge-base "$_sp_base" "$_sp_head" >/dev/null 2>&1; then
+            git -C "$MACCI_ROOT" diff --name-only "$_sp_base...$_sp_head" > "$_sp_tmp/changed.txt" 2>/dev/null || {
+                rm -rf "$_sp_tmp"; macci_die "select-pr: git diff failed for $_sp_base...$_sp_head"
+            }
+        else
+            git -C "$MACCI_ROOT" diff --name-only "$_sp_base" "$_sp_head" > "$_sp_tmp/changed.txt" 2>/dev/null || {
+                rm -rf "$_sp_tmp"; macci_die "select-pr: git diff failed for $_sp_base..$_sp_head"
+            }
+        fi
+    fi
+
+    # Extract ownership rules: name|paths|check|required_capability|worker_scope
+    awk '
+        function flush() {
+            if (name != "") print name "|" v["paths"] "|" v["check"] "|" v["required_capability"] "|" v["worker_scope"]
+        }
+        /^[ \t]*#/ || /^[ \t]*$/ { next }
+        /^ownership [^:]+:[ \t]*$/ { flush(); name=$2; sub(/:$/, "", name); delete v; next }
+        /^[^ \t]/ { flush(); name=""; next }
+        name != "" {
+            line=$0; sub(/^[ \t]+/, "", line)
+            k=line; sub(/:.*/, "", k); sub(/^[^:]*:[ \t]*/, "", line)
+            v[k]=line
+        }
+        END { flush() }
+    ' "$MACCI_CONFIG" > "$_sp_tmp/rules.tsv"
+
+    _sp_selected=0
+    _sp_deferred=0
+    : > "$_sp_tmp/selected.tsv"
+    : > "$_sp_tmp/deferred.tsv"
+    : > "$_sp_tmp/seen_checks.txt"
+    while IFS='|' read -r r_name r_paths r_check r_cap r_scope; do
+        [ -n "$r_name" ] || continue
+        _hit=0
+        for _p in $r_paths; do
+            _esc=$(printf '%s' "$_p" | sed 's/[.[*^$()+?{|\\]/\\&/g')
+            case "$_p" in
+                */) _re="^${_esc}" ;;
+                *)  _re="^${_esc}(/|\$)" ;;
+            esac
+            if grep -Eq "$_re" "$_sp_tmp/changed.txt"; then
+                _hit=1; break
+            fi
+        done
+        [ "$_hit" -eq 1 ] || continue
+        if grep -qx "$r_check" "$_sp_tmp/seen_checks.txt" 2>/dev/null; then
+            continue
+        fi
+        printf '%s\n' "$r_check" >> "$_sp_tmp/seen_checks.txt"
+
+        # Public and fork PRs MUST NEVER route to local_mac_protected.
+        if [ "$r_scope" = "local_mac_protected" ] && [ "$_sp_trust" != "protected" ]; then
+            printf '%s\t%s\t%s\t%s\n' "$r_name" "$r_check" "$r_cap" "blocked_untrusted_pr_for_local_mac" >> "$_sp_tmp/deferred.tsv"
+            _sp_deferred=$((_sp_deferred + 1))
+            continue
+        fi
+        case ",$_sp_caps," in
+            *",$r_cap,"*)
+                printf '%s\t%s\t%s\t%s\n' "$r_name" "$r_check" "$r_cap" "$r_scope" >> "$_sp_tmp/selected.tsv"
+                _sp_selected=$((_sp_selected + 1))
+                ;;
+            *)
+                printf '%s\t%s\t%s\t%s\n' "$r_name" "$r_check" "$r_cap" "missing_capability:$r_cap" >> "$_sp_tmp/deferred.tsv"
+                _sp_deferred=$((_sp_deferred + 1))
+                ;;
+        esac
+    done < "$_sp_tmp/rules.tsv"
+
+    _sp_pdig=$(macci_policy_digest)
+    _sp_checks_csv=$(cut -f2 "$_sp_tmp/selected.tsv" | paste -sd, - 2>/dev/null || true)
+    _sp_policy_touched=0
+    grep -Eq '^config/ci/macos_arm64_ci\.sdn$' "$_sp_tmp/changed.txt" && _sp_policy_touched=1
+    _sp_render() {
+        printf 'schema: simple.ci.macos_arm64_selection.v1\n'
+        printf 'platform: darwin-arm64\n'
+        printf 'triple: aarch64-apple-darwin\n'
+        printf 'policy_digest: %s\n' "$_sp_pdig"
+        printf 'policy_file_touched: %s\n' "$_sp_policy_touched"
+        printf 'pr_trust: %s\n' "$_sp_trust"
+        printf 'linux_lint_authority: common_linux_receipt\n'
+        printf 'selected_count: %s\n' "$_sp_selected"
+        printf 'deferred_count: %s\n' "$_sp_deferred"
+        printf 'selected_checks: "%s"\n' "$_sp_checks_csv"
+        printf 'selected |rule, check, required_capability, worker_scope|\n'
+        while IFS='	' read -r a b c d; do
+            [ -n "$a" ] && printf '    %s, %s, %s, %s\n' "$a" "$b" "$c" "$d"
+        done < "$_sp_tmp/selected.tsv"
+        printf 'deferred |rule, check, required_capability, reason|\n'
+        while IFS='	' read -r a b c d; do
+            [ -n "$a" ] && printf '    %s, %s, %s, %s\n' "$a" "$b" "$c" "$d"
+        done < "$_sp_tmp/deferred.tsv"
+    }
+    if [ -n "$_sp_out" ]; then
+        mkdir -p "$(dirname "$_sp_out")"
+        _sp_render > "$_sp_out"
+    else
+        _sp_render
+    fi
+    if [ -n "${GITHUB_OUTPUT:-}" ]; then
+        {
+            printf 'selected_count=%s\n' "$_sp_selected"
+            printf 'deferred_count=%s\n' "$_sp_deferred"
+            printf 'selected_checks=%s\n' "$_sp_checks_csv"
+            printf 'policy_digest=%s\n' "$_sp_pdig"
+            printf 'policy_file_touched=%s\n' "$_sp_policy_touched"
+        } >> "$GITHUB_OUTPUT"
+    fi
+    rm -rf "$_sp_tmp"
+    return 0
+}
+
+# ------------------------------------------------------- inventory ---------
+macci_detect_llvm_bin() {
+    for _cand in "${LLVM_BIN:-}" "${LLVM_PREFIX:+$LLVM_PREFIX/bin}" "$HOME/h/opt/llvm/bin" "/opt/homebrew/opt/llvm/bin" "/usr/local/opt/llvm/bin"; do
+        [ -n "$_cand" ] && [ -x "$_cand/clang" ] && { printf '%s\n' "$_cand"; return 0; }
+    done
+    if command -v clang >/dev/null 2>&1; then
+        dirname "$(command -v clang)"
+        return 0
+    fi
+    printf ''
+}
+
+macci_inventory() {
+    _inv_wid="" _inv_out=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --worker-id) _inv_wid=$2; shift ;;
+            --out) _inv_out=$2; shift ;;
+            *) macci_die "inventory: unknown option $1" ;;
+        esac
+        shift
+    done
+    _os=$(host_os 2>/dev/null || echo unknown)
+    [ "$_os" = macos ] || macci_die "inventory requires macOS Darwin (found $_os)"
+    _arch=$(host_arch 2>/dev/null || echo unknown)
+    _rosetta=$(host_rosetta_translated 2>/dev/null || echo 0)
+    [ "$_arch" = aarch64 ] || macci_die "Apple Silicon arm64 required (found $_arch)"
+    [ "$_rosetta" = 0 ] || macci_die "native arm64 process required (Rosetta translation detected)"
+
+    _os_ver=$(sw_vers -productVersion 2>/dev/null || echo unknown)
+    _os_build=$(sw_vers -buildVersion 2>/dev/null || echo unknown)
+    _cpu_brand=$(host_cpu_brand 2>/dev/null || echo unknown)
+    _ncpu=$(host_ncpu 2>/dev/null) || _ncpu=0
+    _mem_mib=$(host_mem_total 2>/dev/null) || _mem_mib=0
+    _mem_gib=$(awk -v m="$_mem_mib" 'BEGIN { printf "%.1f", m / 1024 }')
+    _free_mib=$(df -Pm "${TMPDIR:-/tmp}" 2>/dev/null | awk 'END { print $4 + 0 }')
+    _xcode_dir=$(xcode-select -p 2>/dev/null || echo unavailable)
+    _sdk_path=$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || echo unavailable)
+    _sdk_ver=$(xcrun --sdk macosx --show-sdk-version 2>/dev/null || echo unavailable)
+    _dep_target=$(macci_policy_deployment_target)
+    _llvm_bin=$(macci_detect_llvm_bin)
+    _clang_path="" _clang_ver="unavailable" _clang_sha="unavailable"
+    _lld_path="" _lld_ver="unavailable" _lld_sha="unavailable"
+    if [ -n "$_llvm_bin" ] && [ -x "$_llvm_bin/clang" ]; then
+        _clang_path="$_llvm_bin/clang"
+        _clang_ver=$("$_clang_path" --version 2>/dev/null | head -n 1 | tr '"' "'")
+        _clang_sha=$(host_sha256_file "$_clang_path" 2>/dev/null || echo unavailable)
+    fi
+    for _lc in "$_llvm_bin/ld64.lld" "$HOME/h/opt/lld/bin/ld64.lld" "/opt/homebrew/opt/lld/bin/ld64.lld" "$(command -v ld64.lld 2>/dev/null || true)"; do
+        if [ -n "$_lc" ] && [ -x "$_lc" ]; then
+            _lld_path="$_lc"
+            _lld_ver=$("$_lld_path" --version 2>/dev/null | head -n 1 | tr '"' "'")
+            _lld_sha=$(host_sha256_file "$_lld_path" 2>/dev/null || echo unavailable)
+            break
+        fi
+    done
+
+    _caps="darwin_sdk_loader"
+    if system_profiler SPDisplaysDataType 2>/dev/null | grep -qi "Metal"; then
+        _caps="$_caps,metal_hardware"
+    fi
+    if [ -n "${TERM_SESSION_ID:-}${TMUX:-}" ] || [ "$(id -u)" -ne 0 ]; then
+        if system_profiler SPDisplaysDataType 2>/dev/null | grep -qiE "Resolution|Display"; then
+            _caps="$_caps,physical_display"
+        fi
+    fi
+    if command -v codesign >/dev/null 2>&1 && security find-identity -v -p codesigning 2>/dev/null | grep -q "Developer ID"; then
+        _caps="$_caps,apple_codesign"
+    fi
+    _uid=$(id -u)
+    _user=$(id -un)
+    _unpriv=1; [ "$_uid" -eq 0 ] && _unpriv=0
+    _wid=${_inv_wid:-"$(hostname -s 2>/dev/null || echo mac)-arm64"}
+
+    _inv_render() {
+        printf 'schema: simple.ci.macos_arm64_inventory.v1\n'
+        printf 'worker_id: %s\n' "$_wid"
+        printf 'triple: aarch64-apple-darwin\n'
+        printf 'arch: %s\n' "$_arch"
+        printf 'rosetta_translated: %s\n' "$_rosetta"
+        printf 'macos_version: %s\n' "$_os_ver"
+        printf 'macos_build: %s\n' "$_os_build"
+        printf 'cpu_brand: "%s"\n' "$_cpu_brand"
+        printf 'cpu_cores: %s\n' "$_ncpu"
+        printf 'ram_gib: %s\n' "$_mem_gib"
+        printf 'temp_free_mib: %s\n' "$_free_mib"
+        printf 'user: %s\n' "$_user"
+        printf 'unprivileged_account: %s\n' "$_unpriv"
+        printf 'xcode_select_path: "%s"\n' "$_xcode_dir"
+        printf 'sdk_path: "%s"\n' "$_sdk_path"
+        printf 'sdk_version: %s\n' "$_sdk_ver"
+        printf 'policy_deployment_target: %s\n' "$_dep_target"
+        printf 'clang_version: "%s"\n' "$_clang_ver"
+        printf 'clang_sha256: %s\n' "$_clang_sha"
+        printf 'lld_version: "%s"\n' "$_lld_ver"
+        printf 'lld_sha256: %s\n' "$_lld_sha"
+        printf 'capabilities: "%s"\n' "$_caps"
+        printf 'recorded_utc: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    }
+    if [ -n "$_inv_out" ]; then
+        mkdir -p "$(dirname "$_inv_out")"
+        _inv_render > "$_inv_out"
+    else
+        _inv_render
+    fi
+}
+
+# ---------------------------------------------------- toolchain-receipt ----
+macci_toolchain_receipt() {
+    _tr_out=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --out) _tr_out=$2; shift ;;
+            *) macci_die "toolchain-receipt: unknown option $1" ;;
+        esac
+        shift
+    done
+    _os=$(host_os 2>/dev/null || echo unknown)
+    [ "$_os" = macos ] || macci_die "toolchain-receipt requires macOS Darwin (found $_os)"
+    _arch=$(host_arch 2>/dev/null || echo unknown)
+    _rosetta=$(host_rosetta_translated 2>/dev/null || echo 0)
+    [ "$_arch" = aarch64 ] && [ "$_rosetta" = 0 ] || macci_die "native arm64 required (arch=$_arch rosetta=$_rosetta)"
+
+    _xcode_dir=$(xcode-select -p 2>/dev/null || echo unavailable)
+    _sdk_path=$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || echo unavailable)
+    _sdk_ver=$(xcrun --sdk macosx --show-sdk-version 2>/dev/null || echo unavailable)
+    [ -d "$_sdk_path" ] || macci_die "xcrun returned missing macOS SDK path: $_sdk_path"
+    _dep_target=$(macci_policy_deployment_target)
+    _llvm_bin=$(macci_detect_llvm_bin)
+    _clang_ver="unavailable" _clang_sha="unavailable"
+    if [ -n "$_llvm_bin" ] && [ -x "$_llvm_bin/clang" ]; then
+        _clang_ver=$("$_llvm_bin/clang" --version 2>/dev/null | head -n 1 | tr '"' "'")
+        _clang_sha=$(host_sha256_file "$_llvm_bin/clang" 2>/dev/null || echo unavailable)
+    fi
+    _llvm_cfg_ver="unavailable"
+    if [ -n "$_llvm_bin" ] && [ -x "$_llvm_bin/llvm-config" ]; then
+        _llvm_cfg_ver=$("$_llvm_bin/llvm-config" --version 2>/dev/null | head -n 1)
+    fi
+    _lld_ver="unavailable" _lld_sha="unavailable"
+    for _lc in "$_llvm_bin/ld64.lld" "$HOME/h/opt/lld/bin/ld64.lld" "/opt/homebrew/opt/lld/bin/ld64.lld" "$(command -v ld64.lld 2>/dev/null || true)"; do
+        if [ -n "$_lc" ] && [ -x "$_lc" ]; then
+            _lld_ver=$("$_lc" --version 2>/dev/null | head -n 1 | tr '"' "'")
+            _lld_sha=$(host_sha256_file "$_lc" 2>/dev/null || echo unavailable)
+            break
+        fi
+    done
+
+    _eff_payload="aarch64-apple-darwin|sdk=${_sdk_ver}|dep=${_dep_target}|llvm=${_llvm_cfg_ver}|clang=${_clang_ver}|lld=${_lld_ver}"
+    _eff_digest=$(macci_sha256_str "$_eff_payload")
+
+    _tr_render() {
+        printf 'schema: simple.ci.macos_arm64_toolchain_receipt.v1\n'
+        printf 'triple: aarch64-apple-darwin\n'
+        printf 'host_arch: %s\n' "$_arch"
+        printf 'rosetta_translated: %s\n' "$_rosetta"
+        printf 'policy_deployment_target: %s\n' "$_dep_target"
+        printf 'policy_digest: %s\n' "$(macci_policy_digest)"
+        printf 'sdk_version: %s\n' "$_sdk_ver"
+        printf 'llvm_version: %s\n' "$_llvm_cfg_ver"
+        printf 'clang_version: "%s"\n' "$_clang_ver"
+        printf 'clang_sha256: %s\n' "$_clang_sha"
+        printf 'lld_version: "%s"\n' "$_lld_ver"
+        printf 'lld_sha256: %s\n' "$_lld_sha"
+        printf 'effective_toolchain_digest: %s\n' "$_eff_digest"
+        printf 'host_local_xcode_select: "%s"\n' "$_xcode_dir"
+        printf 'host_local_sdk_path: "%s"\n' "$_sdk_path"
+    }
+    if [ -n "$_tr_out" ]; then
+        mkdir -p "$(dirname "$_tr_out")"
+        _tr_render > "$_tr_out"
+    else
+        _tr_render
+    fi
+}
+
+# ------------------------------------------------------- check-binary ------
+macci_check_binary() {
+    _cb_bin=${1:-}
+    [ -n "$_cb_bin" ] || macci_die "check-binary requires <path>"
+    shift
+    _cb_dep=$(macci_policy_deployment_target)
+    _cb_prof="" _cb_out=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --deployment-target) _cb_dep=$2; shift ;;
+            --profile) _cb_prof=$2; shift ;;
+            --out) _cb_out=$2; shift ;;
+            *) macci_die "check-binary: unknown option $1" ;;
+        esac
+        shift
+    done
+    [ -f "$_cb_bin" ] || { printf 'FAIL check-binary: missing file %s\n' "$_cb_bin" >&2; return 1; }
+
+    _cb_fail=0
+    _cb_sha=$(host_sha256_file "$_cb_bin")
+    _cb_file=$(file -b "$_cb_bin" 2>/dev/null || echo unknown)
+    _cb_lipo=$(lipo -archs "$_cb_bin" 2>/dev/null || echo unknown)
+    case "$_cb_lipo" in
+        arm64) ;;
+        *) printf 'FAIL check-binary: expected arm64 Mach-O, got lipo="%s" (%s)\n' "$_cb_lipo" "$_cb_bin" >&2; _cb_fail=1 ;;
+    esac
+
+    _cb_minos=$(otool -l "$_cb_bin" 2>/dev/null | awk '
+        $1 == "cmd" && $2 == "LC_BUILD_VERSION" { in_bv = 1; next }
+        $1 == "cmd" && $2 == "LC_VERSION_MIN_MACOSX" { in_vm = 1; next }
+        $1 == "cmd" { in_bv = 0; in_vm = 0 }
+        (in_bv && $1 == "minos") || (in_vm && $1 == "version") { print $2; exit }
+    ')
+    if [ -z "$_cb_minos" ]; then
+        printf 'FAIL check-binary: missing LC_BUILD_VERSION minos in %s\n' "$_cb_bin" >&2
+        _cb_fail=1
+        _cb_minos="missing"
+    elif ! macci_ver_le "$_cb_minos" "$_cb_dep"; then
+        printf 'FAIL check-binary: minos=%s exceeds policy deployment target %s (%s)\n' "$_cb_minos" "$_cb_dep" "$_cb_bin" >&2
+        _cb_fail=1
+    fi
+
+    _cb_deps=$(otool -L "$_cb_bin" 2>/dev/null | awk 'NR > 1 { print $1 }' | paste -sd, - 2>/dev/null || true)
+    _cb_status="pass"; [ "$_cb_fail" -ne 0 ] && _cb_status="fail"
+
+    _cb_render() {
+        printf 'schema: simple.ci.macos_arm64_binary_check.v1\n'
+        printf 'status: %s\n' "$_cb_status"
+        printf 'artifact_path: "%s"\n' "$_cb_bin"
+        printf 'artifact_sha256: %s\n' "$_cb_sha"
+        printf 'triple: aarch64-apple-darwin\n'
+        printf 'lipo_archs: %s\n' "$_cb_lipo"
+        printf 'file_desc: "%s"\n' "$(printf '%s' "$_cb_file" | tr '"' "'")"
+        printf 'minos: %s\n' "$_cb_minos"
+        printf 'policy_deployment_target: %s\n' "$_cb_dep"
+        printf 'profile: %s\n' "${_cb_prof:-unspecified}"
+        printf 'otool_deps: "%s"\n' "$_cb_deps"
+    }
+    if [ -n "$_cb_out" ]; then
+        mkdir -p "$(dirname "$_cb_out")"
+        _cb_render > "$_cb_out"
+    else
+        _cb_render
+    fi
+    return $_cb_fail
+}
+
+# ------------------------------------------------------- run-checks --------
+# Executes all declared Apple Silicon ownership checks selected by select-pr.
+macci_run_checks() {
+    _rc_checks="" _rc_var="release" _rc_out=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --checks) _rc_checks=$2; shift ;;
+            --variant) _rc_var=$2; shift ;;
+            --out) _rc_out=$2; shift ;;
+            *) macci_die "run-checks: unknown option $1" ;;
+        esac
+        shift
+    done
+    [ -n "$_rc_checks" ] || macci_die "run-checks requires --checks CSV"
+    _rc_dir=${_rc_out:-$(mktemp -d "${TMPDIR:-/tmp}/macci-checks.XXXXXX")}
+    mkdir -p "$_rc_dir"
+    _rc_dep=$(macci_policy_deployment_target)
+    _rc_fail=0 _rc_ran=0
+    _rc_opt="-O2"; [ "$_rc_var" = "debug" ] && _rc_opt="-O0 -g"
+
+    for _chk_name in $(printf '%s' "$_rc_checks" | tr ',' ' '); do
+        [ -n "$_chk_name" ] || continue
+        _rc_ran=$((_rc_ran + 1))
+        case "$_chk_name" in
+            darwin_ci_selftest)
+                echo "== check: darwin_ci_selftest =="
+                sh "$MACCI_SCRIPT_DIR/macos-arm64-ci.shs" --selftest || _rc_fail=1
+                ;;
+            darwin_sdk_loader_smoke)
+                echo "== check: darwin_sdk_loader_smoke (variant=$_rc_var minos=$_rc_dep) =="
+                _llbin=$(macci_detect_llvm_bin)
+                [ -n "$_llbin" ] && [ -x "$_llbin/clang" ] || { echo "FAIL: clang unavailable" >&2; _rc_fail=1; continue; }
+                _sdk=$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)
+                [ -d "$_sdk" ] || { echo "FAIL: macOS SDK unavailable" >&2; _rc_fail=1; continue; }
+                _sdir="$_rc_dir/sdk_loader_smoke_${_rc_var}"
+                mkdir -p "$_sdir"
+                cat > "$_sdir/smoke.c" <<'EOF'
+#include <stdio.h>
+#include <string.h>
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "--version") == 0) { puts("simple-darwin-smoke 1.0.2"); return 0; }
+    puts("DARWIN_SDK_LOADER_OK");
+    return 0;
+}
+EOF
+                # shellcheck disable=SC2086
+                if "$_llbin/clang" $_rc_opt -arch arm64 -isysroot "$_sdk" -mmacosx-version-min="$_rc_dep" -o "$_sdir/darwin_smoke" "$_sdir/smoke.c"; then
+                    sh "$MACCI_SCRIPT_DIR/rr/common-tests.shs" "$_sdir" aarch64-apple-darwin --run "" --smoke darwin_smoke --darwin-minos "$_rc_dep" --darwin-link-smoke "$_llbin/clang" || _rc_fail=1
+                    macci_check_binary "$_sdir/darwin_smoke" --deployment-target "$_rc_dep" --profile "$_rc_var" --out "$_rc_dir/darwin_smoke_check.sdn" || _rc_fail=1
+                else
+                    echo "FAIL: clang link failed for darwin_sdk_loader_smoke" >&2
+                    _rc_fail=1
+                fi
+                ;;
+            darwin_codesign_policy_check)
+                echo "== check: darwin_codesign_policy_check =="
+                command -v codesign >/dev/null 2>&1 || { echo "FAIL: codesign missing" >&2; _rc_fail=1; continue; }
+                [ -f "$MACCI_ROOT/config/security/macos_gui_es_collector_policy.env" ] || { echo "FAIL: ES collector policy missing" >&2; _rc_fail=1; continue; }
+                [ -f "$MACCI_ROOT/config/security/macos_gui_es_collector.entitlements.xml" ] || { echo "FAIL: ES entitlements missing" >&2; _rc_fail=1; continue; }
+                sh -n "$MACCI_ROOT/scripts/check/build-macos-es-history-collector.shs" || _rc_fail=1
+                echo "ok   darwin_codesign_policy_check"
+                ;;
+            darwin_metal_display_diag)
+                echo "== check: darwin_metal_display_diag =="
+                macci_inventory --out "$_rc_dir/metal_inventory.sdn" || { _rc_fail=1; continue; }
+                grep -q 'metal_hardware' "$_rc_dir/metal_inventory.sdn" || { echo "FAIL: metal_hardware capability absent on worker" >&2; _rc_fail=1; continue; }
+                sh -n "$MACCI_ROOT/scripts/check/check-macos-gui-live-window-evidence.shs" || _rc_fail=1
+                sh -n "$MACCI_ROOT/scripts/check/check-wm-retained-web2d-perf-evidence.shs" || _rc_fail=1
+                echo "ok   darwin_metal_display_diag"
+                ;;
+            *)
+                echo "FAIL run-checks: unknown check '$_chk_name'" >&2
+                _rc_fail=1
+                ;;
+        esac
+    done
+    [ "$_rc_ran" -gt 0 ] || macci_die "run-checks: no checks specified"
+    return $_rc_fail
+}
+
+# ------------------------------------------------------- capacity-guard ----
+macci_capacity_guard() {
+    _cg_prof="local_mac_protected" _cg_tmp="${TMPDIR:-/tmp}" _cg_out="" _cg_sim_free_pct="" _cg_sim_disk_mib=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --profile) _cg_prof=$2; shift ;;
+            --temp-dir) _cg_tmp=$2; shift ;;
+            --out) _cg_out=$2; shift ;;
+            --simulate-free-pct) _cg_sim_free_pct=$2; shift ;;
+            --simulate-disk-mib) _cg_sim_disk_mib=$2; shift ;;
+            *) macci_die "capacity-guard: unknown option $1" ;;
+        esac
+        shift
+    done
+    _cg_jobs_def=$(macci_cfg worker_profile "$_cg_prof" compile_jobs_default 2)
+    _cg_jobs_prs=$(macci_cfg worker_profile "$_cg_prof" compile_jobs_pressure 1)
+    _cg_link_jobs=$(macci_cfg worker_profile "$_cg_prof" link_jobs 1)
+    _cg_link_thr=$(macci_cfg worker_profile "$_cg_prof" link_threads 1)
+    _cg_min_disk=$(macci_cfg worker_profile "$_cg_prof" min_temp_free_mib 2048)
+    _cg_rss_cap=$(macci_cfg worker_profile "$_cg_prof" tree_rss_cap_kib 5242880)
+
+    if [ -n "$_cg_sim_disk_mib" ]; then
+        _cg_disk_mib=$_cg_sim_disk_mib
+    else
+        mkdir -p "$_cg_tmp"
+        _cg_disk_mib=$(df -Pm "$_cg_tmp" 2>/dev/null | awk 'END { print $4 + 0 }')
+    fi
+    if [ -n "$_cg_sim_free_pct" ]; then
+        _cg_free_pct=$_cg_sim_free_pct
+    elif command -v memory_pressure >/dev/null 2>&1; then
+        _cg_free_pct=$(memory_pressure -Q 2>/dev/null | awk '/System-wide memory free percentage:/ { gsub(/%/, "", $NF); print $NF + 0; exit }')
+        _cg_free_pct=${_cg_free_pct:-50}
+    else
+        _cg_free_pct=50
+    fi
+
+    _cg_status="ok"
+    _cg_reason="nominal"
+    _cg_jobs="$_cg_jobs_def"
+    _cg_rc=0
+    if [ "$_cg_disk_mib" -lt "$_cg_min_disk" ]; then
+        _cg_status="blocked_disk"
+        _cg_reason="temp_free_mib=${_cg_disk_mib}<min_${_cg_min_disk}"
+        _cg_jobs=0
+        _cg_rc=1
+    elif [ "$_cg_free_pct" -lt 25 ]; then
+        _cg_status="blocked_memory"
+        _cg_reason="ram_free_pct=${_cg_free_pct}<25"
+        _cg_jobs=0
+        _cg_rc=1
+    elif [ "$_cg_free_pct" -lt 60 ]; then
+        _cg_status="throttled"
+        _cg_reason="ram_free_pct=${_cg_free_pct}_reduced_compile_workers"
+        _cg_jobs="$_cg_jobs_prs"
+    fi
+
+    _cg_render() {
+        printf 'schema: simple.ci.macos_arm64_capacity.v1\n'
+        printf 'profile: %s\n' "$_cg_prof"
+        printf 'status: %s\n' "$_cg_status"
+        printf 'reason: %s\n' "$_cg_reason"
+        printf 'ram_free_pct: %s\n' "$_cg_free_pct"
+        printf 'temp_free_mib: %s\n' "$_cg_disk_mib"
+        printf 'min_temp_free_mib: %s\n' "$_cg_min_disk"
+        printf 'compile_jobs: %s\n' "$_cg_jobs"
+        printf 'link_jobs: %s\n' "$_cg_link_jobs"
+        printf 'link_threads: %s\n' "$_cg_link_thr"
+        printf 'tree_rss_cap_kib: %s\n' "$_cg_rss_cap"
+    }
+    if [ -n "$_cg_out" ]; then
+        mkdir -p "$(dirname "$_cg_out")"
+        _cg_render > "$_cg_out"
+    else
+        _cg_render
+    fi
+    return $_cg_rc
+}
+
+# --------------------------------------------------------- cache sets ------
+macci_validate_cache_set() {
+    case "$1" in
+        main_1|main_2|release_1|release_2) return 0 ;;
+        *) macci_die "invalid cache set '$1' (expected main_1|main_2|release_1|release_2)" ;;
+    esac
+}
+
+macci_cache_key() {
+    _ck_set="" _ck_member="" _ck_target="aarch64-apple-darwin" _ck_profile="release"
+    _ck_tc="" _ck_dep="" _ck_deps="" _ck_src=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --set) _ck_set=$2; shift ;;
+            --member) _ck_member=$2; shift ;;
+            --target) _ck_target=$2; shift ;;
+            --profile) _ck_profile=$2; shift ;;
+            --toolchain-digest) _ck_tc=$2; shift ;;
+            --deployment-min) _ck_dep=$2; shift ;;
+            --deps-digest) _ck_deps=$2; shift ;;
+            --source-digest) _ck_src=$2; shift ;;
+            *) macci_die "cache-key: unknown option $1" ;;
+        esac
+        shift
+    done
+    macci_validate_cache_set "$_ck_set"
+    [ -n "$_ck_member" ] && [ -n "$_ck_tc" ] && [ -n "$_ck_deps" ] && [ -n "$_ck_src" ] || \
+        macci_die "cache-key requires --set --member --toolchain-digest --deps-digest --source-digest"
+    [ -n "$_ck_dep" ] || _ck_dep=$(macci_policy_deployment_target)
+    _ck_payload="macci-cache-v1|set=${_ck_set}|member=${_ck_member}|target=${_ck_target}|profile=${_ck_profile}|tc=${_ck_tc}|dep=${_ck_dep}|deps=${_ck_deps}|src=${_ck_src}"
+    printf '%s-%s-%s\n' "$_ck_set" "$_ck_member" "$(macci_sha256_str "$_ck_payload" | cut -c1-24)"
+}
+
+macci_cache_commit() {
+    _cc_store="" _cc_set="" _cc_gen="" _cc_src="" _cc_fail_partial=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --store) _cc_store=$2; shift ;;
+            --set) _cc_set=$2; shift ;;
+            --gen) _cc_gen=$2; shift ;;
+            --src) _cc_src=$2; shift ;;
+            --fail-partial) _cc_fail_partial=1 ;;
+            *) macci_die "cache-commit: unknown option $1" ;;
+        esac
+        shift
+    done
+    macci_validate_cache_set "$_cc_set"
+    [ -n "$_cc_store" ] && [ -n "$_cc_gen" ] && [ -d "$_cc_src" ] || \
+        macci_die "cache-commit requires --store --set --gen --src"
+    printf '%s' "$_cc_gen" | grep -Eqx '[A-Za-z0-9._-]+' || macci_die "cache-commit: invalid generation name '$_cc_gen'"
+    mkdir -p "$_cc_store/blobs" "$_cc_store/sets/$_cc_set/generations"
+    _cc_stage="$_cc_store/sets/$_cc_set/generations/.staging-$_cc_gen.$$"
+    _cc_final="$_cc_store/sets/$_cc_set/generations/$_cc_gen"
+    rm -rf "$_cc_stage"
+    mkdir -p "$_cc_stage"
+
+    _cc_manifest="$_cc_stage/manifest.tsv"
+    _cc_flist="$_cc_stage/files.list"
+    : > "$_cc_manifest"
+    (cd "$_cc_src" && find . -type f | sort) > "$_cc_flist"
+    _cc_count=0
+    while IFS= read -r _f; do
+        [ -n "$_f" ] || continue
+        _rel=${_f#./}
+        macci_safe_relpath "$_rel" || { rm -rf "$_cc_stage"; printf 'FAIL cache-commit: unsafe relative path %s\n' "$_rel" >&2; return 1; }
+        _sha=$(host_sha256_file "$_cc_src/$_rel") || { rm -rf "$_cc_stage"; return 1; }
+        if [ ! -f "$_cc_store/blobs/$_sha" ]; then
+            cp "$_cc_src/$_rel" "$_cc_store/blobs/$_sha.tmp.$$" && mv "$_cc_store/blobs/$_sha.tmp.$$" "$_cc_store/blobs/$_sha"
+        fi
+        printf '%s\t%s\n' "$_sha" "$_rel" >> "$_cc_manifest"
+        _cc_count=$((_cc_count + 1))
+    done < "$_cc_flist"
+    rm -f "$_cc_flist"
+    if [ "$_cc_count" -eq 0 ]; then
+        rm -rf "$_cc_stage"
+        printf 'FAIL cache-commit: empty source dir %s\n' "$_cc_src" >&2
+        return 1
+    fi
+
+    if [ "$_cc_fail_partial" -eq 1 ]; then
+        printf '0000000000000000000000000000000000000000000000000000000000000000\tmissing_partial_member.o\n' >> "$_cc_manifest"
+    fi
+
+    while IFS='	' read -r _msha _mrel; do
+        [ -n "$_msha" ] || continue
+        macci_safe_relpath "$_mrel" || { rm -rf "$_cc_stage"; return 1; }
+        _blob="$_cc_store/blobs/$_msha"
+        if [ ! -f "$_blob" ]; then
+            rm -rf "$_cc_stage"
+            printf 'FAIL cache-commit: missing blob %s for %s; prior generation preserved\n' "$_msha" "$_mrel" >&2
+            return 1
+        fi
+        _actual=$(host_sha256_file "$_blob")
+        if [ "$_actual" != "$_msha" ]; then
+            rm -rf "$_cc_stage"
+            printf 'FAIL cache-commit: corrupt blob %s; prior generation preserved\n' "$_msha" >&2
+            return 1
+        fi
+    done < "$_cc_manifest"
+
+    _cc_msha=$(host_sha256_file "$_cc_manifest")
+    printf 'schema: simple.ci.macos_arm64_cache_gen.v1\nset: %s\ngeneration: %s\nmember_count: %s\nmanifest_sha256: %s\n' \
+        "$_cc_set" "$_cc_gen" "$_cc_count" "$_cc_msha" > "$_cc_stage/generation.sdn"
+    rm -rf "$_cc_final"
+    mv "$_cc_stage" "$_cc_final"
+    printf '%s\n' "$_cc_gen" > "$_cc_store/sets/$_cc_set/.current.tmp.$$"
+    mv "$_cc_store/sets/$_cc_set/.current.tmp.$$" "$_cc_store/sets/$_cc_set/current"
+    printf 'cache_committed set=%s generation=%s members=%s manifest_sha256=%s\n' "$_cc_set" "$_cc_gen" "$_cc_count" "$_cc_msha"
+}
+
+macci_cache_restore() {
+    _cr_store="" _cr_set="" _cr_dest=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --store) _cr_store=$2; shift ;;
+            --set) _cr_set=$2; shift ;;
+            --dest) _cr_dest=$2; shift ;;
+            *) macci_die "cache-restore: unknown option $1" ;;
+        esac
+        shift
+    done
+    macci_validate_cache_set "$_cr_set"
+    [ -n "$_cr_store" ] && [ -n "$_cr_dest" ] || macci_die "cache-restore requires --store --set --dest"
+    _cr_ptr="$_cr_store/sets/$_cr_set/current"
+    [ -f "$_cr_ptr" ] || { printf 'cache_miss set=%s\n' "$_cr_set"; return 1; }
+    _cr_gen=$(head -n 1 "$_cr_ptr" | tr -d ' \r\n')
+    printf '%s' "$_cr_gen" | grep -Eqx '[A-Za-z0-9._-]+' || { printf 'cache_corrupt_gen %s\n' "$_cr_gen" >&2; return 1; }
+    _cr_man="$_cr_store/sets/$_cr_set/generations/$_cr_gen/manifest.tsv"
+    [ -f "$_cr_man" ] || { printf 'cache_corrupt set=%s generation=%s\n' "$_cr_set" "$_cr_gen" >&2; return 1; }
+    mkdir -p "$_cr_dest"
+    _cr_n=0
+    while IFS='	' read -r _msha _mrel; do
+        [ -n "$_msha" ] || continue
+        macci_safe_relpath "$_mrel" || { printf 'cache_unsafe_path %s\n' "$_mrel" >&2; return 1; }
+        _blob="$_cr_store/blobs/$_msha"
+        [ -f "$_blob" ] || { printf 'cache_missing_blob %s\n' "$_msha" >&2; return 1; }
+        _actual=$(host_sha256_file "$_blob")
+        [ "$_actual" = "$_msha" ] || { printf 'cache_corrupt_blob %s\n' "$_msha" >&2; return 1; }
+        mkdir -p "$_cr_dest/$(dirname "$_mrel")"
+        cp "$_blob" "$_cr_dest/$_mrel"
+        _cr_n=$((_cr_n + 1))
+    done < "$_cr_man"
+    printf 'cache_restored set=%s generation=%s members=%s\n' "$_cr_set" "$_cr_gen" "$_cr_n"
+}
+
+# ---------------------------------------------- signing & Simply -----------
+macci_sign_check() {
+    _sc_cmd="" _sc_req=1 _sc_tag="" _sc_latest="" _sc_out=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --signer-cmd) _sc_cmd=$2; shift ;;
+            --required) _sc_req=$2; shift ;;
+            --tag) _sc_tag=$2; shift ;;
+            --latest-tag) _sc_latest=$2; shift ;;
+            --out) _sc_out=$2; shift ;;
+            *) macci_die "sign-check: unknown option $1" ;;
+        esac
+        shift
+    done
+    _sc_status="available"
+    _sc_reason="ok"
+    _sc_rc=0
+
+    # Fence superseded tags: strictly older tag cannot be signed after a newer tag exists.
+    if [ -n "$_sc_tag" ] && [ -n "$_sc_latest" ] && macci_tag_is_older "$_sc_tag" "$_sc_latest"; then
+        _sc_status="refused_stale_tag"
+        _sc_reason="candidate_tag=${_sc_tag}_superseded_by_${_sc_latest}"
+        _sc_rc=1
+    elif [ -n "$_sc_cmd" ]; then
+        if ! sh -c "$_sc_cmd" >/dev/null 2>&1; then
+            if [ "$_sc_req" = 1 ]; then
+                _sc_status="waiting_signer"
+                _sc_reason="required_signer_unavailable_or_timed_out"
+                _sc_rc=3
+            else
+                _sc_status="unsigned_advisory"
+                _sc_reason="optional_signer_unavailable"
+                _sc_rc=0
+            fi
+        fi
+    else
+        if [ -z "${SIMPLE_SCI_SIGNER_ENDPOINT:-}" ]; then
+            if [ "$_sc_req" = 1 ]; then
+                _sc_status="waiting_signer"
+                _sc_reason="SIMPLE_SCI_SIGNER_ENDPOINT_unconfigured"
+                _sc_rc=3
+            else
+                _sc_status="unsigned_advisory"
+                _sc_reason="advisory_unsigned"
+                _sc_rc=0
+            fi
+        fi
+    fi
+
+    _sc_render() {
+        printf 'schema: simple.ci.macos_arm64_sign_check.v1\n'
+        printf 'sci_kms_operation: sci-sign-v1\n'
+        printf 'status: %s\n' "$_sc_status"
+        printf 'reason: %s\n' "$_sc_reason"
+        printf 'tag: %s\n' "${_sc_tag:-none}"
+        printf 'latest_tag: %s\n' "${_sc_latest:-none}"
+    }
+    if [ -n "$_sc_out" ]; then
+        mkdir -p "$(dirname "$_sc_out")"
+        _sc_render > "$_sc_out"
+    else
+        _sc_render
+    fi
+    return $_sc_rc
+}
+
+# Idempotent Simply final receipt per (tag, sha, target, variant).
+# Only signature_status=signed resolves to publish_action=published; all other
+# statuses stay held_<status>. Strictly older tags are refused.
+macci_simply_receipt() {
+    _sr_tag="" _sr_sha="" _sr_adig="" _sr_ver="" _sr_tc=0 _sr_sc=0 _sr_dur=0
+    _sr_target="aarch64-apple-darwin" _sr_var="" _sr_sig="" _sr_latest="" _sr_outbox="" _sr_out=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --tag) _sr_tag=$2; shift ;;
+            --sha) _sr_sha=$2; shift ;;
+            --artifact-digest) _sr_adig=$2; shift ;;
+            --version) _sr_ver=$2; shift ;;
+            --test-count) _sr_tc=$2; shift ;;
+            --smoke-count) _sr_sc=$2; shift ;;
+            --duration-s) _sr_dur=$2; shift ;;
+            --target) _sr_target=$2; shift ;;
+            --variant) _sr_var=$2; shift ;;
+            --signature-status) _sr_sig=$2; shift ;;
+            --latest-tag) _sr_latest=$2; shift ;;
+            --outbox) _sr_outbox=$2; shift ;;
+            --out) _sr_out=$2; shift ;;
+            *) macci_die "simply-receipt: unknown option $1" ;;
+        esac
+        shift
+    done
+    [ -n "$_sr_tag" ] && [ -n "$_sr_sha" ] && [ -n "$_sr_adig" ] && [ -n "$_sr_ver" ] && [ -n "$_sr_var" ] && [ -n "$_sr_sig" ] || \
+        macci_die "simply-receipt requires --tag --sha --artifact-digest --version --variant --signature-status"
+
+    if [ -n "$_sr_latest" ] && macci_tag_is_older "$_sr_tag" "$_sr_latest"; then
+        printf 'FAIL simply-receipt: stale tag %s refused (latest=%s)\n' "$_sr_tag" "$_sr_latest" >&2
+        return 1
+    fi
+
+    _sr_id=$(macci_sha256_str "simply-v1|${_sr_tag}|${_sr_sha}|${_sr_target}|${_sr_var}" | cut -c1-24)
+    if [ "$_sr_sig" = "signed" ]; then
+        _sr_action="published"
+    else
+        _sr_action="held_${_sr_sig}"
+    fi
+
+    if [ -n "$_sr_outbox" ]; then
+        mkdir -p "$_sr_outbox"
+        _sr_record="$_sr_outbox/simply-${_sr_id}.sdn"
+        if [ -f "$_sr_record" ]; then
+            _prev_dig=$(awk '/^artifact_digest:/ { print $2; exit }' "$_sr_record")
+            _prev_sig=$(awk '/^signature_status:/ { print $2; exit }' "$_sr_record")
+            if [ "$_prev_dig" != "$_sr_adig" ]; then
+                printf 'FAIL simply-receipt: conflicting artifact_digest for receipt_id=%s\n' "$_sr_id" >&2
+                return 1
+            fi
+            if [ "$_prev_sig" = "$_sr_sig" ]; then
+                _sr_action="idempotent_noop"
+            fi
+        fi
+    fi
+
+    _sr_render() {
+        printf 'schema: simple.ci.simply_receipt.v1\n'
+        printf 'receipt_id: %s\n' "$_sr_id"
+        printf 'tag: %s\n' "$_sr_tag"
+        printf 'sha: %s\n' "$_sr_sha"
+        printf 'artifact_digest: %s\n' "$_sr_adig"
+        printf 'version: %s\n' "$_sr_ver"
+        printf 'test_count: %s\n' "$_sr_tc"
+        printf 'smoke_count: %s\n' "$_sr_sc"
+        printf 'duration_s: %s\n' "$_sr_dur"
+        printf 'target: %s\n' "$_sr_target"
+        printf 'variant: %s\n' "$_sr_var"
+        printf 'signature_status: %s\n' "$_sr_sig"
+        printf 'publish_action: %s\n' "$_sr_action"
+    }
+    if [ -n "$_sr_outbox" ] && [ "$_sr_action" != "idempotent_noop" ]; then
+        _sr_render > "$_sr_outbox/.simply-${_sr_id}.tmp.$$"
+        mv "$_sr_outbox/.simply-${_sr_id}.tmp.$$" "$_sr_outbox/simply-${_sr_id}.sdn"
+    fi
+    if [ -n "$_sr_out" ]; then
+        mkdir -p "$(dirname "$_sr_out")"
+        _sr_render > "$_sr_out"
+    else
+        _sr_render
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------- run-job --------
+macci_job_validate_unique_keys() {
+    awk '
+        /^[ \t]*#/ || /^[ \t]*$/ { next }
+        {
+            line = $0; sub(/^[ \t]+/, "", line)
+            if (index(line, ":") == 0) { printf "malformed_line:%d\n", NR; exit 1 }
+            k = line; sub(/:.*/, "", k)
+            if (seen[k]++) { printf "duplicate_key:%s\n", k; exit 1 }
+        }
+    ' "$1"
+}
+
+macci_job_val() {
+    awk -v k="$2" '
+        /^[ \t]*#/ || /^[ \t]*$/ { next }
+        {
+            line = $0; sub(/^[ \t]+/, "", line)
+            key = line; sub(/:.*/, "", key)
+            if (key == k) {
+                sub(/^[^:]*:[ \t]*/, "", line)
+                gsub(/^"|"$/, "", line)
+                print line; exit
+            }
+        }
+    ' "$1"
+}
+
+# Recursively terminate a process tree so timed-out/canceled compiler or linker
+# child processes are never orphaned.
+macci_kill_tree() { # <sig> <pid>
+    _kt_sig=$1 _kt_pid=$2
+    for _kt_ch in $(host_proc_tree_mem "$_kt_pid" 2>/dev/null | awk -F'\t' -v root="$_kt_pid" '
+        $1 ~ /^[0-9]+$/ && $1 != root && !seen[$1]++ { pids[++n] = $1 }
+        END { for (i = n; i >= 1; i--) print pids[i] }
+    '); do
+        host_kill_pid "$_kt_ch" "$_kt_sig" 2>/dev/null || true
+    done
+    host_kill_pid "$_kt_pid" "$_kt_sig" 2>/dev/null || true
+}
+
+macci_run_with_timeout() { # <secs> <cancel_flag> <log_file> <cmd>
+    _rt_sec=$1 _rt_cancel=$2 _rt_log=$3 _rt_cmd=$4
+    sh -c "$_rt_cmd" >"$_rt_log" 2>&1 &
+    _rt_pid=$!
+    _rt_start=$(macci_now)
+    while kill -0 "$_rt_pid" 2>/dev/null; do
+        if [ -n "$_rt_cancel" ] && [ -f "$_rt_cancel" ]; then
+            macci_kill_tree TERM "$_rt_pid"
+            sleep 1
+            macci_kill_tree KILL "$_rt_pid"
+            wait "$_rt_pid" 2>/dev/null || true
+            return 130
+        fi
+        _rt_el=$(( $(macci_now) - _rt_start ))
+        if [ "$_rt_el" -ge "$_rt_sec" ]; then
+            macci_kill_tree TERM "$_rt_pid"
+            sleep 1
+            macci_kill_tree KILL "$_rt_pid"
+            wait "$_rt_pid" 2>/dev/null || true
+            return 124
+        fi
+        sleep 1
+    done
+    wait "$_rt_pid"
+    return $?
+}
+
+macci_run_job() {
+    _rj_file="" _rj_out="" _rj_wclass="local_mac_protected" _rj_deadline="" _rj_qdelay=0
+    _rj_cancel="" _rj_latest_tag_file=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --job-file) _rj_file=$2; shift ;;
+            --out) _rj_out=$2; shift ;;
+            --worker-class) _rj_wclass=$2; shift ;;
+            --deadline-seconds) _rj_deadline=$2; shift ;;
+            --queue-delay-seconds) _rj_qdelay=$2; shift ;;
+            --cancel-flag) _rj_cancel=$2; shift ;;
+            --latest-tag-file) _rj_latest_tag_file=$2; shift ;;
+            *) macci_die "run-job: unknown option $1" ;;
+        esac
+        shift
+    done
+    [ -f "$_rj_file" ] && [ -n "$_rj_out" ] || macci_die "run-job requires --job-file and --out"
+    mkdir -p "$_rj_out"
+
+    # Reject malformed lines or duplicate keys (blocks key-override injection).
+    if ! _dup_err=$(macci_job_validate_unique_keys "$_rj_file"); then
+        printf 'FAIL run-job: invalid job file (%s)\n' "$_dup_err" >&2
+        return 1
+    fi
+
+    _rj_sha=$(macci_job_val "$_rj_file" sha)
+    _rj_pdig=$(macci_job_val "$_rj_file" policy_digest)
+    _rj_target=$(macci_job_val "$_rj_file" target)
+    _rj_var=$(macci_job_val "$_rj_file" variant)
+    _rj_slot=$(macci_job_val "$_rj_file" slot)
+    _rj_tag=$(macci_job_val "$_rj_file" tag)
+    _rj_cmd=$(macci_job_val "$_rj_file" command)
+    _rj_jdead=$(macci_job_val "$_rj_file" deadline_seconds)
+    _rj_art=$(macci_job_val "$_rj_file" artifact_path)
+    _rj_ver=$(macci_job_val "$_rj_file" version)
+    _rj_test_cnt=$(macci_job_val "$_rj_file" test_count)
+    _rj_smoke_cnt=$(macci_job_val "$_rj_file" smoke_count)
+    _rj_req_sign=$(macci_job_val "$_rj_file" require_signer)
+    _rj_sign_cmd=$(macci_job_val "$_rj_file" signer_cmd)
+    _rj_outbox=$(macci_job_val "$_rj_file" simply_outbox)
+    _rj_target=${_rj_target:-aarch64-apple-darwin}
+    _rj_var=${_rj_var:-release}
+    _rj_ver=${_rj_ver:-1.0.2}
+    _rj_test_cnt=${_rj_test_cnt:-0}
+    _rj_smoke_cnt=${_rj_smoke_cnt:-0}
+
+    # Strict input validation on sha, slot, tag, target, variant.
+    printf '%s' "$_rj_sha" | grep -Eqx '[0-9a-f]{40}' || { printf 'FAIL run-job: invalid sha "%s"\n' "$_rj_sha" >&2; return 1; }
+    [ -n "$_rj_cmd" ] || { printf 'FAIL run-job: missing command\n' >&2; return 1; }
+    if [ -n "$_rj_slot" ]; then
+        printf '%s' "$_rj_slot" | grep -Eqx '[a-z0-9_]+' || { printf 'FAIL run-job: invalid slot "%s"\n' "$_rj_slot" >&2; return 1; }
+        _rj_elig=$(macci_cfg slot "$_rj_slot" eligible_workers "")
+        if [ -z "$_rj_elig" ]; then
+            printf 'FAIL run-job: unknown slot "%s" in policy\n' "$_rj_slot" >&2
+            return 1
+        fi
+        case " $_rj_elig " in
+            *" $_rj_wclass "*) ;;
+            *)
+                printf 'FAIL run-job: worker_class "%s" not eligible for slot "%s" (allowed: %s)\n' "$_rj_wclass" "$_rj_slot" "$_rj_elig" >&2
+                return 1
+                ;;
+        esac
+    fi
+    if [ -n "$_rj_tag" ]; then
+        printf '%s' "$_rj_tag" | grep -Eqx '[A-Za-z0-9._-]+' || { printf 'FAIL run-job: invalid tag "%s"\n' "$_rj_tag" >&2; return 1; }
+    fi
+    if [ "$_rj_target" != "aarch64-apple-darwin" ]; then
+        printf 'FAIL run-job: target mismatch "%s" (expected aarch64-apple-darwin)\n' "$_rj_target" >&2
+        return 1
+    fi
+    case "$_rj_var" in
+        debug|release) ;;
+        *) printf 'FAIL run-job: invalid variant "%s"\n' "$_rj_var" >&2; return 1 ;;
+    esac
+
+    # Default require_signer from protected signing policy for tagged or release_mac_1 jobs.
+    if [ -z "$_rj_req_sign" ]; then
+        if [ -n "$_rj_tag" ] || [ "$_rj_slot" = "release_mac_1" ]; then
+            _rj_req_sign=$(macci_cfg signing - require_available_signer_for_promote 1)
+        else
+            _rj_req_sign=0
+        fi
+    fi
+
+    _rj_cur_pdig=$(macci_policy_digest)
+    if [ -n "$_rj_pdig" ] && [ "$_rj_pdig" != "$_rj_cur_pdig" ]; then
+        printf 'FAIL run-job: policy_digest mismatch (job=%s current=%s)\n' "$_rj_pdig" "$_rj_cur_pdig" >&2
+        return 1
+    fi
+
+    _rj_slot_tmo=""
+    [ -n "$_rj_slot" ] && _rj_slot_tmo=$(macci_cfg slot "$_rj_slot" timeout_seconds "")
+    _rj_eff_dead=${_rj_deadline:-${_rj_jdead:-${_rj_slot_tmo:-480}}}
+    _rj_dep=$(macci_policy_deployment_target)
+    export MACOSX_DEPLOYMENT_TARGET="$_rj_dep"
+    export SIMPLE_LINK_THREADS=1 SIMPLE_RELEASE_LINK_JOBS=1 SIMPLE_RELEASE_LINK_THREADS=1
+    export SIMPLE_FILE_WORKERS=1
+
+    if [ "$(host_os 2>/dev/null || echo unknown)" = macos ]; then
+        macci_toolchain_receipt --out "$_rj_out/toolchain_receipt.sdn" || return 1
+        _rj_tc_dig=$(awk '/^effective_toolchain_digest:/ { print $2; exit }' "$_rj_out/toolchain_receipt.sdn")
+    else
+        _rj_tc_dig="non-darwin"
+    fi
+
+    _rj_start=$(macci_now)
+    _rj_log="$_rj_out/job.log"
+    macci_run_with_timeout "$_rj_eff_dead" "$_rj_cancel" "$_rj_log" "$_rj_cmd"
+    _rj_rc=$?
+    _rj_dur=$(( $(macci_now) - _rj_start ))
+
+    _rj_disp="passed"
+    _rj_first_diag="none"
+    _rj_adig="none"
+    _rj_sig_status="unsigned_advisory"
+
+    if [ "$_rj_rc" -eq 124 ]; then
+        _rj_disp="timed_out"
+        _rj_first_diag="deadline_exceeded_${_rj_eff_dead}s"
+    elif [ "$_rj_rc" -eq 130 ]; then
+        _rj_disp="canceled"
+        _rj_first_diag="canceled_by_controller"
+    elif [ "$_rj_rc" -ne 0 ]; then
+        _rj_disp="failed"
+        _rj_first_diag=$(grep -m1 -iE 'error|fail|panic|fatal|assert' "$_rj_log" 2>/dev/null | tr '"' "'" | cut -c1-200)
+        [ -n "$_rj_first_diag" ] || _rj_first_diag="command_exited_${_rj_rc}"
+    fi
+
+    # Stale tag fencing AFTER execution before signing or Simply promotion.
+    _rj_latest_tag=""
+    if [ -n "$_rj_latest_tag_file" ] && [ -f "$_rj_latest_tag_file" ]; then
+        _rj_latest_tag=$(head -n 1 "$_rj_latest_tag_file" | tr -d ' \r\n')
+    fi
+    if [ "$_rj_disp" = "passed" ] && [ -n "$_rj_tag" ] && [ -n "$_rj_latest_tag" ] && macci_tag_is_older "$_rj_tag" "$_rj_latest_tag"; then
+        _rj_disp="superseded_stale_tag"
+        _rj_first_diag="tag_${_rj_tag}_superseded_by_${_rj_latest_tag}"
+        _rj_rc=1
+    fi
+
+    if [ "$_rj_disp" = "passed" ] && [ -n "$_rj_art" ]; then
+        if [ -f "$_rj_art" ]; then
+            _rj_adig=$(host_sha256_file "$_rj_art")
+            if [ "$(host_os 2>/dev/null || echo unknown)" = macos ] && file -b "$_rj_art" 2>/dev/null | grep -q "Mach-O"; then
+                if ! macci_check_binary "$_rj_art" --deployment-target "$_rj_dep" --profile "$_rj_var" --out "$_rj_out/binary_check.sdn"; then
+                    _rj_disp="failed"
+                    _rj_first_diag="binary_check_failed"
+                    _rj_rc=1
+                fi
+            fi
+        else
+            _rj_disp="failed"
+            _rj_first_diag="expected_artifact_missing:${_rj_art}"
+            _rj_rc=1
+        fi
+    fi
+
+    if [ "$_rj_disp" = "passed" ] && [ "$_rj_req_sign" = 1 ]; then
+        _rj_sc_rc=0
+        macci_sign_check --signer-cmd "$_rj_sign_cmd" --required 1 --tag "$_rj_tag" --latest-tag "$_rj_latest_tag" --out "$_rj_out/sign_check.sdn" || _rj_sc_rc=$?
+        _rj_sig_status=$(awk '/^status:/ { print $2; exit }' "$_rj_out/sign_check.sdn")
+        if [ "$_rj_sc_rc" -eq 3 ]; then
+            _rj_disp="waiting_signer"
+            _rj_first_diag="required_signer_unavailable"
+            _rj_rc=3
+        elif [ "$_rj_sc_rc" -ne 0 ]; then
+            _rj_disp="failed"
+            _rj_first_diag="signer_refused:${_rj_sig_status}"
+            _rj_rc=1
+        else
+            _rj_sig_status="signed"
+        fi
+    fi
+
+    if [ -n "$_rj_tag" ] && { [ "$_rj_disp" = "passed" ] || [ "$_rj_disp" = "waiting_signer" ]; }; then
+        if [ -n "$_rj_outbox" ]; then
+            macci_simply_receipt \
+                --tag "$_rj_tag" --sha "$_rj_sha" --artifact-digest "$_rj_adig" \
+                --version "$_rj_ver" --test-count "$_rj_test_cnt" --smoke-count "$_rj_smoke_cnt" \
+                --duration-s "$_rj_dur" --target "$_rj_target" --variant "$_rj_var" \
+                --signature-status "$_rj_sig_status" --latest-tag "$_rj_latest_tag" \
+                --outbox "$_rj_outbox" --out "$_rj_out/simply_receipt.sdn" || {
+                    _rj_disp="failed"; _rj_first_diag="simply_receipt_refused"; _rj_rc=1
+                }
+        else
+            macci_simply_receipt \
+                --tag "$_rj_tag" --sha "$_rj_sha" --artifact-digest "$_rj_adig" \
+                --version "$_rj_ver" --test-count "$_rj_test_cnt" --smoke-count "$_rj_smoke_cnt" \
+                --duration-s "$_rj_dur" --target "$_rj_target" --variant "$_rj_var" \
+                --signature-status "$_rj_sig_status" --latest-tag "$_rj_latest_tag" \
+                --out "$_rj_out/simply_receipt.sdn" || {
+                    _rj_disp="failed"; _rj_first_diag="simply_receipt_refused"; _rj_rc=1
+                }
+        fi
+    fi
+
+    printf '%s\n' "$_rj_first_diag" > "$_rj_out/failure_summary.txt"
+    cat > "$_rj_out/job_receipt.sdn" <<EOF
+schema: simple.ci.macos_arm64_job_receipt.v1
+slot: ${_rj_slot:-unspecified}
+worker_class: $_rj_wclass
+sha: $_rj_sha
+tag: ${_rj_tag:-none}
+target: $_rj_target
+variant: $_rj_var
+policy_digest: $_rj_cur_pdig
+policy_deployment_target: $_rj_dep
+effective_toolchain_digest: $_rj_tc_dig
+deadline_seconds: $_rj_eff_dead
+provider_queue_delay_seconds: $_rj_qdelay
+duration_seconds: $_rj_dur
+disposition: $_rj_disp
+artifact_digest: $_rj_adig
+signature_status: $_rj_sig_status
+first_diagnostic: "$_rj_first_diag"
+EOF
+    return $_rj_rc
+}
+
+# ---------------------------------------------------- compare-receipts -----
+macci_compare_receipts() {
+    _cmp_h=${1:-} _cmp_l=${2:-}
+    [ -f "$_cmp_h" ] && [ -f "$_cmp_l" ] || macci_die "compare-receipts requires <hosted.sdn> <local.sdn>"
+    shift 2
+    _cmp_out=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --out) _cmp_out=$2; shift ;;
+            *) macci_die "compare-receipts: unknown option $1" ;;
+        esac
+        shift
+    done
+    _h_sha=$(macci_job_val "$_cmp_h" sha); _l_sha=$(macci_job_val "$_cmp_l" sha)
+    _h_tgt=$(macci_job_val "$_cmp_h" target); _l_tgt=$(macci_job_val "$_cmp_l" target)
+    _h_dep=$(macci_job_val "$_cmp_h" policy_deployment_target); _l_dep=$(macci_job_val "$_cmp_l" policy_deployment_target)
+    _h_var=$(macci_job_val "$_cmp_h" variant); _l_var=$(macci_job_val "$_cmp_l" variant)
+    _h_dig=$(macci_job_val "$_cmp_h" artifact_digest); _l_dig=$(macci_job_val "$_cmp_l" artifact_digest)
+    _h_disp=$(macci_job_val "$_cmp_h" disposition); _l_disp=$(macci_job_val "$_cmp_l" disposition)
+
+    _cmp_rc=0 _cmp_status="parity_pass" _cmp_repro="identical"
+    if [ "$_h_sha" != "$_l_sha" ] || [ "$_h_tgt" != "$_l_tgt" ] || [ "$_h_dep" != "$_l_dep" ] || [ "$_h_var" != "$_l_var" ]; then
+        _cmp_status="contract_mismatch"; _cmp_rc=1
+    elif [ "$_h_disp" != "passed" ] || [ "$_l_disp" != "passed" ]; then
+        _cmp_status="execution_failed"; _cmp_rc=1
+    elif [ "$_h_dig" != "$_l_dig" ]; then
+        _cmp_repro="reproducibility_finding_digest_differs"
+    fi
+
+    _cmp_render() {
+        printf 'schema: simple.ci.macos_arm64_parity.v1\n'
+        printf 'status: %s\n' "$_cmp_status"
+        printf 'reproducibility: %s\n' "$_cmp_repro"
+        printf 'sha: %s\n' "$_h_sha"
+        printf 'target: %s\n' "$_h_tgt"
+        printf 'variant: %s\n' "$_h_var"
+        printf 'deployment_target: %s\n' "$_h_dep"
+        printf 'hosted_artifact_digest: %s\n' "$_h_dig"
+        printf 'local_artifact_digest: %s\n' "$_l_dig"
+    }
+    if [ -n "$_cmp_out" ]; then
+        mkdir -p "$(dirname "$_cmp_out")"
+        _cmp_render > "$_cmp_out"
+    else
+        _cmp_render
+    fi
+    return $_cmp_rc
+}
+
+# ---------------------------------------------------- launchd & worker -----
+macci_launchd_plist() {
+    _lp_user="" _lp_wid="" _lp_repo="" _lp_state="" _lp_out=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --user) _lp_user=$2; shift ;;
+            --worker-id) _lp_wid=$2; shift ;;
+            --repo) _lp_repo=$2; shift ;;
+            --state-dir) _lp_state=$2; shift ;;
+            --out) _lp_out=$2; shift ;;
+            *) macci_die "launchd-plist: unknown option $1" ;;
+        esac
+        shift
+    done
+    [ -n "$_lp_user" ] && [ -n "$_lp_wid" ] && [ -n "$_lp_repo" ] && [ -n "$_lp_state" ] || \
+        macci_die "launchd-plist requires --user --worker-id --repo --state-dir"
+    [ "$_lp_user" != "root" ] || macci_die "launchd-plist refuses root; use a dedicated unprivileged account"
+    _lp_label="org.simple-lang.ci.macos-arm64.${_lp_wid}"
+    _lp_render() {
+        cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${_lp_label}</string>
+  <key>UserName</key>
+  <string>${_lp_user}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>${_lp_repo}/scripts/ci/macos-arm64-ci.shs</string>
+    <string>worker-loop</string>
+    <string>--worker-id</string>
+    <string>${_lp_wid}</string>
+    <string>--repo</string>
+    <string>${_lp_repo}</string>
+    <string>--state-dir</string>
+    <string>${_lp_state}</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>WorkingDirectory</key>
+  <string>${_lp_state}</string>
+  <key>StandardOutPath</key>
+  <string>${_lp_state}/logs/${_lp_wid}.stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>${_lp_state}/logs/${_lp_wid}.stderr.log</string>
+</dict>
+</plist>
+EOF
+    }
+    if [ -n "$_lp_out" ]; then
+        mkdir -p "$(dirname "$_lp_out")"
+        _lp_render > "$_lp_out"
+    else
+        _lp_render
+    fi
+}
+
+macci_worker_loop() {
+    _wl_wid="" _wl_repo="" _wl_state="" _wl_once=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --worker-id) _wl_wid=$2; shift ;;
+            --repo) _wl_repo=$2; shift ;;
+            --state-dir) _wl_state=$2; shift ;;
+            --once) _wl_once=1 ;;
+            *) macci_die "worker-loop: unknown option $1" ;;
+        esac
+        shift
+    done
+    [ -n "$_wl_wid" ] && [ -n "$_wl_repo" ] && [ -n "$_wl_state" ] || \
+        macci_die "worker-loop requires --worker-id --repo --state-dir"
+    mkdir -p "$_wl_state/queue" "$_wl_state/claimed" "$_wl_state/attempts" "$_wl_state/logs" "$_wl_state/locks"
+
+    _wl_lock="$_wl_state/locks/worker-${_wl_wid}.lock"
+    if ! mkdir "$_wl_lock" 2>/dev/null; then
+        _old_pid=$(cat "$_wl_lock/pid" 2>/dev/null || echo "")
+        if [ -n "$_old_pid" ] && kill -0 "$_old_pid" 2>/dev/null; then
+            printf 'worker-loop: duplicate worker %s already active (pid=%s)\n' "$_wl_wid" "$_old_pid" >&2
+            return 1
+        fi
+        rm -rf "$_wl_lock"
+        mkdir "$_wl_lock" || return 1
+    fi
+    printf '%s\n' "$$" > "$_wl_lock/pid"
+    trap 'rm -rf "$_wl_lock"' EXIT HUP INT TERM
+
+    while :; do
+        _wl_found=0
+        for _jf in "$_wl_state"/queue/*.job.sdn; do
+            [ -f "$_jf" ] || continue
+            _base=$(basename "$_jf")
+            _claim="$_wl_state/claimed/$_base"
+            mv "$_jf" "$_claim" 2>/dev/null || continue
+            _wl_found=1
+            _aid="${_base%.job.sdn}-$(macci_now)-$$"
+            _aout="$_wl_state/attempts/$_aid"
+            macci_run_job --job-file "$_claim" --out "$_aout" --worker-class local_mac_protected || true
+            rm -f "$_claim"
+        done
+        [ "$_wl_once" -eq 1 ] && break
+        [ "$_wl_found" -eq 0 ] && sleep 5
+    done
+    rm -rf "$_wl_lock"
+    trap - EXIT HUP INT TERM
+    return 0
+}
+
+# ------------------------------------------------------------ selftest -----
+# Exercises all 4 cutover criteria + security/policy enforcement.
+macci_selftest() {
+    _st=$(mktemp -d "${TMPDIR:-/tmp}/macci-selftest.XXXXXX") || macci_die "mktemp failed"
+    trap 'rm -rf "$_st"' EXIT
+    _st_fail=0 _st_pass=0
+    _chk() {
+        _desc=$1; shift
+        if "$@" >/dev/null 2>&1; then
+            printf '  ok   %s\n' "$_desc"; _st_pass=$((_st_pass + 1))
+        else
+            printf '  FAIL %s\n' "$_desc"; _st_fail=$((_st_fail + 1))
+        fi
+    }
+
+    echo "== 0. Policy, deployment target & security hardening =="
+    _dep=$(macci_policy_deployment_target)
+    _chk "policy deployment target is 15.0" test "$_dep" = "15.0"
+    _pdig=$(macci_policy_digest)
+    _chk "policy digest is 64-hex sha256" sh -c "printf '%s' '$_pdig' | grep -Eqx '[0-9a-f]{64}'"
+    _chk "slot-timeout release_mac_1 is 21600" test "$(macci_slot_timeout release_mac_1)" = "21600"
+
+    # Security: duplicate key override injection in job.sdn MUST be rejected
+    cat > "$_st/inject_job.sdn" <<EOF
+slot: release_mac_1
+sha: 1111111111111111111111111111111111111111
+tag: v1.0.2
+command: "echo INJECTED"
+policy_digest: $_pdig
+target: aarch64-apple-darwin
+variant: release
+command: "echo LEGIT"
+EOF
+    _chk "duplicate-key SDN injection refused" \
+        sh -c "! sh '$MACCI_SCRIPT_DIR/macos-arm64-ci.shs' run-job --job-file '$_st/inject_job.sdn' --out '$_st/inject_out' --worker-class hosted_macos_15"
+
+    # Security: pr_mac_1 job refused on local_mac_protected worker
+    cat > "$_st/pr_on_local.sdn" <<EOF
+slot: pr_mac_1
+sha: 1111111111111111111111111111111111111111
+policy_digest: $_pdig
+target: aarch64-apple-darwin
+variant: debug
+command: "echo should_not_run"
+EOF
+    _chk "pr_mac_1 refused on local_mac_protected worker" \
+        sh -c "! sh '$MACCI_SCRIPT_DIR/macos-arm64-ci.shs' run-job --job-file '$_st/pr_on_local.sdn' --out '$_st/pr_local_out' --worker-class local_mac_protected"
+
+    echo "== 1. Cutover 1: PR selector (portable=0, segment boundary, darwin=exact once, deadline timeout) =="
+    printf 'src/lib/common/text.spl\nsrc/runtime/darwin_notes.md\ndoc/README.md\n' > "$_st/portable.txt"
+    macci_select_pr --changed-files "$_st/portable.txt" --pr-trust public --capabilities darwin_sdk_loader --out "$_st/sel_portable.sdn"
+    _chk "portable PR + non-matching prefix boundary selects 0 Mac jobs" grep -q '^selected_count: 0$' "$_st/sel_portable.sdn"
+    _chk "portable PR keeps Linux lint authority" grep -q '^linux_lint_authority: common_linux_receipt$' "$_st/sel_portable.sdn"
+
+    printf 'src/compiler/70.backend/linker/macho/writer.spl\nsrc/runtime/platform/macos/mem.c\nscripts/ci/macos-arm64-ci.shs\n' > "$_st/darwin.txt"
+    macci_select_pr --changed-files "$_st/darwin.txt" --pr-trust public --capabilities darwin_sdk_loader --out "$_st/sel_darwin.sdn"
+    _chk "Darwin PR selects exact 2 deduplicated checks" grep -q '^selected_count: 2$' "$_st/sel_darwin.sdn"
+
+    printf 'src/lib/nogc_sync_mut/gpu/metal/context.spl\n' > "$_st/metal.txt"
+    macci_select_pr --changed-files "$_st/metal.txt" --pr-trust public --capabilities darwin_sdk_loader,metal_hardware --out "$_st/sel_metal_pub.sdn"
+    _chk "public PR blocked from local_mac_protected Metal lane" grep -q '^selected_count: 0$' "$_st/sel_metal_pub.sdn"
+    _chk "public PR records blocked_untrusted_pr_for_local_mac" grep -q 'blocked_untrusted_pr_for_local_mac' "$_st/sel_metal_pub.sdn"
+    macci_select_pr --changed-files "$_st/metal.txt" --pr-trust protected --capabilities darwin_sdk_loader,metal_hardware --out "$_st/sel_metal_prot.sdn"
+    _chk "protected ref with metal_hardware selects Metal diagnostic" grep -q '^selected_count: 1$' "$_st/sel_metal_prot.sdn"
+
+    cat > "$_st/timeout_job.sdn" <<EOF
+slot: pr_mac_1
+sha: 1111111111111111111111111111111111111111
+policy_digest: $_pdig
+target: aarch64-apple-darwin
+variant: debug
+deadline_seconds: 2
+command: "sleep 10"
+EOF
+    _trc=0
+    macci_run_job --job-file "$_st/timeout_job.sdn" --out "$_st/timeout_out" --worker-class hosted_macos_15 --queue-delay-seconds 7 || _trc=$?
+    _chk "forced deadline expiry exits 124" test "$_trc" -eq 124
+    _chk "forced deadline records timed_out disposition" grep -q '^disposition: timed_out$' "$_st/timeout_out/job_receipt.sdn"
+    _chk "provider queue delay recorded separately" grep -q '^provider_queue_delay_seconds: 7$' "$_st/timeout_out/job_receipt.sdn"
+
+    echo "== 2. Cutover 2: Hosted vs Local receipt parity & native Darwin binary/check runners =="
+    if [ "$(host_os 2>/dev/null || echo unknown)" = macos ] && [ "$(host_arch 2>/dev/null || echo unknown)" = aarch64 ]; then
+        _chk "live arm64 inventory succeeds" macci_inventory --worker-id selftest-mac --out "$_st/inv.sdn"
+        _chk "live toolchain receipt succeeds" macci_toolchain_receipt --out "$_st/tc.sdn"
+        _chk "run-checks darwin_sdk_loader_smoke passes" \
+            macci_run_checks --checks darwin_sdk_loader_smoke --variant release --out "$_st/chk_out"
+        _chk "run-checks darwin_codesign_policy_check passes" \
+            macci_run_checks --checks darwin_codesign_policy_check --variant release --out "$_st/chk_out"
+        _chk "check-binary fails if policy requires 14.0 on 15.0 binary" \
+            sh -c "! sh '$MACCI_SCRIPT_DIR/macos-arm64-ci.shs' check-binary '$_st/chk_out/sdk_loader_smoke_release/darwin_smoke' --deployment-target 14.0 --out '$_st/binchk_fail.sdn'"
+        _art_path="$_st/chk_out/sdk_loader_smoke_release/darwin_smoke"
+    else
+        printf 'artifact-bytes' > "$_st/hello_stub"
+        _art_path="$_st/hello_stub"
+    fi
+    cat > "$_st/parity_job.sdn" <<EOF
+slot: main_mac_1
+sha: 2222222222222222222222222222222222222222
+policy_digest: $_pdig
+target: aarch64-apple-darwin
+variant: release
+artifact_path: "$_art_path"
+command: "echo parity_ok"
+EOF
+    _chk "hosted main_mac_1 job passes" macci_run_job --job-file "$_st/parity_job.sdn" --out "$_st/hosted_out" --worker-class hosted_macos_15
+    _chk "local main_mac_1 job passes" macci_run_job --job-file "$_st/parity_job.sdn" --out "$_st/local_out" --worker-class local_mac_protected
+    _chk "hosted vs local receipts match identically" macci_compare_receipts "$_st/hosted_out/job_receipt.sdn" "$_st/local_out/job_receipt.sdn" --out "$_st/parity.sdn"
+    _chk "parity receipt reports reproducibility identical" grep -q '^reproducibility: identical$' "$_st/parity.sdn"
+    sed 's/^artifact_digest: .*/artifact_digest: deadbeef/' "$_st/local_out/job_receipt.sdn" > "$_st/local_diff.sdn"
+    macci_compare_receipts "$_st/hosted_out/job_receipt.sdn" "$_st/local_diff.sdn" --out "$_st/parity_diff.sdn"
+    _chk "digest difference recorded as reproducibility finding" grep -q '^reproducibility: reproducibility_finding_digest_differs$' "$_st/parity_diff.sdn"
+
+    echo "== 3. Cutover 3: Tagged debug+release receipts, signer default & semantic tag fencing =="
+    printf 'v1.0.2-rc.1\n' > "$_st/latest_tag.txt"
+    mkdir -p "$_st/outbox"
+    for _v in debug release; do
+        cat > "$_st/tag_${_v}.sdn" <<EOF
+slot: release_mac_1
+sha: 3333333333333333333333333333333333333333
+tag: v1.0.2-rc.1
+version: 1.0.2-rc.1
+policy_digest: $_pdig
+target: aarch64-apple-darwin
+variant: $_v
+artifact_path: "$_art_path"
+test_count: 12
+smoke_count: 2
+signer_cmd: "true"
+simply_outbox: "$_st/outbox"
+command: "echo built_${_v}"
+EOF
+        _chk "tagged ${_v} build defaults require_signer=1 and emits published signed Simply receipt" \
+            sh -c "sh '$MACCI_SCRIPT_DIR/macos-arm64-ci.shs' run-job --job-file '$_st/tag_${_v}.sdn' --out '$_st/tag_${_v}_out' --worker-class hosted_macos_15 --latest-tag-file '$_st/latest_tag.txt' && grep -q '^publish_action: published$' '$_st/tag_${_v}_out/simply_receipt.sdn'"
+    done
+    _chk "separate debug & release receipts stored in Simply outbox" test "$(ls "$_st/outbox"/simply-*.sdn | wc -l | tr -d ' ')" -eq 2
+
+    # Newer tag v1.0.2-rc.2 MUST succeed even when latest_tag.txt still says v1.0.2-rc.1
+    sed -e 's/v1.0.2-rc.1/v1.0.2-rc.2/g' -e 's/1.0.2-rc.1/1.0.2-rc.2/g' "$_st/tag_release.sdn" > "$_st/tag_newer.sdn"
+    _chk "newer tag v1.0.2-rc.2 allowed against older latest_tag v1.0.2-rc.1" \
+        macci_run_job --job-file "$_st/tag_newer.sdn" --out "$_st/tag_newer_out" --worker-class hosted_macos_15 --latest-tag-file "$_st/latest_tag.txt"
+
+    # Once latest_tag advances to v1.0.2-rc.2, older v1.0.2-rc.1 MUST be refused
+    printf 'v1.0.2-rc.2\n' > "$_st/latest_tag.txt"
+    _src=0
+    macci_run_job --job-file "$_st/tag_release.sdn" --out "$_st/tag_stale_out" --worker-class hosted_macos_15 --latest-tag-file "$_st/latest_tag.txt" || _src=$?
+    _chk "stale tag refused after newer tag arrives" test "$_src" -ne 0
+    _chk "stale tag disposition is superseded_stale_tag" grep -q '^disposition: superseded_stale_tag$' "$_st/tag_stale_out/job_receipt.sdn"
+    _chk "stale tag emitted no Simply receipt" test ! -f "$_st/tag_stale_out/simply_receipt.sdn"
+
+    # Unsigned Simply receipt MUST NEVER report publish_action: published
+    macci_simply_receipt --tag v1.0.2-rc.2 --sha 5555555555555555555555555555555555555555 \
+        --artifact-digest abcdef --version 1.0.2-rc.2 --test-count 1 --smoke-count 1 --duration-s 1 \
+        --variant release --signature-status unsigned_advisory --out "$_st/unsigned_simply.sdn"
+    _chk "unsigned_advisory Simply receipt held, never published" grep -q '^publish_action: held_unsigned_advisory$' "$_st/unsigned_simply.sdn"
+
+    echo "== 4. Cutover 4: Worker disconnect, partial cache, signer timeout & idempotent retry =="
+    mkdir -p "$_st/wstate/locks/worker-mac1.lock" "$_st/wstate/queue"
+    printf '999999\n' > "$_st/wstate/locks/worker-mac1.lock/pid"
+    _chk "worker-loop recovers stale lock after disconnect" \
+        macci_worker_loop --worker-id mac1 --repo "$MACCI_ROOT" --state-dir "$_st/wstate" --once
+    _chk "launchd plist generated for unprivileged account" \
+        macci_launchd_plist --user simple-ci --worker-id mac1 --repo "$MACCI_ROOT" --state-dir "$_st/wstate" --out "$_st/worker.plist"
+    _chk "launchd plist refuses root" \
+        sh -c "! sh '$MACCI_SCRIPT_DIR/macos-arm64-ci.shs' launchd-plist --user root --worker-id mac1 --repo '$MACCI_ROOT' --state-dir '$_st/wstate'"
+
+    mkdir -p "$_st/csrc1" "$_st/csrc2" "$_st/crest"
+    printf 'gen1-obj-bytes' > "$_st/csrc1/mod_a.o"
+    printf 'gen2-obj-bytes' > "$_st/csrc2/mod_a.o"
+    _chk "cache-commit gen1 succeeds" macci_cache_commit --store "$_st/cstore" --set release_1 --gen g1 --src "$_st/csrc1"
+    _chk "partial cache-commit gen2 fails closed" \
+        sh -c "! sh '$MACCI_SCRIPT_DIR/macos-arm64-ci.shs' cache-commit --store '$_st/cstore' --set release_1 --gen g2 --src '$_st/csrc2' --fail-partial"
+    _chk "cache pointer preserved at complete gen1" test "$(cat "$_st/cstore/sets/release_1/current")" = "g1"
+    _chk "cache-restore verifies sha256 and restores intact gen1 bytes" \
+        sh -c "sh '$MACCI_SCRIPT_DIR/macos-arm64-ci.shs' cache-restore --store '$_st/cstore' --set release_1 --dest '$_st/crest' && test \"\$(cat '$_st/crest/mod_a.o')\" = 'gen1-obj-bytes'"
+
+    printf 'v1.0.2-rc.3\n' > "$_st/latest_tag.txt"
+    cat > "$_st/sign_timeout.sdn" <<EOF
+slot: release_mac_1
+sha: 4444444444444444444444444444444444444444
+tag: v1.0.2-rc.3
+version: 1.0.2-rc.3
+policy_digest: $_pdig
+target: aarch64-apple-darwin
+variant: release
+artifact_path: "$_art_path"
+test_count: 15
+smoke_count: 2
+signer_cmd: "false"
+simply_outbox: "$_st/outbox"
+command: "echo built_rc3"
+EOF
+    _wrc=0
+    macci_run_job --job-file "$_st/sign_timeout.sdn" --out "$_st/sign_wait_out" --worker-class hosted_macos_15 --latest-tag-file "$_st/latest_tag.txt" || _wrc=$?
+    _chk "signer timeout exits 3 (waiting_signer)" test "$_wrc" -eq 3
+    _chk "signer timeout leaves candidate waiting_signer" grep -q '^disposition: waiting_signer$' "$_st/sign_wait_out/job_receipt.sdn"
+    _chk "Simply receipt marked held_waiting_signer" grep -q '^publish_action: held_waiting_signer$' "$_st/sign_wait_out/simply_receipt.sdn"
+    sed 's/^signer_cmd: "false"/signer_cmd: "true"/' "$_st/sign_timeout.sdn" > "$_st/sign_ok.sdn"
+    _chk "retry after signer recovery passes" macci_run_job --job-file "$_st/sign_ok.sdn" --out "$_st/sign_ok1" --worker-class hosted_macos_15 --latest-tag-file "$_st/latest_tag.txt"
+    _chk "duplicate retry is idempotent_noop" \
+        sh -c "sh '$MACCI_SCRIPT_DIR/macos-arm64-ci.shs' run-job --job-file '$_st/sign_ok.sdn' --out '$_st/sign_ok2' --worker-class hosted_macos_15 --latest-tag-file '$_st/latest_tag.txt' && grep -q '^publish_action: idempotent_noop$' '$_st/sign_ok2/simply_receipt.sdn'"
+    _chk "capacity-guard reduces compile jobs under RAM pressure" \
+        sh -c "sh '$MACCI_SCRIPT_DIR/macos-arm64-ci.shs' capacity-guard --profile local_mac_protected --simulate-free-pct 45 --simulate-disk-mib 20000 --out '$_st/cap.sdn' && grep -q '^compile_jobs: 1$' '$_st/cap.sdn' && grep -q '^link_jobs: 1$' '$_st/cap.sdn'"
+    _chk "capacity-guard blocks when temp disk below floor" \
+        sh -c "! sh '$MACCI_SCRIPT_DIR/macos-arm64-ci.shs' capacity-guard --profile hosted_macos_15 --simulate-free-pct 80 --simulate-disk-mib 512 --out '$_st/cap_disk.sdn'"
+
+    echo "== Summary: $_st_pass passed, $_st_fail failed =="
+    [ "$_st_fail" -eq 0 ]
+}
+
+cmd=${1:-help}; [ $# -gt 0 ] && shift
+case "$cmd" in
+    help|-h|--help) sed -n '2,/^set -u/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
+    policy-deployment-target) macci_policy_deployment_target ;;
+    policy-digest) macci_policy_digest ;;
+    slot-timeout) macci_slot_timeout "$@" ;;
+    select-pr) macci_select_pr "$@" ;;
+    inventory) macci_inventory "$@" ;;
+    toolchain-receipt) macci_toolchain_receipt "$@" ;;
+    check-binary) macci_check_binary "$@" ;;
+    run-checks) macci_run_checks "$@" ;;
+    capacity-guard) macci_capacity_guard "$@" ;;
+    cache-key) macci_cache_key "$@" ;;
+    cache-commit) macci_cache_commit "$@" ;;
+    cache-restore) macci_cache_restore "$@" ;;
+    sign-check) macci_sign_check "$@" ;;
+    simply-receipt) macci_simply_receipt "$@" ;;
+    run-job) macci_run_job "$@" ;;
+    compare-receipts) macci_compare_receipts "$@" ;;
+    launchd-plist) macci_launchd_plist "$@" ;;
+    worker-loop) macci_worker_loop "$@" ;;
+    --selftest) macci_selftest ;;
+    *) macci_die "unknown command '$cmd' (try: help)" ;;
+esac

@@ -9,6 +9,7 @@ use std.fs_driver.block_device.{BlockDevice}
 use std.fs_driver.error.{FsError}
 use std.common.hash.adler32.{adler32, adler32_extend}
 use std.common.string_core.{text_to_bytes}
+use std.common.text_bytes.{bytes_to_text}
 use std.thread_sffi.{mutex_raw_create, mutex_raw_lock, mutex_raw_unlock}
 use std.sffi.platform.{platform_name_raw}
 
@@ -131,15 +132,15 @@ var _owner_durable_slots: [i32] = []
 var _owner_pending_generations: [i64] = []
 var _owner_pending_slots: [i32] = []
 var _owner_pending_dirty: [bool] = []
+# The checkpoint sector as written; it must survive a failed rewrite even
+# when the device cannot read it any more.
+var _owner_pending_sectors: [[u8]] = []
 var _owner_device_dirty: [bool] = []
+# Sector a failed write left in an unknown state, and what it held before.
+# -1 = none.  Every write and flush settles it first, so there is at most one.
+var _owner_suspect_lbas: [i64] = []
+var _owner_suspect_bytes: [[u8]] = []
 var _owner_mutation_epochs: [u64] = []
-var _owner_base_blocks: [i64] = []
-var _owner_block_counts: [i64] = []
-var _owner_pending_root_bytes: [[u8]] = []
-var _owner_pending_is_v4: [bool] = []
-var _owner_pending_poisoned: [bool] = []
-var _owner_last_entries: [[DbfsNamespaceEntry]] = []
-var _owner_pending_inodes: [[u64]] = []
 var _owner_quarantined: bool = false
 
 var _owner_blob_inst_ids: [i64] = []
@@ -208,8 +209,7 @@ fn _finish_snapshot_result(value: Result<DbfsNamespaceSnapshot, FsError>)
 fn dbfs_text_to_bytes(value: text) -> [u8]:
     text_to_bytes(value)
 
-fn _dbfs_sector_bytes_to_text(buf: [u8], count: i64) -> text:
-    """Decode a NUL-padded checkpoint sector into text up to the first 0u8."""
+fn dbfs_bytes_to_text(buf: [u8], count: i64) -> text:
     var chars: [text] = []
     var i: i64 = 0
     while i < count and i < buf.len() as i64:
@@ -217,18 +217,6 @@ fn _dbfs_sector_bytes_to_text(buf: [u8], count: i64) -> text:
         if byte == 0u8:
             return chars.join("")
         chars.push(byte.chr())
-        i = i + 1
-    chars.join("")
-
-fn dbfs_bytes_to_text(buf: [u8], count: i64) -> text:
-    var chars: [text] = []
-    var i: i64 = 0
-    while i < count and i < buf.len() as i64:
-        val byte = buf[i as i32]
-        if byte == 0u8:
-            chars.push("\0")
-        else:
-            chars.push(byte.chr())
         i = i + 1
     chars.join("")
 
@@ -276,15 +264,11 @@ fn _device_register_locked(inst_id: i64, dev: BlockDevice) -> Result<bool, FsErr
     _owner_pending_generations.push(0)
     _owner_pending_slots.push(-1)
     _owner_pending_dirty.push(false)
+    _owner_pending_sectors.push([])
     _owner_device_dirty.push(false)
+    _owner_suspect_lbas.push(-1)
+    _owner_suspect_bytes.push([])
     _owner_mutation_epochs.push(1u64)
-    _owner_base_blocks.push(0)
-    _owner_block_counts.push(0)
-    _owner_pending_root_bytes.push([])
-    _owner_pending_is_v4.push(false)
-    _owner_pending_poisoned.push(false)
-    _owner_last_entries.push([])
-    _owner_pending_inodes.push([])
     Ok(true)
 
 fn _device_unregister_locked(inst_id: i64) -> Result<bool, FsError>:
@@ -299,15 +283,11 @@ fn _device_unregister_locked(inst_id: i64) -> Result<bool, FsError>:
     _owner_pending_generations.remove(idx)
     _owner_pending_slots.remove(idx)
     _owner_pending_dirty.remove(idx)
+    _owner_pending_sectors.remove(idx)
     _owner_device_dirty.remove(idx)
+    _owner_suspect_lbas.remove(idx)
+    _owner_suspect_bytes.remove(idx)
     _owner_mutation_epochs.remove(idx)
-    _owner_base_blocks.remove(idx)
-    _owner_block_counts.remove(idx)
-    _owner_pending_root_bytes.remove(idx)
-    _owner_pending_is_v4.remove(idx)
-    _owner_pending_poisoned.remove(idx)
-    _owner_last_entries.remove(idx)
-    _owner_pending_inodes.remove(idx)
     var blob_idx = _owner_blob_inst_ids.len() as i32 - 1
     while blob_idx >= 0:
         if _owner_blob_inst_ids[blob_idx] == inst_id:
@@ -325,35 +305,12 @@ fn _device_sector_size_locked(inst_id: i64) -> i64:
         return 0
     _owner_devices[idx].sector_size() as i64
 
-fn _v4_payload_sectors(block_count: i64) -> i64:
-    """Sectors per alternating V4 namespace payload slot, or 0 for legacy mode.
-
-    Arenas with fewer than 7 sectors keep the legacy single-sector DBFSNS3
-    checkpoint layout (64-entry ceiling). For 32 sectors this yields 3 sectors
-    per slot (data 1..23, slot 0 at 24..26, slot 1 at 27..29, roots 30..31).
-    """
-    if block_count < 7:
-        return 0
-    val derived = (block_count - 3) / 9
-    var per_slot = if derived < 1: 1 else: derived
-    if per_slot > 16:
-        per_slot = 16
-    while per_slot > 0 and block_count - 3 - 2 * per_slot < 1:
-        per_slot = per_slot - 1
-    per_slot
-
-fn _v4_payload_lba(base_block: i64, block_count: i64, slot: i32, sector_offset: i64) -> u64:
-    val per_slot = _v4_payload_sectors(block_count)
-    val slot0_start = base_block + block_count - 2 - 2 * per_slot
-    (slot0_start + (slot as i64) * per_slot + sector_offset) as u64
-
 fn _device_data_capacity_locked(inst_id: i64, block_count: i64) -> i64:
     val sector_size = _device_sector_size_locked(inst_id)
     if sector_size <= 0 or block_count < 4:
         return 0
-    val payload_sectors = _v4_payload_sectors(block_count)
-    val data_blocks = block_count - 3 - 2 * payload_sectors
-    if data_blocks <= 0 or data_blocks > 9223372036854775807 / sector_size:
+    val data_blocks = block_count - 3
+    if data_blocks > 9223372036854775807 / sector_size:
         return 0
     data_blocks * sector_size
 
@@ -410,12 +367,60 @@ fn _pad_sector(bytes: [u8], size: i64) -> [u8]:
         i = i + 1
     out
 
+fn _same_bytes(left: [u8], right: [u8]) -> bool:
+    if left.len() != right.len():
+        return false
+    for i in 0..left.len():
+        if left[i] != right[i]:
+            return false
+    true
+
+fn _write_sector_or_restore(idx: i32, lba: u64, before: [u8], sector: [u8]) -> Result<bool, FsError>:
+    """Write a sector whose present content (`before`) is still needed.
+
+    A device can fail a write and still have changed the sector.  Put the old
+    content back; if that fails too, the sector stays suspect and no flush
+    succeeds before it is settled.
+    """
+    val written = _owner_devices[idx].write_sector(lba, sector)
+    if written.is_ok() and written.unwrap():
+        return Ok(true)
+    _owner_suspect_lbas[idx] = lba as i64
+    _owner_suspect_bytes[idx] = before
+    val _restored = _settle_suspect_sector(idx)
+    Err(FsError.IoError(code: 0u32))
+
+fn _settle_suspect_sector(idx: i32) -> Result<bool, FsError>:
+    """Make the suspect sector hold its old content; Err while that fails.
+
+    Reads first: a sector the failed write left alone is not written again,
+    since that could damage the only good copy.
+    """
+    if _owner_suspect_lbas[idx] < 0:
+        return Ok(true)
+    val lba = _owner_suspect_lbas[idx] as u64
+    val expected = _owner_suspect_bytes[idx]
+    # Even an unchanged sector may be so only in the device cache.
+    _owner_device_dirty[idx] = true
+    val present = _owner_devices[idx].read_sector(lba)
+    if present.is_err() or not _same_bytes(present.unwrap(), expected):
+        val written = _owner_devices[idx].write_sector(lba, expected)
+        if written.is_err() or not written.unwrap():
+            return Err(FsError.IoError(code: 0u32))
+        val read_back = _owner_devices[idx].read_sector(lba)
+        if read_back.is_err() or not _same_bytes(read_back.unwrap(), expected):
+            return Err(FsError.IoError(code: 0u32))
+    _owner_suspect_lbas[idx] = -1
+    _owner_suspect_bytes[idx] = []
+    Ok(true)
+
 fn _write_bytes(inst_id: i64, base_block: i64, block_count: i64, offset: i64, data: [u8]) -> Result<i64, FsError>:
     val idx = _owner_idx(inst_id)
     if idx < 0:
         return Err(FsError.Unsupported)
     if not _range_within(offset, data.len() as i64, _device_data_capacity_locked(inst_id, block_count)):
         return Err(FsError.TooLarge)
+    _settle_suspect_sector(idx)?
     val sector_size = _device_sector_size_locked(inst_id)
     var written: i64 = 0
     while written < data.len() as i64:
@@ -432,14 +437,20 @@ fn _write_bytes(inst_id: i64, base_block: i64, block_count: i64, offset: i64, da
                     return Err(FsError.Corrupt)
                 _pad_sector(bytes, sector_size)
             Err(_): return Err(FsError.IoError(code: 0u32))
+        # An append in place: the sector also holds committed bytes.
+        val in_place = sector_index * sector_size < _owner_next_offsets[idx]
+        val before = if in_place: _pad_sector(sector, sector_size) else: []
         var pos = intra
         while pos < sector_size and written < data.len() as i64:
             sector[pos as i32] = data[written as i32]
             pos = pos + 1
             written = written + 1
-        val write_result = _owner_devices[idx].write_sector(lba, sector)
-        if write_result.is_err() or not write_result.unwrap():
-            return Err(FsError.IoError(code: 0u32))
+        if in_place:
+            _write_sector_or_restore(idx, lba, before, sector)?
+        else:
+            val write_result = _owner_devices[idx].write_sector(lba, sector)
+            if write_result.is_err() or not write_result.unwrap():
+                return Err(FsError.IoError(code: 0u32))
         # Any accepted device write requires a real flush before durability can
         # be acknowledged.  This includes unbound passthrough writes, which do
         # not publish a namespace generation.
@@ -461,6 +472,8 @@ fn _device_read_bytes_locked(inst_id: i64, base_block: i64, block_count: i64, of
         val sector_index = absolute / sector_size
         val intra = absolute - sector_index * sector_size
         val lba = (base_block + 1 + sector_index) as u64
+        if _owner_suspect_lbas[idx] == lba as i64:
+            _settle_suspect_sector(idx)?
         val read_result = _owner_devices[idx].read_sector(lba)
         if read_result.is_err():
             return Err(FsError.IoError(code: 0u32))
@@ -586,7 +599,11 @@ fn _encode_snapshot(generation: i64, entries: [DbfsNamespaceEntry], sector_size:
             return Err(FsError.InvalidArg)
         body_lines.push(_entry_line(entry))
     val body = body_lines.join("")
-    val checksum = adler32(dbfs_text_to_bytes(body))
+    val body_bytes = dbfs_text_to_bytes(body)
+    if body != "" and bytes_to_text(body_bytes) == "":
+        # A name that is not UTF-8 would not be found again after a remount.
+        return Err(FsError.InvalidArg)
+    val checksum = adler32(body_bytes)
     val encoded = "DBFSNS3|" + generation.to_text() + "|" + checksum.to_text() + "\n" + body + "DBFSEND\n"
     val bytes = dbfs_text_to_bytes(encoded)
     if bytes.len() as i64 > sector_size:
@@ -599,98 +616,60 @@ fn _sector_nonzero(bytes: [u8]) -> bool:
             return true
     false
 
-fn _entry_equals(a: DbfsNamespaceEntry, b: DbfsNamespaceEntry) -> bool:
-    a.inode_id == b.inode_id and
-        a.content_generation == b.content_generation and
-        a.is_dir == b.is_dir and
-        a.size == b.size and
-        a.blob_offset == b.blob_offset and
-        a.blob_length == b.blob_length and
-        a.blob_checksum == b.blob_checksum and
-        a.path == b.path
-
-fn _entries_contain_exact(list: [DbfsNamespaceEntry], target: DbfsNamespaceEntry) -> bool:
-    for item in list:
-        if _entry_equals(item, target):
-            return true
-    false
-
-fn _u64_list_contains(list: [u64], value: u64) -> bool:
-    for item in list:
-        if item == value:
-            return true
-    false
-
-fn _check_pure_unlink_busy_locked(idx: i32, entries: [DbfsNamespaceEntry]) -> bool:
-    if not _owner_pending_dirty[idx]:
+fn _sector_has_v4_root(bytes: [u8]) -> bool:
+    """A checkpoint sector written by the short-lived DBFSNS4 layout, which
+    keeps its namespace in other sectors than this one."""
+    val marker = dbfs_text_to_bytes("DBFSNS4|")
+    if bytes.len() < marker.len():
         return false
-    val prev = _owner_last_entries[idx]
-    if entries.len() + 1 != prev.len():
-        return false
-    var missing_count: i64 = 0
-    var removed_inode: u64 = 0u64
-    for old_entry in prev:
-        if not _entries_contain_exact(entries, old_entry):
-            missing_count = missing_count + 1
-            removed_inode = old_entry.inode_id
-    if missing_count != 1:
-        return false
-    for new_entry in entries:
-        if not _entries_contain_exact(prev, new_entry):
+    for i in 0..marker.len():
+        if bytes[i] != marker[i]:
             return false
-    val pending = _owner_pending_inodes[idx]
-    for pid in pending:
-        if pid != removed_inode:
-            return true
-    false
+    true
 
-fn _record_pending_inodes_locked(idx: i32, entries: [DbfsNamespaceEntry]):
-    val prev = _owner_last_entries[idx]
-    var pending = _owner_pending_inodes[idx]
-    for entry in entries:
-        if not _entries_contain_exact(prev, entry):
-            if not _u64_list_contains(pending, entry.inode_id):
-                pending.push(entry.inode_id)
-    for old_entry in prev:
-        if not _entries_contain_exact(entries, old_entry):
-            if not _u64_list_contains(pending, old_entry.inode_id):
-                pending.push(old_entry.inode_id)
-    _owner_pending_inodes[idx] = pending
-    _owner_last_entries[idx] = entries
+fn _checkpoint_line_text(raw: [u8]) -> text:
+    """A checkpoint line as text.  A name that is not UTF-8 is replaced by
+    /invalid-name-<inode>, so that it cannot make the volume unreadable."""
+    val line = bytes_to_text(raw)
+    if line != "" or raw.len() == 0:
+        return line
+    var name_at = raw.len()
+    while name_at > 0 and raw[name_at - 1] != 124u8:
+        name_at = name_at - 1
+    val fields = bytes_to_text(raw.slice(0, name_at))
+    val parts: [text] = fields.split("|")
+    if parts.len() < 2:
+        return ""
+    fields + "/invalid-name-" + parts[1]
 
-fn _encode_v4_payload(entries: [DbfsNamespaceEntry], sector_size: i64, per_slot: i64, data_capacity: i64) -> Result<[u8], FsError>:
-    if not _entries_unique(entries):
-        return Err(FsError.TooLarge)
-    var body_lines: [text] = []
-    for entry in entries:
-        if not _valid_entry_shape(entry, data_capacity):
-            return Err(FsError.InvalidArg)
-        body_lines.push(_entry_line(entry))
-    body_lines.push("DBFSEND\n")
-    val bytes = dbfs_text_to_bytes(body_lines.join(""))
-    val max_bytes = per_slot * sector_size
-    if bytes.len() as i64 > max_bytes:
-        return Err(FsError.TooLarge)
-    Ok(bytes)
-
-fn _encode_v4_root(generation: i64, slot: i32, sector_count: i64, payload_len: i64, payload_checksum: i64, sector_size: i64) -> [u8]:
-    val core = "DBFSNS4|" + generation.to_text() + "|" + slot.to_text() + "|" +
-        sector_count.to_text() + "|" + payload_len.to_text() + "|" + payload_checksum.to_text()
-    val root_checksum = adler32(dbfs_text_to_bytes(core))
-    val encoded = core + "|" + root_checksum.to_text() + "\n"
-    _pad_sector(dbfs_text_to_bytes(encoded), sector_size)
-
-fn _decode_entry_lines(
-    inst_id: i64, base_block: i64, block_count: i64, lines: [text],
-    start_index: i32, has_file_generations: bool, enforce_max_entries: bool
-) -> Option<([DbfsNamespaceEntry], [text])>:
-    var body_lines: [text] = []
+fn _decode_snapshot(inst_id: i64, base_block: i64, block_count: i64, bytes: [u8]) -> Option<DbfsNamespaceSnapshot>:
+    var lines: [text] = []
+    var line_starts: [i64] = []
+    var line_start: i64 = 0
+    var at: i64 = 0
+    while at < bytes.len() and bytes[at] != 0u8:
+        if bytes[at] == 10u8:
+            lines.push(_checkpoint_line_text(bytes.slice(line_start, at)))
+            line_starts.push(line_start)
+            line_start = at + 1
+        at = at + 1
+    lines.push(_checkpoint_line_text(bytes.slice(line_start, at)))
+    line_starts.push(line_start)
+    if lines.len() < 2 or (not lines[0].starts_with("DBFSNS2|") and
+            not lines[0].starts_with("DBFSNS3|")):
+        return None
+    val has_file_generations = lines[0].starts_with("DBFSNS3|")
+    val header: [text] = lines[0].split("|")
+    if header.len() != 3:
+        return None
+    val generation = header[1].to_int() ?? -1
+    val expected_checksum = header[2].to_int() ?? -1
+    if generation <= 0 or expected_checksum < 0:
+        return None
     var entries: [DbfsNamespaceEntry] = []
     var found_end = false
-    var i: i32 = start_index
-    while i < lines.len() as i32:
-        if enforce_max_entries and entries.len() as i64 > DBFS_NAMESPACE_MAX_ENTRIES:
-            return None
+    var i: i32 = 1
+    while i < lines.len() as i32 and entries.len() as i64 <= DBFS_NAMESPACE_MAX_ENTRIES:
         val line = lines[i]
         if line == "DBFSEND":
             found_end = true
@@ -722,18 +701,13 @@ fn _decode_entry_lines(
                 not _valid_entry_shape(entry, _device_data_capacity_locked(inst_id, block_count)):
             return None
         entries.push(entry)
-        body_lines.push(line)
         i = i + 1
-    if not found_end or not _entries_unique(entries):
+    if not found_end or entries.len() as i64 > DBFS_NAMESPACE_MAX_ENTRIES or not _entries_unique(entries):
         return None
-    if enforce_max_entries and entries.len() as i64 > DBFS_NAMESPACE_MAX_ENTRIES:
+    # Over the stored bytes: text made from them may differ (replaced names).
+    if adler32(bytes.slice(line_starts[1], line_starts[i])) != expected_checksum:
         return None
-    Some((entries, body_lines))
 
-fn _validate_entries_and_snapshot(
-    inst_id: i64, base_block: i64, block_count: i64, generation: i64,
-    entries: [DbfsNamespaceEntry]
-) -> Option<DbfsNamespaceSnapshot>:
     var next_inode: u64 = 2u64
     var next_offset: i64 = 0
     for entry in entries:
@@ -749,83 +723,6 @@ fn _validate_entries_and_snapshot(
             next_inode = entry.inode_id + 1u64
     Some(DbfsNamespaceSnapshot(generation: generation, next_inode: next_inode, next_offset: next_offset, entries: entries))
 
-fn _decode_v4_snapshot(
-    inst_id: i64, base_block: i64, block_count: i64, header_line: text
-) -> Option<DbfsNamespaceSnapshot>:
-    val idx = _owner_idx(inst_id)
-    val per_slot = _v4_payload_sectors(block_count)
-    val sector_size = _device_sector_size_locked(inst_id)
-    if idx < 0 or per_slot <= 0 or sector_size <= 0:
-        return None
-    val header: [text] = header_line.split("|")
-    if header.len() != 7:
-        return None
-    val generation = header[1].to_int() ?? -1
-    val slot = header[2].to_int() ?? -1
-    val sector_count = header[3].to_int() ?? -1
-    val payload_len = header[4].to_int() ?? -1
-    val payload_checksum = header[5].to_int() ?? -1
-    val root_checksum = header[6].to_int() ?? -1
-    if generation <= 0 or (slot != 0 and slot != 1) or sector_count <= 0 or
-            sector_count > per_slot or payload_len <= 0 or
-            payload_len > sector_count * sector_size or
-            payload_checksum < 0 or root_checksum < 0:
-        return None
-    val core = header[0] + "|" + header[1] + "|" + header[2] + "|" +
-        header[3] + "|" + header[4] + "|" + header[5]
-    if adler32(dbfs_text_to_bytes(core)) != root_checksum:
-        return None
-    var payload_bytes: [u8] = []
-    var s: i64 = 0
-    while s < sector_count:
-        val sec_r = _owner_devices[idx].read_sector(_v4_payload_lba(base_block, block_count, slot as i32, s))
-        if sec_r.is_err():
-            return None
-        val sec = sec_r.unwrap()
-        if sec.len() as i64 < sector_size:
-            return None
-        var p: i64 = 0
-        while p < sector_size and (payload_bytes.len() as i64) < payload_len:
-            payload_bytes.push(sec[p as i32])
-            p = p + 1
-        s = s + 1
-    if payload_bytes.len() as i64 != payload_len:
-        return None
-    if adler32(payload_bytes) != payload_checksum:
-        return None
-    val payload_text = _dbfs_sector_bytes_to_text(payload_bytes, payload_len)
-    val payload_lines: [text] = payload_text.split("\n")
-    val decoded = _decode_entry_lines(inst_id, base_block, block_count, payload_lines, 0, true, false)
-    val entries = match decoded:
-        Some(pair): pair.0
-        None: return None
-    _validate_entries_and_snapshot(inst_id, base_block, block_count, generation, entries)
-
-fn _decode_snapshot(inst_id: i64, base_block: i64, block_count: i64, bytes: [u8]) -> Option<DbfsNamespaceSnapshot>:
-    val text_data = _dbfs_sector_bytes_to_text(bytes, bytes.len() as i64)
-    val lines: [text] = text_data.split("\n")
-    if lines.len() >= 1 and lines[0].starts_with("DBFSNS4|"):
-        return _decode_v4_snapshot(inst_id, base_block, block_count, lines[0])
-    if lines.len() < 2 or (not lines[0].starts_with("DBFSNS2|") and
-            not lines[0].starts_with("DBFSNS3|")):
-        return None
-    val has_file_generations = lines[0].starts_with("DBFSNS3|")
-    val header: [text] = lines[0].split("|")
-    if header.len() != 3:
-        return None
-    val generation = header[1].to_int() ?? -1
-    val expected_checksum = header[2].to_int() ?? -1
-    if generation <= 0 or expected_checksum < 0:
-        return None
-    val decoded = _decode_entry_lines(inst_id, base_block, block_count, lines, 1, has_file_generations, true)
-    val (entries, body_lines) = match decoded:
-        Some(pair): pair
-        None: return None
-    val body = if body_lines.len() == 0: "" else: body_lines.join("\n") + "\n"
-    if adler32(dbfs_text_to_bytes(body)) != expected_checksum:
-        return None
-    _validate_entries_and_snapshot(inst_id, base_block, block_count, generation, entries)
-
 fn _device_recover_locked(inst_id: i64, base_block: i64, block_count: i64) -> Result<DbfsNamespaceSnapshot, FsError>:
     _advance_mutation_epoch_locked(inst_id)
     val idx = _owner_idx(inst_id)
@@ -837,6 +734,11 @@ fn _device_recover_locked(inst_id: i64, base_block: i64, block_count: i64) -> Re
         return Err(FsError.IoError(code: 0u32))
     val slot0_bytes = slot0_result.unwrap()
     val slot1_bytes = slot1_result.unwrap()
+    # Refuse, never fall back: the other slot can still hold a valid but older
+    # DBFSNS3 checkpoint, and mounting it would hide acknowledged data.
+    # Bug: dbfs_v4_layout_loses_newest_v3_checkpoint_2026-12-31
+    if _sector_has_v4_root(slot0_bytes) or _sector_has_v4_root(slot1_bytes):
+        return Err(FsError.Unsupported)
     val slot0 = _decode_snapshot(inst_id, base_block, block_count, slot0_bytes)
     val slot1 = _decode_snapshot(inst_id, base_block, block_count, slot1_bytes)
     var chosen_slot: i32 = -1
@@ -862,13 +764,9 @@ fn _device_recover_locked(inst_id: i64, base_block: i64, block_count: i64) -> Re
     _owner_pending_slots[idx] = -1
     _owner_pending_dirty[idx] = false
     _owner_device_dirty[idx] = false
-    _owner_base_blocks[idx] = base_block
-    _owner_block_counts[idx] = block_count
-    _owner_pending_root_bytes[idx] = []
-    _owner_pending_is_v4[idx] = false
-    _owner_pending_poisoned[idx] = false
-    _owner_last_entries[idx] = chosen.entries
-    _owner_pending_inodes[idx] = []
+    _owner_suspect_lbas[idx] = -1
+    _owner_suspect_bytes[idx] = []
+    _owner_pending_sectors[idx] = []
     _owner_next_offsets[idx] = chosen.next_offset
     for entry in chosen.entries:
         if not entry.is_dir:
@@ -880,8 +778,6 @@ fn _device_persist_namespace_locked(inst_id: i64, base_block: i64, block_count: 
     val idx = _owner_idx(inst_id)
     if idx < 0:
         return Err(FsError.Unsupported)
-    if _check_pure_unlink_busy_locked(idx, entries):
-        return Err(FsError.Busy)
     val generation = if _owner_pending_dirty[idx]:
         _owner_pending_generations[idx]
     else:
@@ -893,96 +789,43 @@ fn _device_persist_namespace_locked(inst_id: i64, base_block: i64, block_count: 
     else:
         if _owner_durable_slots[idx] == 0: 1 else: 0
     val sector_size = _device_sector_size_locked(inst_id)
-    val data_capacity = _device_data_capacity_locked(inst_id, block_count)
-    val per_slot = _v4_payload_sectors(block_count)
-    if per_slot > 0:
-        val payload_r = _encode_v4_payload(entries, sector_size, per_slot, data_capacity)
-        if payload_r.is_err():
-            return Err(payload_r.unwrap_err())
-        val payload_bytes = payload_r.unwrap()
-        val payload_len = payload_bytes.len() as i64
-        val sector_count = (payload_len + sector_size - 1) / sector_size
-        val payload_checksum = adler32(payload_bytes)
-        val root_bytes = _encode_v4_root(generation, slot, sector_count, payload_len, payload_checksum, sector_size)
-        var s: i64 = 0
-        while s < sector_count:
-            var sec: [u8] = []
-            val start = s * sector_size
-            var p: i64 = 0
-            while p < sector_size:
-                if start + p < payload_len:
-                    sec.push(payload_bytes[(start + p) as i32])
-                else:
-                    sec.push(0u8)
-                p = p + 1
-            val w = _owner_devices[idx].write_sector(_v4_payload_lba(base_block, block_count, slot, s), sec)
-            if w.is_err() or not w.unwrap():
-                if s > 0:
-                    _owner_pending_poisoned[idx] = true
-                return Err(FsError.IoError(code: 0u32))
-            s = s + 1
-        val rw = _owner_devices[idx].write_sector(_namespace_lba(base_block, block_count, slot), root_bytes)
-        if rw.is_err() or not rw.unwrap():
-            _owner_pending_poisoned[idx] = true
-            return Err(FsError.IoError(code: 0u32))
-        _owner_base_blocks[idx] = base_block
-        _owner_block_counts[idx] = block_count
-        _owner_pending_root_bytes[idx] = root_bytes
-        _owner_pending_is_v4[idx] = true
-        _owner_pending_poisoned[idx] = false
-        _owner_device_dirty[idx] = true
-        _owner_pending_generations[idx] = generation
-        _owner_pending_slots[idx] = slot
-        _owner_pending_dirty[idx] = true
-        _record_pending_inodes_locked(idx, entries)
-        return Ok(generation)
-    val encoded = _encode_snapshot(generation, entries, sector_size, data_capacity)
+    val encoded = _encode_snapshot(generation, entries, sector_size, _device_data_capacity_locked(inst_id, block_count))
     if encoded.is_err():
         return Err(encoded.unwrap_err())
-    val write_result = _owner_devices[idx].write_sector(_namespace_lba(base_block, block_count, slot), encoded.unwrap())
-    if write_result.is_err() or not write_result.unwrap():
-        return Err(FsError.IoError(code: 0u32))
-    _owner_base_blocks[idx] = base_block
-    _owner_block_counts[idx] = block_count
-    _owner_pending_root_bytes[idx] = []
-    _owner_pending_is_v4[idx] = false
-    _owner_pending_poisoned[idx] = false
+    _settle_suspect_sector(idx)?
+    val lba = _namespace_lba(base_block, block_count, slot)
+    var before = _owner_pending_sectors[idx]
+    if not _owner_pending_dirty[idx]:
+        # An unreadable slot holds nothing to save, and a write can heal it:
+        # zeros are an empty slot, which recovery never chooses.
+        val present = _owner_devices[idx].read_sector(lba)
+        before = _pad_sector(if present.is_err(): [] else: present.unwrap(), sector_size)
+    val sector = encoded.unwrap()
+    _write_sector_or_restore(idx, lba, before, sector)?
     _owner_device_dirty[idx] = true
     _owner_pending_generations[idx] = generation
     _owner_pending_slots[idx] = slot
     _owner_pending_dirty[idx] = true
-    _record_pending_inodes_locked(idx, entries)
+    _owner_pending_sectors[idx] = sector
     Ok(generation)
 
 fn _device_flush_locked(inst_id: i64) -> Result<bool, FsError>:
     val idx = _owner_idx(inst_id)
     if idx < 0:
         return Err(FsError.Unsupported)
-    if _owner_pending_poisoned[idx]:
-        return Err(FsError.IoError(code: 0u32))
+    _settle_suspect_sector(idx)?
     if not _owner_device_dirty[idx]:
         return Ok(true)
     val flush_result = _owner_devices[idx].flush()
     if flush_result.is_err() or not flush_result.unwrap():
         return Err(FsError.IoError(code: 0u32))
-    if _owner_pending_dirty[idx] and _owner_pending_is_v4[idx]:
-        val root_lba = _namespace_lba(_owner_base_blocks[idx], _owner_block_counts[idx], _owner_pending_slots[idx])
-        val root_write = _owner_devices[idx].write_sector(root_lba, _owner_pending_root_bytes[idx])
-        if root_write.is_err() or not root_write.unwrap():
-            return Err(FsError.IoError(code: 0u32))
-        val root_flush = _owner_devices[idx].flush()
-        if root_flush.is_err() or not root_flush.unwrap():
-            return Err(FsError.IoError(code: 0u32))
     if _owner_pending_dirty[idx]:
         _owner_durable_generations[idx] = _owner_pending_generations[idx]
         _owner_durable_slots[idx] = _owner_pending_slots[idx]
         _owner_pending_generations[idx] = 0
         _owner_pending_slots[idx] = -1
         _owner_pending_dirty[idx] = false
-        _owner_pending_root_bytes[idx] = []
-        _owner_pending_is_v4[idx] = false
-        _owner_pending_poisoned[idx] = false
-        _owner_pending_inodes[idx] = []
+        _owner_pending_sectors[idx] = []
     _owner_device_dirty[idx] = false
     Ok(true)
 

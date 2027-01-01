@@ -39,6 +39,7 @@ use compiler.mir._MirLowering.returned_struct_free_structs_v1.*
 use compiler.mir._MirLowering.returned_struct_free_arrays_v1.*
 use compiler.mir._MirLowering.returned_struct_free_objects_v1.*
 use compiler.mir._MirLowering.returned_struct_owner_token_v1.*
+use compiler.mir._MirLowering.struct_refill_v2.*
 
 # `fresh_array_returns` / scan layout of an array of bool / integer / float: the buffer is released,
 # there is no element block (seed #14411).
@@ -1515,6 +1516,21 @@ impl MirLowering:
                         self.scan_rc3_struct_overwrite_let_v1(fn_, pblk, pbi, psi, pstmt, psid, pinit, body_ix, val_blk_idx, val_stmt_idx, val_layouts, val_inners, block_queue)
                     psi = psi + 1
                 pbi = pbi + 1
+        if not rc3_temp_ok:
+            var rbi = 0
+            while rbi < block_queue.len():
+                val rblk: HirBlock = block_queue[rbi]
+                rbi = rbi + 1
+                var rsi = 0
+                while rsi < rblk.stmts.len():
+                    val rstmt: HirStmt = rblk.stmts[rsi]
+                    val rsid = rsf_let_symbol_id_v1(rstmt.kind)
+                    if rsid >= 0 and not param_ids.has(rsid):
+                        val rinit = rsf_let_init_v1(rstmt.kind, fallback_expr)
+                        self.rsf_record_proven_fresh_struct_let_v3(fn_, rstmt, rsid, rinit)
+                        self.plan_struct_refill_v2(fn_, rstmt, rsid, rinit, body_ix)
+                        self.plan_dict_struct_v3(fn_, rstmt, rsid, rinit, body_ix)
+                    rsi = rsi + 1
         var bi = 0
         while bi < block_queue.len():
             val blk: HirBlock = block_queue[bi]
@@ -1525,8 +1541,6 @@ impl MirLowering:
                 val sid = rsf_let_symbol_id_v1(stmt.kind)
                 if sid >= 0 and not param_ids.has(sid) and not _rsf_rc3_struct_overwrite_layout_v1.has(sid) and not _rsf_rc3_dead_moved_into_overwrite_v1.has(sid):
                     val init_expr = rsf_let_init_v1(stmt.kind, fallback_expr)
-                    if not rc3_temp_ok:
-                        self.plan_struct_refill_v1(fn_, stmt, sid, init_expr, body_ix)
                     val direct_link = self.rsf_expr_direct_call_link_v1(init_expr)
                     val norm_direct_link = direct_link.replace("::", ".")
                     if scan_tuples and self.fresh_scalar_tuple_returns.has(direct_link):
@@ -2070,10 +2084,12 @@ impl MirLowering:
         self.rsf_record_object_unscoped_v1(sym_id, bound_local)
 
     me maybe_register_struct_return_let_v1(sym_id: i64, init_expr: HirExpr, init_local: LocalId, bound_local: LocalId):
-        self.start_struct_refill_v1(sym_id)
         # maybe_register_literal_object_let_v1 consumes the literal dest, so read it first.
-        # confirm_param_bind_let_v1 clears last_array_value_copy_local, so capture it first too.
+        # confirm_param_bind_let_v1 clears last_struct_value_copy_local & last_array_value_copy_local, so capture them first too.
         val literal_dest = self.last_literal_object_local
+        val struct_copy_dest = self.last_struct_value_copy_local
+        val let_copied = bound_local.id >= 0 and bound_local.id != init_local.id and struct_copy_dest == bound_local.id
+        self.start_struct_refill_v2(sym_id, init_expr, init_local, bound_local, literal_dest, let_copied)
         val array_copy_dest = self.last_array_value_copy_local
         val bind_copied = self.confirm_param_bind_let_v1(sym_id, init_local, bound_local)
         self.maybe_register_literal_object_let_v1(sym_id, init_local, bound_local)

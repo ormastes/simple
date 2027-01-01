@@ -114,3 +114,19 @@ The review used selected source paths at the following revisions. Refresh the ba
 | [SLSA build requirements](https://slsa.dev/spec/v1.2/build-requirements) and [IETF RATS](https://www.rfc-editor.org/rfc/rfc9334.html) | Separate trusted build controls, platform evidence, appraisal and policy decisions. |
 
 These references guide the design. The plan makes no certification claim. External products are benchmarks, protocol peers or test oracles. The strict production path uses compiled Simple with audited OS and device boundaries.
+
+## Progress 2027-01-01 (release/1.0.0 @ 03bb68b7)
+
+Landed foundation slices (advisory/dry-run until admin secrets, LAN host, and signer deployment are provisioned):
+
+| PR | Commit | Scope |
+|---|---|---|
+| `#22856` | `be39dd7403a5` | `scripts/ci/windows-msvc-worker.shs` (`preflight` + Job Object `run-task`), `windows-2025` alignment across `windows-build.yml`, `rr-remote-build.yml`, `platform-wide-rc.yml` |
+| `#22857` | `3e9f85996d50` | `config/ci/simple_ci_policy.sdn` (20 slots, 600s budget), `scripts/ci/simple-ci-plan.shs`, `emit-simply-tag-event.shs`, `.github/workflows/simple-ci-controller.yml` (report-only) |
+| `#22861` | `c30f4eb5c35c` | `src/app/cache_gateway/` hardened for 4 retained sets (`main_1`/`main_2`/`release_1`/`release_2`), atomic swap, rollback, lease protection, Mode A publish |
+| `#22868` | `b583adb9f97f` | `config/ci/ci_home_arpa.sdn`, `scripts/ci/{setup-ci-server,setup-windows-msvc-worker,check-gh-ci-readiness}.shs` |
+| `#22869` | `03bb68b706b5` | Pure-Simple CI server (`src/app/ci/{slot_ledger_v1,check_plan_v1,execution_receipt_v1,server_v1,main}.spl`) extending `ci_v1.spl` & `pipeline_runner.spl` (14/14 spec PASS on `rc-1.0.0-rc.86`) |
+| `#22870` | `c56cf9079f98` | Scoped sync of 45 CI config/workflow/script files onto `main` so GitHub Actions registers workflows |
+| `simply#51` | `f1800e9c5e98` | `ormastes/simply` tag-only receiver (`.github/workflows/ci-tag-status.yml`, `scripts/ingest_release_tag_ci.sh`, `client_payload.payload` envelope, 82/82 PASS, dry-run `53095526410` PASS) |
+
+**Still open / unprovisioned:** Linux C0.5 containment axes and embedded `python3` launcher removal, physical `ci.home.arpa` host provisioning, central KMS/Authenticode signer deployment, 6 GitHub secrets (`CACHE_GATEWAY_URL`, `CACHE_GATEWAY_TOKEN_ID`, `CACHE_GATEWAY_SECRET`, `CACHE_GATEWAY_ROOT`, `PROMOTION_SIGNING_KEY`, `SIMPLY_DISPATCH_TOKEN`), and 2 repo variables (`SCHEDULED_RC_PUBLISH`, `CACHE_APPROVED_WORKFLOW_DIGEST`).

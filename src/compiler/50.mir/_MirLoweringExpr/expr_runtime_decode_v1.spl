@@ -178,6 +178,14 @@ impl MirLowering:
     fn local_is_untyped_list_v1(local_id: i64) -> bool:
         if val known = self.find_local_hir_type(local_id): self.hir_is_untyped_list_v1(known) else: false
 
+    fn local_holds_any_values_v1(local_id: i64) -> bool:
+        """An untyped list, or a dict declared with `any` values."""
+        if val known = self.find_local_hir_type(local_id):
+            match known.kind:
+                case HirTypeKind.Dict(_, value): return value.kind == HirTypeKind.Any
+                case _: return self.hir_is_untyped_list_v1(known)
+        false
+
     fn literal_element_word_v1(local: LocalId) -> text:
         """What a lowered element is, as far as its local tells."""
         if self.local_is_str(local): return "text"
@@ -288,7 +296,7 @@ impl MirLowering:
         # A `list` holds elements of any kind: one store says nothing about the others.
         # Bug: native_declared_list_local_takes_first_element_kind_2026-12-24
         self.infer_empty_array_elem_hir_type(container, value_local)
-        val holds_any = self.local_is_untyped_list_v1(container.id)
+        val holds_any = self.local_holds_any_values_v1(container.id)
         val vt = if holds_any: None else: self.local_mir_type_of(value_local)
         # Presence test does not unwrap; .kind and the concrete
         # runtime_elem_value_type slot need the payload (4710b22a991 class).
@@ -649,6 +657,115 @@ impl MirLowering:
         b_go.switch_to_block(go_block)
         self.builder = b_go
 
+    fn local_list_may_hold_other_kinds_v1(list: LocalId) -> bool:
+        """A `list`. A variable that was declared `list` counts by its declaration: the
+        kind recorded for it is the one stored last in the text of the program, which
+        may be in a branch that did not run."""
+        for slot in 0..self.local_symbol_values.len():
+            if self.local_symbol_values[slot].id == list.id:
+                if val declared = self.symbols.get_symbol_type_raw(self.local_symbol_ids[slot]):
+                    if self.hir_is_untyped_list_v1(declared): return true
+        if val known = self.find_local_hir_type(list.id):
+            match known.kind:
+                case HirTypeKind.Array(element, _):
+                    return match element.kind:
+                        case HirTypeKind.Any | HirTypeKind.Str | HirTypeKind.Float(_) | HirTypeKind.Bool: true
+                        case HirTypeKind.Int(width, signed): width == 8 and not signed
+                        case _: false
+                case _: ()
+        false
+
+    fn is_integer_list_type_v1(type_: HirType) -> bool:
+        match type_.kind:
+            case HirTypeKind.Array(element, _): element.kind == HirTypeKind.Int(64, true)
+            case _: false
+
+    me check_list_at_integer_list_v1(list: LocalId, declared: HirType):
+        """A `list` enters a place declared `[i64]`: stop when an element is not an
+        integer. The readers behind the place take each word as an integer, so a
+        text there gave an address. The packed storage of a `[u8]`
+        stops as well: these readers take a byte as a stored word (200 gave 25).
+        The place decides, not the use: a list that is only counted stops too, as a text
+        does that enters a float place.
+        Bug: list_read_without_type_gives_wrong_values_2026-12-31"""
+        if not self.is_integer_list_type_v1(declared) or not self.packed_f64_lane_target_v1() or not self.local_list_may_hold_other_kinds_v1(list):
+            return
+        val done_block = self.skip_small_integer_list_v1(list)
+        val walk = self.begin_list_walk_v1(list)
+        val word = self.lower_any_runtime_index_get(list, walk.counter)
+        self.emit_integer_element_check_v1(word, true)
+        var b = self.builder
+        val same = b.emit_binop(MirBinOp.Eq, mir_operand_copy(walk.word), mir_operand_copy(word), MirType.bool())
+        val next_block = b.new_block(Some("list_entry_next"))
+        val stop_block = b.new_block(Some("list_entry_packed"))
+        b.terminate_if(mir_operand_copy(same), next_block, stop_block)
+        b.switch_to_block(stop_block)
+        self.builder = b
+        self.emit_runtime_panic_unreachable("a list with the storage of another number type is given where [i64] is needed")
+        b = self.builder
+        b.switch_to_block(next_block)
+        self.builder = b
+        self.end_list_walk_v1(walk)
+        b = self.builder
+        b.terminate_goto(done_block)
+        b.switch_to_block(done_block)
+        self.builder = b
+
+    me skip_small_integer_list_v1(list: LocalId) -> BlockId:
+        """Go to the returned block when each stored word of `list` is an immediate integer
+        (tag 0), else go on here. The loop only joins the words: about 0.4 ns
+        for each, against 18 ns with a call for each word.
+        The header is `RtCoreArray` (runtime_native.c): the storage flags are in byte 1."""
+        val word_type = MirType.i64()
+        # The low half has the tag. A loaded 64-bit word would count as a possible number
+        # box, with a retain and a release for each element.
+        val half_type = MirType(kind: MirTypeKind.U32)
+        val address_of = MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [word_type], return_type: word_type, is_variadic: false)))
+        val header_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_array_header_ptr"), address_of), call_origin: MirCallOrigin.Runtime)
+        val data_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_array_data_ptr"), address_of), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        val header = b.emit_call_value(header_fn, [mir_operand_copy(list)], word_type)
+        val head_block = b.new_block(Some("list_words_head"))
+        val ready_block = b.new_block(Some("list_words_ready"))
+        val cond_block = b.new_block(Some("list_words_cond"))
+        val body_block = b.new_block(Some("list_words_body"))
+        val exit_block = b.new_block(Some("list_words_exit"))
+        val slow_block = b.new_block(Some("list_words_slow"))
+        val done_block = b.new_block(Some("list_words_done"))
+        val present = b.emit_binop(MirBinOp.Ne, mir_operand_copy(header), mir_operand_const_int(0), MirType.bool())
+        b.terminate_if(mir_operand_copy(present), head_block, slow_block)
+        b.switch_to_block(head_block)
+        val first = b.emit_load(mir_operand_copy(header), half_type)
+        # BYTES 0x08, U64_PACKED 0x10 and F64_PACKED 0x80: no tagged words.
+        val packed = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(first), mir_operand_const_int(0x9800), half_type)
+        val is_packed = b.emit_binop(MirBinOp.Ne, mir_operand_copy(packed), mir_operand_const_int(0), MirType.bool())
+        b.terminate_if(mir_operand_copy(is_packed), slow_block, ready_block)
+        b.switch_to_block(ready_block)
+        val length = b.emit_call_value(self.rt_array_len_operand(), [mir_operand_copy(list)], word_type)
+        val data = b.emit_call_value(data_fn, [mir_operand_copy(list)], word_type)
+        val counter = b.new_local(None, word_type, LocalKind.Var)
+        b.emit_copy(counter, b.emit_const_int(0))
+        val joined = b.new_local(None, half_type, LocalKind.Var)
+        b.emit_copy(joined, b.emit_const_int(0))
+        b.terminate_goto(cond_block)
+        b.switch_to_block(cond_block)
+        val more = b.emit_binop(MirBinOp.Lt, mir_operand_copy(counter), mir_operand_copy(length), MirType.bool())
+        b.terminate_if(mir_operand_copy(more), body_block, exit_block)
+        b.switch_to_block(body_block)
+        val offset = b.emit_binop(MirBinOp.Mul, mir_operand_copy(counter), mir_operand_const_int(8), word_type)
+        val word_at = b.emit_binop(MirBinOp.Add, mir_operand_copy(data), mir_operand_copy(offset), word_type)
+        val word = b.emit_load(mir_operand_copy(word_at), half_type)
+        b.emit_copy(joined, b.emit_binop(MirBinOp.BitOr, mir_operand_copy(joined), mir_operand_copy(word), half_type))
+        b.emit_copy(counter, b.emit_binop(MirBinOp.Add, mir_operand_copy(counter), mir_operand_const_int(1), word_type))
+        b.terminate_goto(cond_block)
+        b.switch_to_block(exit_block)
+        val tags = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(joined), mir_operand_const_int(7), half_type)
+        val tagged = b.emit_binop(MirBinOp.Ne, mir_operand_copy(tags), mir_operand_const_int(0), MirType.bool())
+        b.terminate_if(mir_operand_copy(tagged), slow_block, done_block)
+        b.switch_to_block(slow_block)
+        self.builder = b
+        done_block
+
     me emit_float_element_check_v1(word: LocalId, name: text):
         """Stop when a value behind `any` that is stored into a list of `name`
         (f64 or f32) is not a float. The runtime's own check is not enough: a list that is stored
@@ -855,6 +972,15 @@ impl MirLowering:
             if self.local_is_list_element_word_v1(left) and self.local_is_list_element_word_v1(right):
                 return (self.decode_erased_word_v1(left, MirType.i64()), self.decode_erased_word_v1(right, MirType.i64()))
         if left_erased == right_erased:
+            if not left_erased:
+                val lm = self.local_mir_type_of(left) ?? MirType.unit()
+                val rm = self.local_mir_type_of(right) ?? MirType.unit()
+                val left_is_f = lm.kind == MirTypeKind.F64 or lm.kind == MirTypeKind.F32
+                val right_is_f = rm.kind == MirTypeKind.F64 or rm.kind == MirTypeKind.F32
+                if left_is_f and rm.kind == MirTypeKind.I64:
+                    return (left, self.decode_erased_word_v1(right, lm))
+                if right_is_f and lm.kind == MirTypeKind.I64:
+                    return (self.decode_erased_word_v1(left, rm), right)
             return (left, right)
         val other = if left_erased: right else: left
         if self.is_runtime_value_local(other.id) or self.local_is_str(other) or self.runtime_array_locals.contains(other.id) or self.runtime_dict_locals.contains(other.id):
@@ -1483,7 +1609,10 @@ impl MirLowering:
                     case _: ()
                 val hir_v_concrete = not hir_v_skip and not self.hir_type_mentions_type_param(hir_v, self.symbols)
                 val hir_v_disc = _sffi_enum_discriminant<MirTypeKind>(hir_v_mir.kind)
-                if hir_v_concrete and (hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Bool) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Array(MirType.i64(), 0)) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Slice(MirType.i64())) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Dict(MirType.i64(), MirType.i64())) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.F64) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.F32) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Char) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.U64) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Struct(SymbolId(id: 0))) or self.mir_type_is_str(hir_v_mir)):
+                val hir_v_is_fnptr = match hir_v_mir.kind:
+                    case MirTypeKind.FuncPtr(_): true
+                    case _: false
+                if hir_v_concrete and (hir_v_is_fnptr or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Bool) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Array(MirType.i64(), 0)) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Slice(MirType.i64())) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Dict(MirType.i64(), MirType.i64())) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.F64) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.F32) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Char) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.U64) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Struct(SymbolId(id: 0))) or self.mir_type_is_str(hir_v_mir)):
                     dict_result_type = hir_v_mir
         if _sffi_enum_discriminant<MirTypeKind>(dict_result_type.kind) == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.I64):
             if val noted_value_type = self.noted_runtime_elem_type(base_local):

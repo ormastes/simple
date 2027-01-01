@@ -326,29 +326,69 @@ rr_gh_dispatch() { # <job>
         -f gh_runner="$(rr_cfg platform "$(rr_job_get "$job" platform)" gh_runner ubuntu-latest)"
 }
 
-# PR checks come first: while any pull_request run is waiting for a GitHub
-# runner (or the queue holds more than gh_max_queued runs), dispatch nothing.
+# PR checks come first: while any pull_request / pull_request_target run is
+# waiting for a GitHub runner, dispatch nothing. Non-PR queued runs
+# (housekeeping, manual workflow_dispatch, schedule, push) only throttle
+# dispatch when gh_max_queued > 0 or gh_yield_to_non_pr = 1.
 # Jobs stay queued here and go out once PR runs have their runners.
 rr_gh_runners_busy() {
-    local prq allq
+    local prq nonprq maxq yield_non_pr
     [ "$(rr_ci gh_yield_to_pr 1)" = 1 ] || return 1
     prq=$($RR_GH run list --status queued --limit 100 --json event \
-        --jq '[.[] | select(.event == "pull_request" or .event == "pull_request_target")] | length' 2>/dev/null) || return 0
-    allq=$($RR_GH run list --status queued --limit 100 --json event --jq 'length' 2>/dev/null) || return 0
-    [ "${prq:-0}" -gt 0 ] && { rr_log "yield: $prq PR run(s) waiting for runners; not dispatching"; return 0; }
-    [ "${allq:-0}" -gt "$(rr_ci gh_max_queued 0)" ] && { rr_log "yield: $allq run(s) queued on GitHub; not dispatching"; return 0; }
+        --jq '[.[] | select(.event == "pull_request" or .event == "pull_request_target")] | length' 2>/dev/null) || {
+            rr_log "yield: failed to query queued PR runs; not dispatching"
+            return 0
+        }
+    case "${prq:-}" in
+        ''|*[!0-9]*)
+            rr_log "yield: invalid queued PR run count '$prq'; not dispatching"
+            return 0
+            ;;
+    esac
+    [ "$prq" -gt 0 ] && { rr_log "yield: $prq PR run(s) waiting for runners; not dispatching"; return 0; }
+    maxq=$(rr_ci gh_max_queued 0)
+    yield_non_pr=$(rr_ci gh_yield_to_non_pr 0)
+    case "${maxq:-}" in
+        ''|*[!0-9]*)
+            rr_log "yield: invalid gh_max_queued '$maxq'; not dispatching"
+            return 0
+            ;;
+    esac
+    if [ "$maxq" -gt 0 ] || [ "$yield_non_pr" = 1 ]; then
+        nonprq=$($RR_GH run list --status queued --limit 100 --json event \
+            --jq '[.[] | select(.event != "pull_request" and .event != "pull_request_target")] | length' 2>/dev/null) || {
+                rr_log "yield: failed to query queued non-PR runs; not dispatching"
+                return 0
+            }
+        case "${nonprq:-}" in
+            ''|*[!0-9]*)
+                rr_log "yield: invalid queued non-PR run count '$nonprq'; not dispatching"
+                return 0
+                ;;
+        esac
+        [ "$nonprq" -gt "$maxq" ] && { rr_log "yield: $nonprq non-PR run(s) queued on GitHub (max=$maxq); not dispatching"; return 0; }
+    fi
     return 1
 }
 
 rr_remote_poll_once() {
-    local slots inflight job key info id rs concl d st note
+    local slots max_std inflight job key info id rs concl d st note
     slots=$(rr_ci remote_slots 4)
+    rr_policy_check_limits "$slots" || slots=0
+    max_std=$(rr_policy_limit limits 20 max_standard_jobs)
+    case "${max_std:-20}" in ''|*[!0-9]*) max_std=20 ;; esac
+    [ "$slots" -gt "$max_std" ] && slots=$max_std
     inflight=$(ls "$RR_STATE/running/gh" 2>/dev/null | grep -c '\.job$' || true)
     if [ -n "$(ls "$RR_STATE/queue/gh" 2>/dev/null)" ] && [ "$inflight" -lt "$slots" ] && rr_gh_runners_busy; then
         slots=0
     fi
     while [ "$inflight" -lt "$slots" ]; do
         job=$(rr_claim gh gh) || break
+        if ! rr_slot_admit "$job"; then
+            rr_job_strip_slot "$job" || true
+            mv "$job" "$RR_STATE/queue/gh/" 2>/dev/null
+            break
+        fi
         if rr_gh_dispatch "$job" >>"$RR_STATE/logs/gh-dispatch.log" 2>&1; then
             echo "dispatched=$(rr_now)" >> "$job"
             rr_record "$(rr_job_get "$job" kind)" "$(rr_job_get "$job" branch)" "$(rr_job_get "$job" sha)" \
@@ -356,6 +396,8 @@ rr_remote_poll_once() {
             inflight=$((inflight + 1))
         else
             rr_log "gh dispatch failed (see logs/gh-dispatch.log); will retry"
+            rr_slot_release "$job" || true
+            rr_job_strip_slot "$job" || true
             mv "$job" "$RR_STATE/queue/gh/" 2>/dev/null
             break
         fi
@@ -368,7 +410,7 @@ rr_remote_poll_once() {
             --jq ".[] | select(.displayTitle == \"rr $key\") | \"\(.databaseId) \(.status) \(.conclusion)\"" 2>/dev/null | head -n 1)
         if [ -z "$info" ]; then
             if [ $(( $(rr_now) - $(rr_job_get "$job" dispatched) )) -gt "$(rr_ci gh_lost_seconds 1800)" ]; then
-                rr_log "gh run for $key never appeared; re-queue"; rm -f "$job" "$RR_STATE/claims/$key"
+                rr_log "gh run for $key never appeared; re-queue"; rr_slot_release "$job"; rm -f "$job" "$RR_STATE/claims/$key"
             fi
             continue
         fi
@@ -381,7 +423,7 @@ rr_remote_poll_once() {
             [ -f "$d/log" ] && cp "$d/log" "$RR_STATE/logs/$key.log"
             if [ "$st" = pass ] && [ -d "$d/artifact" ]; then rm -rf "$RR_STATE/artifacts/$key"; mv "$d/artifact" "$RR_STATE/artifacts/$key"; fi
         elif [ "$concl" = cancelled ]; then
-            rr_log "gh run $id cancelled; re-queue"; rm -rf "$d" "$job" "$RR_STATE/claims/$key"; continue
+            rr_log "gh run $id cancelled; re-queue"; rr_slot_release "$job"; rm -rf "$d" "$job" "$RR_STATE/claims/$key"; continue
         else
             st=fail note="gh run $id concluded $concl without a status file"
             $RR_GH run view "$id" --log-failed > "$RR_STATE/logs/$key.log" 2>&1 || true
@@ -390,6 +432,7 @@ rr_remote_poll_once() {
         rr_record "$(rr_job_get "$job" kind)" "$(rr_job_get "$job" branch)" "$(rr_job_get "$job" sha)" \
             "$(rr_job_get "$job" target)" "$(rr_job_get "$job" platform)" "$st" "$key" 0 "$note"
         rr_log "gh $key -> $st ($note)"
+        rr_slot_release "$job"
         rm -rf "$d" "$job" "$RR_STATE/claims/$key"
     done
 }
@@ -659,7 +702,11 @@ rr_start() {
     local n i lane
     if [ -n "$(ls "$RR_STATE/pids" 2>/dev/null)" ]; then rr_die "already running (pids in $RR_STATE/pids); run stop first"; fi
     rm -f "$RR_STATE/stop"
-    # Recover from an unclean stop: running jobs go back to the scheduler.
+    # Recover from an unclean stop: release any recorded slot leases and return running jobs to the scheduler.
+    for _stale_job in "$RR_STATE"/running/gh/*.job; do
+        [ -f "$_stale_job" ] || continue
+        rr_slot_release "$_stale_job" || true
+    done
     rm -rf "$RR_STATE/running" "$RR_STATE/claims" "$RR_STATE/queue"
     mkdir -p "$RR_STATE/running" "$RR_STATE/claims" "$RR_STATE/queue"
     rr_mirror_init

@@ -202,7 +202,7 @@ fn assert_array_capture_copied(src: &str, actor: bool) {
     let main = module.functions.iter().find(|f| f.name == "main").expect("main");
     let instructions: Vec<_> = main.blocks.iter().flat_map(|b| &b.instructions).collect();
     if actor {
-        assert!(instructions.iter().any(|i| matches!(i, mir::MirInst::ActorSpawn { .. })));
+        assert!(instructions.iter().any(|i| matches!(i, mir::MirInst::Call { target, .. } if target.name() == "rt_actor_spawn")));
     } else {
         assert!(instructions.iter().any(|i| matches!(i, mir::MirInst::FutureCreate { .. })));
     }

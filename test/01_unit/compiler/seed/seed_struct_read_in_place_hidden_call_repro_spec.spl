@@ -1,0 +1,151 @@
+# Reproducer spec for seed_struct_read_in_place_across_hidden_call_2026-12-31
+#
+# Verifies all reported read-in-place shapes across hidden callbacks ([1].map(f))
+# and custom __eq__ operators across interpreter and strict Cranelift JIT:
+# (1) `val m = h.s` and `val m = h.xs[0]` across `[1].map(f)` -> 3
+# (2) `for m in h.xs` across `[1].map(f)` and `k1 == k2` -> 3
+# (3) Option (`if val m = o`, `if o.is_some()`, `match o`) and `Result` across `[1].map(f)` and `k1 == k2` -> 3
+
+use std.spec.{describe, it, expect}
+
+struct HidReproS:
+    n: i64
+
+class HidReproHold:
+    o: HidReproS?
+    r: Result<HidReproS, i64>
+    s: HidReproS
+    xs: [HidReproS]
+
+var hid_repro_gh: HidReproHold = HidReproHold(
+    o: Some(HidReproS(n: 3)),
+    r: Ok(HidReproS(n: 3)),
+    s: HidReproS(n: 3),
+    xs: [HidReproS(n: 3)]
+)
+
+fn hid_repro_mk() -> HidReproHold:
+    HidReproHold(
+        o: Some(HidReproS(n: 3)),
+        r: Ok(HidReproS(n: 3)),
+        s: HidReproS(n: 3),
+        xs: [HidReproS(n: 3)]
+    )
+
+fn hid_repro_wr(h: HidReproHold) -> i64:
+    if h.o != None:
+        h.o!.n = 9
+    h.r = Ok(HidReproS(n: 9))
+    h.s.n = 9
+    h.xs[0].n = 9
+    0
+
+fn hid_repro_poke_global():
+    hid_repro_wr(hid_repro_gh)
+
+struct HidReproEqK:
+    k: i64
+
+impl HidReproEqK:
+    fn __eq__(o: HidReproEqK) -> bool:
+        hid_repro_poke_global()
+        true
+
+fn hid_repro_field_map(h: HidReproHold, f: fn(i64) -> i64) -> i64:
+    val m = h.s
+    val ys = [1].map(f)
+    m.n + ys.len() * 0
+
+fn hid_repro_elem_map(h: HidReproHold, f: fn(i64) -> i64) -> i64:
+    val m = h.xs[0]
+    val ys = [1].map(f)
+    m.n + ys.len() * 0
+
+fn hid_repro_for_map(h: HidReproHold, f: fn(i64) -> i64) -> i64:
+    var t = 0
+    for m in h.xs:
+        val ys = [1].map(f)
+        t = t + m.n + ys.len() * 0
+    t
+
+fn hid_repro_for_eq(h: HidReproHold, k1: HidReproEqK, k2: HidReproEqK) -> i64:
+    var t = 0
+    for m in h.xs:
+        val eq = k1 == k2
+        t = t + m.n + (if eq: 0 else: 100)
+    t
+
+fn hid_repro_if_val_map(o: HidReproS?, f: fn(i64) -> i64) -> i64:
+    var t = 0
+    if val m = o:
+        val ys = [1].map(f)
+        t = m.n + ys.len() * 0
+    t
+
+fn hid_repro_is_some_eq(o: HidReproS?, k1: HidReproEqK, k2: HidReproEqK) -> i64:
+    var t = 0
+    if o.is_some():
+        val eq = k1 == k2
+        t = o.n + (if eq: 0 else: 100)
+    t
+
+fn hid_repro_match_opt_map(o: HidReproS?, f: fn(i64) -> i64) -> i64:
+    var t = 0
+    match o:
+        case Some(m):
+            val ys = [1].map(f)
+            t = m.n + ys.len() * 0
+        case None:
+            t = 99
+    t
+
+fn hid_repro_match_res_map(r: Result<HidReproS, i64>, f: fn(i64) -> i64) -> i64:
+    var t = 0
+    match r:
+        case Ok(m):
+            val ys = [1].map(f)
+            t = m.n + ys.len() * 0
+        case Err(_):
+            t = 99
+    t
+
+describe "Seed struct read in place across hidden call reproducer":
+    it "repro 1: val m = h.s and val m = h.xs[0] across [1].map(f) preserve pre-write value 3":
+        val h1 = hid_repro_mk()
+        val f1 = \x: hid_repro_wr(h1)
+        expect(hid_repro_field_map(h1, f1)).to_equal(3)
+        expect(h1.s.n).to_equal(9)
+
+        val h2 = hid_repro_mk()
+        val f2 = \x: hid_repro_wr(h2)
+        expect(hid_repro_elem_map(h2, f2)).to_equal(3)
+        expect(h2.xs[0].n).to_equal(9)
+
+    it "repro 2: for m in h.xs across [1].map(f) and custom __eq__ preserve pre-write element value 3":
+        val h1 = hid_repro_mk()
+        val f1 = \x: hid_repro_wr(h1)
+        expect(hid_repro_for_map(h1, f1)).to_equal(3)
+        expect(h1.xs[0].n).to_equal(9)
+
+        hid_repro_gh = hid_repro_mk()
+        expect(hid_repro_for_eq(hid_repro_gh, HidReproEqK(k: 1), HidReproEqK(k: 1))).to_equal(3)
+        expect(hid_repro_gh.xs[0].n).to_equal(9)
+
+    it "repro 3: Option and Result reads across [1].map(f) and custom __eq__ preserve pre-write value 3":
+        val h1 = hid_repro_mk()
+        val f1 = \x: hid_repro_wr(h1)
+        expect(hid_repro_if_val_map(h1.o, f1)).to_equal(3)
+        expect(h1.o!.n).to_equal(9)
+
+        hid_repro_gh = hid_repro_mk()
+        expect(hid_repro_is_some_eq(hid_repro_gh.o, HidReproEqK(k: 1), HidReproEqK(k: 1))).to_equal(3)
+        expect(hid_repro_gh.o!.n).to_equal(9)
+
+        val h2 = hid_repro_mk()
+        val f2 = \x: hid_repro_wr(h2)
+        expect(hid_repro_match_opt_map(h2.o, f2)).to_equal(3)
+        expect(h2.o!.n).to_equal(9)
+
+        val h3 = hid_repro_mk()
+        val f3 = \x: hid_repro_wr(h3)
+        expect(hid_repro_match_res_map(h3.r, f3)).to_equal(3)

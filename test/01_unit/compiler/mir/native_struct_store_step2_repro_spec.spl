@@ -1,0 +1,352 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/struct_refill_v2.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_structs_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/assignments_v1.spl
+# @cover src/compiler/50.mir/array_move/mir_m6_ownership_v1.spl
+"""
+# Step Two struct-store refill and release reproducer
+
+Owning bug: doc/08_tracking/bug/native_struct_store_leaks_old_block_2026-12-30.md
+
+Verifies both MIR lowering structure and native LLVM execution (under
+`SIMPLE_MEM_HARDEN=1` and `mallopt(M_PERTURB, 165)`) for all Step Two forms:
+- (a) per-call function doing `f = e; f.a = i` once (exit-free + initial adoption + param entry-copy exit-free)
+- (b) `f = S(..); f.b = i` in a loop (M6 overwrite + exit drop with `SetField`)
+- (c) `val e = S(..); f = e; f.b = i` in a loop (`e` dead-moved into `f`, M6 drop with `SetField`)
+- (d) `h1 = h2` nested value-struct loop (`struct_deep_refill` + deep exit-free + value isolation)
+- (e) `sl1 = sl2` struct-with-list loop (`struct_deep_refill` + `rt_array_clear`/`rt_array_extend_i64` + deep exit-free + value isolation)
+- (f) per-call function doing `h.s = e; h.s.a = i` on a holder field
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_set, host_os}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{CompileOptions, CompileMode}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use test.helpers.native_program_run.{native_program_output}
+
+val STEP2_MIR_SOURCE = r"""struct S:
+    a: i64
+    b: i64
+
+struct H:
+    s: S
+    n: i64
+
+struct SL:
+    xs: [i64]
+    n: i64
+
+fn step_once(e: S, i: i64) -> i64:
+    var f = S(a: 0, b: 0)
+    f = e
+    f.a = i
+    f.a + f.b
+
+fn step_field_once(e: S, i: i64) -> i64:
+    var h = H(s: S(a: 0, b: 0), n: 0)
+    h.s = e
+    h.s.a = i
+    h.s.a + h.s.b
+
+fn loop_fresh_mut(n: i64) -> i64:
+    var f = S(a: 0, b: 0)
+    var t = 0
+    var i = 0
+    while i < n:
+        f = S(a: i, b: 0)
+        f.b = i
+        t = t + f.a + f.b
+        i = i + 1
+    t
+
+fn loop_dead_move_mut(n: i64) -> i64:
+    var f = S(a: 0, b: 0)
+    var t = 0
+    var i = 0
+    while i < n:
+        val e = S(a: i, b: 0)
+        f = e
+        f.b = i
+        t = t + f.a + f.b
+        i = i + 1
+    t
+
+fn loop_nested_struct(n: i64) -> i64:
+    var p = H(s: S(a: 1, b: 2), n: 3)
+    var q = H(s: S(a: 0, b: 0), n: 0)
+    var t = 0
+    var i = 0
+    while i < n:
+        q = p
+        q.s.a = i
+        t = t + p.s.a + q.s.a + q.n
+        i = i + 1
+    t
+
+fn loop_struct_list(n: i64) -> i64:
+    var p = SL(xs: [10, 20], n: 3)
+    var q = SL(xs: [0], n: 0)
+    var t = 0
+    var i = 0
+    while i < n:
+        q = p
+        q.xs.push(i)
+        q.xs[0] = i
+        t = t + p.xs.len() + p.xs[0] + q.xs.len() + q.xs[0] + q.n
+        i = i + 1
+    t
+
+fn main() -> i64: 0
+"""
+
+fn lower_step2_aot(source: text) -> MirModule:
+    val ast = parse_full_frontend(source, "step2.spl", "step2", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("step2.spl")
+    val hir = hir_lowering.lower_module(ast)
+    var options = CompileOptions.default()
+    options.mode = CompileMode.Aot
+    options.backend = "llvm"
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.use_release_passes(driver_mir_release_passes(options))
+    var closure: Dict<text, HirModule> = {}
+    closure["step2"] = hir
+    mir_lowering.prescan_module_struct_names(closure, "step2")
+    mir_lowering.prescan_literal_lend_closure_v1(closure)
+    mir_lowering.lower_module(hir)
+
+fn fn_has_block_label(module: MirModule, fn_name: text, needle: text) -> bool:
+    for f in module.functions.values():
+        if f.name == "step2." + fn_name:
+            for b in f.blocks:
+                if (b.label ?? "").contains(needle):
+                    return true
+    false
+
+fn fn_calls_symbol(module: MirModule, fn_name: text, sym: text) -> i64:
+    var count: i64 = 0
+    for f in module.functions.values():
+        if f.name == "step2." + fn_name:
+            for b in f.blocks:
+                for inst in b.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(value, _):
+                                    if value == MirConstValue.Str(sym):
+                                        count = count + 1
+                                case _: ()
+                        case _: ()
+    count
+
+val STEP2_MIR = lower_step2_aot(STEP2_MIR_SOURCE)
+
+val STEP2_NATIVE_PROGRAM = r"""struct S:
+    a: i64
+    b: i64
+
+struct H:
+    s: S
+    n: i64
+
+struct Outer:
+    h: H
+    k: i64
+
+struct SL:
+    xs: [i64]
+    n: i64
+
+struct Both:
+    s: S
+    xs: [i64]
+
+fn step_once(e: S, i: i64) -> i64:
+    var f = S(a: 0, b: 0)
+    f = e
+    f.a = i
+    f.a + f.b
+
+fn step_local_e(i: i64) -> i64:
+    var e = S(a: 1, b: 2)
+    var f = S(a: 0, b: 0)
+    f = e
+    f.a = i
+    e.a + f.a + f.b
+
+fn step_field_once(e: S, i: i64) -> i64:
+    var h = H(s: S(a: 0, b: 0), n: 0)
+    h.s = e
+    h.s.a = i
+    h.s.a + h.s.b
+
+fn case_per_call() -> i64:
+    var e = S(a: 1, b: 2)
+    var t = 0
+    var i = 0
+    while i < 1000:
+        t = t + step_once(e, i)
+        i = i + 1
+    t * 10 + e.a
+
+fn case_per_call_local_e() -> i64:
+    var t = 0
+    var i = 0
+    while i < 1000:
+        t = t + step_local_e(i)
+        i = i + 1
+    t
+
+fn case_per_call_field() -> i64:
+    var e = S(a: 1, b: 2)
+    var t = 0
+    var i = 0
+    while i < 1000:
+        t = t + step_field_once(e, i)
+        i = i + 1
+    t * 10 + e.a
+
+fn case_fresh_mut() -> i64:
+    var f = S(a: 0, b: 0)
+    var t = 0
+    var i = 0
+    while i < 1000:
+        f = S(a: i, b: 0)
+        f.b = i
+        t = t + f.a + f.b
+        i = i + 1
+    t
+
+fn case_dead_move_mut() -> i64:
+    var f = S(a: 0, b: 0)
+    var t = 0
+    var i = 0
+    while i < 1000:
+        val e = S(a: i, b: 0)
+        f = e
+        f.b = i
+        t = t + f.a + f.b
+        i = i + 1
+    t
+
+fn case_nested_struct() -> i64:
+    var p = H(s: S(a: 1, b: 2), n: 3)
+    var q = H(s: S(a: 0, b: 0), n: 0)
+    var t = 0
+    var i = 0
+    while i < 1000:
+        q = p
+        q.s.a = i
+        t = t + p.s.a + q.s.a + q.n
+        i = i + 1
+    p.s.b = 7
+    t * 100 + p.s.b * 10 + q.s.b
+
+fn case_three_level() -> i64:
+    var p = Outer(h: H(s: S(a: 1, b: 2), n: 3), k: 4)
+    var q = Outer(h: H(s: S(a: 0, b: 0), n: 0), k: 0)
+    var t = 0
+    var i = 0
+    while i < 100:
+        q = p
+        q.h.s.a = i
+        q.h.n = 9
+        t = t + p.h.s.a + q.h.s.a + p.h.n + q.h.n
+        i = i + 1
+    t
+
+fn case_struct_list() -> i64:
+    var p = SL(xs: [10, 20], n: 3)
+    var q = SL(xs: [0], n: 0)
+    var t = 0
+    var i = 0
+    while i < 200:
+        q = p
+        q.xs.push(i)
+        q.xs[0] = i
+        t = t + p.xs.len() + p.xs[0] + q.xs.len() + q.xs[0] + q.n
+        i = i + 1
+    p.xs.push(99)
+    t * 100 + p.xs.len() * 10 + q.xs.len()
+
+fn case_nested_and_list() -> i64:
+    var p = Both(s: S(a: 5, b: 6), xs: [1, 2, 3])
+    var q = Both(s: S(a: 0, b: 0), xs: [0])
+    var t = 0
+    var i = 0
+    while i < 100:
+        q = p
+        q.s.a = i
+        q.xs[1] = i
+        q.xs.push(9)
+        t = t + p.s.a + q.s.a + p.xs[1] + q.xs[1] + p.xs.len() + q.xs.len()
+        i = i + 1
+    t
+
+fn main() -> i64:
+    print "per_call: {case_per_call()}"
+    print "per_call_local_e: {case_per_call_local_e()}"
+    print "per_call_field: {case_per_call_field()}"
+    print "fresh_mut: {case_fresh_mut()}"
+    print "dead_move_mut: {case_dead_move_mut()}"
+    print "nested_struct: {case_nested_struct()}"
+    print "three_level: {case_three_level()}"
+    print "struct_list: {case_struct_list()}"
+    print "nested_and_list: {case_nested_and_list()}"
+    0
+"""
+
+val STEP2_NATIVE_EXPECTED = """per_call: 5015001
+per_call_local_e: 502500
+per_call_field: 5015001
+fresh_mut: 999000
+dead_move_mut: 999000
+nested_struct: 50350072
+three_level: 6250
+struct_list: 2350033
+nested_and_list: 11300
+"""
+
+describe "Step Two struct-store refill and release MIR lowering":
+    it "emits exit-free and param-copy-free for a per-call function doing f = e":
+        expect(fn_has_block_label(STEP2_MIR, "step_once", "struct_refill_own")).to_equal(true)
+        expect(fn_has_block_label(STEP2_MIR, "step_once", "struct_refill_exit_free")).to_equal(true)
+        expect(fn_has_block_label(STEP2_MIR, "step_once", "param_copy_free")).to_equal(true)
+
+    it "emits exit-free for a per-call function doing h.s = e":
+        expect(fn_has_block_label(STEP2_MIR, "step_field_once", "struct_refill_own")).to_equal(true)
+        expect(fn_has_block_label(STEP2_MIR, "step_field_once", "struct_refill_exit_free")).to_equal(true)
+        expect(fn_has_block_label(STEP2_MIR, "step_field_once", "param_copy_free")).to_equal(true)
+
+    it "emits M6 overwrite and exit rt_free for f = S(..); f.b = i and dead-moved val e = S(..); f = e; f.b = i":
+        expect(fn_calls_symbol(STEP2_MIR, "loop_fresh_mut", "rt_free") >= 2).to_equal(true)
+        expect(fn_calls_symbol(STEP2_MIR, "loop_dead_move_mut", "rt_free") >= 2).to_equal(true)
+
+    it "emits struct_deep_refill and deep exit-free for nested value structs h1 = h2":
+        expect(fn_has_block_label(STEP2_MIR, "loop_nested_struct", "struct_deep_refill")).to_equal(true)
+        expect(fn_has_block_label(STEP2_MIR, "loop_nested_struct", "struct_refill_exit_free")).to_equal(true)
+        expect(fn_has_block_label(STEP2_MIR, "loop_nested_struct", "struct_refill_deep_free")).to_equal(true)
+
+    it "emits struct_deep_refill with in-place list refill and list free on exit for structs with a list field":
+        expect(fn_has_block_label(STEP2_MIR, "loop_struct_list", "struct_deep_refill")).to_equal(true)
+        expect(fn_has_block_label(STEP2_MIR, "loop_struct_list", "struct_refill_exit_free")).to_equal(true)
+        expect(fn_calls_symbol(STEP2_MIR, "loop_struct_list", "rt_array_clear") >= 2).to_equal(true)
+        expect(fn_calls_symbol(STEP2_MIR, "loop_struct_list", "rt_array_extend_i64") >= 1).to_equal(true)
+        expect(fn_calls_symbol(STEP2_MIR, "loop_struct_list", "rt_array_free") >= 1).to_equal(true)
+
+describe "Step Two struct-store native LLVM execution with SIMPLE_MEM_HARDEN=1":
+    it "preserves exact value isolation across all Step Two forms without UAF or double-free":
+        val _ = env_set("SIMPLE_MEM_HARDEN", "1")
+        expect(native_program_output(STEP2_NATIVE_PROGRAM, "struct_store_step2_repro")).to_equal(STEP2_NATIVE_EXPECTED)

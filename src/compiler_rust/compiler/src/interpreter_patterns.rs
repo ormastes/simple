@@ -935,17 +935,21 @@ fn pattern_matches_inner(
                         return Ok(true);
                     }
                 }
-                // A `T?` value holding a user enum is `Option::Some(<enum>)`. A
-                // variant pattern of that user enum (`Ev.Action(n)`) must look
-                // through the Some wrapper instead of falling to the wildcard
-                // (match_on_optional_enum_variant_falls_to_wildcard_2026-08-07).
+                // A `T?` value holding a user enum or `Result` is
+                // `Option::Some(<enum>)`. A non-Option variant pattern
+                // (`Ok(v)`, `Err(e)`, `Ev.Action(n)`) looks through one
+                // `Option::Some` wrapper instead of falling to the wildcard
+                // (match_on_optional_enum_variant_falls_to_wildcard_2026-08-07,
+                // seed_plain_ok_arm_on_optional_result_takes_err_2026-12-31).
+                // `Option` patterns (`Some`/`None`) and nested `Option` values
+                // (`Option<Option<T>>`) are never unwrapped here.
                 if ve == "Option"
                     && vv == "Some"
-                    && !matches!(variant.as_str(), "Some" | "None" | "Ok" | "Err")
-                    && !matches!(enum_name.as_str(), "Option" | "Result")
+                    && !matches!(variant.as_str(), "Some" | "None")
+                    && enum_name != "Option"
                 {
                     if let Some(inner) = value_payload {
-                        if matches!(inner.as_ref(), Value::Enum { .. }) {
+                        if matches!(inner.as_ref(), Value::Enum { enum_name: inner_e, .. } if inner_e != "Option") {
                             return pattern_matches_inner(pattern, inner.as_ref(), bindings, enums, classes, env, top_level);
                         }
                     }
@@ -2991,5 +2995,71 @@ main = (from_struct(UnitTag()) - 1) + (from_enum(Foreign.UnitTag) - 2)
         assert!(!pattern_matches(&pat_range, &some_0, &mut bindings, &enums, &classes).unwrap());
         assert!(!pattern_matches(&pat_range, &opt_none, &mut bindings, &enums, &classes).unwrap());
         assert!(!pattern_matches(&pat_range, &Value::Nil, &mut bindings, &enums, &classes).unwrap());
+    }
+
+    #[test]
+    fn ok_err_patterns_unwrap_single_option_some_and_reject_none_and_nested_option() {
+        let enums = super::Enums::new();
+        let classes = super::Classes::new();
+
+        let pat_ok = Pattern::Enum {
+            name: "Result".to_string(),
+            variant: "Ok".to_string(),
+            payload: Some(vec![Pattern::Identifier("v".to_string())]),
+        };
+        let pat_err = Pattern::Enum {
+            name: "Result".to_string(),
+            variant: "Err".to_string(),
+            payload: Some(vec![Pattern::Identifier("e".to_string())]),
+        };
+        let pat_none = Pattern::Enum {
+            name: "Option".to_string(),
+            variant: "None".to_string(),
+            payload: None,
+        };
+
+        let some_ok = Value::some(Value::Enum {
+            enum_name: "Result".to_string(),
+            variant: "Ok".to_string(),
+            payload: Some(Box::new(Value::Int(11))),
+        });
+        let some_err = Value::some(Value::Enum {
+            enum_name: "Result".to_string(),
+            variant: "Err".to_string(),
+            payload: Some(Box::new(Value::text("bad"))),
+        });
+        let opt_none = Value::none();
+        let some_none = Value::some(Value::none());
+        let some_some_ok = Value::some(some_ok.clone());
+
+        let mut bindings = HashMap::new();
+        assert!(pattern_matches(&pat_ok, &some_ok, &mut bindings, &enums, &classes).unwrap());
+        assert_eq!(bindings.get("v"), Some(&Value::Int(11)));
+
+        bindings.clear();
+        assert!(!pattern_matches(&pat_err, &some_ok, &mut bindings, &enums, &classes).unwrap());
+        assert!(bindings.is_empty());
+
+        bindings.clear();
+        assert!(!pattern_matches(&pat_ok, &some_err, &mut bindings, &enums, &classes).unwrap());
+        assert!(bindings.is_empty());
+
+        bindings.clear();
+        assert!(pattern_matches(&pat_err, &some_err, &mut bindings, &enums, &classes).unwrap());
+        assert_eq!(bindings.get("e"), Some(&Value::text("bad")));
+
+        bindings.clear();
+        assert!(!pattern_matches(&pat_ok, &opt_none, &mut bindings, &enums, &classes).unwrap());
+        assert!(!pattern_matches(&pat_err, &opt_none, &mut bindings, &enums, &classes).unwrap());
+        assert!(!pattern_matches(&pat_ok, &Value::Nil, &mut bindings, &enums, &classes).unwrap());
+        assert!(!pattern_matches(&pat_err, &Value::Nil, &mut bindings, &enums, &classes).unwrap());
+
+        // Option<Option<T>>: Some(None) does not match outer None, and double-wrapped
+        // Some(Some(Ok(11))) does not unwrap two Option layers.
+        bindings.clear();
+        assert!(!pattern_matches(&pat_none, &some_none, &mut bindings, &enums, &classes).unwrap());
+        assert!(!pattern_matches(&pat_ok, &some_none, &mut bindings, &enums, &classes).unwrap());
+        assert!(!pattern_matches(&pat_err, &some_none, &mut bindings, &enums, &classes).unwrap());
+        assert!(!pattern_matches(&pat_ok, &some_some_ok, &mut bindings, &enums, &classes).unwrap());
     }
 }

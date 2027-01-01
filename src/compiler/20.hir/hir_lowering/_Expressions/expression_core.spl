@@ -27,6 +27,7 @@ use compiler.hir.hir_lowering._Expressions.collection_factory_types.{collection_
 use compiler.hir.hir_lowering.binding_types.{hir_const_type_settled, hir_binding_receiver_method_return_kind}
 use compiler.hir.hir_lowering.pattern_enum_substitution.{substitute_declared_pattern_type, declared_pattern_slot_type_is_concrete, declared_pattern_slot_type_is_resolved}
 use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
+use compiler.hir.hir_lowering._Expressions.kernel_launch.*
 use compiler.hir.hir_lowering._Expressions.cfg_when_marker.{cfg_when_marker_cond, cfg_when_chain_is_marker}
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.hir.hir_lowering._Expressions.call_arity.*
@@ -1068,6 +1069,10 @@ impl HirLowering:
                             case HirTypeKind.Function(_, returned, _):
                                 return self.named_owner_for_hir_type(returned)
                             case _: ()
+                    else:
+                        val fn_ret_key = "#fn_ret#" + callee_symbol.id.to_text()
+                        if self.class_method_return_types_by_name.has(fn_ret_key):
+                            return self.named_owner_for_hir_type(self.class_method_return_types_by_name[fn_ret_key])
             case HirExprKind.MethodCall(_, _, _, mc_res):
                 val mc_method_id = match mc_res:
                     case MethodResolution.StaticMethod(_, mid): mid
@@ -1571,6 +1576,9 @@ impl HirLowering:
                         return None
                     return Some(substituted)
                 if val fn_sym = self.symbols.get_symbol_raw(callee_symbol.id):
+                    if fn_sym.kind == SymbolKind.Function and fn_sym.generic_param_count == 0 and fn_sym.type_.is_none():
+                        if self.class_method_return_types_by_name.has(ret_key):
+                            return Some(self.class_method_return_types_by_name[ret_key])
                     if fn_sym.kind == SymbolKind.Function and fn_sym.generic_param_count > 0:
                         if val fn_sig = fn_sym.type_:
                             val tp_names = if self.struct_type_param_names_by_name.has(tp_key): self.struct_type_param_names_by_name[tp_key] else: []
@@ -1578,7 +1586,7 @@ impl HirLowering:
                             if val inferred = self.infer_generic_callable_return_from_args(fn_sig, tp_names, args, callee_symbol, ret_override):
                                 match inferred.kind:
                                     case HirTypeKind.Optional(inner):
-                                        if hir_narrow_int_code(inner) != 0 or hir_type_is_u64(inner):
+                                        if hir_narrow_int_code(inner) != 0 or hir_type_is_u64(inner) or self.binding_optional_enum_v1(inferred):
                                             return Some(inferred)
                                     case _: ()
             case _: ()
@@ -2484,7 +2492,13 @@ impl HirLowering:
                     # `Enum.Variant` is never hijacked by a same-module symbol.
                     val fld_base_sym = _hir_expr_symbol_or_invalid(fld_lowered_base.kind)
                     if fld_base_sym.is_valid():
-                        if not self.symbols.symbol_is_type_declaration_scalar_raw(fld_base_sym.id):
+                        if self.symbols.symbol_is_type_declaration_scalar_raw(fld_base_sym.id):
+                            if val static_method_sym = self.symbols.lookup_method_in_type_raw(fld_base_sym.id, fld_name_t):
+                                if val static_sym_info = self.symbols.get_symbol_raw(static_method_sym.id):
+                                    if static_sym_info.kind == SymbolKind.Function and static_sym_info.generic_param_count == 0 and self.owner_type_param_names_raw(fld_base_sym.id).len() == 0:
+                                        val static_callable_name = self.symbols.symbol_display_name(static_method_sym, fld_name_t)
+                                        return HirExpr(kind: _hir_callable_named_var_payload(static_method_sym, static_callable_name), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: e.span), span: e.span)
+                        else:
                             if val fld_base_symbol = self.symbols.get_symbol_raw(fld_base_sym.id):
                                 if val module_name = fld_base_symbol.defining_module:
                                     val module_callable = self.module_member_callable_v1(fld_base_symbol, module_name, fld_name_t)
@@ -2528,11 +2542,6 @@ impl HirLowering:
                         if val fld_tuple_found = fld_tuple_elem_type:
                             fld_tuple_has_type = true
                             fld_tuple_type = HirType(kind: fld_tuple_found.kind, span: e.span)
-                        # The index literal carries the BASE's span: MIR
-                        # (index_is_tuple_positional) reads that as "positional
-                        # `t.N`", so an `Any` receiver keeps the native tuple
-                        # word read instead of rt_index_get. A source `x[N]`
-                        # literal always has its own token span.
                         return HirExpr(
                             kind: HirExprKind.Index(fld_lowered_base, HirExpr(kind: HirExprKind.IntLit(fld_tuple_idx, None), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: e.span), span: fld_lowered_base.span)),
                             has_type_: fld_tuple_has_type,
@@ -2889,7 +2898,7 @@ impl HirLowering:
                 # A narrow or u64 result carries its type: MIR sizes the merge
                 # slot by it, and the interpreter wraps and shifts by it.
                 val coalesce_type: HirType = self.binding_kind_type(coalesce_kind, e.span)
-                if hir_narrow_int_code(coalesce_type) != 0 or hir_type_is_u64(coalesce_type):
+                if hir_narrow_int_code(coalesce_type) != 0 or hir_type_is_u64(coalesce_type) or self.binding_optional_enum_v1(coalesce_type):
                     return HirExpr(kind: coalesce_kind, has_type_: true, type_: coalesce_type, span: e.span)
                 coalesce_kind
 
@@ -3872,6 +3881,9 @@ impl HirLowering:
             case ExprKind.AsmMatch(arms):
                 val hir_arms = self.lower_asm_match_arms(arms)
                 HirExprKind.InlineAsmMatch(hir_arms)
+
+            case ExprKind.KernelLaunch(kernel, grid, block, launch_args):
+                self.lower_kernel_launch(kernel, grid, block, launch_args, e.span)
 
             # Keep this seed-irrefutable no-payload pattern after every real arm.
             case ExprKind.NilLit:

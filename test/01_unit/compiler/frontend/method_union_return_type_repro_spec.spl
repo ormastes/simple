@@ -1,0 +1,203 @@
+"""Reproducer spec for union return types on methods in class, struct, impl, and trait bodies.
+
+Bug: method_union_return_type_refused_in_class_body_2026-12-31
+Previously `parse_class_body_method_typed` read the return type with
+`parser_parse_type()`, which stopped before `|`. The parser then failed to see
+`:` and dropped the method body (E0002 in class/struct bodies; empty body and
+leaked top-level statements in impl blocks).
+@req: REQ-SSPEC-UNIT
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.core.ast.{
+    ast_reset, module_get_decls, decl_get_tag, decl_get_name,
+    decl_get_ret_type, decl_get_body, decl_get_is_trait
+}
+use compiler.core.types.{is_union_tag, union_tag_to_id, union_type_get_members}
+use compiler.frontend.core.frontend.{core_frontend_parse_reset}
+
+# Flat AST declaration tags: DECL_FN=1, DECL_STRUCT=3, DECL_IMPL=9
+val TAG_IMPL = 9
+
+fn _find_method_decl(mangled_name: text) -> i64:
+    val decls = module_get_decls()
+    for d in decls:
+        if decl_get_tag(d) == TAG_IMPL or decl_get_is_trait(d) != 0:
+            val methods = decl_get_body(d)
+            for m in methods:
+                if decl_get_name(m) == mangled_name:
+                    return m
+    -1
+
+fn _union_member_count(ret_tag: i64) -> i64:
+    if not is_union_tag(ret_tag):
+        return 0
+    union_type_get_members(union_tag_to_id(ret_tag)).len()
+
+class UnionClassBox:
+    base: i64
+
+    fn pick(k: i64) -> i64 | text:
+        val sum = k + self.base
+        if sum > 0:
+            return sum
+        "nonpositive"
+
+    static fn make_or_msg(n: i64) -> text | i64:
+        if n == 0:
+            return "zero"
+        n
+
+struct UnionStructBox:
+    val_n: i64
+
+    fn classify(flag: bool) -> i64 | text | bool:
+        if flag:
+            return self.val_n
+        "fallback"
+
+struct UnionImplBox:
+    n: i64
+
+impl UnionImplBox:
+    fn compute(k: i64) -> text | i64:
+        val a = k + self.n
+        if a < 0:
+            return "neg"
+        a
+
+trait UnionDescriber:
+    fn describe_val(x: i64) -> i64 | text
+
+    fn default_val(x: i64) -> text | i64:
+        if x == 0:
+            return "zero"
+        x
+
+describe "method union return types in class, struct, impl, and trait bodies (reproducer)":
+    it "parses union return types on class methods without dropping bodies or leaking statements":
+        ast_reset()
+        val src =
+            "struct CErr:\n" +
+            "    msg: text\n\n" +
+            "class Box:\n" +
+            "    n: i64\n" +
+            "    fn g(k: i64) -> i64 | CErr:\n" +
+            "        val a = k + self.n\n" +
+            "        if a < 0:\n" +
+            "            return CErr(msg: \"bad\")\n" +
+            "        a\n" +
+            "    static fn label(k: i64) -> text | i64:\n" +
+            "        if k == 0:\n" +
+            "            return \"zero\"\n" +
+            "        k\n"
+        expect(core_frontend_parse_reset(src, "class_union_ret_repro.spl")).to_equal(true)
+        # Expected top-level decls: CErr struct, Box class, synthetic impl Box (3 total; no leaked body stmts)
+        val decls = module_get_decls()
+        expect(decls.len()).to_equal(3)
+
+        val g_id = _find_method_decl("Box__g")
+        expect(g_id >= 0).to_equal(true)
+        expect(is_union_tag(decl_get_ret_type(g_id))).to_equal(true)
+        expect(_union_member_count(decl_get_ret_type(g_id))).to_equal(2)
+        expect(decl_get_body(g_id).len()).to_equal(3)
+
+        val label_id = _find_method_decl("Box__label")
+        expect(label_id >= 0).to_equal(true)
+        expect(is_union_tag(decl_get_ret_type(label_id))).to_equal(true)
+        expect(_union_member_count(decl_get_ret_type(label_id))).to_equal(2)
+        expect(decl_get_body(label_id).len()).to_equal(2)
+
+    it "parses union return types on struct methods with 3-way and generic Result<T, E> | nil unions":
+        ast_reset()
+        val src =
+            "struct Pair:\n" +
+            "    x: i64\n" +
+            "    fn tri(k: i64) -> i64 | text | bool:\n" +
+            "        val v = k + self.x\n" +
+            "        v\n" +
+            "    fn opt_res(flag: bool) -> Result<i64, text> | nil:\n" +
+            "        if flag:\n" +
+            "            return Ok(self.x)\n" +
+            "        nil\n"
+        expect(core_frontend_parse_reset(src, "struct_union_ret_repro.spl")).to_equal(true)
+        # Expected top-level decls: Pair struct + synthetic impl Pair (2 total)
+        expect(module_get_decls().len()).to_equal(2)
+
+        val tri_id = _find_method_decl("Pair__tri")
+        expect(tri_id >= 0).to_equal(true)
+        expect(_union_member_count(decl_get_ret_type(tri_id))).to_equal(3)
+        expect(decl_get_body(tri_id).len()).to_equal(2)
+
+        val res_id = _find_method_decl("Pair__opt_res")
+        expect(res_id >= 0).to_equal(true)
+        expect(_union_member_count(decl_get_ret_type(res_id))).to_equal(2)
+        expect(decl_get_body(res_id).len()).to_equal(2)
+
+    it "parses union return types in impl blocks without emptying or leaking the method body":
+        ast_reset()
+        val src =
+            "struct P:\n" +
+            "    n: i64\n\n" +
+            "struct CErr:\n" +
+            "    msg: text\n\n" +
+            "impl P:\n" +
+            "    fn g(k: i64) -> i64 | CErr:\n" +
+            "        if k < 0:\n" +
+            "            return CErr(msg: \"neg\")\n" +
+            "        val a = k + self.n\n" +
+            "        a\n" +
+            "    me bump(delta: i64) -> text | i64:\n" +
+            "        self.n = self.n + delta\n" +
+            "        self.n\n"
+        expect(core_frontend_parse_reset(src, "impl_union_ret_repro.spl")).to_equal(true)
+        # Expected top-level decls: P struct, CErr struct, impl P (3 total; nothing leaked to module level)
+        expect(module_get_decls().len()).to_equal(3)
+
+        val g_id = _find_method_decl("P__g")
+        expect(g_id >= 0).to_equal(true)
+        expect(_union_member_count(decl_get_ret_type(g_id))).to_equal(2)
+        expect(decl_get_body(g_id).len()).to_equal(3)
+
+        val bump_id = _find_method_decl("P__bump")
+        expect(bump_id >= 0).to_equal(true)
+        expect(_union_member_count(decl_get_ret_type(bump_id))).to_equal(2)
+        expect(decl_get_body(bump_id).len()).to_equal(2)
+
+    it "parses union return types on trait signature-only and default-body methods":
+        ast_reset()
+        val src =
+            "trait Reader:\n" +
+            "    fn read_item(id: i64) -> Result<text, i64> | nil\n" +
+            "    fn fallback_item(id: i64) -> text | i64:\n" +
+            "        if id == 0:\n" +
+            "            return \"empty\"\n" +
+            "        id\n"
+        expect(core_frontend_parse_reset(src, "trait_union_ret_repro.spl")).to_equal(true)
+        # Expected top-level decls: Reader trait (1 total; trait stores methods on decl_get_body)
+        expect(module_get_decls().len()).to_equal(1)
+
+        val sig_id = _find_method_decl("Reader__read_item")
+        expect(sig_id >= 0).to_equal(true)
+        expect(_union_member_count(decl_get_ret_type(sig_id))).to_equal(2)
+        expect(decl_get_body(sig_id).len()).to_equal(0)
+
+        val def_id = _find_method_decl("Reader__fallback_item")
+        expect(def_id >= 0).to_equal(true)
+        expect(_union_member_count(decl_get_ret_type(def_id))).to_equal(2)
+        expect(decl_get_body(def_id).len()).to_equal(2)
+
+    it "executes class, struct, and impl union-returning methods cleanly in the interpreter":
+        val c = UnionClassBox(base: 10)
+        expect(c.pick(5)).to_equal(15)
+        expect(c.pick(-20)).to_equal("nonpositive")
+        expect(UnionClassBox.make_or_msg(0)).to_equal("zero")
+        expect(UnionClassBox.make_or_msg(7)).to_equal(7)
+
+        val s = UnionStructBox(val_n: 42)
+        expect(s.classify(true)).to_equal(42)
+        expect(s.classify(false)).to_equal("fallback")
+
+        val p = UnionImplBox(n: 3)
+        expect(p.compute(4)).to_equal(7)
+        expect(p.compute(-10)).to_equal("neg")

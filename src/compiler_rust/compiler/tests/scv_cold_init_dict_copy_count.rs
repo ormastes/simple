@@ -270,7 +270,14 @@ fn old_checkpoint_unwrap_inside_loop_copies_dict() {
     let m = module();
     let copies = dict_copies_in_tree(&m, "scan_checkpoint_old");
     println!("scan_checkpoint_old rt_dict_copy count = {copies}");
-    assert!(copies > 0, "expected old checkpoint unwrap/call shape to emit rt_dict_copy");
+    // With callee-side keep planning (seed_kept_array_argument_shares_buffer_with_field_2026-12-30),
+    // passing read-only `Option<Dict>` into non-keeping `file_event_with_dict -> Ev`
+    // no longer emits a spurious caller-side `rt_dict_copy` per loop iteration;
+    // genuine dict mutation in `old_root_cache_session_tuple_handoff_copies_dict` below still copies.
+    assert_eq!(
+        copies, 0,
+        "read-only Option<Dict> passed to non-keeping callee must emit zero rt_dict_copy calls"
+    );
 }
 
 #[test]
