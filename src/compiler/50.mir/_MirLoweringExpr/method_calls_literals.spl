@@ -68,6 +68,7 @@ use compiler.common.value_access.{compiler_value_discriminant}
 use compiler.frontend.resource_registry.{resource_is_declared, resource_open_symbol, resource_method_symbol}
 use compiler.mir._MirLoweringExpr.method_calls_option_result_v1.*
 use compiler.mir._MirLoweringExpr.method_calls_array_ops_v1.*
+use compiler.mir._MirLowering.struct_refill_v2.*
 use compiler.mir._MirLoweringExpr.method_calls_resolution_v1.*
 use compiler.mir._MirLoweringExpr.method_calls_collection_literals_v1.*
 use compiler.mir._MirLoweringExpr.method_calls_array_hofs_v1.*
@@ -1310,6 +1311,29 @@ impl MirLowering:
                         else:
                             len_symbol = "rt_len"
                     case _: ()
+            # Generic field/index projections (`b.val_[0].len()` on `Box<[[i64]]>`)
+            # can carry a flat placeholder HIR `Int` stamp on `receiver.type_`
+            # even though the lowered local is a proven runtime array/dict/str.
+            if len_symbol == "" and not len_recovery_allowed and resolution_is_unresolved and static_receiver_name == "":
+                val is_projected_recv = match receiver.kind:
+                    case HirExprKind.Field(_, _, _) | HirExprKind.Index(_, _) | HirExprKind.TupleIndex(_, _): true
+                    case _: false
+                if is_projected_recv:
+                    if has_prelowered_method_receiver:
+                        receiver_local = prelowered_method_receiver
+                    else:
+                        receiver_local = self.lower_expr(receiver)
+                        prelowered_method_receiver = receiver_local
+                        has_prelowered_method_receiver = true
+                    receiver_lowered = true
+                    if not self.receiver_local_owns_user_method_v1(receiver_local, method):
+                        if self.local_is_runtime_array(receiver_local):
+                            len_symbol = "rt_len"
+                        elif self.local_is_runtime_dict(receiver_local):
+                            self.runtime_dict_locals[receiver_local.id] = true
+                            len_symbol = "rt_dict_len"
+                        elif self.local_is_str(receiver_local):
+                            len_symbol = "rt_string_char_count"
             if len_symbol != "":
                 if not receiver_lowered:
                     receiver_local = self.lower_expr(receiver)
@@ -1834,6 +1858,7 @@ impl MirLowering:
         # Same shape as the `set` gap documented directly below.
         if receiver_is_dict and method == "clear" and args.len() == 0:
             val receiver_local = if dict_recv_lowered: dict_recv_local else: self.lower_expr(receiver)
+            self.maybe_free_dict_struct_values_before_clear_v3(receiver, receiver_local)
             val clear_op = MirOperand(kind: MirOperandKind.Const(
                 MirConstValue.Str("rt_dict_clear"),
                 MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))

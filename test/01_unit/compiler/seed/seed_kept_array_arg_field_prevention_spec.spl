@@ -1,0 +1,182 @@
+# Prevention spec for seed_kept_array_argument_shares_buffer_with_field_2026-12-30
+#
+# Covers callee-side array keep sinks beyond `M = [b]`:
+# - global `M.push(b)` and indexed `M[0] = b`
+# - memoized struct-wrapping global cache (`parse_offset_table` shape:
+#   `match _parse_first(blob)` -> `kept.push(entry)` -> `_sfnt_cache = kept`)
+# - class reference parameter field sink (`dst.saved = b`)
+# - global `Dict<text, [i64]>` sink (`_dict_sink["k"] = b`)
+# - dead-local move handoff into a keeping callee
+# - repeated non-keeping read-only calls
+
+use std.spec.{describe, it, expect}
+
+var _pushed_rows: [[i64]] = []
+var _indexed_rows: [[i64]] = [[0, 0]]
+var _dict_rows: Dict<text, [i64]> = {}
+
+struct SfntEntry:
+    blob: [u8]
+    num_tables: i64
+
+var _sfnt_cache: [SfntEntry] = []
+
+class RowSource:
+    items: [i64]
+
+    me push_keep():
+        keep_by_push(self.items)
+
+    me index_keep():
+        keep_by_index_slot(self.items)
+
+    me dict_keep(key: text):
+        keep_in_dict(key, self.items)
+
+class RowSink:
+    saved: [i64]
+
+fn keep_by_push(b: [i64]):
+    _pushed_rows.push(b)
+
+fn keep_by_index_slot(b: [i64]):
+    _indexed_rows[0] = b
+
+fn keep_in_dict(key: text, b: [i64]):
+    _dict_rows[key] = b
+
+fn keep_into_class_sink(dst: RowSink, b: [i64]):
+    dst.saved = b
+
+fn _build_sfnt_entry(blob: [u8]) -> SfntEntry?:
+    if blob.len() < 2:
+        return None
+    Some(SfntEntry(blob: blob, num_tables: blob[1].to_i64()))
+
+fn memo_sfnt_entry(blob: [u8]) -> i64:
+    var i = 0
+    while i < _sfnt_cache.len():
+        val known = _sfnt_cache[i]
+        if known.blob == blob:
+            return known.num_tables + 100
+        i = i + 1
+    match _build_sfnt_entry(blob):
+        case Some(entry):
+            var kept = _sfnt_cache
+            kept.push(entry)
+            _sfnt_cache = kept
+            entry.num_tables
+        case None:
+            -1
+
+fn sum_ints(xs: [i64]) -> i64:
+    var total = 0
+    var i = 0
+    while i < xs.len():
+        total = total + xs[i]
+        i = i + 1
+    total
+
+fn handoff_dead_local() -> i64:
+    var tmp = [10, 20, 30]
+    tmp[1] = 25
+    keep_by_push(tmp)
+    _pushed_rows[0][1]
+
+fn reset_row_sinks():
+    _pushed_rows = []
+    _indexed_rows = [[0, 0]]
+
+fn set_pushed_first(v: i64):
+    _pushed_rows[0][0] = v
+
+fn set_indexed_second(v: i64):
+    _indexed_rows[0][1] = v
+
+fn reset_sfnt_cache():
+    _sfnt_cache = []
+
+fn overwrite_sfnt_cached_second(v: u8):
+    var cached = _sfnt_cache[0]
+    cached.blob[1] = v
+    _sfnt_cache[0] = cached
+
+fn reset_dict_rows():
+    _dict_rows = {}
+
+fn overwrite_dict_second(key: text, v: i64):
+    var held = _dict_rows[key]
+    held[1] = v
+    _dict_rows[key] = held
+
+describe "Seed kept array argument prevention matrix":
+    it "isolates array fields kept via global push and global indexed slot store":
+        reset_row_sinks()
+        var src = RowSource(items: [10, 20, 30])
+
+        src.push_keep()
+        src.index_keep()
+
+        set_pushed_first(91)
+        set_indexed_second(92)
+
+        expect(src.items[0]).to_equal(10)
+        expect(src.items[1]).to_equal(20)
+        expect(_pushed_rows[0][0]).to_equal(91)
+        expect(_pushed_rows[0][1]).to_equal(20)
+        expect(_indexed_rows[0][0]).to_equal(10)
+        expect(_indexed_rows[0][1]).to_equal(92)
+
+    it "isolates memoized struct-wrapped blob keeps and hits warm memo cleanly":
+        reset_sfnt_cache()
+        var blob: [u8] = [65u8, 12u8, 3u8, 4u8]
+
+        val cold = memo_sfnt_entry(blob)
+        val warm = memo_sfnt_entry(blob)
+        expect(cold).to_equal(12)
+        expect(warm).to_equal(112)
+        expect(_sfnt_cache.len()).to_equal(1)
+
+        overwrite_sfnt_cached_second(99u8)
+        expect(blob[1].to_i64()).to_equal(12)
+        expect(_sfnt_cache[0].blob[1].to_i64()).to_equal(99)
+
+    it "isolates array arguments stored into a class reference parameter field":
+        var src = RowSource(items: [4, 5, 6])
+        var sink = RowSink(saved: [])
+
+        keep_into_class_sink(sink, src.items)
+        sink.saved[0] = 44
+        src.items[2] = 66
+
+        expect(src.items[0]).to_equal(4)
+        expect(src.items[2]).to_equal(66)
+        expect(sink.saved[0]).to_equal(44)
+        expect(sink.saved[2]).to_equal(6)
+
+    it "isolates array fields stored into a global Dict":
+        reset_dict_rows()
+        var src = RowSource(items: [7, 8, 9])
+        src.dict_keep("alpha")
+
+        overwrite_dict_second("alpha", 88)
+
+        expect(src.items[1]).to_equal(8)
+        expect(_dict_rows["alpha"][1]).to_equal(88)
+
+    it "preserves values on dead-local handoff and repeated non-keeping reads":
+        reset_row_sinks()
+        val moved_val = handoff_dead_local()
+        expect(moved_val).to_equal(25)
+        expect(_pushed_rows.len()).to_equal(1)
+        expect(_pushed_rows[0][0]).to_equal(10)
+        expect(_pushed_rows[0][2]).to_equal(30)
+
+        var src = RowSource(items: [1, 2, 3, 4])
+        var acc = 0
+        var round = 0
+        while round < 5:
+            acc = acc + sum_ints(src.items)
+            round = round + 1
+        expect(acc).to_equal(50)
+        expect(src.items[0]).to_equal(1)

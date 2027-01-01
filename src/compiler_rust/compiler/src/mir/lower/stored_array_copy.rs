@@ -309,6 +309,8 @@ pub(super) struct StoredArrayCopyPlanner<'p> {
     /// Cache for `body_param_not_retained` keyed by `(body_ptr, local_idx, allow_for_callee)`.
     /// `false` is inserted while active so recursive cycles conservatively count as retaining.
     non_retaining_cache: std::cell::RefCell<HashMap<(usize, usize, bool), bool>>,
+    /// Cache for `body_param_reaches_external_sink` at depth 0, keyed by `(body_ptr, local_idx)`.
+    external_sink_cache: std::cell::RefCell<HashMap<(usize, usize), bool>>,
     /// Addresses of the stored value expressions that get `rt_array_copy`.
     pub out: HashSet<usize>,
     /// Stored value-struct locals (expression address) and the array-field
@@ -391,6 +393,10 @@ pub(super) struct StoredArrayCopyPlanner<'p> {
     /// prefix before the take executes no non-pure calls/closures/unsafe blocks
     /// and never reads or escapes `r.f` non-scalarly.
     clean_direct_class_field_takes: HashSet<usize>,
+    /// Parameters already copied to a private buffer on function entry (`lowering_core.rs` Site J).
+    pub entry_copied_params: &'p HashSet<usize>,
+    /// Argument/value expressions inside `hir_functions_by_name` bodies already planned for `rt_array_copy`.
+    pub preplanned_callee_copies: &'p HashSet<usize>,
 }
 
 type OwnerKey = (usize, Option<Vec<Pat>>, Option<(TypeId, Vec<Pat>)>);
@@ -643,6 +649,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 }
                 let holder = assign_holder(target);
                 let target_place = place_pats(target);
+                let ext_target = self.is_external_sink_target(target);
                 // Lowering copies as `target.ty` (or `value.ty` when `ANY`) for a
                 // local target, and as `value.ty` for field/index targets
                 // (`lowering_stmt.rs` sites H / index).
@@ -659,7 +666,16 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                         HirExprKind::Local(b) if put_back(value, b, rest, frames, self).is_some()
                     );
                     if !is_local(target, r) && !taken && !stored_back {
-                        if let Some((h, slot)) = target_place.clone() {
+                        if ext_target {
+                            self.decide_struct(
+                                value,
+                                r,
+                                &paths,
+                                Some((EXTERNAL_SINK_HOLDER, Vec::new())),
+                                rest,
+                                frames,
+                            );
+                        } else if let Some((h, slot)) = target_place.clone() {
                             self.decide_struct(value, r, &paths, Some((h, slot)), rest, frames);
                         }
                     }
@@ -671,7 +687,18 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                     .filter(|(_, _, _, p)| !(self.is_tuple_field)(target) && (self.struct_arrays)(copy_ty) == *p)
                 {
                     if !is_local(target, r) {
-                        if let Some((h, slot)) = target_place.clone() {
+                        if ext_target {
+                            self.decide_struct_parts(
+                                value,
+                                r,
+                                &base,
+                                alias.as_ref().map(|(c, s)| (*c, s.as_slice())),
+                                &paths,
+                                Some((EXTERNAL_SINK_HOLDER, Vec::new())),
+                                rest,
+                                frames,
+                            );
+                        } else if let Some((h, slot)) = target_place.clone() {
                             self.decide_struct_parts(
                                 value,
                                 r,
@@ -684,14 +711,27 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                             );
                         }
                     }
-                    let (val_holder, prefix) = match target_place {
-                        Some((h, p)) => (Some(h), Some(p)),
-                        None => (holder, None),
+                    let (val_holder, prefix) = if ext_target {
+                        (Some(EXTERNAL_SINK_HOLDER), Some(Vec::new()))
+                    } else {
+                        match target_place {
+                            Some((h, p)) => (Some(h), Some(p)),
+                            None => (holder, None),
+                        }
                     };
                     self.plan_expr(value, val_holder, prefix, rest, frames);
                 } else if let Some(r) = self.array_local(value) {
+                    // Direct non-tuple FieldAccess place stores already emit
+                    // `rt_array_copy` / `rt_dict_copy` in `lowering_stmt.rs`.
+                    let field_already_copies =
+                        matches!(target.kind, HirExprKind::FieldAccess { .. }) && !(self.is_tuple_field)(target);
+                    let (arr_holder, slot) = if !field_already_copies && ext_target {
+                        (Some(EXTERNAL_SINK_HOLDER), Vec::new())
+                    } else {
+                        (holder, target_place.map(|(_, p)| p).unwrap_or_default())
+                    };
                     // `x = x` creates no second holder.
-                    if holder.is_some() && !is_local(target, r) {
+                    if arr_holder.is_some() && !is_local(target, r) {
                         // Direct local field-take (`b = r.f` immediately followed
                         // by `r.f = []`) proven clean by `collect_clean_direct_class_field_takes`:
                         // unaliased class receiver, not inside a loop, zero sibling
@@ -699,22 +739,29 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                         // block or non-scalar read/escape of `r.f` in the prefix.
                         let direct_class_field_take =
                             self.clean_direct_class_field_takes.contains(&(stmt as *const HirStmt as usize));
-                        // The holder slot is the target place itself.
-                        let slot = target_place.map(|(_, p)| p).unwrap_or_default();
                         if direct_class_field_take {
                             self.decide_direct_class_field_take(value, r, rest, frames);
                         } else {
-                            self.decide(value, r, holder.map(|h| (h, slot)), false, rest, frames);
+                            self.decide(value, r, arr_holder.map(|h| (h, slot)), false, rest, frames);
                         }
                     }
                 } else if ((self.is_array)(value.ty) || (self.is_dict)(value.ty))
-                    && holder.is_some()
+                    && (holder.is_some() || ext_target)
                     && extracted_container_place(value).is_some()
                 {
+                    let eff_holder = if ext_target {
+                        Some(EXTERNAL_SINK_HOLDER)
+                    } else {
+                        holder
+                    };
                     if let Some(src_expr) = extracted_container_place(value) {
                         if let Some((r_orig, src_pats)) = self.resolve_place_origin(src_expr) {
-                            if holder.is_some_and(|h| h != r_orig) {
-                                let slot = target_place.as_ref().map(|(_, p)| p.clone()).unwrap_or_default();
+                            if eff_holder.is_some_and(|h| h != r_orig) {
+                                let slot = if ext_target {
+                                    Vec::new()
+                                } else {
+                                    target_place.as_ref().map(|(_, p)| p.clone()).unwrap_or_default()
+                                };
                                 let alias = self.alias_key(src_expr);
                                 let alias = alias.as_ref().map(|(c, s)| (*c, s.as_slice()));
                                 self.decide_with_src(
@@ -722,7 +769,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                                     r_orig,
                                     &src_pats,
                                     alias,
-                                    holder.map(|h| (h, slot)),
+                                    eff_holder.map(|h| (h, slot)),
                                     false,
                                     rest,
                                     frames,
@@ -730,7 +777,12 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                             }
                         }
                     }
-                    self.plan_expr(value, holder, target_place.map(|(_, p)| p), rest, frames);
+                    let eff_prefix = if ext_target {
+                        Some(Vec::new())
+                    } else {
+                        target_place.map(|(_, p)| p)
+                    };
+                    self.plan_expr(value, eff_holder, eff_prefix, rest, frames);
                 } else if let Some(x) = self_reassign_call(target, value).filter(|_| copy_move_enabled()) {
                     // `x = f(.., x, ..)` is planned as its two-statement
                     // spelling `val t = f(.., x, ..); x = t`: the call's holder
@@ -753,9 +805,13 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                     self.plan_expr(value, Some(REBIND_TEMP), Some(Vec::new()), &rest2, frames);
                     self.rebind = outer;
                 } else {
-                    let (val_holder, prefix) = match target_place {
-                        Some((h, p)) => (Some(h), Some(p)),
-                        None => (holder, None),
+                    let (val_holder, prefix) = if ext_target {
+                        (Some(EXTERNAL_SINK_HOLDER), Some(Vec::new()))
+                    } else {
+                        match target_place {
+                            Some((h, p)) => (Some(h), Some(p)),
+                            None => (holder, None),
+                        }
                     };
                     self.plan_expr(value, val_holder, prefix, rest, frames);
                 }
@@ -930,16 +986,21 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 );
             }
         }
-        // `rows.push(a)`: the receiver becomes a holder of `a`.
+        // `rows.push(a)` / `d.set(k, a)`: the receiver becomes a holder of `a`.
         if let HirExprKind::MethodCall {
             receiver, method, args, ..
         } = &e.kind
         {
+            let ext_recv = self.is_external_sink_collection_receiver(receiver);
             if (self.is_array)(receiver.ty) && matches!(method.as_str(), "push" | "append" | "insert" | "unshift") {
-                let recv_holder = place_pats(receiver).map(|(h, mut p)| {
-                    p.push(Pat::Index);
-                    (h, p)
-                });
+                let recv_holder = if ext_recv {
+                    Some((EXTERNAL_SINK_HOLDER, vec![Pat::Index]))
+                } else {
+                    place_pats(receiver).map(|(h, mut p)| {
+                        p.push(Pat::Index);
+                        (h, p)
+                    })
+                };
                 let res_holder = prefix.as_ref().and_then(|p| {
                     holder.map(|h| {
                         let mut s = p.clone();
@@ -985,14 +1046,39 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                         );
                     }
                 }
+            } else if (self.is_dict)(receiver.ty) && matches!(method.as_str(), "insert" | "set") && args.len() == 2 {
+                let recv_holder = if ext_recv {
+                    Some((EXTERNAL_SINK_HOLDER, vec![Pat::Any]))
+                } else {
+                    place_pats(receiver).map(|(h, mut p)| {
+                        p.push(Pat::Any);
+                        (h, p)
+                    })
+                };
+                let v = &args[1];
+                if let Some(r) = self.array_local(v) {
+                    self.decide(v, r, recv_holder, false, rest, frames);
+                } else if let Some((r, paths)) = self.struct_local(v) {
+                    self.decide_struct(v, r, &paths, recv_holder, rest, frames);
+                } else if let Some((r, base, alias, paths)) = self.getter_place(v) {
+                    self.decide_struct_parts(
+                        v,
+                        r,
+                        &base,
+                        alias.as_ref().map(|(c, s)| (*c, s.as_slice())),
+                        &paths,
+                        recv_holder,
+                        rest,
+                        frames,
+                    );
+                }
             }
         }
-        // By-value argument to an in-module callee that may keep it (`wrap(a)`
-        // stores `Some(a)`): copy when the caller writes the source afterwards.
-        // A `mut` parameter is an alias by contract (copy-out), and an unknown
-        // callee may declare one, so neither is copied.
-        // (argument, the callee's parameter may reach the call's result,
-        // force_copy when another arg or receiver aliases & writes it during the call).
+        // By-value argument to an in-module callee whose non-scalar result can
+        // carry the uncopied buffer (`wrap(a)` -> `Some(a)`, `mk(buf, n)` -> `P`),
+        // or where another argument/receiver aliases & writes it during the call.
+        // External keeps inside the callee (`M = [b]`, `M.push(b)`, field/slot
+        // stores) are decided at the keep site inside the callee itself.
         let passed: Vec<(&HirExpr, bool, bool)> = match &e.kind {
             HirExprKind::Call { func, args } if !is_wrap_ctor(func) && !(self.enum_ctor)(e.ty, func) => match &func.kind {
                 // The scalar-reader exemption holds only when every other
@@ -1000,19 +1086,21 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 // so nothing can mutate or retain the buffer through an alias
                 // while the callee reads it.
                 HirExprKind::Global(callee) => {
-                    // A scalar result holds no buffer.
-                    let result_holds = !is_scalar(e.ty);
+                    // A scalar/buffer-free result holds no buffer.
+                    let result_holds = !is_scalar(e.ty) && !((self.no_buffer)(e.ty) && e.ty != TypeId::ANY);
                     args.iter()
                         .enumerate()
                         .filter_map(|(pos, a)| {
                             let aliased_write = self.call_arg_aliased_write(callee, args, pos, a);
+                            let reach = result_holds && self.param_may_reach_result(callee, pos);
                             let no_other_arg_writes =
                                 !aliased_write && self.callee_other_args_scalar_read_only(callee, args, pos);
                             if aliased_write
-                                || (!(self.ro)(callee, pos, args.len())
+                                || (reach
+                                    && !(self.ro)(callee, pos, args.len())
                                     && self.callee_keeps_param(callee, pos, no_other_arg_writes))
                             {
-                                Some((a, result_holds && self.param_may_reach_result(callee, pos), aliased_write))
+                                Some((a, reach, aliased_write))
                             } else {
                                 None
                             }
@@ -1222,11 +1310,129 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         let mut children = Vec::new();
         expr_children(e, &mut children);
         for c in children {
-            let child_prefix = slots
-                .iter()
-                .find(|(v, _)| std::ptr::eq(*v, c))
-                .and_then(|(_, p)| p.clone());
-            self.plan_expr(c, holder, child_prefix, rest, frames);
+            if (self.no_buffer)(c.ty) && c.ty != TypeId::ANY {
+                self.plan_expr(c, None, None, rest, frames);
+                continue;
+            }
+            if let Some((_, p)) = slots.iter().find(|(v, _)| std::ptr::eq(*v, c)) {
+                self.plan_expr(c, holder, p.clone(), rest, frames);
+                continue;
+            }
+            let (child_holder, child_prefix) = match &e.kind {
+                HirExprKind::If {
+                    condition,
+                    then_branch,
+                    else_branch,
+                } => {
+                    if std::ptr::eq(c, condition.as_ref()) {
+                        (None, None)
+                    } else if std::ptr::eq(c, then_branch.as_ref())
+                        || else_branch.as_deref().is_some_and(|eb| std::ptr::eq(c, eb))
+                    {
+                        (holder, prefix.clone())
+                    } else {
+                        (None, None)
+                    }
+                }
+                HirExprKind::LetIn {
+                    local_idx,
+                    value,
+                    body,
+                } => {
+                    if std::ptr::eq(c, body.as_ref()) {
+                        (holder, prefix.clone())
+                    } else if std::ptr::eq(c, value.as_ref()) {
+                        if holder.is_some()
+                            && mentions(body, *local_idx)
+                            && !((self.no_buffer)(body.ty) && body.ty != TypeId::ANY)
+                        {
+                            (holder, step(&prefix, Pat::Any))
+                        } else {
+                            (Some(*local_idx), Some(Vec::new()))
+                        }
+                    } else {
+                        (None, None)
+                    }
+                }
+                HirExprKind::BuiltinCall { name, args }
+                    if matches!(
+                        name.as_str(),
+                        "rt_enum_payload" | "rt_unwrap_or_self" | "rt_unwrap_or_trap" | "rt_tuple_get"
+                    ) && args.first().is_some_and(|a0| std::ptr::eq(c, a0)) =>
+                {
+                    (holder, step(&prefix, Pat::Any))
+                }
+                HirExprKind::Cast { expr: inner, .. }
+                | HirExprKind::FieldAccess { receiver: inner, .. }
+                | HirExprKind::Index { receiver: inner, .. }
+                    if std::ptr::eq(c, inner.as_ref()) && !((self.no_buffer)(e.ty) && e.ty != TypeId::ANY) =>
+                {
+                    (holder, step(&prefix, Pat::Any))
+                }
+                HirExprKind::Call { func, args } if !is_wrap_ctor(func) && !(self.enum_ctor)(e.ty, func) => {
+                    if let (HirExprKind::Global(callee), Some(pos)) =
+                        (&func.kind, args.iter().position(|a| std::ptr::eq(c, a)))
+                    {
+                        let is_direct_place = self.array_local(c).is_some() || self.struct_local(c).is_some();
+                        if !is_direct_place
+                            && self.callee_param_reaches_external_sink(callee, pos, 0, &mut HashMap::new())
+                        {
+                            (Some(EXTERNAL_SINK_HOLDER), Some(vec![Pat::Any]))
+                        } else if !is_direct_place
+                            && !is_scalar(e.ty)
+                            && !((self.no_buffer)(e.ty) && e.ty != TypeId::ANY)
+                            && self.param_may_reach_result(callee, pos)
+                        {
+                            (holder, step(&prefix, Pat::Any))
+                        } else {
+                            (None, None)
+                        }
+                    } else {
+                        (None, None)
+                    }
+                }
+                HirExprKind::MethodCall {
+                    receiver, method, args, ..
+                } => {
+                    if (self.is_array)(receiver.ty)
+                        && matches!(method.as_str(), "push" | "append" | "insert" | "unshift")
+                    {
+                        let val_arg = if method == "insert" { args.get(1) } else { args.first() };
+                        if val_arg.is_some_and(|a| std::ptr::eq(c, a)) {
+                            if self.is_external_sink_collection_receiver(receiver) {
+                                (Some(EXTERNAL_SINK_HOLDER), Some(vec![Pat::Index]))
+                            } else if let Some((h, mut p)) = place_pats(receiver) {
+                                p.push(Pat::Index);
+                                (Some(h), Some(p))
+                            } else {
+                                (holder, step(&prefix, Pat::Index))
+                            }
+                        } else {
+                            (None, None)
+                        }
+                    } else if (self.is_dict)(receiver.ty)
+                        && matches!(method.as_str(), "insert" | "set")
+                        && args.get(1).is_some_and(|a| std::ptr::eq(c, a))
+                    {
+                        if self.is_external_sink_collection_receiver(receiver) {
+                            (Some(EXTERNAL_SINK_HOLDER), Some(vec![Pat::Any]))
+                        } else if let Some((h, mut p)) = place_pats(receiver) {
+                            p.push(Pat::Any);
+                            (Some(h), Some(p))
+                        } else {
+                            (None, None)
+                        }
+                    } else if matches!(method.as_str(), "unwrap" | "unwrap_or" | "unwrap_or_else")
+                        && std::ptr::eq(c, receiver.as_ref())
+                    {
+                        (holder, step(&prefix, Pat::Any))
+                    } else {
+                        (None, None)
+                    }
+                }
+                _ => (None, None),
+            };
+            self.plan_expr(c, child_holder, child_prefix, rest, frames);
         }
     }
 
@@ -1290,7 +1496,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         if self.next_site(r) {
             return;
         }
-        if self.needs_copy(r, src, alias, holder.as_ref(), false, past_exits, rest, frames) {
+        if self.needs_copy(r, src, alias, holder.as_ref(), false, false, past_exits, rest, frames) {
             self.out.insert(v as *const HirExpr as usize);
         }
     }
@@ -1360,6 +1566,10 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         if self.next_site(r) {
             return;
         }
+        let is_bare_non_mut_struct_param = r < self.param_count
+            && !self.entry_copied_params.contains(&r)
+            && !self.mut_params[r]
+            && base.is_empty();
         let mut hit = Vec::new();
         for path in paths {
             let below =
@@ -1379,6 +1589,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 alias.as_ref().map(|(c, s)| (*c, s.as_slice())),
                 holder.as_ref(),
                 true,
+                is_bare_non_mut_struct_param,
                 true,
                 rest,
                 frames,
@@ -1401,6 +1612,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         alias: Alias<'_>,
         holder: Option<&(usize, Vec<Pat>)>,
         escape: bool,
+        is_bare_non_mut_struct_param: bool,
         past_exits: bool,
         rest: &[HirStmt],
         frames: &[Frame<'_>],
@@ -1415,17 +1627,227 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                     sites.iter().any(|s| *s != self.cur && *s < self.site_end[self.cur])
                 }))
                 && holder.is_some_and(|(h, slot)| {
+                    if *h == EXTERNAL_SINK_HOLDER {
+                        return !is_bare_non_mut_struct_param;
+                    }
                     // The holder, or a name it is later bound to (`rows2 = rows`,
                     // `var al = st`: a shallow copy shares what it holds), is
-                    // written below the slot.
+                    // written below the slot or stored into an external sink.
                     *h != r
                         && holder_names(*h, slot, rest, frames, self.is_array).map_or(true, |names| {
                             names
                                 .iter()
                                 .any(|(n, s)| self.after(*n, Probe::Changes(s, true, None), rest, frames))
+                                || (!is_bare_non_mut_struct_param
+                                    && self.holder_reaches_external_sink(&names, rest, frames))
                                 || escape && self.holder_escapes_after(&names, rest, frames)
                         })
                 })
+    }
+
+    fn is_external_sink_target(&self, target: &HirExpr) -> bool {
+        if let HirExprKind::Array(elems) | HirExprKind::Tuple(elems) = &target.kind {
+            return elems.iter().any(|e| self.is_external_sink_target(e));
+        }
+        if Self::global_place_pats(target).is_some() {
+            return true;
+        }
+        let Some((chain, _)) = place_chain(target) else {
+            return !matches!(target.kind, HirExprKind::Local(_));
+        };
+        let HirExprKind::Local(t) = chain[0].kind else {
+            return true;
+        };
+        let param = t < self.param_count && !self.entry_copied_params.contains(&t);
+        if matches!(target.kind, HirExprKind::Local(_)) {
+            return param && self.mut_params[t];
+        }
+        if param && self.mut_params[t] {
+            return true;
+        }
+        let prefix_nodes = &chain[..chain.len().saturating_sub(1)];
+        if param
+            && prefix_nodes
+                .iter()
+                .any(|n| (self.is_ref)(n.ty) || (self.is_array)(n.ty) || (self.is_dict)(n.ty))
+        {
+            return true;
+        }
+        !param
+            && !self.unaliased_class_roots.contains(&t)
+            && prefix_nodes.iter().any(|n| (self.is_ref)(n.ty))
+    }
+
+    fn is_external_sink_collection_receiver(&self, receiver: &HirExpr) -> bool {
+        if Self::global_place_pats(receiver).is_some() {
+            return true;
+        }
+        let Some((chain, _)) = place_chain(receiver) else {
+            return true;
+        };
+        let HirExprKind::Local(t) = chain[0].kind else {
+            return true;
+        };
+        let param = t < self.param_count && !self.entry_copied_params.contains(&t);
+        if param {
+            return true;
+        }
+        !self.unaliased_class_roots.contains(&t) && chain.iter().any(|n| (self.is_ref)(n.ty))
+    }
+
+    fn holder_reaches_external_sink(
+        &self,
+        names: &[(usize, Vec<Pat>)],
+        rest: &[HirStmt],
+        frames: &[Frame<'_>],
+    ) -> bool {
+        let mut seen = HashMap::new();
+        self.list_reaches_external_sink(names, rest, 0, &mut seen)
+            || frames.iter().any(|f| {
+                f.loop_cond
+                    .is_some_and(|c| self.expr_reaches_external_sink(names, c, 0, &mut seen))
+                    || f.loop_body
+                        .is_some_and(|b| self.list_reaches_external_sink(names, b, 0, &mut seen))
+                    || self.list_reaches_external_sink(names, f.rest, 0, &mut seen)
+            })
+    }
+
+    fn list_reaches_external_sink(
+        &self,
+        names: &[(usize, Vec<Pat>)],
+        list: &[HirStmt],
+        depth: usize,
+        seen: &mut HashMap<(usize, usize), usize>,
+    ) -> bool {
+        let carries = |e: &HirExpr| {
+            (!(self.no_buffer)(e.ty) || e.ty == TypeId::ANY) && names.iter().any(|(n, _)| mentions(e, *n))
+        };
+        list.iter().any(|stmt| {
+            let direct_assign = matches!(
+                stmt,
+                HirStmt::Assign { target, value }
+                    if self.is_external_sink_target(target) && carries(value)
+            );
+            direct_assign
+                || stmt_direct_exprs(stmt)
+                    .into_iter()
+                    .any(|e| self.expr_reaches_external_sink(names, e, depth, seen))
+                || child_stmt_lists(stmt)
+                    .into_iter()
+                    .any(|l| self.list_reaches_external_sink(names, l, depth, seen))
+        })
+    }
+
+    fn expr_reaches_external_sink(
+        &self,
+        names: &[(usize, Vec<Pat>)],
+        e: &HirExpr,
+        depth: usize,
+        seen: &mut HashMap<(usize, usize), usize>,
+    ) -> bool {
+        let carries = |arg: &HirExpr| {
+            (!(self.no_buffer)(arg.ty) || arg.ty == TypeId::ANY) && names.iter().any(|(n, _)| mentions(arg, *n))
+        };
+        match &e.kind {
+            HirExprKind::MethodCall {
+                receiver, method, args, ..
+            } => {
+                if is_pointer_identity_callee(method) {
+                    return false;
+                }
+                let is_mut_coll = ((self.is_array)(receiver.ty)
+                    && matches!(
+                        method.as_str(),
+                        "push" | "append" | "insert" | "unshift" | "extend" | "push_all"
+                    ))
+                    || ((self.is_dict)(receiver.ty) && matches!(method.as_str(), "insert" | "set"));
+                if is_mut_coll && self.is_external_sink_collection_receiver(receiver) && args.iter().any(carries) {
+                    return true;
+                }
+                if depth < 6 {
+                    for (pos, a) in args.iter().enumerate() {
+                        if carries(a) {
+                            if let Some(Some((body, idx))) = (self.method_param)(receiver.ty, method, pos) {
+                                if self.body_param_reaches_external_sink(body, idx, depth + 1, seen) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            HirExprKind::Call { func, args } if !is_wrap_ctor(func) && !(self.enum_ctor)(e.ty, func) => {
+                if let HirExprKind::Global(callee) = &func.kind {
+                    if is_pointer_identity_callee(callee) || is_pointer_identity_carrier_ctor(callee) {
+                        return false;
+                    }
+                    if depth < 6 {
+                        for (pos, a) in args.iter().enumerate() {
+                            if carries(a) && self.callee_param_reaches_external_sink(callee, pos, depth + 1, seen) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                if self.list_reaches_external_sink(names, stmts, depth, seen) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        let mut children = Vec::new();
+        expr_children(e, &mut children);
+        children
+            .into_iter()
+            .any(|c| self.expr_reaches_external_sink(names, c, depth, seen))
+    }
+
+    fn callee_param_reaches_external_sink(
+        &self,
+        callee: &str,
+        pos: usize,
+        depth: usize,
+        seen: &mut HashMap<(usize, usize), usize>,
+    ) -> bool {
+        if depth >= 6 || is_pointer_identity_callee(callee) {
+            return false;
+        }
+        let Some((body, idx)) = (self.callee_param)(callee, pos) else {
+            return false;
+        };
+        self.body_param_reaches_external_sink(body, idx, depth, seen)
+    }
+
+    fn body_param_reaches_external_sink(
+        &self,
+        body: &[HirStmt],
+        idx: usize,
+        depth: usize,
+        seen: &mut HashMap<(usize, usize), usize>,
+    ) -> bool {
+        if depth >= 6 {
+            return false;
+        }
+        let key = (body.as_ptr() as usize, idx);
+        if let Some(&cached) = self.external_sink_cache.borrow().get(&key) {
+            if !cached || depth == 0 {
+                return cached;
+            }
+        }
+        if seen.get(&key).is_some_and(|&best| best <= depth) {
+            return false;
+        }
+        seen.insert(key, depth);
+        let hit = match holder_names(idx, &[], body, &[], self.is_array) {
+            Some(names) => self.list_reaches_external_sink(&names, body, depth, seen),
+            None => false,
+        };
+        if depth == 0 {
+            self.external_sink_cache.borrow_mut().insert(key, hit);
+        }
+        hit
     }
 
     fn add_out_struct(&mut self, v: &HirExpr, paths: Vec<Vec<usize>>) {
@@ -1859,7 +2281,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         rest: &[HirStmt],
         frames: &[Frame<'_>],
     ) -> bool {
-        let param = r < self.param_count;
+        let param = r < self.param_count && !self.entry_copied_params.contains(&r);
         if alias.is_none() && (!param || self.mut_params[r]) {
             let hoisted = self.hoisted_by_stmt.get(&self.cur_stmt_addr);
             let h_names = holder.and_then(|(h, slot)| holder_names(*h, slot, rest, frames, self.is_array));
@@ -2259,8 +2681,25 @@ impl<'p> StoredArrayCopyPlanner<'p> {
     }
 
     fn expr_scalar_reads_depth(&self, e: &HirExpr, r: usize, depth: usize, allow_for_callee: bool) -> bool {
+        if allow_for_callee && self.preplanned_callee_copies.contains(&(e as *const HirExpr as usize)) {
+            return true;
+        }
         match &e.kind {
             HirExprKind::Local(x) => *x != r,
+            HirExprKind::Binary {
+                op: BinOp::Eq | BinOp::NotEq,
+                left,
+                right,
+            } if (self.is_scalar_array)(left.ty) && (self.is_scalar_array)(right.ty) => {
+                let side_ok = |side: &HirExpr| {
+                    if root_local(side) == Some(r) {
+                        self.place_indices_scalar_reads_depth(side, r, depth, allow_for_callee)
+                    } else {
+                        self.expr_scalar_reads_depth(side, r, depth, allow_for_callee)
+                    }
+                };
+                side_ok(left) && side_ok(right)
+            }
             // A closure or a suspended body (generator, future, actor, yield,
             // await) can carry the parameter past the call.
             HirExprKind::Lambda { .. }
@@ -3903,6 +4342,7 @@ impl<'a> MirLowerer<'a> {
         local_tys: &[TypeId],
         has_contract_or_suspension: bool,
         hoisted_by_stmt: &std::collections::HashMap<usize, Vec<usize>>,
+        entry_copied_params: &HashSet<usize>,
     ) -> (HashSet<usize>, std::collections::HashMap<usize, Vec<Vec<usize>>>) {
         let Some(registry) = self.type_registry else {
             return Default::default();
@@ -4217,6 +4657,7 @@ impl<'a> MirLowerer<'a> {
             },
             disjoint_cache: Default::default(),
             non_retaining_cache: Default::default(),
+            external_sink_cache: Default::default(),
             out: HashSet::new(),
             out_struct: Default::default(),
             takes: Default::default(),
@@ -4251,6 +4692,8 @@ impl<'a> MirLowerer<'a> {
             captured_locals: HashSet::new(),
             unaliased_class_roots: HashSet::new(),
             clean_direct_class_field_takes: HashSet::new(),
+            entry_copied_params,
+            preplanned_callee_copies: &self.preplanned_callee_copies,
         };
         planner.plan(body);
         (planner.out, planner.out_struct)
@@ -5736,6 +6179,10 @@ fn copy_move_enabled() -> bool {
 /// No real local has this index.
 const REBIND_TEMP: usize = usize::MAX - 1;
 
+/// Synthetic holder representing an external mutable survivor sink (module global,
+/// caller-visible collection/class field, or `mut` parameter).
+const EXTERNAL_SINK_HOLDER: usize = usize::MAX - 2;
+
 /// `x = f(.., x, ..)` / `x = recv.m(.., x, ..)`: the local `x` is passed whole
 /// as an argument of the call it is reassigned from.
 fn self_reassign_call(target: &HirExpr, value: &HirExpr) -> Option<usize> {
@@ -5920,6 +6367,41 @@ fn holder_names(
             }
         }
     }
+    fn walk_expr_pushes(
+        e: &HirExpr,
+        set: &mut Set,
+        seen: &mut HashSet<(usize, Vec<Pat>)>,
+        ia: &dyn Fn(TypeId) -> bool,
+    ) {
+        if set.len() > MAX_HOLDER_NAMES {
+            return;
+        }
+        if let HirExprKind::MethodCall {
+            receiver, method, args, ..
+        } = &e.kind
+        {
+            if ia(receiver.ty) && matches!(method.as_str(), "push" | "append" | "insert" | "unshift") {
+                if let HirExprKind::Local(n) = receiver.kind {
+                    let mut pushed = Vec::new();
+                    for a in args {
+                        for p in held(a, set, ia) {
+                            pushed.push(prepend(Pat::Index, &p));
+                        }
+                    }
+                    add(set, seen, n, pushed);
+                }
+            }
+        }
+        if let HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } = &e.kind {
+            walk(stmts, set, seen, ia);
+            return;
+        }
+        let mut children = Vec::new();
+        expr_children(e, &mut children);
+        for c in children {
+            walk_expr_pushes(c, set, seen, ia);
+        }
+    }
     fn walk(list: &[HirStmt], set: &mut Set, seen: &mut HashSet<(usize, Vec<Pat>)>, ia: &dyn Fn(TypeId) -> bool) {
         for s in list {
             if set.len() > MAX_HOLDER_NAMES {
@@ -5942,10 +6424,16 @@ fn holder_names(
                 }
                 _ => {}
             }
+            for e in stmt_direct_exprs(s) {
+                walk_expr_pushes(e, set, seen, ia);
+            }
             for l in child_stmt_lists(s) {
                 walk(l, set, seen, ia);
             }
         }
+    }
+    if h == EXTERNAL_SINK_HOLDER {
+        return None;
     }
     let mut set: Set = vec![(h, slot.to_vec())];
     let mut seen: HashSet<(usize, Vec<Pat>)> = set.iter().cloned().collect();
@@ -7909,6 +8397,7 @@ mod exit_read_after_tests {
             escaping_unknown_callee: &|callee| callee.starts_with("imp_"),
             disjoint_cache: Default::default(),
             non_retaining_cache: Default::default(),
+            external_sink_cache: Default::default(),
             out,
             out_struct,
             takes: Default::default(),
@@ -7939,7 +8428,14 @@ mod exit_read_after_tests {
             captured_locals: HashSet::new(),
             unaliased_class_roots: HashSet::new(),
             clean_direct_class_field_takes: HashSet::new(),
+            entry_copied_params: empty_local_set(),
+            preplanned_callee_copies: empty_local_set(),
         }
+    }
+
+    fn empty_local_set() -> &'static HashSet<usize> {
+        static EMPTY: std::sync::OnceLock<HashSet<usize>> = std::sync::OnceLock::new();
+        EMPTY.get_or_init(HashSet::new)
     }
 
     fn empty_hoisted() -> &'static HashMap<usize, Vec<usize>> {
