@@ -101,6 +101,34 @@ use compiler.mir._MirLoweringExpr.calls_direct_invoke_v1.*
 
 var _erased_lambda_opt_detected_inner_v1: HirType? = None
 
+pub(package) fn instrument_struct_clone_helper_v1(ml: MirLowering, mir_fn: MirFunction, handle_locals: Dict<i64, bool> = {}) -> MirFunction:
+    """Apply native_text_rc_v1 and boxed_number_rc_v1 to a synthesized
+    __simple_m6_clone_* helper using the same opt-in gates as lifted lambdas."""
+    val helper_noalloc = ml.current_fn_is_no_alloc or ml.m6_module_or_target_is_noalloc_v1()
+    if helper_noalloc:
+        return mir_fn
+    var out = mir_fn
+    if ml.free_returned_structs or ml.native_rc_lifts:
+        val rc_mode = mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? ""
+        if rc_mode == "3":
+            for l in out.locals:
+                match l.type_.kind:
+                    case MirTypeKind.Struct(sym):
+                        val ek = "#enum_sym#{sym.id}"
+                        if not ml.fresh_rc_tuple_returns.has(ek):
+                            var is_enum_sym = ml.symbols.symbol_is_enum_declaration_scalar_raw(sym.id)
+                            if not is_enum_sym:
+                                val ckey = ml.canonical_mir_type_key_v1(sym.id)
+                                if ckey != "" and ml.mir_layout_or_runtime_key_is_enum(ckey):
+                                    is_enum_sym = true
+                            if is_enum_sym:
+                                ml.fresh_rc_tuple_returns[ek] = 1
+                    case _: ()
+        out = native_text_rc_v1(out, ml.fresh_rc_tuple_returns, false)
+    if ml.free_returned_structs or ml.free_boxed_numbers or ml.native_rc_lifts or ml.native_bnr_lifts:
+        out = boxed_number_rc_v1(out, ml.noalloc_callee_names, handle_locals)
+    out
+
 impl MirLowering:
     me encode_lambda_erased_opt_return_if_needed_v1(result: LocalId, expr: HirExpr, pre_det: HirType? = None) -> LocalId:
         if val concrete_inner = _erased_lambda_opt_ret_inner_v1:

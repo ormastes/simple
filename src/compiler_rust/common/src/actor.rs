@@ -187,6 +187,12 @@ impl ActorHandle {
     pub fn inbox_sender(&self) -> Option<mpsc::SyncSender<Message>> {
         self.inbox.lock().ok()?.as_ref().cloned()
     }
+
+    /// Return a lightweight handle to the actor's lifecycle without retaining
+    /// its inbox/outbox channel buffers.
+    pub fn lifecycle_handle(&self) -> Arc<Mutex<ActorLifecycle>> {
+        Arc::clone(&self.lifecycle)
+    }
 }
 
 /// Trait for spawning actors.

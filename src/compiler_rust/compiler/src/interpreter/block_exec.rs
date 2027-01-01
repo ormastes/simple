@@ -162,21 +162,86 @@ fn capture_block_scope_shadows<'a>(block: &'a Block, env: &mut Env) -> Vec<(&'a 
     capture_node_scope_shadows(&block.statements, env)
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ScopedUserShadow {
+    pub(crate) name: String,
+    pub(crate) prior_value: Option<Value>,
+    pub(crate) local_use: crate::value::SavedLocalUseShadow,
+}
+
+/// Capture an outer binding + local-`use` metadata for a scoped user binding
+/// (`if val`, `for`, `match`, `while val`, `with`, dict `for_each`), clear any
+/// active local-`use` override so the binding satisfies `is_active_user_local`,
+/// and enter a block-local scope for `name`.
+pub(crate) fn capture_scoped_user_shadow(name: String, env: &mut Env) -> ScopedUserShadow {
+    let prior_value = env.get(&name).cloned();
+    let local_use = env.save_and_clear_local_use_override(&name);
+    env.enter_block_local(name.clone());
+    ScopedUserShadow {
+        name,
+        prior_value,
+        local_use,
+    }
+}
+
+/// Undo one `capture_scoped_user_shadow`: exit block-local scope, restore any
+/// shadowed local-`use` metadata, and restore either the live owned global (if
+/// the enclosing scope still exposes one) or the prior value.
+pub(crate) fn restore_scoped_user_shadow(shadow: ScopedUserShadow, env: &mut Env) {
+    let name = shadow.name;
+    env.exit_block_local(&name);
+    env.restore_local_use_override(&name, shadow.local_use);
+    let owner_global = if !env.allows_global_binding(&name) {
+        None
+    } else {
+        match env.global_binding(&name) {
+            Some((owner, source_name)) => {
+                crate::perf_counters::bump(&crate::perf_counters::BLOCK_SHADOW_OWNER_PROBES, 1);
+                crate::interpreter::owned_global(&owner, &source_name)
+            }
+            None => crate::interpreter::CURRENT_EXEC_MODULE.with(|cell| {
+                let current = cell.borrow();
+                match current.as_ref() {
+                    Some(owner) => {
+                        crate::perf_counters::bump(&crate::perf_counters::BLOCK_SHADOW_OWNER_PROBES, 1);
+                        crate::interpreter::owned_global(owner, &name)
+                    }
+                    None => None,
+                }
+            }),
+        }
+    };
+    match (owner_global, shadow.prior_value) {
+        (Some(value), _) => env.refresh_globals([(name, value)]),
+        (None, Some(value)) => {
+            env.insert(name, value);
+        }
+        (None, None) => {
+            env.remove(&name);
+        }
+    }
+}
+
 /// Bind pattern-match `bindings` as block-local names for the duration of one
-/// branch/iteration body. Returns the prior values for
-/// `restore_block_scope_shadows`. Unlike `Env::mark_local` (frame-permanent),
-/// this shadows an imported module of the same name only while the body runs.
+/// branch/iteration body. Returns the prior values and local-`use` metadata for
+/// `restore_scoped_user_shadows`. Unlike `Env::mark_local` (frame-permanent),
+/// this shadows an imported module/global only while the body runs.
 pub(crate) fn bind_block_scope_shadows(
     bindings: std::collections::HashMap<String, Value>,
     env: &mut Env,
-) -> Vec<(String, Option<Value>)> {
+) -> Vec<ScopedUserShadow> {
     let mut saved = Vec::with_capacity(bindings.len());
     for (name, val) in bindings {
-        saved.push((name.clone(), env.get(&name).cloned()));
-        env.enter_block_local(name.clone());
+        saved.push(capture_scoped_user_shadow(name.clone(), env));
         env.insert(name, val);
     }
     saved
+}
+
+pub(crate) fn restore_scoped_user_shadows(shadows: Vec<ScopedUserShadow>, env: &mut Env) {
+    for shadow in shadows.into_iter().rev() {
+        restore_scoped_user_shadow(shadow, env);
+    }
 }
 
 /// Undo the shadowing captured by `capture_block_scope_shadows`: restore each
@@ -192,7 +257,7 @@ pub(crate) fn restore_block_scope_shadows<N: AsRef<str>>(shadows: Vec<(N, Option
         // `name` straight through. That removes one String allocation and one
         // `Arc` clone per declared name per block execution -- i.e. per loop
         // iteration for a loop body that declares anything.
-        let owner_global = if env.is_local(name) {
+        let owner_global = if !env.allows_global_binding(name) {
             None
         } else {
             match env.global_binding(name) {
@@ -269,6 +334,70 @@ pub(crate) fn restore_block_enums_entry(had_block_enums: bool, saved_block_enums
     }
 }
 
+pub(crate) struct SavedBlockUseScope {
+    saved_global_bindings: Arc<HashMap<String, (Arc<str>, String)>>,
+    saved_local_use_imports: Option<Box<crate::value::LocalUseImports>>,
+}
+
+pub(crate) fn save_block_use_scope(env: &Env) -> SavedBlockUseScope {
+    SavedBlockUseScope {
+        saved_global_bindings: env.global_bindings_arc(),
+        saved_local_use_imports: env.local_use_imports_snapshot(),
+    }
+}
+
+pub(crate) fn restore_block_use_scope(saved: SavedBlockUseScope, env: &mut Env) {
+    let current_global_bindings = env.global_bindings_arc();
+    if Arc::ptr_eq(&current_global_bindings, &saved.saved_global_bindings)
+        && env.local_use_imports_is_none()
+        && saved.saved_local_use_imports.is_none()
+    {
+        return;
+    }
+    let saved_bound_len = saved
+        .saved_local_use_imports
+        .as_ref()
+        .map(|i| i.bound_values.len())
+        .unwrap_or(0);
+    let added_values = env.take_local_use_bound_values_since(saved_bound_len);
+    for shadow in added_values.into_iter().rev() {
+        env.restore_local_use_value(shadow);
+    }
+    let mut rebound_names: Vec<String> = Vec::new();
+    for (name, (new_owner, new_src)) in current_global_bindings.iter() {
+        let changed = saved
+            .saved_global_bindings
+            .get(name)
+            .map(|(old_owner, old_src)| old_owner != new_owner || old_src != new_src)
+            .unwrap_or(true);
+        if !changed {
+            continue;
+        }
+        if !env.is_active_user_local(name) && env.has_overlay_entry(name) && !env.is_refreshed_global(name) {
+            if let Some(val) = env.get(name).cloned() {
+                crate::interpreter::set_owned_global(new_owner, new_src, val.clone(), false);
+                env.forward_globals(Arc::clone(new_owner), [(new_src.clone(), val)]);
+            }
+        }
+        env.clear_dirty_name(name);
+        rebound_names.push(name.clone());
+    }
+    env.set_global_bindings_arc(saved.saved_global_bindings);
+    env.set_local_use_imports(saved.saved_local_use_imports);
+    for name in rebound_names {
+        if env.is_local(&name) {
+            continue;
+        }
+        if let Some((old_owner, old_src)) = env.global_binding(&name) {
+            if let Some(old_val) = crate::interpreter::owned_global(&old_owner, &old_src) {
+                env.refresh_globals([(name, old_val)]);
+                continue;
+            }
+        }
+        env.remove(&name);
+    }
+}
+
 pub(crate) fn exec_block(
     block: &Block,
     env: &mut Env,
@@ -277,11 +406,13 @@ pub(crate) fn exec_block(
     enums: &Enums,
     impl_methods: &ImplMethods,
 ) -> Result<Control, CompileError> {
-    // Block-scoped names and block-scoped enums end with the block on every exit, an error included.
+    // Block-scoped names, block-scoped `use` bindings, and block-scoped enums end with the block on every exit, an error included.
     let _enum_scope = crate::interpreter::enter_block_enum_scope();
     let saved_enum_state = save_block_enum_state(env);
+    let saved_use_scope = save_block_use_scope(env);
     let shadows = capture_block_scope_shadows(block, env);
     let result = exec_block_statements(block, env, functions, classes, enums, impl_methods);
+    restore_block_use_scope(saved_use_scope, env);
     restore_block_scope_shadows(shadows, env);
     restore_block_enum_state(saved_enum_state, env);
     result
@@ -794,12 +925,28 @@ pub(crate) fn copy_back_block_writes(block_env: &Env, env: &mut Env) {
     if strict_mem_enabled() {
         assert_dirty_names_invariant(block_env);
     }
+    let outer_use_bound_len = env.local_use_bound_values_len();
     let dirty: Vec<String> = block_env.dirty_names().cloned().collect();
     for key in dirty {
         if key == crate::interpreter::BLOCK_ENUMS {
             continue;
         }
-        if env.contains_key(&key) && !block_env.is_refreshed_global(&key) {
+        if block_env.is_refreshed_global(&key) {
+            continue;
+        }
+        if block_env.is_local_use_bound_value_since(&key, outer_use_bound_len) {
+            continue;
+        }
+        let block_binding = block_env.global_binding(&key);
+        let outer_binding = env.global_binding(&key);
+        if block_binding != outer_binding {
+            if let (Some((owner, source_name)), Some(value)) = (block_binding, block_env.get(&key)) {
+                crate::interpreter::set_owned_global(&owner, &source_name, value.clone(), false);
+                env.forward_globals(owner, [(source_name, value.clone())]);
+            }
+            continue;
+        }
+        if env.contains_key(&key) {
             if let Some(value) = block_env.get(&key) {
                 env.insert(key.clone(), value.clone());
             }
@@ -807,7 +954,11 @@ pub(crate) fn copy_back_block_writes(block_env: &Env, env: &mut Env) {
     }
     let refreshed: Vec<(String, Value)> = block_env
         .refreshed_global_entries()
-        .filter(|(name, _)| env.contains_key(name.as_str()) && !env.is_local(name))
+        .filter(|(name, _)| {
+            env.contains_key(name.as_str())
+                && !env.is_local(name)
+                && block_env.global_binding(name) == env.global_binding(name)
+        })
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
     env.refresh_globals(refreshed);
@@ -870,9 +1021,10 @@ pub(crate) fn exec_block_fn_with_target(
     impl_methods: &ImplMethods,
     tail_expected_target: Option<Type>,
 ) -> Result<(Control, Option<Value>), CompileError> {
-    // Block-scoped names and block-scoped enums end with the block on every exit, an error included.
+    // Block-scoped names, block-scoped `use` bindings, and block-scoped enums end with the block on every exit, an error included.
     let _enum_scope = crate::interpreter::enter_block_enum_scope();
     let saved_enum_state = save_block_enum_state(env);
+    let saved_use_scope = save_block_use_scope(env);
     let shadows = capture_block_scope_shadows(block, env);
     let result = exec_block_fn_statements(
         block,
@@ -883,6 +1035,7 @@ pub(crate) fn exec_block_fn_with_target(
         impl_methods,
         tail_expected_target,
     );
+    restore_block_use_scope(saved_use_scope, env);
     restore_block_scope_shadows(shadows, env);
     restore_block_enum_state(saved_enum_state, env);
     result

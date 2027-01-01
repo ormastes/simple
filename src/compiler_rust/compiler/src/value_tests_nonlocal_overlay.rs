@@ -214,3 +214,93 @@ fn insert_str_matches_insert_for_every_declaration_state() {
         assert_eq!(snapshot(&a, "x"), snapshot(&b, "x"), "frame state (2nd): {label}");
     }
 }
+
+// TOP-LEVEL BOUND PUBLISH CANDIDATES: an unscoped module top-level frame
+// (`scope == None`) with thousands of initialized `var`/`val` globals must
+// report 0 bound publish candidates when `global_bindings` is empty, and
+// O(global_bindings.len()) — never O(module globals) — when explicit bindings
+// are present.
+#[test]
+fn bound_publish_candidates_stay_flat_for_unscoped_toplevel_frames() {
+    for n in [0usize, 512, 2048] {
+        let mut env = CowEnv::new();
+        for i in 0..n {
+            env.insert(format!("g_{i}"), Value::Int(i as i64));
+        }
+        assert_eq!(
+            env.bound_publish_candidate_len(),
+            0,
+            "unscoped top-level frame with {n} globals and no explicit global_bindings must scan 0"
+        );
+        assert_eq!(env.bound_publish_candidate_entries().count(), 0);
+        assert!(!env.has_bound_publish_candidates());
+
+        // Adding 1 explicit global binding (e.g. lazy import) must scan at most 1,
+        // NOT n + 1.
+        let owner: Arc<str> = Arc::from("mod_a.spl");
+        env.bind_global("imported_x".into(), Arc::clone(&owner), "imported_x".into());
+        env.insert("imported_x".into(), Value::Int(42));
+        assert_eq!(
+            env.bound_publish_candidate_len(),
+            1,
+            "unscoped top-level frame with {n} globals + 1 explicit binding must scan 1"
+        );
+        let keys: Vec<&str> = env
+            .bound_publish_candidate_entries()
+            .map(|(k, _)| k.as_str())
+            .collect();
+        assert_eq!(keys, vec!["imported_x"]);
+    }
+}
+
+// SCOPED CALLER WITH MANY LOCALS: a function frame with many dirty locals and
+// no non-local overlay writes must report 0 publish candidates (PERF-7 lock).
+#[test]
+fn publish_candidates_ignore_dirty_locals_when_nonlocal_overlay_empty() {
+    let mut env = CowEnv::new();
+    for i in 0..64 {
+        let name = format!("local_{i}");
+        env.mark_local(name.clone());
+        env.insert(name, Value::Int(i));
+    }
+    assert_eq!(env.nonlocal_overlay_len(), 0);
+    assert_eq!(env.publish_candidate_len(), 0);
+    assert_eq!(env.bound_publish_candidate_len(), 0);
+    assert_eq!(env.publish_candidate_entries().count(), 0);
+    assert_eq!(env.bound_publish_candidate_entries().count(), 0);
+}
+
+// EQUIVALENCE: `bound_publish_candidate_entries` filtered by `global_binding`
+// must yield the exact same keys as the brute-force overlay walk across a mixed
+// unscoped frame (locals, block shadows, explicit bindings, refreshed globals).
+#[test]
+fn bound_publish_candidate_entries_match_bruteforce_overlay_walk() {
+    let mut env = CowEnv::new();
+    let owner: Arc<str> = Arc::from("pkg/state.spl");
+    for name in ["g0", "g1", "bound_dirty", "bound_refreshed", "bound_shadowed", "local_x"] {
+        env.insert(name.to_string(), Value::Int(1));
+    }
+    env.mark_local("local_x");
+    env.bind_global("bound_dirty".into(), Arc::clone(&owner), "bound_dirty".into());
+    env.bind_global("bound_refreshed".into(), Arc::clone(&owner), "bound_refreshed".into());
+    env.bind_global("bound_shadowed".into(), Arc::clone(&owner), "bound_shadowed".into());
+    env.enter_block_local("bound_shadowed");
+    env.refresh_globals([("bound_refreshed".to_string(), Value::Int(9))]);
+
+    let mut want: Vec<String> = env
+        .overlay_entries()
+        .filter(|(name, _)| !env.is_local(name) && env.global_binding(name).is_some())
+        .map(|(name, _)| name.clone())
+        .collect();
+    let mut got: Vec<String> = env
+        .bound_publish_candidate_entries()
+        .filter(|(name, _)| env.global_binding(name).is_some())
+        .map(|(name, _)| name.clone())
+        .collect();
+    want.sort();
+    got.sort();
+    got.dedup();
+    assert_eq!(got, want);
+    assert_eq!(got, vec!["bound_dirty", "bound_refreshed"]);
+    assert!(env.nonlocal_overlay_audit_misses().is_empty());
+}

@@ -845,6 +845,11 @@ type BindingMemo = NameMemo<Option<Box<(Arc<str>, String)>>>;
 pub struct ModuleBindings {
     forward: HashMap<String, (Arc<str>, String)>,
     reverse: HashMap<Arc<str>, HashMap<String, Vec<String>>>,
+    /// Pre-collapse `(source_owner, source_name)` for explicit imports
+    /// (`use m.{x}`), preserved so facade ambiguity checks see multi-owner
+    /// re-export facades (`export use left.*; export use right.*`) even when
+    /// `forward` has collapsed through `ModuleBindings::get`.
+    explicit_sources: HashMap<String, (Arc<str>, String)>,
     /// `forward` names recorded by a glob expansion, not an explicit import.
     from_glob: HashSet<String>,
     layers: Vec<BindingLayer>,
@@ -872,7 +877,14 @@ pub(crate) struct ExternReexport {
 
 impl ExternReexports {
     pub(crate) fn record(&mut self, importer: &str, local: &str, owner: &str, source: &str) {
-        self.0.entry(importer.to_string()).or_default().push(ExternReexport {
+        let edges = self.0.entry(importer.to_string()).or_default();
+        if edges
+            .iter()
+            .any(|e| e.local == local && e.owner == owner && e.source == source)
+        {
+            return;
+        }
+        edges.push(ExternReexport {
             local: local.to_string(),
             owner: owner.to_string(),
             source: source.to_string(),
@@ -894,6 +906,7 @@ impl Clone for ModuleBindings {
         ModuleBindings {
             forward: self.forward.clone(),
             reverse: self.reverse.clone(),
+            explicit_sources: self.explicit_sources.clone(),
             from_glob: self.from_glob.clone(),
             layers: self.layers.clone(),
             selective_sources: self.selective_sources.clone(),
@@ -1041,6 +1054,16 @@ impl ModuleBindings {
     /// Selective binding to a named source, independent of glob layers.
     pub(crate) fn explicit(&self, name: &str) -> Option<&(Arc<str>, String)> {
         self.forward.get(name).filter(|_| !self.from_glob.contains(name))
+    }
+
+    /// Record the pre-collapse source `(module, name)` of an explicit import.
+    pub fn record_explicit_source(&mut self, local_name: String, source: (Arc<str>, String)) {
+        self.explicit_sources.insert(local_name, source);
+    }
+
+    /// Pre-collapse source of an explicit import (falls back to `explicit`).
+    pub(crate) fn explicit_source(&self, name: &str) -> Option<&(Arc<str>, String)> {
+        self.explicit_sources.get(name).or_else(|| self.explicit(name))
     }
 
     /// Owners of the whole-surface (glob) import layers, latest first.
@@ -1643,6 +1666,9 @@ pub struct CowEnv {
     /// per block-local enum name), carried beside `BLOCK_ENUMS` so variant
     /// construction resolves lexically without touching frame `len()`.
     block_enum_defs: Option<Arc<HashMap<String, Arc<EnumDef>>>>,
+    /// Function-body local `use` imports (explicit bindings and wildcard
+    /// sources), scoped to this frame and dropped cleanly on exit.
+    local_use_imports: Option<Box<LocalUseImports>>,
     /// Active block's temporal-dead-zone / late-init cell for block-local enums
     /// (`None` when the frame has no block-local enum declarations).
     block_enum_cell: Option<Arc<RwLock<BlockEnumCell>>>,
@@ -1836,8 +1862,210 @@ impl CowEnv {
             closure_in_test: false,
             closure_caller: None,
             block_enum_defs: None,
+            local_use_imports: None,
             block_enum_cell: None,
         }
+    }
+
+    pub fn record_local_use_explicit(&mut self, local_name: String, source: (Arc<str>, String)) {
+        let imports = self.local_use_imports.get_or_insert_with(Default::default);
+        imports.explicit.insert(local_name, source);
+    }
+
+    pub fn local_use_explicit(&self, local_name: &str) -> Option<&(Arc<str>, String)> {
+        self.local_use_imports.as_ref()?.explicit.get(local_name)
+    }
+
+    pub fn record_local_use_glob(&mut self, owner: Arc<str>) {
+        let imports = self.local_use_imports.get_or_insert_with(Default::default);
+        if !imports.globs.contains(&owner) {
+            imports.globs.push(owner);
+        }
+    }
+
+    pub fn local_use_globs(&self) -> &[Arc<str>] {
+        self.local_use_imports
+            .as_ref()
+            .map(|i| i.globs.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn local_use_imports_is_none(&self) -> bool {
+        self.local_use_imports.is_none()
+    }
+
+    pub(crate) fn local_use_imports_snapshot(&self) -> Option<Box<LocalUseImports>> {
+        self.local_use_imports.clone()
+    }
+
+    pub(crate) fn set_local_use_imports(&mut self, imports: Option<Box<LocalUseImports>>) {
+        self.local_use_imports = imports;
+    }
+
+    pub fn bind_local_use_value(&mut self, name: String, value: Value) {
+        let prev_overlay = self.overlay.get(&name).cloned();
+        let was_tombstoned = self.tombstones.contains(&name);
+        let was_refreshed = self.refreshed_globals.contains(&name);
+        let was_dirty = self.dirty_names.contains(&name);
+        let prev_was_local_use_value = self.is_local_use_value(&name);
+        let imports = self.local_use_imports.get_or_insert_with(Default::default);
+        imports.bound_values.push(LocalUseValueShadow {
+            name: name.clone(),
+            prev_overlay,
+            was_tombstoned,
+            was_refreshed,
+            was_dirty,
+            prev_was_local_use_value,
+        });
+        imports.value_names.insert(name.clone());
+        self.enter_block_local(name.clone());
+        self.insert(name, value);
+    }
+
+    pub fn is_local_use_value(&self, name: &str) -> bool {
+        self.local_use_imports
+            .as_ref()
+            .is_some_and(|i| i.value_names.contains(name))
+    }
+
+    /// True when `local_name` may resolve or sync as a global binding: either
+    /// it is not a local binding, or it carries an explicit local-`use` global
+    /// alias (for example during the pre-`let` window before a hoisted
+    /// block-local `val`/`var` executes).
+    pub fn allows_global_binding(&self, local_name: &str) -> bool {
+        !self.is_local(local_name) || self.global_bindings.contains_key(local_name)
+    }
+
+    /// True when `name` is an initialized user-declared local binding
+    /// (parameter, executed `val`/`var`, or pattern binding) rather than a
+    /// hoisted-but-unexecuted declaration, a refreshed global, a local-`use`
+    /// global alias, or a local-`use` callable/type binding.
+    pub fn is_active_user_local(&self, name: &str) -> bool {
+        self.is_local(name)
+            && self.has_overlay_entry(name)
+            && !self.is_refreshed_global(name)
+            && !self.global_bindings.contains_key(name)
+            && !self.is_local_use_value(name)
+    }
+
+    /// Transition `name` from any local-`use` binding (global alias or
+    /// imported callable/type) to a real user local declaration. Publishes and
+    /// forwards any unpublished write made through the explicit global alias
+    /// before dropping `global_bindings`.
+    pub fn clear_local_use_override(&mut self, name: &str) {
+        if let Some((owner, source_name)) = self.global_bindings.get(name).cloned() {
+            if self.has_overlay_entry(name) && !self.is_refreshed_global(name) {
+                if let Some(val) = self.overlay.get(name).cloned() {
+                    crate::interpreter::set_owned_global(&owner, &source_name, val.clone(), false);
+                    self.forward_globals(Arc::clone(&owner), [(source_name, val)]);
+                }
+            }
+            Arc::make_mut(&mut self.global_bindings).remove(name);
+        }
+        if let Some(imports) = self.local_use_imports.as_mut() {
+            imports.value_names.remove(name);
+        }
+    }
+
+    /// Drop any local-`use` binding metadata for `name` on a cloned child env
+    /// (e.g. match guard/arm clone or comprehension env) without publishing
+    /// overlay entries back to the outer module store.
+    pub(crate) fn discard_local_use_override(&mut self, name: &str) {
+        if self.global_bindings.contains_key(name) {
+            Arc::make_mut(&mut self.global_bindings).remove(name);
+        }
+        if let Some(imports) = self.local_use_imports.as_mut() {
+            imports.value_names.remove(name);
+        }
+    }
+
+    /// Snapshot and clear any outer local-`use` binding for `name` when a
+    /// scoped user binding (`if val`, `for`, `match`, `while val`, `with`,
+    /// dict `for_each`) temporarily shadows it.
+    pub(crate) fn save_and_clear_local_use_override(&mut self, name: &str) -> SavedLocalUseShadow {
+        let saved = SavedLocalUseShadow {
+            prev_explicit_global: self.global_bindings.get(name).cloned(),
+            prev_was_local_use_value: self.is_local_use_value(name),
+        };
+        self.clear_local_use_override(name);
+        saved
+    }
+
+    /// Restore an outer local-`use` binding saved by
+    /// `save_and_clear_local_use_override`.
+    pub(crate) fn restore_local_use_override(&mut self, name: &str, saved: SavedLocalUseShadow) {
+        if let Some((owner, source_name)) = saved.prev_explicit_global {
+            Arc::make_mut(&mut self.global_bindings).insert(name.to_owned(), (owner, source_name));
+        }
+        if saved.prev_was_local_use_value {
+            let imports = self.local_use_imports.get_or_insert_with(Default::default);
+            imports.value_names.insert(name.to_owned());
+        }
+    }
+
+    pub fn bind_global_for_local_use(&mut self, local_name: String, owner: Arc<str>, source_name: String) {
+        if !self.is_active_user_local(&local_name) {
+            Arc::make_mut(&mut self.global_bindings).insert(local_name, (owner, source_name));
+        }
+    }
+
+    pub(crate) fn local_use_bound_values_len(&self) -> usize {
+        self.local_use_imports
+            .as_ref()
+            .map(|i| i.bound_values.len())
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn take_local_use_bound_values_since(&mut self, len: usize) -> Vec<LocalUseValueShadow> {
+        let Some(imports) = self.local_use_imports.as_mut() else {
+            return Vec::new();
+        };
+        if imports.bound_values.len() <= len {
+            return Vec::new();
+        }
+        imports.bound_values.split_off(len)
+    }
+
+    pub(crate) fn is_local_use_bound_value_since(&self, name: &str, start_len: usize) -> bool {
+        self.local_use_imports.as_ref().is_some_and(|i| {
+            i.bound_values
+                .get(start_len..)
+                .is_some_and(|slice| slice.iter().any(|s| s.name == name))
+        })
+    }
+
+    pub(crate) fn restore_local_use_value(&mut self, shadow: LocalUseValueShadow) {
+        match shadow.prev_overlay {
+            Some(v) => {
+                self.overlay.insert(shadow.name.clone(), v);
+            }
+            None => {
+                self.overlay.remove(&shadow.name);
+                self.unnote_overlay_key(&shadow.name);
+            }
+        }
+        if shadow.was_tombstoned {
+            self.tombstones.insert(shadow.name.clone());
+        } else if !self.tombstones.is_empty() {
+            self.tombstones.remove(&shadow.name);
+        }
+        if shadow.was_refreshed {
+            self.refreshed_globals.insert(shadow.name.clone());
+        } else if !self.refreshed_globals.is_empty() {
+            self.refreshed_globals.remove(&shadow.name);
+        }
+        if shadow.was_dirty {
+            self.dirty_names.insert(shadow.name.clone());
+        } else {
+            self.dirty_names.remove(&shadow.name);
+        }
+        if shadow.prev_was_local_use_value {
+            let imports = self.local_use_imports.get_or_insert_with(Default::default);
+            imports.value_names.insert(shadow.name.clone());
+        } else if let Some(imports) = self.local_use_imports.as_mut() {
+            imports.value_names.remove(&shadow.name);
+        }
+        self.exit_block_local(&shadow.name);
     }
 
     pub fn block_enum_def(&self, name: &str) -> Option<Arc<EnumDef>> {
@@ -2252,9 +2480,7 @@ impl CowEnv {
         if !self.field_prebinds.is_empty() {
             self.field_prebinds.remove(key);
         }
-        if self.global_bindings.contains_key(key) {
-            Arc::make_mut(&mut self.global_bindings).remove(key);
-        }
+        self.clear_local_use_override(key);
         self.unnote_overlay_key(key);
         let direct = width.filter(|w| (63..u8::MAX).contains(w));
         self.set_indirect_binding_mark(key, width.filter(|_| direct.is_none()));
@@ -2346,28 +2572,32 @@ impl CowEnv {
             return;
         };
         // Candidate-driven (see CowEnv::publish_candidate_entries): same set
-        // the superset walk produced after these filters, without the
-        // O(module globals) sweep for calls out of a module body.
-        let names: Vec<String> = self
-            .publish_candidate_names()
-            .filter(|name| self.overlay.contains_key(name.as_str()))
-            .filter(|name| !self.is_local(name) && !self.tombstones.contains(name.as_str()))
-            .filter(|name| scope.binding(name).is_some())
-            .cloned()
-            .collect();
-        for name in names {
-            self.overlay.remove(&name);
-            if let Some(set) = &mut self.nonlocal_overlay {
-                set.remove(&name);
+        // the superset walk produced after these filters, without scanning
+        // frame-local writes or module-wide overlays.
+        if self.publish_candidate_len() != 0 {
+            let names: Vec<String> = self
+                .publish_candidate_names()
+                .filter(|name| self.overlay.contains_key(name.as_str()))
+                .filter(|name| !self.is_local(name) && !self.tombstones.contains(name.as_str()))
+                .filter(|name| scope.binding(name).is_some())
+                .cloned()
+                .collect();
+            for name in names {
+                self.overlay.remove(&name);
+                if let Some(set) = &mut self.nonlocal_overlay {
+                    set.remove(&name);
+                }
+                self.dirty_names.remove(&name);
+                self.refreshed_globals.remove(&name);
             }
-            self.dirty_names.remove(&name);
-            self.refreshed_globals.remove(&name);
         }
         // Values a callee forwarded for OTHER owners are a fallback for sync's
         // `owned_global(..).unwrap_or(fallback)`; once the store holds the
         // global they are redundant and only pin the collection.
-        self.forwarded_globals
-            .retain(|(owner, name), _| !crate::interpreter::owned_global_present(owner, name));
+        if !self.forwarded_globals.is_empty() {
+            self.forwarded_globals
+                .retain(|(owner, name), _| !crate::interpreter::owned_global_present(owner, name));
+        }
     }
 
     /// After a publish, a bound global still in the overlay (no scope binding to
@@ -2375,8 +2605,11 @@ impl CowEnv {
     /// is no longer this frame's own write. Mark it refreshed: reads go to the
     /// store and no later publish can replay it over a newer value.
     pub fn mark_published_globals_refreshed(&mut self) {
+        if !self.has_bound_publish_candidates() {
+            return;
+        }
         let names: Vec<String> = self
-            .publish_candidate_entries()
+            .bound_publish_candidate_entries()
             .filter(|(name, _)| self.global_binding(name).is_some())
             .map(|(name, _)| name.clone())
             .collect();
@@ -2623,41 +2856,147 @@ impl CowEnv {
             .filter_map(move |name| self.overlay.get_key_value(name.as_str()))
     }
 
-    /// Overlay entries a call-entry global publish/drop/refresh can act on:
-    /// the names this frame WROTE (`dirty_names`, recorded by `insert`,
-    /// `entry` and `get_mut`) or REFRESHED from the global store
-    /// (`refreshed_globals`), filtered through `is_local` and `overlay`
-    /// exactly the way [`CowEnv::nonlocal_overlay_entries`] filters the
-    /// superset. Callers that also exclude refreshed globals apply
-    /// `is_refreshed_global` themselves, exactly as before.
+    /// True when [`CowEnv::bound_publish_candidate_entries`] can yield any
+    /// entry. O(1) with zero hash probes.
+    #[inline]
+    pub fn has_bound_publish_candidates(&self) -> bool {
+        self.bound_publish_candidate_len() != 0
+    }
+
+    /// Upper bound (and exact iteration width of the driver set) for
+    /// [`CowEnv::bound_publish_candidate_entries`], used by
+    /// `PUBLISH_GLOBALS_SCANNED`.
     ///
-    /// Provably the same set the superset yields after those consumers'
-    /// filters: every overlay insertion records dirty or refreshed, and the
-    /// sole insertion that records neither (`restore_frame_owned`) only ever
-    /// holds frame-OWNED names — its `take_frame_owned` half refuses
-    /// shared-bound keys, and every consumer requires a global binding. A
-    /// name written and later refreshed appears in both sets, so the iterator
-    /// may yield it twice; every consumer is insert/remove-idempotent there.
+    /// When `self.scope` is `None` (module top-level frames, ownerless frames,
+    /// spec `it` bodies), [`CowEnv::global_binding`] can only match keys in
+    /// `self.global_bindings`. Initialized top-level `var`/`val` declarations
+    /// already sync into `MODULE_GLOBALS` / `MODULE_GLOBALS_BY_OWNER` directly
+    /// and carry no `global_bindings` entry, so they contribute 0 candidates
+    /// here instead of being rescanned O(module globals) on every call.
     ///
-    /// Why not walk the superset: module-level frames note EVERY declared
-    /// global in it, so each call out of a module body scanned
-    /// O(module globals) for zero publishes (measured: `PUBLISH_GLOBALS_SCANNED`
-    /// = caller width per call, `PUBLISH_GLOBALS_PUBLISHED` = 0). The sets
-    /// walked here stay O(names written or synced).
-    pub fn publish_candidate_entries(&self) -> impl Iterator<Item = (&String, &Value)> + '_ {
-        self.publish_candidate_names()
+    /// When `self.scope` is `Some` (function frames), intersecting with
+    /// `nonlocal_overlay` ensures local writes in `dirty_names` contribute 0
+    /// candidates when no non-local global is in the overlay.
+    #[inline]
+    pub fn bound_publish_candidate_len(&self) -> usize {
+        let nonlocal_len = self.nonlocal_overlay_len();
+        if nonlocal_len == 0 {
+            return 0;
+        }
+        let dr_len = self.dirty_names.len() + self.refreshed_globals.len();
+        if dr_len == 0 {
+            return 0;
+        }
+        if self.scope.is_none() {
+            let gb_len = self.global_bindings.len();
+            if gb_len == 0 {
+                return 0;
+            }
+            gb_len.min(nonlocal_len).min(dr_len)
+        } else {
+            nonlocal_len.min(dr_len)
+        }
+    }
+
+    /// Overlay entries a call-entry publish/refresh/sync that requires
+    /// [`CowEnv::global_binding`] can act on: the intersection of
+    /// `nonlocal_overlay`, (`dirty_names` ∪ `refreshed_globals`), and (when
+    /// `self.scope` is `None`) `global_bindings`, driven from the smallest set
+    /// and filtered through `is_local` and `overlay`.
+    ///
+    /// Provably identical to walking `dirty_names ∪ refreshed_globals` and
+    /// filtering by `global_binding(name).is_some()`:
+    /// - every overlay entry with `!is_local(name)` is covered by
+    ///   `nonlocal_overlay` (enforced by `SIMPLE_ENV_AUDIT=1`);
+    /// - when `self.scope` is `None`, `global_binding(name)` only consults
+    ///   `self.global_bindings`.
+    pub fn bound_publish_candidate_entries(&self) -> impl Iterator<Item = (&String, &Value)> + '_ {
+        self.candidate_name_iter(true)
             .filter(move |name| !self.is_local(name))
             .filter_map(move |name| self.overlay.get_key_value(name.as_str()))
     }
 
-    /// Entry count of [`CowEnv::publish_candidate_entries`], for counters.
+    /// Overlay entries a frame publish/drop/sync can act on: the intersection
+    /// of `nonlocal_overlay` and (`dirty_names` ∪ `refreshed_globals`),
+    /// driven from the smaller set and filtered through `is_local` and
+    /// `overlay`.
+    ///
+    /// Used by `drop_published_globals` (which already requires
+    /// `self.scope.is_some()`) and `sync_globals_of_module` (which falls back
+    /// to `(owner, local_name)` for callee frames without explicit bindings).
+    pub fn publish_candidate_entries(&self) -> impl Iterator<Item = (&String, &Value)> + '_ {
+        self.candidate_name_iter(false)
+            .filter(move |name| !self.is_local(name))
+            .filter_map(move |name| self.overlay.get_key_value(name.as_str()))
+    }
+
+    /// Entry count of [`CowEnv::publish_candidate_entries`].
+    #[inline]
     pub fn publish_candidate_len(&self) -> usize {
-        self.dirty_names.len() + self.refreshed_globals.len()
+        let nonlocal_len = self.nonlocal_overlay_len();
+        if nonlocal_len == 0 {
+            return 0;
+        }
+        let dr_len = self.dirty_names.len() + self.refreshed_globals.len();
+        nonlocal_len.min(dr_len)
     }
 
     /// Name-level source of [`CowEnv::publish_candidate_entries`] — see there.
-    fn publish_candidate_names(&self) -> impl Iterator<Item = &String> + '_ {
-        self.dirty_names.iter().chain(self.refreshed_globals.iter())
+    fn publish_candidate_names(&self) -> PublishCandidateIter<'_> {
+        self.candidate_name_iter(false)
+    }
+
+    fn candidate_name_iter(&self, require_global_binding: bool) -> PublishCandidateIter<'_> {
+        let Some(nonlocal) = self.nonlocal_overlay.as_ref().filter(|s| !s.is_empty()) else {
+            return PublishCandidateIter::Empty;
+        };
+        let dr_len = self.dirty_names.len() + self.refreshed_globals.len();
+        if dr_len == 0 {
+            return PublishCandidateIter::Empty;
+        }
+        let nonlocal_len = nonlocal.len();
+        if require_global_binding && self.scope.is_none() {
+            let gb_len = self.global_bindings.len();
+            if gb_len == 0 {
+                return PublishCandidateIter::Empty;
+            }
+            if gb_len <= nonlocal_len && gb_len <= dr_len {
+                return PublishCandidateIter::GlobalBindings {
+                    iter: self.global_bindings.keys(),
+                    nonlocal,
+                    dirty: &self.dirty_names,
+                    refreshed: &self.refreshed_globals,
+                };
+            }
+            let gb = Some(self.global_bindings.as_ref());
+            if nonlocal_len <= dr_len {
+                return PublishCandidateIter::Nonlocal {
+                    iter: nonlocal.iter(),
+                    dirty: &self.dirty_names,
+                    refreshed: &self.refreshed_globals,
+                    global_bindings: gb,
+                };
+            }
+            return PublishCandidateIter::DirtyAndRefreshed {
+                iter: self.dirty_names.iter().chain(self.refreshed_globals.iter()),
+                nonlocal,
+                global_bindings: gb,
+            };
+        }
+        if nonlocal_len <= dr_len {
+            PublishCandidateIter::Nonlocal {
+                iter: nonlocal.iter(),
+                dirty: &self.dirty_names,
+                refreshed: &self.refreshed_globals,
+                global_bindings: None,
+            }
+        } else {
+            PublishCandidateIter::DirtyAndRefreshed {
+                iter: self.dirty_names.iter().chain(self.refreshed_globals.iter()),
+                nonlocal,
+                global_bindings: None,
+            }
+        }
     }
 
     /// Entries in the superset, for counters. Not the publishable count.
@@ -2708,9 +3047,9 @@ impl CowEnv {
     /// Overlay entries that were refreshed from the global store (callee
     /// sync), as opposed to written by this frame.
     pub fn refreshed_global_entries(&self) -> impl Iterator<Item = (&String, &Value)> {
-        self.overlay
+        self.refreshed_globals
             .iter()
-            .filter(|(name, _)| self.refreshed_globals.contains(name.as_str()))
+            .filter_map(move |name| self.overlay.get_key_value(name.as_str()))
     }
 
     pub fn forward_globals<I: IntoIterator<Item = (String, Value)>>(&mut self, owner: Arc<str>, iter: I) {
@@ -2727,6 +3066,18 @@ impl CowEnv {
         if !self.is_local(&local_name) {
             Arc::make_mut(&mut self.global_bindings).insert(local_name, (owner, source_name));
         }
+    }
+
+    pub fn explicit_global_binding(&self, local_name: &str) -> Option<(Arc<str>, String)> {
+        self.global_bindings.get(local_name).cloned()
+    }
+
+    pub fn global_bindings_arc(&self) -> Arc<HashMap<String, (Arc<str>, String)>> {
+        Arc::clone(&self.global_bindings)
+    }
+
+    pub fn set_global_bindings_arc(&mut self, bindings: Arc<HashMap<String, (Arc<str>, String)>>) {
+        self.global_bindings = bindings;
     }
 
     /// (defining owner, defining name) behind `local_name`: an explicit
@@ -2775,7 +3126,7 @@ impl CowEnv {
     /// identifier read (interpreter/expr/literals.rs).
     pub fn holds_unpublished_global(&self, local_name: &str) -> bool {
         self.has_overlay_entry(local_name)
-            && !self.is_local(local_name)
+            && self.allows_global_binding(local_name)
             && !self.is_refreshed_global(local_name)
             && self.global_binding(local_name).is_some()
     }
@@ -2898,6 +3249,7 @@ impl CowEnv {
         if names.contains("\u{1}block_enums") {
             env.block_enum_defs = self.block_enum_defs.clone();
         }
+        env.local_use_imports = self.local_use_imports.clone();
         env.block_enum_cell = self.block_enum_cell.clone();
         env
     }
@@ -2917,7 +3269,7 @@ impl CowEnv {
         if let Some(scope) = &self.scope {
             scope.aliases_of(owner, source_name, &mut local_names);
         }
-        local_names.retain(|local_name| !self.is_local(local_name));
+        local_names.retain(|local_name| self.allows_global_binding(local_name));
         let refreshed = !local_names.is_empty();
         if self.scope.is_some() {
             local_names.retain(|local_name| self.overlay.contains_key(local_name.as_str()));
@@ -2956,6 +3308,7 @@ impl CowEnv {
             closure_in_test: false,
             closure_caller: None,
             block_enum_defs: None,
+            local_use_imports: None,
             block_enum_cell: None,
         }
     }
@@ -2983,6 +3336,7 @@ impl CowEnv {
             closure_in_test: false,
             closure_caller: None,
             block_enum_defs: None,
+            local_use_imports: None,
             block_enum_cell: None,
         }
     }
@@ -3076,6 +3430,83 @@ impl CowEnv {
     }
 }
 
+/// Zero-allocation iterator over the smallest candidate set for
+/// `publish_candidate_entries` / `bound_publish_candidate_entries`.
+enum PublishCandidateIter<'a> {
+    Empty,
+    Nonlocal {
+        iter: std::collections::hash_set::Iter<'a, String>,
+        dirty: &'a FrameSet<String>,
+        refreshed: &'a FrameSet<String>,
+        global_bindings: Option<&'a HashMap<String, (Arc<str>, String)>>,
+    },
+    DirtyAndRefreshed {
+        iter: std::iter::Chain<
+            std::collections::hash_set::Iter<'a, String>,
+            std::collections::hash_set::Iter<'a, String>,
+        >,
+        nonlocal: &'a FrameSet<String>,
+        global_bindings: Option<&'a HashMap<String, (Arc<str>, String)>>,
+    },
+    GlobalBindings {
+        iter: std::collections::hash_map::Keys<'a, String, (Arc<str>, String)>,
+        nonlocal: &'a FrameSet<String>,
+        dirty: &'a FrameSet<String>,
+        refreshed: &'a FrameSet<String>,
+    },
+}
+
+impl<'a> Iterator for PublishCandidateIter<'a> {
+    type Item = &'a String;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            PublishCandidateIter::Empty => None,
+            PublishCandidateIter::Nonlocal {
+                iter,
+                dirty,
+                refreshed,
+                global_bindings,
+            } => {
+                for name in iter.by_ref() {
+                    if (dirty.contains(name) || refreshed.contains(name))
+                        && global_bindings.map_or(true, |gb| gb.contains_key(name))
+                    {
+                        return Some(name);
+                    }
+                }
+                None
+            }
+            PublishCandidateIter::DirtyAndRefreshed {
+                iter,
+                nonlocal,
+                global_bindings,
+            } => {
+                for name in iter.by_ref() {
+                    if nonlocal.contains(name) && global_bindings.map_or(true, |gb| gb.contains_key(name)) {
+                        return Some(name);
+                    }
+                }
+                None
+            }
+            PublishCandidateIter::GlobalBindings {
+                iter,
+                nonlocal,
+                dirty,
+                refreshed,
+            } => {
+                for name in iter.by_ref() {
+                    if nonlocal.contains(name) && (dirty.contains(name) || refreshed.contains(name)) {
+                        return Some(name);
+                    }
+                }
+                None
+            }
+        }
+    }
+}
+
 impl Default for CowEnv {
     fn default() -> Self {
         Self::new()
@@ -3105,9 +3536,34 @@ impl Clone for CowEnv {
             closure_in_test: self.closure_in_test,
             closure_caller: self.closure_caller.clone(),
             block_enum_defs: self.block_enum_defs.clone(),
+            local_use_imports: self.local_use_imports.clone(),
             block_enum_cell: self.block_enum_cell.clone(),
         }
     }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SavedLocalUseShadow {
+    pub(crate) prev_explicit_global: Option<(Arc<str>, String)>,
+    pub(crate) prev_was_local_use_value: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LocalUseValueShadow {
+    pub(crate) name: String,
+    pub(crate) prev_overlay: Option<Value>,
+    pub(crate) was_tombstoned: bool,
+    pub(crate) was_refreshed: bool,
+    pub(crate) was_dirty: bool,
+    pub(crate) prev_was_local_use_value: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LocalUseImports {
+    explicit: HashMap<String, (Arc<str>, String)>,
+    globs: Vec<Arc<str>>,
+    pub(crate) bound_values: Vec<LocalUseValueShadow>,
+    pub(crate) value_names: std::collections::HashSet<String>,
 }
 
 impl PartialEq for CowEnv {
