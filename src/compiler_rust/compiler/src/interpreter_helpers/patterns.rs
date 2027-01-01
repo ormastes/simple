@@ -30,42 +30,20 @@ use crate::value::{OptionVariant, ResultVariant};
 /// binds no names and so contributes nothing.
 ///
 /// See doc/08_tracking/bug/for_loop_variable_leaks_into_enclosing_scope_2026-08-04.md
-pub(crate) fn save_pattern_scope(pattern: &Pattern, env: &mut Env) -> Vec<(String, Option<Value>)> {
+pub(crate) fn save_pattern_scope(pattern: &Pattern, env: &mut Env) -> Vec<crate::interpreter::ScopedUserShadow> {
     let mut names = Vec::new();
     collect_pattern_binding_names(pattern, &mut names);
     names
         .into_iter()
-        .map(|name| {
-            let prior = env.get(&name).cloned();
-            // A loop variable is a fresh binding: it must not inherit the
-            // declared narrow width of an outer `val y: i32` it shadows (see
-            // `CowEnv::declared_int_widths` INVARIANT). Stashed once per
-            // loop here; `restore_pattern_scope` puts it back.
-            // Block-local for the whole loop (twin of `exec_for`): without it a
-            // same-named imported fn (`error`) reachable as a module global
-            // wins over the loop variable inside an `it`/block body. This
-            // also stashes the outer declared int width.
-            env.enter_block_local(name.clone());
-            (name, prior)
-        })
+        .map(|name| crate::interpreter::capture_scoped_user_shadow(name, env))
         .collect()
 }
 
 /// Restore the bindings captured by [`save_pattern_scope`]: names that existed
-/// go back to their previous value, names that did not are removed.
-pub(crate) fn restore_pattern_scope(saved: Vec<(String, Option<Value>)>, env: &mut Env) {
-    for (name, prior) in saved {
-        // Twin of the stash in `bind_for_pattern_value`.
-        env.exit_block_local(&name);
-        match prior {
-            Some(value) => {
-                env.insert(name, value);
-            }
-            None => {
-                env.remove(&name);
-            }
-        }
-    }
+/// go back to their previous value (and local-`use` metadata), names that did
+/// not are removed.
+pub(crate) fn restore_pattern_scope(saved: Vec<crate::interpreter::ScopedUserShadow>, env: &mut Env) {
+    crate::interpreter::restore_scoped_user_shadows(saved, env);
 }
 
 pub(crate) fn collect_pattern_binding_names(pattern: &Pattern, out: &mut Vec<String>) {

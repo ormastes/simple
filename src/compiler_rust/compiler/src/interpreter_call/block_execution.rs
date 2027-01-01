@@ -452,13 +452,7 @@ fn exec_block_while(
                 WhileConditionDecision::Stop => break,
                 WhileConditionDecision::Run => None,
                 WhileConditionDecision::RunWithBindings(bindings) => {
-                    let mut saved = Vec::with_capacity(bindings.len());
-                    for (name, value) in bindings {
-                        saved.push((name.clone(), env.get(&name).cloned()));
-                        env.enter_block_local(name.clone());
-                        env.insert(name, value);
-                    }
-                    Some(saved)
+                    Some(crate::interpreter::bind_block_scope_shadows(bindings, env))
                 }
             };
 
@@ -474,7 +468,7 @@ fn exec_block_while(
             // The pattern is scoped to this iteration's body. Restore before
             // deciding continue/break/error so the next condition and every
             // outward exit observe the pre-binding environment.
-            crate::interpreter::restore_block_scope_shadows(saved, env);
+            crate::interpreter::restore_scoped_user_shadows(saved, env);
         }
 
         match body_result {
@@ -812,7 +806,7 @@ pub(super) fn exec_block_closure_into(
                                 enums,
                                 impl_methods,
                             );
-                            crate::interpreter::restore_block_scope_shadows(saved, &mut local_env);
+                            crate::interpreter::restore_scoped_user_shadows(saved, &mut local_env);
                             last_value = branch?;
                             handled = true;
                         }
@@ -842,7 +836,7 @@ pub(super) fn exec_block_closure_into(
                                     enums,
                                     impl_methods,
                                 );
-                                crate::interpreter::restore_block_scope_shadows(saved, &mut local_env);
+                                crate::interpreter::restore_scoped_user_shadows(saved, &mut local_env);
                                 last_value = branch?;
                                 handled = true;
                             }
@@ -913,7 +907,7 @@ pub(super) fn exec_block_closure_into(
                                         enums,
                                         impl_methods,
                                     );
-                                    crate::interpreter::restore_block_scope_shadows(saved, &mut local_env);
+                                    crate::interpreter::restore_scoped_user_shadows(saved, &mut local_env);
                                     last_value = branch?;
                                     handled = true;
                                     break;
@@ -955,7 +949,7 @@ pub(super) fn exec_block_closure_into(
                                             enums,
                                             impl_methods,
                                         );
-                                        crate::interpreter::restore_block_scope_shadows(saved, &mut local_env);
+                                        crate::interpreter::restore_scoped_user_shadows(saved, &mut local_env);
                                         last_value = branch?;
                                         handled = true;
                                         break;
@@ -1086,6 +1080,7 @@ pub(super) fn exec_block_closure_into(
                         if let Some(guard) = &arm.guard {
                             let mut guard_env = local_env.clone();
                             for (name, value) in &bindings {
+                                guard_env.discard_local_use_override(name);
                                 guard_env.enter_block_local(name.clone());
                                 guard_env.insert(name.clone(), value.clone());
                             }
@@ -1107,16 +1102,8 @@ pub(super) fn exec_block_closure_into(
                             }
                         }
                         // Scope arm bindings to the arm body; restore what
-                        // they shadowed afterwards (match-arm binding leak fix).
-                        let mut shadowed: Vec<(String, Option<Value>)> = Vec::with_capacity(bindings.len());
-                        for (name, value) in bindings {
-                            let prev = local_env.insert(name.clone(), value);
-                            // Block-local, as in `exec_match_core`: otherwise the
-                            // read prefers a same-named module global (e.g. the
-                            // `sdn.value` namespace for `case Failure(value):`).
-                            local_env.enter_block_local(name.clone());
-                            shadowed.push((name, prev));
-                        }
+                        // they shadowed afterwards (including outer local-`use` metadata).
+                        let shadowed = crate::interpreter::bind_block_scope_shadows(bindings, &mut local_env);
                         let arm_result = exec_block_closure_mut(
                             &arm.body.statements,
                             &mut local_env,
@@ -1135,17 +1122,7 @@ pub(super) fn exec_block_closure_into(
                             &mut local_env,
                             classes,
                         );
-                        for (name, prev) in shadowed.into_iter().rev() {
-                            local_env.exit_block_local(&name);
-                            match prev {
-                                Some(v) => {
-                                    local_env.insert(name, v);
-                                }
-                                None => {
-                                    local_env.remove(&name);
-                                }
-                            }
-                        }
+                        crate::interpreter::restore_scoped_user_shadows(shadowed, &mut local_env);
                         last_value = arm_result?;
                         matched = true;
                         break;
@@ -1728,7 +1705,7 @@ fn exec_block_closure_mut_inner<'a>(
                                 enums,
                                 impl_methods,
                             );
-                            crate::interpreter::restore_block_scope_shadows(saved, local_env);
+                            crate::interpreter::restore_scoped_user_shadows(saved, local_env);
                             last_value = branch?;
                             handled = true;
                         }
@@ -1758,7 +1735,7 @@ fn exec_block_closure_mut_inner<'a>(
                                     enums,
                                     impl_methods,
                                 );
-                                crate::interpreter::restore_block_scope_shadows(saved, local_env);
+                                crate::interpreter::restore_scoped_user_shadows(saved, local_env);
                                 last_value = branch?;
                                 handled = true;
                             }
@@ -1826,7 +1803,7 @@ fn exec_block_closure_mut_inner<'a>(
                                         enums,
                                         impl_methods,
                                     );
-                                    crate::interpreter::restore_block_scope_shadows(saved, local_env);
+                                    crate::interpreter::restore_scoped_user_shadows(saved, local_env);
                                     last_value = branch?;
                                     handled = true;
                                     break;
@@ -1868,7 +1845,7 @@ fn exec_block_closure_mut_inner<'a>(
                                             enums,
                                             impl_methods,
                                         );
-                                        crate::interpreter::restore_block_scope_shadows(saved, local_env);
+                                        crate::interpreter::restore_scoped_user_shadows(saved, local_env);
                                         last_value = branch?;
                                         handled = true;
                                         break;
@@ -1979,6 +1956,7 @@ fn exec_block_closure_mut_inner<'a>(
                         if let Some(guard) = &arm.guard {
                             let mut guard_env = local_env.clone();
                             for (name, value) in &bindings {
+                                guard_env.discard_local_use_override(name);
                                 guard_env.enter_block_local(name.clone());
                                 guard_env.insert(name.clone(), value.clone());
                             }
@@ -2000,16 +1978,8 @@ fn exec_block_closure_mut_inner<'a>(
                             }
                         }
                         // Scope arm bindings to the arm body; restore what
-                        // they shadowed afterwards (match-arm binding leak fix).
-                        let mut shadowed: Vec<(String, Option<Value>)> = Vec::with_capacity(bindings.len());
-                        for (name, value) in bindings {
-                            let prev = local_env.insert(name.clone(), value);
-                            // Block-local, as in `exec_match_core`: otherwise the
-                            // read prefers a same-named module global (e.g. the
-                            // `sdn.value` namespace for `case Failure(value):`).
-                            local_env.enter_block_local(name.clone());
-                            shadowed.push((name, prev));
-                        }
+                        // they shadowed afterwards (including outer local-`use` metadata).
+                        let shadowed = crate::interpreter::bind_block_scope_shadows(bindings, local_env);
                         let arm_result = exec_block_closure_mut(
                             &arm.body.statements,
                             local_env,
@@ -2028,17 +1998,7 @@ fn exec_block_closure_mut_inner<'a>(
                             local_env,
                             classes,
                         );
-                        for (name, prev) in shadowed.into_iter().rev() {
-                            local_env.exit_block_local(&name);
-                            match prev {
-                                Some(v) => {
-                                    local_env.insert(name, v);
-                                }
-                                None => {
-                                    local_env.remove(&name);
-                                }
-                            }
-                        }
+                        crate::interpreter::restore_scoped_user_shadows(shadowed, local_env);
                         last_value = arm_result?;
                         matched = true;
                         break;

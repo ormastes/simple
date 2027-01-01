@@ -151,8 +151,10 @@ pub(crate) use node_exec::{
 mod block_exec;
 pub(crate) use block_exec::{
     assert_dirty_names_invariant, capture_block_enum_cell, capture_node_scope_shadows, exec_block, exec_block_fn,
-    exec_block_fn_with_target, exec_macro_emit_block, exec_unsafe_block, bind_block_scope_shadows, restore_block_enum_state,
-    restore_block_enums_entry, restore_block_scope_shadows, restore_block_use_scope, save_block_enum_state,
+    exec_block_fn_with_target, exec_macro_emit_block, exec_unsafe_block, bind_block_scope_shadows,
+    capture_scoped_user_shadow, restore_block_enum_state, restore_block_enums_entry, restore_block_scope_shadows,
+    restore_block_use_scope, restore_scoped_user_shadow, restore_scoped_user_shadows, save_block_enum_state,
+    ScopedUserShadow,
     save_block_use_scope,
 };
 

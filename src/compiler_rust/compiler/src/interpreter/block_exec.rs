@@ -162,22 +162,86 @@ fn capture_block_scope_shadows<'a>(block: &'a Block, env: &mut Env) -> Vec<(&'a 
     capture_node_scope_shadows(&block.statements, env)
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ScopedUserShadow {
+    pub(crate) name: String,
+    pub(crate) prior_value: Option<Value>,
+    pub(crate) local_use: crate::value::SavedLocalUseShadow,
+}
+
+/// Capture an outer binding + local-`use` metadata for a scoped user binding
+/// (`if val`, `for`, `match`, `while val`, `with`, dict `for_each`), clear any
+/// active local-`use` override so the binding satisfies `is_active_user_local`,
+/// and enter a block-local scope for `name`.
+pub(crate) fn capture_scoped_user_shadow(name: String, env: &mut Env) -> ScopedUserShadow {
+    let prior_value = env.get(&name).cloned();
+    let local_use = env.save_and_clear_local_use_override(&name);
+    env.enter_block_local(name.clone());
+    ScopedUserShadow {
+        name,
+        prior_value,
+        local_use,
+    }
+}
+
+/// Undo one `capture_scoped_user_shadow`: exit block-local scope, restore any
+/// shadowed local-`use` metadata, and restore either the live owned global (if
+/// the enclosing scope still exposes one) or the prior value.
+pub(crate) fn restore_scoped_user_shadow(shadow: ScopedUserShadow, env: &mut Env) {
+    let name = shadow.name;
+    env.exit_block_local(&name);
+    env.restore_local_use_override(&name, shadow.local_use);
+    let owner_global = if !env.allows_global_binding(&name) {
+        None
+    } else {
+        match env.global_binding(&name) {
+            Some((owner, source_name)) => {
+                crate::perf_counters::bump(&crate::perf_counters::BLOCK_SHADOW_OWNER_PROBES, 1);
+                crate::interpreter::owned_global(&owner, &source_name)
+            }
+            None => crate::interpreter::CURRENT_EXEC_MODULE.with(|cell| {
+                let current = cell.borrow();
+                match current.as_ref() {
+                    Some(owner) => {
+                        crate::perf_counters::bump(&crate::perf_counters::BLOCK_SHADOW_OWNER_PROBES, 1);
+                        crate::interpreter::owned_global(owner, &name)
+                    }
+                    None => None,
+                }
+            }),
+        }
+    };
+    match (owner_global, shadow.prior_value) {
+        (Some(value), _) => env.refresh_globals([(name, value)]),
+        (None, Some(value)) => {
+            env.insert(name, value);
+        }
+        (None, None) => {
+            env.remove(&name);
+        }
+    }
+}
+
 /// Bind pattern-match `bindings` as block-local names for the duration of one
-/// branch/iteration body. Returns the prior values for
-/// `restore_block_scope_shadows`. Unlike `Env::mark_local` (frame-permanent),
-/// this shadows an imported module of the same name only while the body runs.
+/// branch/iteration body. Returns the prior values and local-`use` metadata for
+/// `restore_scoped_user_shadows`. Unlike `Env::mark_local` (frame-permanent),
+/// this shadows an imported module/global only while the body runs.
 pub(crate) fn bind_block_scope_shadows(
     bindings: std::collections::HashMap<String, Value>,
     env: &mut Env,
-) -> Vec<(String, Option<Value>)> {
+) -> Vec<ScopedUserShadow> {
     let mut saved = Vec::with_capacity(bindings.len());
     for (name, val) in bindings {
-        saved.push((name.clone(), env.get(&name).cloned()));
-        env.clear_local_use_override(&name);
-        env.enter_block_local(name.clone());
+        saved.push(capture_scoped_user_shadow(name.clone(), env));
         env.insert(name, val);
     }
     saved
+}
+
+pub(crate) fn restore_scoped_user_shadows(shadows: Vec<ScopedUserShadow>, env: &mut Env) {
+    for shadow in shadows.into_iter().rev() {
+        restore_scoped_user_shadow(shadow, env);
+    }
 }
 
 /// Undo the shadowing captured by `capture_block_scope_shadows`: restore each
@@ -193,7 +257,7 @@ pub(crate) fn restore_block_scope_shadows<N: AsRef<str>>(shadows: Vec<(N, Option
         // `name` straight through. That removes one String allocation and one
         // `Arc` clone per declared name per block execution -- i.e. per loop
         // iteration for a loop body that declares anything.
-        let owner_global = if env.is_local(name) {
+        let owner_global = if !env.allows_global_binding(name) {
             None
         } else {
             match env.global_binding(name) {

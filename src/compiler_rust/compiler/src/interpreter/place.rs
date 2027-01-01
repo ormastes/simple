@@ -753,7 +753,7 @@ pub(crate) fn write_place(env: &mut Env, place: &Place, value: Value) -> bool {
 /// binding, matching what the identifier and two-level paths already do.
 pub(crate) fn sync_module_global(env: &mut Env, root: &str) {
     // A parameter or local that only shares the name of a module global.
-    if env.is_local(root) {
+    if !env.allows_global_binding(root) {
         return;
     }
     // A global with owner provenance publishes to its defining owner's store,
@@ -766,7 +766,8 @@ pub(crate) fn sync_module_global(env: &mut Env, root: &str) {
             if scoped {
                 env.release_scope();
             }
-            crate::interpreter::set_owned_global(&owner, &source_name, value, false);
+            crate::interpreter::set_owned_global(&owner, &source_name, value.clone(), false);
+            env.forward_globals(Arc::clone(&owner), [(source_name.clone(), value)]);
             if scoped {
                 env.refresh_scope(crate::interpreter::owned_globals_snapshot());
             }
@@ -840,7 +841,7 @@ pub(crate) fn place_slot_mut<'a>(env: &'a mut Env, place: &Place) -> Option<&'a 
 pub(crate) fn refresh_module_global_root(env: &mut Env, root: &str) {
     // `n = 5` followed by `n += 1` in one frame: the store still holds the
     // value from before the assignment.
-    if env.is_local(root) || env.holds_unpublished_global(root) {
+    if !env.allows_global_binding(root) || env.holds_unpublished_global(root) {
         return;
     }
     // A global with owner provenance reads through its owner's store, the

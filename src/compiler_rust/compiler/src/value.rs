@@ -1928,6 +1928,14 @@ impl CowEnv {
             .is_some_and(|i| i.value_names.contains(name))
     }
 
+    /// True when `local_name` may resolve or sync as a global binding: either
+    /// it is not a local binding, or it carries an explicit local-`use` global
+    /// alias (for example during the pre-`let` window before a hoisted
+    /// block-local `val`/`var` executes).
+    pub fn allows_global_binding(&self, local_name: &str) -> bool {
+        !self.is_local(local_name) || self.global_bindings.contains_key(local_name)
+    }
+
     /// True when `name` is an initialized user-declared local binding
     /// (parameter, executed `val`/`var`, or pattern binding) rather than a
     /// hoisted-but-unexecuted declaration, a refreshed global, a local-`use`
@@ -1941,13 +1949,57 @@ impl CowEnv {
     }
 
     /// Transition `name` from any local-`use` binding (global alias or
-    /// imported callable/type) to a real user local declaration.
+    /// imported callable/type) to a real user local declaration. Publishes and
+    /// forwards any unpublished write made through the explicit global alias
+    /// before dropping `global_bindings`.
     pub fn clear_local_use_override(&mut self, name: &str) {
+        if let Some((owner, source_name)) = self.global_bindings.get(name).cloned() {
+            if self.has_overlay_entry(name) && !self.is_refreshed_global(name) {
+                if let Some(val) = self.overlay.get(name).cloned() {
+                    crate::interpreter::set_owned_global(&owner, &source_name, val.clone(), false);
+                    self.forward_globals(Arc::clone(&owner), [(source_name, val)]);
+                }
+            }
+            Arc::make_mut(&mut self.global_bindings).remove(name);
+        }
+        if let Some(imports) = self.local_use_imports.as_mut() {
+            imports.value_names.remove(name);
+        }
+    }
+
+    /// Drop any local-`use` binding metadata for `name` on a cloned child env
+    /// (e.g. match guard/arm clone or comprehension env) without publishing
+    /// overlay entries back to the outer module store.
+    pub(crate) fn discard_local_use_override(&mut self, name: &str) {
         if self.global_bindings.contains_key(name) {
             Arc::make_mut(&mut self.global_bindings).remove(name);
         }
         if let Some(imports) = self.local_use_imports.as_mut() {
             imports.value_names.remove(name);
+        }
+    }
+
+    /// Snapshot and clear any outer local-`use` binding for `name` when a
+    /// scoped user binding (`if val`, `for`, `match`, `while val`, `with`,
+    /// dict `for_each`) temporarily shadows it.
+    pub(crate) fn save_and_clear_local_use_override(&mut self, name: &str) -> SavedLocalUseShadow {
+        let saved = SavedLocalUseShadow {
+            prev_explicit_global: self.global_bindings.get(name).cloned(),
+            prev_was_local_use_value: self.is_local_use_value(name),
+        };
+        self.clear_local_use_override(name);
+        saved
+    }
+
+    /// Restore an outer local-`use` binding saved by
+    /// `save_and_clear_local_use_override`.
+    pub(crate) fn restore_local_use_override(&mut self, name: &str, saved: SavedLocalUseShadow) {
+        if let Some((owner, source_name)) = saved.prev_explicit_global {
+            Arc::make_mut(&mut self.global_bindings).insert(name.to_owned(), (owner, source_name));
+        }
+        if saved.prev_was_local_use_value {
+            let imports = self.local_use_imports.get_or_insert_with(Default::default);
+            imports.value_names.insert(name.to_owned());
         }
     }
 
@@ -2428,12 +2480,7 @@ impl CowEnv {
         if !self.field_prebinds.is_empty() {
             self.field_prebinds.remove(key);
         }
-        if self.global_bindings.contains_key(key) {
-            Arc::make_mut(&mut self.global_bindings).remove(key);
-        }
-        if let Some(imports) = self.local_use_imports.as_mut() {
-            imports.value_names.remove(key);
-        }
+        self.clear_local_use_override(key);
         self.unnote_overlay_key(key);
         let direct = width.filter(|w| (63..u8::MAX).contains(w));
         self.set_indirect_binding_mark(key, width.filter(|_| direct.is_none()));
@@ -2966,7 +3013,7 @@ impl CowEnv {
     /// identifier read (interpreter/expr/literals.rs).
     pub fn holds_unpublished_global(&self, local_name: &str) -> bool {
         self.has_overlay_entry(local_name)
-            && !self.is_local(local_name)
+            && self.allows_global_binding(local_name)
             && !self.is_refreshed_global(local_name)
             && self.global_binding(local_name).is_some()
     }
@@ -3109,7 +3156,7 @@ impl CowEnv {
         if let Some(scope) = &self.scope {
             scope.aliases_of(owner, source_name, &mut local_names);
         }
-        local_names.retain(|local_name| !self.is_local(local_name));
+        local_names.retain(|local_name| self.allows_global_binding(local_name));
         let refreshed = !local_names.is_empty();
         if self.scope.is_some() {
             local_names.retain(|local_name| self.overlay.contains_key(local_name.as_str()));
@@ -3303,6 +3350,12 @@ impl Clone for CowEnv {
             block_enum_cell: self.block_enum_cell.clone(),
         }
     }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SavedLocalUseShadow {
+    pub(crate) prev_explicit_global: Option<(Arc<str>, String)>,
+    pub(crate) prev_was_local_use_value: bool,
 }
 
 #[derive(Clone, Debug)]

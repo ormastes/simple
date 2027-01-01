@@ -2439,7 +2439,8 @@ pub(crate) fn exec_local_use_stmt(
                         if let (Some((prev_owner, prev_src)), Some(prev_val)) =
                             (env.global_binding(&name), env.get(&name).cloned())
                         {
-                            crate::interpreter::set_owned_global(&prev_owner, &prev_src, prev_val, false);
+                            crate::interpreter::set_owned_global(&prev_owner, &prev_src, prev_val.clone(), false);
+                            env.forward_globals(prev_owner, [(prev_src, prev_val)]);
                         }
                     }
                     let live = crate::interpreter::owned_global(decl_owner, decl_name).unwrap_or(value);
@@ -2843,12 +2844,13 @@ pub(crate) fn resolve_assign_slot_type(target: &Expr, env: &Env, classes: &HashM
 /// updated (and only when `name` already lives there, to avoid bumping the
 /// globals generation on every local write); the frame's owned globals are
 /// published via `sync_owned_captured_globals`.
-pub(crate) fn sync_module_global_write(env: &Env, name: &str, value: &Value) {
+pub(crate) fn sync_module_global_write(env: &mut Env, name: &str, value: &Value) {
     if env.is_active_user_local(name) {
         return;
     }
     if let Some((owner, source_name)) = env.explicit_global_binding(name) {
         crate::interpreter::set_owned_global(&owner, &source_name, value.clone(), false);
+        env.forward_globals(owner, [(source_name, value.clone())]);
         return;
     }
     if env.is_local(name) {
@@ -3095,6 +3097,10 @@ pub(crate) fn exec_assignment(
                 // silently reverted (interpreter only; JIT was correct).
                 super::interpreter_helpers::sync_flat_global(name, &value);
             } else {
+                if is_first_assignment {
+                    env.mark_local(name.clone());
+                    env.clear_local_use_override(name);
+                }
                 env.insert_str(name, value);
 
                 // If this is a first-time assignment (implicit declaration),

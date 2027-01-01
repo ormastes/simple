@@ -2322,7 +2322,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                         &enums,
                         &impl_methods,
                     )? {
-                        super::sync_module_global_write(&env, &name, &new_value);
+                        super::sync_module_global_write(&mut env, &name, &new_value);
                         env.insert(name, new_value);
                         continue;
                     }

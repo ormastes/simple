@@ -2207,3 +2207,129 @@ pub fn work() -> i64:
         42025,
     );
 }
+
+#[test]
+fn test_pass12_p1_1_scoped_user_shadow_save_restore_and_implicit_local() {
+    let left_mod = "var _tmp: i64 = 10\nvar _acc_: i64 = 9\npub fn owner_tmp() -> i64:\n    _tmp\npub fn bump_left() -> i64:\n    _tmp = _tmp + 5\n    _tmp\n";
+    let mod_a = "pub fn helper() -> i64:\n    100\n";
+    let mod_b = "pub fn helper() -> i64:\n    200\n";
+
+    // 1. `if val Some(_tmp) = Some(77)` shadows outer `use left.*` `_tmp`, then
+    // restores `global_bindings["_tmp"]` so post-`if` read & write still reach `left._tmp`.
+    let mid_if_val = r#"pub fn work() -> i64:
+    use left.*
+    var seen_in: i64 = 0
+    val opt = Some(77)
+    if val Some(_tmp) = opt:
+        seen_in = _tmp
+    val after_read = _tmp
+    _tmp = 33
+    seen_in * 100 + after_read
+"#;
+    let main_read_left = "use left.{owner_tmp}\nuse mid.{work}\nfn main() -> i64:\n    val w = work()\n    w * 100 + owner_tmp()\n";
+    assert_all_lanes_ok(
+        &[
+            ("left.spl", left_mod),
+            ("mid.spl", mid_if_val),
+            ("main.spl", main_read_left),
+        ],
+        771033,
+    );
+
+    // 2. `for _tmp in [5, 6]` and `match Some(8): case Some(_tmp) if _tmp == 8:`
+    // satisfy `is_active_user_local` inside the loop/arm/guard AND restore `left._tmp` afterward.
+    let mid_for_and_match = r#"pub fn work() -> i64:
+    use left.*
+    var sum: i64 = 0
+    for _tmp in [5, 6]:
+        use left.*
+        sum = sum + _tmp
+    val opt = Some(8)
+    var m: i64 = 0
+    match opt:
+        case Some(_tmp) if _tmp == 8:
+            use left.*
+            m = _tmp
+        case _:
+            m = 0
+    _tmp = 44
+    sum * 10 + m
+"#;
+    assert_all_lanes_ok(
+        &[
+            ("left.spl", left_mod),
+            ("mid.spl", mid_for_and_match),
+            ("main.spl", main_read_left),
+        ],
+        11844,
+    );
+
+    // 3. `if val Some(helper) = Some(7)` restores outer `use mod_a.{helper}` (`value_names`),
+    // so after `if val` exits `use mod_b.{helper}` still overrides or `helper()` still calls `mod_a.helper`.
+    let mid_callable_restore = r#"pub fn work() -> i64:
+    use mod_a.{helper}
+    var inner: i64 = 0
+    val opt = Some(7)
+    if val Some(helper) = opt:
+        inner = helper
+    val outer = helper()
+    inner * 1000 + outer
+"#;
+    let main_work = "use mid.{work}\nfn main() -> i64:\n    work()\n";
+    assert_all_lanes_ok(
+        &[
+            ("mod_a.spl", mod_a),
+            ("mod_b.spl", mod_b),
+            ("mid.spl", mid_callable_restore),
+            ("main.spl", main_work),
+        ],
+        7100,
+    );
+
+    // 4. Genuine `is_first_assignment` implicit local `_acc_ = 55` is marked local so a
+    // subsequent `use left.*` does not clobber `_acc_` with `left._acc_` (9).
+    let mid_implicit_local = r#"pub fn work() -> i64:
+    _acc_ = 55
+    use left.*
+    _acc_
+"#;
+    assert_all_lanes_ok(
+        &[
+            ("left.spl", left_mod),
+            ("mid.spl", mid_implicit_local),
+            ("main.spl", main_work),
+        ],
+        55,
+    );
+}
+
+#[test]
+fn test_pass12_p1_2_pre_let_local_use_window_refresh_and_forward() {
+    let left_mod = "var _tmp: i64 = 10\npub fn owner_tmp() -> i64:\n    _tmp\npub fn bump_left() -> i64:\n    _tmp = _tmp + 5\n    _tmp\n";
+
+    // Pre-`let` window before a hoisted `val _tmp = 42` in the same block:
+    // 1) `bump_left()` updates `left._tmp` from 10 to 15; pre-`let` read sees live 15.
+    // 2) Pre-`let` assignment `_tmp = 25` and compound update `_tmp += 5` update `left._tmp` to 30.
+    // 3) `val _tmp: i64 = 42` flushes + forwards `(left, _tmp) = 30` before dropping `global_bindings`,
+    //    then shadows `_tmp` with 42 for the rest of the block.
+    let mid_pre_let_window = r#"pub fn work() -> i64:
+    if true:
+        use left.*
+        val _ = bump_left()
+        val after_bump = _tmp
+        _tmp = 25
+        _tmp += 5
+        val _tmp: i64 = 42
+        return after_bump * 100 + _tmp
+    0
+"#;
+    let main_read_left = "use left.{owner_tmp}\nuse mid.{work}\nfn main() -> i64:\n    val w = work()\n    w * 100 + owner_tmp()\n";
+    assert_all_lanes_ok(
+        &[
+            ("left.spl", left_mod),
+            ("mid.spl", mid_pre_let_window),
+            ("main.spl", main_read_left),
+        ],
+        154230,
+    );
+}
