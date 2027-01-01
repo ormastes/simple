@@ -570,7 +570,7 @@ largest module. Past the budget, calls stay interpreted
 found spends the budget in 8 compilations of at most 150 ms each.
 
 **Interpreted hosts.** When the engine itself is interpreted
-(`host_is_interpreted`), the tier is closed from the start
+(`is_interpreter_runtime`), the tier is closed from the start
 (`wasm-jir-interpreted-host`): compiling takes far longer there than it saves.
 On the seed this is every browser page today, because the JS engine does not
 compile under `run` and falls back to the interpreter.
