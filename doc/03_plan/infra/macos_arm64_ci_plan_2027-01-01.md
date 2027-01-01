@@ -44,9 +44,10 @@ Executed on local Apple Silicon Mac Studio (`worker_id: mac-studio-m5max`):
 
 ## 5. Remaining Live Execution Gates Before Production Rollout
 
-1. Live GitHub Actions `macos-15` execution of `.github/workflows/macos-arm64-ci.yml` (measuring live 10-minute PR budget & cold/warm cache restore times).
-2. Live hosted `macos-15` vs local Mac Studio `compare-receipts` check on the same protected commit SHA & warm input set.
-3. Live SCI/KMS `sci-sign-v1` endpoint and Apple Developer ID signing/notarization secrets provisioning before enabling automatic release promotion.
+1. **DONE (2027-01-01):** Live GitHub Actions `macos-15` execution of `.github/workflows/macos-arm64-ci.yml` (`#53086888796`, `slot=main_mac_1`, `variant=both`, `cache_set=main_1`, `headSha=d3abd323e0c1`): `success` in `2m02s` (`Apple M1 (Virtual)`, 3 cores, 7.0 GiB RAM, `macOS 15.8.3`, `Xcode 16.4`, `MacOSX15.5.sdk`, `policy_deployment_target: 15.0`, `debug` 21s + `release` 23s).
+2. **DONE (2027-01-01):** Live hosted `macos-15` vs local Mac Studio M5 Max `compare-receipts` check on exact commit `d3abd323e0c1`: `status: parity_pass` for both `debug` and `release` (identical `arm64`, `minos=15.0`, `/usr/lib/libSystem.B.dylib`, 46/46 selftests + smoke; reproducibility finding recorded for Apple clang 17.0.0/SDK 15.5 vs Homebrew clang 23.1.8/SDK 27.3).
+3. **In flight:** Live `release_mac_1` Cutover 3/4 dry-run (`#53095757188`, `tag=v1.0.2-rc.1`, `variant=both`, `cache_set=release_1`) verifying sequential `debug`/`release` + `waiting_signer`.
+4. **Pending secrets:** Live SCI/KMS `sci-sign-v1` endpoint and Apple Developer ID signing/notarization secrets provisioning before enabling automatic release promotion.
 
 ---
 
@@ -71,8 +72,18 @@ Executed on local Apple Silicon Mac Studio (`worker_id: mac-studio-m5max`):
 | G5 | `.pkg` verification gap & Windows-only flag naming | `sdk-release.yml:1945-1975, 2277-2285` | Add `pkgutil --expand-full` + installed binary smoke (`simple --version`, `spm --version`, Mach-O `arm64`, `minos <= 15.0`) on `macos-15`; introduce `skip_unsigned_installers_on_stable` (keeping `skip_unsigned_msi_on_stable` alias) and share Section 3's Apple Developer ID signing/notarization (`MACOS_TEAM_ID`, `MACOS_INSTALLER_IDENTITY`, `MACOS_NOTARY_PROFILE`, `productsign` + `notarytool` + `stapler` + `spctl --assess`). |
 | G6 | No scheduled `release/1.0.0` macOS SDK verification hook | `sdk-release.yml` is `workflow_dispatch`-only defaulting to `linux-x86_64` | Wire scheduled/on-demand `darwin-arm64` dry-run SDK assembly (`publish=false`, `channel=rc`, `variant=release`) into the `release_mac_1` cadence (respecting the Free-plan 5-macOS / 20-global slot budget in Section 2). |
 
-### 6.3 SDK Rollout Order (Integrated with `mac ci build` Cutovers 1–4)
+### 6.3 SDK Rollout Order (Integrated with `mac ci build` Cutovers 1–4 & Wave 2–4 Zero-Repeat Bootstrap Plan)
 
-1. **SDK-1 (`.github/workflows/sdk-release.yml`):** Fix `darwin-x86_64` triple/runner (G3), add `darwin-arm64` to `compiler-smoke` (G1), clamp `macos-15` 7.0 GiB build knobs (`file -> obj`, `threads=2`, `batch=4`, `SIMPLE_RELEASE_LINK_{JOBS,THREADS}=1`) + LLVM/tools caching (G4), and add `rc` cold compiler fallback (G2).
-2. **SDK-2 (`.pkg` & tools RC):** Publish `simple-tools-*-darwin-arm64.tar.gz` (G4), add `pkgutil --expand-full` + `minos <= 15.0` binary smoke and `skip_unsigned_installers_on_stable` (G5).
-3. **SDK-3 (Live `release_mac_1` SDK dry-run & promotion):** Run live `sdk-release.yml` dry-run (`platforms=darwin-arm64`, `channel=rc`, `publish=false`) on `release/1.0.0` verifying all 6 `downloads_contract_v1.sdn` gates + `.pkg` smoke + `validate-downloads-manifest.shs`; promote signed/notarized `darwin-arm64` `.spk` + `.pkg` once Section 5 Gate 3 Apple Developer ID secrets are provisioned.
+1. **SDK-1 & SDK-2 (IMPLEMENTED in `.github/workflows/sdk-release.yml` + `scripts/release/check-sdk-release-downloads.shs`):**
+   - Fixed `darwin-x86_64` qualification runner to `macos-15-intel` while keeping `asm_runner=macos-15` (G3; `TRIPLE=x86_64-apple-darwin` preserved).
+   - Added `darwin-arm64` on `macos-15` to `compiler-smoke` with Homebrew LLVM cache, `policy-deployment-target` (`15.0`), and `channel=rc` deferral to bounded cold fallback (G1).
+   - Added `channel=rc` cold compiler fallback for `darwin-arm64` under `macos-15` 7.0 GiB RAM caps (`4.5 GiB` budget / `5.0 GiB` cap / `batch=4` / `jobs=1` / `SIMPLE_RELEASE_LINK_{JOBS,THREADS}=1`) while keeping `channel=stable` strictly fail-closed (G2).
+   - Fixed `MACOSX_DEPLOYMENT_TARGET` in `assemble` and `qualify` to read `15.0` from protected policy (never `xcrun --show-sdk-version`), clamped `macos-15` fallback builds to `threads=2`, `batch=4`, `5.0 GiB` budget, and added Homebrew download caches (G4).
+   - Added `pkgutil --expand-full` + `lipo -verify_arch` + `otool -l` `minos <= 15.0` + native `--version` smoke in `macos-installers`, extended `check-sdk-release-downloads.shs` to cover `macos-installers`, and added `skip_unsigned_installers_on_stable` keeping `skip_unsigned_msi_on_stable` as alias (G5).
+   - Added weekly off-peak Sunday 19:17 UTC `schedule` dry-run (`release/1.0.0`, `darwin-arm64`, `channel=rc`, `publish=false`) that skips cleanly until a non-seed `darwin-arm64` compiler RC is published (G6).
+2. **Zero-Repeat Bootstrap Integration (aligned with `doc/08_tracking/handover/macos_release_1_0_0_wave2_to_wave4_handover_2027-01-01.md`):**
+   - **Never repeat Phase 1 (Rust seed) or Phase 2 (Stage 2 compiler):** Reuse the fresh leak-free Stage 2 binary + `15.0`-verified runtime capsule already built on the local Apple Silicon Mac Studio (`$Q/out10`).
+   - **Single Stage 4 -> Phase 7 Slim Chain:** Finish Phase 4 (`core-host-slim`, P4a `simple-debug`+XRay, P4b `simple`, 9 Stage-5 tools) -> link Phase 7 ONCE -> feed Wave 3 verification (`native_backend_spec`, WM Metal perf, `#342`, Aqua/WindowServer `#1337`, Vulkan font guards, `#1330` slim half), Wave 4 V1–V5 + 4-cell perf matrix + `resolve-rc` probes, downloadable `rc-1.0.2-rc.1` (and tools RC), AND downloadable `sdk-1.0.2-rc.1`.
+   - **Single Stage 4 Full-CLI (`--composition default`)**: Run ONCE for `#1330` + companion `full_cli_static_fast_path_link_closure_2026-09-03.sdn`.
+   - **Single Quiet-Host Wave 2 Stage 3 Resume (`--resume-stage3-from-admitted --jobs=1`)**: Run ONCE from admitted `$Q/out10` Stage 2 to simultaneously close all 5 Wave 2 Stage-3/SCV bugs (`stage3_macos_full_graph_hir_sigsegv_2026_09_21`, `stage3_resume_darwin_rss_cap_and_self_count_admission_traps_2026-11-13`, `stage3_selfhost_zerokind_compile_specialized_template_release_macos_2026-09-05`, `bootstrap_macos_blocked_seed_compile_and_linux_only_stage3_authority_2026-09-06`, `todo320_qualify_macos_jobs_8_below_1000000000_2026-12-31`), provide local `MACOS_GPU_STAGE3_OUTPUT_ROOT` for `#325`/Vulkan live native builds, and package the downloadable Phase 3 (`p3`) SPK.
+3. **SDK-3 (Live `release_mac_1` SDK dry-run & promotion):** After publishing `rc-1.0.2-rc.1` and `darwin-arm64` tools RC, run live `sdk-release.yml` dry-run (`platforms=darwin-arm64`, `channel=rc`, `publish=false`) on `release/1.0.0` verifying all 6 `downloads_contract_v1.sdn` gates + `.pkg` smoke + `validate-downloads-manifest.shs`; promote signed/notarized `darwin-arm64` `.spk` + `.pkg` once Section 5 Gate 4 Apple Developer ID secrets are provisioned.
