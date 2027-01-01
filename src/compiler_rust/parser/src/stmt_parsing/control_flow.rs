@@ -946,10 +946,14 @@ impl<'a> Parser<'a> {
 
             if self.check(&TokenKind::Dedent) {
                 self.advance();
-            } else if !equal_column && self.at_enclosing_list_terminator() {
-                // A same-line list closer ends this physically indented arm
-                // block before the lexer emits its Dedent. Do not pop for the
-                // equal-column continuation shape, which consumed no Indent.
+            } else if !equal_column
+                && (self.at_enclosing_list_terminator()
+                    || (self.lexer.has_enclosing_forced_brackets() && self.check(&TokenKind::Comma)))
+            {
+                // A same-line list closer or enclosing-list comma ends this
+                // physically indented arm block before the lexer emits its
+                // Dedent. Do not pop for the equal-column continuation shape,
+                // which consumed no Indent.
                 self.lexer.pop_indent();
             }
 

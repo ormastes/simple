@@ -1,0 +1,112 @@
+# Prevention spec for closer_after_nested_if_or_for_block_refused_2026-12-24
+#
+# Verifies nested if/elif/else inside for, double closers `))`, comma after
+# nested block in multi-arg calls, nested if-expression closers, cross-mode
+# execution (interpreter + strict JIT), and negative rejection of top-level
+# stray closing brackets.
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run, file_write}
+use std.env.variables.{env_get}
+
+fn outer_wrap(v: i64) -> i64:
+    v + 100
+
+fn inner_call(cb: fn(i64) -> i64) -> i64:
+    cb(7)
+
+fn apply2(cb: fn(i64) -> i64, arg: i64) -> i64:
+    cb(arg)
+
+fn apply_text_p(word: text, cb: fn(text) -> text) -> text:
+    cb(word)
+
+fn apply_list_p(items: [i64], cb: fn([i64]) -> ()):
+    cb(items)
+
+var prev_acc: i64 = 0
+
+fn run_nested_if_elif_in_for(items: [i64]) -> i64:
+    prev_acc = 0
+    apply_list_p(items, fn(xs: [i64]) -> ():
+        for x in xs:
+            if x > 0:
+                prev_acc = prev_acc + x
+            elif x == 0:
+                prev_acc = prev_acc
+            else:
+                prev_acc = prev_acc - x)
+    prev_acc
+
+fn run_double_closer() -> i64:
+    val out = outer_wrap(inner_call(fn(x: i64) -> i64:
+        if x > 0:
+            x
+        else:
+            0))
+    out
+
+fn run_comma_after_nested_block() -> i64:
+    val out = apply2(fn(x: i64) -> i64:
+        if x > 0:
+            x
+        else:
+            0, 42)
+    out
+
+fn run_nested_if_expr_closer(word: text) -> text:
+    val out = apply_text_p(word, fn(item: text) -> text:
+        return if item == "":
+            "none"
+        else:
+            item)
+    out
+
+fn resolve_runner_bin() -> text:
+    val env_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+    if env_bin != "":
+        return env_bin
+    simple_binary()
+
+describe "anonymous fn nested-block closer prevention":
+    it "handles nested if/elif/else inside for, double closer, comma, and if-expr":
+        expect(run_nested_if_elif_in_for([3, 0, -2])).to_equal(5)
+        expect(run_double_closer()).to_equal(107)
+        expect(run_comma_after_nested_block()).to_equal(42)
+        expect(run_nested_if_expr_closer("")).to_equal("none")
+        expect(run_nested_if_expr_closer("ok")).to_equal("ok")
+
+    it "runs nested_blocks fixture in both interpreter and strict JIT":
+        val bin = resolve_runner_bin()
+        val fixture = "test/fixtures/compiler/seed_anonymous_fn_closer/nested_blocks.spl"
+        val (i_out, i_err, i_code) = process_run("env", ["SIMPLE_RUST_SEED_WARNING=0", "SIMPLE_EXECUTION_MODE=interpreter", bin, "run", fixture])
+        expect(if i_code == 0: i_out.trim() else: i_err).to_equal("none,ok,10,5,5,107,42,42")
+        val (j_out, j_err, j_code) = process_run("env", ["SIMPLE_RUST_SEED_WARNING=0", "SIMPLE_JIT_STRICT=1", "SIMPLE_EXECUTION_MODE=jit", bin, "run", fixture])
+        expect(if j_code == 0: j_out.trim() else: j_err).to_equal("none,ok,10,5,5,107,42,42")
+        expect(j_err.contains("[jit-fallback]")).to_equal(false)
+
+    it "still rejects stray top-level closing brackets outside enclosing brackets":
+        val bin = resolve_runner_bin()
+        val bad_path = "/tmp/seed_closer_stray_rparen_probe.spl"
+        val bad_src = "fn top(flag: bool) -> i64:\n" +
+            "    if flag:\n" +
+            "        val x = 1\n" +
+            "        )\n" +
+            "    0\n" +
+            "fn main():\n" +
+            "    print(top(true))\n"
+        expect(file_write(bad_path, bad_src)).to_equal(true)
+        val (_o1, _e1, c1) = process_run("env", ["SIMPLE_RUST_SEED_WARNING=0", bin, "run", bad_path])
+        expect(c1 != 0).to_equal(true)
+
+        val bad2_src = "fn top(flag: bool) -> i64:\n" +
+            "    if flag:\n" +
+            "        (1 + 2)\n" +
+            "        )\n" +
+            "    0\n" +
+            "fn main():\n" +
+            "    print(top(true))\n"
+        expect(file_write(bad_path, bad2_src)).to_equal(true)
+        val (_o2, _e2, c2) = process_run("env", ["SIMPLE_RUST_SEED_WARNING=0", bin, "run", bad_path])
+        expect(c2 != 0).to_equal(true)
