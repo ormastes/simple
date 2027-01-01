@@ -403,6 +403,37 @@ fn _trait_copy_stops_for_cycle_v1(lowering: MirLowering, trait_hir: HirType, cop
         return false
     _trait_type_reaches_copy_chain_v1(lowering, trait_hir, copy_chain)
 
+fn _struct_value_edges_v1(lowering: MirLowering, cur_struct: text) -> [text]:
+    """Direct value-struct layout keys reachable from `cur_struct`'s fields
+    (including through arrays, slices, dicts, optionals, tuples, results, and wrappers)."""
+    var next_structs: [text] = []
+    var ignored_traits: [text] = []
+    val resolved = _trait_cycle_resolve_struct_fields_and_symbols_v1(lowering, cur_struct)
+    if resolved.2:
+        val field_types: [HirType] = resolved.0
+        val defining_symbols: SymbolTable = resolved.1
+        var fi = 0
+        while fi < field_types.len():
+            val edge_pair = _trait_cycle_collect_type_edges_v1(lowering, defining_symbols, field_types[fi], ignored_traits, next_structs)
+            ignored_traits = edge_pair.0
+            next_structs = edge_pair.1
+            fi = fi + 1
+    val fallback_names = lowering.struct_field_type_name.get(cur_struct) ?? []
+    val fallback_owners = lowering.struct_field_type_ownership_key.get(cur_struct) ?? []
+    var fbi = 0
+    while fbi < fallback_names.len() or fbi < fallback_owners.len():
+        val fb_name = if fbi < fallback_names.len(): fallback_names[fbi] else: ""
+        val fb_owner = if fbi < fallback_owners.len(): fallback_owners[fbi] else: ""
+        if fb_name != "" or fb_owner != "":
+            val is_cls = if fb_owner != "": lowering.class_type_names.contains(fb_owner) else: lowering.class_type_names.contains(fb_name)
+            if not is_cls:
+                val fb_layout = _trait_cycle_canonical_struct_layout_v1(lowering, fb_owner, fb_name)
+                if fb_layout != "" and lowering.struct_field_order.has(fb_layout) and not lowering.class_type_names.contains(fb_layout) and not lowering.mir_layout_or_runtime_key_is_enum(fb_layout) and not lowering.layout_is_unit_v1(fb_layout):
+                    if not next_structs.contains(fb_layout):
+                        next_structs.push(fb_layout)
+        fbi = fbi + 1
+    next_structs
+
 impl MirLowering:
     me mir_hir_type_is_resource_direct(t: HirType) -> bool:
         match t:
@@ -1068,6 +1099,456 @@ impl MirLowering:
         if self.generic_instance_field_struct_names.has(init_local.id):
             self.generic_instance_field_struct_names[result.id] = self.generic_instance_field_struct_names[init_local.id]
         (result, copied_inner_tree)
+
+    me is_copyable_value_struct_layout_v1(layout: text) -> bool:
+        """True when `layout` names a registered copyable value struct (never a
+        class, enum, unit, or custom primitive)."""
+        if layout == "" or layout == "__runtime_array__":
+            return false
+        if self.class_type_names.contains(layout) or self.mir_layout_or_runtime_key_is_enum(layout) or self.layout_is_unit_v1(layout):
+            return false
+        val canon = _trait_cycle_canonical_struct_layout_v1(self, layout, layout)
+        if canon == "" or self.class_type_names.contains(canon) or self.mir_layout_or_runtime_key_is_enum(canon) or self.layout_is_unit_v1(canon):
+            return false
+        if not self.struct_field_order.contains(canon):
+            return false
+        if not canon.contains("::") and self.struct_field_order_conflict_warned.contains(canon):
+            return false
+        true
+
+    me struct_layout_is_recursive_v1(start_layout: text) -> bool:
+        """True when value struct `start_layout` can transitively reach a cycle
+        of value structs (direct or mutual recursion through containers/options/fields).
+        Used by path-copy-on-write so non-recursive structs pay zero extra copies."""
+        if not self.is_copyable_value_struct_layout_v1(start_layout):
+            return false
+        val canon_start = _trait_cycle_canonical_struct_layout_v1(self, start_layout, start_layout)
+        if canon_start == "":
+            return false
+        var color: Dict<text, i64> = {}
+        var stack_node: [text] = [canon_start]
+        var stack_edges: [[text]] = [_struct_value_edges_v1(self, canon_start)]
+        var stack_pos: [i64] = [0]
+        color[canon_start] = 1
+        var steps: i64 = 0
+        while stack_node.len() > 0 and steps < 512:
+            steps = steps + 1
+            val top = stack_node.len() - 1
+            val edges = stack_edges[top]
+            val pos = stack_pos[top]
+            if pos >= edges.len():
+                color[stack_node[top]] = 2
+                stack_node.pop()
+                stack_edges.pop()
+                stack_pos.pop()
+            else:
+                stack_pos[top] = pos + 1
+                val nxt = edges[pos]
+                val c = color.get(nxt) ?? 0
+                if c == 1:
+                    return true
+                if c == 0:
+                    color[nxt] = 1
+                    stack_node.push(nxt)
+                    stack_edges.push(_struct_value_edges_v1(self, nxt))
+                    stack_pos.push(0)
+        false
+
+    me shallow_copy_struct_value_v1(init_local: LocalId, struct_type_name: text) -> LocalId:
+        """Allocate an O(fields) shallow clone of value struct `init_local` without
+        recursively copying nested containers or child structs. Preserves NULL/nil/
+        boxed-Option runtime guards so path-copy-on-write never dereferences invalid
+        handles and never deep-clones untouched sibling subtrees."""
+        if not self.is_copyable_value_struct_layout_v1(struct_type_name):
+            return init_local
+        if val init_hir_trait = self.find_local_hir_type(init_local.id):
+            if self.native_trait_value_type(init_hir_trait):
+                return init_local
+        val effective_struct_name = _trait_cycle_canonical_struct_layout_v1(self, struct_type_name, struct_type_name)
+        if effective_struct_name == "" or not self.struct_field_order.contains(effective_struct_name):
+            return init_local
+        var resolved_sym: SymbolId? = self.struct_symbol_for_layout_key(effective_struct_name)
+        if resolved_sym.is_none():
+            if val init_mir = self.local_mir_type_of(init_local):
+                match init_mir.kind:
+                    case MirTypeKind.Struct(sym):
+                        if val sym_info = self.symbols.get_symbol_raw(sym.id):
+                            if sym_info.kind == SymbolKind.Struct:
+                                resolved_sym = Some(sym)
+                        else:
+                            val ckey = self.canonical_mir_type_key_v1(sym.id)
+                            if ckey != "" and not self.class_type_names.has(ckey) and not self.enum_variant_index_q.has(ckey) and not self.enum_runtime_to_bare.has(ckey):
+                                resolved_sym = Some(sym)
+                    case _: ()
+        if resolved_sym.is_none() and not effective_struct_name.contains("::") and not self.struct_field_order_conflict_warned.contains(effective_struct_name):
+            val bare_sym = self.symbols.lookup_or_invalid(effective_struct_name)
+            if bare_sym.is_valid():
+                if val binfo = self.symbols.get_symbol_raw(bare_sym.id):
+                    if binfo.kind == SymbolKind.Struct:
+                        resolved_sym = Some(bare_sym)
+        if resolved_sym.is_none():
+            # Unimported transitive cross-module value struct: its field layout
+            # is registered in `struct_field_order` via provider metadata, even
+            # though the consumer's `self.symbols` has no local SymbolId for it.
+            # Allocate a fresh `field_count * 8` block via `rt_alloc` and copy
+            # every 64-bit field word verbatim under the same NULL/nil/Option guards.
+            val unimp_fields = self.struct_field_order[effective_struct_name]
+            val unimp_count = unimp_fields.len()
+            if unimp_count <= 0:
+                return init_local
+            val init_mir_unimp = self.local_mir_type_of(init_local) ?? MirType.i64()
+            val nil_word_u = self.lower_expr(HirExpr(kind: HirExprKind.NilLit,
+                has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: Span.empty()), span: Span.empty()))
+            var ub = self.builder
+            val u_slot = ub.emit_entry_alloc(init_mir_unimp)
+            ub.emit_store(mir_operand_copy(u_slot), mir_operand_copy(init_local))
+            val u_addr = match init_mir_unimp.kind:
+                case MirTypeKind.I64: init_local
+                case _: ub.emit_bitcast(mir_operand_copy(init_local), MirType.i64())
+            val u_zero = ub.new_temp(MirType.i64())
+            ub.emit_const(u_zero, MirConstValue.Zero, MirType.i64())
+            val u_non_null = ub.emit_binop(MirBinOp.Ne, mir_operand_copy(u_addr), mir_operand_copy(u_zero), MirType.bool())
+            val u_non_nil = ub.emit_binop(MirBinOp.Ne, mir_operand_copy(u_addr), mir_operand_copy(nil_word_u), MirType.bool())
+            val u_has_val = ub.emit_binop(MirBinOp.BitAnd, mir_operand_copy(u_non_null), mir_operand_copy(u_non_nil), MirType.bool())
+            val u_tag_blk = ub.new_block(Some("cow_unimp_tagcheck"))
+            val u_none_blk = ub.new_block(Some("cow_unimp_nonecheck"))
+            val u_copy_blk = ub.new_block(Some("cow_unimp_copy"))
+            val u_merge_blk = ub.new_block(Some("cow_unimp_merge"))
+            ub.terminate_if(mir_operand_copy(u_has_val), u_tag_blk, u_merge_blk)
+            ub.switch_to_block(u_tag_blk)
+            val u_tmask = ub.emit_const_int(7)
+            val u_htag = ub.emit_const_int(1)
+            val u_atag = ub.emit_binop(MirBinOp.BitAnd, mir_operand_copy(u_addr), mir_operand_copy(u_tmask), MirType.i64())
+            val u_is_ht = ub.emit_binop(MirBinOp.Eq, mir_operand_copy(u_atag), mir_operand_copy(u_htag), MirType.bool())
+            ub.terminate_if(mir_operand_copy(u_is_ht), u_none_blk, u_copy_blk)
+            ub.switch_to_block(u_none_blk)
+            val u_is_none_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_is_none"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            val u_boxed_none = ub.emit_call(u_is_none_fn, [mir_operand_copy(u_addr)], MirType.bool()) ?? LocalId(id: 0)
+            val u_eid_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_enum_id"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            val u_eid = ub.emit_call(u_eid_fn, [mir_operand_copy(u_addr)], MirType.i64()) ?? LocalId(id: 0)
+            val u_opt_eid = ub.emit_const_int(1)
+            val u_is_opt = ub.emit_binop(MirBinOp.Eq, mir_operand_copy(u_eid), mir_operand_copy(u_opt_eid), MirType.bool())
+            val u_skip = ub.emit_binop(MirBinOp.BitOr, mir_operand_copy(u_boxed_none), mir_operand_copy(u_is_opt), MirType.bool())
+            ub.terminate_if(mir_operand_copy(u_skip), u_merge_blk, u_copy_blk)
+            ub.switch_to_block(u_copy_blk)
+            val u_ptr_mut = MirType.ptr(MirType.i64(), true)
+            val u_ptr_ro = MirType.ptr(MirType.i64(), false)
+            val u_alloc_op = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_alloc"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: u_ptr_mut, is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            val u_bytes = ub.emit_const_int(unimp_count * 8)
+            val u_dst_ptr = ub.emit_call(u_alloc_op, [mir_operand_copy(u_bytes)], u_ptr_mut) ?? ub.new_temp(u_ptr_mut)
+            val u_src_ptr = ub.emit_cast(mir_operand_copy(u_addr), u_ptr_ro)
+            var uwi = 0
+            while uwi < unimp_count:
+                val u_idx = ub.emit_const_int(uwi)
+                val u_sp = ub.emit_gep(mir_operand_copy(u_src_ptr), [mir_operand_copy(u_idx)], u_ptr_ro)
+                val u_w = ub.emit_load(mir_operand_copy(u_sp), MirType.i64())
+                val u_dp = ub.emit_gep(mir_operand_copy(u_dst_ptr), [mir_operand_copy(u_idx)], u_ptr_mut)
+                ub.emit_store(mir_operand_copy(u_dp), mir_operand_copy(u_w))
+                uwi = uwi + 1
+            val u_stored = match init_mir_unimp.kind:
+                case MirTypeKind.Ptr(_, _): u_dst_ptr
+                case _: ub.emit_cast(mir_operand_copy(u_dst_ptr), init_mir_unimp)
+            ub.emit_store(mir_operand_copy(u_slot), mir_operand_copy(u_stored))
+            ub.terminate_goto(u_merge_blk)
+            ub.switch_to_block(u_merge_blk)
+            val u_res = ub.emit_load(mir_operand_copy(u_slot), init_mir_unimp)
+            self.builder = ub
+            self.struct_value_syms[u_res.id] = effective_struct_name
+            self.copy_local_hir_type_metadata(init_local.id, u_res.id)
+            if self.generic_instance_field_types.has(init_local.id):
+                self.generic_instance_field_types[u_res.id] = self.generic_instance_field_types[init_local.id]
+            if self.generic_instance_field_struct_names.has(init_local.id):
+                self.generic_instance_field_struct_names[u_res.id] = self.generic_instance_field_struct_names[init_local.id]
+            return u_res
+        val type_symbol = resolved_sym.unwrap()
+        if custom_primitive_bound_or_key_v1(self.symbols, type_symbol.id, effective_struct_name):
+            return init_local
+        val canonical_type_symbol = self.canonical_mir_type_symbol(type_symbol)
+        val record_type = MirType(kind: MirTypeKind.Struct(canonical_type_symbol))
+        var copy_source = init_local
+        val init_mir_ty = self.local_mir_type_of(init_local) ?? MirType.i64()
+        val needs_cast = match init_mir_ty.kind:
+            case MirTypeKind.Struct(cur_sym): cur_sym.id != canonical_type_symbol.id
+            case _: true
+        if needs_cast:
+            var b_cast = self.builder
+            copy_source = b_cast.emit_cast(mir_operand_copy(init_local), record_type)
+            self.builder = b_cast
+        val nil_word = self.lower_expr(HirExpr(kind: HirExprKind.NilLit,
+            has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: Span.empty()), span: Span.empty()))
+        var guard_bldr = self.builder
+        val result_slot = guard_bldr.emit_entry_alloc(record_type)
+        guard_bldr.emit_store(mir_operand_copy(result_slot), mir_operand_copy(copy_source))
+        val address_word = guard_bldr.emit_bitcast(mir_operand_copy(copy_source), MirType.i64())
+        val zero_word = guard_bldr.new_temp(MirType.i64())
+        guard_bldr.emit_const(zero_word, MirConstValue.Zero, MirType.i64())
+        val non_null = guard_bldr.emit_binop(MirBinOp.Ne, mir_operand_copy(address_word), mir_operand_copy(zero_word), MirType.bool())
+        val non_nil = guard_bldr.emit_binop(MirBinOp.Ne, mir_operand_copy(address_word), mir_operand_copy(nil_word), MirType.bool())
+        val has_value = guard_bldr.emit_binop(MirBinOp.BitAnd, mir_operand_copy(non_null), mir_operand_copy(non_nil), MirType.bool())
+        val tag_check_block = guard_bldr.new_block(Some("cow_struct_tagcheck"))
+        val none_check_block = guard_bldr.new_block(Some("cow_struct_nonecheck"))
+        val copy_block = guard_bldr.new_block(Some("cow_struct_copy"))
+        val merge_block = guard_bldr.new_block(Some("cow_struct_merge"))
+        guard_bldr.terminate_if(mir_operand_copy(has_value), tag_check_block, merge_block)
+        guard_bldr.switch_to_block(tag_check_block)
+        val tag_mask = guard_bldr.emit_const_int(7)
+        val heap_tag = guard_bldr.emit_const_int(1)
+        val addr_tag = guard_bldr.emit_binop(MirBinOp.BitAnd, mir_operand_copy(address_word), mir_operand_copy(tag_mask), MirType.i64())
+        val is_heap_tagged = guard_bldr.emit_binop(MirBinOp.Eq, mir_operand_copy(addr_tag), mir_operand_copy(heap_tag), MirType.bool())
+        guard_bldr.terminate_if(mir_operand_copy(is_heap_tagged), none_check_block, copy_block)
+        guard_bldr.switch_to_block(none_check_block)
+        val is_none_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_is_none"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val is_boxed_none = guard_bldr.emit_call(is_none_fn, [mir_operand_copy(address_word)], MirType.bool()) ?? LocalId(id: 0)
+        val enum_id_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_enum_id"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val boxed_enum_id = guard_bldr.emit_call(enum_id_fn, [mir_operand_copy(address_word)], MirType.i64()) ?? LocalId(id: 0)
+        val option_enum_id = guard_bldr.emit_const_int(1)
+        val is_boxed_option = guard_bldr.emit_binop(MirBinOp.Eq, mir_operand_copy(boxed_enum_id), mir_operand_copy(option_enum_id), MirType.bool())
+        val skip_struct_copy = guard_bldr.emit_binop(MirBinOp.BitOr, mir_operand_copy(is_boxed_none), mir_operand_copy(is_boxed_option), MirType.bool())
+        guard_bldr.terminate_if(mir_operand_copy(skip_struct_copy), merge_block, copy_block)
+        guard_bldr.switch_to_block(copy_block)
+        self.builder = guard_bldr
+        val field_names = self.struct_field_order[effective_struct_name]
+        val declared_field_types = self.struct_field_hir_type.get(effective_struct_name) ?? []
+        var copy_ops: [MirOperand] = []
+        var cfi = 0
+        while cfi < field_names.len():
+            val field_type = if cfi < declared_field_types.len() and self.native_trait_value_type(declared_field_types[cfi]):
+                self.lower_type(declared_field_types[cfi])
+            else:
+                MirType.i64()
+            var fb = self.builder
+            val field_val = fb.emit_get_field(mir_operand_copy(copy_source), cfi, field_type)
+            self.builder = fb
+            copy_ops.push(mir_operand_copy(field_val))
+            cfi = cfi + 1
+        var agg_bldr = self.builder
+        var agg_mod = agg_bldr.module
+        var agg_types = agg_mod.types
+        if not agg_types.has(canonical_type_symbol):
+            agg_types[canonical_type_symbol] = MirTypeDef(
+                symbol: canonical_type_symbol,
+                name: effective_struct_name,
+                kind: MirTypeDefKind.Struct([]),
+                is_export_c: false,
+                export_name: "",
+                alignment: 8,
+                scalar_word_mask: 0,
+                is_value_struct: true
+            )
+            agg_mod.types = agg_types
+            agg_bldr.module = agg_mod
+        val copy_local = agg_bldr.emit_aggregate(
+            AggregateKind.Struct(canonical_type_symbol),
+            copy_ops,
+            record_type
+        )
+        agg_bldr.emit_store(mir_operand_copy(result_slot), mir_operand_copy(copy_local))
+        agg_bldr.terminate_goto(merge_block)
+        agg_bldr.switch_to_block(merge_block)
+        val result = agg_bldr.emit_load(mir_operand_copy(result_slot), record_type)
+        self.builder = agg_bldr
+        self.struct_value_syms[result.id] = effective_struct_name
+        self.copy_local_hir_type_metadata(init_local.id, result.id)
+        if self.generic_instance_field_types.has(init_local.id):
+            self.generic_instance_field_types[result.id] = self.generic_instance_field_types[init_local.id]
+        if self.generic_instance_field_struct_names.has(init_local.id):
+            self.generic_instance_field_struct_names[result.id] = self.generic_instance_field_struct_names[init_local.id]
+        result
+
+    me shallow_copy_runtime_array_v1(src_local: LocalId, arr_mir: MirType) -> LocalId:
+        """Shallow-clone a runtime array handle along a written path without
+        deep-cloning its sibling elements. Uses `rt_array_copy` on hosted targets."""
+        if not self.packed_f64_lane_target_v1():
+            return src_local
+        var b = self.builder
+        val slot = b.emit_entry_alloc(arr_mir)
+        b.emit_store(mir_operand_copy(slot), mir_operand_copy(src_local))
+        val raw_word = match arr_mir.kind:
+            case MirTypeKind.I64: src_local
+            case _: b.emit_bitcast(mir_operand_copy(src_local), MirType.i64())
+        val zero = b.emit_const_int(0)
+        val mask_ptr = b.emit_const_int(-8)
+        val mask_spec = b.emit_const_int(6)
+        val ptr_bits = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(raw_word), mir_operand_copy(mask_ptr), MirType.i64())
+        val non_null = b.emit_binop(MirBinOp.Ne, mir_operand_copy(ptr_bits), mir_operand_copy(zero), MirType.bool())
+        val spec_bits = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(raw_word), mir_operand_copy(mask_spec), MirType.i64())
+        val tag_ok = b.emit_binop(MirBinOp.Eq, mir_operand_copy(spec_bits), mir_operand_copy(zero), MirType.bool())
+        val present = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(non_null), mir_operand_copy(tag_ok), MirType.bool())
+        val clone_blk = b.new_block(Some("cow_arr_clone"))
+        val done_blk = b.new_block(Some("cow_arr_done"))
+        b.terminate_if(mir_operand_copy(present), clone_blk, done_blk)
+        b.switch_to_block(clone_blk)
+        val copy_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_array_copy"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [arr_mir], return_type: arr_mir, is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val cloned = b.emit_call(copy_fn, [mir_operand_copy(src_local)], arr_mir) ?? src_local
+        b.emit_store(mir_operand_copy(slot), mir_operand_copy(cloned))
+        b.terminate_goto(done_blk)
+        b.switch_to_block(done_blk)
+        val out = b.emit_load(mir_operand_copy(slot), arr_mir)
+        self.builder = b
+        self.runtime_array_locals[out.id] = true
+        self.mark_runtime_value_local(out.id)
+        self.copy_local_hir_type_metadata(src_local.id, out.id)
+        val ael_name = self.array_element_struct_syms.get(src_local.id) ?? ""
+        if ael_name != "":
+            self.array_element_struct_syms[out.id] = ael_name
+        if self.runtime_elem_value_type.contains(src_local.id):
+            self.runtime_elem_value_type[out.id] = self.runtime_elem_value_type[src_local.id]
+        if self.inferred_array_elem_state.contains(src_local.id):
+            self.inferred_array_elem_state[out.id] = self.inferred_array_elem_state[src_local.id]
+        out
+
+    me shallow_copy_runtime_dict_v1(src_local: LocalId, dict_mir: MirType) -> LocalId:
+        """Shallow-clone a runtime Dict handle along a written path without
+        deep-cloning unrelated sibling entries."""
+        var b = self.builder
+        val slot = b.emit_entry_alloc(dict_mir)
+        b.emit_store(mir_operand_copy(slot), mir_operand_copy(src_local))
+        val raw_word = match dict_mir.kind:
+            case MirTypeKind.I64: src_local
+            case _: b.emit_bitcast(mir_operand_copy(src_local), MirType.i64())
+        val zero = b.emit_const_int(0)
+        val mask_ptr = b.emit_const_int(-8)
+        val mask_spec = b.emit_const_int(6)
+        val ptr_bits = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(raw_word), mir_operand_copy(mask_ptr), MirType.i64())
+        val non_null = b.emit_binop(MirBinOp.Ne, mir_operand_copy(ptr_bits), mir_operand_copy(zero), MirType.bool())
+        val spec_bits = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(raw_word), mir_operand_copy(mask_spec), MirType.i64())
+        val tag_ok = b.emit_binop(MirBinOp.Eq, mir_operand_copy(spec_bits), mir_operand_copy(zero), MirType.bool())
+        val present = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(non_null), mir_operand_copy(tag_ok), MirType.bool())
+        val clone_blk = b.new_block(Some("cow_dict_clone"))
+        val done_blk = b.new_block(Some("cow_dict_done"))
+        b.terminate_if(mir_operand_copy(present), clone_blk, done_blk)
+        b.switch_to_block(clone_blk)
+        val (b_dc, cloned) = mir_copy_dict_value_v1(b, src_local, dict_mir)
+        b = b_dc
+        b.emit_store(mir_operand_copy(slot), mir_operand_copy(cloned))
+        b.terminate_goto(done_blk)
+        b.switch_to_block(done_blk)
+        val out = b.emit_load(mir_operand_copy(slot), dict_mir)
+        self.builder = b
+        self.runtime_dict_locals[out.id] = true
+        self.mark_runtime_value_local(out.id)
+        if self.runtime_elem_value_type.contains(src_local.id):
+            self.runtime_elem_value_type[out.id] = self.runtime_elem_value_type[src_local.id]
+        self.copy_local_hir_type_metadata(src_local.id, out.id)
+        out
+
+    me shallow_copy_optional_struct_handle_v1(opt_local: LocalId, option_type: HirType, inner_layout: text) -> LocalId:
+        """Path-COW shallow clone of an `Option<ValueStruct>` handle: if `Some`,
+        unwrap via `rt_unwrap_or_self`, shallow-clone the inner value struct in O(fields),
+        and re-wrap in a fresh `Some` handle; leaves `None`/nil untouched."""
+        if not self.is_copyable_value_struct_layout_v1(inner_layout):
+            return opt_local
+        val is_some_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_is_some"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val unwrap_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_unwrap_or_self"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        val slot = b.emit_entry_alloc(MirType.i64())
+        val opt_word = match (self.local_mir_type_of(opt_local) ?? MirType.i64()).kind:
+            case MirTypeKind.I64: opt_local
+            case _: b.emit_bitcast(mir_operand_copy(opt_local), MirType.i64())
+        b.emit_store(mir_operand_copy(slot), mir_operand_copy(opt_word))
+        val is_some = b.emit_call(is_some_op, [mir_operand_copy(opt_word)], MirType.bool())
+        if is_some.is_none():
+            self.builder = b
+            return opt_local
+        val some_blk = b.new_block(Some("cow_opt_struct_some"))
+        val done_blk = b.new_block(Some("cow_opt_struct_done"))
+        b.terminate_if(mir_operand_copy(is_some.unwrap()), some_blk, done_blk)
+        b.switch_to_block(some_blk)
+        val raw_payload = b.emit_call(unwrap_op, [mir_operand_copy(opt_word)], MirType.i64()) ?? opt_word
+        self.builder = b
+        self.struct_value_syms[raw_payload.id] = inner_layout
+        val copied_struct = self.shallow_copy_struct_value_v1(raw_payload, inner_layout)
+        val wrapped = self.emit_option_handle_with_disc(copied_struct, option_type, 0)
+        var b_end = self.builder
+        val wrapped_word = match (self.local_mir_type_of(wrapped) ?? MirType.i64()).kind:
+            case MirTypeKind.I64: wrapped
+            case _: b_end.emit_bitcast(mir_operand_copy(wrapped), MirType.i64())
+        b_end.emit_store(mir_operand_copy(slot), mir_operand_copy(wrapped_word))
+        b_end.terminate_goto(done_blk)
+        b_end.switch_to_block(done_blk)
+        val result = b_end.emit_load(mir_operand_copy(slot), MirType.i64())
+        self.builder = b_end
+        self.option_value_locals[result.id] = true
+        self.mark_runtime_value_local(result.id)
+        self.remember_local_hir_type(result.id, option_type, 2, 0)
+        result
+
+    me shallow_copy_tuple_value_v1(src_local: LocalId, tup_mir: MirType, tup_hir: HirType?) -> LocalId:
+        """Path-COW shallow clone of a tuple heap block (copies only its top-level
+        slot words via `emit_get_field` + `AggregateKind.Tuple`)."""
+        var elem_mirs: [MirType] = []
+        match tup_mir.kind:
+            case MirTypeKind.Tuple(ets):
+                elem_mirs = ets
+            case _: ()
+        if elem_mirs.len() == 0:
+            if val th = tup_hir:
+                match th.kind:
+                    case HirTypeKind.Tuple(hts):
+                        for h in hts:
+                            elem_mirs.push(self.lower_type(h))
+                    case _: ()
+        if elem_mirs.len() == 0:
+            return src_local
+        val eff_tup_mir = MirType(kind: MirTypeKind.Tuple(elem_mirs))
+        var b = self.builder
+        val src_cast = match (self.local_mir_type_of(src_local) ?? MirType.i64()).kind:
+            case MirTypeKind.Tuple(_): src_local
+            case _: b.emit_cast(mir_operand_copy(src_local), eff_tup_mir)
+        val slot = b.emit_entry_alloc(eff_tup_mir)
+        b.emit_store(mir_operand_copy(slot), mir_operand_copy(src_cast))
+        val raw_word = b.emit_bitcast(mir_operand_copy(src_cast), MirType.i64())
+        val zero = b.emit_const_int(0)
+        val mask_ptr = b.emit_const_int(-8)
+        val ptr_bits = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(raw_word), mir_operand_copy(mask_ptr), MirType.i64())
+        val non_null = b.emit_binop(MirBinOp.Ne, mir_operand_copy(ptr_bits), mir_operand_copy(zero), MirType.bool())
+        val nil_three = b.emit_const_int(3)
+        val non_nil = b.emit_binop(MirBinOp.Ne, mir_operand_copy(raw_word), mir_operand_copy(nil_three), MirType.bool())
+        val present = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(non_null), mir_operand_copy(non_nil), MirType.bool())
+        val clone_blk = b.new_block(Some("cow_tup_clone"))
+        val done_blk = b.new_block(Some("cow_tup_done"))
+        b.terminate_if(mir_operand_copy(present), clone_blk, done_blk)
+        b.switch_to_block(clone_blk)
+        var elem_ops: [MirOperand] = []
+        var ti = 0
+        while ti < elem_mirs.len():
+            val te_val = b.emit_get_field(mir_operand_copy(src_cast), ti, elem_mirs[ti])
+            elem_ops.push(mir_operand_copy(te_val))
+            ti = ti + 1
+        val new_tup = b.emit_aggregate(AggregateKind.Tuple, elem_ops, eff_tup_mir)
+        b.emit_store(mir_operand_copy(slot), mir_operand_copy(new_tup))
+        b.terminate_goto(done_blk)
+        b.switch_to_block(done_blk)
+        val out = b.emit_load(mir_operand_copy(slot), eff_tup_mir)
+        self.builder = b
+        self.copy_local_hir_type_metadata(src_local.id, out.id)
+        if self.erased_flat_opt_tuple_slots.contains(src_local.id):
+            self.erased_flat_opt_tuple_slots[out.id] = self.erased_flat_opt_tuple_slots[src_local.id]
+        out
 
     me maybe_copy_struct_value(init_local: LocalId, struct_sym: text?, init_is_place: bool, allow_container_record_copy: bool = false, copy_chain: [text] = []) -> LocalId?:
         """Bug #177 (native struct local-alias copy missing): `var b = a` /

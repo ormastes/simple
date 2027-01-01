@@ -84,7 +84,7 @@ A passing host check requires exit 0 and the selected final PASS line.
 
 The dispatcher check uses the same Linux BuildRunner inputs and Node executable
 as the ledger check. Its source matches the release gitlink at `.spipe/spipe`,
-the upstream SPipe PR #38 merge commit `e3f82e2c748fd87f07c7acdee194d5e66d500697`.
+the upstream SPipe PR #44 merge commit `c9c0b1438fdfe99aa65f9edc3107bb3960a772eb`.
 Keep the superproject sources and their Git provenance as above. Use a separate
 SPipe checkout containing that commit and stage these four files from it under
 `src/spipe-module/`, preserving their paths:

@@ -1,0 +1,300 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_enum_match_flat_v1.spl
+# @cover src/compiler/70.backend/backend/interpreter_optional.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+"""
+Prevention spec for `match_on_undeclared_optional_result_reads_box_2026-12-31`:
+1. Leading/middle `None` and `nil` arms, qualified `Option.None`, guarded `None`/`nil`,
+   and Or-patterns (`Err(_) | None`, `Err(_) | nil`) keep native and interpreter parity.
+2. User enums declaring `Some`, `None`, `Ok`, `Err` (`Own`) inside an untyped optional
+   distinguish present `Some(Own.None)` from absent `None`/`nil`, and `Some(3)` never
+   aliases `None`/`nil`.
+3. Statically non-optional `Result` subjects still fail closed at compile time when
+   matched against `case None:` or `case nil:`.
+4. Repeated untyped optional `Result<text, text>?` matches with `None`/`nil` arms
+   under `SIMPLE_MEM_HARDEN=1` run without corruption and keep flat bounded RSS.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{cwd_process, env_set, host_os, process_run_timeout}
+use test.helpers.native_program_run.{native_program_build, native_program_output}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+val PREVENTION_BODY = r"""
+fn mk(n: i64) -> Result<i64, text>?:
+    if n == 1: return Some(Ok(11))
+    if n == 2: return Some(Err("bad"))
+    None
+
+fn oi(n: i64) -> i64?:
+    if n == 1: return Some(3)
+    if n == 2: return Some(0)
+    None
+
+fn none_first(n: i64) -> text:
+    val t = (mk(n), 1)
+    match t.0:
+        case None: "none"
+        case Ok(v): "ok {v}"
+        case Err(e): "err {e}"
+
+fn nil_first(n: i64) -> text:
+    val t = (mk(n), 1)
+    match t.0:
+        case nil: "none"
+        case Ok(v): "ok {v}"
+        case Err(e): "err {e}"
+
+fn none_middle(n: i64) -> text:
+    val t = (mk(n), 1)
+    match t.0:
+        case Ok(v): "ok {v}"
+        case None: "none"
+        case Err(e): "err {e}"
+
+fn opt_qual_none(n: i64) -> text:
+    val t = (mk(n), 1)
+    match t.0:
+        case Ok(v): "ok {v}"
+        case Err(e): "err {e}"
+        case Option.None: "none"
+
+fn guarded_none(n: i64, allow: bool) -> text:
+    val t = (mk(n), 1)
+    match t.0:
+        case Ok(v): "ok {v}"
+        case Err(e): "err {e}"
+        case None if allow: "allowed"
+        case _: "blocked"
+
+fn guarded_nil(n: i64, allow: bool) -> text:
+    val t = (mk(n), 1)
+    match t.0:
+        case Ok(v): "ok {v}"
+        case Err(e): "err {e}"
+        case nil if allow: "allowed"
+        case _: "blocked"
+
+fn or_err_none(n: i64) -> text:
+    val t = (mk(n), 1)
+    match t.0:
+        case Ok(v): "ok {v}"
+        case Err(_) | None: "bad_or_none"
+
+fn or_err_nil(n: i64) -> text:
+    val t = (mk(n), 1)
+    match t.0:
+        case Ok(v): "ok {v}"
+        case Err(_) | nil: "bad_or_nil"
+
+fn some_three_none(n: i64) -> text:
+    val t = (oi(n), 1)
+    match t.0:
+        case Ok(_): "ok"
+        case None: "none"
+        case _: "other"
+
+fn some_three_nil(n: i64) -> text:
+    val t = (oi(n), 1)
+    match t.0:
+        case Ok(_): "ok"
+        case nil: "nil"
+        case _: "other"
+
+fn proj_lit_none(n: i64) -> text:
+    val t = (mk(n), 1)
+    match t.0:
+        case Ok(v): "ok {v}"
+        case 3: "three"
+        case None: "none"
+        case _: "other"
+
+fn run_all() -> text:
+    var s = ""
+    s = s + "none_first: {none_first(1)} | {none_first(2)} | {none_first(3)}\n"
+    s = s + "nil_first: {nil_first(1)} | {nil_first(2)} | {nil_first(3)}\n"
+    s = s + "none_mid: {none_middle(1)} | {none_middle(2)} | {none_middle(3)}\n"
+    s = s + "opt_qual: {opt_qual_none(1)} | {opt_qual_none(2)} | {opt_qual_none(3)}\n"
+    s = s + "g_none: {guarded_none(1, true)} | {guarded_none(3, true)} | {guarded_none(3, false)}\n"
+    s = s + "g_nil: {guarded_nil(2, false)} | {guarded_nil(3, true)} | {guarded_nil(3, false)}\n"
+    s = s + "or_none: {or_err_none(1)} | {or_err_none(2)} | {or_err_none(3)}\n"
+    s = s + "or_nil: {or_err_nil(1)} | {or_err_nil(2)} | {or_err_nil(3)}\n"
+    s = s + "some3: {some_three_none(1)} | {some_three_none(3)} | {some_three_nil(1)} | {some_three_nil(3)}\n"
+    s = s + "proj_lit: {proj_lit_none(1)} | {proj_lit_none(2)} | {proj_lit_none(3)}\n"
+    s
+"""
+
+val EXPECTED =
+    "none_first: ok 11 | err bad | none\n" +
+    "nil_first: ok 11 | err bad | none\n" +
+    "none_mid: ok 11 | err bad | none\n" +
+    "opt_qual: ok 11 | err bad | none\n" +
+    "g_none: ok 11 | allowed | blocked\n" +
+    "g_nil: err bad | allowed | blocked\n" +
+    "or_none: ok 11 | bad_or_none | bad_or_none\n" +
+    "or_nil: ok 11 | bad_or_nil | bad_or_nil\n" +
+    "some3: other | none | other | nil\n" +
+    "proj_lit: ok 11 | other | none\n"
+
+val OWN_PREVENTION_BODY = r"""
+enum Own:
+    Some(i64)
+    None
+    Ok(i64)
+    Err(text)
+
+fn own(n: i64) -> Own:
+    if n == 1: return Own.Some(5)
+    if n == 2: return Own.None
+    if n == 3: return Own.Ok(6)
+    Own.Err("bad")
+
+fn own_boxed_none(n: i64) -> text:
+    val r = if n < 5: Some(own(n)) else: None
+    match r:
+        case Own.Some(v): "some {v}"
+        case Own.None: "own_none"
+        case Own.Ok(v): "ok {v}"
+        case Own.Err(e): "err {e}"
+        case None: "absent"
+
+fn own_boxed_nil(n: i64) -> text:
+    val r = if n < 5: Some(own(n)) else: None
+    match r:
+        case Own.Some(v): "some {v}"
+        case Own.None: "own_none"
+        case Own.Ok(v): "ok {v}"
+        case Own.Err(e): "err {e}"
+        case nil: "absent"
+
+fn run_all() -> text:
+    var s = ""
+    s = s + "own_none: {own_boxed_none(1)} | {own_boxed_none(2)} | {own_boxed_none(3)} | {own_boxed_none(4)} | {own_boxed_none(5)}\n"
+    s = s + "own_nil: {own_boxed_nil(1)} | {own_boxed_nil(2)} | {own_boxed_nil(3)} | {own_boxed_nil(4)} | {own_boxed_nil(5)}\n"
+    s
+"""
+
+val OWN_EXPECTED =
+    "own_none: some 5 | own_none | ok 6 | err bad | absent\n" +
+    "own_nil: some 5 | own_none | ok 6 | err bad | absent\n"
+
+val NON_OPTIONAL_RESULT_NONE_SRC = r"""
+fn rs(n: i64) -> Result<i64, text>:
+    if n == 1: Ok(11) else: Err("bad")
+
+fn main():
+    val r: Result<i64, text> = rs(1)
+    val s = match r:
+        case Ok(v): "{v}"
+        case Err(e): e
+        case None: "none"
+    print s
+"""
+
+val NON_OPTIONAL_RESULT_NIL_SRC = r"""
+fn rs(n: i64) -> Result<i64, text>:
+    if n == 1: Ok(11) else: Err("bad")
+
+fn main():
+    val r: Result<i64, text> = rs(1)
+    val s = match r:
+        case Ok(v): "{v}"
+        case Err(e): e
+        case nil: "none"
+    print s
+"""
+
+val MEM_LOOP_SRC = r"""
+extern fn native_program_case() -> i64
+
+fn mkt(n: i64) -> Result<text, text>?:
+    val m = n % 3
+    if m == 1: return Some(Ok("ok_payload"))
+    if m == 2: return Some(Err("err_payload"))
+    None
+
+fn step_none(n: i64) -> i64:
+    val t = (mkt(n), 1)
+    match t.0:
+        case Ok(s): s.len()
+        case Err(e): e.len()
+        case None: 1
+
+fn step_nil(n: i64) -> i64:
+    val t = (mkt(n), 1)
+    match t.0:
+        case Ok(s): s.len()
+        case Err(e): e.len()
+        case nil: 2
+
+fn main():
+    val rounds = if native_program_case() == 2: 240000 else: 120000
+    var total = 0
+    var i = 0
+    while i < rounds:
+        total = total + step_none(i) + step_nil(i)
+        i = i + 1
+    print "{rounds}:{total}"
+"""
+
+fn interpreted(source: text) -> text:
+    val module = parse_full_frontend(source + "fn main() -> text: run_all()\n", "untyped_none_prev.spl", "untyped_none_prev", Logger(level: 0))
+    var lowering = HirLowering.with_filename("untyped_none_prev.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "no text"
+        case Err(e): "error: " + e.message
+
+fn compiled(source: text, tag: text) -> text:
+    val _ = env_set("SIMPLE_MEM_HARDEN", "1")
+    native_program_output(source + "fn main():\n    print run_all()\n", tag)
+
+fn peak_rss_kb(stderr_text: text) -> i64:
+    val linux_marker = "Maximum resident set size (kbytes):"
+    if stderr_text.contains(linux_marker):
+        return stderr_text.split(linux_marker)[1].split("\n")[0].trim().to_int() ?? -1
+    -1
+
+describe "untyped optional Result/enum match with None and nil arms (prevention)":
+    it "preserves native and interpreter parity across arm orders, guards, Or-patterns, Own.None, and Some(3)":
+        expect(compiled(PREVENTION_BODY, "opt_enum_untyped_none_prev")).to_equal(EXPECTED + "\n")
+        expect(interpreted(PREVENTION_BODY)).to_equal(EXPECTED)
+        expect(compiled(OWN_PREVENTION_BODY, "opt_enum_untyped_own_prev")).to_equal(OWN_EXPECTED + "\n")
+        expect(interpreted(OWN_PREVENTION_BODY)).to_equal(OWN_EXPECTED)
+
+    it "still rejects case None and case nil on a statically non-optional Result subject":
+        val err_none = native_program_build(NON_OPTIONAL_RESULT_NONE_SRC, "opt_enum_non_opt_none_neg")
+        val err_nil = native_program_build(NON_OPTIONAL_RESULT_NIL_SRC, "opt_enum_non_opt_nil_neg")
+        expect(err_none).to_contain("has no variant 'None'")
+        expect(err_nil).to_contain("has no None variant")
+
+    it "maintains flat bounded RSS and exact totals across 120k and 240k rounds":
+        val _ = env_set("SIMPLE_MEM_HARDEN", "1")
+        val built = native_program_build(MEM_LOOP_SRC, "opt_enum_untyped_none_mem")
+        expect(built).to_equal("")
+        val exe = cwd_process() + "/build/test/native_program_run/opt_enum_untyped_none_mem/main.exe"
+        if host_os() == "linux":
+            val (out1, err1, rc1) = process_run_timeout("/usr/bin/time", ["-v", exe, "1"], 60000)
+            val (out2, err2, rc2) = process_run_timeout("/usr/bin/time", ["-v", exe, "2"], 60000)
+            expect(rc1).to_equal(0)
+            expect(rc2).to_equal(0)
+            # Per 3-step cycle (0 -> None, 1 -> Ok(10), 2 -> Err(11)):
+            # step_none = 1 + 10 + 11 = 22, step_nil = 2 + 10 + 11 = 23 -> 45 per 3 rounds = 15 per round.
+            expect(out1).to_equal("120000:1800000\n")
+            expect(out2).to_equal("240000:3600000\n")
+            val rss1 = peak_rss_kb(err1)
+            val rss2 = peak_rss_kb(err2)
+            expect(rss1).to_be_greater_than(0)
+            expect(rss2).to_be_greater_than(0)
+            # Doubling rounds from 120k to 240k must stay flat within 4 MB.
+            expect(rss2 - rss1).to_be_less_than(4096)
+        else:
+            val (out1, _, rc1) = process_run_timeout(exe, ["1"], 60000)
+            expect(rc1).to_equal(0)
+            expect(out1).to_equal("120000:1800000\n")
