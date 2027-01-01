@@ -9,7 +9,7 @@ The number of scans does not grow with the number of parts. Pure: no host I/O.
 
 use std.common.redaction.secret_mask_v1.{
     RedactMaskCount, RedactRawText, secret_mask_key_blocks_v1, secret_mask_v1, secret_over_joins_v1,
-    secret_over_members_v1
+    secret_over_members_cuts_v1
 }
 
 pub val VISIBLE_TEXT_WITHHELD_V1: text = "[REDACTED LINE]"
@@ -56,17 +56,48 @@ fn _visible_pieces(value: text, keep_newlines: bool) -> [text]:
             pieces.push(piece)
     pieces
 
+fn _surviving_cuts(orig: text, shown: text, orig_cuts: [i64]) -> [i64]:
+    if orig_cuts.len() == 0:
+        return []
+    if orig == shown:
+        return orig_cuts
+    val olen = orig.byte_len()
+    val slen = shown.byte_len()
+    val min_len = if olen < slen: olen else: slen
+    var pref = 0
+    while pref < min_len and orig.substring(pref, pref + 1) == shown.substring(pref, pref + 1):
+        pref = pref + 1
+    var suff = 0
+    while suff < min_len - pref and orig.substring(olen - 1 - suff, olen - suff) == shown.substring(slen - 1 - suff, slen - suff):
+        suff = suff + 1
+    var kept: [i64] = []
+    for c in orig_cuts:
+        if c < pref:
+            kept.push(c)
+        elif c > olen - suff:
+            kept.push(slen - (olen - c))
+    kept
+
 fn _mask_pieces(members: [[text]]) -> VisibleBlockV1:
     var scans = 3
     var bodies: [text] = []
+    var body_cuts: [[i64]] = []
     var line_count = 0
     for pieces in members:
         var body = pieces.join("")
+        var cuts: [i64] = []
         if pieces.len() > 1:
             scans = scans + 1
             if secret_over_joins_v1(pieces).count > 0:
                 body = VISIBLE_TEXT_WITHHELD_V1
+            else:
+                var off = 0
+                for piece in pieces:
+                    if off > 0:
+                        cuts.push(off)
+                    off = off + piece.byte_len()
         bodies.push(body)
+        body_cuts.push(cuts)
     bodies = secret_mask_key_blocks_v1(bodies)
     for body in bodies:
         line_count = line_count + body.split("\n").len()
@@ -85,7 +116,12 @@ fn _mask_pieces(members: [[text]]) -> VisibleBlockV1:
                 # A private key block shortens the text, so each member is masked alone.
                 scans = scans + 1
                 masked.push(secret_mask_v1(RedactRawText(body: body)).body)
-    val spread = secret_over_members_v1(masked)
+    var masked_cuts: [[i64]] = []
+    var m_idx = 0
+    while m_idx < masked.len():
+        masked_cuts.push(_surviving_cuts(bodies[m_idx], masked[m_idx], body_cuts[m_idx]))
+        m_idx = m_idx + 1
+    val spread = secret_over_members_cuts_v1(masked, masked_cuts)
     var shown: [text] = []
     for member in masked:
         shown.push(if spread[shown.len()]: VISIBLE_TEXT_WITHHELD_V1 else: member)
