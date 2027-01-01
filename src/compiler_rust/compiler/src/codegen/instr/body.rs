@@ -692,6 +692,8 @@ fn sync_vars_to_vregs(
     vreg_vars: &HashMap<VReg, Variable>,
     vreg_types: &HashMap<VReg, TypeId>,
     live_in: &HashSet<VReg>,
+    block_visit_order: &mut super::BlockVisitOrder,
+    entry_block: cranelift_codegen::ir::Block,
 ) {
     for vreg in vreg_vars.keys() {
         if !live_in.contains(vreg) {
@@ -702,6 +704,7 @@ fn sync_vars_to_vregs(
     sorted.sort_by_key(|(v, _)| v.0);
     for (&vreg, &var) in sorted {
         let val = builder.use_var(var);
+        let val = block_visit_order.maybe_anchor_var(builder, var, val, entry_block);
         // A float vreg crosses blocks as the i64 bit pattern of its promoted
         // f64 (`coerce_to_i64_typed`). Hand consumers the native float, exactly
         // as they see it inside its defining block: a float->int `Cast`
@@ -1449,6 +1452,10 @@ pub fn compile_function_body<M: Module>(
         }
     }
     let mut sealed_early: HashSet<BlockId> = HashSet::new();
+    let mut block_visit_order = super::BlockVisitOrder::default();
+    if func.blocks.len() > super::BlockVisitOrder::MAX_DOM_DISTANCE as usize {
+        block_visit_order.record(entry_block);
+    }
 
     for &block_index in &translation_order {
         let mir_block = &func.blocks[block_index];
@@ -1459,11 +1466,24 @@ pub fn compile_function_body<M: Module>(
             continue;
         }
         let cl_block = *blocks.get(&mir_block.id).unwrap();
+        if func.blocks.len() > super::BlockVisitOrder::MAX_DOM_DISTANCE as usize
+            || builder.func.dfg.num_blocks() > super::BlockVisitOrder::MAX_DOM_DISTANCE as usize
+        {
+            block_visit_order.record(cl_block);
+        }
 
         if mir_block.id != func.entry_block {
             builder.switch_to_block(cl_block);
             // At block entry, populate vreg_values from Variables (SSA phi resolution)
-            sync_vars_to_vregs(&mut builder, &mut vreg_values, &vreg_vars, &vreg_types, &live_ins[&mir_block.id]);
+            sync_vars_to_vregs(
+                &mut builder,
+                &mut vreg_values,
+                &vreg_vars,
+                &vreg_types,
+                &live_ins[&mir_block.id],
+                &mut block_visit_order,
+                entry_block,
+            );
         }
 
         if let Some(resume_map) = generator_resume_map.as_ref() {
@@ -1564,6 +1584,7 @@ pub fn compile_function_body<M: Module>(
                     baremetal,
                     fam_arrays,
                     jit_runtime_errors,
+                    block_visit_order: &mut block_visit_order,
                 };
                 compile_yield(&mut instr_ctx, &mut builder, *value)?;
                 // Sync vreg_values → Variables after yield
@@ -1626,6 +1647,7 @@ pub fn compile_function_body<M: Module>(
                     baremetal,
                     fam_arrays,
                     jit_runtime_errors,
+                    block_visit_order: &mut block_visit_order,
                 };
                 compile_instruction(&mut instr_ctx, &mut builder, inst)?;
                 decode_float_call_result(&mut builder, inst, &mut vreg_values, &vreg_types);

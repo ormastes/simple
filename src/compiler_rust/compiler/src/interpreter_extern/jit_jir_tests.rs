@@ -1897,17 +1897,16 @@ fn malformed_containers_are_refused_by_validation_never_by_a_codegen_panic() {
 }
 
 /// Past the caps, 16,000 `div_s` lower to 48,004 MIR blocks. The shared
-/// cold-outline pass walked the rest of the chain from every
-/// single-predecessor block before checking its cheap filters: 54 s here
-/// (aarch64, release). Without that walk it is about 8 s. The rest is still
-/// superlinear (about 14x per 4x input): Cranelift's verifier answers each
-/// cross-block use with an idom-chain walk (`block_dominates`), and the
-/// never-reassigned parameter is used in every block of the chain. The lowered
-/// block cap keeps every admitted module far below that (about 0.4 s at the
-/// cap); see doc/08_tracking/bug/jit_verifier_dominance_walk_quadratic_long_chain_2026-12-02.md.
+/// Past the caps, 16,000 `div_s` lower to 48,004 MIR blocks (and 80,004
+/// Cranelift blocks once hosted zero-divisor checks are emitted). The shared
+/// cold-outline pass skips its DFS before O(1) filters, and
+/// `BlockVisitOrder::maybe_anchor_var` bounds the RPO distance of never-reassigned
+/// parameter/local SSA definitions to `<= 128` blocks so Cranelift's verifier
+/// (`DominatorTree::block_dominates`) runs in linear time instead of O(B^2).
 #[test]
 #[cfg_attr(debug_assertions, ignore = "wall-clock bound measured in release builds")]
 fn a_long_chain_of_checked_divisions_skips_the_quadratic_outline_walk() {
+    use crate::codegen::execution_manager::ExecutionManager;
     use crate::codegen::local_execution::{JitBackend, LocalExecutionManager};
     let unlimited = JirLimits {
         max_functions: 1,
@@ -1918,12 +1917,65 @@ fn a_long_chain_of_checked_divisions_skips_the_quadratic_outline_walk() {
     let bytes = module(&[I64_TO_I64], &[repeated(OP_DIV_S, 16_000)], None);
     let decoded = decode_and_validate(&bytes, &unlimited).expect("valid module");
     let started = std::time::Instant::now();
-    let (mir, _) = lower_module(&decoded, 0);
+    let (mir, compiled) = lower_module(&decoded, 0);
     let mut em = LocalExecutionManager::new(JitBackend::Cranelift).expect("JIT");
     em.compile_module(&mir).expect("compile");
     let elapsed = started.elapsed();
     eprintln!("jir-chain: 16000 x div_s: {elapsed:?}");
     assert!(elapsed.as_secs() < 25, "16,000 div_s took {elapsed:?}");
+    let sym = &compiled.functions[0].symbol;
+    assert_eq!(em.execute(sym, &[42]).expect("exec 42"), 1);
+    assert_eq!(em.execute(&compiled.trap_take, &[]).expect("trap_take"), 0);
+    assert_eq!(em.execute(sym, &[0]).expect("exec 0"), 0);
+    assert_eq!(
+        em.execute(&compiled.trap_take, &[]).expect("trap_take div0"),
+        i64::from(TRAP_DIV_BY_ZERO)
+    );
+}
+
+#[test]
+fn periodic_ssa_anchoring_preserves_i32_and_f64_values_past_128_blocks() {
+    use crate::codegen::execution_manager::ExecutionManager;
+    use crate::codegen::local_execution::{JitBackend, LocalExecutionManager};
+    let unlimited = JirLimits {
+        max_functions: 2,
+        max_blocks: u32::MAX,
+        max_instructions: u32::MAX,
+        max_registers: 4,
+    };
+    let i32_chain = Func {
+        signature: 0,
+        locals: vec![TYPE_I32],
+        blocks: vec![block((0..300).map(|_| op3(OP_DIV_S, 1, 0, 0)).collect(), ret(1))],
+    };
+    // f64 chain across > 200 explicit branch blocks so F64 bitcast anchoring fires too.
+    let mut f64_blocks = Vec::with_capacity(210);
+    f64_blocks.push(block(vec![copy(1, 0), const_bool(2, 1)], jump(1)));
+    for idx in 1..205u32 {
+        f64_blocks.push(block(
+            vec![op3(OP_FDIV, 1, 0, 0)],
+            branch(2, idx + 1, idx + 1),
+        ));
+    }
+    f64_blocks.push(block(vec![op3(OP_FADD, 1, 1, 0)], ret(1)));
+    let f64_chain = Func {
+        signature: 1,
+        locals: vec![TYPE_F64, TYPE_BOOL],
+        blocks: f64_blocks,
+    };
+    let bytes = module(
+        &[(&[TYPE_I32], TYPE_I32), (&[TYPE_F64], TYPE_F64)],
+        &[i32_chain, f64_chain],
+        None,
+    );
+    let decoded = decode_and_validate(&bytes, &unlimited).expect("valid module");
+    let (mir, compiled) = lower_module(&decoded, 1);
+    let mut em = LocalExecutionManager::new(JitBackend::Cranelift).expect("JIT");
+    em.compile_module(&mir).expect("compile");
+    assert_eq!(em.execute(&compiled.functions[0].symbol, &[-17]).expect("i32 exec"), 1);
+    let arg_bits = 2.5f64.to_bits() as i64;
+    let out_bits = em.execute(&compiled.functions[1].symbol, &[arg_bits]).expect("f64 exec") as u64;
+    assert_eq!(f64::from_bits(out_bits), 3.5);
 }
 
 // --- Phase A numeric/control/call + fuelled sandbox tests -------------------

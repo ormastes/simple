@@ -459,9 +459,14 @@ pub(crate) fn compile_binop<M: Module>(
         BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::Gt | BinOp::LtEq | BinOp::GtEq
     );
     let (lhs, rhs, is_float) = coerce_binop_operands(builder, lhs, rhs, lhs_signed, rhs_signed, is_comparison);
+    // JIR (`__jir_s*`) functions already guard every integer `BinOp::Div` and
+    // `BinOp::Mod` with `trap_if_equal(b, 0, TRAP_DIV_BY_ZERO)` in MIR, so a
+    // second Cranelift zero-divisor branch + `rt_trap_div_zero` call is dead.
+    let jir_prechecked_div = ctx.func.name.starts_with("__jir_s");
     // Sandboxed module: a zero integer divisor leaves the sandbox with a trap
     // code instead of raising #DE (SIGFPE/SIGILL) in the host process.
     if !is_float
+        && !jir_prechecked_div
         && matches!(op, BinOp::Div | BinOp::Mod)
         && crate::codegen::jit_sandbox::sandbox_state_addr(ctx.func).is_some()
     {
@@ -478,6 +483,7 @@ pub(crate) fn compile_binop<M: Module>(
             flush_fuel,
         );
     } else if !is_float
+        && !jir_prechecked_div
         && matches!(op, BinOp::Div | BinOp::Mod)
         && (jit_reports_runtime_errors(ctx)
             || (!ctx.baremetal && ctx.runtime_funcs.contains_key(crate::codegen::closure_abi::PINNED_GETTER)))

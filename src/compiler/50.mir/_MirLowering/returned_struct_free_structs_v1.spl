@@ -1770,6 +1770,7 @@ impl MirLowering:
         var layout = self.rsf_fresh_ctor_layout_key_v1(init_expr)
         var bind_param = -1
         var is_rc3_place_copy = false
+        var is_m6_val_index_copy = false
         val rc3_here = (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3"
         if layout == "":
             # `val x = m` of a by-value, non-`mut` parameter of the local's own value-struct type
@@ -1793,6 +1794,21 @@ impl MirLowering:
                 if rsf_ix_has_lambda_v1(ix):
                     return
                 is_rc3_place_copy = true
+            elif not self.symbol_is_reassignable(sid) and self.m6_value_ownership_enabled_v1() and not self.m6_in_pointer_identity_context_v1() and self.rsf_expr_may_produce_container_struct_v4(init_expr):
+                layout = self.rsf_expr_value_struct_layout_v3(fn_, init_expr)
+                if layout == "":
+                    layout = self.rsf_resolve_let_struct_layout_rc3_v1(fn_, stmt, sid, init_expr)
+                if layout == "":
+                    layout = self.rsf_infer_container_index_layout_v4(fn_, init_expr)
+                if layout == "" or (not self.rsf_elem_struct_only_scalar_or_text_v1(layout) and not self.rsf_struct_deep_refill_ok_v2(layout, 0, [])):
+                    return
+                var ix_ref = ix
+                ix_ref.ensure_v1(fn_.body)
+                if rsf_ix_has_lambda_v1(ix):
+                    return
+                if not self.rsf_elem_struct_only_scalar_or_text_v1(layout) and not self.rsf_deep_refill_uses_safe_v4(ix, sid, layout).0:
+                    return
+                is_m6_val_index_copy = true
             else:
                 return
         if rsf_let_type_present_v1(stmt.kind):
@@ -1837,6 +1853,10 @@ impl MirLowering:
             self.literal_bind_params[sid] = bind_param
         elif is_rc3_place_copy:
             _rsf_rc3_place_copy_lets_v1[sid] = true
+        elif is_m6_val_index_copy:
+            self.struct_refill_own["{sid}#m6_val_copy_let"] = 1
+            if not self.rsf_elem_struct_only_scalar_or_text_v1(layout):
+                self.struct_refill_own["{sid}#m6_val_copy_deep"] = 1
 
     fn rsf_bind_param_sid_v1(fn_: HirFunction, init_expr: HirExpr) -> i64:
         """Symbol of the by-value, non-`mut` parameter `init_expr` bare-names, else -1 (seed `bind_param`)."""
@@ -1887,7 +1907,7 @@ impl MirLowering:
             if _rsf_rc3_struct_overwrite_inner_v1.has(sym_id):
                 _rsf_rc3_struct_overwrite_inner_v1[sym_id] = rsf_intersect_indices_v1(
                     _rsf_rc3_struct_overwrite_inner_v1[sym_id], actual_copied_tree)
-        if _rsf_rc3_place_copy_lets_v1.has(sym_id):
+        if _rsf_rc3_place_copy_lets_v1.has(sym_id) or self.struct_refill_own.contains("{sym_id}#m6_val_copy_let"):
             return copied
         var from_param = -1
         if self.literal_bind_params.has(sym_id):
@@ -1914,7 +1934,7 @@ impl MirLowering:
         # One mechanism per slot: the todo-611 object release or returned-struct release owns a slot it already admitted.
         if self.literal_object_release_syms.has(sym_id) or self.factory_object_release_syms.has(sym_id) or self.returned_struct_release_syms.has(sym_id):
             return
-        if self.literal_bind_params.has(sym_id) or _rsf_rc3_place_copy_lets_v1.has(sym_id):
+        if self.literal_bind_params.has(sym_id) or _rsf_rc3_place_copy_lets_v1.has(sym_id) or self.struct_refill_own.contains("{sym_id}#m6_val_copy_let"):
             # `val x = m` / place copy: released only when this Let really deep-copied the source.
             if not bind_copied:
                 return
