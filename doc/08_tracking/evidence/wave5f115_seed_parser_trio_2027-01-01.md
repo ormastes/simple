@@ -3,6 +3,7 @@
 - Branch: `work/fix-seed-parser-trio-wave5f115-20261231`
 - Base (`origin/release/1.0.0`): `d61852c02f8d938e6e650e6c2b72d8beb455b6d9`
 - Code + tests commit (`source_sha`): `728740ebc4f2b9df5af4c8ed129eff20604c36f5`
+- Tightened runtime spec commit (`source_sha` for Bug 2/3 specs): `1f65fb0c7483140e6b6178347c79b58fd30ebdd7`
 - Rebuilt release seed binary (`src/compiler_rust/target/release/simple`): `sha256:4fed574a9eeef018fe98047e0043dd28bc10b104aa329fd23fd2b8c983d95327`
 - Signed Stage 2 binary (`/home/yoon/dev/bootstrap-stage2-tip-v4/stage2/x86_64-unknown-linux-gnu/simple`): `sha256:970cac46e3870774fe6b69be11c50df26cb298dad2046173b39dc462d5b06fe1`
 - Host environment: `linux-x86_64`
@@ -37,9 +38,9 @@ In the Rust seed parser, `parse_block_body_inner` (`src/compiler_rust/parser/src
 
 ### Verification
 - `src/compiler_rust/parser/src/cond_compile.rs` unit test `arch_cfg_on_export_use_variants_is_left_to_the_compiler_pass`: **PASS** across `x86_64`, `aarch64`, and `riscv64`.
-- `cargo test -p simple-compiler --lib` for `cfg_gated_export_use_follows_the_target_not_the_host` and `cfg_gated_top_level_use_and_export_use_strip_inactive_arches`: **8/8 runs PASS** across default env, `SIMPLE_TARGET_ARCH=x86_64`, `SIMPLE_TARGET_ARCH=aarch64`, and `SIMPLE_TARGET_ARCH=riscv64`.
-- Reproducer spec (`test/01_unit/compiler/seed/seed_cfg_export_use_target_repro_spec.spl`): **2/2 PASS** on rebuilt release seed across default, `x86_64`, `aarch64`, and `riscv64` env overrides.
-- Prevention spec (`test/01_unit/compiler/seed/seed_cfg_export_use_target_prevention_spec.spl`): **2/2 PASS** on rebuilt release seed across both interpreter and strict JIT (`SIMPLE_JIT_STRICT=1`, zero `[jit-fallback]`) and all cross-arch env overrides.
+- `cargo test -p simple-compiler --lib` for 2 targeted `cfg_strip` export-use tests (`cfg_gated_export_use_follows_the_target_not_the_host` and `cfg_gated_top_level_use_and_export_use_strip_inactive_arches`): **2/2 PASS** across each of 4 target-arch envs (default env, `SIMPLE_TARGET_ARCH=x86_64`, `SIMPLE_TARGET_ARCH=aarch64`, and `SIMPLE_TARGET_ARCH=riscv64`; 8 total runs).
+- Reproducer spec (`test/01_unit/compiler/seed/seed_cfg_export_use_target_repro_spec.spl`): **2/2 PASS** on rebuilt release seed (live runtime execution across default, `x86_64`, `aarch64`, and `riscv64` env overrides in default and strict JIT modes).
+- Prevention spec (`test/01_unit/compiler/seed/seed_cfg_export_use_target_prevention_spec.spl`): **2/2 PASS** on rebuilt release seed (live runtime execution of both `main.spl` and spaced/tabbed `spaced_main.spl` across interpreter and strict JIT with `SIMPLE_JIT_STRICT=1`, zero `[jit-fallback]`, and all cross-arch env overrides).
 
 ## 3. `seed_parser_integration_tests_seven_failing_2026-12-23`
 
@@ -49,6 +50,6 @@ Running `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-parse
 2. `test_decorator_helpers::test_multiple_decorators` (1 failing test): expected `slow` to be counted in `func.decorators`, whereas `KNOWN_ATTRIBUTE_NAMES` in `src/compiler_rust/parser/src/parser_impl/attributes.rs` classifies `slow` as a test-metadata attribute (`func.attributes`). Updated `test_multiple_decorators` to assert both `slow` in `func.attributes` alongside `property_test` in `func.decorators` AND two non-attribute decorators (`property_test` + `custom_tag`) landing in `func.decorators`.
 
 ### Verification
-- `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-parser --no-fail-fast`: **84 targets, 1591 passed, 0 failed, 2 ignored** (100% green across lib, all integration test targets, and doc-tests).
-- Reproducer spec (`test/01_unit/compiler/seed/seed_parser_leading_op_and_attr_repro_spec.spl`): **2/2 PASS** on rebuilt release seed.
-- Prevention spec (`test/01_unit/compiler/seed/seed_parser_integration_contract_prevention_spec.spl`): **3/3 PASS** on rebuilt release seed across interpreter and strict JIT.
+- `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-parser --no-fail-fast`: **84 targets, 1591 passed, 0 failed, 2 ignored** (100% green across lib, all integration test targets, and doc-tests; specifically `leading_operator_indent_gate.rs` **11/11 PASS**, `test_decorator_helpers.rs` **10/10 PASS**, `error_recovery_test.rs` **20/20 PASS**, `kernel_relocation_consumers_strict_parse.rs` **1/1 PASS**).
+- Reproducer spec (`test/01_unit/compiler/seed/seed_parser_leading_op_and_attr_repro_spec.spl`): **2/2 PASS** on rebuilt release seed (including `property_test` + `slow` together).
+- Prevention spec (`test/01_unit/compiler/seed/seed_parser_integration_contract_prevention_spec.spl`): **3/3 PASS** on rebuilt release seed across interpreter and strict JIT (invoking `spaced_after_blank("f")`, `deeper_sub()`, and `dedented_neg(2)` asserting `14,5,-1`).
