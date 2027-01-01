@@ -1,0 +1,41 @@
+# A struct refill slot takes the option box of its source for its own block
+
+Status: open
+
+- Severity: P2. **No accepted program is known that shows it**: the type check of `native-build` refuses each of the
+  programs below (E-OPTION-UNGUARDED-ASSIGN). The repair is a guard in the lowering, not the repair of a known failure.
+  The refusals were seen with an existing Stage 2 (source bf4a6ea820), not with one from this release.
+- Since af57e64e62 (`struct_refill_v2.spl`).
+
+## What happens
+
+```
+val mixed = [maybe_s(7), S(a: 8, b: 2, c: 2, d: 2)]    # maybe_s returns S?
+var f = S(a: 0, b: 0, c: 0, d: 0)
+f = mixed[0]
+```
+
+The copy of a boxed option (and of an absent value) is the source word itself. The store asked only at compile time
+whether a copy was made, so the slot named the box as its own block:
+
+- the next store wrote into the box: a loop over both entries and then `f.a = 1` printed `108`, right is `708`;
+- the end of the function freed the box that the list still held.
+
+The runtime interns the first 4,096 option boxes (`RT_ENUM_INTERN_MAX`) and refuses to free those, so the free shows
+only in a program that made more. AddressSanitizer, 5,000 boxes made first:
+
+```
+ERROR: AddressSanitizer: heap-use-after-free
+READ of size 8 in show
+freed by thread T0 here:      free <- store
+previously allocated here:    rt_enum_new (runtime_native.c:17498)
+```
+
+## Repair
+
+`rsf_adopt_own_copy_v2` compares the copied word with the source word at run time and names the block only when they
+differ. Used at a store (locals, holder fields, structs with a struct or list inside) and at the binding `var f = place`.
+The other adoptions name a literal or the result of a constructor call, never a copied word.
+
+Specs: `native_struct_refill_boxed_source_repro_spec`, `native_struct_refill_boxed_source_prevention_spec`; both fail
+without the change. Not checked: a compiler built from these sources.

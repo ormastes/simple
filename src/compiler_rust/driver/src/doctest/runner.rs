@@ -119,6 +119,8 @@ pub fn build_source(prelude: &str, snippet: &str, is_def: bool) -> String {
             src.push_str("main = 0\n");
         }
     }
+    // In a session a later input may declare a name again.
+    src.push_str(simple_compiler::impl_duplicate_check::SESSION_SOURCE_LINE);
     src
 }
 
@@ -196,6 +198,31 @@ mod tests {
         let src = build_source("", "let x = 5", true);
         assert!(src.contains("let x = 5"));
         assert!(src.contains("main = 0"));
+    }
+
+    #[test]
+    fn a_session_may_declare_a_name_again() {
+        let mut state = EvalState {
+            prelude: String::new(),
+            interpreter: Interpreter::new(),
+        };
+        let mut say = |command: &str| {
+            let source = build_source(&state.prelude, command, is_definition_like(command));
+            let config = RunConfig {
+                in_memory: true,
+                capture_output: true,
+                ..Default::default()
+            };
+            let result = state.interpreter.run(&source, config).unwrap_or_else(|e| panic!("{command}: {e}"));
+            append_to_prelude(&mut state.prelude, command, is_definition_like(command));
+            result.stdout.trim().to_string()
+        };
+        say("val x = 1");
+        say("val x = 2");
+        assert_eq!(say("print x"), "2");
+        say("struct P:\n    a: i64");
+        say("struct P:\n    a: i64\n    b: i64");
+        assert_eq!(say("print P(a: 1, b: 5).b"), "5");
     }
 
     #[test]

@@ -280,6 +280,163 @@ impl Lowerer {
         }
     }
 
+    /// `Bx(v: P(k: 3))` of `class Bx<T>: v: T` is a `Bx<P>`, as after `val b:
+    /// Bx<P> = ..`. Only a parameter whose field is given a struct is bound.
+    pub(super) fn instantiate_constructed(&mut self, mut built: HirExpr) -> HirExpr {
+        let init = match &built.kind {
+            HirExprKind::LetIn { body, .. } => body.as_ref(),
+            _ => &built,
+        };
+        let HirExprKind::StructInit { ty, fields: given } = &init.kind else {
+            return built;
+        };
+        let Some(template @ HirType::Struct { fields, generic_params, type_bindings, .. }) = self.module.types.get(*ty) else {
+            return built;
+        };
+        if generic_params.is_empty() || !type_bindings.is_empty() || fields.len() != given.len() {
+            return built;
+        }
+        let Some((_, declared)) = self.struct_field_declared_types.get(ty).and_then(Option::as_ref) else {
+            return built;
+        };
+        let mut bindings = std::collections::HashMap::new();
+        for ((name, _), value) in fields.iter().zip(given) {
+            let Some(Type::Simple(param)) = declared.get(name) else { continue };
+            if !generic_params.contains(param) {
+                continue;
+            }
+            let is_struct = matches!(self.module.types.get(value.ty), Some(HirType::Struct { .. }));
+            if !is_struct || bindings.insert(param.clone(), value.ty).is_some_and(|other| other != value.ty) {
+                return built;
+            }
+        }
+        if bindings.len() != generic_params.len() {
+            return built;
+        }
+        let mut instance = template.clone();
+        if let HirType::Struct { is_generic_template, type_bindings, .. } = &mut instance {
+            *is_generic_template = false;
+            *type_bindings = bindings;
+        }
+        let instance = self.module.types.register(instance);
+        if let HirExprKind::LetIn { body, .. } = &mut built.kind {
+            body.ty = instance;
+        }
+        built.ty = instance;
+        built
+    }
+
+    /// `Po<Er>` for `enum Po<T>: Ready(value: T)` and a struct `Er`: a payload
+    /// declared `T` is an `Er`, so `p.message` in the match arm has a type. The
+    /// same for an enum and for an optional struct: `Po<Result<text, Er>>`. Any
+    /// other `T` stays open: its payload is an erased value.
+    fn instantiate_user_generic_enum(&mut self, family: TypeId, args: &[Type]) -> LowerResult<Option<TypeId>> {
+        let Some(HirType::Enum { name, mut variants, generic_params, .. }) = self.module.types.get(family).cloned() else {
+            return Ok(None);
+        };
+        let Some(declaration) = self.generic_enums.get(&name).cloned() else {
+            return Ok(None);
+        };
+        if generic_params != declaration.generic_params || args.len() != generic_params.len() {
+            return Ok(None);
+        }
+        let mut type_bindings = std::collections::HashMap::new();
+        for (param, arg) in generic_params.iter().zip(args) {
+            let ty = self.resolve_type(arg)?;
+            let object = self.module.types.optional_inner(ty).unwrap_or(ty);
+            if matches!(self.module.types.get(object), Some(HirType::Struct { .. } | HirType::Enum { .. })) {
+                type_bindings.insert(param.clone(), ty);
+            }
+        }
+        if type_bindings.is_empty() {
+            return Ok(None);
+        }
+        for ((variant, payload), declared) in variants.iter_mut().zip(&declaration.variants) {
+            let (Some(slots), Some(fields)) = (payload.as_mut(), declared.fields.as_ref()) else {
+                continue;
+            };
+            if *variant != declared.name || slots.len() != fields.len() {
+                return Ok(None);
+            }
+            for (slot, field) in slots.iter_mut().zip(fields) {
+                if let Type::Simple(param) = &field.ty {
+                    if let Some(ty) = type_bindings.get(param) {
+                        *slot = *ty;
+                    }
+                }
+            }
+        }
+        Ok(Some(self.module.types.register(HirType::Enum {
+            name,
+            variants,
+            generic_params,
+            is_generic_template: false,
+            type_bindings,
+        })))
+    }
+
+    /// Does `ty` name `name`, itself or through the generic aliases it uses?
+    pub(super) fn alias_target_names(&self, ty: &Type, name: &str, depth: usize) -> bool {
+        let through = |used: &str| {
+            used == name
+                || self
+                    .generic_aliases
+                    .get(used)
+                    .is_some_and(|alias| depth > 16 || self.alias_target_names(&alias.ty, name, depth + 1))
+                || self.type_aliases.get(used).is_some_and(|target| {
+                    target != used
+                        && (depth > 16 || self.alias_target_names(&Type::Simple(target.clone()), name, depth + 1))
+                })
+        };
+        let within = |inner: &Type| self.alias_target_names(inner, name, depth);
+        match ty {
+            Type::Simple(used) => through(used),
+            Type::Generic { name: used, args } => through(used) || args.iter().any(within),
+            Type::Optional(inner) | Type::Pointer { inner, .. } | Type::Capability { inner, .. } => within(inner),
+            Type::Array { element, .. } => within(element),
+            Type::Tuple(parts) | Type::Union(parts) => parts.iter().any(within),
+            Type::Function { params, ret } => params.iter().any(within) || ret.as_deref().is_some_and(within),
+            _ => false,
+        }
+    }
+
+    /// `Result<text, Er>` for `Br<text>` after `type Br<T> = Result<T, Er>`, and
+    /// for `type Br<T, E = Er> = Result<T, E>`. `None` when `name` is not an
+    /// alias with type parameters or the arguments do not fill them.
+    fn expand_generic_alias(&self, name: &str, args: &[Type]) -> Option<Type> {
+        let mut name = name;
+        for _ in 0..=self.type_aliases.len() {
+            if let Some(alias) = self.generic_aliases.get(name) {
+                if args.len() > alias.generic_params.len() {
+                    return None;
+                }
+                // The parameters get names no source can spell first, so that a
+                // `T` inside an argument is not taken for the alias's own `T`.
+                let own = |p: &str| format!("<alias {p}>");
+                let rename: std::collections::HashMap<String, Type> = alias
+                    .generic_params
+                    .iter()
+                    .map(|p| (p.name().to_string(), Type::Simple(own(p.name()))))
+                    .collect();
+                let mut given: std::collections::HashMap<String, Type> = std::collections::HashMap::new();
+                for (i, param) in alias.generic_params.iter().enumerate() {
+                    let value = match (args.get(i), param) {
+                        (Some(arg), _) => arg.clone(),
+                        (None, simple_parser::ast::GenericParam::Type { default: Some(ty), .. }) => {
+                            Self::expand_declared_aliases(&Self::expand_declared_aliases(ty, &rename, 0), &given, 0)
+                        }
+                        _ => return None,
+                    };
+                    given.insert(own(param.name()), value);
+                }
+                let target = Self::expand_declared_aliases(&alias.ty, &rename, 0);
+                return Some(Self::expand_declared_aliases(&target, &given, 0));
+            }
+            name = self.type_aliases.get(name)?;
+        }
+        None
+    }
+
     pub(super) fn resolve_type(&mut self, ty: &Type) -> LowerResult<TypeId> {
         match ty {
             Type::Simple(name) => {
@@ -658,6 +815,9 @@ impl Lowerer {
                 }
             }
             Type::Generic { name, args } => {
+                if let Some(target) = self.expand_generic_alias(name, args) {
+                    return self.resolve_type(&target);
+                }
                 let family_name = self.resolve_type_alias(name).unwrap_or(name).to_string();
                 if let Some(family_ty) = self.module.types.lookup(&family_name) {
                     let family_type = self.module.types.get(family_ty).cloned();
@@ -669,6 +829,9 @@ impl Lowerer {
                         if let Some(instantiated) = self.instantiate_builtin_generic_enum(&family, args) {
                             return instantiated;
                         }
+                    }
+                    if let Some(instance) = self.instantiate_user_generic_enum(family_ty, args)? {
+                        return Ok(instance);
                     }
                     if let Some(HirType::Struct {
                         name,

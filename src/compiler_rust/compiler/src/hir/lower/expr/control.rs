@@ -2230,6 +2230,17 @@ impl Lowerer {
             }
         }
 
+        // `\x: nil` in a slot `fn([f64]) -> f64?`.
+        if let Some(slot) = contextual_ret.filter(|_| explicit_ret.is_none()) {
+            if body_ty == TypeId::NIL
+                && !hir_expr_definitely_returns(&body_hir)
+                && Self::collect_lambda_early_return_types(&body_hir).is_empty()
+                && self.is_optional_source_type(slot)
+            {
+                body_ty = slot;
+            }
+        }
+
         if let Some(expected_ret) = explicit_ret {
             if body_ty == TypeId::NIL
                 && (self.is_optional_source_type(expected_ret) || hir_expr_definitely_returns(&body_hir))
@@ -8048,7 +8059,7 @@ impl Lowerer {
     ) -> LowerResult<HirExpr> {
         // Lower start and end expressions
         let start_hir = if let Some(s) = start {
-            self.lower_expr(s, ctx)?
+            self.lower_present_operand(s, ctx)?
         } else {
             HirExpr {
                 kind: HirExprKind::Integer(0),
@@ -8057,7 +8068,7 @@ impl Lowerer {
         };
 
         let end_hir = if let Some(e) = end {
-            self.lower_expr(e, ctx)?
+            self.lower_present_operand(e, ctx)?
         } else {
             // If no end, use a large value (or could return error)
             HirExpr {

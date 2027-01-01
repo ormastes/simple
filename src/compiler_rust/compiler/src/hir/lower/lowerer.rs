@@ -62,6 +62,8 @@ pub(super) struct GenericIdentityParamSpec {
     /// parameter's type, so the call yields the argument's (instantiated)
     /// type even though the erased result reads `W<any>`.
     pub wrapper: bool,
+    /// Namesake methods disagree: never instantiated.
+    pub ambiguous: bool,
 }
 
 /// A parameter declared as a word array: its name, array nesting depth and
@@ -283,6 +285,14 @@ pub struct Lowerer {
     pub(super) capability_env: CapabilityEnv,
     /// Type aliases: alias_name -> original_name
     pub(super) type_aliases: HashMap<String, String>,
+    /// Aliases with type parameters: `type Br<T> = Result<T, Er>`. See
+    /// `expand_generic_alias`.
+    pub(super) generic_aliases: HashMap<String, simple_parser::ast::TypeAliasDef>,
+    /// Declarations of the generic enums in scope, for `Po<Er>`.
+    pub(super) generic_enums: HashMap<String, simple_parser::ast::EnumDef>,
+    /// `Owner.method` -> the type parameter of `Owner` that is its result:
+    /// `class Bx<T>: fn get() -> T`.
+    pub(super) owner_param_returns: HashMap<String, String>,
     /// Record units (`unit Name: T`) erased to their underlying scalar `T`.
     pub(super) record_unit_scalars: HashMap<String, TypeId>,
     /// Free-function (`f`) and method (`Type.m`, `self` excluded) signatures
@@ -858,6 +868,9 @@ impl Lowerer {
             lifetime_context: LifetimeContext::new(),
             capability_env: CapabilityEnv::new(),
             type_aliases: HashMap::new(),
+            generic_aliases: HashMap::new(),
+            generic_enums: HashMap::new(),
+            owner_param_returns: HashMap::new(),
             record_unit_scalars: HashMap::new(),
             fn_sig_type_names: HashMap::new(),
             type_field_type_names: HashMap::new(),
@@ -1041,6 +1054,9 @@ impl Lowerer {
             lifetime_context: LifetimeContext::new(),
             capability_env: CapabilityEnv::new(),
             type_aliases: HashMap::new(),
+            generic_aliases: HashMap::new(),
+            generic_enums: HashMap::new(),
+            owner_param_returns: HashMap::new(),
             record_unit_scalars: HashMap::new(),
             fn_sig_type_names: HashMap::new(),
             type_field_type_names: HashMap::new(),
@@ -1247,6 +1263,9 @@ impl Lowerer {
             lifetime_context: LifetimeContext::new(),
             capability_env: CapabilityEnv::new(),
             type_aliases: HashMap::new(),
+            generic_aliases: HashMap::new(),
+            generic_enums: HashMap::new(),
+            owner_param_returns: HashMap::new(),
             record_unit_scalars: HashMap::new(),
             fn_sig_type_names: HashMap::new(),
             type_field_type_names: HashMap::new(),
@@ -1658,6 +1677,11 @@ impl Lowerer {
 
     /// Call it wherever an enum declaration is registered.
     pub(super) fn record_enum_payload_field_names(&mut self, e: &simple_parser::ast::EnumDef) {
+        if !e.generic_params.is_empty() {
+            let mut declaration = e.clone();
+            declaration.methods.clear();
+            self.generic_enums.insert(e.name.clone(), declaration);
+        }
         let names: EnumPayloadFieldNames = e
             .variants
             .iter()
@@ -3794,6 +3818,7 @@ impl Lowerer {
             generic_param_pos: Some(generic_param_pos),
             same_type_params,
             wrapper: false,
+            ambiguous: false,
         })
     }
 
@@ -3826,6 +3851,7 @@ impl Lowerer {
             generic_param_pos: None,
             same_type_params: same.map(|(i, p)| (i, p.name.clone())).collect(),
             wrapper: true,
+            ambiguous: false,
         })
     }
 
@@ -3839,6 +3865,51 @@ impl Lowerer {
         }
         if f.return_type.is_none() {
             self.unannotated_return_fns.entry(key.to_string()).or_insert(None);
+        }
+    }
+
+    /// The same for methods, under `Owner.method`. `self` is no argument. The
+    /// type parameters of `Owner` count as the method's own.
+    pub(super) fn register_generic_identity_methods(
+        &mut self,
+        owner: &str,
+        owner_generic_params: &[String],
+        methods: &[simple_parser::ast::FunctionDef],
+    ) {
+        let declared = match self.module.types.lookup(owner).and_then(|ty| self.module.types.get(ty)) {
+            Some(crate::hir::HirType::Struct { generic_params, .. }) if owner_generic_params.is_empty() => generic_params.clone(),
+            _ => owner_generic_params.to_vec(),
+        };
+        for method in methods.iter().filter(|m| m.return_type.is_some()) {
+            if let Some(Type::Simple(ret)) = &method.return_type {
+                if declared.contains(ret) && !method.generic_params.contains(ret) {
+                    self.owner_param_returns.insert(format!("{owner}.{}", method.name), ret.clone());
+                }
+            }
+            if method.generic_params.is_empty() && declared.is_empty() {
+                continue;
+            }
+            let mut signature = method.clone();
+            signature.generic_params.extend(declared.iter().cloned());
+            signature.params.retain(|p| p.name != "self");
+            let Some(spec) = Self::generic_identity_param_spec(&signature) else {
+                continue;
+            };
+            // Two modules may each have an `Owner.method`. When their results
+            // follow different parameters, the call stays erased.
+            match self.generic_identity_param.entry(format!("{owner}.{}", method.name)) {
+                std::collections::hash_map::Entry::Occupied(mut known) => {
+                    let agree = known.get().index == spec.index
+                        && known.get().wrapper == spec.wrapper
+                        && known.get().same_type_params == spec.same_type_params;
+                    if !agree {
+                        known.get_mut().ambiguous = true;
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(free) => {
+                    free.insert(spec);
+                }
+            }
         }
     }
 

@@ -1515,6 +1515,12 @@ pub(crate) fn try_place_mutation_in_place(
                 // An argument replaced the element; the shape no longer applies.
                 return Ok(None);
             }
+            // The result goes back through the emptied slot, which a last `!`
+            // on a direct nullable value (`xs[0]!.set(2)`) could not open.
+            let target = place::without_direct_unwraps(env, target.clone());
+            let Some(slot) = place::place_slot_mut(env, &target) else {
+                return Ok(None);
+            };
             let Value::Object { fields, .. } = std::mem::replace(slot, Value::Nil) else {
                 unreachable!("matched as an Object immediately above")
             };
@@ -1616,7 +1622,15 @@ pub(crate) fn handle_method_call_with_self_update(
             crate::interpreter::expr::refresh_stale_module_global_receiver(env, name);
         }
     }
-    let out = handle_method_call_with_self_update_inner(value_expr, env, functions, classes, enums, impl_methods)?;
+    let rewritten =
+        crate::interpreter::place::rewrite_unwrap_receiver(value_expr, env, functions, classes, enums, impl_methods)?;
+    let (call, temps) = match &rewritten {
+        Some((call, temps)) => (call, temps.as_slice()),
+        None => (value_expr, &[][..]),
+    };
+    let out = handle_method_call_with_self_update_inner(call, env, functions, classes, enums, impl_methods);
+    crate::interpreter::place::drop_unwrap_temps(env, temps);
+    let out = out?;
     // A bare `expect <subject>` statement (no matcher chained, so it is a plain
     // Call, not a MethodCall): outside any `it` there is no example end to judge
     // its provisional failure, so a falsy subject is fatal here.

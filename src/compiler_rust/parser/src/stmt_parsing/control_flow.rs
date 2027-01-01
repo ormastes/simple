@@ -1052,6 +1052,11 @@ impl<'a> Parser<'a> {
 
         if self.check(&TokenKind::Dedent) {
             self.advance();
+        } else if !equal_column
+            && (self.at_enclosing_list_terminator()
+                || (self.lexer.has_enclosing_forced_brackets() && self.check(&TokenKind::Comma)))
+        {
+            self.lexer.pop_indent();
         }
 
         let deferred = self.header_continuation_dedents_to_reconcile(deferred_before, equal_column);

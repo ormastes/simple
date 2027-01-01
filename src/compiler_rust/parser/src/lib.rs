@@ -22,6 +22,7 @@ pub mod token;
 mod parser_impl;
 
 // Parser submodules (split from parser.rs for maintainability)
+mod assign_before_decl;
 mod domain_blocks;
 mod expressions;
 mod parser_helpers;

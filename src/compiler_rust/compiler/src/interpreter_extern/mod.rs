@@ -3835,6 +3835,13 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
         (|evaluated, _env, _functions, _classes, _enums, _impl_methods| io::print::print_raw(evaluated))
             as ExternHandler,
     );
+    // `rt_println` through the same `sffi/diag.spl` wrapper shadowing: a program
+    // that imports it, however far away, calls the wrapper for `println`.
+    // Bug: seed_spec_println_deprecated_or_unregistered_rt_println_2026-12-24.
+    m.insert(
+        "rt_println",
+        (|evaluated, _env, _functions, _classes, _enums, _impl_methods| io::print::print(evaluated)) as ExternHandler,
+    );
     m.insert(
         "print_raw",
         (|evaluated, env, functions, classes, enums, impl_methods| {

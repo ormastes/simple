@@ -339,6 +339,22 @@ pub(super) fn eval_call_expr(
                 crate::interpreter::check_ambiguous_private_global(root_name, env)?;
                 refresh_stale_module_global_receiver(env, root_name);
             }
+            if let Some((call, temps)) =
+                super::super::place::rewrite_unwrap_receiver(expr, env, functions, classes, enums, impl_methods)?
+            {
+                // A hop that stays a call (nil, a class with its own `unwrap`)
+                // has no place behind it.
+                let still_a_call = matches!(&call, Expr::MethodCall { receiver, .. }
+                    if super::super::place::has_unwrap_hop(receiver));
+                let result = if still_a_call {
+                    let Expr::MethodCall { receiver, method, args, .. } = &call else { unreachable!() };
+                    evaluate_method_call(receiver, method, args, env, functions, classes, enums, impl_methods).map(Some)
+                } else {
+                    eval_call_expr(&call, env, functions, classes, enums, impl_methods)
+                };
+                super::super::place::drop_unwrap_temps(env, &temps);
+                return result;
+            }
             // Note: globals publication for builtin higher-order methods
             // (`xs.map(f)`, `xs.filter(h.f)`, `xs.map(fs[0])`, etc.) happens
             // in `interpreter_helpers::args::eval_arg` only when the evaluated

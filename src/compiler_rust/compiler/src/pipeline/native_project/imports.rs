@@ -363,12 +363,13 @@ fn item_header_rows(prefix: &str, item: &simple_parser::ast::Node, rows: &mut Ve
             let simple_parser::ast::TypeAliasDef {
                 span: _,
                 name,
+                generic_params,
                 ty,
                 visibility,
                 where_clause,
                 attributes,
             } = ta;
-            rows.push(decl_row(format!("{prefix}__{name}"), &(name, ty, visibility, where_clause, attributes), ty));
+            rows.push(decl_row(format!("{prefix}__{name}"), &(name, generic_params, ty, visibility, where_clause, attributes), ty));
         }
         Node::Bitfield(b) => {
             let simple_parser::ast::BitfieldDef {
