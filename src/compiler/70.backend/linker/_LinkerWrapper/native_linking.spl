@@ -44,6 +44,7 @@ export native_runtime_archive_inputs, native_runtime_archive_inputs_for_platform
 
 use std.io_runtime.{ShellResult, shell, shell_output, file_exists, file_copy, file_delete, file_size_raw, file_read, file_read_bytes, file_write_bytes, file_rename, file_hash_sha256_or_shell, file_hash_sha256_or_empty, env_get, env_get_nullable, process_run, cwd, host_os, host_arch, getpid, time_now_unix_micros, get_args, dir_create_all}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_modified_time}
+use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
 extern fn rt_path_absolute(path: text) -> text?
 use std.io_runtime.{process_run_bounded}
 use std.common.crypto.sha256.{sha256_text}
@@ -2985,6 +2986,21 @@ fn _darwin_cache_key_env_v1(name: text) -> text:
 fn _darwin_cache_key_str_v1(v: text) -> text:
     "S{v.byte_len()}:{v};"
 
+fn _darwin_active_developer_dir_v1() -> text:
+    val os = host_os()
+    if os != "macos" and os != "darwin":
+        return ""
+    val env_dir = env_get_nullable("DEVELOPER_DIR") ?? ""
+    if env_dir != "":
+        return file_canonicalize(env_dir) ?? env_dir
+    val select_dir = file_canonicalize("/var/select/developer_dir") ?? ""
+    if select_dir != "":
+        return select_dir
+    val db_dir = file_canonicalize("/var/db/xcode_select_link") ?? ""
+    if db_dir != "":
+        return db_dir
+    "/Library/Developer/CommandLineTools"
+
 pub fn darwin_resolve_link_tool(command: text) -> text:
     """Resolve a darwin link tool to an absolute path, or "" if nothing worked.
 
@@ -3012,9 +3028,11 @@ pub fn darwin_resolve_link_tool(command: text) -> text:
         val pinned = env_get(env_name) ?? ""
         if pinned != "" and file_exists(pinned): return pinned
     val use_cache = _darwin_probe_cache_enabled_v1()
+    val dev_dir = if use_cache: _darwin_active_developer_dir_v1() else: ""
     val cache_key = (_darwin_cache_key_str_v1(command) +
         _darwin_cache_key_env_v1("SDKROOT") +
         _darwin_cache_key_env_v1("DEVELOPER_DIR") +
+        _darwin_cache_key_str_v1(dev_dir) +
         _darwin_cache_key_env_v1("TOOLCHAINS") +
         _darwin_cache_key_env_v1("PATH"))
     if use_cache and _DARWIN_LINK_TOOL_CACHE.contains_key(cache_key):
@@ -3123,8 +3141,10 @@ pub fn darwin_sdk_path() -> text:
     if pinned != "" and file_exists(pinned): return pinned
     if not file_exists("/usr/bin/xcrun"): return ""
     val use_cache = _darwin_probe_cache_enabled_v1()
+    val dev_dir = if use_cache: _darwin_active_developer_dir_v1() else: ""
     val cache_key = (_darwin_cache_key_env_v1("SDKROOT") +
         _darwin_cache_key_env_v1("DEVELOPER_DIR") +
+        _darwin_cache_key_str_v1(dev_dir) +
         _darwin_cache_key_env_v1("TOOLCHAINS"))
     if use_cache and _DARWIN_SDK_PATH_CACHE.contains_key(cache_key):
         val cached = _DARWIN_SDK_PATH_CACHE[cache_key]
