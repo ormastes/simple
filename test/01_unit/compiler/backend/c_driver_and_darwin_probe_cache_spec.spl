@@ -1,0 +1,237 @@
+# @cover src/compiler/70.backend/backend/runtime_compiler.spl 60%
+# @cover src/compiler/70.backend/linker/_LinkerWrapper/native_linking.spl 60%
+#
+# Wave Opt-2a (P2): Zero-fork C driver probe caching & Darwin SDK/tool probe memoization.
+# Verifies:
+#   1. `_c_driver_probe_v1` shares the content-SHA256 + env-framed `_C_DRIVER_VERSION_CACHE`
+#      and `SIMPLE_TOOL_PROBE_CACHE_DIR` disk cache with `c_driver_version_cached_v1`,
+#      eliminating redundant `clang --version` forks across `c_driver_admit_v1` and
+#      `c_driver_version_cached_v1`, invalidating on content SHA-256 change, and bypassing
+#      on `SIMPLE_TOOL_PROBE_NOCACHE=1` or launcher wrappers (`ccache`).
+#   2. Symlinked wrappers (`clang -> gcc-14` with neutral banner) resolve via in-process
+#      `rt_path_absolute` (realpath) with zero `readlink -f` shell fork and refuse GCC.
+#   3. `darwin_resolve_link_tool()` and `darwin_sdk_path()` memoize results, honor `SDKROOT`
+#      (including non-existent / named SDK values), and bypass on `SIMPLE_TOOL_PROBE_NOCACHE=1`.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os, env_get_nullable, env_set, env_remove_process, file_exists, file_read, file_write, dir_create_all, dir_remove, process_run, getpid, time_now_unix_micros}
+use compiler.backend.runtime_compiler.{c_driver_admit_v1, c_driver_version_cached_v1}
+use compiler.backend.linker._LinkerWrapper.native_linking.{darwin_sdk_path, darwin_resolve_link_tool}
+
+fn _count_lines_nonempty(path: text) -> i64:
+    if not file_exists(path):
+        return 0
+    val content = file_read(path)
+    var count: i64 = 0
+    for line in content.split("\n"):
+        if line.trim() != "":
+            count = count + 1
+    count
+
+fn _restore_env_opt(key: text, saved: text?):
+    match saved:
+        case Some(v):
+            val _s = env_set(key, v)
+        case None:
+            val _r = env_remove_process(key)
+
+describe "Wave Opt-2a (P2): C driver & Darwin probe caching":
+
+    it "reuses content-SHA256 banner cache across c_driver_admit_v1 and c_driver_version_cached_v1 with zero extra forks":
+        if host_os() == "windows":
+            expect(true).to_equal(true)
+        else:
+            val stamp = "{getpid()}_{time_now_unix_micros()}"
+            val scratch = "/tmp/simple_p2_probe_cache_{stamp}"
+            val bin_dir = "{scratch}/bin"
+            val cache_dir = "{scratch}/cache"
+            val counter = "{scratch}/invocations.log"
+            val fake_real = "{scratch}/fake_clang_v1"
+            val fake_link = "{bin_dir}/clang-p2-test"
+            val ccache_real = "{scratch}/ccache"
+            val ccache_link = "{bin_dir}/clang-ccache-p2"
+            val ccache_counter = "{scratch}/ccache_invocations.log"
+
+            val mk1 = dir_create_all(bin_dir)
+            val mk2 = dir_create_all(cache_dir)
+            val script_v1 = "#!/bin/sh\necho hit >> '{counter}'\necho 'clang version 23.1.8 (simple-p2-test-v1)'\necho 'Target: aarch64-apple-darwin'\necho 'Thread model: posix'\n"
+            val w1 = file_write(fake_real, script_v1)
+            val (_, _, chmod_rc1) = process_run("/bin/chmod", ["+x", fake_real])
+            val (_, _, ln_rc1) = process_run("/bin/ln", ["-s", fake_real, fake_link])
+
+            val ccache_script = "#!/bin/sh\necho hit >> '{ccache_counter}'\necho 'clang version 23.1.8 (ccache-p2)'\n"
+            val w2 = file_write(ccache_real, ccache_script)
+            val (_, _, chmod_rc2) = process_run("/bin/chmod", ["+x", ccache_real])
+            val (_, _, ln_rc2) = process_run("/bin/ln", ["-s", ccache_real, ccache_link])
+
+            val saved_path = env_get_nullable("PATH")
+            val saved_nocache = env_get_nullable("SIMPLE_TOOL_PROBE_NOCACHE")
+            val saved_auth_path = env_get_nullable("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH")
+            val saved_auth_sha = env_get_nullable("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_SHA256")
+            val saved_cache_dir = env_get_nullable("SIMPLE_TOOL_PROBE_CACHE_DIR")
+
+            val base_path = saved_path ?? "/usr/bin:/bin"
+            val _s1 = env_set("PATH", "{bin_dir}:{base_path}")
+            val _s2 = env_remove_process("SIMPLE_TOOL_PROBE_NOCACHE")
+            val _s3 = env_remove_process("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH")
+            val _s4 = env_remove_process("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_SHA256")
+            val _s5 = env_set("SIMPLE_TOOL_PROBE_CACHE_DIR", cache_dir)
+
+            # 1. First admit runs --version once and populates in-memory + isolated disk cache.
+            val admit1_ok = c_driver_admit_v1("clang-p2-test").is_ok()
+            val c_after_admit1 = _count_lines_nonempty(counter)
+
+            # 2. Bare name, full path, and second admit all hit cache (0 extra forks).
+            val ver_bare = c_driver_version_cached_v1("clang-p2-test")
+            val c_after_bare = _count_lines_nonempty(counter)
+            val ver_full = c_driver_version_cached_v1(fake_link)
+            val c_after_full = _count_lines_nonempty(counter)
+            val admit2_ok = c_driver_admit_v1("clang-p2-test").is_ok()
+            val c_after_admit2 = _count_lines_nonempty(counter)
+
+            # 3. Mutating target binary content invalidates SHA-256 cache cleanly.
+            val script_v2 = "#!/bin/sh\necho hit >> '{counter}'\necho 'clang version 23.1.9 (simple-p2-test-v2)'\necho 'Target: aarch64-apple-darwin'\necho 'Thread model: posix'\n"
+            val w3 = file_write(fake_real, script_v2)
+            val ver_v2 = c_driver_version_cached_v1("clang-p2-test")
+            val c_after_v2 = _count_lines_nonempty(counter)
+
+            # 4. SIMPLE_TOOL_PROBE_NOCACHE=1 forces a fresh probe.
+            val _s6 = env_set("SIMPLE_TOOL_PROBE_NOCACHE", "1")
+            val ver_nocache = c_driver_version_cached_v1("clang-p2-test")
+            val c_after_nocache = _count_lines_nonempty(counter)
+            val _s7 = env_remove_process("SIMPLE_TOOL_PROBE_NOCACHE")
+
+            # 5. ccache symlink wrapper must NEVER be cached (re-runs on every call).
+            val cc_admit1_ok = c_driver_admit_v1("clang-ccache-p2").is_ok()
+            val cc_ver2 = c_driver_version_cached_v1("clang-ccache-p2")
+            val ccache_hits = _count_lines_nonempty(ccache_counter)
+
+            # Restore env and remove scratch BEFORE assertions so no failure can leak state.
+            _restore_env_opt("PATH", saved_path)
+            _restore_env_opt("SIMPLE_TOOL_PROBE_NOCACHE", saved_nocache)
+            _restore_env_opt("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH", saved_auth_path)
+            _restore_env_opt("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_SHA256", saved_auth_sha)
+            _restore_env_opt("SIMPLE_TOOL_PROBE_CACHE_DIR", saved_cache_dir)
+            val _rm = dir_remove(scratch, true)
+
+            expect(mk1 and mk2 and w1 and w2 and w3).to_equal(true)
+            expect(chmod_rc1).to_equal(0)
+            expect(ln_rc1).to_equal(0)
+            expect(chmod_rc2).to_equal(0)
+            expect(ln_rc2).to_equal(0)
+            expect(admit1_ok).to_equal(true)
+            expect(c_after_admit1).to_equal(1)
+            expect(ver_bare).to_contain("clang version 23.1.8 (simple-p2-test-v1)")
+            expect(c_after_bare).to_equal(1)
+            expect(ver_full).to_contain("clang version 23.1.8 (simple-p2-test-v1)")
+            expect(c_after_full).to_equal(1)
+            expect(admit2_ok).to_equal(true)
+            expect(c_after_admit2).to_equal(1)
+            expect(ver_v2).to_contain("clang version 23.1.9 (simple-p2-test-v2)")
+            expect(c_after_v2).to_equal(2)
+            expect(ver_nocache).to_contain("clang version 23.1.9 (simple-p2-test-v2)")
+            expect(c_after_nocache).to_equal(3)
+            expect(cc_admit1_ok).to_equal(true)
+            expect(cc_ver2).to_contain("clang version 23.1.8 (ccache-p2)")
+            expect(ccache_hits).to_equal(2)
+
+    it "resolves clang->gcc-14 symlink via rt_path_absolute without readlink fork and refuses GCC":
+        if host_os() == "windows":
+            expect(true).to_equal(true)
+        else:
+            val stamp = "{getpid()}_{time_now_unix_micros()}"
+            val scratch = "/tmp/simple_p2_gcc_refuse_{stamp}"
+            val fake_gcc = "{scratch}/gcc-14"
+            val fake_clang = "{scratch}/clang"
+            val mk = dir_create_all(scratch)
+            # Neutral banner: without realpath resolution, basename "clang" would not trigger GCC refusal.
+            val script = "#!/bin/sh\necho 'neutral wrapper 1.0'\n"
+            val w = file_write(fake_gcc, script)
+            val (_, _, chmod_rc) = process_run("/bin/chmod", ["+x", fake_gcc])
+            val (_, _, ln_rc) = process_run("/bin/ln", ["-s", fake_gcc, fake_clang])
+
+            val saved_cache_dir = env_get_nullable("SIMPLE_TOOL_PROBE_CACHE_DIR")
+            val _s1 = env_set("SIMPLE_TOOL_PROBE_CACHE_DIR", "{scratch}/cache")
+
+            val admit_res = c_driver_admit_v1(fake_clang)
+            val err_msg = match admit_res:
+                case Err(msg): msg
+                case Ok(_): ""
+
+            _restore_env_opt("SIMPLE_TOOL_PROBE_CACHE_DIR", saved_cache_dir)
+            val _rm = dir_remove(scratch, true)
+
+            expect(mk and w).to_equal(true)
+            expect(chmod_rc).to_equal(0)
+            expect(ln_rc).to_equal(0)
+            expect(admit_res.is_err()).to_equal(true)
+            expect(err_msg).to_contain("GCC")
+            expect(err_msg).to_contain("gcc-14")
+
+    it "memoizes darwin_resolve_link_tool and darwin_sdk_path while honoring SDKROOT and nocache":
+        if host_os() != "macos" and host_os() != "darwin":
+            expect(true).to_equal(true)
+        else:
+            val stamp = "{getpid()}_{time_now_unix_micros()}"
+            val scratch = "/tmp/simple_p2_darwin_cache_{stamp}"
+            val dir_a = "{scratch}/a"
+            val dir_b = "{scratch}/b"
+            val tool_name = "simple_p2_dummy_tool_{stamp}"
+            val tool_a = "{dir_a}/{tool_name}"
+            val tool_b = "{dir_b}/{tool_name}"
+            val mk1 = dir_create_all(dir_a)
+            val mk2 = dir_create_all(dir_b)
+            val wb = file_write(tool_b, "#!/bin/sh\nexit 0\n")
+            val (_, _, chmod_b) = process_run("/bin/chmod", ["+x", tool_b])
+
+            val saved_path = env_get_nullable("PATH")
+            val saved_sdk = env_get_nullable("SDKROOT")
+            val saved_nocache = env_get_nullable("SIMPLE_TOOL_PROBE_NOCACHE")
+            val saved_auth_path = env_get_nullable("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH")
+            val saved_auth_sha = env_get_nullable("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_SHA256")
+
+            val _s1 = env_set("PATH", "{dir_a}:{dir_b}:/usr/bin:/bin")
+            val _s2 = env_remove_process("SDKROOT")
+            val _s3 = env_remove_process("SIMPLE_TOOL_PROBE_NOCACHE")
+            val _s4 = env_remove_process("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH")
+            val _s5 = env_remove_process("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_SHA256")
+
+            # 1. First lookup resolves tool_b via /usr/bin/which and caches it.
+            val t1 = darwin_resolve_link_tool(tool_name)
+            # Create higher-priority tool_a on the same PATH.
+            val wa = file_write(tool_a, "#!/bin/sh\nexit 0\n")
+            val (_, _, chmod_a) = process_run("/bin/chmod", ["+x", tool_a])
+            # 2. Cached lookup still returns tool_b without respawning /usr/bin/which.
+            val t2_cached = darwin_resolve_link_tool(tool_name)
+            # 3. SIMPLE_TOOL_PROBE_NOCACHE=1 bypasses cache and discovers tool_a.
+            val _s6 = env_set("SIMPLE_TOOL_PROBE_NOCACHE", "1")
+            val t3_nocache = darwin_resolve_link_tool(tool_name)
+            val _s7 = env_remove_process("SIMPLE_TOOL_PROBE_NOCACHE")
+
+            # 4. darwin_sdk_path caches default SDK, honors explicit existing SDKROOT,
+            #    and misses cache on non-existent SDKROOT (returning "" instead of stale default).
+            val sdk1 = darwin_sdk_path()
+            val sdk2 = darwin_sdk_path()
+            val sdk1_exists = sdk1 != "" and file_exists(sdk1)
+            val _s8 = env_set("SDKROOT", "/usr/bin")
+            val sdk_pinned = darwin_sdk_path()
+            val _s9 = env_set("SDKROOT", "{scratch}/nonexistent_sdk_p2")
+            val sdk_missing = darwin_sdk_path()
+
+            _restore_env_opt("PATH", saved_path)
+            _restore_env_opt("SDKROOT", saved_sdk)
+            _restore_env_opt("SIMPLE_TOOL_PROBE_NOCACHE", saved_nocache)
+            _restore_env_opt("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH", saved_auth_path)
+            _restore_env_opt("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_SHA256", saved_auth_sha)
+            val _rm = dir_remove(scratch, true)
+
+            expect(mk1 and mk2 and wb and wa).to_equal(true)
+            expect(chmod_b).to_equal(0)
+            expect(chmod_a).to_equal(0)
+            expect(t1).to_equal(tool_b)
+            expect(t2_cached).to_equal(tool_b)
+            expect(t3_nocache).to_equal(tool_a)
+            expect(sdk1_exists).to_equal(true)
+            expect(sdk2).to_equal(sdk1)
+            expect(sdk_pinned).to_equal("/usr/bin")
+            expect(sdk_missing).to_equal("")

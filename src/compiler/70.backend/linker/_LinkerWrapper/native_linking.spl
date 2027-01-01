@@ -42,7 +42,7 @@ export native_runtime_archive_inputs, native_runtime_archive_inputs_for_platform
 # Split into modules:
 #   linker_wrapper_helpers.spl — SMF linking, self-contained linking, binary helpers
 
-use std.io_runtime.{ShellResult, shell, shell_output, file_exists, file_copy, file_delete, file_size_raw, file_read, file_read_bytes, file_write_bytes, file_rename, file_hash_sha256_or_shell, file_hash_sha256_or_empty, env_get, process_run, cwd, host_os, host_arch, getpid, time_now_unix_micros, get_args, dir_create_all}
+use std.io_runtime.{ShellResult, shell, shell_output, file_exists, file_copy, file_delete, file_size_raw, file_read, file_read_bytes, file_write_bytes, file_rename, file_hash_sha256_or_shell, file_hash_sha256_or_empty, env_get, env_get_nullable, process_run, cwd, host_os, host_arch, getpid, time_now_unix_micros, get_args, dir_create_all}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_modified_time}
 extern fn rt_path_absolute(path: text) -> text?
 use std.io_runtime.{process_run_bounded}
@@ -2971,6 +2971,20 @@ pub fn darwin_link_tool_trail(command: text) -> text:
             tried = tried + " /usr/bin/xcrun(absent)"
     tried + " which " + command + "(failed)"
 
+var _DARWIN_LINK_TOOL_CACHE: Dict<text, text> = {}
+var _DARWIN_SDK_PATH_CACHE: Dict<text, text> = {}
+
+fn _darwin_probe_cache_enabled_v1() -> bool:
+    not native_tool_strict_requested_v1() and (env_get_nullable("SIMPLE_TOOL_PROBE_NOCACHE") ?? "") != "1"
+
+fn _darwin_cache_key_env_v1(name: text) -> text:
+    match env_get_nullable(name):
+        case Some(v): "S{v.byte_len()}:{v};"
+        case None: "U;"
+
+fn _darwin_cache_key_str_v1(v: text) -> text:
+    "S{v.byte_len()}:{v};"
+
 pub fn darwin_resolve_link_tool(command: text) -> text:
     """Resolve a darwin link tool to an absolute path, or "" if nothing worked.
 
@@ -2997,15 +3011,30 @@ pub fn darwin_resolve_link_tool(command: text) -> text:
     if env_name != "":
         val pinned = env_get(env_name) ?? ""
         if pinned != "" and file_exists(pinned): return pinned
+    val use_cache = _darwin_probe_cache_enabled_v1()
+    val cache_key = (_darwin_cache_key_str_v1(command) +
+        _darwin_cache_key_env_v1("SDKROOT") +
+        _darwin_cache_key_env_v1("DEVELOPER_DIR") +
+        _darwin_cache_key_env_v1("TOOLCHAINS") +
+        _darwin_cache_key_env_v1("PATH"))
+    if use_cache and _DARWIN_LINK_TOOL_CACHE.contains_key(cache_key):
+        val cached = _DARWIN_LINK_TOOL_CACHE[cache_key]
+        if cached != "" and file_exists(cached):
+            return cached
     val xcrun_name = darwin_link_tool_xcrun_name(command)
     if xcrun_name != "" and file_exists("/usr/bin/xcrun"):
         val (xcrun_out, _, xcrun_code) = process_run("/usr/bin/xcrun", ["--find", xcrun_name])
         val xcrun_path = xcrun_out.trim().split("\n")[0]
         if xcrun_code == 0 and xcrun_path != "" and file_exists(xcrun_path):
+            if use_cache:
+                _DARWIN_LINK_TOOL_CACHE[cache_key] = xcrun_path
             return xcrun_path
     val (stdout, _, code) = process_run("/usr/bin/which", [command])
     val resolved = stdout.trim().split("\n")[0]
-    if code == 0 and resolved != "" and file_exists(resolved): return resolved
+    if code == 0 and resolved != "" and file_exists(resolved):
+        if use_cache:
+            _DARWIN_LINK_TOOL_CACHE[cache_key] = resolved
+        return resolved
     ""
 
 pub fn darwin_link_tool_unresolved_error(command: text) -> text:
@@ -3093,10 +3122,21 @@ pub fn darwin_sdk_path() -> text:
     val pinned = env_get("SDKROOT") ?? ""
     if pinned != "" and file_exists(pinned): return pinned
     if not file_exists("/usr/bin/xcrun"): return ""
+    val use_cache = _darwin_probe_cache_enabled_v1()
+    val cache_key = (_darwin_cache_key_env_v1("SDKROOT") +
+        _darwin_cache_key_env_v1("DEVELOPER_DIR") +
+        _darwin_cache_key_env_v1("TOOLCHAINS"))
+    if use_cache and _DARWIN_SDK_PATH_CACHE.contains_key(cache_key):
+        val cached = _DARWIN_SDK_PATH_CACHE[cache_key]
+        if cached != "" and file_exists(cached):
+            return cached
     val (out, _, code) = process_run("/usr/bin/xcrun", ["--show-sdk-path"])
     if code != 0: return ""
     val path = out.trim().split("\n")[0]
-    if path != "" and file_exists(path): return path
+    if path != "" and file_exists(path):
+        if use_cache:
+            _DARWIN_SDK_PATH_CACHE[cache_key] = path
+        return path
     ""
 
 pub fn native_cc_platform_flags(os: text, strip_output: bool = false) -> [text]:
