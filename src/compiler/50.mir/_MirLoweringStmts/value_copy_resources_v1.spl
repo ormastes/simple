@@ -2326,12 +2326,25 @@ impl MirLowering:
         if self.symbol_is_reassignable(symbol_id): return true
         not self.array_move_let_skips_copy(symbol_id, init)
 
-    me demote_mutated_declared_lists_in_blocks_v1(blocks: [HirBlock]):
-        """Before lowering a loop or match, demote any tracked declared `list` that
-        a body reassigns or mutates in place so flow-insensitive element state cannot
-        leak across iterations or arms."""
+    fn am_place_root_symbol_v1(expr: HirExpr) -> i64:
+        var cur = expr
+        while true:
+            match cur.kind:
+                case HirExprKind.Index(base, _):
+                    cur = base
+                case _:
+                    return am_var_symbol(cur)
+        -1
+
+    me demote_mutated_declared_lists_in_blocks_v1(blocks: [HirBlock]) -> [LocalId]:
+        """Before lowering a loop or match, demote and pin any tracked declared
+        `list` (including state 2) that a body reassigns or mutates in place so
+        flow-insensitive element state cannot leak across iterations or arms or
+        be re-promoted inside them."""
+        var pinned: [LocalId] = []
         if self.inferred_array_elem_state.len() == 0:
-            return
+            return pinned
+        var seen: Dict<i64, bool> = {}
         var open: [HirNode] = []
         for blk in blocks:
             for child in hir_children_of_block(blk):
@@ -2345,21 +2358,38 @@ impl MirLowering:
                 case HirNode.Stmt(stmt):
                     match stmt.kind:
                         case HirStmtKind.Assign(target, _, _):
-                            sym = am_var_symbol(target)
+                            sym = self.am_place_root_symbol_v1(target)
                         case _: ()
                 case HirNode.Expr(expr):
                     match expr.kind:
                         case HirExprKind.MethodCall(recv, method, _, _):
-                            if method == "push" or method == "insert" or method == "extend" or method == "merge" or method == "clear" or method == "pop" or method == "remove":
+                            if method == "push" or method == "insert" or method == "extend" or method == "merge" or method == "clear" or method == "pop" or method == "remove" or method == "fill":
                                 sym = am_var_symbol(recv)
                         case _: ()
                 case _: ()
             if sym >= 0:
                 if val loc = self.find_local(sym):
-                    if self.inferred_array_elem_state.contains(loc.id) and self.inferred_array_elem_state[loc.id] != 2:
+                    if not seen.contains(loc.id) and self.inferred_array_elem_state.contains(loc.id) and self.inferred_array_elem_state[loc.id] >= 2:
+                        seen[loc.id] = true
                         self.read_as_list_of_any_v1(loc)
+                        val prev_pin = if self.pinned_any_list_locals.contains(loc.id): self.pinned_any_list_locals[loc.id] else: 0
+                        self.pinned_any_list_locals[loc.id] = prev_pin + 1
+                        pinned.push(loc)
             for child in hir_children_of(node):
                 open.push(child)
+        pinned
+
+    me unpin_mutated_declared_lists_v1(pinned: [LocalId]):
+        var i = 0
+        while i < pinned.len():
+            val loc = pinned[i]
+            val prev_pin = if self.pinned_any_list_locals.contains(loc.id): self.pinned_any_list_locals[loc.id] else: 0
+            if prev_pin > 1:
+                self.pinned_any_list_locals[loc.id] = prev_pin - 1
+            elif prev_pin == 1:
+                self.pinned_any_list_locals[loc.id] = 0
+            self.read_as_list_of_any_v1(loc)
+            i = i + 1
 
     fn any_word_is_fresh_v1(value: HirExprKind) -> bool:
         """No other place holds the list that `value` gives. Every other form counts

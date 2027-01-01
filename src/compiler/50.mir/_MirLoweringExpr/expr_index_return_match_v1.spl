@@ -1400,8 +1400,16 @@ impl MirLowering:
         `off` skips the counting, not just the report)."""
         # E-MATCH-NONEXHAUSTIVE-VALUE: diagnostic only, never alters lowering.
         self.vm_check_value_match(scrutinee, arms)
+        var pinned_lists: [LocalId] = []
+        if self.inferred_array_elem_state.len() > 0:
+            var arm_bodies: [HirBlock] = []
+            for arm in arms:
+                arm_bodies.push(arm.body)
+            pinned_lists = self.demote_mutated_declared_lists_in_blocks_v1(arm_bodies)
         if self.mir_advisory_level("E-MIR-MATCH-GUARD") == "off":
-            return self.joined_any_v1(self.lower_match_case_unchecked(scrutinee, arms, expected_type), expected_type)
+            val off_local = self.joined_any_v1(self.lower_match_case_unchecked(scrutinee, arms, expected_type), expected_type)
+            self.unpin_mutated_declared_lists_v1(pinned_lists)
+            return off_local
         var guarded_arms = 0
         var guard_scan = 0
         while guard_scan < arms.len():
@@ -1410,12 +1418,15 @@ impl MirLowering:
                 guarded_arms = guarded_arms + 1
             guard_scan = guard_scan + 1
         if guarded_arms == 0:
-            return self.joined_any_v1(self.lower_match_case_unchecked(scrutinee, arms, expected_type), expected_type)
+            val unguarded_local = self.joined_any_v1(self.lower_match_case_unchecked(scrutinee, arms, expected_type), expected_type)
+            self.unpin_mutated_declared_lists_v1(pinned_lists)
+            return unguarded_local
         val outer_expected = self.match_guards_expected
         val outer_lowered = self.match_guards_lowered
         self.match_guards_expected = guarded_arms
         self.match_guards_lowered = 0
         val lowered_local = self.joined_any_v1(self.lower_match_case_unchecked(scrutinee, arms, expected_type), expected_type)
+        self.unpin_mutated_declared_lists_v1(pinned_lists)
         val want_guards = self.match_guards_expected
         val got_guards = self.match_guards_lowered
         self.match_guards_expected = outer_expected
@@ -1457,7 +1468,6 @@ impl MirLowering:
         # Send the exact list to bounded semantic expansion before any ordinary
         # normalization can erase original arm indices. Built-in Result/Option
         # keep their pre-existing producer and witness route.
-        self.demote_mutated_declared_lists_in_blocks_v1(arms.map(\a: a.body))
         if self.enum_semantic_capture_enabled:
             if val declared = self.enum_match_expr_type(scrutinee):
                 match declared.kind:
