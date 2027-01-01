@@ -1,0 +1,290 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_enum_match_flat_v1.spl
+# @cover src/compiler/70.backend/backend/interpreter_optional.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+"""
+Reproducer spec for `match_on_undeclared_optional_result_reads_box_2026-12-31`:
+an untyped subject holding an optional `Result` or user enum (`if` with `Some(..)`
+and `None`, tuple projection/destructuring, dictionary index, pushed list index,
+generic helper, `T` or `Any` parameter) matched with `Ok`/`Err` (or user enum
+variants) alongside a `case None:` or `case nil:` arm must open the optional box
+and match present variants and absent `None`/`nil` identically in native builds
+and the interpreter without failing with `has no variant 'None'`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_set}
+use test.helpers.native_program_run.{native_program_output}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+val REPRO_BODY = r"""
+enum E:
+    A(i64)
+    B(text)
+
+enum Hold<T>:
+    Full(T)
+    Bare
+
+struct P:
+    a: i64
+    t: text
+
+fn mk(n: i64) -> Result<i64, text>?:
+    if n == 1: return Some(Ok(11))
+    if n == 2: return Some(Err("bad"))
+    None
+
+fn rs(n: i64) -> Result<i64, text>:
+    if n == 1: Ok(11) else: Err("bad")
+
+fn rp(n: i64) -> Result<P, P>:
+    if n == 1: Ok(P(a: 7, t: "x")) else: Err(P(a: 8, t: "y"))
+
+fn rf(n: i64) -> Result<f64, bool>:
+    if n == 1: Ok(2.5) else: Err(true)
+
+fn es(n: i64) -> E:
+    if n == 1: E.A(11) else: E.B("bad")
+
+fn hf(n: i64) -> Hold<f64>:
+    if n == 1: Hold.Full(2.5) else: Hold.Bare
+
+fn opt<T>(x: T, yes: bool) -> T?:
+    if yes: Some(x) else: None
+
+fn some_call_none(n: i64) -> text:
+    val r = if n < 3: Some(rs(n)) else: None
+    match r:
+        case Ok(v): "ok {v}"
+        case Err(e): "err {e}"
+        case None: "none"
+
+fn some_call_nil(n: i64) -> text:
+    val r = if n < 3: Some(rs(n)) else: None
+    match r:
+        case Ok(v): "ok {v}"
+        case Err(e): "err {e}"
+        case nil: "none"
+
+fn some_record_none(n: i64) -> text:
+    val r = if n < 3: Some(rp(n)) else: None
+    match r:
+        case Ok(p): "ok {p.a} {p.t}"
+        case Err(q): "err {q.a} {q.t}"
+        case None: "none"
+
+fn some_float_nil(n: i64) -> text:
+    val r = if n < 3: Some(rf(n)) else: None
+    match r:
+        case Ok(f): "ok {f + 1.0}"
+        case Err(b): "err {b}"
+        case nil: "none"
+
+fn some_enum_none(n: i64) -> text:
+    val r = if n < 3: Some(es(n)) else: None
+    match r:
+        case A(v): "a {v}"
+        case B(t): "b {t}"
+        case None: "none"
+
+fn some_enum_nil(n: i64) -> text:
+    val r = if n < 3: Some(es(n)) else: None
+    match r:
+        case A(v): "a {v}"
+        case B(t): "b {t}"
+        case nil: "none"
+
+fn some_hold_none(n: i64) -> text:
+    val r = if n < 3: Some(hf(n)) else: None
+    match r:
+        case Full(f): "full {f + 1.0}"
+        case Bare: "bare"
+        case None: "none"
+
+fn some_hold_nil(n: i64) -> text:
+    val r = if n < 3: Some(hf(n)) else: None
+    match r:
+        case Full(f): "full {f + 1.0}"
+        case Bare: "bare"
+        case nil: "none"
+
+fn tuple_none(n: i64) -> text:
+    val t = (mk(n), 2)
+    match t.0:
+        case Ok(v): "ok {v}"
+        case Err(e): "err {e}"
+        case None: "none"
+
+fn tuple_split_nil(n: i64) -> text:
+    val (r, k) = (mk(n), 2)
+    match r:
+        case Ok(v): "ok {v}"
+        case Err(e): "err {e}"
+        case nil: "none"
+
+fn dict_none(n: i64) -> text:
+    val d = {1: mk(1), 2: mk(2), 3: mk(3)}
+    match d[n]:
+        case Ok(v): "ok {v}"
+        case Err(e): "err {e}"
+        case None: "none"
+
+fn list_push_nil(n: i64) -> text:
+    var xs: [Result<i64, text>?] = []
+    xs.push(mk(n))
+    match xs[0]:
+        case Ok(v): "ok {v}"
+        case Err(e): "err {e}"
+        case nil: "none"
+
+fn opt_gen_none(n: i64) -> text:
+    match opt(rs(n), n < 3):
+        case Ok(v): "ok {v}"
+        case Err(e): "err {e}"
+        case None: "none"
+
+fn some_direct_none(n: i64) -> text:
+    val r = Some(es(n))
+    match r:
+        case A(v): "a {v}"
+        case B(t): "b {t}"
+        case None: "none"
+
+fn some_block_nil(n: i64) -> text:
+    val r = if n < 3:
+        val k = n
+        mk(k)
+    else:
+        None
+    match r:
+        case Ok(v): "ok {v}"
+        case Err(e): "err {e}"
+        case nil: "none"
+
+fn comp_none(n: i64) -> text:
+    val xs = [for i in [n]: mk(i)]
+    match xs[0]:
+        case Ok(v): "ok {v}"
+        case Err(e): "err {e}"
+        case None: "none"
+
+fn mapped_nil(n: i64) -> text:
+    val xs = [n].map(\x: mk(x))
+    match xs[0]:
+        case Ok(v): "ok {v}"
+        case Err(e): "err {e}"
+        case nil: "none"
+
+fn early_none(n: i64) -> text:
+    val r = if n > 9: return "x" else: mk(n)
+    match r:
+        case Ok(v): "ok {v}"
+        case Err(e): "err {e}"
+        case None: "none"
+
+fn twice_none(n: i64) -> text:
+    val r = if n < 4: Some(mk(n)) else: None
+    match r:
+        case Ok(v): "ok {v}"
+        case Err(e): "err {e}"
+        case None: "none"
+        case _: "inner_none"
+
+fn twice_nil(n: i64) -> text:
+    val r = if n < 4: Some(mk(n)) else: None
+    match r:
+        case Ok(v): "ok {v}"
+        case Err(e): "err {e}"
+        case nil: "none"
+        case _: "inner_none"
+
+fn gen_param_none<T>(x: T) -> text:
+    match x:
+        case Ok(_): "ok"
+        case Err(_): "err"
+        case None: "none"
+        case _: "other"
+
+fn any_param_nil(x: Any) -> text:
+    match x:
+        case Ok(_): "ok"
+        case Err(_): "err"
+        case nil: "none"
+        case _: "other"
+
+fn run_all() -> text:
+    var s = ""
+    s = s + "call_none: {some_call_none(1)} | {some_call_none(2)} | {some_call_none(3)}\n"
+    s = s + "call_nil: {some_call_nil(1)} | {some_call_nil(2)} | {some_call_nil(3)}\n"
+    s = s + "rec_none: {some_record_none(1)} | {some_record_none(2)} | {some_record_none(3)}\n"
+    s = s + "flt_nil: {some_float_nil(1)} | {some_float_nil(2)} | {some_float_nil(3)}\n"
+    s = s + "enum_none: {some_enum_none(1)} | {some_enum_none(2)} | {some_enum_none(3)}\n"
+    s = s + "enum_nil: {some_enum_nil(1)} | {some_enum_nil(2)} | {some_enum_nil(3)}\n"
+    s = s + "hold_none: {some_hold_none(1)} | {some_hold_none(2)} | {some_hold_none(3)}\n"
+    s = s + "hold_nil: {some_hold_nil(1)} | {some_hold_nil(2)} | {some_hold_nil(3)}\n"
+    s = s + "tup_none: {tuple_none(1)} | {tuple_none(2)} | {tuple_none(3)}\n"
+    s = s + "split_nil: {tuple_split_nil(1)} | {tuple_split_nil(2)} | {tuple_split_nil(3)}\n"
+    s = s + "dict_none: {dict_none(1)} | {dict_none(2)} | {dict_none(3)}\n"
+    s = s + "push_nil: {list_push_nil(1)} | {list_push_nil(2)} | {list_push_nil(3)}\n"
+    s = s + "opt_none: {opt_gen_none(1)} | {opt_gen_none(2)} | {opt_gen_none(3)}\n"
+    s = s + "direct_none: {some_direct_none(1)} | {some_direct_none(2)}\n"
+    s = s + "block_nil: {some_block_nil(1)} | {some_block_nil(2)} | {some_block_nil(3)}\n"
+    s = s + "comp_none: {comp_none(1)} | {comp_none(2)} | {comp_none(3)}\n"
+    s = s + "mapped_nil: {mapped_nil(1)} | {mapped_nil(2)} | {mapped_nil(3)}\n"
+    s = s + "early_none: {early_none(1)} | {early_none(2)} | {early_none(3)}\n"
+    s = s + "twice_none: {twice_none(1)} | {twice_none(2)} | {twice_none(3)} | {twice_none(4)}\n"
+    s = s + "twice_nil: {twice_nil(1)} | {twice_nil(2)} | {twice_nil(3)} | {twice_nil(4)}\n"
+    s = s + "gen_none: {gen_param_none(rs(1))} | {gen_param_none(rs(2))} | {gen_param_none(mk(1))} | {gen_param_none(mk(2))} | {gen_param_none(mk(3))} | {gen_param_none(3)} | {gen_param_none(9)}\n"
+    s = s + "any_nil: {any_param_nil(rs(1))} | {any_param_nil(rs(2))} | {any_param_nil(mk(1))} | {any_param_nil(mk(2))} | {any_param_nil(mk(3))} | {any_param_nil(nil)} | {any_param_nil(3)} | {any_param_nil(9)}\n"
+    s
+"""
+
+val EXPECTED =
+    "call_none: ok 11 | err bad | none\n" +
+    "call_nil: ok 11 | err bad | none\n" +
+    "rec_none: ok 7 x | err 8 y | none\n" +
+    "flt_nil: ok 3.5 | err true | none\n" +
+    "enum_none: a 11 | b bad | none\n" +
+    "enum_nil: a 11 | b bad | none\n" +
+    "hold_none: full 3.5 | bare | none\n" +
+    "hold_nil: full 3.5 | bare | none\n" +
+    "tup_none: ok 11 | err bad | none\n" +
+    "split_nil: ok 11 | err bad | none\n" +
+    "dict_none: ok 11 | err bad | none\n" +
+    "push_nil: ok 11 | err bad | none\n" +
+    "opt_none: ok 11 | err bad | none\n" +
+    "direct_none: a 11 | b bad\n" +
+    "block_nil: ok 11 | err bad | none\n" +
+    "comp_none: ok 11 | err bad | none\n" +
+    "mapped_nil: ok 11 | err bad | none\n" +
+    "early_none: ok 11 | err bad | none\n" +
+    "twice_none: ok 11 | err bad | inner_none | none\n" +
+    "twice_nil: ok 11 | err bad | inner_none | none\n" +
+    "gen_none: ok | err | ok | err | none | other | other\n" +
+    "any_nil: ok | err | ok | err | none | none | other | other\n"
+
+fn interpreted(source: text) -> text:
+    val module = parse_full_frontend(source + "fn main() -> text: run_all()\n", "untyped_none_repro.spl", "untyped_none_repro", Logger(level: 0))
+    var lowering = HirLowering.with_filename("untyped_none_repro.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "no text"
+        case Err(e): "error: " + e.message
+
+fn compiled(source: text) -> text:
+    val _ = env_set("SIMPLE_MEM_HARDEN", "1")
+    native_program_output(source + "fn main():\n    print run_all()\n", "opt_enum_untyped_none_repro")
+
+describe "untyped optional Result/enum match with None and nil arms (reproducer)":
+    it "compiles and matches present variants and None/nil in a native program":
+        expect(compiled(REPRO_BODY)).to_equal(EXPECTED + "\n")
+
+    it "matches present variants and None/nil identically in the interpreter":
+        expect(interpreted(REPRO_BODY)).to_equal(EXPECTED)
