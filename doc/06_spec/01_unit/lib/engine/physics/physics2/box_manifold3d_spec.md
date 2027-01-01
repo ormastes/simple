@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 14 | 14 | 0 | 0 |
+| 15 | 15 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -290,7 +290,7 @@ expect(world.constraints.count).to_equal(4)
 
 #### does not throw a deeply sunk box out of the floor
 
-- Start 0.1 deep, without gravity, and solve the contacts for half a second
+- Start 0.1 deep and solve the contacts for half a second
    - Expected: world.constraints.count equals `4`
    - Expected: highest > 0.9899 is true
    - Expected: highest < 0.9901 is true
@@ -304,7 +304,7 @@ Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 # @req REQ-SSPEC-LIB
-step("Start 0.1 deep, without gravity, and solve the contacts for half a second")
+step("Start 0.1 deep and solve the contacts for half a second")
 var world = floor_world()
 add_cube(world, 2, 2.0, 0.9, 1.0)
 var highest = 0.0
@@ -381,6 +381,38 @@ print "above the platform {above}"
 # oracle: touching is 1.0; slop + spring reach = 0.02 may be lost
 expect(above > 0.975).to_equal(true)
 expect(above <= 1.0).to_equal(true)
+```
+
+</details>
+
+#### parts overlapping boxes gently in very small steps
+
+- Sink a box into the floor and another into it, and take 300 steps of 10 microseconds
+   - Expected: fastest < 1.0 is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 15 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SSPEC-LIB
+step("Sink a box into the floor and another into it, and take 300 steps of 10 microseconds")
+var world = floor_world()
+world.config.sub_steps = 1
+add_cube(world, 2, 2.0, 0.9, 1.0)
+add_cube(world, 3, 2.0, 1.85, 1.0)
+var fastest = 0.0
+for _i in 0..300:
+    world.fixed_step(0.00001)
+    val v = math_abs(world.bodies.vel_y[2])
+    if v > fastest: fastest = v
+print "fastest {fastest}"
+# oracle: gravity alone gives 9.81 * 0.003 = 0.03 m/s; the springs part bodies
+# with at most 1 m/s and the last pass takes that out again
+expect(fastest < 1.0).to_equal(true)
 ```
 
 </details>
@@ -563,8 +595,8 @@ expect(logs[0]).to_equal(logs[1])
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 14 |
-| Active scenarios | 14 |
+| Total scenarios | 15 |
+| Active scenarios | 15 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
