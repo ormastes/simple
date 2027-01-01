@@ -27,6 +27,8 @@ use std.nogc_sync_mut.spec.env_detect.{_detect_platform_os, get_architecture}
 use std.nogc_async_mut.env.platform.{detect_os, detect_arch, get_temp_dir}
 use std.common.elf.elf_image_v1.{elf_image_u16_le_v1, elf_image_u32_le_v1, elf_image_u64_le_v1}
 use std.common.text_bytes.{bytes_to_text}
+use compiler.backend.llvm_backend_tools.{extract_symbols_nm, extract_symbols_nm_output_v1}
+use compiler.backend.backend.backend_types.{CompiledSymbolKind}
 
 fn _spec_extract_elf64_defined_syms(bytes: [u8]) -> [text]:
     val n = bytes.len()
@@ -138,6 +140,70 @@ describe "Zero-fork compiler tooling and pure-i64 interpreter fast path":
             expect(elf_syms.contains("ext_undef:F")).to_equal(false)
             expect(nm_out).to_contain(" T g_pub")
 
+    it "extracts Mach-O64 object symbols in memory without spawning nm with exact nm parity":
+        if host_os() == "macos":
+            val tmp_root = get_temp_dir().replace("\\", "/")
+            val scratch = secure_temp_dir(tmp_root, "spipe-machosym-").unwrap()
+            val c_path = scratch + "/fixture.c"
+            val obj_path = scratch + "/fixture.o"
+            val weak_c = scratch + "/weak.c"
+            val weak_obj = scratch + "/weak.o"
+            val c_code = "extern int ext_undef(int);\nint g_data = 42;\nint g_bss = 0;\nstatic int s_data = 7;\nstatic int s_bss = 0;\nconst int g_ro = 99;\nint g_pub(int x) { return x + s_data + s_bss + g_data + g_bss + g_ro + ext_undef(x); }\n"
+            val weak_code = "__attribute__((weak)) int g_weak(void) { return 1; }\nint g_call(void) { return g_weak(); }\n"
+            expect(file_write(c_path, c_code)).to_equal(true)
+            expect(file_write(weak_c, weak_code)).to_equal(true)
+            val (_, _, cc_rc) = process_run("clang", ["-c", "-O0", c_path, "-o", obj_path])
+            val (_, _, wcc_rc) = process_run("clang", ["-c", "-O0", weak_c, "-o", weak_obj])
+            expect(cc_rc).to_equal(0)
+            expect(wcc_rc).to_equal(0)
+
+            val (nm_out, _, nm_rc) = process_run("/usr/bin/nm", [obj_path])
+            expect(nm_rc).to_equal(0)
+            val expected_syms = extract_symbols_nm_output_v1(nm_out)
+
+            step("shadow nm with failing executable to prove zero-fork Mach-O64 fast path")
+            val poison_dir = scratch + "/poison"
+            val (_, _, mk_rc) = process_run("/bin/mkdir", ["-p", poison_dir])
+            expect(mk_rc).to_equal(0)
+            val fake_nm = poison_dir + "/nm"
+            expect(file_write(fake_nm, "#!/bin/sh\nexit 99\n")).to_equal(true)
+            val (_, _, ch_rc) = process_run("/bin/chmod", ["+x", fake_nm])
+            expect(ch_rc).to_equal(0)
+
+            val orig_path = env_get("PATH")
+            env_set_process("PATH", poison_dir + ":" + orig_path)
+            val actual_syms = extract_symbols_nm(obj_path)
+            env_set_process("PATH", orig_path)
+
+            var actual_tags: [text] = []
+            for sym in actual_syms:
+                val tag = if sym.kind == CompiledSymbolKind.Function: "F" elif sym.kind == CompiledSymbolKind.Data: "D" else: "C"
+                actual_tags.push(sym.name + ":" + tag)
+            var expected_tags: [text] = []
+            for sym in expected_syms:
+                val tag = if sym.kind == CompiledSymbolKind.Function: "F" elif sym.kind == CompiledSymbolKind.Data: "D" else: "C"
+                expected_tags.push(sym.name + ":" + tag)
+
+            expect(actual_tags.len()).to_equal(expected_tags.len())
+            for etag in expected_tags:
+                expect(actual_tags.contains(etag)).to_equal(true)
+            expect(actual_tags.contains("_g_pub:F")).to_equal(true)
+            expect(actual_tags.contains("_g_data:D")).to_equal(true)
+            expect(actual_tags.contains("_s_data:D")).to_equal(true)
+            expect(actual_tags.contains("_s_bss:D")).to_equal(true)
+            expect(actual_tags.contains("_g_bss:D")).to_equal(false)
+            expect(actual_tags.contains("_g_ro:C")).to_equal(false)
+            expect(actual_tags.contains("_ext_undef:F")).to_equal(false)
+
+            step("verify weak Mach-O64 symbols fail-closed to host nm")
+            val weak_syms = extract_symbols_nm(weak_obj)
+            var weak_names: [text] = []
+            for sym in weak_syms:
+                weak_names.push(sym.name)
+            val _rm = dir_remove(scratch, true)
+            expect(weak_names.contains("_g_weak")).to_equal(true)
+            expect(weak_names.contains("_g_call")).to_equal(true)
+
     it "detects host OS and architecture via cached runtime helpers without repeat forks":
         if host_os() == "linux":
             step("env_detect and env.platform report consistent host OS and architecture")
@@ -159,10 +225,12 @@ describe "Zero-fork compiler tooling and pure-i64 interpreter fast path":
         expect(pops).to_contain("execvp/posix_spawnp")
         expect(pops.contains("_process_run_raw(\"which\"")).to_equal(false)
 
-        step("llvm_backend_tools.spl uses _extract_symbols_elf_bytes_v1 fast path")
+        step("llvm_backend_tools.spl uses _extract_symbols_elf_bytes_v1 and _extract_symbols_macho64_bytes_v1 fast paths")
         val lbt = file_read("src/compiler/70.backend/backend/llvm_backend_tools.spl") ?? ""
         expect(lbt).to_contain("fn _extract_symbols_elf_bytes_v1(")
         expect(lbt).to_contain("if val elf_syms = _extract_symbols_elf_bytes_v1(")
+        expect(lbt).to_contain("fn _extract_symbols_macho64_bytes_v1(")
+        expect(lbt).to_contain("fn _extract_symbols_object_bytes_v1(")
 
         step("crt_discovery.spl probes standard GCC dirs before spawning clang -print-file-name")
         val crt = file_read("src/compiler/70.backend/linker/crt_discovery.spl") ?? ""

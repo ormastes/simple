@@ -151,6 +151,90 @@ pub struct ReaderSourceCleanup {
     pub fallback_copy: Option<cranelift_codegen::ir::Value>,
 }
 
+/// Bounds the RPO distance between a Cranelift `Variable` definition and its
+/// uses in multi-thousand-block functions so `cranelift_codegen::verify_function`'s
+/// `DominatorTree::block_dominates` idom-chain walk stays linear instead of O(B^2).
+/// Inactive (zero heap allocation, zero IR changes) while `num_blocks() <= 128`.
+#[derive(Default)]
+pub struct BlockVisitOrder {
+    next_step: u32,
+    order: Vec<u32>,
+}
+
+impl BlockVisitOrder {
+    pub const MAX_DOM_DISTANCE: u32 = 128;
+
+    #[inline]
+    pub fn record(&mut self, block: cranelift_codegen::ir::Block) -> u32 {
+        let idx = block.as_u32() as usize;
+        if idx >= self.order.len() {
+            self.order.resize(idx + 1, 0);
+        }
+        let cur = self.order[idx];
+        if cur != 0 {
+            cur
+        } else {
+            self.next_step += 1;
+            self.order[idx] = self.next_step;
+            self.next_step
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, block: cranelift_codegen::ir::Block) -> u32 {
+        self.order.get(block.as_u32() as usize).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn maybe_anchor_var(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        var: Variable,
+        val: cranelift_codegen::ir::Value,
+        entry_block: cranelift_codegen::ir::Block,
+    ) -> cranelift_codegen::ir::Value {
+        if builder.func.dfg.num_blocks() <= Self::MAX_DOM_DISTANCE as usize {
+            return val;
+        }
+        let Some(cur_block) = builder.current_block() else {
+            return val;
+        };
+        let cur_step = self.record(cur_block);
+        let def_block = match builder.func.dfg.value_def(val) {
+            cranelift_codegen::ir::ValueDef::Result(inst, _) => builder.func.layout.inst_block(inst),
+            cranelift_codegen::ir::ValueDef::Param(b, _) => Some(b),
+            cranelift_codegen::ir::ValueDef::Union(_, _) => None,
+        };
+        let Some(db) = def_block else {
+            return val;
+        };
+        let def_step = if db == entry_block {
+            1
+        } else {
+            let s = self.get(db);
+            if s == 0 { cur_step } else { s }
+        };
+        if cur_step.saturating_sub(def_step) <= Self::MAX_DOM_DISTANCE {
+            return val;
+        }
+        let ty = builder.func.dfg.value_type(val);
+        let anchored = if ty.is_int() && ty.bits() <= 64 {
+            let zero = builder.ins().iconst(ty, 0);
+            builder.ins().iadd(val, zero)
+        } else if ty == types::F64 {
+            let bits = builder.ins().bitcast(types::I64, MemFlags::new(), val);
+            builder.ins().bitcast(types::F64, MemFlags::new(), bits)
+        } else if ty == types::F32 {
+            let bits = builder.ins().bitcast(types::I32, MemFlags::new(), val);
+            builder.ins().bitcast(types::F32, MemFlags::new(), bits)
+        } else {
+            return val;
+        };
+        builder.def_var(var, anchored);
+        anchored
+    }
+}
+
 /// Context for instruction compilation, holding all state needed to compile MIR instructions.
 pub struct InstrContext<'a, M: Module> {
     pub module: &'a mut M,
@@ -312,6 +396,7 @@ pub struct InstrContext<'a, M: Module> {
     /// test left their code without the runtime error checks. False for AOT
     /// object backends. See `helpers::jit_reports_runtime_errors`.
     pub jit_runtime_errors: bool,
+    pub block_visit_order: &'a mut BlockVisitOrder,
 }
 
 impl<'a, M: Module> InstrContext<'a, M> {
@@ -459,6 +544,7 @@ impl<'a, M: Module> InstrContext<'a, M> {
             baremetal: false,
             fam_arrays: false,
             jit_runtime_errors: false,
+            block_visit_order: Box::leak(Box::default()),
         }
     }
 }

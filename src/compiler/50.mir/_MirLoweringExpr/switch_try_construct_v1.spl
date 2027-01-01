@@ -778,6 +778,7 @@ impl MirLowering:
         self.builder = b
         var payload_local = LocalId(id: 0)
         var has_payload = false
+        var lit_raw_f64_payload = false
         if payload_values.len() == 1:
             payload_local = lowered_payload_values[0]
             if self.m6_value_ownership_enabled_v1() and not self.m6_in_pointer_identity_context_v1() and not self.builder.current_block_has_explicit_terminator():
@@ -809,6 +810,10 @@ impl MirLowering:
                                     payload_local = self.coerce_native_trait_object(payload_local, lit_arg_coerce, lit_trait_slot, copy_place)
                         case _: ()
             payload_local = self.box_enum_u64_payload_if_needed(payload_local, expected_u64)
+            if val lit_pre_ty = self.local_mir_type_of(payload_local):
+                match lit_pre_ty.kind:
+                    case MirTypeKind.F64 | MirTypeKind.F32: lit_raw_f64_payload = true
+                    case _: ()
             payload_local = self.bitcast_float_enum_payload(payload_local)
             has_payload = true
             # Same struct-value chain fix as lower_enum_construct_named
@@ -829,8 +834,9 @@ impl MirLowering:
             var bz = self.builder
             payload_local = bz.emit_const_int(0)
             self.builder = bz
+        val lit_ctor_sym = if lit_raw_f64_payload: "rt_enum_new_raw_f64" else: self.enum_constructor_symbol_v1(enum_name, variant)
         val func_operand = MirOperand(kind: MirOperandKind.Const(
-            MirConstValue.Str(self.enum_constructor_symbol_v1(enum_name, variant)),
+            MirConstValue.Str(lit_ctor_sym),
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
         ), call_origin: MirCallOrigin.Runtime)
         var payload_moves = payload_values.len() > 1
@@ -1118,6 +1124,7 @@ impl MirLowering:
         b.emit_const(disc_local, MirConstValue.Int(disc), MirType(kind: MirTypeKind.I32))
         self.builder = b
         var payload_local = LocalId(id: 0)
+        var named_raw_f64_payload = false
         var option_payload_type: HirType? = None
         var result_payload_type: HirType? = None
         if payload_values.len() == 1:
@@ -1191,6 +1198,10 @@ impl MirLowering:
                 # Before a u64 is boxed or a decimal number turns into its bits.
                 result_payload_type = self.untyped_result_ctor_payload_witness(payload_local, arg0_value)
             payload_local = self.box_enum_u64_payload_if_needed(payload_local, expected_u64)
+            if val named_pre_ty = self.local_mir_type_of(payload_local):
+                match named_pre_ty.kind:
+                    case MirTypeKind.F64 | MirTypeKind.F32: named_raw_f64_payload = true
+                    case _: ()
             payload_local = self.bitcast_float_enum_payload(payload_local)
             # Struct-value chain fix: a single-field payload (`Ok(make(3))`,
             # `Circle(make_point())`) may itself be a struct VALUE. Record
@@ -1217,8 +1228,9 @@ impl MirLowering:
             var bz = self.builder
             payload_local = bz.emit_const_int(0)
             self.builder = bz
+        val named_ctor_sym = if named_raw_f64_payload: "rt_enum_new_raw_f64" else: self.enum_constructor_symbol_v1(enum_name, variant)
         val func_operand = MirOperand(kind: MirOperandKind.Const(
-            MirConstValue.Str(self.enum_constructor_symbol_v1(enum_name, variant)),
+            MirConstValue.Str(named_ctor_sym),
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType(kind: MirTypeKind.I32), MirType(kind: MirTypeKind.I32), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
         ), call_origin: MirCallOrigin.Runtime)
         var payload_moves = payload_values.len() > 1
@@ -1370,9 +1382,16 @@ impl MirLowering:
             return self.builder.emit_const_int(0)
         if payload_ty != None and (payload_ty ?? MirType.i64()).kind == MirTypeKind.U64:
             payload_local = self.box_u64_runtime_value(payload_local)
+        var typed_res_raw_f64 = false
+        if val pty = payload_ty:
+            match pty.kind:
+                case MirTypeKind.F64 | MirTypeKind.F32:
+                    typed_res_raw_f64 = true
+                    payload_local = self.bitcast_float_enum_payload(payload_local)
+                case _: ()
 
         val func_operand = MirOperand(kind: MirOperandKind.Const(
-            MirConstValue.Str("rt_enum_new"),
+            MirConstValue.Str(if typed_res_raw_f64: "rt_enum_new_raw_f64" else: "rt_enum_new"),
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(
                 params: [MirType(kind: MirTypeKind.I32), MirType(kind: MirTypeKind.I32), MirType.i64()],
                 return_type: result_mir_type,
@@ -1630,6 +1649,12 @@ impl MirLowering:
             if construct_type_param_names.len() > 0:
                 instance_is_generic = true
         var construct_bindings: Dict<text, HirType> = {}
+        # Authoritative bindings from explicit type args or already-lowered
+        # fields; tentative pre-scan bindings (for callback fields lowered
+        # before later value fields) may be refined once the field itself is
+        # lowered (e.g. nested `[[1, 2]]` carries flat `[i64]` before lowering
+        # and full `[[i64]]` after `lower_array_lit`).
+        var authoritative_bindings: Dict<text, HirType> = {}
         # What a stored `T` value of a generic body binds (`T` itself). Kept
         # apart: `construct_bindings` holds instantiated types only.
         var open_bindings: Dict<text, HirType> = {}
@@ -1646,6 +1671,7 @@ impl MirLowering:
                         case HirTypeKind.Error | HirTypeKind.Infer(_, _): ()
                         case _:
                             construct_bindings[construct_type_param_names[explicit_i]] = explicit_arg
+                            authoritative_bindings[construct_type_param_names[explicit_i]] = explicit_arg
                 explicit_i = explicit_i + 1
         if construct_type_param_names.len() > 0:
             var pre_fi = 0
@@ -2123,7 +2149,14 @@ impl MirLowering:
                 if fi < field_hir_types.len():
                     if construct_type_param_names.len() > 0:
                         # Bind before coercion/boxing replaces the value local.
+                        # Authoritative post-lowering field types refine any
+                        # tentative pre-scan binding (e.g. nested `[[1, 2]]`).
                         val chosen_source_hir = self.construct_field_source_hir_type(chosen, v, chosen.span)
+                        authoritative_bindings = self.bind_struct_type_params(field_hir_types[fi], chosen_source_hir, construct_type_param_names, authoritative_bindings)
+                        for tp_auth in construct_type_param_names:
+                            val tp_auth_name: text = tp_auth
+                            if authoritative_bindings.has(tp_auth_name):
+                                construct_bindings[tp_auth_name] = authoritative_bindings[tp_auth_name]
                         construct_bindings = self.bind_struct_type_params(field_hir_types[fi], chosen_source_hir, construct_type_param_names, construct_bindings)
                         open_bindings = self.bind_struct_type_params(field_hir_types[fi], chosen_source_hir, construct_type_param_names, open_bindings, true)
                     v = self.coerce_native_trait_assignment(v, chosen.kind, field_hir_types[fi], chosen.span)
@@ -2288,6 +2321,7 @@ impl MirLowering:
                                 unboxed_field_type = Some(self.param_word_field_type_v1())
                     if field_hir_types[fi].kind == HirTypeKind.Any:
                         v = self.tag_any_field_value_v1(v)
+                    self.check_list_for_slot_v1(chosen, v, field_hir_types[fi])
                     v = self.list_of_typed_array_v1(chosen.kind, v, Some(field_hir_types[fi])) ?? v
                     if erased_owner_state == 1:
                         match field_hir_types[fi].kind:
@@ -2317,7 +2351,7 @@ impl MirLowering:
                 var site_f_copied = false
                 val site_f_allowed = not self.nogc_strict and not self.current_fn_is_no_alloc and self.current_gpu_kernel_target == "" and not self.m6_module_or_target_is_noalloc_v1() and not self.m6_in_pointer_identity_context_v1()
                 if site_f_allowed and fi < field_hir_types.len():
-                    var site_f_hir = field_hir_types[fi]
+                    var site_f_hir = self.declared_field_type_in_current_table(struct_name, fi, field_hir_types[fi])
                     if self.hir_type_is_bare_type_param(site_f_hir):
                         var sf_tp_name = ""
                         match site_f_hir.kind:

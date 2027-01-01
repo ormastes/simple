@@ -70,6 +70,9 @@ pub(super) struct FunctionContext {
     /// lowering needs this metadata to preserve Result<T, E>.ok / .err.
     /// Slots keep shadowed bindings distinct.
     pub result_projection_types: HashMap<usize, (TypeId, TypeId)>,
+    /// `val`s that hold a top-level function, or a lambda whose captures no two
+    /// threads can share a part of. Any other function value is refused by `spawn`.
+    pub thread_safe_functions: std::collections::HashSet<usize>,
     /// Declared trait identity of the PAYLOAD of an `Option<Trait>` local
     /// (`reducer: Ident?`), keyed by local slot. Never stored on the optional
     /// local itself (`reducer.is_some()` must not qualify as `Ident.is_some`);
@@ -176,6 +179,10 @@ pub(super) struct FunctionContext {
     /// `if`/`match` arm of it), where a final bare expression is the implicit
     /// return value of the function.
     pub in_tail_block: bool,
+    /// True when the enclosing function declares an explicit non-void return
+    /// type (`-> T` where `T` is neither `()` nor `nil`), so a trailing
+    /// `if`/`elif`/`else` chain in `in_tail_block` yields a value.
+    pub has_declared_value_return: bool,
     /// True when the enclosing function carries a GPU device-kernel attribute
     /// (`@gpu`, `@gpu_kernel`, `@kernel`, `@cuda_kernel`, `@opencl_kernel`).
     pub is_gpu_kernel: bool,
@@ -205,6 +212,7 @@ impl FunctionContext {
             local_type_names: HashMap::new(),
             local_lambda_unit_sigs: HashMap::new(),
             result_projection_types: HashMap::new(),
+            thread_safe_functions: std::collections::HashSet::new(),
             optional_trait_payloads: HashMap::new(),
             narrowed_option_views: HashMap::new(),
             narrowed_view_payloads: HashMap::new(),
@@ -230,6 +238,7 @@ impl FunctionContext {
             tested_accessor_reads: HashSet::new(),
             initialized_val_locals: std::collections::HashSet::new(),
             in_tail_block: false,
+            has_declared_value_return: false,
             is_gpu_kernel: false,
             erased_runtime_value_locals: std::collections::HashSet::new(),
         }
@@ -255,6 +264,7 @@ impl FunctionContext {
             local_type_names: HashMap::new(),
             local_lambda_unit_sigs: HashMap::new(),
             result_projection_types: HashMap::new(),
+            thread_safe_functions: std::collections::HashSet::new(),
             optional_trait_payloads: HashMap::new(),
             narrowed_option_views: HashMap::new(),
             narrowed_view_payloads: HashMap::new(),
@@ -280,6 +290,7 @@ impl FunctionContext {
             tested_accessor_reads: HashSet::new(),
             initialized_val_locals: std::collections::HashSet::new(),
             in_tail_block: false,
+            has_declared_value_return: false,
             is_gpu_kernel: false,
             erased_runtime_value_locals: std::collections::HashSet::new(),
         }

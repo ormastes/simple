@@ -138,21 +138,47 @@ fn test_addition():
 
 #[test]
 fn test_multiple_decorators() {
-    let input = r#"
+    // `@slow` is a known test-metadata attribute (`KNOWN_ATTRIBUTE_NAMES` in
+    // `parser_impl/attributes.rs`), so it lands in `func.attributes` rather
+    // than `func.decorators`, just like `@io` lands in `func.effects`.
+    let with_attr = r#"
 @property_test(iterations: 500)
 @slow
 fn test_expensive_property(x: i64):
     expect(expensive_computation(x)).to_be_positive()
 "#;
 
-    let func = parse_and_get_function(input);
+    let func = parse_and_get_function(with_attr);
     assert!(func.is_property_test());
-    assert_eq!(func.decorators.len(), 2);
+    assert_eq!(func.decorators.len(), 1);
     assert!(
         has_decorator_named(&func, "property_test"),
-        "Should have @property_test"
+        "Should have @property_test decorator"
     );
-    assert!(has_decorator_named(&func, "slow"), "Should have @slow");
+    assert!(
+        func.attributes.iter().any(|a| a.name == "slow"),
+        "Should classify @slow as an attribute"
+    );
+
+    // Two non-attribute, non-effect decorators both land in `func.decorators`.
+    let two_decorators = r#"
+@property_test(iterations: 500)
+@custom_tag
+fn test_tagged_property(x: i64):
+    expect(expensive_computation(x)).to_be_positive()
+"#;
+
+    let tagged = parse_and_get_function(two_decorators);
+    assert!(tagged.is_property_test());
+    assert_eq!(tagged.decorators.len(), 2);
+    assert!(
+        has_decorator_named(&tagged, "property_test"),
+        "Should have @property_test decorator"
+    );
+    assert!(
+        has_decorator_named(&tagged, "custom_tag"),
+        "Should have @custom_tag decorator"
+    );
 }
 
 #[test]

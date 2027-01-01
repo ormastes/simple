@@ -3835,6 +3835,13 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
         (|evaluated, _env, _functions, _classes, _enums, _impl_methods| io::print::print_raw(evaluated))
             as ExternHandler,
     );
+    // `rt_println` through the same `sffi/diag.spl` wrapper shadowing: a program
+    // that imports it, however far away, calls the wrapper for `println`.
+    // Bug: seed_spec_println_deprecated_or_unregistered_rt_println_2026-12-24.
+    m.insert(
+        "rt_println",
+        (|evaluated, _env, _functions, _classes, _enums, _impl_methods| io::print::print(evaluated)) as ExternHandler,
+    );
     m.insert(
         "print_raw",
         (|evaluated, env, functions, classes, enums, impl_methods| {
@@ -3978,10 +3985,26 @@ pub(crate) fn call_runtime_symbol(
     // Evaluate all arguments upfront
     crate::perf_counters::bump(&crate::perf_counters::EXTERN_CALLS, 1);
     let t = crate::perf_counters::phase_start();
-    let evaluated: Vec<Value> = args
+    let mut evaluated: Vec<Value> = args
         .iter()
         .map(|a| evaluate_expr(&a.value, env, functions, classes, enums, impl_methods))
         .collect::<Result<Vec<_>, _>>()?;
+    if matches!(
+        name,
+        "print" | "println" | "print_raw" | "eprint" | "eprintln" | "eprint_raw" | "dprint"
+    ) {
+        for (arg, val) in args.iter().zip(evaluated.iter_mut()) {
+            if crate::interpreter::expr_is_optional_scalar_for_bare_display(
+                &arg.value,
+                env,
+                functions,
+                classes,
+                impl_methods,
+            ) {
+                *val = crate::interpreter::unwrap_optional_scalar_for_bare_display(val.clone());
+            }
+        }
+    }
     crate::perf_counters::phase_end(&crate::perf_counters::EXTERN_NS_ARGS, t);
 
     let t = crate::perf_counters::phase_start();

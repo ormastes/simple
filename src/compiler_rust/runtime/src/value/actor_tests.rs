@@ -255,14 +255,13 @@ fn test_actor_join() {
     assert!(ACTOR_RAN.load(Ordering::SeqCst));
 }
 
+// join of a value that is no actor ends the process: covered by
+// test/01_unit/compiler/seed/seed_jit_spawn_caller_values_spec.spl
 #[test]
-fn test_actor_join_invalid_actor() {
-    // Try to join non-actor value
-    let not_an_actor = RuntimeValue::from_int(42);
-    let result = rt_actor_join(not_an_actor);
-
-    // Should return 0 for failure
-    assert_eq!(result, 0);
+fn test_actor_join_twice_succeeds() {
+    let actor = rt_actor_spawn(flag_setting_actor as *const () as u64, RuntimeValue::NIL);
+    assert_eq!(rt_actor_join(actor), 1);
+    assert_eq!(rt_actor_join(actor), 1);
 }
 
 #[test]
@@ -408,4 +407,75 @@ fn test_actor_rejects_heap_context() {
     assert_eq!(actor, RuntimeValue::NIL);
     assert_eq!(CONTEXT_VALUE.load(Ordering::SeqCst), 0);
     rt_array_free(ctx);
+}
+
+#[test]
+fn test_rt_actor_spawn_join_reclaims_scheduler_and_prevents_aba() {
+    use crate::concurrency::{
+        scheduler_has_active_or_mailbox, scheduler_has_finished_join, scheduler_stats,
+    };
+
+    extern "C" fn noop_actor(_ctx: *const u8) {}
+
+    let mut prev_id = 0i64;
+    for _ in 0..256 {
+        let actor = rt_actor_spawn(noop_actor as *const () as u64, RuntimeValue::NIL);
+        assert!(actor.is_heap());
+        let id = rt_actor_id(actor);
+        assert!(id > prev_id, "actor IDs must never be reused (no ABA): {id} <= {prev_id}");
+        prev_id = id;
+
+        assert_eq!(rt_actor_join(actor), 1);
+        // Double join and post-join queries must remain safe.
+        assert_eq!(rt_actor_join(actor), 1);
+        assert_eq!(rt_actor_is_alive(actor), 0);
+        assert_eq!(rt_actor_try_send(actor, RuntimeValue::from_int(7)), 0);
+        assert_eq!(rt_actor_stop(actor), 0);
+
+        assert!(!scheduler_has_active_or_mailbox(id as usize));
+        assert!(!scheduler_has_finished_join(id as usize));
+    }
+
+    let (_, _, finished_len) = scheduler_stats();
+    assert!(finished_len <= 16, "finished_joins exceeded bound: {finished_len}");
+}
+
+#[test]
+fn test_rt_actor_detached_reclaims_channels_and_bounds_finished_joins() {
+    use crate::concurrency::{scheduler_has_active_or_mailbox, scheduler_stats};
+    use std::sync::atomic::AtomicUsize;
+
+    static DETACHED_DONE: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn detached_actor(_ctx: *const u8) {
+        DETACHED_DONE.fetch_add(1, Ordering::SeqCst);
+    }
+
+    const COUNT: usize = 64;
+    DETACHED_DONE.store(0, Ordering::SeqCst);
+    let mut actors = Vec::with_capacity(COUNT);
+
+    for _ in 0..COUNT {
+        let actor = rt_actor_spawn(detached_actor as *const () as u64, RuntimeValue::NIL);
+        assert!(actor.is_heap());
+        actors.push((rt_actor_id(actor) as usize, actor));
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while DETACHED_DONE.load(Ordering::SeqCst) < COUNT
+        || actors.iter().any(|&(id, _)| scheduler_has_active_or_mailbox(id))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "detached rt_actor_spawn entries were not reclaimed"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    for &(_, actor) in &actors {
+        assert_eq!(rt_actor_is_alive(actor), 0);
+        assert_eq!(rt_actor_try_send(actor, RuntimeValue::from_int(1)), 0);
+    }
+
+    let (_, _, finished_len) = scheduler_stats();
+    assert!(finished_len <= 16, "finished_joins exceeded bound: {finished_len}");
 }

@@ -1889,12 +1889,32 @@ fn compile_inline_array_set<M: Module>(
     }
 
     if let Some(byte_block) = byte_block {
+        // `value` is a tagged word, as `rt_array_set` takes it: decode an inline
+        // int before the byte store. Its raw low byte used to be stored, so
+        // `bytes.set(1, 9)` wrote 72. Anything else goes to the runtime, which
+        // decodes a wide integer and stops on a non-integer.
         builder.switch_to_block(byte_block);
+        let value_tag = builder.ins().band(value, tag_mask);
+        let is_inline_int = builder.ins().icmp_imm(IntCC::Equal, value_tag, 0);
+        let byte_store_block = builder.create_block();
+        let byte_call_block = builder.create_block();
+        builder
+            .ins()
+            .brif(is_inline_int, byte_store_block, &[], byte_call_block, &[]);
+        builder.seal_block(byte_block);
+        builder.switch_to_block(byte_store_block);
         let byte_ptr = builder.ins().iadd(data_ptr, normalized_index);
-        let byte_value = builder.ins().ireduce(types::I8, value);
+        let decoded = builder.ins().sshr_imm(value, 3);
+        let byte_value = builder.ins().ireduce(types::I8, decoded);
         builder.ins().store(MemFlags::new(), byte_value, byte_ptr, 0);
         builder.ins().jump(done_block, &[one]);
-        builder.seal_block(byte_block);
+        builder.seal_block(byte_store_block);
+        builder.set_cold_block(byte_call_block);
+        builder.switch_to_block(byte_call_block);
+        let set_ok = call_runtime_3(ctx, builder, "rt_array_set", array, index, value);
+        let set_ok64 = builder.ins().uextend(types::I64, set_ok);
+        builder.ins().jump(done_block, &[set_ok64]);
+        builder.seal_block(byte_call_block);
     }
 
     builder.switch_to_block(word_block);
@@ -3423,10 +3443,11 @@ fn maybe_packed_u64_store_word<M: Module>(
     if ctx.fam_arrays {
         return fast_val;
     }
-    // Unpacked arrays store RuntimeValues: inline 61-bit signed ints when round-trip exact,
-    // or a boxed `HeapUInt` via `rt_value_u64` so bits 60..63 are never dropped or sign-flipped.
-    let roundtrip = builder.ins().sshr_imm(tagged, 3);
-    let fits_inline = builder.ins().icmp(IntCC::Equal, roundtrip, word);
+    // Unpacked arrays store RuntimeValues: inline non-negative 60-bit ints (`value < 2^60`,
+    // matching `encode_unpacked_u64_slot` / `rt_core_value_u64_compact`), or a boxed `HeapUInt`
+    // via `rt_value_u64` so values in `[2^60, u64::MAX]` are never dropped or sign-flipped.
+    let high_bits = builder.ins().ushr_imm(word, 60);
+    let fits_inline = builder.ins().icmp_imm(IntCC::Equal, high_bits, 0);
     let fast_ok = builder.ins().bor(is_packed, fits_inline);
     fast_value_or_runtime_1(ctx, builder, fast_ok, fast_val, "rt_value_u64", word)
 }
@@ -3559,11 +3580,12 @@ fn compile_inline_typed_words_raw_data_at<M: Module>(
     Ok(true)
 }
 
-fn compile_inline_typed_words_u32_set<M: Module>(
+fn compile_inline_typed_words_set<M: Module>(
     ctx: &mut InstrContext<'_, M>,
     builder: &mut FunctionBuilder,
     dest: &Option<VReg>,
     args: &[VReg],
+    width: i64,
 ) -> InstrResult<bool> {
     if args.len() != 3 {
         return Ok(false);
@@ -3571,36 +3593,104 @@ fn compile_inline_typed_words_u32_set<M: Module>(
 
     let array = coerce_vreg_to_i64(ctx, builder, args[0]);
     let raw_index = coerce_vreg_to_i64(ctx, builder, args[1]);
-    let index = inline_numeric_arg_typed(ctx, builder, args[1], raw_index);
+    let index = if width == 4 {
+        inline_numeric_arg_typed(ctx, builder, args[1], raw_index)
+    } else {
+        raw_index
+    };
     // The stored value is a raw machine integer in compiled code (user-fn call
     // results carry no vreg_types entry, so the tagged-int heuristic would
     // false-positive on any multiple of 8 — e.g. color3d_pack results written
     // to the engine3d framebuffer arrived as value>>3).
     let value = coerce_vreg_to_i64(ctx, builder, args[2]);
-    let zero = builder.ins().iconst(types::I64, 0);
+    let index_is_unsigned = vreg_is_signed(ctx, args[1]) == Some(false);
     let false_value = builder.ins().iconst(types::I8, 0);
     let true_value = builder.ins().iconst(types::I8, 1);
     let ptr_mask = builder.ins().iconst(types::I64, !7i64);
-    let word_mask = builder.ins().iconst(types::I64, 0xFFFF_FFFF);
+    let ptr_bits = builder.ins().band(array, ptr_mask);
 
     let bounds_block = builder.create_block();
     let store_block = builder.create_block();
     let done_block = builder.create_block();
     builder.append_block_param(done_block, types::I8);
 
-    let ptr_bits = builder.ins().band(array, ptr_mask);
-    let len = array_len_i64(builder, ptr_bits, ctx.fam_arrays);
-    let index_is_negative = builder.ins().icmp(IntCC::SignedLessThan, index, zero);
-    let negative_index = builder.ins().iadd(len, index);
-    let normalized_index = builder.ins().select(index_is_negative, negative_index, index);
-    builder.ins().jump(bounds_block, &[]);
+    let tag = builder.ins().band_imm(array, 7);
+    let is_heap = builder.ins().icmp_imm(IntCC::Equal, tag, 1);
+
+    let header64 = if ctx.fam_arrays {
+        builder.ins().brif(is_heap, bounds_block, &[], done_block, &[false_value]);
+        None
+    } else {
+        let header_block = builder.create_block();
+        let other_header_block = builder.create_block();
+        builder.set_cold_block(other_header_block);
+        builder.ins().brif(is_heap, header_block, &[], done_block, &[false_value]);
+
+        // Byte 0 is the object type, byte 1 the gc flags (every target is
+        // little-endian): `Array` (2) with byte-packed (0x08) and f64-packed
+        // (0x80) both clear. One 16-bit load guards all three and also carries
+        // the `u64`-packed bit (0x10) for `width == 8`.
+        builder.switch_to_block(header_block);
+        builder.seal_block(header_block);
+        let header = builder.ins().load(types::I16, MemFlags::new(), ptr_bits, 0);
+        let header64 = builder.ins().uextend(types::I64, header);
+        let has_byte_trap = ctx.func_ids.contains_key("rt_typed_words_byte_write_trap")
+            || ctx.runtime_funcs.contains_key("rt_typed_words_byte_write_trap");
+        let has_f64_trap = ctx.func_ids.contains_key("rt_typed_f64_store_type_trap")
+            || ctx.runtime_funcs.contains_key("rt_typed_f64_store_type_trap");
+        let header_mask = 0x00ff
+            | if has_byte_trap { 0x0800 } else { 0 }
+            | if has_f64_trap { 0x8000 } else { 0 };
+        let masked_header = builder.ins().band_imm(header64, header_mask);
+        let is_word_array = builder.ins().icmp_imm(IntCC::Equal, masked_header, 0x0002);
+        builder
+            .ins()
+            .brif(is_word_array, bounds_block, &[], other_header_block, &[]);
+
+        builder.switch_to_block(other_header_block);
+        builder.seal_block(other_header_block);
+        let object_type = builder.ins().band_imm(header64, 0x00ff);
+        let is_array = builder.ins().icmp_imm(IntCC::Equal, object_type, 2);
+        if has_byte_trap || has_f64_trap {
+            let packed_trap_block = builder.create_block();
+            builder.set_cold_block(packed_trap_block);
+            builder
+                .ins()
+                .brif(is_array, packed_trap_block, &[], done_block, &[false_value]);
+            builder.switch_to_block(packed_trap_block);
+            builder.seal_block(packed_trap_block);
+            if has_byte_trap && has_f64_trap {
+                let byte_trap_block = builder.create_block();
+                let f64_trap_block = builder.create_block();
+                builder.set_cold_block(byte_trap_block);
+                builder.set_cold_block(f64_trap_block);
+                let byte_bit = builder.ins().band_imm(header64, 0x0800);
+                let is_bytes = builder.ins().icmp_imm(IntCC::NotEqual, byte_bit, 0);
+                builder.ins().brif(is_bytes, byte_trap_block, &[], f64_trap_block, &[]);
+                builder.switch_to_block(byte_trap_block);
+                builder.seal_block(byte_trap_block);
+                call_runtime_0(ctx, builder, "rt_typed_words_byte_write_trap");
+                builder.ins().jump(done_block, &[false_value]);
+                builder.switch_to_block(f64_trap_block);
+                builder.seal_block(f64_trap_block);
+                call_runtime_0(ctx, builder, "rt_typed_f64_store_type_trap");
+                builder.ins().jump(done_block, &[false_value]);
+            } else if has_byte_trap {
+                call_runtime_0(ctx, builder, "rt_typed_words_byte_write_trap");
+                builder.ins().jump(done_block, &[false_value]);
+            } else {
+                call_runtime_0(ctx, builder, "rt_typed_f64_store_type_trap");
+                builder.ins().jump(done_block, &[false_value]);
+            }
+        } else {
+            builder.ins().jump(done_block, &[false_value]);
+        }
+
+        Some(header64)
+    };
 
     builder.switch_to_block(bounds_block);
-    let ge_zero = builder
-        .ins()
-        .icmp(IntCC::SignedGreaterThanOrEqual, normalized_index, zero);
-    let lt_len = builder.ins().icmp(IntCC::SignedLessThan, normalized_index, len);
-    let in_bounds = builder.ins().band(ge_zero, lt_len);
+    let (normalized_index, in_bounds) = word_reader_bounds(builder, ptr_bits, index, index_is_unsigned, ctx.fam_arrays);
     brif_store_in_bounds(
         ctx,
         builder,
@@ -3615,30 +3705,30 @@ fn compile_inline_typed_words_u32_set<M: Module>(
     builder.seal_block(bounds_block);
 
     builder.switch_to_block(store_block);
-    if !ctx.fam_arrays {
-        // A byte-packed `[u8]` has no 8-byte slot: the store below wrote over
-        // the next 7 bytes. A typed word write into one is a runtime error
-        // (owner decision), as in rt_typed_words_u32_set.
-        // Bug: seed_jit_u8_array_into_i64_array_param_reads_zero_2026-11-27
-        let words_block = builder.create_block();
-        let trap_block = builder.create_block();
-        let is_bytes = byte_packed_condition(builder, ptr_bits);
-        builder.ins().brif(is_bytes, trap_block, &[], words_block, &[]);
-        builder.set_cold_block(trap_block);
-        builder.switch_to_block(trap_block);
-        builder.seal_block(trap_block);
-        call_runtime_0(ctx, builder, "rt_typed_words_byte_write_trap");
-        builder.ins().jump(done_block, &[false_value]);
-        builder.switch_to_block(words_block);
-        builder.seal_block(words_block);
-    }
-    trap_typed_word_store_into_packed_f64(ctx, builder, ptr_bits);
     let data_ptr = array_items_base(builder, ptr_bits, ctx.fam_arrays);
-    let slot_offset = builder.ins().imul_imm(normalized_index, 8);
+    let slot_offset = builder.ins().ishl_imm(normalized_index, 3);
     let slot_ptr = builder.ins().iadd(data_ptr, slot_offset);
-    let masked = builder.ins().band(value, word_mask);
-    let tagged = builder.ins().ishl_imm(masked, 3);
-    builder.ins().store(MemFlags::new(), tagged, slot_ptr, 0);
+    let stored = if width == 4 {
+        let masked = builder.ins().band_imm(value, 0xFFFF_FFFF);
+        builder.ins().ishl_imm(masked, 3)
+    } else if let Some(header64) = header64 {
+        // Reuse the already-loaded header word (bit 12 == gc_flags bit 0x10 == U64_PACKED).
+        // Unpacked slots take TAG_INT only for unsigned `value < 2^60` (matching
+        // `encode_unpacked_u64_slot` / `rt_core_value_u64_compact`); values `>= 2^60`
+        // (including `0xF000_0000_0000_0000..=u64::MAX`) box via `rt_value_u64` so they
+        // never sign-flip to negative inline ints.
+        let packed_bit = builder.ins().band_imm(header64, 0x1000);
+        let is_packed = builder.ins().icmp_imm(IntCC::NotEqual, packed_bit, 0);
+        let tagged = builder.ins().ishl_imm(value, 3);
+        let fast_val = builder.ins().select(is_packed, value, tagged);
+        let high_bits = builder.ins().ushr_imm(value, 60);
+        let fits_inline = builder.ins().icmp_imm(IntCC::Equal, high_bits, 0);
+        let fast_ok = builder.ins().bor(is_packed, fits_inline);
+        fast_value_or_runtime_1(ctx, builder, fast_ok, fast_val, "rt_value_u64", value)
+    } else {
+        maybe_packed_u64_store_word(ctx, builder, ptr_bits, value, width)
+    };
+    builder.ins().store(MemFlags::new(), stored, slot_ptr, 0);
     builder.ins().jump(done_block, &[true_value]);
     builder.seal_block(store_block);
 
@@ -4079,6 +4169,7 @@ fn compile_inline_bytes_u8_set<M: Module>(
     let tag_mask = builder.ins().iconst(types::I64, 7);
     let ptr_mask = builder.ins().iconst(types::I64, !7i64);
     let byte_mask = builder.ins().iconst(types::I64, 0xff);
+    let index_is_unsigned = vreg_is_signed(ctx, args[1]) == Some(false);
 
     let bounds_block = builder.create_block();
     let store_block = builder.create_block();
@@ -4105,14 +4196,20 @@ fn compile_inline_bytes_u8_set<M: Module>(
 
     builder.switch_to_block(bounds_block);
     let len = array_len_i64(builder, ptr_bits, ctx.fam_arrays);
-    let index_is_negative = builder.ins().icmp(IntCC::SignedLessThan, index, zero);
-    let negative_index = builder.ins().iadd(len, index);
-    let normalized_index = builder.ins().select(index_is_negative, negative_index, index);
-    let ge_zero = builder
-        .ins()
-        .icmp(IntCC::SignedGreaterThanOrEqual, normalized_index, zero);
-    let lt_len = builder.ins().icmp(IntCC::SignedLessThan, normalized_index, len);
-    let in_bounds = builder.ins().band(ge_zero, lt_len);
+    let (normalized_index, in_bounds) = if index_is_unsigned {
+        let lt_len = builder.ins().icmp(IntCC::UnsignedLessThan, index, len);
+        (index, lt_len)
+    } else {
+        let index_is_negative = builder.ins().icmp(IntCC::SignedLessThan, index, zero);
+        let negative_index = builder.ins().iadd(len, index);
+        let normalized_index = builder.ins().select(index_is_negative, negative_index, index);
+        let ge_zero = builder
+            .ins()
+            .icmp(IntCC::SignedGreaterThanOrEqual, normalized_index, zero);
+        let lt_len = builder.ins().icmp(IntCC::SignedLessThan, normalized_index, len);
+        let in_bounds = builder.ins().band(ge_zero, lt_len);
+        (normalized_index, in_bounds)
+    };
     brif_store_in_bounds(
         ctx,
         builder,
@@ -5419,7 +5516,10 @@ pub fn compile_call<M: Module>(
     {
         return Ok(());
     }
-    if sffi_name == "rt_typed_words_u32_set" && compile_inline_typed_words_u32_set(ctx, builder, dest, args)? {
+    if sffi_name == "rt_typed_words_u32_set" && compile_inline_typed_words_set(ctx, builder, dest, args, 4)? {
+        return Ok(());
+    }
+    if sffi_name == "rt_typed_words_u64_set" && compile_inline_typed_words_set(ctx, builder, dest, args, 8)? {
         return Ok(());
     }
     if sffi_name == "rt_typed_words_u32_push" && compile_inline_typed_words_push(ctx, builder, dest, args, 4)? {

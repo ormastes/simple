@@ -11,16 +11,24 @@
 use std.spec.*
 use std.common.incident.model_v1.*
 use std.common.incident.sdn_codec_v1.{incident_encode_sdn_v1}
-use std.common.types.{PortNumber}
-use std.io_runtime.{dir_remove_all, env_set, file_read, is_dir, time_now_unix_micros}
+use std.common.json.serializer.{json_escape_string}
+use std.common.string_core.{bytes_to_text}
+use std.common.types.{Millis, PortNumber}
+use std.io_runtime.{dir_create_all, dir_remove_all, env_set, file_exists, file_read, file_write, is_dir, time_now_monotonic_ms, time_now_unix_micros}
+use std.nogc_async_mut.concurrent.thread.{thread_sleep, thread_spawn_with_args}
+use std.nogc_sync_mut.http_client.{create_request, request_add_header, request_set_body, send_request_with_timeout}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
 use std.nogc_sync_mut.http_server.types.{HttpMethod, HttpRequest, HttpResponse, HttpStatus}
 use app.incident_report.server.*
 
 val TOKEN: text = "ingest-abcdefghijklmnopqrstuvwxyz"
 
+fn _listen(host: text, exposure: IncidentExposureV1) -> IncidentListenV1:
+    IncidentListenV1(host: host, port: PortNumber(value: 9971), exposure: exposure)
+
 fn _config(tag: text) -> IncidentServerConfigV1:
     IncidentServerConfigV1(spool_dir: "build/tmp_incident_server_{tag}_{time_now_unix_micros()}",
-        ingest_token: TOKEN, listen_port: PortNumber(value: 9971))
+        ingest_token: TOKEN, read_token: "", listen: _listen("127.0.0.1", IncidentExposureV1.LoopbackOnly))
 
 fn _record(occ: text, provider: text, summary: text) -> text:
     incident_encode_sdn_v1(IncidentRecordV1(
@@ -40,6 +48,24 @@ fn _post(config: IncidentServerConfigV1, bearer: text, body: text) -> HttpRespon
     http.headers = [("Content-Type", "application/sdn"), ("Authorization", "Bearer " + bearer)]
     http.body = body
     incident_server_handle_v1(config, http)
+
+fn _batch(records: [text]) -> text:
+    var items: [text] = []
+    for record in records:
+        items.push("\"" + json_escape_string(record) + "\"")
+    "\{\"records\":[" + items.join(",") + "]\}"
+
+fn _post_batch(config: IncidentServerConfigV1, bearer: text, body: text) -> HttpResponse:
+    var http = HttpRequest.new(HttpMethod.Post, "/incident/v1/occurrences")
+    http.headers = [("Content-Type", "application/json"), ("Authorization", "Bearer " + bearer)]
+    http.body = body
+    incident_server_handle_v1(config, http)
+
+# Serves until the stop file exists and returns the error of the server, if any.
+fn _serve_until(config: IncidentServerConfigV1, stop_file: text) -> text:
+    match incident_server_serve_v1(config, "spec on loopback", \: file_exists(stop_file)):
+        case Ok(_): ""
+        case Err(reason): reason
 
 describe "incident ingest server":
     it "records an occurrence, acknowledges a repeat and refuses a conflicting one":
@@ -91,7 +117,33 @@ describe "incident ingest server":
         expect(incident_server_handle_v1(config, twice).status).to_equal(HttpStatus.Unauthorized)
         val leaky = _post(config, TOKEN, _record("occ_1", pat, "x"))
         expect(leaky.body).to_equal("record_contains_secret\n")
+        val hdr_bypass = _post(config, TOKEN, _record("occ_2", "Authorization: Bearer secret [REDACTED]", "x"))
+        expect(hdr_bypass.body).to_equal("record_contains_secret\n")
+        val pem_bypass = _post(config, TOKEN, _record("occ_3", "[REDACTED] -----BEGIN PRIVATE KEY-----\nMIIEabc\n-----END PRIVATE KEY-----", "x"))
+        expect(pem_bypass.body).to_equal("record_contains_secret\n")
         expect(is_dir(config.spool_dir)).to_equal(false)
+
+    it "refuses the name of the counter file as an occurrence id":
+        # @req REPORT-03
+        val config = _config("meta")
+        for id in ["spool_meta", "Spool_Meta"]:
+            expect(_post(config, TOKEN, _record(id, "local", "x")).body).to_equal("occurrence_id_invalid\n")
+        expect(file_exists(config.spool_dir + "/spool_meta.sdn") and file_read(config.spool_dir + "/spool_meta.sdn").contains("incident_v1")).to_equal(false)
+        dir_remove_all(config.spool_dir)
+
+    it "stores no token that invisible characters or a line break split":
+        # @req REPORT-03
+        val config = _config("split")
+        val split = "ghp_abcdefghijklmnop\u{200B}qrstuvwxyz0123456789"
+        expect(_post(config, TOKEN, _record("occ_1", split, "x")).body).to_equal("record_contains_secret\n")
+        expect(_post(config, TOKEN, _record("occ_2", "local", "saw " + split)).body).to_equal("recorded\n")
+        expect(_post(config, TOKEN, _record("occ_2", "local", "saw " + split)).body).to_equal("already_recorded\n")
+        expect(_post(config, TOKEN, _record("occ_3", "local", "a\u{200B}b\nghp_abcdefghijklmnop\nqrstuvwxyz0123456789")).body).to_equal("recorded\n")
+        for id in ["occ_2", "occ_3"]:
+            val stored = file_read(config.spool_dir + "/" + id + ".sdn")
+            expect(stored).to_contain("\"[REDACTED LINE]\"")
+            expect(stored.contains("ghp_") or stored.contains("qrstuvwxyz")).to_equal(false)
+        dir_remove_all(config.spool_dir)
 
     it "refuses to start beside a GitHub credential or with a weak ingest token":
         # @req REPORT-03
@@ -100,13 +152,146 @@ describe "incident ingest server":
         env_set("SIMPLE_INCIDENT_INGEST_TOKEN", TOKEN)
         for name in INCIDENT_GITHUB_CREDENTIAL_ENVS:
             env_set(name, "")
-        expect(incident_server_config_from_env_v1("build/x", PortNumber(value: 9971)).is_ok()).to_equal(true)
+        expect(incident_server_config_from_env_v1("build/x", _listen("127.0.0.1", IncidentExposureV1.LoopbackOnly)).is_ok()).to_equal(true)
         for name in INCIDENT_GITHUB_CREDENTIAL_ENVS:
             env_set(name, "zqx-sentinel")
-            val refused = incident_server_config_from_env_v1("build/x", PortNumber(value: 9971)).unwrap_err()
+            val refused = incident_server_config_from_env_v1("build/x", _listen("127.0.0.1", IncidentExposureV1.LoopbackOnly)).unwrap_err()
             expect(refused).to_contain(name)
             expect(refused.contains("zqx-sentinel")).to_equal(false)
             env_set(name, "")
         env_set("SIMPLE_INCIDENT_INGEST_TOKEN", "short")
-        expect(incident_server_config_from_env_v1("build/x", PortNumber(value: 9971)).is_err()).to_equal(true)
+        expect(incident_server_config_from_env_v1("build/x", _listen("127.0.0.1", IncidentExposureV1.LoopbackOnly)).is_err()).to_equal(true)
         env_set("SIMPLE_INCIDENT_INGEST_TOKEN", "")
+
+    it "answers a batch with one code per record and changes nothing on a resend":
+        # @req REPORT-03
+        val config = _config("batch")
+        val pat = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+        val body = _batch([_record("occ_1", "local", "a"), "not sdn", _record("occ_2", pat, "b"), _record("occ_1", "local", "a"),
+            _record("occ_1", "local", "changed"), _record("../escape", "local", "x"), "x".repeat(16385), _record("occ_3", "local", "c")])
+        val first = _post_batch(config, TOKEN, body)
+        expect(first.status).to_equal(HttpStatus.Ok)
+        expect(first.body).to_equal("\{\"results\":[\"recorded\",\"record_malformed\",\"record_contains_secret\",\"already_recorded\"," +
+            "\"occurrence_conflict\",\"occurrence_id_invalid\",\"record_too_large\",\"recorded\"]\}\n")
+        val again = _post_batch(config, TOKEN, body)
+        expect(again.body).to_equal(first.body.replace("\"recorded\"", "\"already_recorded\""))
+        expect(file_exists(config.spool_dir + "/occ_3.sdn")).to_equal(true)
+        expect(file_exists(config.spool_dir + "/occ_2.sdn")).to_equal(false)
+        dir_remove_all(config.spool_dir)
+
+    it "tells a full spool from a broken one":
+        # @req REPORT-03
+        val config = _config("full")
+        dir_create_all(config.spool_dir)
+        for i in 0..1024:
+            file_write(config.spool_dir + "/old_{i}.sdn", "x")
+        expect(_post_batch(config, TOKEN, _batch([_record("occ_1", "local", "a")])).body).to_equal("\{\"results\":[\"store_full\"]\}\n")
+        expect(_post(config, TOKEN, _record("occ_1", "local", "a")).status).to_equal(HttpStatus.ServiceUnavailable)
+        dir_remove_all(config.spool_dir)
+
+    it "refuses a batch as a whole and stores nothing when its frame is wrong":
+        # @req REPORT-03
+        val config = _config("frame")
+        val good = _batch([_record("occ_1", "local", "a")])
+        val list = good.substring(11, good.len() - 1)
+        for body in ["", "[]", "\{\"records\":[]\}", "\{\"records\":[1]\}", good + good, good.substring(0, good.len() - 1),
+            good.replace("\"]", "\",]"), "\{\"items\":" + list + "\}", "\{\"records\":" + list + ",\"records\":" + list + "\}"]:
+            val reply = _post_batch(config, TOKEN, body)
+            expect(reply.body).to_equal("batch_malformed\n")
+            expect(reply.status).to_equal(HttpStatus.BadRequest)
+        for count in [33, 200]:
+            var many: [text] = []
+            for i in 0..count:
+                many.push("x")
+            val reply = _post_batch(config, TOKEN, _batch(many))
+            expect(reply.body).to_equal("batch_too_many_records\n")
+            expect(reply.status).to_equal(HttpStatus.PayloadTooLarge)
+        expect(_post_batch(config, TOKEN, " ".repeat(65537)).body).to_equal("batch_too_large\n")
+        expect(_post_batch(config, "wrong", good).body).to_equal("authentication_required\n")
+        var untyped = HttpRequest.new(HttpMethod.Post, "/incident/v1/occurrences")
+        untyped.headers = [("Authorization", "Bearer " + TOKEN), ("Content-Type", "application/sdn")]
+        untyped.body = good
+        expect(incident_server_handle_v1(config, untyped).body).to_equal("content_type_rejected\n")
+        expect(is_dir(config.spool_dir)).to_equal(false)
+
+    it "binds outside loopback only with the explicit flag, also for a hand-made config":
+        # @req REPORT-03
+        var config = _config("bind")
+        for host in ["0.0.0.0", "10.1.2.3", "128.0.0.1"]:
+            config.listen = _listen(host, IncidentExposureV1.LoopbackOnly)
+            val refused = incident_server_serve_v1(config, "spec", \: true).unwrap_err()
+            expect(refused).to_equal("refusing to bind " + host + ": this server has no TLS, so tokens and incident text would cross the network in plain text; put a TLS proxy in front and pass --plaintext-behind-tls-proxy")
+            config.listen = _listen(host, IncidentExposureV1.PlaintextBehindTlsProxy)
+            expect(incident_server_config_check_v1(config).is_ok()).to_equal(true)
+        for host in ["localhost", "", "127.1", "127.0.0.1:80", "::1", "0127.0.0.1"]:
+            config.listen = _listen(host, IncidentExposureV1.PlaintextBehindTlsProxy)
+            expect(incident_server_serve_v1(config, "spec", \: true).unwrap_err()).to_equal("the bind address must be an IPv4 address such as 127.0.0.1")
+        config.listen = _listen("127.0.0.2", IncidentExposureV1.LoopbackOnly)
+        expect(incident_server_config_check_v1(config).is_ok()).to_equal(true)
+        config.ingest_token = ""
+        expect(incident_server_serve_v1(config, "spec", \: true).unwrap_err()).to_equal("SIMPLE_INCIDENT_INGEST_TOKEN must hold 32..256 bytes")
+
+    it "accepts a batch of exactly 64 KiB every time over a real socket and refuses one byte more":
+        # @req REPORT-03
+        var config = _config("socket")
+        val probe = TcpListener.bind("127.0.0.1:0").unwrap()
+        val address = probe.local_addr().unwrap()
+        probe.close()
+        val port = address.split(":")[1].parse_i64().unwrap()
+        config.listen = IncidentListenV1(host: "127.0.0.1", port: PortNumber(value: port as i32), exposure: IncidentExposureV1.LoopbackOnly)
+        val stop_file = config.spool_dir + "/stop"
+        var server = thread_spawn_with_args(config, stop_file, \c, f: _serve_until(c, f))
+        val body = _batch([_record("occ_1", "local", "a")])
+        var replies: [text] = []
+        var sizes: [i64] = []
+        var repeats: [text] = []
+        for i in 0..10:
+            sizes.push(65536)
+            if i > 0:
+                repeats.push("\{\"results\":[\"already_recorded\"]\}\n")
+                repeats.push("200")
+        sizes.push(65537)
+        for size in sizes:
+            var request = request_add_header(create_request("POST", "http://" + address + "/incident/v1/occurrences"), "Authorization", "Bearer " + TOKEN)
+            request = request_add_header(request, "Content-Type", "application/json")
+            request = request_set_body(request, body + " ".repeat(size - body.byte_len()))
+            var status = -1
+            var tries = 0
+            # The first tries can come before the server listens.
+            while status == -1 and tries < 50:
+                val response = send_request_with_timeout(request, Millis(value: 20000))
+                status = response.0
+                tries = tries + 1
+                if status == -1:
+                    thread_sleep(100)
+                elif status == 200:
+                    replies.push(response.3)
+            replies.push("{status}")
+        # Refusals before the authentication say nothing about the input.
+        for line in ["GET /x SENTINEL<b> HTTP/9", "GET /x SENTINEL/9"]:
+            var raw = TcpStream.connect(address).unwrap()
+            raw.write_all((line + "\r\nHost: x\r\n\r\n").bytes()).unwrap()
+            var seen = ""
+            var open = true
+            while open:
+                val chunk = raw.read(4096).unwrap_or([])
+                seen = seen + bytes_to_text(chunk)
+                open = chunk.len() > 0
+            raw.close()
+            expect(seen).to_start_with("HTTP/1.1 400 ")
+            expect(seen.contains("SENTINEL")).to_equal(false)
+        # A silent client delays the others by the 5 s a request may take.
+        var silent = TcpStream.connect(address).unwrap()
+        silent.write_all("POST /incident/v1/occurrences HTTP/1.1\r\n".bytes()).unwrap()
+        val before = time_now_monotonic_ms()
+        val health = send_request_with_timeout(
+            request_add_header(create_request("GET", "http://" + address + "/incident/v1/health"), "Authorization", "Bearer " + TOKEN), Millis(value: 20000))
+        val waited = time_now_monotonic_ms() - before
+        print "health behind one silent client: {waited} ms"
+        expect(health.3).to_equal("ok\n")
+        expect(waited < 8000).to_equal(true)
+        silent.close()
+        file_write(stop_file, "stop")
+        expect(server.join() ?? "none").to_equal("")
+        expect(replies).to_equal(["\{\"results\":[\"recorded\"]\}\n", "200"].concat(repeats).concat(["413"]))
+        dir_remove_all(config.spool_dir)

@@ -246,7 +246,7 @@ pub(crate) fn assert_stmt_failure(
     assert_stmt: &simple_parser::ast::AssertStmt,
     condition_value: &Value,
 ) -> CompileError {
-    assert_failure(assert_stmt.message.as_deref(), condition_value)
+    assert_failure(assert_stmt.message.as_deref(), condition_value, assert_stmt.span)
 }
 
 /// Build the error raised by a failing assertion, whichever spelling raised
@@ -256,7 +256,15 @@ pub(crate) fn assert_stmt_failure(
 /// arm). The pure-Simple front end desugars both to one `__assert` builtin
 /// (src/compiler/10.frontend/core/parser_stmts.spl), so both must fail with
 /// one identical, greppable message and the same `ASSERTION_FAILED` code.
-pub(crate) fn assert_failure(message: Option<&str>, condition_value: &Value) -> CompileError {
+///
+/// `span` is where the assertion stands. Without it the error took the span of
+/// the statement executed last: none for the call spelling (an expression
+/// statement has no span), or a line of a function the condition called.
+pub(crate) fn assert_failure(
+    message: Option<&str>,
+    condition_value: &Value,
+    span: simple_parser::Span,
+) -> CompileError {
     let base = format!(
         "assertion failed: condition evaluated to {}",
         condition_value.to_display_string()
@@ -265,10 +273,14 @@ pub(crate) fn assert_failure(message: Option<&str>, condition_value: &Value) -> 
         Some(custom) => format!("{} ({})", base, custom),
         None => base,
     };
-    let ctx = crate::error::ErrorContext::new()
+    let mut ctx = crate::error::ErrorContext::new()
         .with_code(crate::error::codes::ASSERTION_FAILED)
         .with_help("the assertion condition evaluated to false")
         .with_note("`assert` aborts the enclosing block; use `expect(...)` in specs for a matcher message");
+    // A node built by the compiler itself has no position (line 0).
+    if span.line > 0 {
+        ctx = ctx.with_span(span);
+    }
     CompileError::semantic_with_context(msg, ctx)
 }
 
@@ -463,7 +475,7 @@ pub(super) fn exec_if(
                 let saved = crate::interpreter::bind_block_scope_shadows(std::collections::HashMap::from([(name, inner)]), env);
                 record_decision_site(if_stmt.span.line, if_stmt.span.column, SUB_STMT, true);
                 let result = exec_block(&if_stmt.then_block, env, functions, classes, enums, impl_methods);
-                crate::interpreter::restore_block_scope_shadows(saved, env);
+                crate::interpreter::restore_scoped_user_shadows(saved, env);
                 return result;
             }
             // value absent — fall through to elif branches / else below.
@@ -479,7 +491,7 @@ pub(super) fn exec_if(
                     let saved = crate::interpreter::bind_block_scope_shadows(bindings, env);
                     record_decision_site(if_stmt.span.line, if_stmt.span.column, SUB_STMT, true);
                     let result = exec_block(&if_stmt.then_block, env, functions, classes, enums, impl_methods);
-                    crate::interpreter::restore_block_scope_shadows(saved, env);
+                    crate::interpreter::restore_scoped_user_shadows(saved, env);
                     return result;
                 }
                 // Pattern didn't match - fall through to elif branches / else below.
@@ -541,7 +553,7 @@ pub(super) fn exec_if(
                     let saved = crate::interpreter::bind_block_scope_shadows(std::collections::HashMap::from([(name, inner)]), env);
                     record_decision_site(if_stmt.span.line, if_stmt.span.column, sub_elif(idx), true);
                     let result = exec_block(block, env, functions, classes, enums, impl_methods);
-                    crate::interpreter::restore_block_scope_shadows(saved, env);
+                    crate::interpreter::restore_scoped_user_shadows(saved, env);
                     return result;
                 }
                 LetBind::Skip => {}
@@ -555,7 +567,7 @@ pub(super) fn exec_if(
                         let saved = crate::interpreter::bind_block_scope_shadows(bindings, env);
                         record_decision_site(if_stmt.span.line, if_stmt.span.column, sub_elif(idx), true);
                         let result = exec_block(block, env, functions, classes, enums, impl_methods);
-                        crate::interpreter::restore_block_scope_shadows(saved, env);
+                        crate::interpreter::restore_scoped_user_shadows(saved, env);
                         return result;
                     }
                 }
@@ -705,7 +717,7 @@ pub(super) fn exec_while(
             };
             let ctrl = exec_block(&while_stmt.body, env, functions, classes, enums, impl_methods);
             if !saved.is_empty() {
-                crate::interpreter::restore_block_scope_shadows(saved, env);
+                crate::interpreter::restore_scoped_user_shadows(saved, env);
             }
             let ctrl = ctrl?;
             if let Some(result) = handle_loop_control_labeled(ctrl, &while_stmt.label) {
@@ -4322,12 +4334,11 @@ pub fn exec_with(
     )?;
 
     // Bind the result to the name if provided (scoped as a block local so it
-    // cleanly shadows any outer binding or unimported module global).
+    // cleanly shadows any outer binding, local-`use` alias, or unimported global).
     let prev_binding = if let Some(name) = &with_stmt.name {
-        let prev = env.get(name).cloned();
-        env.enter_block_local(name.clone());
+        let shadow = crate::interpreter::capture_scoped_user_shadow(name.clone(), env);
         env.insert(name.clone(), enter_result.unwrap_or(resource.clone()));
-        Some((name.clone(), prev))
+        Some(shadow)
     } else {
         None
     };
@@ -4380,13 +4391,8 @@ pub fn exec_with(
     // Restore or remove the block-local binding unconditionally — including
     // when the body or `__exit__` returned Err — matching `exec_for` so
     // `enter_block_local` never leaks.
-    if let Some((name, prev)) = prev_binding {
-        env.exit_block_local(&name);
-        if let Some(old) = prev {
-            env.insert(name, old);
-        } else {
-            env.remove(&name);
-        }
+    if let Some(shadow) = prev_binding {
+        crate::interpreter::restore_scoped_user_shadow(shadow, env);
     }
 
     exit_result?;
@@ -4590,13 +4596,9 @@ pub(super) fn exec_for(
     // live loop variable with the module global's value, and publishes the
     // loop value into that module global on the way out. See
     // doc/08_tracking/bug/seed_interpreter_module_global_clobbers_function_local_2026-08-21.md
-    let saved: Vec<(String, Option<Value>)> = bound_names
+    let saved: Vec<crate::interpreter::ScopedUserShadow> = bound_names
         .into_iter()
-        .map(|name| {
-            let prior = env.get(&name).cloned();
-            env.enter_block_local(name.clone());
-            (name, prior)
-        })
+        .map(|name| crate::interpreter::capture_scoped_user_shadow(name, env))
         .collect();
 
     let result = exec_for_inner(for_stmt, env, functions, classes, enums, impl_methods);
@@ -4605,17 +4607,7 @@ pub(super) fn exec_for(
     // `return` a fast path takes. `break`/`continue`/`return` inside the body all
     // come back through here as a `Control` value, so there is no escape route
     // that skips this.
-    for (name, prior) in saved {
-        env.exit_block_local(&name);
-        match prior {
-            Some(value) => {
-                env.insert(name, value);
-            }
-            None => {
-                env.remove(&name);
-            }
-        }
-    }
+    crate::interpreter::restore_scoped_user_shadows(saved, env);
 
     result
 }
@@ -4674,9 +4666,12 @@ fn exec_for_inner(
     };
 
     // Use iter_to_vec to handle all iterable types uniformly
-    let items = iter_to_vec(&iterable)?;
+    let items = match crate::interpreter::interpreter_helpers::open_range_values(&iterable) {
+        Some(items) => items,
+        None => Box::new(iter_to_vec(&iterable)?.into_iter()),
+    };
 
-    for item in items.into_iter() {
+    for item in items {
         check_interrupt!();
         check_execution_limit!();
         check_timeout!();
@@ -6178,6 +6173,7 @@ pub(crate) fn exec_match_core(
             if let Some(guard) = &arm.guard {
                 let mut guard_env = env.clone();
                 for (name, value) in &bindings {
+                    guard_env.discard_local_use_override(name);
                     guard_env.enter_block_local(name.clone());
                     guard_env.insert(name.clone(), value.clone());
                 }
@@ -6205,19 +6201,9 @@ pub(crate) fn exec_match_core(
             }
 
             // Scope arm bindings to the arm body: remember what each binding
-            // name shadowed so it can be restored after the arm runs. Without
-            // this, a `case Ctor(x)` binding leaked into (and corrupted) a
-            // same-named function parameter or outer variable after the match.
-            let mut shadowed: Vec<(String, Option<Value>)> = Vec::with_capacity(bindings.len());
-            for (name, value) in bindings {
-                let prev = env.insert(name.clone(), value);
-                // Mark the arm binding LOCAL: without this, reads of the
-                // binding prefer MODULE_GLOBALS (see literals.rs stale-read
-                // path), so `case Ok(engine):` resolved `engine` to an
-                // imported module's namespace dict instead of the payload.
-                env.enter_block_local(name.clone());
-                shadowed.push((name, prev));
-            }
+            // name shadowed (including outer local-`use` metadata) so it can
+            // be restored after the arm runs.
+            let shadowed = crate::interpreter::bind_block_scope_shadows(bindings, env);
 
             // Execute the match arm body and capture both flow and value
             let result = exec_block_fn(&arm.body, env, functions, classes, enums, impl_methods);
@@ -6237,17 +6223,7 @@ pub(crate) fn exec_match_core(
             );
 
             // Restore shadowed values (or remove arm-only bindings) even on error
-            for (name, prev) in shadowed.into_iter().rev() {
-                env.exit_block_local(&name);
-                match prev {
-                    Some(v) => {
-                        env.insert(name, v);
-                    }
-                    None => {
-                        env.remove(&name);
-                    }
-                }
-            }
+            crate::interpreter::restore_scoped_user_shadows(shadowed, env);
 
             let (flow, last_val) = result?;
             return Ok((flow, last_val));
@@ -6340,7 +6316,7 @@ pub(crate) fn exec_if_core(
                 let saved = crate::interpreter::bind_block_scope_shadows(std::collections::HashMap::from([(name, inner)]), env);
                 record_decision_site(if_stmt.span.line, if_stmt.span.column, SUB_STMT, true);
                 let branch = exec_block_fn(&if_stmt.then_block, env, functions, classes, enums, impl_methods);
-                crate::interpreter::restore_block_scope_shadows(saved, env);
+                crate::interpreter::restore_scoped_user_shadows(saved, env);
                 let (flow, last_val) = branch?;
                 return match flow {
                     Control::Next => Ok((Control::Next, last_val.unwrap_or(Value::Nil))),
@@ -6362,7 +6338,7 @@ pub(crate) fn exec_if_core(
                     let saved = crate::interpreter::bind_block_scope_shadows(bindings, env);
                     record_decision_site(if_stmt.span.line, if_stmt.span.column, SUB_STMT, true);
                     let branch = exec_block_fn(&if_stmt.then_block, env, functions, classes, enums, impl_methods);
-                    crate::interpreter::restore_block_scope_shadows(saved, env);
+                    crate::interpreter::restore_scoped_user_shadows(saved, env);
                     let (flow, last_val) = branch?;
                     return match flow {
                         Control::Next => Ok((Control::Next, last_val.unwrap_or(Value::Nil))),
@@ -6438,7 +6414,7 @@ pub(crate) fn exec_if_core(
                     let saved = crate::interpreter::bind_block_scope_shadows(std::collections::HashMap::from([(name, inner)]), env);
                     record_decision_site(if_stmt.span.line, if_stmt.span.column, sub_elif(elif_idx), true);
                     let branch = exec_block_fn(block, env, functions, classes, enums, impl_methods);
-                    crate::interpreter::restore_block_scope_shadows(saved, env);
+                    crate::interpreter::restore_scoped_user_shadows(saved, env);
                     let (flow, last_val) = branch?;
                     return match flow {
                         Control::Next => Ok((Control::Next, last_val.unwrap_or(Value::Nil))),
@@ -6460,7 +6436,7 @@ pub(crate) fn exec_if_core(
                         let saved = crate::interpreter::bind_block_scope_shadows(bindings, env);
                         record_decision_site(if_stmt.span.line, if_stmt.span.column, sub_elif(elif_idx), true);
                         let branch = exec_block_fn(block, env, functions, classes, enums, impl_methods);
-                        crate::interpreter::restore_block_scope_shadows(saved, env);
+                        crate::interpreter::restore_scoped_user_shadows(saved, env);
                         let (flow, last_val) = branch?;
                         return match flow {
                             Control::Next => Ok((Control::Next, last_val.unwrap_or(Value::Nil))),

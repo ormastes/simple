@@ -1,0 +1,63 @@
+# Reproducer spec for jir_division_chain_test_over_time_limit_2026-12-31
+#
+# Verifies that periodic SSA anchoring (`BlockVisitOrder::maybe_anchor_var`)
+# bounds Cranelift verifier dominance walks across long checked-division chains
+# (`> 128` Cranelift blocks) while preserving exact division quotients across
+# interpreter and strict Cranelift JIT.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+
+fn div_step_10(acc: i64, x: i64, d: i64) -> i64:
+    var r = acc
+    r = r + (x / d)
+    r = r + (x / d)
+    r = r + (x / d)
+    r = r + (x / d)
+    r = r + (x / d)
+    r = r + (x / d)
+    r = r + (x / d)
+    r = r + (x / d)
+    r = r + (x / d)
+    r = r + (x / d)
+    r
+
+fn long_checked_div_chain_i64(x: i64, d: i64) -> i64:
+    # 90 inline checked divisions in one function body -> > 180 Cranelift blocks
+    # (2 blocks per hosted zero-checked integer division), crossing the 128-block
+    # `BlockVisitOrder::MAX_DOM_DISTANCE` threshold for never-reassigned `x` and `d`.
+    var r = 0
+    r = r + (x / d) + (d / d) + (x / d) + (d / d) + (x / d) + (d / d)
+    r = r + (x / d) + (d / d) + (x / d) + (d / d) + (x / d) + (d / d)
+    r = r + (x / d) + (d / d) + (x / d) + (d / d) + (x / d) + (d / d)
+    r = r + (x / d) + (d / d) + (x / d) + (d / d) + (x / d) + (d / d)
+    r = r + (x / d) + (d / d) + (x / d) + (d / d) + (x / d) + (d / d)
+    r = r + (x / d) + (d / d) + (x / d) + (d / d) + (x / d) + (d / d)
+    r = r + (x / d) + (d / d) + (x / d) + (d / d) + (x / d) + (d / d)
+    r = r + (x / d) + (d / d) + (x / d) + (d / d) + (x / d) + (d / d)
+    r = r + (x / d) + (d / d) + (x / d) + (d / d) + (x / d) + (d / d)
+    r = r + (x / d) + (d / d) + (x / d) + (d / d) + (x / d) + (d / d)
+    r = r + (x / d) + (d / d) + (x / d) + (d / d) + (x / d) + (d / d)
+    r = r + (x / d) + (d / d) + (x / d) + (d / d) + (x / d) + (d / d)
+    r = r + (x / d) + (d / d) + (x / d) + (d / d) + (x / d) + (d / d)
+    r = r + (x / d) + (d / d) + (x / d) + (d / d) + (x / d) + (d / d)
+    r = r + (x / d) + (d / d) + (x / d) + (d / d) + (x / d) + (d / d)
+    div_step_10(r, x, d)
+
+describe "Seed JIR long checked-division chain compile-time bound reproducer":
+    it "anchors long-lived SSA Variable defs past 128 Cranelift blocks in codegen":
+        val mod_rs = file_read("src/compiler_rust/compiler/src/codegen/instr/mod.rs")
+        val body_rs = file_read("src/compiler_rust/compiler/src/codegen/instr/body.rs")
+        val mem_rs = file_read("src/compiler_rust/compiler/src/codegen/instr/memory.rs")
+        val jir_tests = file_read("src/compiler_rust/compiler/src/interpreter_extern/jit_jir_tests.rs")
+        expect(mod_rs).to_contain("pub struct BlockVisitOrder")
+        expect(mod_rs).to_contain("pub fn maybe_anchor_var(")
+        expect(body_rs).to_contain("block_visit_order.maybe_anchor_var(")
+        expect(mem_rs).to_contain(".maybe_anchor_var(builder, var, val, ctx.entry_block)")
+        expect(jir_tests).to_contain("fn a_long_chain_of_checked_divisions_skips_the_quadratic_outline_walk()")
+
+    it "executes a >180-block checked division chain on never-reassigned parameters with exact parity":
+        # 45*(x/d) + 45*(d/d) + 10*(x/d) = 55*(x/d) + 45
+        expect(long_checked_div_chain_i64(42, 7)).to_equal(55 * 6 + 45)
+        expect(long_checked_div_chain_i64(-85, 5)).to_equal(55 * (-17) + 45)
+        expect(long_checked_div_chain_i64(99, -9)).to_equal(55 * (-11) + 45)

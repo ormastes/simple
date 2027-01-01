@@ -107,7 +107,7 @@ The round-robin is background work, so it gives way to everything else:
 | `x86_64-unknown-linux-gnu` | local | host; builds, tests, smoke runs |
 | `aarch64-unknown-linux-gnu` | local | cross build; set `run:` to a qemu wrapper to run its tests |
 | `x86_64-pc-windows-gnu` | local | cross build with llvm-mingw (`bootstrap-prereqs.shs install-llvm-mingw`); skipped until it is installed |
-| `x86_64-pc-windows-msvc` | gh `windows-latest` | clang-cl, pinned LLVM 23.1.1 as in `windows-build.yml` |
+| `x86_64-pc-windows-msvc` | gh `windows-2025` | clang-cl, pinned LLVM 23.1.1, `ilammy/msvc-dev-cmd@v1`, `/usr/bin/link` hide, shared `scripts/ci/windows-msvc-worker.shs` preflight |
 | `aarch64-apple-darwin` | gh `macos-15` | native build, tests and smoke test |
 | `x86_64-apple-darwin` | gh `macos-15-intel` | experimental tier |
 
@@ -156,3 +156,12 @@ Placeholders:
 - `{out}`: a fresh per-job output directory
 - `{ws}`: the worktree
 - `{art:dep}`, `{bin:dep}`: the dependency's stored artifact directory and its binary
+
+## Integration with Simple CI 20-Slot Policy (2027-01-01)
+
+Landed on `release/1.0.0` (with CI config/scripts/workflows synced onto `main` via PR #22870, `c56cf9079f98`):
+
+- **20-slot policy & controller (PR #22857, `3e9f85996d50`):** `config/ci/simple_ci_policy.sdn` defines 20 unique named slots (`max_standard_jobs: 20`, `max_macos_jobs: 5`, `max_macos_spare_jobs: 1`, 600s budget `45+75+420+60`). `scripts/ci/simple-ci-plan.shs` adds `validate-policy`, `plan-pr`, atomic generation-fenced `slot-acquire`/`slot-release`/`slot-reconcile`, and numeric SemVer `select-release-tag`. `.github/workflows/simple-ci-controller.yml` runs report-only dry-runs on GitHub.
+- **Pure-Simple implementation (PR #22869, `03bb68b706b5`, `release/1.0.0`):** `src/app/ci/{slot_ledger_v1,check_plan_v1,execution_receipt_v1,server_v1,main}.spl` implements the same contract in pure Simple extending `ci_v1.spl` and `pipeline_runner.spl` (`validate-policy` PASS, `ci_server_v1_spec.spl` 14/14 PASS on `rc-1.0.0-rc.86`).
+- **Windows MSVC worker parity (PR #22856, `be39dd7403a5`):** `scripts/ci/windows-msvc-worker.shs` (`preflight` + Job Object `run-task`) aligns `windows-build.yml`, `rr-remote-build.yml`, and `platform-wide-rc.yml` on `windows-2025`.
+- **LAN coordinator & GH readiness (PR #22868, `b583adb9f97f`):** `config/ci/ci_home_arpa.sdn`, `scripts/ci/setup-ci-server.shs`, `scripts/ci/setup-windows-msvc-worker.shs`, and `scripts/ci/check-gh-ci-readiness.shs`. Live remote writes remain gated on 6 GitHub secrets, 2 repo vars, physical `ci.home.arpa`, and central KMS/Authenticode signer deployment.

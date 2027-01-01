@@ -1,0 +1,131 @@
+"""
+# Visible Text Mask Specification
+
+**Requirements:** REPORT-04 (no secret and no invisible text in anything that is published or sent)
+"""
+
+# @feature incident_visible_text
+# tag: unit
+# @cover src/lib/common/redaction/visible_text_v1.spl 90%
+
+use std.spec.*
+use std.common.redaction.visible_text_v1.*
+
+val TOKEN: text = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+val HEAD: text = "ghp_abcdefghijklmnop"
+val TAIL: text = "qrstuvwxyz0123456789"
+
+describe "visible text mask":
+    it "drops hidden characters and keeps ordinary text":
+        # @req REPORT-04
+        expect(visible_mask_v1("a\u{1BCA0}b\u{1BCA1}c\u{1BCA2}d\u{1BCA3}e\u{202E}\x1b é한\nnext\tline\r")).to_equal("abcde é한\nnext line")
+        expect(visible_mask_inline_v1("one\ntwo")).to_equal("onetwo")
+        expect(visible_mask_v1("stall password=hunter2 here\nthen more words")).to_equal("stall password=[REDACTED] here\nthen more words")
+
+    it "withholds a secret split over lines":
+        # @req REPORT-04
+        for bad in [HEAD + "\n" + TAIL, "saw " + HEAD + "\n  " + TAIL + " in env", "ghp_abcdefgh\nijklmnopqrst\nuvwxyz0123456789",
+            TOKEN + "\n" + TAIL, "password=\nhunter2", "password\n= hunter2"]:
+            expect(visible_mask_v1(bad)).to_equal("[REDACTED LINE]")
+
+    it "keeps the lines around a secret that is complete on its own line":
+        # @req REPORT-04
+        expect(visible_mask_v1("error: password=hunter2\nSegfault")).to_equal("error: password=[REDACTED]\nSegfault")
+        expect(visible_mask_v1("saw " + TOKEN + "\nthen it stopped at 12:01")).to_equal("saw [REDACTED]\nthen it stopped at 12:01")
+        # A line that could be the rest of the token is not published.
+        expect(visible_mask_v1("saw " + TOKEN + "\nabc123")).to_equal("[REDACTED LINE]")
+
+    it "withholds a secret spread over neighbouring fields":
+        # @req REPORT-04
+        expect(visible_mask_fields_v1(["Build: " + HEAD, "Target: " + TAIL])).to_equal(["[REDACTED LINE]", "[REDACTED LINE]"])
+        expect(visible_mask_fields_v1([HEAD, TAIL])).to_equal(["[REDACTED LINE]", "[REDACTED LINE]"])
+        expect(visible_mask_fields_v1(["Build: b1", "Target: x86_64-linux", "frame password=x"])).to_equal(
+            ["Build: b1", "Target: x86_64-linux", "frame password=[REDACTED]"])
+        var frames: [text] = []
+        for i in 0..32:
+            frames.push("compiler::mir::lower_{i}::h00007f3a1b2c3d4e5f60")
+        expect(visible_mask_fields_v1(frames)).to_equal(frames)
+
+    it "publishes harmless text with many hidden characters and still finds a secret in it":
+        # @req REPORT-04
+        val many = "ok\u{FE0F} go ".repeat(40)
+        expect(visible_mask_inline_v1(many)).to_equal("ok go ".repeat(40))
+        expect(visible_mask_inline_v1(many + "word\u{200B}" + HEAD + "\u{200B}" + TAIL)).to_equal("[REDACTED LINE]")
+        var spelled = ""
+        for ch in TOKEN.chars():
+            spelled = spelled + ch + "\u{200B}"
+        expect(visible_mask_inline_v1(many + spelled)).to_equal("[REDACTED LINE]")
+        expect(visible_mask_inline_v1("a\u{200B}".repeat(400))).to_equal("a".repeat(400))
+
+    it "keeps ordinary compiler text around the word token":
+        # @req REPORT-04
+        for plain in ["unexpected token: EOF\nparse_failed at line 3", "expected token: ident\nfound Newline", "unexpected token:\nidentifier",
+            "invalid credential: none\nretrying with default", "expected token: ident\nsrc/a.spl:12:3: note", "unexpected token: =>\nparse_failed", "token=eof\ncompiler::parse", "error: https://host:80\nuser@example.com wrote",
+            "Cookie: \nSegfault in main", "in fn check_token\n:: resolve_name"]:
+            expect(visible_mask_v1(plain)).to_equal(plain)
+        for frames in [["parse token: EOF", "parser::parse_expr", "main"], ["lexer::next_token", "::parser::parse_expr", "main"]]:
+            expect(visible_mask_fields_v1(frames)).to_equal(frames)
+
+    it "withholds a split value whatever characters it has":
+        # @req REPORT-04
+        for bad in ["password:\n  Tr0ub4dor#3", "password: Tr0ub\n4dor#3", "password=Tr0ub\n4dor#3 rest", "secret:\n,x)y", "passwd:\n<pä55>", "api_key:\nab,cd#ef!g",
+            "api_key: ab$d\nefgh", "token:\nTr0ub4dor#3", "token: EOF!\nparse_failed", "authorization:\nBearer a$b", "https://bob:p$x\ny!z@host/", "password:\nprompt shown"]:
+            expect(visible_mask_v1(bad)).to_equal("[REDACTED LINE]")
+        expect(visible_mask_fields_v1(["run", "password:", "Tr0ub", "4dor#3", "parser::parse_expr", "main"])).to_equal(
+            ["run", "[REDACTED LINE]", "[REDACTED LINE]", "[REDACTED LINE]", "parser::parse_expr", "main"])
+        expect(visible_mask_fields_v1(["password:", "one", "main", "password:", "two", "main"])).to_equal(
+            ["[REDACTED LINE]", "[REDACTED LINE]", "main", "[REDACTED LINE]", "[REDACTED LINE]", "main"])
+        expect(visible_mask_fields_v1(["password=Tr0ub", "4dor#3", "main"])).to_equal(["password=[REDACTED]", "[REDACTED LINE]", "main"])
+
+    it "withholds a private key that is spread over frames":
+        # @req REPORT-04
+        val gone = "[REDACTED PRIVATE KEY]"
+        expect(visible_mask_fields_v1(["main", "-----BEGIN RSA PRIVATE KEY-----", "MIIEabc", "", "-----END RSA PRIVATE KEY-----", "exit"])).to_equal(["main", gone, gone, gone, gone, "exit"])
+        expect(visible_mask_fields_v1(["main", "-----BEGIN PRIV", "ATE KEY-----", "MIIEabc", "exit"])).to_equal(["main", gone, gone, gone, gone])
+        expect(visible_mask_v1("x\n-----BEGIN PRIV\nATE KEY-----\nMIIEabc")).to_equal(gone)
+        val public_cert = ["-----BEGIN CERTIFICATE-----", "MIIEabc", "-----END CERTIFICATE-----"]
+        expect(visible_mask_fields_v1(public_cert)).to_equal(public_cert)
+
+    it "withholds only the members a split secret is spread over":
+        # @req REPORT-04
+        val block = visible_mask_block_v1(["compiler", HEAD, "", TAIL + "\nmore", "main"])
+        expect(block.members).to_equal(["compiler", "[REDACTED LINE]", "", "[REDACTED LINE]", "main"])
+        for pair in [["api_key=abcd", "1234efgh"], ["token: abc1", "23defghij"], ["authorization:", "Bearer abc123def"], ["https://bob:pa55", "w0rd@host/x"],
+            ["pass", "word=hunter2"], ["key AKIAABCDEFGH", "IJKLMNOP"], ["eyJhbGciOiJIUzI1.eyJzdWIiOi", "IxMjM0NTY3.abcdefgh"]]:
+            expect(visible_mask_block_v1(pair).members).to_equal(["[REDACTED LINE]", "[REDACTED LINE]"])
+        expect(visible_mask_block_v1(["a password=x1 b", "r1"]).members).to_equal(["a password=[REDACTED] b", "r1"])
+        # A private key block takes its lines away; the next member stays in place.
+        expect(visible_mask_block_v1(["k\n-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----", "main"]).members).to_equal(["k\n[REDACTED PRIVATE KEY]", "main"])
+
+    it "needs the same number of scans however often a text is cut":
+        # @req REPORT-04
+        expect(visible_mask_block_v1(["a"]).scans.count).to_equal(3)
+        expect(visible_mask_block_v1(["a\nb\n".repeat(256)]).scans.count).to_equal(3)
+        expect(visible_mask_block_v1(["a\x01".repeat(500), "token\x01".repeat(200)]).scans.count).to_equal(5)
+
+    it "withholds glued-prefix cross-line/member secrets, EOL schemes, repeated headers, and non-digit split KV tails":
+        # @req REPORT-04
+        # Invisible character glues word prefix to secret crossing a line or member boundary.
+        expect(visible_mask_v1("word\u{200B}" + HEAD + "\n" + TAIL)).to_equal("[REDACTED LINE]")
+        expect(visible_mask_v1("word\u{200B}Authorization:\nBearer abc123def")).to_equal("[REDACTED LINE]")
+        expect(visible_mask_block_v1(["word\u{200B}" + HEAD, TAIL]).members).to_equal(["[REDACTED LINE]", "[REDACTED LINE]"])
+        expect(visible_mask_fields_v1(["Build: word\u{200B}" + HEAD, "Target: " + TAIL])).to_equal(["[REDACTED LINE]", "[REDACTED LINE]"])
+        # Scheme at EOL followed by secret value on next line.
+        expect(visible_mask_v1("Authorization: Basic\nsecretvalue")).to_equal("[REDACTED LINE]")
+        # Second header occurrence after an earlier header in the same block.
+        expect(visible_mask_v1("Authorization: [REDACTED]\nAuthorization:\nBearer abc123def")).to_equal("[REDACTED LINE]")
+        # Non-digit split KV tail followed by prose.
+        expect(visible_mask_v1("password=hun\nter! more text")).to_equal("[REDACTED LINE]")
+        # Multi-redaction flanking an intra-member cut across lines and on the same line.
+        expect(visible_mask_v1("a=1 password=x1 b=2\nword\u{200B}" + HEAD + "\n" + TAIL + "\npassword=x2")).to_equal("[REDACTED LINE]")
+        expect(visible_mask_v1("password=x1 word\u{200B}" + TOKEN + " password=x2")).to_equal("[REDACTED LINE]")
+        expect(visible_mask_v1("password=x1 word\u{200B}" + HEAD + "\n" + TAIL + " password=x2")).to_equal("[REDACTED LINE]")
+        # Scheme followed by multiple trailing spaces at EOL and secret on next line.
+        expect(visible_mask_v1("Authorization: Basic  \nsecretvalue")).to_equal("[REDACTED LINE]")
+        # Leading non-ASCII whitespace trimmed before computing intra-member cut offset.
+        expect(visible_mask_v1("\u{00A0}word\u{200B}" + HEAD + "\n" + TAIL)).to_equal("[REDACTED LINE]")
+        # Redacted value starting with '[' must not eat the leading prefix of '[REDACTED]'.
+        expect(visible_mask_v1("AKIAIOSFODNN\ntag(password=[x1): 7EXAMPLE\u{200B}word password=x2")).to_equal("[REDACTED LINE]")
+        expect(visible_mask_v1("password=[x1\nword\u{200B}" + HEAD + "\n" + TAIL + "\n-----BEGIN PRIVATE KEY-----\nMIIEabc\n-----END PRIVATE KEY-----")).to_equal("[REDACTED LINE]")
+        # Intra-member PEM collapse must keep per-line alignment for cuts after -----END.
+        expect(visible_mask_v1("-----BEGIN PRIVATE KEY-----\nfoo\nword" + HEAD + "\n" + TAIL + "\n-----END PRIVATE KEY-----\nAKIAIOSFODNN7EXAMPLE\nword\u{200B}" + HEAD + "\n" + TAIL + "\nAKIAIOSFODNN7EXAMPL2")).to_equal("[REDACTED LINE]")

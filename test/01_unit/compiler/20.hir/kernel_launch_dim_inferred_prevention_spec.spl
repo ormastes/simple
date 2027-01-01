@@ -1,0 +1,40 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/kernel_launch.spl
+# Prevention spec for kernel_launch_dim_needs_annotation_2026-12-31:
+# Verifies inferred integer dimensions across if/elif/else, match, conversions,
+# function returns, tuples, and optional slots, while still rejecting non-int
+# and mismatched-branch inferred expressions.
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+
+val HEADER = "fn gpu_launch_emulated(grid: (i64, i64, i64), block: (i64, i64, i64), kernel: fn()) -> i64:\n    0\n" +
+    "fn k(n: i64):\n    print \"k\"\n" +
+    "fn calc_dim(x: i64) -> i64:\n    x + 1\n"
+
+fn hard_errors(params: text, body: text) -> text:
+    val src = HEADER + "fn probe(" + params + "):\n    " + body + "\n"
+    val parsed = parse_full_frontend(src, "testdata/kl_prev.spl", "kl_prev", Logger(level: 0))
+    var lowering = HirLowering.with_filename("testdata/kl_prev.spl")
+    val _ = lowering.lower_module(parsed)
+    var hard: [text] = []
+    for i in 0..lowering.diagnostic_recovered.len():
+        if not lowering.diagnostic_recovered[i]:
+            hard.push(lowering.errors[i].message)
+    hard.join("; ")
+
+describe "kernel_launch_dim_needs_annotation_2026-12-31 prevention":
+    it "accepts if/elif/else, match, narrow conversions, tuples, and typed fn calls":
+        expect(hard_errors("a: bool, b: bool", "val g = if a: 2 elif b: 4 else: 8\n    k<<<grid: g, block: 1>>>(5)")).to_equal("")
+        expect(hard_errors("c: bool", "val g = match c:\n        case true: 2\n        case false: 4\n    k<<<grid: g, block: 1>>>(5)")).to_equal("")
+        expect(hard_errors("f: f64, c: bool", "k<<<grid: (if c: 2 else: 3, f.to_i32(), 1), block: calc_dim(4)>>>(5)")).to_equal("")
+        expect(hard_errors("f: f64, c: bool", "k<<<grid: 1, block: 1, shared: if c: 64 else: 128, stream: f.to_i64() / 2>>>(5)")).to_equal("")
+
+    it "still refuses non-int inferred if-else and conversion expressions":
+        val dim_err = "kernel launch `<<<>>>` grid must be an int or a 3-tuple of ints, got "
+        expect(hard_errors("c: bool", "val g = if c: 1.5 else: 2.5\n    k<<<grid: g, block: 1>>>(5)")).to_equal(dim_err + "f64")
+        expect(hard_errors("c: bool", "val g = if c: \"a\" else: \"b\"\n    k<<<grid: g, block: 1>>>(5)")).to_equal(dim_err + "text")
+        expect(hard_errors("f: f64", "k<<<grid: f.to_f32() / 2.0, block: 1>>>(5)")).to_equal(dim_err + "f64")
+        expect(hard_errors("c: bool", "val g = if c: 2 else: 2.5\n    k<<<grid: g, block: 1>>>(5)")).to_contain("grid must be an int or a 3-tuple of ints")

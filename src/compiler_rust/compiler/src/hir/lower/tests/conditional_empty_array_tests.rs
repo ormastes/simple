@@ -746,3 +746,122 @@ fn if_arm_tuple_array_repeat_keeps_its_element_and_mismatch_still_fails() {
         .to_string();
     assert!(err.contains("E1003"), "{err}");
 }
+
+#[test]
+fn statement_if_elif_arms_pushing_different_list_types_are_accepted() {
+    // Reproducer from test/05_perf/compiler/linker/internal_link_spec_driver.spl
+    // (e1003_statement_if_arms_pushing_different_lists_2026-12-31) plus else-if,
+    // multi-elif, elif-val, inline assignment in elif, and parenthesized statement if.
+    let helpers = "fn leaf(p: text) -> text:\n    p\n";
+    for (label, body) in [
+        (
+            "internal_link_spec_driver inline then + elif + block else",
+            concat!(
+                "    var objects: [[u8]] = []\n",
+                "    var archives: [[u8]] = []\n",
+                "    var shared: [[u8]] = []\n",
+                "    var shared_names: [text] = []\n",
+                "    val b: [u8] = [1u8, 2u8]\n",
+                "    if k == \"obj\": objects.push(b)\n",
+                "    elif k == \"archive\": archives.push(b)\n",
+                "    else:\n",
+                "        shared.push(b)\n",
+                "        shared_names.push(leaf(v))\n",
+            ),
+        ),
+        (
+            "else-if spelling with heterogeneous list pushes",
+            concat!(
+                "    var ints: [i64] = []\n",
+                "    var names: [text] = []\n",
+                "    var flags: [bool] = []\n",
+                "    if k == \"i\": ints.push(1)\n",
+                "    else if k == \"n\": names.push(v)\n",
+                "    else: flags.push(true)\n",
+            ),
+        ),
+        (
+            "four-arm inline elif chain + inline assignment arm",
+            concat!(
+                "    var ints: [i64] = []\n",
+                "    var names: [text] = []\n",
+                "    var floats: [f64] = []\n",
+                "    var count = 0\n",
+                "    if k == \"i\": ints.push(1)\n",
+                "    elif k == \"n\": names.push(v)\n",
+                "    elif k == \"c\": count = count + 1\n",
+                "    else: floats.push(2.5)\n",
+            ),
+        ),
+        (
+            "elif val pattern arm pushing different list type",
+            concat!(
+                "    var ints: [i64] = []\n",
+                "    var names: [text] = []\n",
+                "    if k == \"n\": names.push(v)\n",
+                "    elif val Some(n) = opt_n: ints.push(n)\n",
+                "    else: names.push(\"fallback\")\n",
+            ),
+        ),
+        (
+            "parenthesized statement Expr::If pushing different list types",
+            concat!(
+                "    var ints: [i64] = []\n",
+                "    var names: [text] = []\n",
+                "    (if k == \"i\": ints.push(1) else: names.push(v))\n",
+            ),
+        ),
+    ] {
+        let source = format!("{helpers}fn dispatch(k: text, v: text, opt_n: i64?):\n{body}");
+        parse_and_lower(&source).unwrap_or_else(|e| panic!("{label} must lower without E1003:\n{source}\n{e}"));
+    }
+
+    // Prevention: value-position if/elif/else pushing to different list types
+    // MUST still be rejected with E1003 `value arms disagree`.
+    for (label, source) in [
+        (
+            "let binding value if/elif/else",
+            concat!(
+                "fn bad(k: text, v: text) -> i64:\n",
+                "    var ints: [i64] = []\n",
+                "    var names: [text] = []\n",
+                "    var flags: [bool] = []\n",
+                "    val r = if k == \"i\": ints.push(1) elif k == \"n\": names.push(v) else: flags.push(true)\n",
+                "    0\n",
+            ),
+        ),
+        (
+            "return value if/elif/else",
+            concat!(
+                "fn bad(k: text, v: text) -> [i64]:\n",
+                "    var ints: [i64] = []\n",
+                "    var names: [text] = []\n",
+                "    return if k == \"i\": ints.push(1) else: names.push(v)\n",
+            ),
+        ),
+        (
+            "declared return tail parenthesized Expr::If",
+            concat!(
+                "fn bad(k: text, v: text) -> [i64]:\n",
+                "    var ints: [i64] = []\n",
+                "    var names: [text] = []\n",
+                "    (if k == \"i\": ints.push(1) else: names.push(v))\n",
+            ),
+        ),
+        (
+            "declared return tail inline if/elif/else",
+            concat!(
+                "fn bad(k: text, v: text) -> [i64]:\n",
+                "    var ints: [i64] = []\n",
+                "    var names: [text] = []\n",
+                "    if k == \"i\": ints.push(1)\n",
+                "    elif k == \"n\": names.push(v)\n",
+                "    else: ints.push(2)\n",
+            ),
+        ),
+    ] {
+        let msg = join_error(source);
+        assert!(msg.contains(crate::hir::LOWERING_TYPE_ERROR_TAG), "{label}: {msg}");
+        assert!(msg.contains("value arms disagree"), "{label}: {msg}");
+    }
+}

@@ -135,7 +135,7 @@ impl MirLowering:
             return mir_operand_move(stored_local)
         mir_operand_copy(stored_local)
 
-    me lower_dict_keys_or_values_array(receiver_local: LocalId, method: text) -> LocalId?:
+    me lower_dict_keys_or_values_array(receiver_local: LocalId, method: text, receiver_expr: HirExpr? = None) -> LocalId?:
         """Emit `rt_dict_keys` / `rt_dict_values` on a dict-typed local and
         return a fresh temp typed `Array(elem, 0)` (element type recovered
         from the receiver's `Dict(k, v)` MIR type, string-shaped keys/values
@@ -253,6 +253,7 @@ impl MirLowering:
                     case _: ()
         var tuple_key_hir: HirType? = None
         var tuple_key_fields: [MirType] = []
+        var dict_values_elem_hir: HirType? = None
         if method == "keys":
             if val receiver_hir = self.find_local_hir_type(receiver_local.id):
                 tuple_key_hir = self.runtime_dict_key_hir_type(receiver_hir)
@@ -267,6 +268,17 @@ impl MirLowering:
                     match declared_struct_key.kind:
                         case Struct(declared_key_symbol): dict_keys_elem_struct_name = self.mir_struct_symbol_name(declared_key_symbol)
                         case _: ()
+        elif method == "values":
+            val resolved_val_hir: HirType? = if val recv_e = receiver_expr:
+                self.resolve_dict_value_hir_type_v1(recv_e, receiver_local)
+            elif val receiver_hir = self.find_local_hir_type(receiver_local.id):
+                self.runtime_dict_value_hir_type(receiver_hir)
+            else:
+                None
+            if val val_hir = resolved_val_hir:
+                if self.is_scalar_optional_type(val_hir) or val_hir.kind == HirTypeKind.Any or (self.current_fn_uses_tagged_type_param_v1() and self.hir_type_is_bare_type_param(val_hir)):
+                    dict_keys_elem_type = MirType.i64()
+                    dict_values_elem_hir = Some(val_hir)
         var b_dict = self.builder
         val result = b_dict.emit_call(func_operand, [mir_operand_copy(receiver_local)], MirType.i64())
         self.builder = b_dict
@@ -280,6 +292,8 @@ impl MirLowering:
             self.builder = b_dict_typed
             self.runtime_array_locals[dict_keys_typed.id] = true
             self.mark_runtime_value_local(dict_keys_typed.id)
+            if val val_elem_hir = dict_values_elem_hir:
+                self.remember_local_hir_type(dict_keys_typed.id, HirType(kind: HirTypeKind.Array(val_elem_hir, None), span: val_elem_hir.span), 0, 0)
             if method == "keys" and dict_keys_elem_struct_name != "" and self.dict_key_struct_is_word_v1(dict_keys_elem_struct_name):
                 # Stored keys are canonical words (canonical_struct_dict_key_v1).
                 self.rebuild_struct_dict_key_array_v1(dict_keys_typed, dict_keys_elem_type)
@@ -1620,6 +1634,21 @@ impl MirLowering:
         match slot.kind:
             case HirTypeKind.Optional(_) | HirTypeKind.Any: local
             case HirTypeKind.Named(_, _): self.option_record_argument_payload_v1(value, local, slot)
+            case HirTypeKind.Str:
+                if val str_inner = self.option_inner_hir_type_for_local(value, local):
+                    if str_inner.kind == HirTypeKind.Str:
+                        var b_str_unwrap = self.builder
+                        val trap_op = MirOperand(kind: MirOperandKind.Const(
+                            MirConstValue.Str("rt_unwrap_or_trap"),
+                            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                        ), call_origin: MirCallOrigin.Runtime)
+                        val unwrapped = b_str_unwrap.emit_call(trap_op, [mir_operand_copy(local)], MirType.i64())
+                        self.builder = b_str_unwrap
+                        if val word = unwrapped:
+                            val text_local = self.option_text_value(word, self.bootstrap_text_type())
+                            self.remember_local_hir_type(text_local.id, slot, 0, 0)
+                            return text_local
+                self.option_non_scalar_payload_argument_v1(value, local, slot, false)
             case _:
                 if not hir_type_is_plain_scalar(slot):
                     return self.option_non_scalar_payload_argument_v1(value, local, slot, false)
@@ -1945,9 +1974,12 @@ impl MirLowering:
         var b_err = self.builder
         b_err.switch_to_block(mismatch_block)
         self.builder = b_err
+        if val exp_m = expect_message_expr:
+            self.invalidate_declared_lists_in_expr_v1(exp_m)
         var fallback_local_id = LocalId(id: -1)
         if effective_default_expr != None:
             val fallback_expr = effective_default_expr ?? HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: receiver.span), span: receiver.span)
+            self.invalidate_declared_lists_in_expr_v1(fallback_expr)
             var fallback = if not is_unit_wrapper and (result_is_array or result_is_dict or (result_is_optional and not is_nil_projection)):
                 self.lower_declared_enum_payload_expression(carrier_payload_type, fallback_expr)
             elif payload_type.kind == HirTypeKind.Char and not is_nil_projection:
@@ -2587,6 +2619,7 @@ impl MirLowering:
             var b_none_uo = self.builder
             b_none_uo.switch_to_block(none_block_uo)
             self.builder = b_none_uo
+            self.invalidate_declared_lists_in_expr_v1(args[0].value)
             val default_local_uo = self.lower_expr(args[0].value)
             var default_val_uo = default_local_uo
             var tuple_fallback_valid_uo = true

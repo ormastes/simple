@@ -5,15 +5,16 @@
 # error to be worked around; it downgrades the job to READ-ONLY and says so on
 # stdout. The verdict is the LAST line and is one of:
 #
-#   VERDICT: write-main   — attested trusted-main writer
-#   VERDICT: write-branch — attested trusted-branch writer, TTL namespace
-#   VERDICT: read-only    — anything else, including every missing secret
+#   VERDICT: write-main    — attested trusted-main writer (main_1/main_2)
+#   VERDICT: write-release — attested trusted-release writer (release_1/release_2)
+#   VERDICT: write-branch  — attested trusted-branch writer, TTL namespace
+#   VERDICT: read-only     — anything else, including every missing secret
 #
-# Callers must read the verdict TEXT. This script exits 0 in all three cases on
+# Callers must read the verdict TEXT. This script exits 0 in all cases on
 # purpose: a read-only cache lane is a normal outcome, never a build failure.
 #
 # Usage: sh scripts/ci/cache-preflight.shs <intended-role>
-#   intended-role: trusted_main_ci | trusted_branch_ci
+#   intended-role: trusted_main_ci | trusted_release_ci | trusted_branch_ci
 
 set -eu
 
@@ -62,10 +63,26 @@ case "$INTENT" in
         echo "cache-preflight: attested trusted-main writer on ${GITHUB_SHA:-<unknown sha>}"
         echo "VERDICT: write-main"
         ;;
+    trusted_release_ci)
+        case "${GITHUB_REF:-}" in
+            refs/heads/release/*|refs/tags/v*) : ;;
+            *) fail_closed "release writer requires refs/heads/release/* or refs/tags/v*, got '${GITHUB_REF:-<unset>}'" ;;
+        esac
+        case "${GITHUB_EVENT_NAME:-}" in
+            push|workflow_dispatch) : ;;
+            *) fail_closed "release writer requires a push/dispatch event, got '${GITHUB_EVENT_NAME:-<unset>}'" ;;
+        esac
+        echo "cache-preflight: attested trusted-release writer on ${GITHUB_REF} (${GITHUB_SHA:-<unknown sha>})"
+        echo "VERDICT: write-release"
+        ;;
     trusted_branch_ci)
         [ "${CACHE_BRANCH_NAMESPACE_ENABLED:-false}" = "true" ] || fail_closed "branch namespace is not enabled for this lane"
         [ -n "${GITHUB_REF_NAME:-}" ] || fail_closed "branch writer requires GITHUB_REF_NAME"
         [ "${GITHUB_REF:-}" != "refs/heads/main" ] || fail_closed "branch writer must not run on main"
+        case "${GITHUB_EVENT_NAME:-}" in
+            push|workflow_dispatch) : ;;
+            *) fail_closed "branch writer requires a push/dispatch event, got '${GITHUB_EVENT_NAME:-<unset>}'" ;;
+        esac
         echo "cache-preflight: attested trusted-branch writer on ${GITHUB_REF_NAME}"
         echo "VERDICT: write-branch"
         ;;

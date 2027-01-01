@@ -204,6 +204,17 @@ pub(super) fn eval_literal_expr(
                     FStringPart::Literal(lit) => out.push_str(lit),
                     FStringPart::Expr(e) => {
                         let v = evaluate_expr(e, env, functions, classes, enums, impl_methods)?;
+                        let v = if crate::interpreter::expr_is_optional_scalar_for_bare_display(
+                            e,
+                            env,
+                            functions,
+                            classes,
+                            impl_methods,
+                        ) {
+                            crate::interpreter::unwrap_optional_scalar_for_bare_display(v)
+                        } else {
+                            v
+                        };
                         let display = try_call_fmt_method(&v, env, functions, classes, enums, impl_methods)
                             .unwrap_or_else(|| v.to_display_string());
                         out.push_str(&display);
@@ -338,6 +349,10 @@ pub(super) fn eval_literal_expr(
             if let Some(enum_name) = crate::interpreter::block_enum_uninitialized_named(env, name) {
                 return Err(crate::interpreter::block_enum_uninitialized_error(enum_name));
             }
+            crate::interpreter::interpreter_module::force_all_lazy_imports_for_private_global(
+                name, env, functions, classes,
+            )?;
+            crate::interpreter::check_ambiguous_private_global(name, env)?;
             if !env.is_local(name) {
                 crate::interpreter::check_unlisted_selective_global(name, env)?;
             }
@@ -370,7 +385,7 @@ pub(super) fn eval_literal_expr(
                         crate::interpreter::interpreter_call::gate_private_call(&def.name, def)?;
                     }
                 }
-                if !env.is_local(name) && env.is_refreshed_global(name) {
+                if env.allows_global_binding(name) && env.is_refreshed_global(name) {
                     if let Some((owner, source_name)) = env.global_binding(name) {
                         if let Some(live) = crate::interpreter::owned_global(&owner, &source_name) {
                             return Ok(Some(live));
@@ -389,7 +404,7 @@ pub(super) fn eval_literal_expr(
                 // doc/08_tracking/bug/spec_it_block_reads_stale_module_var_2026-08-04.md.
                 // MODULE_GLOBALS is authoritative for these names (a direct
                 // write in the body syncs there too), so prefer it on read.
-                if !env.is_local(name) {
+                if env.allows_global_binding(name) {
                     // A global with owner provenance resolves through its
                     // defining module's store, never the bare-name flat map,
                     // where a same-named global of an unrelated loaded module

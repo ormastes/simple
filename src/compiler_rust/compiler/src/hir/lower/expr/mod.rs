@@ -618,7 +618,7 @@ impl Lowerer {
             || (result_method && matches!(self.module.types.get(element), Some(HirType::Enum { name, .. }) if name == "Result"))
     }
 
-    fn has_declared_user_method(&self, ty: TypeId, method: &str) -> bool {
+    pub(in crate::hir::lower) fn has_declared_user_method(&self, ty: TypeId, method: &str) -> bool {
         let owner_name = match self.module.types.get(ty) {
             Some(HirType::Struct { name, .. }) | Some(HirType::Enum { name, .. }) => Some(name.as_str()),
             Some(HirType::Pointer { inner, .. }) => return self.has_declared_user_method(*inner, method),
@@ -1562,13 +1562,20 @@ impl Lowerer {
                 ty,
             });
         }
+        self.check_ambiguous_private_global(name, ctx)?;
         self.check_unlisted_selective_global(name, ctx)?;
+        self.ensure_local_use_unflattened_global_materialized(name);
+        self.ensure_local_use_unflattened_callable_materialized(name);
         if let Some((symbol, ty)) = self.resolve_flatten_owned_global(name).and_then(|symbol| {
             // Flattened unit, same-named module global of another module: the
             // bare name is last-write-wins across modules, so resolve it
             // through the owner of the function being lowered (PR #1936 is the
             // interpreter twin). See `module_lowering/flatten_global_owner.rs`.
-            let ty = self.globals.get(&symbol).copied()?;
+            let ty = self
+                .globals
+                .get(&symbol)
+                .or_else(|| self.local_fn_emitted_globals.get(&symbol))
+                .copied()?;
             Some((symbol, ty))
         }) {
             Ok(HirExpr {
@@ -1984,7 +1991,7 @@ impl Lowerer {
         let Some(spec) = self.lookup_generic_identity_param_spec(base_callee, resolved_symbol) else {
             return ret;
         };
-        if erased_concrete != spec.wrapper {
+        if spec.ambiguous || erased_concrete != spec.wrapper {
             return ret;
         }
         // `()` is what a call to an unannotated function declared further down
@@ -2540,6 +2547,51 @@ impl Lowerer {
     }
 
     fn lower_method_call_with_generics(
+        &mut self,
+        receiver: &Expr,
+        method: &str,
+        args: &[ast::Argument],
+        generic_args: &[ast::Type],
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<HirExpr> {
+        let call = self.lower_method_call_erased(receiver, method, args, generic_args, ctx)?;
+        // `Q.st(P(k: 3), P(k: 9)).k` with `static fn st<T>(a: T, b: T) -> T`:
+        // the erased result is the record that the arguments are.
+        if call.ty != TypeId::ANY || !generic_args.is_empty() {
+            return Ok(call);
+        }
+        let owner = match (&call.kind, receiver) {
+            (_, Expr::Identifier(name)) if ctx.lookup(name).is_none() => Some(name.clone()),
+            (HirExprKind::MethodCall { receiver, .. }, _) => match self.module.types.get(receiver.ty) {
+                Some(HirType::Struct { name, .. } | HirType::Enum { name, .. }) => Some(name.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(symbol) = owner.map(|owner| format!("{owner}.{method}")) else {
+            return Ok(call);
+        };
+        // `b.get().k` with `b: Bx<P>` and `fn get() -> T`.
+        if let (HirExprKind::MethodCall { receiver, .. }, Some(param)) =
+            (&call.kind, self.owner_param_returns.get(&symbol))
+        {
+            if let Some(HirType::Struct { type_bindings, .. }) = self.module.types.get(receiver.ty) {
+                if let Some(ty) = type_bindings.get(param).copied() {
+                    if matches!(self.module.types.get(ty), Some(HirType::Struct { .. })) {
+                        return Ok(self.instantiate_generic_call(call, ty));
+                    }
+                }
+            }
+        }
+        let callee = Expr::Identifier(symbol.clone());
+        let ty = self.refine_generic_identity_return(&callee, Some(&symbol), args, call.ty, ctx);
+        if matches!(self.module.types.get(ty), Some(HirType::Struct { .. })) {
+            return Ok(self.instantiate_generic_call(call, ty));
+        }
+        Ok(call)
+    }
+
+    fn lower_method_call_erased(
         &mut self,
         receiver: &Expr,
         method: &str,
@@ -3159,13 +3211,35 @@ impl Lowerer {
         // it (an ordinary call: MIR refuses a non-callable element, and the
         // fn-value argument check applies). It used to be a runtime method
         // dispatch on `Tuple.f`, which exists on neither engine.
-        let labeled_field = match self.module.types.get(receiver_hir.ty) {
-            Some(HirType::LabeledTuple(fields)) => fields
-                .iter()
-                .enumerate()
-                .find(|(_, (label, _))| label == method)
-                .map(|(i, (_, ty))| (i, *ty)),
-            _ => None,
+        let is_builtin_tuple_method = matches!(
+            method,
+            "len"
+                | "length"
+                | "is_empty"
+                | "get"
+                | "first"
+                | "last"
+                | "to_array"
+                | "has"
+                | "contains"
+                | "index_of"
+                | "rev"
+                | "reverse"
+                | "map"
+                | "zip"
+                | "enumerate"
+        );
+        let labeled_field = if is_builtin_tuple_method {
+            None
+        } else {
+            match self.module.types.get(receiver_hir.ty) {
+                Some(HirType::LabeledTuple(fields)) => fields
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (label, _))| label == method)
+                    .map(|(i, (_, ty))| (i, *ty)),
+                _ => None,
+            }
         };
         if let Some((index, field_ty)) = labeled_field {
             let ret_ty = match self.module.types.get(field_ty) {

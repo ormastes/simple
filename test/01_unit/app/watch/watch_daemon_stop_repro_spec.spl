@@ -1,0 +1,289 @@
+"""
+## Purpose and audience
+Purpose: Reproducer for P2 watch_daemon_stop_reports_wrong_state_2026-12-31.
+Covers both reported cases:
+  (1) Clock steps backward after daemon start (shifted started_at): a genuine
+      stop request targeting the daemon's owned lock generation MUST still stop
+      the daemon, and any rejected/stale stop request MUST answer a non-zero
+      status (never status 0) and MUST NOT be classified as stopped.
+  (2) Answer published just after the last poll check (or while the daemon is
+      actively inside request dispatch): stop MUST observe the published answer
+      as Stopped (or Pending while guard is held) and MUST NEVER falsely report
+      Withdrawn while the daemon stops.
+Audience: watch daemon and daemon_sdk maintainers.
+"""
+
+use std.spec.*
+use std.io_runtime.{dir_create_all, dir_remove_all, time_now_unix_micros, thread_sleep}
+use std.nogc_sync_mut.io.dir_ops.{dir_list}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_exists}
+use std.nogc_sync_mut.io.process_ops.{process_spawn_async, process_wait}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.daemon_sdk.types.{DaemonConfig, DaemonRequest, DaemonResponse, daemon_config_new, daemon_request_new, daemon_response_new}
+use std.daemon_sdk.daemon.{DaemonOwnedResponseV1, daemon_runner_start}
+use std.daemon_sdk.client.{daemon_submit, daemon_poll_result}
+use std.daemon_sdk.protocol.{daemon_request_path_for, daemon_response_to_text}
+use app.watch.watcher_stop_protocol.{
+    WATCHER_STOP_REQUEST_KIND, WATCHER_STOP_STATUS_ACCEPTED, WATCHER_STOP_STATUS_REJECTED_STALE,
+    WATCHER_STOP_FIELD_TARGET_GENERATION, WATCHER_STOP_FIELD_STATE,
+    WatcherStopOutcome,
+    watcher_lock_generation_from_record, watcher_stop_guard_path,
+    watcher_stop_guard_acquire, watcher_stop_guard_release,
+    watcher_stop_request_build, watcher_stop_handle_request, watcher_stop_try_consume_response,
+    watcher_stop_withdraw_or_collect, watcher_stop_outcome_is_stopped, watcher_stop_outcome_text
+}
+
+fn wait_for_file(path: text, max_iters: i64) -> bool:
+    var i = 0
+    while i < max_iters:
+        if file_exists(path):
+            return true
+        thread_sleep(20)
+        i = i + 1
+    file_exists(path)
+
+fn repro_config(tag: text) -> DaemonConfig:
+    val base = "build/test/watch_stop_repro_{getpid()}_{tag}"
+    dir_create_all(base)
+    daemon_config_new("{base}/watcher.lock", "{base}/requests", "{base}/responses")
+
+fn repro_cleanup(tag: text):
+    val base = "build/test/watch_stop_repro_{getpid()}_{tag}"
+    val _ = dir_remove_all(base)
+
+describe "watch_daemon_stop_reports_wrong_state reproducer":
+    it "Case 1a: genuine stop succeeds even when wall clock steps backward (shifted started_at)":
+        val tag = "case1a"
+        repro_cleanup(tag)
+        val config = repro_config(tag)
+        var runner = daemon_runner_start(config)
+        expect(runner.is_running()).to_equal(true)
+        val daemon_gen = watcher_lock_generation_from_record(runner.lock_receipt.record)
+        expect(daemon_gen != "").to_equal(true)
+
+        # Reproduce clock step-back: daemon started_at is 1 hour ahead of request timestamp.
+        val shifted_started_at = time_now_unix_micros() + 3_600_000_000
+        val req = watcher_stop_request_build(config.lock_path)
+        expect(req.timestamp < shifted_started_at).to_equal(true)
+        expect(req.get_field(WATCHER_STOP_FIELD_TARGET_GENERATION)).to_equal(daemon_gen)
+
+        val request_id = daemon_submit(req, config)
+        expect(request_id != "").to_equal(true)
+
+        val guard = watcher_stop_guard_acquire(config.lock_path, 5)
+        expect(guard >= 0).to_equal(true)
+        val stop_requested = runner.run_poll_cycle_owned_v1(false, \stopped, incoming:
+            val decision = watcher_stop_handle_request(incoming, daemon_gen, shifted_started_at)
+            DaemonOwnedResponseV1(owner: stopped or decision.accepted, response: decision.response)
+        )
+        if stop_requested:
+            runner.shutdown()
+        watcher_stop_guard_release(guard)
+
+        expect(stop_requested).to_equal(true)
+        expect(runner.is_running()).to_equal(false)
+        expect(file_exists(config.lock_path)).to_equal(false)
+
+        val resp = daemon_poll_result(request_id, config, 100)
+        expect(resp.request_id).to_equal(request_id)
+        expect(resp.status).to_equal(WATCHER_STOP_STATUS_ACCEPTED)
+        expect(resp.get_field(WATCHER_STOP_FIELD_STATE)).to_equal("accepted")
+
+        val check = watcher_stop_try_consume_response(request_id, config.response_dir)
+        expect(check.found).to_equal(true)
+        expect(watcher_stop_outcome_is_stopped(check.outcome)).to_equal(true)
+        expect(dir_list(config.request_dir)).to_equal([])
+        expect(dir_list(config.response_dir)).to_equal([])
+        repro_cleanup(tag)
+
+    it "Case 1b: rejected stop never answers status 0 and is never reported as stopped":
+        val tag = "case1b"
+        repro_cleanup(tag)
+        val config = repro_config(tag)
+        var runner = daemon_runner_start(config)
+        expect(runner.is_running()).to_equal(true)
+        val daemon_gen = watcher_lock_generation_from_record(runner.lock_receipt.record)
+
+        # (a) Untargeted legacy stop with timestamp older than started_at.
+        val shifted_started_at = time_now_unix_micros() + 3_600_000_000
+        val legacy_req = daemon_request_new(WATCHER_STOP_REQUEST_KIND)
+        val legacy_id = daemon_submit(legacy_req, config)
+        expect(legacy_id != "").to_equal(true)
+
+        # (b) Targeted stop with a mismatched daemon generation.
+        var wrong_gen_req = watcher_stop_request_build(config.lock_path)
+        wrong_gen_req.set_field(WATCHER_STOP_FIELD_TARGET_GENERATION, "0000000000000000stale_generation")
+        val wrong_gen_id = daemon_submit(wrong_gen_req, config)
+        expect(wrong_gen_id != "").to_equal(true)
+
+        val guard = watcher_stop_guard_acquire(config.lock_path, 5)
+        val stop_requested = runner.run_poll_cycle_owned_v1(false, \stopped, incoming:
+            val decision = watcher_stop_handle_request(incoming, daemon_gen, shifted_started_at)
+            DaemonOwnedResponseV1(owner: stopped or decision.accepted, response: decision.response)
+        )
+        watcher_stop_guard_release(guard)
+
+        # Daemon MUST keep running and MUST answer non-zero status for both.
+        expect(stop_requested).to_equal(false)
+        expect(runner.is_running()).to_equal(true)
+        expect(file_exists(config.lock_path)).to_equal(true)
+
+        val legacy_resp = daemon_poll_result(legacy_id, config, 100)
+        expect(legacy_resp.request_id).to_equal(legacy_id)
+        expect(legacy_resp.status).to_equal(WATCHER_STOP_STATUS_REJECTED_STALE)
+        expect(legacy_resp.status != 0).to_equal(true)
+        val legacy_check = watcher_stop_try_consume_response(legacy_id, config.response_dir)
+        expect(legacy_check.found).to_equal(true)
+        expect(watcher_stop_outcome_text(legacy_check.outcome)).to_equal("rejected")
+        expect(watcher_stop_outcome_is_stopped(legacy_check.outcome)).to_equal(false)
+
+        val wrong_resp = daemon_poll_result(wrong_gen_id, config, 100)
+        expect(wrong_resp.request_id).to_equal(wrong_gen_id)
+        expect(wrong_resp.status).to_equal(WATCHER_STOP_STATUS_REJECTED_STALE)
+        expect(wrong_resp.status != 0).to_equal(true)
+        val wrong_check = watcher_stop_try_consume_response(wrong_gen_id, config.response_dir)
+        expect(wrong_check.found).to_equal(true)
+        expect(watcher_stop_outcome_text(wrong_check.outcome)).to_equal("rejected")
+        expect(watcher_stop_outcome_is_stopped(wrong_check.outcome)).to_equal(false)
+
+        runner.shutdown()
+        expect(dir_list(config.request_dir)).to_equal([])
+        expect(dir_list(config.response_dir)).to_equal([])
+        repro_cleanup(tag)
+
+    it "Case 2a: answer published right after last poll check is reported as stopped, not withdrawn":
+        val tag = "case2a"
+        repro_cleanup(tag)
+        val config = repro_config(tag)
+        var runner = daemon_runner_start(config)
+        val daemon_gen = watcher_lock_generation_from_record(runner.lock_receipt.record)
+        val started_at = time_now_unix_micros()
+
+        val req = watcher_stop_request_build(config.lock_path)
+        val request_id = daemon_submit(req, config)
+        expect(request_id != "").to_equal(true)
+
+        # Last poll check before deadline sees no response yet.
+        val missed = daemon_poll_result(request_id, config, 0)
+        expect(missed.request_id).to_equal("")
+
+        # Daemon processes stop and publishes answer right after that last check.
+        val guard = watcher_stop_guard_acquire(config.lock_path, 5)
+        val stop_requested = runner.run_poll_cycle_owned_v1(false, \stopped, incoming:
+            val decision = watcher_stop_handle_request(incoming, daemon_gen, started_at)
+            DaemonOwnedResponseV1(owner: stopped or decision.accepted, response: decision.response)
+        )
+        if stop_requested:
+            runner.shutdown()
+        watcher_stop_guard_release(guard)
+
+        expect(stop_requested).to_equal(true)
+        expect(runner.is_running()).to_equal(false)
+
+        # Withdrawal phase must detect the published response and report Stopped.
+        val outcome = watcher_stop_withdraw_or_collect(request_id, config, 1)
+        expect(watcher_stop_outcome_text(outcome)).to_equal("stopped")
+        expect(watcher_stop_outcome_is_stopped(outcome)).to_equal(true)
+        expect(dir_list(config.request_dir)).to_equal([])
+        expect(dir_list(config.response_dir)).to_equal([])
+        repro_cleanup(tag)
+
+    it "Case 2b: in-flight daemon holding stop_guard prevents premature unlink and false withdrawn":
+        val tag = "case2b"
+        repro_cleanup(tag)
+        val config = repro_config(tag)
+        val base = "build/test/watch_stop_repro_{getpid()}_{tag}"
+        var runner = daemon_runner_start(config)
+        val daemon_gen = watcher_lock_generation_from_record(runner.lock_receipt.record)
+        val started_at = time_now_unix_micros()
+
+        val req = watcher_stop_request_build(config.lock_path)
+        val request_id = daemon_submit(req, config)
+        val req_path = daemon_request_path_for(request_id, config.request_dir)
+        expect(file_exists(req_path)).to_equal(true)
+
+        # Hold stop_guard from a separate OS process to simulate a live daemon
+        # actively executing [read_daemon_requests .. publish .. acknowledge].
+        val guard_path = watcher_stop_guard_path(config.lock_path)
+        val ready_file = "{base}/guard_ready"
+        val release_file = "{base}/guard_release"
+        val holder_pid = process_spawn_async("flock", [
+            "-x", guard_path, "/bin/sh", "-c",
+            "touch \"$1\"; while [ ! -f \"$2\" ]; do sleep 0.02; done",
+            "_", ready_file, release_file
+        ])
+        expect(holder_pid > 0).to_equal(true)
+        expect(wait_for_file(ready_file, 150)).to_equal(true)
+
+        # Client withdrawal attempt while daemon holds stop_guard must NOT delete
+        # req_path and must report Pending rather than falsely claiming Withdrawn.
+        val mid_outcome = watcher_stop_withdraw_or_collect(request_id, config, 0)
+        expect(watcher_stop_outcome_text(mid_outcome)).to_equal("pending")
+        expect(file_exists(req_path)).to_equal(true)
+
+        # Release the external lock holder cleanly and reap it.
+        expect(file_atomic_write(release_file, "release")).to_equal(true)
+        val _ = process_wait(holder_pid, 5000)
+
+        # Daemon finishes its cycle cleanly (acknowledgement succeeds because req_path
+        # was preserved), publishes accepted response, shuts down, and releases guard.
+        val daemon_guard = watcher_stop_guard_acquire(config.lock_path, 5)
+        expect(daemon_guard >= 0).to_equal(true)
+        val stop_requested = runner.run_poll_cycle_owned_v1(false, \stopped, incoming:
+            val decision = watcher_stop_handle_request(incoming, daemon_gen, started_at)
+            DaemonOwnedResponseV1(owner: stopped or decision.accepted, response: decision.response)
+        )
+        if stop_requested:
+            runner.shutdown()
+        watcher_stop_guard_release(daemon_guard)
+
+        expect(stop_requested).to_equal(true)
+        expect(runner.is_running()).to_equal(false)
+
+        # Once guard is released, client sees the published answer as Stopped.
+        val final_outcome = watcher_stop_withdraw_or_collect(request_id, config, 1)
+        expect(watcher_stop_outcome_text(final_outcome)).to_equal("stopped")
+        expect(dir_list(config.request_dir)).to_equal([])
+        expect(dir_list(config.response_dir)).to_equal([])
+        repro_cleanup(tag)
+
+    it "Case 2c: concurrent answer published during guarded withdrawal wait is reported as stopped":
+        val tag = "case2c"
+        repro_cleanup(tag)
+        val config = repro_config(tag)
+        val base = "build/test/watch_stop_repro_{getpid()}_{tag}"
+        var runner = daemon_runner_start(config)
+        val req = watcher_stop_request_build(config.lock_path)
+        val request_id = daemon_submit(req, config)
+        val req_path = daemon_request_path_for(request_id, config.request_dir)
+        expect(file_exists(req_path)).to_equal(true)
+
+        # Stage an accepted response outside response_dir so the concurrent child
+        # publishes it atomically right before releasing stop_guard.
+        var accepted = daemon_response_new(request_id, WATCHER_STOP_STATUS_ACCEPTED)
+        accepted.set_field(WATCHER_STOP_FIELD_STATE, "accepted")
+        val staged_resp = "{base}/staged_stop.resp"
+        val final_resp = "{config.response_dir}/{request_id}.resp"
+        expect(file_atomic_write(staged_resp, daemon_response_to_text(accepted))).to_equal(true)
+
+        val guard_path = watcher_stop_guard_path(config.lock_path)
+        val ready_file = "{base}/c2c_ready"
+        val publisher_pid = process_spawn_async("flock", [
+            "-x", guard_path, "/bin/sh", "-c",
+            "touch \"$1\"; sleep 0.2; mv \"$2\" \"$3\"; rm -f \"$4\"",
+            "_", ready_file, staged_resp, final_resp, req_path
+        ])
+        expect(publisher_pid > 0).to_equal(true)
+        expect(wait_for_file(ready_file, 150)).to_equal(true)
+
+        # Client enters withdrawal while child holds stop_guard; waits for guard
+        # release, then immediately collects the newly published accepted answer.
+        val outcome = watcher_stop_withdraw_or_collect(request_id, config, 3)
+        val _ = process_wait(publisher_pid, 5000)
+
+        expect(watcher_stop_outcome_text(outcome)).to_equal("stopped")
+        expect(watcher_stop_outcome_is_stopped(outcome)).to_equal(true)
+        expect(dir_list(config.request_dir)).to_equal([])
+        expect(dir_list(config.response_dir)).to_equal([])
+        runner.shutdown()
+        repro_cleanup(tag)

@@ -5,6 +5,9 @@
 //! callee's `i8` slot. That made `0` false, `nil` true, and pointer payloads
 //! depend on their low byte. The case number returned by `main` identifies the
 //! first boundary row that differs.
+//!
+//! The values come from variables: an integer, text or nil LITERAL at a `bool`
+//! parameter is an error (E1003, tests/bool_parameter_literal_admission.rs).
 
 use simple_compiler::codegen::JitCompiler;
 use simple_compiler::{hir, interpreter, mir};
@@ -21,12 +24,16 @@ fn some_zero() -> i64?:
     Some(0)
 
 fn main() -> i64:
+    val zero = 0
+    val one = 1
+    val present = "present"
+    val absent: text? = nil
     if takes_bool(false): return 1
     if not takes_bool(true): return 2
-    if not takes_bool(0): return 3
-    if not takes_bool(1): return 4
-    if not takes_bool("present"): return 5
-    if takes_bool(nil): return 6
+    if not takes_bool(zero): return 3
+    if not takes_bool(one): return 4
+    if not takes_bool(present): return 5
+    if takes_bool(absent): return 6
     if takes_bool(none_i64()): return 7
     if not takes_bool(some_zero()): return 8
     return 0

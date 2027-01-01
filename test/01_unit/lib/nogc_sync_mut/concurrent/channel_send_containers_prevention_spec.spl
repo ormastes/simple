@@ -1,0 +1,268 @@
+# Prevention spec for channel_send_drops_list_silently_2026-12-31
+#
+# Prevents regressions in deep-isolated value transfer over Channel across
+# lists, nested lists, empty lists, text lists, dicts, tuples, structs, enums,
+# Options, cross-thread spawn producer->consumer, sender mutation isolation,
+# closed-channel drain/rejection semantics, non-silent refusal of unsupported
+# closures on open channels, and a 10,000-iteration repeated send/recv loop.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_exists, file_write, file_delete, env_set, getpid}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+use std.nogc_sync_mut.concurrent.channel.{Channel, ChannelSendStatus, channel_new}
+use std.nogc_sync_mut.concurrent.thread.{thread_spawn}
+
+struct ChannelPacketStruct:
+    x: i64
+    y: i64
+    label: text
+
+enum ChannelPacketEnum:
+    Empty
+    Pair(a: i64, b: i64)
+
+fn prev_seed_bin() -> text:
+    var b = env_get("SIMPLE_SEED_BIN") ?? ""
+    if b == "":
+        b = env_get("SIMPLE_BINARY") ?? ""
+    if b == "" or not file_exists(b):
+        return ""
+    val prev = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+    env_set("SIMPLE_RUST_SEED_WARNING", "1")
+    val (out, err, _code) = process_run_bounded(b, ["--version"], 30000, 4096)
+    env_set("SIMPLE_RUST_SEED_WARNING", prev)
+    if (out + err).contains("bootstrap seed"): b else: ""
+
+describe "Channel container deep-isolated transfer prevention":
+    it "transfers empty lists, nested lists, and text lists":
+        val c = channel_new()
+        val empty_list: [i64] = []
+        expect(c.try_send(empty_list)).to_equal(true)
+        expect(c.try_send([[1, 2], [3, 4]])).to_equal(true)
+        expect(c.try_send(["a", "b"])).to_equal(true)
+
+        val got_empty = c.try_recv()
+        val got_nested = c.try_recv()
+        val got_texts = c.try_recv()
+        expect(got_empty).to_equal([])
+        expect(got_nested).to_equal([[1, 2], [3, 4]])
+        expect(got_texts).to_equal(["a", "b"])
+
+    it "transfers dicts, tuples, structs, enums, and Options":
+        val c = channel_new()
+        val d = {"a": 1, "b": 2}
+        val t = (7, "ok")
+        val s = ChannelPacketStruct(x: 11, y: 22, label: "pt")
+        val opt_some: [i64]? = Some([5, 6])
+        val e_pair = ChannelPacketEnum.Pair(a: 3, b: 4)
+
+        expect(c.try_send(d)).to_equal(true)
+        expect(c.try_send(t)).to_equal(true)
+        expect(c.try_send(s)).to_equal(true)
+        expect(c.try_send(opt_some)).to_equal(true)
+        expect(c.try_send(e_pair)).to_equal(true)
+
+        val got_d = c.try_recv()
+        expect(got_d["a"]).to_equal(1)
+        expect(got_d["b"]).to_equal(2)
+
+        val got_t = c.try_recv()
+        expect(got_t).to_equal((7, "ok"))
+
+        val got_s = c.try_recv()
+        expect(got_s.x).to_equal(11)
+        expect(got_s.y).to_equal(22)
+        expect(got_s.label).to_equal("pt")
+
+        val got_opt = c.try_recv()
+        expect(got_opt).to_equal(Some([5, 6]))
+
+        val got_e = c.try_recv()
+        match got_e:
+            case ChannelPacketEnum.Pair(a, b):
+                expect(a).to_equal(3)
+                expect(b).to_equal(4)
+            case _:
+                expect(false).to_equal(true)
+
+    it "isolates sent lists and dicts from subsequent sender mutation":
+        val c = channel_new()
+        var xs = [1, 2]
+        c.send(xs)
+        xs.push(99)
+        xs[0] = 777
+
+        var d = {"k": 10}
+        c.send(d)
+        d["k"] = 999
+        d["extra"] = 42
+
+        val got_xs = c.try_recv()
+        val got_d = c.try_recv()
+        expect(got_xs).to_equal([1, 2])
+        expect(xs).to_equal([777, 2, 99])
+        expect(got_d["k"]).to_equal(10)
+        expect(got_d.len()).to_equal(1)
+
+    it "transfers lists across thread_spawn producer -> channel -> consumer and drains after close":
+        val c = channel_new()
+        val worker = thread_spawn(\:
+            c.send([10, 20])
+            c.send([30, 40])
+            c.close()
+        )
+        worker.join()
+        expect(c.is_closed()).to_equal(true)
+
+        val first = c.recv()
+        val second = c.recv()
+        val done = c.recv()
+        expect(first).to_equal([10, 20])
+        expect(second).to_equal([30, 40])
+        expect(done).to_be_nil()
+
+    it "preserves closed-channel semantics for list sends":
+        val c = channel_new()
+        c.send([1, 2])
+        c.close()
+        expect(c.is_closed()).to_equal(true)
+        expect(c.try_send([3, 4])).to_equal(false)
+        expect(c.try_send_status([3, 4])).to_equal(ChannelSendStatus.Closed)
+        # Closed send remains a silent no-op
+        c.send([5, 6])
+        expect(c.try_recv()).to_equal([1, 2])
+        expect(c.try_recv()).to_be_nil()
+
+    it "completes 10000 repeated list send/recv iterations cleanly":
+        val c = channel_new()
+        var i: i64 = 0
+        var sum: i64 = 0
+        while i < 10000:
+            c.send([i, i + 1])
+            val got = c.try_recv()
+            sum = sum + got[0] + got[1]
+            i = i + 1
+        expect(sum).to_equal(100000000)
+        expect(c.try_recv()).to_be_nil()
+
+    it "verifies containers, spawn producer, mutation isolation, and 10000-loop in strict JIT and interpreter":
+        val bin = prev_seed_bin()
+        if bin == "":
+            expect(true).to_equal(true)
+            return
+        val path = "/tmp/channel_send_containers_prev_{getpid()}.spl"
+        val prog = "use std.nogc_sync_mut.concurrent.channel.\{Channel, ChannelSendStatus, channel_new}\n" +
+            "struct Point:\n" +
+            "    x: i64\n" +
+            "    y: i64\n" +
+            "    label: text\n" +
+            "enum Packet:\n" +
+            "    Empty\n" +
+            "    Pair(a: i64, b: i64)\n" +
+            "fn producer(ch: Channel):\n" +
+            "    ch.send([10, 20])\n" +
+            "    ch.send([30, 40])\n" +
+            "    ch.close()\n" +
+            "fn main():\n" +
+            "    val c = channel_new()\n" +
+            "    val empty: [i64] = []\n" +
+            "    c.send(empty)\n" +
+            "    c.send([[1, 2], [3, 4]])\n" +
+            "    c.send([\"a\", \"b\"])\n" +
+            "    if val e = c.try_recv():\n" +
+            "        print(\"empty=\{e.len()}\")\n" +
+            "    if val n = c.try_recv():\n" +
+            "        print(\"nested=\{n[0][0]},\{n[1][1]}\")\n" +
+            "    if val s = c.try_recv():\n" +
+            "        print(\"texts=\{s[0]},\{s[1]}\")\n" +
+            "    c.send(\{\"a\": 1, \"b\": 2})\n" +
+            "    if val gd = c.try_recv():\n" +
+            "        print(\"dict=\{gd[\"a\"]},\{gd[\"b\"]}\")\n" +
+            "    c.send((7, \"ok\"))\n" +
+            "    if val gt = c.try_recv():\n" +
+            "        print(\"tuple=\{gt.0},\{gt.1}\")\n" +
+            "    c.send(Point(x: 11, y: 22, label: \"pt\"))\n" +
+            "    if val gp = c.try_recv():\n" +
+            "        print(\"struct=\{gp.x},\{gp.y},\{gp.label}\")\n" +
+            "    val opt_xs: [i64]? = Some([5, 6])\n" +
+            "    c.send(opt_xs)\n" +
+            "    if val gopt = c.try_recv():\n" +
+            "        if val inner = gopt:\n" +
+            "            print(\"opt=\{inner[0]},\{inner[1]}\")\n" +
+            "    c.send(Packet.Pair(a: 3, b: 4))\n" +
+            "    if val ge = c.try_recv():\n" +
+            "        match ge:\n" +
+            "            case Packet.Pair(a, b):\n" +
+            "                print(\"enum=\{a},\{b}\")\n" +
+            "            case _:\n" +
+            "                print(\"enum=bad\")\n" +
+            "    var xs = [1, 2]\n" +
+            "    c.send(xs)\n" +
+            "    xs.push(99)\n" +
+            "    xs[0] = 777\n" +
+            "    if val gxs = c.try_recv():\n" +
+            "        print(\"iso_list=\{gxs[0]},\{gxs[1]},\{gxs.len()}\")\n" +
+            "    var md = \{\"k\": 10}\n" +
+            "    c.send(md)\n" +
+            "    md[\"k\"] = 999\n" +
+            "    md[\"extra\"] = 42\n" +
+            "    if val gmd = c.try_recv():\n" +
+            "        print(\"iso_dict=\{gmd[\"k\"]},\{gmd.len()}\")\n" +
+            "    val tc = channel_new()\n" +
+            "    val h = spawn producer(tc)\n" +
+            "    val j = join(h)\n" +
+            "    print(\"spawn_join=\{j},\{tc.is_closed()}\")\n" +
+            "    if val p1 = tc.recv():\n" +
+            "        print(\"spawn_1=\{p1[0]},\{p1[1]}\")\n" +
+            "    if val p2 = tc.recv():\n" +
+            "        print(\"spawn_2=\{p2[0]},\{p2[1]}\")\n" +
+            "    print(\"closed_try=\{tc.try_send([9, 9])}\")\n" +
+            "    val lc = channel_new()\n" +
+            "    var i: i64 = 0\n" +
+            "    var total: i64 = 0\n" +
+            "    while i < 10000:\n" +
+            "        lc.send([i, i + 1])\n" +
+            "        if val got = lc.try_recv():\n" +
+            "            total = total + got[0] + got[1]\n" +
+            "        i = i + 1\n" +
+            "    print(\"loop=\{total}\")\n"
+        file_write(path, prog)
+        val (i_out, _i_err, i_code) = process_run_bounded("/usr/bin/env", ["SIMPLE_RUST_SEED_WARNING=0",
+            "SIMPLE_EXECUTION_MODE=interpreter", bin, "run", path], 60000, 65536)
+        val (j_out, _j_err, j_code) = process_run_bounded("/usr/bin/env", ["SIMPLE_RUST_SEED_WARNING=0",
+            "SIMPLE_EXECUTION_MODE=jit", "SIMPLE_JIT_STRICT=1", bin, "run", path], 60000, 65536)
+        file_delete(path)
+        val expected = "empty=0\nnested=1,4\ntexts=a,b\ndict=1,2\ntuple=7,ok\nstruct=11,22,pt\nopt=5,6\nenum=3,4\niso_list=1,2,2\niso_dict=10,1\nspawn_join=1,true\nspawn_1=10,20\nspawn_2=30,40\nclosed_try=false\nloop=100000000"
+        expect(i_code).to_equal(0)
+        expect(i_out.trim()).to_equal(expected)
+        expect(j_code).to_equal(0)
+        expect(j_out.trim()).to_equal(expected)
+
+    it "panics instead of silently dropping an unsupported closure in strict JIT Channel.send":
+        val bin = prev_seed_bin()
+        if bin == "":
+            expect(true).to_equal(true)
+            return
+        val path = "/tmp/channel_send_unsupported_prev_{getpid()}.spl"
+        val prog = "use std.nogc_sync_mut.concurrent.channel.\{ChannelSendStatus, channel_new}\n" +
+            "fn main():\n" +
+            "    val c = channel_new()\n" +
+            "    val f = \\x: x + 1\n" +
+            "    print(\"try_send=\{c.try_send(f)}\")\n" +
+            "    match c.try_send_status(f):\n" +
+            "        case ChannelSendStatus.UnsupportedTransfer:\n" +
+            "            print(\"status=UnsupportedTransfer\")\n" +
+            "        case _:\n" +
+            "            print(\"status=Other\")\n" +
+            "    c.send(f)\n" +
+            "    print(\"SILENT_DROP\")\n"
+        file_write(path, prog)
+        val (j_out, j_err, j_code) = process_run_bounded("/usr/bin/env", ["SIMPLE_RUST_SEED_WARNING=0",
+            "SIMPLE_EXECUTION_MODE=jit", "SIMPLE_JIT_STRICT=1", bin, "run", path], 60000, 65536)
+        file_delete(path)
+        expect(j_code != 0).to_equal(true)
+        expect(j_out).to_contain("try_send=false")
+        expect(j_out).to_contain("status=UnsupportedTransfer")
+        expect(j_out.contains("SILENT_DROP")).to_equal(false)
+        expect(j_out + j_err).to_contain("unsupported non-transferable value")

@@ -1,0 +1,80 @@
+"""
+## Purpose and audience
+The zero-work admission of a native build bound a link input by the NAME in its
+setting. A library replaced under the same name then kept the finished binary of
+the old library. The environment part of the admission key must follow the
+content of every file that a setting gives to the link.
+Audience: compiler engineers maintaining the native-build reuse layers.
+"""
+
+# @tag: unit, compiler, driver
+
+use std.spec.*
+use std.nogc_sync_mut.io_runtime.{env_set, env_get_nullable}
+use std.io_runtime.{dir_create_all, file_write, file_read}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use app.io.time_ops.{time_now_unix_micros}
+use compiler.driver.cache.native_build_environment_identity.{
+    native_build_admission_environment_digest_v1}
+
+fn nlfc_root() -> text:
+    val root = "build/test_tmp/noop_link_files_{time_now_unix_micros()}"
+    expect(dir_create_all(root)).to_equal(true)
+    root
+
+fn nlfc_restore(name: text, saved: text?):
+    expect(env_set(name, saved ?? "")).to_equal(true)
+
+describe "native no-op admission and the files of the link":
+    it "changes when a library is replaced with the same size and time":
+        val saved = env_get_nullable("SIMPLE_LINK_OBJECTS")
+        val root = nlfc_root()
+        val library = root + "/libprobe.a"
+        expect(file_write(library, "answer 1")).to_equal(true)
+        expect(process_run("touch", ["-d", "2026-01-01 00:00:00", library]).2).to_equal(0)
+        expect(env_set("SIMPLE_LINK_OBJECTS", library)).to_equal(true)
+        val first = native_build_admission_environment_digest_v1()
+        val again = native_build_admission_environment_digest_v1()
+        expect(file_write(library, "answer 2")).to_equal(true)
+        expect(process_run("touch", ["-d", "2026-01-01 00:00:00", library]).2).to_equal(0)
+        val replaced = native_build_admission_environment_digest_v1()
+        nlfc_restore("SIMPLE_LINK_OBJECTS", saved)
+        expect(first.len()).to_equal(64)
+        expect(again).to_equal(first)
+        expect(replaced == first).to_equal(false)
+
+    it "follows every kind of link file and returns with the old content":
+        val root = nlfc_root()
+        val library = root + "/libextra.a"
+        val script = root + "/link.ld"
+        for row in [["SIMPLE_LINK_LIBRARY_PATHS", root, library], ["SIMPLE_CARBON_LIBS_DIR", root, library],
+                ["SIMPLE_LINKER_SCRIPT", script, script], ["SIMPLE_LINK_OBJECTS", library, library]]:
+            expect(file_write(library, "one")).to_equal(true)
+            expect(file_write(script, "one")).to_equal(true)
+            val saved = env_get_nullable(row[0])
+            expect(env_set(row[0], row[1])).to_equal(true)
+            val first = native_build_admission_environment_digest_v1()
+            expect(file_write(row[2], "two")).to_equal(true)
+            val second = native_build_admission_environment_digest_v1()
+            expect(file_write(row[2], "one")).to_equal(true)
+            val back = native_build_admission_environment_digest_v1()
+            nlfc_restore(row[0], saved)
+            expect(first.len()).to_equal(64)
+            expect(second == first).to_equal(false)
+            expect(back).to_equal(first)
+
+    it "tells a missing provider object from a present one":
+        val saved = env_get_nullable("SIMPLE_LINK_OBJECTS")
+        val provider = nlfc_root() + "/late.o"
+        expect(env_set("SIMPLE_LINK_OBJECTS", provider)).to_equal(true)
+        val missing = native_build_admission_environment_digest_v1()
+        expect(file_write(provider, "here")).to_equal(true)
+        val present = native_build_admission_environment_digest_v1()
+        nlfc_restore("SIMPLE_LINK_OBJECTS", saved)
+        expect(missing.len()).to_equal(64)
+        expect(present == missing).to_equal(false)
+
+    it "is what the admission request of the driver uses":
+        val source = file_read("src/compiler/80.driver/driver_orchestration.spl")
+        expect(source.contains("native_build_admission_environment_digest_v1()")).to_equal(true)
+        expect(source.contains("native_build_environment_fingerprint_v1()")).to_equal(false)

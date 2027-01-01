@@ -1,0 +1,1040 @@
+# Simple CI 20-slot coordinator ledger and policy validator (pure, no I/O).
+#
+# Implements the canonical 20-slot model defined in `config/ci/simple_ci_policy.sdn`:
+#   - 10 PR slots: 6 Linux + 2 Windows + 2 macOS
+#   -  4 Main RR slots: 2 Linux (x86_64 + arm64) + 1 Windows + 1 macOS
+#   -  4 Release-tag slots: 2 Linux + 1 Windows (sequential) + 1 macOS (sequential)
+#   -  2 Shared spare slots (at most 1 may serve as the 5th macOS job)
+#
+# Account caps: max_standard_jobs = 20, max_macos_jobs = 5, max_macos_spare_jobs = 1.
+# Priority order: pr_required > release_tag > main_rr.
+#
+# Generation-fenced acquire/release refuses double-claim, wrong runner on a
+# fixed slot, ineligible runner on a spare slot, macOS cap overflow, stale
+# generation release, and wrong-owner release.
+
+pub const SLOT_LEDGER_SCHEMA_V1 = "simple.ci.slot_ledger.v1"
+pub const POLICY_SCHEMA_V1 = "simple.ci.policy.v1"
+
+pub const MAX_STANDARD_JOBS_V1 = 20
+pub const MAX_MACOS_JOBS_V1 = 5
+pub const MAX_MACOS_SPARE_JOBS_V1 = 1
+
+pub const PRIORITY_PR_REQUIRED = "pr_required"
+pub const PRIORITY_RELEASE_TAG = "release_tag"
+pub const PRIORITY_MAIN_RR = "main_rr"
+pub const PRIORITY_SPARE = "spare"
+
+pub const RUNNER_UBUNTU_X64 = "ubuntu-24.04"
+pub const RUNNER_UBUNTU_ARM = "ubuntu-24.04-arm"
+pub const RUNNER_WINDOWS_2025 = "windows-2025"
+pub const RUNNER_MACOS_15 = "macos-15"
+pub const RUNNER_MACOS_15_INTEL = "macos-15-intel"
+
+pub const REQUIRED_CHECK_IDIOM_GATE_V1 = "Code Idiom & Structural Ratchet Gates"
+pub const REQUIRED_CHECK_SPIPE_ADMISSION_V1 = "SPipe Self Review Admission"
+
+pub struct Generation:
+    value: i64
+
+pub struct EpochSec:
+    value: i64
+
+pub struct SlotCount:
+    value: i64
+
+pub enum SlotOsKind:
+    Linux
+    Windows
+    Macos
+    AnyOs
+
+pub enum SlotLeaseState:
+    Free
+    Active
+
+pub enum SlotKind:
+    Fixed
+    Spare
+
+pub enum MacClass:
+    Standard
+    Macos
+
+pub enum PriorityLane:
+    PrRequired
+    ReleaseTag
+    MainRr
+    SpareLane
+
+pub struct SlotLimitsV1:
+    max_standard_jobs: SlotCount
+    max_macos_jobs: SlotCount
+    max_macos_spare_jobs: SlotCount
+
+pub struct SlotLeaseV1:
+    owner: text
+    generation: Generation
+    runner: text
+    mac_class: MacClass
+    acquired_epoch: EpochSec
+
+pub struct SlotSpecV1:
+    name: text
+    pool: PriorityLane
+    os_kind: SlotOsKind
+    default_runner: text
+    eligible_runners: [text]
+    profile: text
+    mode: text
+    mac_class: MacClass
+    slot_kind: SlotKind
+    mac_eligible: MacClass
+
+pub struct SlotEntryV1:
+    spec: SlotSpecV1
+    state: SlotLeaseState
+    lease: SlotLeaseV1
+
+pub struct SlotLedgerV1:
+    schema: text
+    limits: SlotLimitsV1
+    priority_order: [text]
+    slots: [SlotEntryV1]
+
+pub struct SlotReconcileV1:
+    total_slots: SlotCount
+    active_total: SlotCount
+    free_total: SlotCount
+    active_mac: SlotCount
+    free_mac: SlotCount
+    active_spare_mac: SlotCount
+    max_standard_jobs: SlotCount
+    max_macos_jobs: SlotCount
+    violations: [text]
+
+pub struct CiPolicySummaryV1:
+    schema: text
+    total_slots: SlotCount
+    fixed_mac_slots: SlotCount
+    spare_slots: SlotCount
+    max_standard_jobs: SlotCount
+    max_macos_jobs: SlotCount
+    max_macos_spare_jobs: SlotCount
+    budget_total_sec: SlotCount
+    priority_order: [text]
+    required_checks: [text]
+    admitted_release_lines: text
+    excluded_tag_prefixes: [text]
+
+# ---- internal scalar / text helpers ----
+
+fn strip_cr(line: text) -> text:
+    val n = line.byte_len()
+    if n > 0 and (line.byte_at(n - 1) as i64) == 13:
+        return line.substring(0, n - 1)
+    line
+
+fn parse_nonneg_i64(raw: text) -> Result<i64, text>:
+    val s = raw.trim()
+    val n = s.byte_len()
+    if n == 0:
+        return Err("expected non-negative integer, got empty string")
+    if n > 1 and (s.byte_at(0) as i64) == 48:
+        return Err("leading zero not allowed in integer: " + s)
+    var acc = 0
+    var i = 0
+    while i < n:
+        val d = (s.byte_at(i) as i64) - 48
+        if d < 0 or d > 9:
+            return Err("invalid integer: " + s)
+        if acc > 922337203685477580 or (acc == 922337203685477580 and d > 7):
+            return Err("integer overflow: " + s)
+        acc = acc * 10 + d
+        i = i + 1
+    Ok(acc)
+
+pub fn parse_nonneg_int_checked_v1(raw: text) -> Result<SlotCount, text>:
+    val v = parse_nonneg_i64(raw)?
+    Ok(SlotCount(value: v))
+
+pub fn parse_pos_int_checked_v1(raw: text) -> Result<SlotCount, text>:
+    val v = parse_pos_i64(raw)?
+    Ok(SlotCount(value: v))
+
+fn parse_pos_i64(raw: text) -> Result<i64, text>:
+    val v = parse_nonneg_i64(raw)?
+    if v <= 0:
+        return Err("expected positive integer, got " + raw.trim())
+    Ok(v)
+
+fn has_control_or_ws(s: text) -> bool:
+    val n = s.byte_len()
+    if n == 0:
+        return true
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i) as i64
+        if b <= 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
+fn split_key_value(line: text) -> Result<(text, text), text>:
+    val n = line.byte_len()
+    var i = 0
+    while i < n:
+        if (line.byte_at(i) as i64) == 58:
+            val key = line.substring(0, i).trim()
+            val rest = line.substring(i + 1).trim()
+            if key == "":
+                return Err("empty key in SDN line: " + line)
+            return Ok((key, rest))
+        i = i + 1
+    Err("missing ':' in SDN line: " + line)
+
+fn count_leading_spaces(line: text) -> i64:
+    val n = line.byte_len()
+    var i = 0
+    while i < n and (line.byte_at(i) as i64) == 32:
+        i = i + 1
+    i
+
+fn split_words(raw: text) -> [text]:
+    var out: [text] = []
+    val s = raw.trim()
+    val n = s.byte_len()
+    var start = -1
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i) as i64
+        val is_ws = b == 32 or b == 9
+        if is_ws:
+            if start >= 0:
+                out.push(s.substring(start, i))
+                start = -1
+        else:
+            if start < 0:
+                start = i
+        i = i + 1
+    if start >= 0:
+        out.push(s.substring(start, n))
+    out
+
+fn is_valid_runner(runner: text) -> bool:
+    runner == RUNNER_UBUNTU_X64 or
+        runner == RUNNER_UBUNTU_ARM or
+        runner == RUNNER_WINDOWS_2025 or
+        runner == RUNNER_MACOS_15 or
+        runner == RUNNER_MACOS_15_INTEL
+
+fn is_macos_runner(runner: text) -> bool:
+    runner.starts_with("macos")
+
+fn mac_class_is_macos(m: MacClass) -> bool:
+    match m:
+        case MacClass.Macos: true
+        case MacClass.Standard: false
+
+fn slot_kind_is_spare(k: SlotKind) -> bool:
+    match k:
+        case SlotKind.Spare: true
+        case SlotKind.Fixed: false
+
+fn lease_state_is_active(s: SlotLeaseState) -> bool:
+    match s:
+        case SlotLeaseState.Active: true
+        case SlotLeaseState.Free: false
+
+fn text_list_contains(items: [text], target: text) -> bool:
+    for item in items:
+        if item == target:
+            return true
+    false
+
+fn empty_lease() -> SlotLeaseV1:
+    SlotLeaseV1(
+        owner: "",
+        generation: Generation(value: 0),
+        runner: "",
+        mac_class: MacClass.Standard,
+        acquired_epoch: EpochSec(value: 0)
+    )
+
+# ---- public constants / constructors ----
+
+pub fn default_slot_limits_v1() -> SlotLimitsV1:
+    SlotLimitsV1(
+        max_standard_jobs: SlotCount(value: MAX_STANDARD_JOBS_V1),
+        max_macos_jobs: SlotCount(value: MAX_MACOS_JOBS_V1),
+        max_macos_spare_jobs: SlotCount(value: MAX_MACOS_SPARE_JOBS_V1)
+    )
+
+pub fn default_priority_order_v1() -> [text]:
+    [PRIORITY_PR_REQUIRED, PRIORITY_RELEASE_TAG, PRIORITY_MAIN_RR]
+
+pub fn priority_rank_v1(lane: text) -> SlotCount:
+    if lane == PRIORITY_PR_REQUIRED:
+        return SlotCount(value: 0)
+    if lane == PRIORITY_RELEASE_TAG:
+        return SlotCount(value: 1)
+    if lane == PRIORITY_MAIN_RR:
+        return SlotCount(value: 2)
+    SlotCount(value: 99)
+
+pub fn validate_runner_v1(runner: text) -> Result<text, text>:
+    if not is_valid_runner(runner):
+        return Err("invalid runner: " + runner)
+    Ok(runner)
+
+pub fn priority_lane_label_v1(lane: PriorityLane) -> text:
+    match lane:
+        case PriorityLane.PrRequired: PRIORITY_PR_REQUIRED
+        case PriorityLane.ReleaseTag: PRIORITY_RELEASE_TAG
+        case PriorityLane.MainRr: PRIORITY_MAIN_RR
+        case PriorityLane.SpareLane: PRIORITY_SPARE
+
+pub fn slot_os_label_v1(os_kind: SlotOsKind) -> text:
+    match os_kind:
+        case SlotOsKind.Linux: "linux"
+        case SlotOsKind.Windows: "windows"
+        case SlotOsKind.Macos: "macos"
+        case SlotOsKind.AnyOs: "any"
+
+fn fixed_slot(name: text, pool: PriorityLane, os_kind: SlotOsKind, runner: text,
+              profile: text, mode: text, mac_flag: MacClass) -> SlotSpecV1:
+    SlotSpecV1(
+        name: name,
+        pool: pool,
+        os_kind: os_kind,
+        default_runner: runner,
+        eligible_runners: [runner],
+        profile: profile,
+        mode: mode,
+        mac_class: mac_flag,
+        slot_kind: SlotKind.Fixed,
+        mac_eligible: mac_flag
+    )
+
+fn spare_slot(name: text) -> SlotSpecV1:
+    SlotSpecV1(
+        name: name,
+        pool: PriorityLane.SpareLane,
+        os_kind: SlotOsKind.AnyOs,
+        default_runner: RUNNER_UBUNTU_X64,
+        eligible_runners: [RUNNER_UBUNTU_X64, RUNNER_UBUNTU_ARM, RUNNER_WINDOWS_2025, RUNNER_MACOS_15],
+        profile: "spare",
+        mode: "parallel",
+        mac_class: MacClass.Standard,
+        slot_kind: SlotKind.Spare,
+        mac_eligible: MacClass.Macos
+    )
+
+pub fn default_slot_specs_v1() -> [SlotSpecV1]:
+    [
+        # PR pool: 6 Linux + 2 Windows + 2 macOS = 10 slots
+        fixed_slot("pr_linux_1", PriorityLane.PrRequired, SlotOsKind.Linux, RUNNER_UBUNTU_X64, "fast", "parallel", MacClass.Standard),
+        fixed_slot("pr_linux_2", PriorityLane.PrRequired, SlotOsKind.Linux, RUNNER_UBUNTU_X64, "fast", "parallel", MacClass.Standard),
+        fixed_slot("pr_linux_3", PriorityLane.PrRequired, SlotOsKind.Linux, RUNNER_UBUNTU_X64, "fast", "parallel", MacClass.Standard),
+        fixed_slot("pr_linux_4", PriorityLane.PrRequired, SlotOsKind.Linux, RUNNER_UBUNTU_X64, "fast", "parallel", MacClass.Standard),
+        fixed_slot("pr_linux_5", PriorityLane.PrRequired, SlotOsKind.Linux, RUNNER_UBUNTU_X64, "fast", "parallel", MacClass.Standard),
+        fixed_slot("pr_linux_6", PriorityLane.PrRequired, SlotOsKind.Linux, RUNNER_UBUNTU_X64, "fast", "parallel", MacClass.Standard),
+        fixed_slot("pr_windows_1", PriorityLane.PrRequired, SlotOsKind.Windows, RUNNER_WINDOWS_2025, "native", "parallel", MacClass.Standard),
+        fixed_slot("pr_windows_2", PriorityLane.PrRequired, SlotOsKind.Windows, RUNNER_WINDOWS_2025, "native", "parallel", MacClass.Standard),
+        fixed_slot("pr_mac_1", PriorityLane.PrRequired, SlotOsKind.Macos, RUNNER_MACOS_15, "native", "parallel", MacClass.Macos),
+        fixed_slot("pr_mac_2", PriorityLane.PrRequired, SlotOsKind.Macos, RUNNER_MACOS_15, "native", "parallel", MacClass.Macos),
+        # Main round-robin pool: 2 Linux (x86_64 + arm64) + 1 Windows + 1 macOS = 4 slots
+        fixed_slot("main_linux_1", PriorityLane.MainRr, SlotOsKind.Linux, RUNNER_UBUNTU_X64, "rr", "parallel", MacClass.Standard),
+        fixed_slot("main_linux_2", PriorityLane.MainRr, SlotOsKind.Linux, RUNNER_UBUNTU_ARM, "rr", "parallel", MacClass.Standard),
+        fixed_slot("main_windows_1", PriorityLane.MainRr, SlotOsKind.Windows, RUNNER_WINDOWS_2025, "rr", "parallel", MacClass.Standard),
+        fixed_slot("main_mac_1", PriorityLane.MainRr, SlotOsKind.Macos, RUNNER_MACOS_15, "rr", "parallel", MacClass.Macos),
+        # Release-tag pool: 2 Linux + 1 Windows (seq) + 1 macOS (seq) = 4 slots
+        fixed_slot("release_linux_1", PriorityLane.ReleaseTag, SlotOsKind.Linux, RUNNER_UBUNTU_X64, "release", "parallel", MacClass.Standard),
+        fixed_slot("release_linux_2", PriorityLane.ReleaseTag, SlotOsKind.Linux, RUNNER_UBUNTU_X64, "debug", "parallel", MacClass.Standard),
+        fixed_slot("release_windows_1", PriorityLane.ReleaseTag, SlotOsKind.Windows, RUNNER_WINDOWS_2025, "debug+release", "sequential", MacClass.Standard),
+        fixed_slot("release_mac_1", PriorityLane.ReleaseTag, SlotOsKind.Macos, RUNNER_MACOS_15, "debug+release", "sequential", MacClass.Macos),
+        # Shared spare pool: 2 eligible standard runners; at most 1 may serve as 5th macOS job
+        spare_slot("shared_spare_1"),
+        spare_slot("shared_spare_2")
+    ]
+
+pub fn required_slot_names_v1() -> [text]:
+    var names: [text] = []
+    for spec in default_slot_specs_v1():
+        names.push(spec.name)
+    names
+
+pub fn new_default_slot_ledger_v1() -> SlotLedgerV1:
+    var entries: [SlotEntryV1] = []
+    for spec in default_slot_specs_v1():
+        entries.push(SlotEntryV1(spec: spec, state: SlotLeaseState.Free, lease: empty_lease()))
+    SlotLedgerV1(
+        schema: SLOT_LEDGER_SCHEMA_V1,
+        limits: default_slot_limits_v1(),
+        priority_order: default_priority_order_v1(),
+        slots: entries
+    )
+
+# ---- generation-fenced acquire / release / reconcile ----
+
+fn find_slot_index(ledger: SlotLedgerV1, slot_name: text) -> i64:
+    var i = 0
+    while i < ledger.slots.len():
+        if ledger.slots[i].spec.name == slot_name:
+            return i
+        i = i + 1
+    return -1
+
+pub fn acquire_slot_v1(ledger: SlotLedgerV1, slot_name: text, owner: text,
+                       generation: Generation, runner: text,
+                       mac_request: MacClass, now_epoch: EpochSec) -> Result<SlotLedgerV1, text>:
+    if has_control_or_ws(owner):
+        return Err("invalid owner identifier: " + owner)
+    if generation.value <= 0:
+        return Err("generation must be positive")
+    if now_epoch.value < 0:
+        return Err("now_epoch must be non-negative")
+    if not is_valid_runner(runner):
+        return Err("invalid runner: " + runner)
+
+    val idx = find_slot_index(ledger, slot_name)
+    if idx < 0:
+        return Err("unknown slot '" + slot_name + "'")
+
+    val target = ledger.slots[idx]
+    val effective_mac = if is_macos_runner(runner) or mac_class_is_macos(mac_request): MacClass.Macos else: MacClass.Standard
+    val want_mac = mac_class_is_macos(effective_mac)
+
+    if want_mac and not mac_class_is_macos(target.spec.mac_eligible):
+        return Err("slot '" + slot_name + "' is not eligible for macOS jobs")
+    if mac_class_is_macos(target.spec.mac_class) and not want_mac:
+        return Err("fixed macOS slot '" + slot_name + "' requires a macOS runner (got '" + runner + "')")
+    if want_mac and not is_macos_runner(runner):
+        return Err("macOS request requires a macOS runner (got '" + runner + "')")
+
+    if slot_kind_is_spare(target.spec.slot_kind):
+        if not text_list_contains(target.spec.eligible_runners, runner):
+            return Err("runner '" + runner + "' is not eligible for spare slot '" + slot_name + "'")
+    else:
+        if runner != target.spec.default_runner:
+            return Err("fixed slot '" + slot_name + "' expects runner '" + target.spec.default_runner + "' (got '" + runner + "')")
+
+    if lease_state_is_active(target.state):
+        return Err("slot '" + slot_name + "' already claimed by owner='" + target.lease.owner + "' generation=" + target.lease.generation.value.to_text())
+
+    var active_total = 0
+    var active_mac = 0
+    var active_spare_mac = 0
+    for entry in ledger.slots:
+        if lease_state_is_active(entry.state):
+            active_total = active_total + 1
+            if mac_class_is_macos(entry.lease.mac_class):
+                active_mac = active_mac + 1
+                if slot_kind_is_spare(entry.spec.slot_kind):
+                    active_spare_mac = active_spare_mac + 1
+
+    if active_total + 1 > ledger.limits.max_standard_jobs.value:
+        return Err("standard slot cap exceeded (" + active_total.to_text() + "/" + ledger.limits.max_standard_jobs.value.to_text() + ")")
+    if want_mac:
+        if active_mac + 1 > ledger.limits.max_macos_jobs.value:
+            return Err("macOS cap exceeded (" + active_mac.to_text() + "/" + ledger.limits.max_macos_jobs.value.to_text() + ")")
+        if slot_kind_is_spare(target.spec.slot_kind) and active_spare_mac + 1 > ledger.limits.max_macos_spare_jobs.value:
+            return Err("macOS spare cap exceeded (" + active_spare_mac.to_text() + "/" + ledger.limits.max_macos_spare_jobs.value.to_text() + ")")
+
+    var next_slots: [SlotEntryV1] = []
+    var i = 0
+    while i < ledger.slots.len():
+        if i == idx:
+            val new_lease = SlotLeaseV1(
+                owner: owner,
+                generation: generation,
+                runner: runner,
+                mac_class: effective_mac,
+                acquired_epoch: now_epoch
+            )
+            next_slots.push(SlotEntryV1(spec: target.spec, state: SlotLeaseState.Active, lease: new_lease))
+        else:
+            next_slots.push(ledger.slots[i])
+        i = i + 1
+    Ok(SlotLedgerV1(
+        schema: ledger.schema,
+        limits: ledger.limits,
+        priority_order: ledger.priority_order,
+        slots: next_slots
+    ))
+
+pub fn release_slot_v1(ledger: SlotLedgerV1, slot_name: text, owner: text,
+                       generation: Generation) -> Result<SlotLedgerV1, text>:
+    if has_control_or_ws(owner):
+        return Err("invalid owner identifier: " + owner)
+    if generation.value <= 0:
+        return Err("generation must be positive")
+    val idx = find_slot_index(ledger, slot_name)
+    if idx < 0:
+        return Err("unknown slot '" + slot_name + "'")
+    val target = ledger.slots[idx]
+    if not lease_state_is_active(target.state):
+        return Err("slot '" + slot_name + "' is not leased")
+    if target.lease.owner != owner or target.lease.generation.value != generation.value:
+        return Err("generation-fenced release refused for '" + slot_name + "': held by owner='" + target.lease.owner + "' gen=" + target.lease.generation.value.to_text() + " (got owner='" + owner + "' gen=" + generation.value.to_text() + ")")
+
+    var next_slots: [SlotEntryV1] = []
+    var i = 0
+    while i < ledger.slots.len():
+        if i == idx:
+            next_slots.push(SlotEntryV1(spec: target.spec, state: SlotLeaseState.Free, lease: empty_lease()))
+        else:
+            next_slots.push(ledger.slots[i])
+        i = i + 1
+    Ok(SlotLedgerV1(
+        schema: ledger.schema,
+        limits: ledger.limits,
+        priority_order: ledger.priority_order,
+        slots: next_slots
+    ))
+
+pub fn reconcile_slot_ledger_v1(ledger: SlotLedgerV1) -> SlotReconcileV1:
+    var violations: [text] = []
+    var seen: Dict<text, i64> = {}
+    val required = required_slot_names_v1()
+    var active_total = 0
+    var active_mac = 0
+    var active_spare_mac = 0
+    var fixed_mac = 0
+
+    for entry in ledger.slots:
+        val name = entry.spec.name
+        if seen.contains_key(name):
+            violations.push("duplicate slot: " + name)
+        else:
+            seen[name] = 1
+        if not text_list_contains(required, name):
+            violations.push("unknown slot: " + name)
+        if mac_class_is_macos(entry.spec.mac_class):
+            fixed_mac = fixed_mac + 1
+        if lease_state_is_active(entry.state):
+            active_total = active_total + 1
+            if entry.lease.generation.value <= 0:
+                violations.push("active slot has non-positive generation: " + name)
+            if has_control_or_ws(entry.lease.owner):
+                violations.push("active slot has invalid owner: " + name)
+            if not is_valid_runner(entry.lease.runner):
+                violations.push("active slot has invalid runner: " + name + " -> " + entry.lease.runner)
+            if slot_kind_is_spare(entry.spec.slot_kind):
+                if not text_list_contains(entry.spec.eligible_runners, entry.lease.runner):
+                    violations.push("spare slot runner ineligible: " + name + " -> " + entry.lease.runner)
+            else:
+                if entry.lease.runner != entry.spec.default_runner:
+                    violations.push("fixed slot runner mismatch: " + name + " -> " + entry.lease.runner)
+            val is_mac = mac_class_is_macos(entry.lease.mac_class) or is_macos_runner(entry.lease.runner)
+            if is_mac:
+                active_mac = active_mac + 1
+                if not mac_class_is_macos(entry.spec.mac_eligible):
+                    violations.push("macOS job on non-macOS-eligible slot: " + name)
+                if not is_macos_runner(entry.lease.runner):
+                    violations.push("macOS lease with non-macOS runner: " + name)
+                if slot_kind_is_spare(entry.spec.slot_kind):
+                    active_spare_mac = active_spare_mac + 1
+            elif mac_class_is_macos(entry.spec.mac_class):
+                violations.push("non-macOS lease on fixed macOS slot: " + name)
+
+    for req_name in required:
+        if not seen.contains_key(req_name):
+            violations.push("missing required slot: " + req_name)
+
+    if ledger.slots.len() != MAX_STANDARD_JOBS_V1:
+        violations.push("expected 20 slots, found " + ledger.slots.len().to_text())
+    if active_total > ledger.limits.max_standard_jobs.value:
+        violations.push("active_total " + active_total.to_text() + " > max_standard_jobs " + ledger.limits.max_standard_jobs.value.to_text())
+    if active_mac > ledger.limits.max_macos_jobs.value:
+        violations.push("active_mac " + active_mac.to_text() + " > max_macos_jobs " + ledger.limits.max_macos_jobs.value.to_text())
+    if active_spare_mac > ledger.limits.max_macos_spare_jobs.value:
+        violations.push("active_spare_mac " + active_spare_mac.to_text() + " > max_macos_spare_jobs " + ledger.limits.max_macos_spare_jobs.value.to_text())
+    if fixed_mac + ledger.limits.max_macos_spare_jobs.value != ledger.limits.max_macos_jobs.value:
+        violations.push("fixed_mac + max_macos_spare_jobs != max_macos_jobs")
+
+    val total = ledger.slots.len()
+    val free_total = if total >= active_total: total - active_total else: 0
+    val free_mac = if ledger.limits.max_macos_jobs.value >= active_mac: ledger.limits.max_macos_jobs.value - active_mac else: 0
+    SlotReconcileV1(
+        total_slots: SlotCount(value: total),
+        active_total: SlotCount(value: active_total),
+        free_total: SlotCount(value: free_total),
+        active_mac: SlotCount(value: active_mac),
+        free_mac: SlotCount(value: free_mac),
+        active_spare_mac: SlotCount(value: active_spare_mac),
+        max_standard_jobs: ledger.limits.max_standard_jobs,
+        max_macos_jobs: ledger.limits.max_macos_jobs,
+        violations: violations
+    )
+
+# ---- canonical SDN encode / decode ----
+
+pub fn encode_slot_ledger_sdn_v1(ledger: SlotLedgerV1) -> text:
+    var out = "schema: " + ledger.schema + "\n"
+    out = out + "limits:\n"
+    out = out + "    max_standard_jobs: " + ledger.limits.max_standard_jobs.value.to_text() + "\n"
+    out = out + "    max_macos_jobs: " + ledger.limits.max_macos_jobs.value.to_text() + "\n"
+    out = out + "    max_macos_spare_jobs: " + ledger.limits.max_macos_spare_jobs.value.to_text() + "\n"
+    var prio_str = ""
+    var pi = 0
+    while pi < ledger.priority_order.len():
+        if pi > 0:
+            prio_str = prio_str + " "
+        prio_str = prio_str + ledger.priority_order[pi]
+        pi = pi + 1
+    out = out + "priority_order: " + prio_str + "\n"
+    out = out + "leases:\n"
+    for entry in ledger.slots:
+        if lease_state_is_active(entry.state):
+            val mac_num = if mac_class_is_macos(entry.lease.mac_class): "1" else: "0"
+            out = out + "    " + entry.spec.name + ":\n"
+            out = out + "        owner: " + entry.lease.owner + "\n"
+            out = out + "        generation: " + entry.lease.generation.value.to_text() + "\n"
+            out = out + "        runner: " + entry.lease.runner + "\n"
+            out = out + "        macos: " + mac_num + "\n"
+            out = out + "        acquired_epoch: " + entry.lease.acquired_epoch.value.to_text() + "\n"
+    out
+
+pub fn encode_slot_reconcile_sdn_v1(rec: SlotReconcileV1) -> text:
+    var out = "schema: simple.ci.slot_reconcile.v1\n"
+    out = out + "total_slots: " + rec.total_slots.value.to_text() + "\n"
+    out = out + "active_total: " + rec.active_total.value.to_text() + "\n"
+    out = out + "free_total: " + rec.free_total.value.to_text() + "\n"
+    out = out + "active_mac: " + rec.active_mac.value.to_text() + "\n"
+    out = out + "free_mac: " + rec.free_mac.value.to_text() + "\n"
+    out = out + "active_spare_mac: " + rec.active_spare_mac.value.to_text() + "\n"
+    out = out + "max_standard_jobs: " + rec.max_standard_jobs.value.to_text() + "\n"
+    out = out + "max_macos_jobs: " + rec.max_macos_jobs.value.to_text() + "\n"
+    out = out + "violations: " + rec.violations.len().to_text() + "\n"
+    for v in rec.violations:
+        out = out + "violation: " + v + "\n"
+    out
+
+fn flush_pending_lease(ledger: SlotLedgerV1, slot_name: text, has_slot: bool,
+                       seen_fields: Dict<text, i64>, owner: text, gen_val: i64,
+                       runner: text, mac_val: i64, epoch_val: i64) -> Result<SlotLedgerV1, text>:
+    if not has_slot:
+        return Ok(ledger)
+    for req in ["owner", "generation", "runner", "macos", "acquired_epoch"]:
+        if not seen_fields.contains_key(req):
+            return Err("incomplete lease entry for '" + slot_name + "': missing " + req)
+    if is_macos_runner(runner) and mac_val != 1:
+        return Err("corrupt lease for '" + slot_name + "': macOS runner '" + runner + "' requires macos: 1")
+    if not is_macos_runner(runner) and mac_val != 0:
+        return Err("corrupt lease for '" + slot_name + "': non-macOS runner '" + runner + "' requires macos: 0")
+    val mac_cls = if mac_val == 1: MacClass.Macos else: MacClass.Standard
+    acquire_slot_v1(ledger, slot_name, owner, Generation(value: gen_val), runner, mac_cls, EpochSec(value: epoch_val))
+
+pub fn decode_slot_ledger_sdn_v1(source: text) -> Result<SlotLedgerV1, text>:
+    val lines = source.split("\n")
+    var section = ""
+    var seen_schema = false
+    var seen_limits = false
+    var seen_prio = false
+    var seen_leases = false
+    var max_std = MAX_STANDARD_JOBS_V1
+    var max_mac = MAX_MACOS_JOBS_V1
+    var max_spare_mac = MAX_MACOS_SPARE_JOBS_V1
+    var seen_limit_keys: Dict<text, i64> = {}
+    var seen_lease_slots: Dict<text, i64> = {}
+    var prio_order = default_priority_order_v1()
+
+    var cur_slot = ""
+    var has_cur = false
+    var cur_fields: Dict<text, i64> = {}
+    var cur_owner = ""
+    var cur_gen = 0
+    var cur_runner = ""
+    var cur_mac = 0
+    var cur_epoch = 0
+
+    var ledger = new_default_slot_ledger_v1()
+
+    var li = 0
+    while li < lines.len():
+        val raw_line = strip_cr(lines[li])
+        val trimmed = raw_line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            li = li + 1
+            continue
+        val indent = count_leading_spaces(raw_line)
+        if indent == 0:
+            if has_cur:
+                ledger = flush_pending_lease(ledger, cur_slot, true, cur_fields, cur_owner, cur_gen, cur_runner, cur_mac, cur_epoch)?
+                has_cur = false
+                cur_slot = ""
+                cur_fields = {}
+            val kv = split_key_value(trimmed)?
+            val k = kv.0
+            val v = kv.1
+            if k == "schema":
+                if seen_schema:
+                    return Err("duplicate top-level key: schema")
+                if v != SLOT_LEDGER_SCHEMA_V1:
+                    return Err("unsupported ledger schema: " + v)
+                seen_schema = true
+                section = ""
+            elif k == "limits":
+                if seen_limits:
+                    return Err("duplicate top-level section: limits")
+                if v != "":
+                    return Err("limits section must not carry inline value")
+                seen_limits = true
+                section = "limits"
+            elif k == "priority_order":
+                if seen_prio:
+                    return Err("duplicate top-level key: priority_order")
+                val words = split_words(v)
+                if words.len() != 3 or words[0] != PRIORITY_PR_REQUIRED or words[1] != PRIORITY_RELEASE_TAG or words[2] != PRIORITY_MAIN_RR:
+                    return Err("invalid priority_order: " + v)
+                prio_order = words
+                seen_prio = true
+                section = ""
+            elif k == "leases":
+                if seen_leases:
+                    return Err("duplicate top-level section: leases")
+                if v != "":
+                    return Err("leases section must not carry inline value")
+                seen_leases = true
+                section = "leases"
+            else:
+                return Err("unknown top-level key in slot ledger: " + k)
+        elif section == "limits":
+            if indent != 4:
+                return Err("invalid indentation in limits section at line " + (li + 1).to_text())
+            val kv = split_key_value(trimmed)?
+            val k = kv.0
+            val v = kv.1
+            if seen_limit_keys.contains_key(k):
+                return Err("duplicate limit key: " + k)
+            seen_limit_keys[k] = 1
+            val parsed_n = parse_pos_i64(v)?
+            if k == "max_standard_jobs":
+                max_std = parsed_n
+            elif k == "max_macos_jobs":
+                max_mac = parsed_n
+            elif k == "max_macos_spare_jobs":
+                max_spare_mac = parsed_n
+            else:
+                return Err("unknown limit key: " + k)
+        elif section == "leases":
+            if indent == 4:
+                if has_cur:
+                    ledger = flush_pending_lease(ledger, cur_slot, true, cur_fields, cur_owner, cur_gen, cur_runner, cur_mac, cur_epoch)?
+                val kv = split_key_value(trimmed)?
+                val slot_name = kv.0
+                if kv.1 != "":
+                    return Err("lease header must not carry inline value for slot: " + slot_name)
+                if seen_lease_slots.contains_key(slot_name):
+                    return Err("duplicate lease entry for slot: " + slot_name)
+                seen_lease_slots[slot_name] = 1
+                cur_slot = slot_name
+                has_cur = true
+                cur_fields = {}
+                cur_owner = ""
+                cur_gen = 0
+                cur_runner = ""
+                cur_mac = 0
+                cur_epoch = 0
+            elif indent == 8:
+                if not has_cur:
+                    return Err("lease field without slot header at line " + (li + 1).to_text())
+                val kv = split_key_value(trimmed)?
+                val fk = kv.0
+                val fv = kv.1
+                if cur_fields.contains_key(fk):
+                    return Err("duplicate field '" + fk + "' in lease for slot '" + cur_slot + "'")
+                cur_fields[fk] = 1
+                if fk == "owner":
+                    cur_owner = fv
+                elif fk == "generation":
+                    cur_gen = parse_pos_i64(fv)?
+                elif fk == "runner":
+                    cur_runner = fv
+                elif fk == "macos":
+                    val mv = parse_nonneg_i64(fv)?
+                    if mv != 0 and mv != 1:
+                        return Err("macos field must be 0 or 1 for slot '" + cur_slot + "'")
+                    cur_mac = mv
+                elif fk == "acquired_epoch":
+                    cur_epoch = parse_nonneg_i64(fv)?
+                else:
+                    return Err("unknown lease field '" + fk + "' for slot '" + cur_slot + "'")
+            else:
+                return Err("invalid indentation in leases section at line " + (li + 1).to_text())
+        else:
+            return Err("unexpected indented line at line " + (li + 1).to_text())
+        li = li + 1
+
+    if not seen_schema:
+        return Err("missing schema in slot ledger")
+    if not seen_limits:
+        return Err("missing limits section in slot ledger")
+    if not seen_prio:
+        return Err("missing priority_order in slot ledger")
+    if not seen_leases:
+        return Err("missing leases section in slot ledger")
+    for req_lim in ["max_standard_jobs", "max_macos_jobs", "max_macos_spare_jobs"]:
+        if not seen_limit_keys.contains_key(req_lim):
+            return Err("missing required limit key: " + req_lim)
+    if max_std != MAX_STANDARD_JOBS_V1:
+        return Err("limits.max_standard_jobs must be 20 (got " + max_std.to_text() + ")")
+    if max_mac != MAX_MACOS_JOBS_V1:
+        return Err("limits.max_macos_jobs must be 5 (got " + max_mac.to_text() + ")")
+    if max_spare_mac != MAX_MACOS_SPARE_JOBS_V1:
+        return Err("limits.max_macos_spare_jobs must be 1 (got " + max_spare_mac.to_text() + ")")
+
+    ledger = flush_pending_lease(ledger, cur_slot, has_cur, cur_fields, cur_owner, cur_gen, cur_runner, cur_mac, cur_epoch)?
+    val rec = reconcile_slot_ledger_v1(ledger)
+    if rec.violations.len() > 0:
+        return Err("slot ledger invariant violated: " + rec.violations[0])
+    Ok(ledger)
+
+# ---- strict validator for config/ci/simple_ci_policy.sdn ----
+
+pub fn validate_simple_ci_policy_sdn_v1(source: text) -> Result<CiPolicySummaryV1, text>:
+    val lines = source.split("\n")
+    var section = ""
+    var cur_slot = ""
+    var seen_schema = false
+    var seen_sections: Dict<text, i64> = {}
+    var seen_keys: Dict<text, i64> = {}
+    var schema = ""
+    var max_std = -1
+    var max_mac = -1
+    var max_spare_mac = -1
+    var prio_order: [text] = []
+    var b_tot = -1
+    var b_plan = -1
+    var b_lint = -1
+    var b_graph = -1
+    var b_fin = -1
+    var admitted_lines = ""
+    var excl_prefixes: [text] = []
+    var check_idiom = ""
+    var check_spipe = ""
+
+    var seen_slots: Dict<text, i64> = {}
+    var slot_names: [text] = []
+    var slot_pools: Dict<text, text> = {}
+    var slot_runners: Dict<text, text> = {}
+    var slot_mac: Dict<text, i64> = {}
+    var slot_spare: Dict<text, i64> = {}
+    var slot_mac_elig: Dict<text, i64> = {}
+    var slot_elig_runners: Dict<text, text> = {}
+
+    var li = 0
+    while li < lines.len():
+        val raw_line = strip_cr(lines[li])
+        val trimmed = raw_line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            li = li + 1
+            continue
+        val indent = count_leading_spaces(raw_line)
+        if indent == 0:
+            val kv = split_key_value(trimmed)?
+            val k = kv.0
+            val v = kv.1
+            if k == "schema":
+                if seen_schema:
+                    return Err("duplicate top-level key: schema")
+                seen_schema = true
+                schema = v
+                section = ""
+                cur_slot = ""
+            elif k.starts_with("slot "):
+                val sname = k.substring(5).trim()
+                if sname == "" or v != "":
+                    return Err("malformed slot header: " + trimmed)
+                if seen_slots.contains_key(sname):
+                    return Err("duplicate slot definition: " + sname)
+                seen_slots[sname] = 1
+                slot_names.push(sname)
+                cur_slot = sname
+                section = "slot"
+            elif k == "limits" or k == "priority" or k == "budget" or k == "routing" or k == "release" or k == "required_checks":
+                if v != "":
+                    return Err("unexpected top-level value for section: " + k)
+                if seen_sections.contains_key(k):
+                    return Err("duplicate top-level section: " + k)
+                seen_sections[k] = 1
+                section = k
+                cur_slot = ""
+            else:
+                return Err("unknown top-level section or key: " + k)
+        else:
+            if section == "":
+                return Err("unexpected indented line outside any section at line " + (li + 1).to_text())
+            val kv = split_key_value(trimmed)?
+            val k = kv.0
+            val v = kv.1
+            val key_id = if section == "slot": "slot:" + cur_slot + ":" + k else: section + ":" + k
+            if seen_keys.contains_key(key_id):
+                return Err("duplicate key '" + k + "' in " + section)
+            seen_keys[key_id] = 1
+            if section == "limits":
+                val n = parse_nonneg_i64(v)?
+                if k == "max_standard_jobs": max_std = n
+                elif k == "max_macos_jobs": max_mac = n
+                elif k == "max_macos_spare_jobs": max_spare_mac = n
+                else: return Err("unknown limits key: " + k)
+            elif section == "priority":
+                if k == "order":
+                    prio_order = split_words(v)
+                else:
+                    return Err("unknown priority key: " + k)
+            elif section == "budget":
+                val n = parse_pos_i64(v)?
+                if k == "total_sec": b_tot = n
+                elif k == "plan_sec": b_plan = n
+                elif k == "lint_sec": b_lint = n
+                elif k == "graph_longest_path_sec": b_graph = n
+                elif k == "finalize_sec": b_fin = n
+                else: return Err("unknown budget key: " + k)
+            elif section == "routing":
+                if k != "linux_common_owner" and k != "linux_runner" and k != "windows_triple" and
+                   k != "windows_runner" and k != "macos_triple" and k != "macos_runner" and
+                   k != "native_requires_explicit_or_affected" and k != "sosix_foreign_launch_cross_host":
+                    return Err("unknown routing key: " + k)
+            elif section == "release":
+                if k == "admitted_release_lines": admitted_lines = v
+                elif k == "exclude_tag_prefixes": excl_prefixes = split_words(v)
+                elif k != "include_tag_pattern" and k != "simply_repo" and k != "simply_event_type":
+                    return Err("unknown release key: " + k)
+            elif section == "required_checks":
+                if k == "idiom_gate": check_idiom = v
+                elif k == "spipe_admission": check_spipe = v
+                else: return Err("unknown required_checks key: " + k)
+            elif section == "slot":
+                if k == "pool":
+                    slot_pools[cur_slot] = v
+                elif k == "runner":
+                    slot_runners[cur_slot] = v
+                elif k == "macos":
+                    val mv = parse_nonneg_i64(v)?
+                    if mv != 0 and mv != 1:
+                        return Err("slot '" + cur_slot + "' macos must be 0 or 1 (got " + v + ")")
+                    slot_mac[cur_slot] = mv
+                elif k == "spare":
+                    val sv = parse_nonneg_i64(v)?
+                    if sv != 0 and sv != 1:
+                        return Err("slot '" + cur_slot + "' spare must be 0 or 1 (got " + v + ")")
+                    slot_spare[cur_slot] = sv
+                elif k == "macos_eligible":
+                    val ev = parse_nonneg_i64(v)?
+                    if ev != 0 and ev != 1:
+                        return Err("slot '" + cur_slot + "' macos_eligible must be 0 or 1 (got " + v + ")")
+                    slot_mac_elig[cur_slot] = ev
+                elif k == "eligible_runners":
+                    slot_elig_runners[cur_slot] = v
+                elif k != "os" and k != "profile" and k != "mode":
+                    return Err("unknown slot key '" + k + "' in slot '" + cur_slot + "'")
+            li = li + 1
+            continue
+        li = li + 1
+
+    if not seen_schema or schema != POLICY_SCHEMA_V1:
+        return Err("policy schema must be '" + POLICY_SCHEMA_V1 + "' (got '" + schema + "')")
+    for req_sec in ["limits", "priority", "budget", "release", "required_checks"]:
+        if not seen_sections.contains_key(req_sec):
+            return Err("missing required section: " + req_sec)
+    if max_std != MAX_STANDARD_JOBS_V1:
+        return Err("limits.max_standard_jobs must be 20 (got " + max_std.to_text() + ")")
+    if max_mac != MAX_MACOS_JOBS_V1:
+        return Err("limits.max_macos_jobs must be 5 (got " + max_mac.to_text() + ")")
+    if max_spare_mac != MAX_MACOS_SPARE_JOBS_V1:
+        return Err("limits.max_macos_spare_jobs must be 1 (got " + max_spare_mac.to_text() + ")")
+    if prio_order.len() != 3 or prio_order[0] != PRIORITY_PR_REQUIRED or prio_order[1] != PRIORITY_RELEASE_TAG or prio_order[2] != PRIORITY_MAIN_RR:
+        return Err("priority.order must be 'pr_required release_tag main_rr'")
+    if b_tot != 600 or b_plan <= 0 or b_lint <= 0 or b_graph <= 0 or b_fin <= 0:
+        return Err("budget fields must be positive and total_sec must equal 600")
+    if b_plan + b_lint + b_graph + b_fin != b_tot:
+        return Err("budget sum != total_sec")
+    if check_idiom != REQUIRED_CHECK_IDIOM_GATE_V1:
+        return Err("required check idiom_gate altered: '" + check_idiom + "'")
+    if check_spipe != REQUIRED_CHECK_SPIPE_ADMISSION_V1:
+        return Err("required check spipe_admission altered: '" + check_spipe + "'")
+    if admitted_lines != "release/*":
+        return Err("release.admitted_release_lines must be 'release/*'")
+    for req_ex in ["rc-", "tools-", "sdk-", "compiler-"]:
+        if not text_list_contains(excl_prefixes, req_ex):
+            return Err("release.exclude_tag_prefixes missing '" + req_ex + "'")
+    val canonical_specs = default_slot_specs_v1()
+    if slot_names.len() != MAX_STANDARD_JOBS_V1:
+        return Err("expected exactly 20 slot definitions (got " + slot_names.len().to_text() + ")")
+    for spec in canonical_specs:
+        val sn = spec.name
+        if not seen_slots.contains_key(sn):
+            return Err("missing required slot: " + sn)
+        val expected_pool = priority_lane_label_v1(spec.pool)
+        val actual_pool = slot_pools.get(sn) ?? ""
+        if actual_pool != expected_pool:
+            return Err("slot '" + sn + "' pool must be '" + expected_pool + "' (got '" + actual_pool + "')")
+        val expected_runner = spec.default_runner
+        val actual_runner = slot_runners.get(sn) ?? ""
+        if actual_runner != expected_runner:
+            return Err("slot '" + sn + "' runner must be '" + expected_runner + "' (got '" + actual_runner + "')")
+        val expected_mac = if mac_class_is_macos(spec.mac_class): 1 else: 0
+        val expected_spare = if slot_kind_is_spare(spec.slot_kind): 1 else: 0
+        val expected_mac_elig = if mac_class_is_macos(spec.mac_eligible): 1 else: 0
+        if (slot_mac.get(sn) ?? -1) != expected_mac:
+            return Err("slot '" + sn + "' macos flag does not match canonical policy")
+        if (slot_spare.get(sn) ?? -1) != expected_spare:
+            return Err("slot '" + sn + "' spare flag does not match canonical policy")
+        if (slot_mac_elig.get(sn) ?? -1) != expected_mac_elig:
+            return Err("slot '" + sn + "' macos_eligible flag does not match canonical policy")
+        val er_raw = slot_elig_runners.get(sn) ?? ""
+        if er_raw != "":
+            for er in split_words(er_raw):
+                if not is_valid_runner(er):
+                    return Err("slot '" + sn + "' has invalid eligible_runner '" + er + "'")
+                if not text_list_contains(spec.eligible_runners, er):
+                    return Err("slot '" + sn + "' eligible_runner '" + er + "' not permitted by canonical policy")
+
+    var fixed_mac = 0
+    var spare_cnt = 0
+    for sn in slot_names:
+        val sr = slot_runners.get(sn) ?? ""
+        if not is_valid_runner(sr):
+            return Err("slot '" + sn + "' has invalid runner '" + sr + "'")
+        val sm = slot_mac.get(sn) ?? 0
+        val sp = slot_spare.get(sn) ?? 0
+        val sme = slot_mac_elig.get(sn) ?? 0
+        if sm == 1:
+            fixed_mac = fixed_mac + 1
+            if sme != 1:
+                return Err("fixed macOS slot '" + sn + "' must have macos_eligible: 1")
+            if not is_macos_runner(sr):
+                return Err("fixed macOS slot '" + sn + "' must have macOS runner")
+        elif sp != 1 and sme != 0:
+            return Err("fixed non-macOS slot '" + sn + "' must have macos_eligible: 0")
+        if sp == 1:
+            spare_cnt = spare_cnt + 1
+        val er_raw = slot_elig_runners.get(sn) ?? ""
+        if er_raw != "":
+            for er in split_words(er_raw):
+                if not is_valid_runner(er):
+                    return Err("slot '" + sn + "' has invalid eligible_runner '" + er + "'")
+
+    if fixed_mac != 4:
+        return Err("expected 4 fixed macOS slots (got " + fixed_mac.to_text() + ")")
+    if spare_cnt != 2:
+        return Err("expected 2 spare slots (got " + spare_cnt.to_text() + ")")
+    if fixed_mac + max_spare_mac != max_mac:
+        return Err("fixed_mac + max_macos_spare_jobs != max_macos_jobs")
+
+    Ok(CiPolicySummaryV1(
+        schema: schema,
+        total_slots: SlotCount(value: slot_names.len()),
+        fixed_mac_slots: SlotCount(value: fixed_mac),
+        spare_slots: SlotCount(value: spare_cnt),
+        max_standard_jobs: SlotCount(value: max_std),
+        max_macos_jobs: SlotCount(value: max_mac),
+        max_macos_spare_jobs: SlotCount(value: max_spare_mac),
+        budget_total_sec: SlotCount(value: b_tot),
+        priority_order: prio_order,
+        required_checks: [check_idiom, check_spipe],
+        admitted_release_lines: admitted_lines,
+        excluded_tag_prefixes: excl_prefixes
+    ))

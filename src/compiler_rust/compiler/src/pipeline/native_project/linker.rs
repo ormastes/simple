@@ -1586,6 +1586,41 @@ impl NativeProjectBuilder {
         Ok(roots)
     }
 
+    /// True when a linked object calls the SMF host symbol lookup, that is,
+    /// when the binary contains the loader. Read from the symbol tables, as
+    /// `native_objects_reference_smf_host_table_v1` in native_linking.spl does.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub(crate) fn objects_reference_smf_host_table(object_paths: &[PathBuf]) -> Result<bool, String> {
+        for obj in object_paths {
+            if Self::read_undefined_symbol_set(obj)?.contains("spl_host_symbol_address_v1") {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Names the archive references weakly somewhere and defines somewhere.
+    /// The host symbol table holds weak references, which do not extract the
+    /// defining member; rooting these names does.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub(crate) fn weakly_referenced_archive_definitions(runtime_lib: &Path) -> Result<Vec<String>, String> {
+        let mut weak = BTreeSet::new();
+        let mut defined = HashSet::new();
+        for (kind, name) in Self::read_global_symbol_types(runtime_lib)? {
+            match kind.as_str() {
+                "w" | "v" => {
+                    weak.insert(name);
+                }
+                "U" => {}
+                _ => {
+                    defined.insert(name);
+                }
+            }
+        }
+        weak.retain(|name| defined.contains(name));
+        Ok(weak.into_iter().collect())
+    }
+
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     pub(crate) fn add_elf_undefined_roots(cmd: &mut std::process::Command, symbols: &[String]) {
         for sym in symbols {
@@ -3203,6 +3238,13 @@ int main(int argc, char** argv) {
                                     roots.push(symbol.to_string());
                                 }
                             }
+                            // Exact roots, not --whole-archive: forcing every
+                            // native-all member in also takes LLVM's
+                            // registration constructors (see the
+                            // SIMPLE_NATIVE_FORCE_WHOLE_ARCHIVE case above).
+                            if is_elf_target && Self::objects_reference_smf_host_table(object_paths)? {
+                                roots.extend(Self::weakly_referenced_archive_definitions(runtime_lib)?);
+                            }
                             Self::add_elf_undefined_roots(&mut cmd, &roots);
                             cmd.arg(runtime_lib);
                         }
@@ -3308,7 +3350,16 @@ int main(int argc, char** argv) {
                             imports,
                         )?;
                         Self::add_elf_undefined_roots(&mut cmd, &roots);
-                        cmd.arg(runtime_lib);
+                        // The loader's name table refers to the runtime weakly,
+                        // so lazy extraction would leave listed names without an
+                        // address. --gc-sections still drops what nothing keeps.
+                        if is_elf_target && Self::objects_reference_smf_host_table(object_paths)? {
+                            cmd.arg("-Wl,--whole-archive");
+                            cmd.arg(runtime_lib);
+                            cmd.arg("-Wl,--no-whole-archive");
+                        } else {
+                            cmd.arg(runtime_lib);
+                        }
                     }
                     #[cfg(all(not(target_os = "macos"), not(target_os = "linux"), not(target_os = "freebsd")))]
                     cmd.arg(external_tool_path(runtime_lib));
