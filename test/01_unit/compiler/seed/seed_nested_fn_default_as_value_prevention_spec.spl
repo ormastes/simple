@@ -1,0 +1,189 @@
+# Prevention spec for nested_fn_default_as_value_wrong_in_jit_2026-12-31
+#
+# Prevents regressions on:
+# 1. Direct calls to nested `fn` with parameter defaults (omitted and explicit
+#    arguments, single and multi-parameter, inside top-level functions, lambdas,
+#    and impl methods) remaining fast-path compiled across default mode,
+#    interpreter, strict JIT (`SIMPLE_JIT_STRICT=1`, zero fallback), and seed
+#    native (`compile --native`).
+# 2. Value-use of nested `fn` WITHOUT parameter defaults staying compiled across
+#    all 4 modes.
+# 3. Value-use of nested `fn` WITH a default remaining refused in strict JIT and
+#    seed native even when every argument is supplied at the indirect call site.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, file_write}
+use std.nogc_sync_mut.sffi.io.{file_delete}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+fn check_compiled_all_modes(seed_bin: text, tag: text, program: text, expected_stdout: text):
+    val src_path = "/tmp/seed_nested_fn_def_prev_" + tag + ".spl"
+    val bin_path = "/tmp/seed_nested_fn_def_prev_" + tag + ".bin"
+    expect(file_write(src_path, program)).to_equal(true)
+    if file_exists(bin_path):
+        file_delete(bin_path)
+
+    # 1. Default mode
+    val (d_out, d_err, d_code) = process_run_bounded("/usr/bin/env", [
+        "-u", "SIMPLE_EXECUTION_MODE",
+        "-u", "SIMPLE_JIT_STRICT",
+        "-u", "SIMPLE_JIT_STRICT_ALL",
+        "SIMPLE_RUST_SEED_WARNING=0",
+        "SIMPLE_JIT_SCRIPT_ENTRY=1",
+        seed_bin, "run", src_path
+    ], 30000, 65536)
+
+    # 2. Interpreter mode
+    val (i_out, _i_err, i_code) = process_run_bounded("/usr/bin/env", [
+        "-u", "SIMPLE_JIT_STRICT",
+        "-u", "SIMPLE_JIT_STRICT_ALL",
+        "SIMPLE_RUST_SEED_WARNING=0",
+        "SIMPLE_EXECUTION_MODE=interpreter",
+        seed_bin, "run", "--mode=interpreter", src_path
+    ], 30000, 65536)
+
+    # 3. Strict JIT mode (must compile with zero fallback)
+    val (j_out, j_err, j_code) = process_run_bounded("/usr/bin/env", [
+        "SIMPLE_RUST_SEED_WARNING=0",
+        "SIMPLE_EXECUTION_MODE=jit",
+        "SIMPLE_JIT_STRICT=1",
+        "SIMPLE_JIT_STRICT_ALL=1",
+        "SIMPLE_JIT_SCRIPT_ENTRY=1",
+        seed_bin, src_path
+    ], 30000, 65536)
+
+    # 4. Seed native compile + execute
+    val (_c_out, _c_err, c_code) = process_run_bounded("/usr/bin/env", [
+        "-u", "SIMPLE_EXECUTION_MODE",
+        "-u", "SIMPLE_JIT_STRICT",
+        "-u", "SIMPLE_JIT_STRICT_ALL",
+        "SIMPLE_RUST_SEED_WARNING=0",
+        seed_bin, "compile", "--native", "-o", bin_path, src_path
+    ], 60000, 65536)
+    var r_out = ""
+    var r_code = -1
+    if c_code == 0 and file_exists(bin_path):
+        val (nr_out, _nr_err, nr_code) = process_run_bounded(bin_path, [], 30000, 65536)
+        r_out = nr_out
+        r_code = nr_code
+
+    file_delete(src_path)
+    if file_exists(bin_path):
+        file_delete(bin_path)
+
+    expect(d_code).to_equal(0)
+    expect(d_out.trim()).to_equal(expected_stdout)
+    expect(d_err.contains("[jit-fallback]")).to_equal(false)
+
+    expect(i_code).to_equal(0)
+    expect(i_out.trim()).to_equal(expected_stdout)
+
+    expect(j_code).to_equal(0)
+    expect(j_out.trim()).to_equal(expected_stdout)
+    expect(j_err.contains("[jit-fallback]")).to_equal(false)
+
+    expect(c_code).to_equal(0)
+    expect(r_code).to_equal(0)
+    expect(r_out.trim()).to_equal(expected_stdout)
+
+describe "Seed nested fn with default used as value prevention":
+    it "allows direct calls f() and f(7) to nested fn with default across default, interpreter, strict JIT, and seed native":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val prog = "fn main() -> i64:\n    fn f(x: i64 = 10) -> i64: x * 3\n    print f()\n    print f(7)\n    0\n"
+            check_compiled_all_modes(seed_bin, "direct_single", prog, "30\n21")
+        else:
+            fn f(x: i64 = 10) -> i64: x * 3
+            expect(f()).to_equal(30)
+            expect(f(7)).to_equal(21)
+
+    it "allows multi-param defaults and lambda-wrapped direct calls across all 4 modes":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val prog = "fn main() -> i64:\n    fn f(x: i64, y: i64 = 10) -> i64: x * 3 + y\n    print f(1)\n    print f(1, 2)\n    val c = \\: f(5)\n    print c()\n    0\n"
+            check_compiled_all_modes(seed_bin, "direct_multi", prog, "13\n5\n25")
+        else:
+            fn f(x: i64, y: i64 = 10) -> i64: x * 3 + y
+            expect(f(1)).to_equal(13)
+            expect(f(1, 2)).to_equal(5)
+            val c = \: f(5)
+            expect(c()).to_equal(25)
+
+    it "allows direct calls to nested fn with default inside an impl method across all 4 modes":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val prog = "class Foo:\n    scale: i64\nimpl Foo:\n    fn m(self) -> i64:\n        fn inner(x: i64 = 5) -> i64: x * self.scale\n        inner() + inner(7)\nfn main() -> i64:\n    val foo = Foo(scale: 3)\n    print foo.m()\n    0\n"
+            check_compiled_all_modes(seed_bin, "impl_method_direct", prog, "36")
+        else:
+            val test_rs = file_read("src/compiler_rust/driver/tests/closure_default_as_value.rs")
+            expect(test_rs).to_contain("fn a_direct_call_still_fills_the_default_in_the_jit()")
+
+    it "preserves value-use of nested fn without parameter defaults across all 4 modes":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val prog = "fn apply(cb: fn(i64) -> i64, v: i64) -> i64:\n    cb(v)\nfn main() -> i64:\n    fn f(x: i64) -> i64: x * 3\n    val g = f\n    print apply(g, 10)\n    0\n"
+            check_compiled_all_modes(seed_bin, "no_default_val", prog, "30")
+        else:
+            fn apply(cb: fn(i64) -> i64, v: i64) -> i64: cb(v)
+            fn f(x: i64) -> i64: x * 3
+            val g = f
+            expect(apply(g, 10)).to_equal(30)
+
+    it "still refuses value-use of nested fn with default in strict JIT and seed native even when all args are passed":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val src_path = "/tmp/seed_nested_fn_def_prev_all_args.spl"
+            val bin_path = "/tmp/seed_nested_fn_def_prev_all_args.bin"
+            val prog = "fn mk() -> fn(i64) -> i64:\n    fn f(x: i64 = 10) -> i64: x * 3\n    f\nfn main() -> i64:\n    val h = mk()\n    print h(7)\n    0\n"
+            expect(file_write(src_path, prog)).to_equal(true)
+            if file_exists(bin_path):
+                file_delete(bin_path)
+
+            val (d_out, _d_err, d_code) = process_run_bounded("/usr/bin/env", [
+                "-u", "SIMPLE_EXECUTION_MODE",
+                "-u", "SIMPLE_JIT_STRICT",
+                "-u", "SIMPLE_JIT_STRICT_ALL",
+                "SIMPLE_RUST_SEED_WARNING=0",
+                "SIMPLE_JIT_SCRIPT_ENTRY=1",
+                seed_bin, "run", src_path
+            ], 30000, 65536)
+
+            val (j_out, j_err, j_code) = process_run_bounded("/usr/bin/env", [
+                "SIMPLE_RUST_SEED_WARNING=0",
+                "SIMPLE_EXECUTION_MODE=jit",
+                "SIMPLE_JIT_STRICT=1",
+                "SIMPLE_JIT_STRICT_ALL=1",
+                "SIMPLE_JIT_SCRIPT_ENTRY=1",
+                seed_bin, src_path
+            ], 30000, 65536)
+
+            val (n_out, n_err, n_code) = process_run_bounded("/usr/bin/env", [
+                "-u", "SIMPLE_EXECUTION_MODE",
+                "-u", "SIMPLE_JIT_STRICT",
+                "-u", "SIMPLE_JIT_STRICT_ALL",
+                "SIMPLE_RUST_SEED_WARNING=0",
+                seed_bin, "compile", "--native", "-o", bin_path, src_path
+            ], 60000, 65536)
+            val native_bin_exists = file_exists(bin_path)
+
+            file_delete(src_path)
+            if native_bin_exists:
+                file_delete(bin_path)
+
+            expect(d_code).to_equal(0)
+            expect(d_out.trim()).to_equal("21")
+            expect(j_code != 0).to_equal(true)
+            expect(j_out.trim()).to_equal("")
+            expect(j_err).to_contain("with a parameter default is used as a value")
+            expect(n_code != 0).to_equal(true)
+            expect(native_bin_exists).to_equal(false)
+            expect(n_out + n_err).to_contain("with a parameter default is used as a value")
+        else:
+            val mod_rs = file_read("src/compiler_rust/compiler/src/hir/lower/expr/mod.rs")
+            expect(mod_rs).to_contain("control::DEFAULT_LAMBDA_AS_VALUE")
