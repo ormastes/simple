@@ -32,6 +32,54 @@ fn _kl_is_negative_literal(value: HirExpr) -> bool:
         return number < 0
     false
 
+fn _kl_primitive_method_type(method: text, span: Span) -> HirType:
+    match method:
+        case "to_i64" | "to_int" | "len": HirType(kind: HirTypeKind.Int(64, true), span: span)
+        case "to_i32": HirType(kind: HirTypeKind.Int(32, true), span: span)
+        case "to_i16": HirType(kind: HirTypeKind.Int(16, true), span: span)
+        case "to_i8": HirType(kind: HirTypeKind.Int(8, true), span: span)
+        case "to_u64": HirType(kind: HirTypeKind.Int(64, false), span: span)
+        case "to_u32": HirType(kind: HirTypeKind.Int(32, false), span: span)
+        case "to_u16": HirType(kind: HirTypeKind.Int(16, false), span: span)
+        case "to_u8": HirType(kind: HirTypeKind.Int(8, false), span: span)
+        case "to_f64" | "to_float": HirType(kind: HirTypeKind.Float(64), span: span)
+        case "to_f32": HirType(kind: HirTypeKind.Float(32), span: span)
+        case "to_bool": HirType(kind: HirTypeKind.Bool, span: span)
+        case "to_text" | "to_string": HirType(kind: HirTypeKind.Str, span: span)
+        case _: HirType(kind: HirTypeKind.Error, span: span)
+
+fn _kl_join_types(left: HirType, right: HirType, span: Span) -> HirType:
+    val unknown = HirType(kind: HirTypeKind.Error, span: span)
+    match (left.kind, right.kind):
+        case (HirTypeKind.Int(ab, asigned), HirTypeKind.Int(bb, bsigned)):
+            if ab == bb and asigned == bsigned:
+                return left
+            val max_bits = if ab >= bb: ab else: bb
+            return HirType(kind: HirTypeKind.Int(max_bits, asigned or bsigned), span: span)
+        case (HirTypeKind.Float(ab), HirTypeKind.Float(bb)):
+            return if ab >= bb: left else: right
+        case (HirTypeKind.Bool, HirTypeKind.Bool):
+            return left
+        case (HirTypeKind.Str, HirTypeKind.Str):
+            return left
+        case (HirTypeKind.Named(ao, _), HirTypeKind.Named(bo, _)):
+            if ao.id == bo.id:
+                return left
+            return unknown
+        case (HirTypeKind.Tuple(ae), HirTypeKind.Tuple(be)):
+            if ae.len() != be.len():
+                return unknown
+            var joined: [HirType] = []
+            var i = 0
+            while i < ae.len():
+                val part = _kl_join_types(ae[i], be[i], span)
+                match part.kind:
+                    case HirTypeKind.Error | HirTypeKind.Infer(_, _): return unknown
+                    case _: joined = joined.push(part)
+                i = i + 1
+            return HirType(kind: HirTypeKind.Tuple(joined), span: span)
+        case _: unknown
+
 impl HirLowering:
     me lower_kernel_launch(kernel: Expr, grid: Expr, block: Expr, args: [CallArg], span: Span) -> HirExprKind:
         if not self.symbols.lookup_or_invalid(KERNEL_LAUNCHER).is_valid() and not self.try_register_bootstrap_global_symbol(KERNEL_LAUNCHER, span):
@@ -97,9 +145,10 @@ impl HirLowering:
         self.kernel_launch_dim_error(dim, slot)
 
     # The static type of `value`, Error when it is not known. Beside
-    # written_value_type it types arithmetic, and locals bound to arithmetic or
-    # to a tuple of it, by the rule of the Rust seed (hir/lower/expr/operators.rs
-    # `lower_binary`): one float operand makes the result a float.
+    # written_value_type it types arithmetic, conversions, conditionals, blocks,
+    # and locals bound to them, by the rule of the Rust seed
+    # (hir/lower/expr/operators.rs `lower_binary`): one float operand makes the
+    # result a float.
     me computed_value_type(value: HirExpr) -> HirType:
         val unknown = HirType(kind: HirTypeKind.Error, span: value.span)
         val symbol = _hir_expr_symbol_or_invalid(value.kind)
@@ -117,6 +166,59 @@ impl HirLowering:
             case HirTypeKind.Error | HirTypeKind.Infer(_, _): ()
             case _: return known
         match value.kind:
+            case HirExprKind.ConvertCall(_, target) | HirExprKind.Cast(_, target):
+                match target.kind:
+                    case HirTypeKind.Error | HirTypeKind.Infer(_, _): return unknown
+                    case _: return target
+            case HirExprKind.MethodCall(_, method, args, _):
+                if args.len() == 0:
+                    return _kl_primitive_method_type(method, value.span)
+                return unknown
+            case HirExprKind.Call(callee, _, _):
+                val callee_sym = _hir_expr_symbol_or_invalid(callee.kind)
+                if callee_sym.is_valid():
+                    if val info = self.symbols.get_symbol_raw(callee_sym.id):
+                        if val fn_ty = info.type_:
+                            match fn_ty.kind:
+                                case HirTypeKind.Function(_, ret, _):
+                                    match ret.kind:
+                                        case HirTypeKind.Error | HirTypeKind.Infer(_, _): ()
+                                        case _: return ret
+                                case _: ()
+                return unknown
+            case HirExprKind.Block(block):
+                if block.has:
+                    return self.computed_value_type(block.value)
+                return unknown
+            case HirExprKind.If(_, then_, else_):
+                if val else_block = else_:
+                    val then_ty = if then_.has: self.computed_value_type(then_.value) else: unknown
+                    val else_ty = if else_block.has: self.computed_value_type(else_block.value) else: unknown
+                    return _kl_join_types(then_ty, else_ty, value.span)
+                return unknown
+            case HirExprKind.IfChain(arms, else_):
+                if arms.len() == 0:
+                    return unknown
+                if val else_block = else_:
+                    var joined: HirType = if arms[0].then_.has: self.computed_value_type(arms[0].then_.value) else: unknown
+                    var i = 1
+                    while i < arms.len():
+                        val arm_ty = if arms[i].then_.has: self.computed_value_type(arms[i].then_.value) else: unknown
+                        joined = _kl_join_types(joined, arm_ty, value.span)
+                        i = i + 1
+                    val else_ty = if else_block.has: self.computed_value_type(else_block.value) else: unknown
+                    return _kl_join_types(joined, else_ty, value.span)
+                return unknown
+            case HirExprKind.MatchCase(_, arms):
+                if arms.len() == 0:
+                    return unknown
+                var joined: HirType = if arms[0].body.has: self.computed_value_type(arms[0].body.value) else: unknown
+                var i = 1
+                while i < arms.len():
+                    val arm_ty = if arms[i].body.has: self.computed_value_type(arms[i].body.value) else: unknown
+                    joined = _kl_join_types(joined, arm_ty, value.span)
+                    i = i + 1
+                return joined
             case HirExprKind.Unary(op, operand):
                 match op:
                     case HirUnaryOp.Not: return HirType(kind: HirTypeKind.Bool, span: value.span)
@@ -144,10 +246,11 @@ impl HirLowering:
     # Remembers what an unannotated local holds when only
     # computed_value_type can tell.
     me note_computed_local_type(symbol: SymbolId, init: HirExpr):
-        match init.kind:
-            case HirExprKind.TupleLit(_) | HirExprKind.Unary(_, _) | HirExprKind.Binary(_, _, _):
-                self.computed_local_types[symbol.id] = self.computed_value_type(init)
-            case _: ()
+        val computed: HirType = self.computed_value_type(init)
+        match computed.kind:
+            case HirTypeKind.Error | HirTypeKind.Infer(_, _): ()
+            case _:
+                self.computed_local_types[symbol.id] = computed
 
     fn kernel_launch_int_axes(elements: [HirType]) -> bool:
         if elements.len() != 3:
