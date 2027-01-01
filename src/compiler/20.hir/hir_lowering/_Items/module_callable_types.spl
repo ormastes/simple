@@ -469,8 +469,13 @@ impl HirLowering:
                         self.error("[E-RET-INFER-002] `{fn_decl.name}` returns `{name}`, which this module cannot name; import `{name}` or write the return type of `{fn_decl.name}`", fn_decl.span)
                         return Some(HirType(kind: HirTypeKind.Error, span: fn_decl.span))
                     foreign = true
-            if foreign: return Some(self.imported_surface_type(found, self.module_filename))
-            return Some(self.lower_type(found))
+            self.enter_registry_qualified_type_v1()
+            val lowered_tail = if foreign:
+                self.imported_surface_type(found, self.module_filename)
+            else:
+                self.lower_type(found)
+            self.leave_registry_qualified_type_v1()
+            return Some(lowered_tail)
         None
 
     me surface_states_no_value_v1(fn_decl: ParserFunction) -> bool:
@@ -1718,7 +1723,12 @@ impl HirLowering:
                 return None
             param_types = param_types.push(self.lower_type(param.type_))
         val return_type = if callable.has_return_type:
-            self.lower_type(callable.return_type)
+            if callable.return_from_tail_v1:
+                self.enter_registry_qualified_type_v1()
+            val lowered_ret = self.lower_type(callable.return_type)
+            if callable.return_from_tail_v1:
+                self.leave_registry_qualified_type_v1()
+            lowered_ret
         elif val inferred_ret = inferred_return_opt:
             inferred_ret
         else:
@@ -1777,6 +1787,11 @@ impl HirLowering:
             var arguments: [HirType] = []
             for argument in parser_type_kind_named_args(type_.kind):
                 arguments = arguments.push(self.imported_surface_type(argument, imported_module_name))
+            if self.in_registry_qualified_type_v1() and source_name.contains("."):
+                val q_sym = self.resolve_qualified_named_type(source_name, type_.span)
+                if q_sym >= 0:
+                    return HirType(kind: self.lower_named_symbol_kind(SymbolId(id: q_sym), arguments, type_.span), span: type_.span)
+                return HirType(kind: self.named_instance_kind_or_any(source_name, arguments, type_.span, instance_errors_before), span: type_.span)
             # Owner binders shadow same-spelled module declarations.
             val parameter_symbol = self.symbols.lookup_or_invalid(source_name)
             if parameter_symbol.is_valid() and self.prescan_type_parameters.contains_key(parameter_symbol.id):
@@ -1978,6 +1993,11 @@ impl HirLowering:
             var arguments: [HirType] = []
             for argument in parser_type_kind_named_args(type_.kind):
                 arguments = arguments.push(self.imported_surface_type(argument, imported_module_name))
+            if self.in_registry_qualified_type_v1() and type_name.contains("."):
+                val q_sym = self.resolve_qualified_named_type(type_name, type_.span)
+                if q_sym >= 0:
+                    return HirType(kind: self.lower_named_symbol_kind(SymbolId(id: q_sym), arguments, type_.span), span: type_.span)
+                return HirType(kind: self.named_instance_kind_or_any(type_name, arguments, type_.span, instance_errors_before), span: type_.span)
             # Owner binders shadow same-spelled module declarations.
             val parameter_symbol = self.symbols.lookup_or_invalid(type_name)
             if parameter_symbol.is_valid() and self.prescan_type_parameters.contains_key(parameter_symbol.id):
@@ -2223,11 +2243,16 @@ impl HirLowering:
             param_types = param_types.push(self.imported_surface_type_projected(
                 param.type_, param.type_name, param.array_element_name, imported_module_name))
         val return_type = if callable.has_return_type:
-            self.imported_surface_type_projected(
+            if callable.return_from_tail_v1:
+                self.enter_registry_qualified_type_v1()
+            val projected_ret = self.imported_surface_type_projected(
                 callable.return_type,
                 callable.return_type_name,
                 callable.return_array_element_name,
                 imported_module_name)
+            if callable.return_from_tail_v1:
+                self.leave_registry_qualified_type_v1()
+            projected_ret
         elif val inferred_ret = inferred_return_opt:
             inferred_ret
         else:

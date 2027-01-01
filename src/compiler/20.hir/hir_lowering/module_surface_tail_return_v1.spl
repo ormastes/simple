@@ -237,6 +237,37 @@ class TailResolver:
             pos = pos + 1
         -1
 
+    me module_alias_target(start: i64, alias_name: text) -> i64:
+        """Complete-module-alias import row (`use pkg.b as a`) in `start` matching
+        `alias_name`: target surface index, `TAIL_UNSETTLED` on a broken or
+        conflicting alias, or `TAIL_ABSENT` when `start` binds no such module alias."""
+        if start < 0 or start >= self.registry.surfaces.len():
+            return TAIL_ABSENT
+        val surface = self.registry.surfaces[start]
+        var matched: i64 = TAIL_ABSENT
+        var row = 0
+        while row < surface.imports.len() and
+              row + 1 < surface.import_item_offsets.len() and
+              row < surface.import_target_indices.len():
+            val item_start = surface.import_item_offsets[row]
+            val item_end = surface.import_item_offsets[row + 1]
+            if item_end == item_start + 1 and
+               item_start >= 0 and
+               item_start < surface.import_item_has_alias.len() and
+               item_start < surface.import_item_names.len() and
+               item_start < surface.import_item_aliases.len() and
+               surface.import_item_has_alias[item_start] and
+               surface.import_item_names[item_start] == surface.imports[row].module and
+               surface.import_item_aliases[item_start] == alias_name:
+                val target = surface.import_target_indices[row]
+                if target < 0 or target >= self.registry.surfaces.len():
+                    return TAIL_UNSETTLED
+                if matched >= 0 and matched != target:
+                    return TAIL_UNSETTLED
+                matched = target
+            row = row + 1
+        matched
+
     me find_owner(start: i64, name: text, wants_type: bool) -> TailOwner:
         val key = "{start} {wants_type} {name}"
         if not self.owner_index.contains_key(key):
@@ -246,9 +277,15 @@ class TailResolver:
                 while sep >= 0 and name.substring(sep, sep + 1) != ".":
                     sep = sep - 1
                 if sep > 0 and sep + 1 < name.byte_len():
-                    val target = self.surface_for_module(name.substring(0, sep))
+                    val mod_part = name.substring(0, sep)
+                    val item_part = name.substring(sep + 1)
+                    var target = self.module_alias_target(start, mod_part)
+                    if target == TAIL_ABSENT:
+                        target = self.surface_for_module(mod_part)
                     if target >= 0:
-                        owner = _tail_find_owner(self.registry, target, name.substring(sep + 1), wants_type, TAIL_VIEW_NAMED)
+                        owner = _tail_find_owner(self.registry, target, item_part, wants_type, TAIL_VIEW_NAMED)
+                    elif target == TAIL_UNSETTLED:
+                        owner = TailOwner(index: TAIL_UNSETTLED, name: "")
             else:
                 owner = _tail_find_owner(self.registry, start, name, wants_type)
             self.owner_index[key] = owner.index
@@ -392,7 +429,7 @@ class TailResolver:
         found
 
     me arith_answer(index: i64, tail: ModuleSurfaceTailRef) -> TailAnswer:
-        """Operands of one type give that type. Narrow integers and mixed
+        """Operands of one type give that type (`**` stays `i64`/`f64`); mixed
         operands are left to the declaring module."""
         var found: [TailAnswer] = []
         var has_cycle = false
@@ -404,6 +441,8 @@ class TailResolver:
             if answer.kind != "type": return _tail_unknown()
             match parser_type_kind_named_name(answer.types[0].kind):
                 case "i64" | "f64": ()
+                case "i8" | "i16" | "i32" | "u8" | "u16" | "u32" | "u64" | "f32":
+                    if tail.name == "**": return _tail_unknown()
                 case "text": if tail.name != "+": return _tail_unknown()
                 case _: return _tail_unknown()
             if found.len() == 0: found = [answer]
@@ -660,13 +699,14 @@ class TailResolver:
                     return (type_, false)
                 val local = self.find_owner(index, name, true)
                 val unique_bare = not name.contains(".") and meant.name == name and self.declarer_count(name) == 1
-                if unique_bare and (local.index == meant.index or local.index == TAIL_ABSENT):
+                if unique_bare and local.index == meant.index and local.name == meant.name:
                     return (Type(kind: TypeKind.Named(name, q_args), span: type_.span), true)
-                if meant.index == index and meant.name == name:
+                if meant.index == index and meant.name == name and not name.contains("."):
                     return (Type(kind: TypeKind.Named(name, q_args), span: type_.span), true)
                 val pref = self.registry.surfaces[meant.index].preferred_registry_name
                 if pref == "":
-                    if local.index == meant.index and local.name == meant.name and meant.name == name:
+                    if (local.index == meant.index and local.name == meant.name and meant.name == name) or
+                       (unique_bare and local.index == TAIL_ABSENT):
                         return (Type(kind: TypeKind.Named(name, q_args), span: type_.span), true)
                     return (type_, false)
                 (Type(kind: TypeKind.Named("{pref}.{meant.name}", q_args), span: type_.span), true)
