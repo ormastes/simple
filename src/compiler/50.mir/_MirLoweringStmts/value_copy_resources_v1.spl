@@ -59,7 +59,8 @@ use compiler.mir._MirLowering.resident_default_global_owner.*
 use compiler.frontend.resource_registry.{resource_is_declared, resource_release_symbol, resource_sharing_mode, resource_retain_symbol, resource_wrapper_release_symbol, resource_is_thread_safe, resource_ownership_kind}
 use compiler.mir.mir_types.{LocalId, LocalKind}  # explicit: a glob is not an import-origin for surface projection
 use std.io_runtime.{env_get_opt}
-use compiler.mir.array_move.mir_array_move.{am_var_symbol, am_field_base_symbol, am_field_name, am_hir_type_is_array, am_default_is_fresh, am_hir_slot_kind, am_call_name_intercepted, am_collect_ctor_refs, ArrayMoveCtorInfo, ArrayMoveCtorTables, array_borrow_lets_v1}
+use compiler.hir.hir_operators.{HirBinOp, HirUnaryOp}
+use compiler.mir.array_move.mir_array_move.{am_var_symbol, am_field_base_symbol, am_field_name, am_hir_type_is_array, am_default_is_fresh, am_hir_slot_kind, am_call_name_intercepted, am_collect_ctor_refs, ArrayMoveCtorInfo, ArrayMoveCtorTables, array_borrow_lets_v1, ab_binop_is_quiet}
 use compiler.mir.array_move.mir_m6_ownership_v1.{m6_site_key_v1, m6_expr_bare_sym_v1}
 use compiler.mir.mir_lowering_stmts.*
 use compiler.mir._MirLoweringStmts.assignments_v1.*
@@ -68,8 +69,37 @@ use compiler.mir._MirLoweringStmts.typed_slots_v1.*
 use compiler.mir._MirLoweringStmts.arm_joins_v1.*
 use compiler.mir._MirLoweringStmts.control_flow_loops_v1.*
 
+fn reader_type_is_user_overloadable_v1(t: HirType) -> bool:
+    match t.kind:
+        case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Unit: false
+        case HirTypeKind.Infer(_, _) | HirTypeKind.Any: false
+        case _: true
+
+fn reader_elem_type_is_user_overloadable_v1(t: HirType) -> bool:
+    match t.kind:
+        case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem): reader_type_is_user_overloadable_v1(elem)
+        case _: false
+
+fn reader_operand_may_overload_v1(e: HirExpr, symbols: SymbolTable) -> bool:
+    if e.has_type_ and reader_type_is_user_overloadable_v1(e.type_):
+        return true
+    match e.kind:
+        case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+            if val decl = symbols.get_symbol_type_raw(sym.id):
+                return reader_type_is_user_overloadable_v1(decl)
+        case HirExprKind.Index(base, _):
+            if base.has_type_ and reader_elem_type_is_user_overloadable_v1(base.type_):
+                return true
+            match base.kind:
+                case HirExprKind.Var(bsym) | HirExprKind.NamedVar(bsym, _):
+                    if val bdecl = symbols.get_symbol_type_raw(bsym.id):
+                        return reader_elem_type_is_user_overloadable_v1(bdecl)
+                case _: ()
+        case _: ()
+    false
+
 @allow(primitive_api)  # reason: the ids that MIR lowering keys its symbols by
-fn assigned_symbols_of_reader_v1(body: HirBlock) -> [i64]?:
+fn assigned_symbols_of_reader_v1(body: HirBlock, symbols: SymbolTable) -> [i64]?:
     """The variables that `body` assigns (without those that start as a number literal) when it holds nothing that could change a list or
     keep one: only values, reads, `len`, arithmetic, loops and conditions. None for any
     other body; a kind that is not named here counts as other."""
@@ -94,7 +124,15 @@ fn assigned_symbols_of_reader_v1(body: HirBlock) -> [i64]?:
             case HirNode.Expr(expr):
                 match expr.kind:
                     case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) | HirExprKind.BoolLit(_) | HirExprKind.UnitLit: ()
-                    case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _) | HirExprKind.Index(_, _) | HirExprKind.Binary(_, _, _) | HirExprKind.Unary(_, _): ()
+                    case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _) | HirExprKind.Index(_, _): ()
+                    case HirExprKind.Binary(op, left, right):
+                        if not ab_binop_is_quiet(op) or reader_operand_may_overload_v1(left, symbols) or reader_operand_may_overload_v1(right, symbols):
+                            return None
+                    case HirExprKind.Unary(op, inner):
+                        match op:
+                            case HirUnaryOp.Neg | HirUnaryOp.Not | HirUnaryOp.BitNot:
+                                if reader_operand_may_overload_v1(inner, symbols): return None
+                            case _: return None
                     case HirExprKind.If(_, _, _) | HirExprKind.IfChain(_, _) | HirExprKind.While(_, _, _) | HirExprKind.For(_, _, _, _) | HirExprKind.Range(_, _, _, _): ()
                     case HirExprKind.Block(_) | HirExprKind.Return(_) | HirExprKind.Break(_, _) | HirExprKind.Continue(_) | HirExprKind.Cast(_, _): ()
                     case HirExprKind.MethodCall(_, method, args, _):
@@ -103,6 +141,18 @@ fn assigned_symbols_of_reader_v1(body: HirBlock) -> [i64]?:
             case _: return None
         for child in hir_children_of(node): open.push(child)
     Some(assigned.filter(\id: not numbers.contains(id)))
+
+fn collect_assign_target_root_symbols_v1(target: HirExpr, out: [i64]) -> [i64]:
+    var acc = out
+    match target.kind:
+        case HirExprKind.TupleLit(elements) | HirExprKind.ArrayLit(elements, _):
+            for elem in elements:
+                acc = collect_assign_target_root_symbols_v1(elem, acc)
+        case _:
+            val sym = place_root_symbol_v1(target)
+            if sym >= 0:
+                acc.push(sym)
+    acc
 
 fn place_root_symbol_v1(place: HirExpr) -> i64:
     """The variable whose elements `xs[0]`, `xs.get(0)` and chains of them read; -1 if unknown, or
@@ -1570,7 +1620,7 @@ impl MirLowering:
         val finished = self.finish_array_copy_v1(init_local, result_arr)
         if as_list:
             self.remember_local_hir_type(finished.id, HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Any, span: Span.empty()), None), span: Span.empty()), 0, 0)
-            self.inferred_array_elem_state[finished.id] = 2
+            self.set_inferred_array_elem_state_v1(finished.id, 2)
         Some(finished)
 
     me freestanding_byte_copy_v1(source: LocalId, copy_type: MirType, copy_fn: text) -> LocalId:
@@ -1711,7 +1761,7 @@ impl MirLowering:
         if self.runtime_elem_value_type.contains(init_local.id):
             self.runtime_elem_value_type[result_arr.id] = self.runtime_elem_value_type[init_local.id]
         if self.inferred_array_elem_state.contains(init_local.id):
-            self.inferred_array_elem_state[result_arr.id] = self.inferred_array_elem_state[init_local.id]
+            self.set_inferred_array_elem_state_v1(result_arr.id, self.inferred_array_elem_state[init_local.id])
         if self.m6_value_ownership_enabled_v1():
             self.m6_copied_array_locals[result_arr.id] = true
         result_arr
@@ -1782,7 +1832,7 @@ impl MirLowering:
             case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Unit: ()
             case _: return false
         if val body = self.any_list_body:
-            if val assigned = assigned_symbols_of_reader_v1(body):
+            if val assigned = assigned_symbols_of_reader_v1(body, self.symbols):
                 for symbol_id in assigned:
                     if self.global_symbol_ids.contains(symbol_id): return false
                     val declared = self.symbols.get_symbol_type_raw(symbol_id)
@@ -1854,13 +1904,74 @@ impl MirLowering:
         not self.array_move_let_skips_copy(symbol_id, init)
 
     fn has_active_typed_declared_list_v1() -> bool:
-        if self.inferred_array_elem_state.len() == 0:
+        self.active_typed_declared_list_count > 0
+
+    fn param_type_keeps_declared_list_kind_v1(param_type: HirType?, is_mut: bool) -> bool:
+        """True only when a callee parameter is a non-`mut`, concrete typed `[T]` / `[T]?`
+        (`T != Any` and free of type parameters), which cannot store elements of another kind into `d`."""
+        if is_mut:
             return false
-        for slot in 0..self.local_symbol_values.len():
-            val id = self.local_symbol_values[slot].id
-            if self.inferred_array_elem_state.contains(id) and self.inferred_array_elem_state[id] >= 3:
-                return true
+        if val pt = param_type:
+            var slot = pt
+            match slot.kind:
+                case HirTypeKind.Ref(_, _): return false
+                case HirTypeKind.Optional(inner): slot = inner
+                case _: ()
+            match slot.kind:
+                case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem):
+                    match elem.kind:
+                        case HirTypeKind.Any | HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.TypeParam(_, _):
+                            return false
+                        case _:
+                            return not self.hir_type_mentions_type_param(elem, self.symbols)
+                case _: ()
         false
+
+    me maybe_degrade_passed_declared_list_arg_v1(arg_expr: HirExpr, param_type: HirType?, is_mut: bool):
+        if not self.has_active_typed_declared_list_v1():
+            return
+        if self.param_type_keeps_declared_list_kind_v1(param_type, is_mut):
+            return
+        val sym = am_var_symbol(arg_expr)
+        if sym < 0:
+            return
+        val local = self.find_local(sym)
+        if local.id >= 0 and self.inferred_array_elem_state.contains(local.id) and self.inferred_array_elem_state[local.id] >= 3:
+            self.read_as_list_of_any_v1(local)
+
+    me invalidate_declared_lists_referenced_by_lambda_v1(lam: HirExpr):
+        """Any outer `state >= 3` declared-`list` referenced by a closure/lambda is degraded to
+        `Array(Any)` at closure creation so neither the closure nor subsequent code relies on
+        single-init element type across deferred invocations."""
+        if not self.has_active_typed_declared_list_v1():
+            return
+        var referenced: Dict<i64, bool> = {}
+        var open: [HirNode] = [HirNode.Expr(lam)]
+        var at = 0
+        while at < open.len():
+            val node = open[at]
+            at = at + 1
+            match node:
+                case HirNode.Type_(_): continue
+                case HirNode.Stmt(stmt):
+                    match stmt.kind:
+                        case HirStmtKind.Assign(target, _, _):
+                            for tsym in collect_assign_target_root_symbols_v1(target, []):
+                                referenced[tsym] = true
+                        case _: ()
+                case HirNode.Expr(expr):
+                    match expr.kind:
+                        case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                            referenced[sym.id] = true
+                        case _: ()
+                case _: ()
+            for child in hir_children_of(node):
+                open.push(child)
+        for slot in 0..self.local_symbol_values.len():
+            val local = self.local_symbol_values[slot]
+            val sym = self.local_symbol_ids[slot]
+            if referenced.contains(sym) and self.inferred_array_elem_state.contains(local.id) and self.inferred_array_elem_state[local.id] >= 3:
+                self.read_as_list_of_any_v1(local)
 
     me invalidate_declared_lists_in_nodes_v1(roots: [HirNode]):
         """A declared `list` changed inside a branch or loop cannot keep a single-init
@@ -1878,15 +1989,49 @@ impl MirLowering:
                 case HirNode.Stmt(stmt):
                     match stmt.kind:
                         case HirStmtKind.Assign(target, _, _):
-                            val sym = place_root_symbol_v1(target)
-                            if sym >= 0: mutated[sym] = true
+                            for tsym in collect_assign_target_root_symbols_v1(target, []):
+                                mutated[tsym] = true
                         case _: ()
                 case HirNode.Expr(expr):
                     match expr.kind:
-                        case HirExprKind.MethodCall(receiver, method, _, _):
+                        case HirExprKind.MethodCall(receiver, method, call_args, _):
                             if method != "len" and method != "is_empty" and method != "get" and method != "first" and method != "last" and method != "contains" and method != "index_of" and method != "iter" and method != "enumerate":
                                 val sym = place_root_symbol_v1(receiver)
                                 if sym >= 0: mutated[sym] = true
+                            for carg in call_args:
+                                val asym = am_var_symbol(carg.value)
+                                if asym >= 0: mutated[asym] = true
+                        case HirExprKind.Call(callee, call_args, _):
+                            val callee_sid = am_var_symbol(callee)
+                            val callee_params: [HirType] = if callee_sid >= 0 and self.find_local(callee_sid).id < 0 and not self.lambda_bindings.has(callee_sid):
+                                self.resolved_call_hir_param_types(SymbolId(id: callee_sid))
+                            else:
+                                []
+                            var ai = 0
+                            while ai < call_args.len():
+                                val carg: HirCallArg = call_args[ai]
+                                val asym = am_var_symbol(carg.value)
+                                if asym >= 0:
+                                    val pty: HirType? = if not carg.has_name and ai < callee_params.len(): Some(callee_params[ai]) else: None
+                                    if not self.param_type_keeps_declared_list_kind_v1(pty, false):
+                                        mutated[asym] = true
+                                ai = ai + 1
+                        case HirExprKind.Lambda(_, lam_body, _):
+                            var lam_open: [HirNode] = [HirNode.Expr(lam_body)]
+                            var lat = 0
+                            while lat < lam_open.len():
+                                val lnode = lam_open[lat]
+                                lat = lat + 1
+                                match lnode:
+                                    case HirNode.Type_(_): continue
+                                    case HirNode.Expr(lexpr):
+                                        match lexpr.kind:
+                                            case HirExprKind.Var(lsym) | HirExprKind.NamedVar(lsym, _):
+                                                mutated[lsym.id] = true
+                                            case _: ()
+                                    case _: ()
+                                for lchild in hir_children_of(lnode):
+                                    lam_open.push(lchild)
                         case _: ()
                 case _: ()
             for child in hir_children_of(node):
@@ -1911,8 +2056,14 @@ impl MirLowering:
         if not self.has_active_typed_declared_list_v1():
             return
         var roots: [HirNode] = []
-        for arm in arms:
-            for n in hir_children_of_if_arm(arm): roots.push(n)
+        var arm_idx = 0
+        while arm_idx < arms.len():
+            val arm: HirIfArm = arms[arm_idx]
+            if arm_idx == 0:
+                for n in hir_children_of_block(arm.then_): roots.push(n)
+            else:
+                for n in hir_children_of_if_arm(arm): roots.push(n)
+            arm_idx = arm_idx + 1
         if val eb = else_:
             for n in hir_children_of_block(eb): roots.push(n)
         self.invalidate_declared_lists_in_nodes_v1(roots)

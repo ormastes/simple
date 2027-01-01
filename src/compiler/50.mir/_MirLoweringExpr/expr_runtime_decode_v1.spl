@@ -162,12 +162,20 @@ impl MirLowering:
                     case _: ()
         if agrees:
             if state == 0:
-                self.inferred_array_elem_state[container.id] = 1
+                self.set_inferred_array_elem_state_v1(container.id, 1)
                 self.remember_local_hir_type(container.id, HirType(kind: HirTypeKind.Array(elem_type, None), span: Span.empty()), 0, 0)
             return
-        self.inferred_array_elem_state[container.id] = 2
+        self.set_inferred_array_elem_state_v1(container.id, 2)
         if state == 1:
             self.remember_local_hir_type(container.id, HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Error, span: Span.empty()), None), span: Span.empty()), 0, 0)
+
+    me set_inferred_array_elem_state_v1(local_id: i64, next_state: i64):
+        val prev = if self.inferred_array_elem_state.contains(local_id): self.inferred_array_elem_state[local_id] else: 0
+        if prev < 3 and next_state >= 3:
+            self.active_typed_declared_list_count = self.active_typed_declared_list_count + 1
+        elif prev >= 3 and next_state < 3:
+            self.active_typed_declared_list_count = self.active_typed_declared_list_count - 1
+        self.inferred_array_elem_state[local_id] = next_state
 
     fn hir_is_untyped_list_v1(t: HirType) -> bool:
         """`list` or `[Any]`: every element is a tagged word of any kind."""
@@ -211,7 +219,7 @@ impl MirLowering:
         if self.hir_is_untyped_list_v1(declared):
             match init.kind:
                 case HirExprKind.ArrayLit(elements, _):
-                    self.inferred_array_elem_state[local.id] = if elements.len() == 0: 4 else: 3
+                    self.set_inferred_array_elem_state_v1(local.id, if elements.len() == 0: 4 else: 3)
                     if val shown = self.local_mir_type_of(local):
                         match shown.kind:
                             case MirTypeKind.Array(element, _):
@@ -220,7 +228,7 @@ impl MirLowering:
                             case _: ()
                 case _:
                     if not self.local_is_untyped_list_v1(local.id):
-                        self.inferred_array_elem_state[local.id] = 3
+                        self.set_inferred_array_elem_state_v1(local.id, 3)
 
     fn symbol_is_declared_list_v1(symbol_id: i64) -> bool:
         if symbol_id < 0: return false
@@ -245,13 +253,41 @@ impl MirLowering:
         None
 
     me declared_list_assigned_v1(target: HirExpr, value: HirExpr) -> HirExpr:
-        """`d = ["a", true]` for a declared list `d`: the literal fills a list again."""
+        """`d = ["a", true]` (or `(d, x) = (["a", true], 1)`) for a declared list `d`:
+        the literal fills a list again."""
         if val local = self.declared_list_target_v1(target):
             self.runtime_elem_value_type = mir_type_map_without(self.runtime_elem_value_type, local.id)
             match value.kind:
                 case HirExprKind.ArrayLit(elements, None):
                     return HirExpr(kind: HirExprKind.ArrayLit(elements, Some(HirType(kind: HirTypeKind.Any, span: value.span))), has_type_: value.has_type_, type_: value.type_, span: value.span)
                 case _: ()
+            return value
+        if not self.has_active_typed_declared_list_v1() and self.inferred_array_elem_state.len() == 0:
+            var has_any_decl_list = false
+            for slot in 0..self.local_symbol_ids.len():
+                if self.symbol_is_declared_list_v1(self.local_symbol_ids[slot]):
+                    has_any_decl_list = true
+                    break
+            if not has_any_decl_list:
+                return value
+        match (target.kind, value.kind):
+            case (HirExprKind.TupleLit(t_elems), HirExprKind.TupleLit(v_elems)):
+                if t_elems.len() == v_elems.len():
+                    var rewritten: [HirExpr] = []
+                    var i = 0
+                    while i < t_elems.len():
+                        rewritten.push(self.declared_list_assigned_v1(t_elems[i], v_elems[i]))
+                        i = i + 1
+                    return HirExpr(kind: HirExprKind.TupleLit(rewritten), has_type_: value.has_type_, type_: value.type_, span: value.span)
+            case (HirExprKind.ArrayLit(t_elems, _), HirExprKind.ArrayLit(v_elems, v_annot)):
+                if t_elems.len() == v_elems.len():
+                    var rewritten: [HirExpr] = []
+                    var i = 0
+                    while i < t_elems.len():
+                        rewritten.push(self.declared_list_assigned_v1(t_elems[i], v_elems[i]))
+                        i = i + 1
+                    return HirExpr(kind: HirExprKind.ArrayLit(rewritten, v_annot), has_type_: value.has_type_, type_: value.type_, span: value.span)
+            case _: ()
         value
 
     me store_in_declared_list_v1(container: LocalId, stored: HirType, known: bool):
@@ -282,7 +318,7 @@ impl MirLowering:
         var builder = self.builder
         builder.set_local_type(container, MirType(kind: MirTypeKind.Array(MirType.i64(), 0)))
         self.builder = builder
-        self.inferred_array_elem_state[container.id] = 2
+        self.set_inferred_array_elem_state_v1(container.id, 2)
 
     fn array_element_owner_is_enum_v1(owner: text) -> bool:
         # An enum call result carries its enum's qualified layout key in
