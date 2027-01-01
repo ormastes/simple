@@ -1,0 +1,83 @@
+# Reproducer spec for e1003_statement_if_arms_pushing_different_lists_2026-12-31
+#
+# Verifies that statement-position `if` / `elif` / `else if` / `else` chains
+# whose arms end in `.push(...)` calls on lists of different element types
+# compile without `error[E1003] value arms disagree` and execute identically
+# across interpreter and strict Cranelift JIT.
+
+use std.spec.{describe, it, expect}
+
+fn leaf_name(p: text) -> text:
+    val slash = p.last_index_of("/") ?? -1
+    if slash < 0: return p
+    p.substring(slash + 1)
+
+fn run_linker_driver_shape(lines: [text]) -> text:
+    var objects: [[u8]] = []
+    var archives: [[u8]] = []
+    var shared: [[u8]] = []
+    var shared_names: [text] = []
+    var keep: [text] = []
+    for line in lines:
+        val t = line.trim()
+        if t == "": continue
+        val sp = t.index_of(" ") ?? -1
+        if sp < 0: continue
+        val k = t.substring(0, sp)
+        val v = t.substring(sp + 1)
+        if k == "obj" or k == "archive" or k == "shared":
+            val payload: [u8] = [v.len() as u8, 7u8]
+            if k == "obj": objects.push(payload)
+            elif k == "archive": archives.push(payload)
+            else:
+                shared.push(payload)
+                shared_names.push(leaf_name(v))
+        elif k == "keep": keep.push(v)
+    "{objects.len()}:{archives.len()}:{shared.len()}:{shared_names.join(\",\")}:{keep.join(\",\")}"
+
+fn dispatch_tail_procedure(tag: text, ints: [i64], names: [text], flags: [bool], weights: [f64]):
+    if tag == "i": ints.push(42)
+    else if tag == "n": names.push("hello")
+    elif tag == "b": flags.push(true)
+    else: weights.push(3.5)
+
+fn dispatch_elif_val_and_paren(tag: text, opt_n: i64?, ints: [i64], names: [text]):
+    if tag == "name": names.push("direct")
+    elif val Some(n) = opt_n: ints.push(n)
+    else: names.push("none")
+    (if tag == "paren_i": ints.push(99) else: names.push("paren_n"))
+
+describe "Seed statement if/elif pushing to different list types reproducer":
+    it "accepts inline-then statement if/elif/else pushing to [[u8]] and [text] lists (internal_link_spec_driver shape)":
+        val spec_lines = [
+            "obj build/main.o",
+            "archive build/libcore.a",
+            "shared /usr/lib/libc.so",
+            "shared /lib/libm.so",
+            "keep _start"
+        ]
+        val summary = run_linker_driver_shape(spec_lines)
+        expect(summary).to_equal("1:1:2:libc.so,libm.so:_start")
+
+    it "accepts else-if and multi-elif chains pushing to [i64], [text], [bool], and [f64] at procedure tail":
+        var ints: [i64] = []
+        var names: [text] = []
+        var flags: [bool] = []
+        var weights: [f64] = []
+        dispatch_tail_procedure("i", ints, names, flags, weights)
+        dispatch_tail_procedure("n", ints, names, flags, weights)
+        dispatch_tail_procedure("b", ints, names, flags, weights)
+        dispatch_tail_procedure("w", ints, names, flags, weights)
+        expect(ints).to_equal([42])
+        expect(names).to_equal(["hello"])
+        expect(flags).to_equal([true])
+        expect(weights.len()).to_equal(1)
+        expect(weights[0] == 3.5).to_equal(true)
+
+    it "accepts elif val pattern arms and parenthesized statement Expr::If pushing heterogeneous list types":
+        var ints: [i64] = []
+        var names: [text] = []
+        dispatch_elif_val_and_paren("other", Some(7), ints, names)
+        dispatch_elif_val_and_paren("paren_i", nil, ints, names)
+        expect(ints).to_equal([7, 99])
+        expect(names).to_equal(["paren_n", "none"])

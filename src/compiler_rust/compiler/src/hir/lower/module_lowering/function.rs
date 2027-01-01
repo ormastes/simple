@@ -2803,8 +2803,10 @@ impl Lowerer {
         // doc/08_tracking/bug/seed_value_match_no_arm_yields_nil_2026-11-02.md
         let saved_value_tail_match = self.value_tail_match.take();
         if declared_return_type.map_or(false, |ty| ty != TypeId::VOID && ty != TypeId::NIL) {
-            if let Some(tail @ (ast::Node::Match(_) | ast::Node::Expression(ast::Expr::Match { .. }))) =
-                effective_body.statements.last()
+            if let Some(
+                tail @ (ast::Node::Match(_)
+                | ast::Node::Expression(ast::Expr::Match { .. } | ast::Expr::If { .. })),
+            ) = effective_body.statements.last()
             {
                 self.value_tail_match = Some(tail as *const ast::Node as usize);
             }
@@ -2861,6 +2863,8 @@ impl Lowerer {
         };
         let saved_generic_return_tails = std::mem::replace(&mut self.fn_generic_return_tails, generic_return_tails);
         self.infer_open_lambda_locals(effective_body, declared_return_type, params_len, &mut ctx);
+        ctx.has_declared_value_return =
+            declared_return_type.is_some_and(|ty| ty != TypeId::VOID && ty != TypeId::NIL);
         ctx.in_tail_block = true;
         let lowered_body = self.lower_block(effective_body, &mut ctx);
         ctx.in_tail_block = false;

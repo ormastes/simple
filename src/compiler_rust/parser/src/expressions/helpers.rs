@@ -374,6 +374,15 @@ impl<'a> Parser<'a> {
             let stmt = self.parse_without_cast_else(|p| p.parse_item())?;
             self.reconcile_inline_body_deferred_dedents();
             Expr::DoBlock(vec![stmt])
+        } else if allow_skip_stmt {
+            // Statement-position elif continuation: allow no-paren calls and
+            // assignments just like inline statement `if` and `else:` arms.
+            let node = self.parse_without_cast_else(|p| p.parse_expression_or_assignment())?;
+            self.reconcile_inline_body_deferred_dedents();
+            match node {
+                crate::Node::Expression(expr) => expr,
+                stmt => Expr::DoBlock(vec![stmt]),
+            }
         } else {
             // Inline form: parse as expression. A trailing `as T` must not
             // claim this if's `else:` as its cast-fallback suffix.
@@ -488,6 +497,15 @@ impl<'a> Parser<'a> {
                     let stmt = self.parse_item()?;
                     self.reconcile_inline_body_deferred_dedents();
                     Expr::DoBlock(vec![stmt])
+                } else if allow_skip_stmt {
+                    // Statement-position else after elif: allow no-paren calls
+                    // and assignments uniformly with direct `else:` arms.
+                    let node = self.parse_expression_or_assignment()?;
+                    self.reconcile_inline_body_deferred_dedents();
+                    match node {
+                        crate::Node::Expression(e) => e,
+                        stmt => Expr::DoBlock(vec![stmt]),
+                    }
                 } else {
                     // Inline form: parse as expression
                     let e = self.parse_expression()?;

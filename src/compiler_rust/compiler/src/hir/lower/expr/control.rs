@@ -1705,12 +1705,51 @@ impl Lowerer {
             )
     }
 
+    fn lower_if_arm_expr(&mut self, arm: &Expr, join_arms: bool, ctx: &mut FunctionContext) -> LowerResult<HirExpr> {
+        if join_arms {
+            return self.lower_expr(arm, ctx);
+        }
+        let saved_tail = std::mem::replace(&mut ctx.in_tail_block, false);
+        let res = match arm {
+            Expr::If {
+                let_pattern: elif_pat,
+                condition: elif_cond,
+                then_branch: elif_then,
+                else_branch: elif_else,
+            } => self.lower_if_with(elif_pat.as_ref(), elif_cond, elif_then, elif_else.as_deref(), false, ctx),
+            Expr::DoBlock(stmts) if stmts.len() == 1 => match &stmts[0] {
+                simple_parser::ast::Node::Expression(Expr::If {
+                    let_pattern: elif_pat,
+                    condition: elif_cond,
+                    then_branch: elif_then,
+                    else_branch: elif_else,
+                }) => self.lower_if_with(elif_pat.as_ref(), elif_cond, elif_then, elif_else.as_deref(), false, ctx),
+                _ => self.lower_expr(arm, ctx),
+            },
+            _ => self.lower_expr(arm, ctx),
+        };
+        ctx.in_tail_block = saved_tail;
+        res
+    }
+
     pub(super) fn lower_if(
         &mut self,
         let_pattern: Option<&Pattern>,
         condition: &Expr,
         then_branch: &Expr,
         else_branch: Option<&Expr>,
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<HirExpr> {
+        self.lower_if_with(let_pattern, condition, then_branch, else_branch, true, ctx)
+    }
+
+    pub(in crate::hir::lower) fn lower_if_with(
+        &mut self,
+        let_pattern: Option<&Pattern>,
+        condition: &Expr,
+        then_branch: &Expr,
+        else_branch: Option<&Expr>,
+        join_arms: bool,
         ctx: &mut FunctionContext,
     ) -> LowerResult<HirExpr> {
         // `if val PAT = expr: a else: b` used as an EXPRESSION must thread the
@@ -1728,7 +1767,7 @@ impl Lowerer {
         // the compiled HIR/MIR/LLVM path was left behind, which is why no
         // interpreter spec catches this.
         if let Some(pattern) = let_pattern {
-            return self.lower_if_let_expr(pattern, condition, then_branch, else_branch, ctx);
+            return self.lower_if_let_expr_with(pattern, condition, then_branch, else_branch, join_arms, ctx);
         }
         let saved_target = self.expected_target_type.take();
         let cond_res = self.lower_condition(condition, ctx);
@@ -1739,8 +1778,10 @@ impl Lowerer {
                 return Err(e);
             }
         };
-        if let Some(target) = saved_target.filter(|&t| self.should_propagate_branch_target(t)) {
-            self.expected_target_type = Some(target);
+        if join_arms {
+            if let Some(target) = saved_target.filter(|&t| self.should_propagate_branch_target(t)) {
+                self.expected_target_type = Some(target);
+            }
         }
         let base_places = ctx.presence_guarded_places.clone();
         let mut cleared_places = vec![false; base_places.len()];
@@ -1772,7 +1813,7 @@ impl Lowerer {
                 false,
             );
         }
-        let then_result = self.lower_expr(then_branch, ctx);
+        let then_result = self.lower_if_arm_expr(then_branch, join_arms, ctx);
         ctx.presence_guarded.truncate(guarded_depth);
         ctx.presence_guarded_places.truncate(guarded_places_depth);
         super::super::stmt_lowering::record_cleared_places(
@@ -1812,7 +1853,7 @@ impl Lowerer {
                     false,
                 );
             }
-            let else_result = self.lower_expr(eb, ctx);
+            let else_result = self.lower_if_arm_expr(eb, join_arms, ctx);
             ctx.presence_guarded.truncate(guarded_depth);
             ctx.presence_guarded_places.truncate(guarded_places_depth);
             super::super::stmt_lowering::record_cleared_places(
@@ -1887,9 +1928,13 @@ impl Lowerer {
                 }
             }
         }
-        self.reject_uninferred_join(&then_hir, else_hir.as_deref(), ctx)?;
-        if let Some(other) = else_hir.as_mut() {
-            self.join_value_arms(&mut then_hir, other, &mut ty, ("the then-arm", "the else-arm"), ctx)?;
+        if join_arms {
+            self.reject_uninferred_join(&then_hir, else_hir.as_deref(), ctx)?;
+            if let Some(other) = else_hir.as_mut() {
+                self.join_value_arms(&mut then_hir, other, &mut ty, ("the then-arm", "the else-arm"), ctx)?;
+            }
+        } else {
+            ty = TypeId::VOID;
         }
 
         Ok(HirExpr {
@@ -1909,12 +1954,13 @@ impl Lowerer {
     /// subject store and the pattern payload extraction are emitted as HIR
     /// statements wrapped in `HirExprKind::Block`, the same shape match-arm
     /// bindings use (`lower_match_arms`).
-    fn lower_if_let_expr(
+    fn lower_if_let_expr_with(
         &mut self,
         pattern: &Pattern,
         condition: &Expr,
         then_branch: &Expr,
         else_branch: Option<&Expr>,
+        join_arms: bool,
         ctx: &mut FunctionContext,
     ) -> LowerResult<HirExpr> {
         // `if val v = expr.?:` parses `expr.?` as `Expr::ExistsCheck` (a bool
@@ -1975,9 +2021,13 @@ impl Lowerer {
                 false,
             );
         }
-        let branch_target = saved_target.filter(|&t| self.should_propagate_branch_target(t));
+        let branch_target = if join_arms {
+            saved_target.filter(|&t| self.should_propagate_branch_target(t))
+        } else {
+            None
+        };
         self.expected_target_type = branch_target;
-        let then_res = self.lower_expr(then_branch, ctx);
+        let then_res = self.lower_if_arm_expr(then_branch, join_arms, ctx);
         self.expected_target_type = saved_target;
         let then_hir = then_res?;
         super::super::stmt_lowering::record_cleared_places(
@@ -2013,7 +2063,7 @@ impl Lowerer {
                 );
             }
             self.expected_target_type = branch_target;
-            let expr_res = self.lower_expr(eb, ctx);
+            let expr_res = self.lower_if_arm_expr(eb, join_arms, ctx);
             self.expected_target_type = saved_target;
             let expr = expr_res?;
             super::super::stmt_lowering::record_cleared_places(
@@ -2027,8 +2077,12 @@ impl Lowerer {
         };
         ctx.presence_guarded_places = base_places;
         super::super::stmt_lowering::apply_cleared_places(&mut ctx.presence_guarded_places, &cleared_places);
-        if let Some(other) = else_hir.as_mut() {
-            self.join_value_arms(&mut then_hir, other, &mut ty, ("the then-arm", "the else-arm"), ctx)?;
+        if join_arms {
+            if let Some(other) = else_hir.as_mut() {
+                self.join_value_arms(&mut then_hir, other, &mut ty, ("the then-arm", "the else-arm"), ctx)?;
+            }
+        } else {
+            ty = TypeId::VOID;
         }
 
         let if_expr = HirExpr {

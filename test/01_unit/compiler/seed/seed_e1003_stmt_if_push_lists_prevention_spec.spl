@@ -1,0 +1,74 @@
+# Prevention spec for e1003_statement_if_arms_pushing_different_lists_2026-12-31
+#
+# Prevents weakening E1003 on value-position `if`/`elif`/`else` expressions
+# (`val r = if ...`, `return if ...`, and declared-return-type function tails)
+# while ensuring inline assignments in `elif` arms and agreeing value-tail
+# `if`/`elif`/`else` chains keep exact interpreter/JIT parity.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, file_write, file_delete, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+fn classify_code(k: text) -> i64:
+    if k == "a": 10
+    elif k == "b": 20
+    else: 30
+
+fn step_with_elif_assign(items: [text]) -> text:
+    var ints: [i64] = []
+    var labels: [text] = []
+    var assigns = 0
+    for k in items:
+        if k == "i": ints.push(1)
+        elif k == "c": assigns = assigns + 10
+        else: labels.push(k)
+    "{ints.len()}:{assigns}:{labels.join(\",\")}"
+
+describe "Seed statement if/elif pushing to different list types prevention":
+    it "pins HIR statement-vs-value tail routing for Expr::If and Rust E1003 regression tests":
+        val ctx_rs = file_read("src/compiler_rust/compiler/src/hir/lower/context.rs")
+        val stmt_rs = file_read("src/compiler_rust/compiler/src/hir/lower/stmt_lowering.rs")
+        val ctrl_rs = file_read("src/compiler_rust/compiler/src/hir/lower/expr/control.rs")
+        val tests_rs = file_read("src/compiler_rust/compiler/src/hir/lower/tests/conditional_empty_array_tests.rs")
+        expect(ctx_rs).to_contain("pub has_declared_value_return: bool")
+        expect(stmt_rs).to_contain("self.lower_if_with(")
+        expect(ctrl_rs).to_contain("fn lower_if_arm_expr(")
+        expect(tests_rs).to_contain("fn statement_if_elif_arms_pushing_different_list_types_are_accepted()")
+
+    it "preserves agreeing value-tail if/elif/else return values and inline elif assignments":
+        expect(classify_code("a")).to_equal(10)
+        expect(classify_code("b")).to_equal(20)
+        expect(classify_code("z")).to_equal(30)
+        expect(step_with_elif_assign(["i", "c", "x", "c", "y"])).to_equal("1:20:x,y")
+
+    it "rejects value-position if/elif/else pushing to different list types with E1003 when SIMPLE_SEED_BIN is given":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val let_prog = "fn bad(k: text) -> i64:\n    var a: [i64] = []\n    var b: [text] = []\n    var c: [bool] = []\n    val r = if k == \"a\": a.push(1) elif k == \"b\": b.push(\"x\") else: c.push(true)\n    0\nfn main():\n    print(bad(\"a\"))\n"
+            val ret_prog = "fn bad(k: text) -> [i64]:\n    var a: [i64] = []\n    var b: [text] = []\n    if k == \"a\": a.push(1)\n    elif k == \"b\": b.push(\"x\")\n    else: a.push(2)\nfn main():\n    print(bad(\"a\").len())\n"
+            val p1 = "build/_w9_e1003_val_let.spl"
+            val p2 = "build/_w9_e1003_val_ret.spl"
+            file_write(p1, let_prog)
+            file_write(p2, ret_prog)
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_strict = env_get("SIMPLE_JIT_STRICT") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            env_set("SIMPLE_JIT_STRICT", "1")
+            val (o1, e1, c1) = process_run_bounded(seed_bin, ["run", "--mode=jit", p1], 30000, 65536)
+            val (o2, e2, c2) = process_run_bounded(seed_bin, ["run", "--mode=jit", p2], 30000, 65536)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_JIT_STRICT", prev_strict)
+            file_delete(p1)
+            file_delete(p2)
+            expect(c1 != 0).to_equal(true)
+            expect(o1 + e1).to_contain("error[E1003]")
+            expect(o1 + e1).to_contain("value arms disagree")
+            expect(c2 != 0).to_equal(true)
+            expect(o2 + e2).to_contain("error[E1003]")
+            expect(o2 + e2).to_contain("value arms disagree")
+        else:
+            val tests_rs = file_read("src/compiler_rust/compiler/src/hir/lower/tests/conditional_empty_array_tests.rs")
+            expect(tests_rs).to_contain("declared return tail inline if/elif/else")
+            expect(tests_rs).to_contain("value arms disagree")
