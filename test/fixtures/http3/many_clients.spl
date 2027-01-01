@@ -6,7 +6,7 @@ use std.io_runtime.{file_read, get_args}
 use std.io.quic.h3_stream.{H3_FRAME_DATA, H3_FRAME_HEADERS, h3_encode_frame, QpackCodec}
 use std.io.quic.quic_cert_verify.{QuicUnixTime, quic_build_ed25519_cert_fixture}
 use std.io.quic.quic_crypto.{derive_initial_secrets}
-use std.io.quic.quic_packet.{QuicPacketType, QuicUnprotectResult, protect_quic_long_packet, unprotect_quic_packet}
+use std.io.quic.quic_packet.{QuicPacketType, QuicUnprotectResult, protect_quic_long_packet, protect_quic_short_packet, unprotect_quic_packet}
 use std.io.quic.quic_udp_socket.{QuicUdpSocket, UdpResult}
 use std.nogc_sync_mut.time_prim.{thread_sleep, time_now_monotonic_ms}
 use nogc_async_mut.quic.quic_connection.{
@@ -95,6 +95,28 @@ fn request(body: [u8]) -> [u8]:
         (":method", "POST"), (":path", "/"), (":scheme", "https"), (":authority", "localhost")]))
     if body.len() == 0: head else: head + h3_encode_frame(H3_FRAME_DATA, body)
 
+# The bytes of requests that the server keeps.
+fn waiting(server: H3Server) -> i64:
+    var total: i64 = 0
+    for conn in _H3_LIVE[server.udp_fd].conns.values(): total = total + conn.waiting
+    total
+
+# The server until it reports this many requests. Returns their streams too.
+fn until_asked(start: H3Server, clients: [Client], count: i64) -> (H3Server, [(i64, i64)]):
+    var server = start
+    var asked: [(i64, i64)] = []
+    val began = time_now_monotonic_ms()
+    while asked.len() < count and time_now_monotonic_ms() - began < 20000:
+        for client in clients: push(client, server)
+        val (next, events) = h3_server_process(server)
+        server = next
+        for event in events:
+            match event:
+                case Request(asking): asked.push((asking.connection, asking.stream_id))
+                case _: pass
+        for client in clients: pull(client)
+    (server, asked)
+
 fn memory() -> i64:
     for line in file_read("/proc/self/status").split("\n"):
         if line.starts_with("VmRSS:"): return line.replace("VmRSS:", "").replace("kB", "").trim().to_i64() / 1024
@@ -177,7 +199,7 @@ fn together(certs: [[u8]]):
         for client in clients: pull(client)
         mixed = mixed or (clients.all(\client: client.got.len() > 0 and not client.ended))
     for i in 0..2: print "client {i}: {clients[i].got.len()} bytes, all right {clients[i].got.slice(10, clients[i].got.len()) == filled(200 + i, 200000)}"
-    print "both at once {mixed}, two connections {asked.len() == 2 and asked[0] != asked[1]}, {_H3_LIVE[server.udp_fd].waiting} bytes wait"
+    print "both at once {mixed}, two connections {asked.len() == 2 and asked[0] != asked[1]}, {waiting(server)} bytes wait"
 
     # One sends 40 packets, then the other one asks: it has its turn after the first.
     for _ in 0..40:
@@ -235,11 +257,63 @@ fn full(certs: [[u8]]):
     server = join(server, [late])
     print "one more from address 5: {if is_there(late): "connected" else: late.error}, {server.connections} connections"
 
+fn greedy(certs: [[u8]]):
+    var server = new_server(certs)
+    val clients = [new_client(certs, 1), new_client(certs, 1), new_client(certs, 2)]
+    for client in clients: server = join(server, [client])
+    val live = _H3_LIVE[server.udp_fd]
+
+    # Says that it does not want the answer while the application works on it.
+    quic_stream_send_bytes(clients[0].quic, 4, request(filled(7, 100000)), true)
+    val (first, unwanted) = until_asked(server, clients, 1)
+    print "a whole request: {waiting(first)} bytes wait"
+    val s = _QSESS[clients[0].quic.handle]
+    s.crypto.app_pn = s.crypto.app_pn + 1
+    clients[0].socket.send_to(protect_quic_short_packet(s.remote_cid, s.crypto.app_pn - 1, [5u8, 4u8, 0u8], s.crypto.client_app_keys), "127.0.0.1:{server.port}")
+    server = h3_server_process(first).0
+    print "unwanted: {h3_server_respond(server, unwanted[0].0, 4, 200, [], [1u8]).unwrap_err()}, {live.conns[unwanted[0].0].h3_streams.len()} requests, {waiting(server)} bytes wait"
+
+    # The answer waits while the send buffer of the socket is full.
+    for client in clients: quic_stream_send_bytes(client.quic, 0, request([]), true)
+    val (second, asked) = until_asked(server, clients, 3)
+    server = second
+    print "{asked.len()} requests: {waiting(server)} bytes wait"
+    val handles = live.conns.keys()
+    live.socket.is_open = false
+    print "full socket: {h3_server_respond(server, handles[0], 0, 200, [], text_to_bytes("hello")).is_ok()}, {live.conns[handles[0]].unsent.len()} packet waits"
+    live.socket.is_open = true
+    while not clients[0].ended and live.conns[handles[0]].due_ms == 0:
+        server = h3_server_process(server).0
+        pull(clients[0])
+    print "then: {clients[0].got.map(\b: "{b.to_i64()}").join(" ")}, {live.conns[handles[0]].unsent.len()} packets wait"
+
+    # Another connection of its address has its part: 8 MiB.
+    _QSESS[handles[0]].waiting = 8388608
+    for i in 1..3:
+        val answer = h3_server_respond(server, handles[i], 0, 200, [], filled(1, 600000))
+        print "600000 bytes for address {i}: {if answer.is_ok(): "sent" else: answer.unwrap_err()}"
+    _QSESS[handles[0]].waiting = 0
+
+    # Nobody takes that answer. 30 seconds later:
+    val slow = live.conns[handles[2]]
+    slow.due_ms = 0
+    server = h3_server_process(server).0
+    slow.moved_ms = slow.moved_ms - 29000
+    slow.due_ms = 0
+    server = h3_server_process(server).0
+    print "not taken: {server.connections} connections"
+    slow.moved_ms = slow.moved_ms - 1000
+    slow.due_ms = 0
+    server = h3_server_process(server).0
+    pull(clients[2])
+    print "30 seconds: {server.connections} connections, {clients[2].error}"
+
 fn main():
     val certs = chain()
     val name = get_args().last() ?? ""
     if name == "strangers": strangers(certs)
     elif name == "together": together(certs)
+    elif name == "greedy": greedy(certs)
     else: full(certs)
 
 main()

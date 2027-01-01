@@ -17,7 +17,7 @@ use std.io.quic.quic_frames.{
 }
 use std.io.quic.quic_crypto.{
     QuicCryptoState, QuicEncryptionLevel, QuicPacketKeys,
-    derive_initial_secrets,
+    derive_initial_secrets, quic_csprng_bytes,
     extract_raw_handshake_messages, quic_pn_replay_check
 }
 use std.io.quic.quic_cert_verify.{QuicUnixTime}
@@ -177,6 +177,9 @@ class _QuicLiveSess:
     # Frames told since the last count, and the streams whose data is not sent again.
     told: i64
     given_up: Dict<i64, bool>
+    # The next packet number that is left out, or -1, and those left out of late.
+    skip_at: i64
+    skipped: [i64]
     sending: [i64]
     peer_limits: QuicPeerLimits
     # For each kind of stream, the two low bits of its id: how many can be opened,
@@ -316,7 +319,8 @@ fn _qfac_session(cfg: QuicTls13Config, remote_cid: [u8], crypto: QuicCryptoState
         handshake: _qfac_space(QuicEncryptionLevel.Handshake),
         app: _qfac_space(QuicEncryptionLevel.Application),
         peer_validated: false, bytes_received: 0, bytes_sent: 0,
-        stream_bytes: 0, bytes_taken: 0, max_data: QUIC_CONNECTION_WINDOW, bytes_out: 0, max_data_out: 0, waiting: 0, told: 0, given_up: {}, sending: [],
+        stream_bytes: 0, bytes_taken: 0, max_data: QUIC_CONNECTION_WINDOW, bytes_out: 0, max_data_out: 0, waiting: 0, told: 0, given_up: {},
+        skip_at: -1, skipped: [], sending: [],
         peer_limits: QuicPeerLimits(max_data: 0, stream_data_of_peer: 0, stream_data_of_own: 0, stream_data_uni: 0, streams_bidi: 0, streams_uni: 0),
         max_streams: if cfg.is_server: [QUIC_MAX_STREAMS, 0, QUIC_MAX_STREAMS, 0] else: [0, QUIC_MAX_STREAMS, 0, QUIC_MAX_STREAMS],
         opened: [0, 0, 0, 0], ended: [0, 0, 0, 0], has_asked: false,
@@ -431,6 +435,22 @@ fn _qfac_seen(s: _QuicLiveSess, level: QuicEncryptionLevel) -> (i64, i64):
         case Handshake: (s.crypto.handshake_largest_pn, s.crypto.handshake_pn_mask)
         case _: (s.crypto.app_largest_pn, s.crypto.app_pn_mask)
 
+fn _qfac_skip(mut s: _QuicLiveSess):
+    """Leave out a packet number now and then, which the peer cannot foresee: a peer
+    that acknowledges it has not waited for the packets (RFC 9000 §21.4)."""
+    if s.crypto.app_pn != s.skip_at:
+        return
+    # Nobody has to acknowledge what was sent before the oldest packet without an ACK.
+    val oldest = if s.app.sent.len() > 0: s.app.sent[0].number else: s.skip_at
+    s.skipped = s.skipped.filter(\number: number > oldest) + [s.skip_at]
+    s.crypto.app_pn = s.skip_at + 1
+    s.skip_at = _qfac_next_skip(s.crypto.app_pn)
+
+fn _qfac_next_skip(number: i64) -> i64:
+    """One of the 128 numbers from 16 after this one on."""
+    val random = quic_csprng_bytes(1)
+    number + 16 + (if random.len() > 0: random[0].to_i64() & 0x7f else: 0)
+
 fn _qfac_seal(mut s: _QuicLiveSess, level: QuicEncryptionLevel, payload: [u8], keys: QuicPacketKeys, size: i64) -> [u8]:
     val number = _qfac_next_number(s, level)
     match level:
@@ -479,6 +499,7 @@ fn _qfac_payload(mut s: _QuicLiveSess, space: _QuicSpace) -> ([u8], i64):
         return ([], 0)
     s.bytes_sent = s.bytes_sent + most
     space.ack_due = false
+    if _qfac_is_app(space.level): _qfac_skip(s)
     if frames.len() > 0:
         space.sent.push(_QuicSent(number: _qfac_next_number(s, space.level), time_ms: s.now_ms, size: most, frames: frames))
         space.last_sent_ms = s.now_ms
@@ -966,7 +987,7 @@ fn _qfac_frames_in(mut s: _QuicLiveSess, space: _QuicSpace, payload: [u8]):
         asks_for_ack = asks_for_ack or quic_frame_asks_for_ack(f.kind)
         if f.kind == 0x02 or f.kind == 0x03:
             # Only what was sent can be acknowledged (§13.1).
-            if f.acked[0].1 >= _qfac_next_number(s, space.level):
+            if f.acked[0].1 >= _qfac_next_number(s, space.level) or (is_app and s.skipped.any(\number: f.acked.any(\range: range.0 <= number and number <= range.1))):
                 _qfac_fail(s, QUIC_PROTOCOL_VIOLATION)
             else:
                 _qfac_acked(s, space, f.acked)
@@ -1205,6 +1226,7 @@ fn quic_handle_accept(local_cid: [u8], first_cid: [u8], original_cid: [u8], conf
             val s = _qfac_session(tcfg, [], cs, m)
             s.first_cid = first_cid
             s.has_token = original_cid.len() > 0
+            s.skip_at = _qfac_next_skip(0)
             _QSESS[h] = s
             return h
 
@@ -1424,6 +1446,11 @@ fn quic_handle_send_room(handle: i64) -> i64:
     """How many bytes the connection takes now."""
     if _QSESS.contains(handle): QUIC_MAX_SEND_BUFFER - _QSESS[handle].waiting else: 0
 
+fn quic_handle_sent(handle: i64) -> i64:
+    """How many bytes of its streams the peer was sent, or -1 when nothing waits for it
+    or for its ACK."""
+    if _QSESS.contains(handle) and (_QSESS[handle].waiting > 0 or _QSESS[handle].in_flight > 0): _QSESS[handle].bytes_out else: -1
+
 fn quic_handle_stop(handle: i64, stream_id: i64, code: i64):
     """Tell the peer that nobody reads the rest of its stream: STOP_SENDING with this
     error code of the application, unless it has ended."""
@@ -1455,6 +1482,6 @@ fn quic_handle_drop(handle: i64):
     if _QSESS.contains(handle):
         _QSESS.remove(handle)
 
-export quic_handle_deadline, quic_handle_accept, quic_refusal, quic_handle_turn_away, quic_handle_stop, quic_handle_feed, quic_handle_take_outgoing, quic_handle_take_events, quic_handle_send_bytes
+export quic_handle_deadline, quic_handle_sent, quic_handle_accept, quic_refusal, quic_handle_turn_away, quic_handle_stop, quic_handle_feed, quic_handle_take_outgoing, quic_handle_take_events, quic_handle_send_bytes
 export quic_handle_is_established, quic_handle_is_validated, quic_handle_expire, quic_handle_close, quic_handle_drop
 export quic_handle_send_room, quic_handle_refuse

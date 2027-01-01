@@ -12,7 +12,7 @@ use nogc_async_mut.quic.quic_connection.{
     quic_refusal, quic_handle_accept, quic_handle_turn_away,
     quic_handle_refuse, quic_handle_stop, quic_handle_send_room, quic_handle_feed, quic_handle_take_outgoing,
     quic_handle_take_events, quic_handle_send_bytes, quic_handle_close, quic_handle_drop,
-    quic_handle_is_established, quic_handle_is_validated, quic_handle_expire, quic_handle_deadline
+    quic_handle_is_established, quic_handle_is_validated, quic_handle_expire, quic_handle_deadline, quic_handle_sent
 }
 use nogc_async_mut.quic.quic_address_token.{quic_token_make, quic_token_open}
 use nogc_async_mut.quic.quic_provider.{quic_provider_check, quic_provider_is_usable}
@@ -23,7 +23,7 @@ use std.io.quic.quic_crypto.{quic_csprng_bytes}
 use std.io.quic.quic_packet.{parse_quic_header, quic_retry_packet, quic_varint_decode, QUIC_LH_TYPE_INITIAL, QUIC_LONG_HEADER_BIT, QUIC_VERSION_1}
 use std.io.quic.h3_stream.{H3Stream, H3Response, H3Settings, H3_FRAME_SETTINGS, H3_MAX_FIELD_SECTION_BYTES, h3_decode_frame, h3_encode_settings}
 use nogc_async_mut.http.h3.h3_frame.{h3_settings_decode_strict}
-use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms}
+use std.nogc_sync_mut.time_prim.{thread_sleep, time_now_monotonic_ms}
 use std.common.binary_inspect.{bytes_to_hex}
 
 enum H3ServerState:
@@ -68,6 +68,8 @@ class _H3Conn:
     # Its entries in by_id.
     names: [text]
     peer_addr: text
+    # That without the port.
+    source: text
     started_ms: i64
     # What is sent to its address arrives there.
     is_proven: bool
@@ -75,9 +77,16 @@ class _H3Conn:
     due_ms: i64
     # Datagrams that were not looked at yet.
     inbox: [[u8]]
+    # Requests without an answer, the bytes of each and of all.
     h3_streams: Dict<i64, H3Stream>
-    # The bytes of its requests that are not complete.
+    sizes: Dict<i64, i64>
     waiting: i64
+    # Packets that the socket did not take.
+    unsent: [[u8]]
+    # How much data had been sent when the client last took enough of it, and when;
+    # -1 while nothing waits for the client.
+    sent: i64
+    moved_ms: i64
     # The type of each unidirectional stream of the client, and what the control
     # stream has brought until SETTINGS is complete.
     uni_types: Dict<i64, i64>
@@ -85,6 +94,8 @@ class _H3Conn:
     uni_heads: Dict<i64, [u8]>
     control: [u8]
     settings_validated: bool
+    # Bytes of a frame of the control stream that are still to come.
+    to_skip: i64
     # The control stream of the server is open.
     has_told: bool
 
@@ -103,10 +114,10 @@ class _H3ServerLive:
     trials: i64
     retries: i64
     source_trials: Dict<text, i64>
-    # The bytes of incomplete requests of all connections.
-    waiting: i64
     # A datagram or a packet waits for the next turn.
     is_busy: bool
+    # The send buffer of the socket is full.
+    is_full: bool
 
 val H3_MAX_LIVE_SERVERS: i64 = 64
 val H3_MAX_STREAMS_PER_SERVER: i64 = 100
@@ -133,18 +144,23 @@ val H3_MAX_INBOX: i64 = 32
 # Packets that one client gets in a turn.
 val H3_MAX_PACKETS: i64 = 16
 val H3_MAX_SETTINGS_BYTES: i64 = 4096
-# What a connection keeps of requests that are not complete, and as much of answers
-# that the client has not taken. Above the shared amount for all connections each one
-# still has its own part: 64 MiB in all.
+# What a connection keeps of requests without an answer, and as much of answers that
+# the client has not taken. When all connections have the shared amount, or those of
+# one address their part of it, each one still has its own part: 64 MiB in all.
 val H3_MAX_WAITING_BYTES: i64 = 4194304
 val H3_SHARED_BYTES: i64 = 33554432
+val H3_SOURCE_BYTES: i64 = 8388608
 val H3_OWN_BYTES: i64 = 524288
+# A client that takes less than this of its answers in 30 seconds is left.
+val H3_LEAST_PROGRESS: i64 = 16384
+val H3_STUCK_MS: i64 = 30000
 # The first unidirectional stream of a server.
 val H3_SERVER_CONTROL: i64 = 3
 # RFC 9114 §8.1
 val H3_NO_ERROR: i64 = 0x0100
 val H3_STREAM_CREATION_ERROR: i64 = 0x0103
 val H3_CLOSED_CRITICAL_STREAM: i64 = 0x0104
+val H3_FRAME_UNEXPECTED: i64 = 0x0105
 val H3_EXCESSIVE_LOAD: i64 = 0x0107
 val H3_SETTINGS_ERROR: i64 = 0x0109
 val H3_MISSING_SETTINGS: i64 = 0x010a
@@ -166,20 +182,25 @@ fn _h3_live_ok(server: H3Server) -> bool:
         return false
     _H3_LIVE.contains(server.udp_fd)
 
-fn _h3_flush(mut live: _H3ServerLive, mut conn: _H3Conn) -> bool:
-    """Send what the connection has to send now. False when the socket refused a packet."""
-    var all_sent = true
-    val packets = quic_handle_take_outgoing(conn.handle, H3_MAX_PACKETS)
-    for packet in packets:
-        all_sent = live.socket.send_to(packet, conn.peer_addr) == packet.len() and all_sent
+fn _h3_flush(mut live: _H3ServerLive, mut conn: _H3Conn):
+    """Send what the connection has to send now. What the socket refuses, because its
+    buffer is full, goes first the next time."""
+    if conn.unsent.len() == 0:
+        conn.unsent = quic_handle_take_outgoing(conn.handle, H3_MAX_PACKETS)
+    val is_part = conn.unsent.len() >= H3_MAX_PACKETS
+    var count: i64 = 0
+    while count < conn.unsent.len() and live.socket.send_to(conn.unsent[count], conn.peer_addr) == conn.unsent[count].len():
+        count = count + 1
+    conn.unsent = conn.unsent.slice(count, conn.unsent.len())
     val last_ms = conn.started_ms + H3_HANDSHAKE_MS
     conn.due_ms = quic_handle_deadline(conn.handle)
     if conn.due_ms > last_ms and not quic_handle_is_established(conn.handle):
         conn.due_ms = last_ms
-    if packets.len() >= H3_MAX_PACKETS:
+    if conn.unsent.len() > 0:
+        live.is_full = true
+    if is_part or conn.unsent.len() > 0:
         live.is_busy = true
         conn.due_ms = 0
-    all_sent
 
 @allow(primitive_api)
 pub fn h3_server_new(bind_addr: text, port: i64, config: QuicConfig) -> H3Server:
@@ -217,7 +238,7 @@ pub fn h3_server_new(bind_addr: text, port: i64, config: QuicConfig) -> H3Server
         sock.close()
         return _h3_closed_server(bind_addr, port)
     _H3_LIVE[sock.fd] = _H3ServerLive(socket: sock, cfg: config, conns: {}, by_id: {}, secret: secret,
-        counted_since_ms: 0, trials: 0, retries: 0, source_trials: {}, waiting: 0, is_busy: false)
+        counted_since_ms: 0, trials: 0, retries: 0, source_trials: {}, is_busy: false, is_full: false)
     H3Server {
         udp_fd: sock.fd,
         state: H3ServerState.Listening,
@@ -231,7 +252,6 @@ fn _h3_forget(mut live: _H3ServerLive, conn: _H3Conn):
     quic_handle_drop(conn.handle)
     for name in conn.names: live.by_id.remove(name)
     live.conns.remove(conn.handle)
-    live.waiting = live.waiting - conn.waiting
 
 fn _h3_source(address: text) -> text:
     """An address without its port."""
@@ -262,7 +282,7 @@ fn _h3_count(live: _H3ServerLive, source: text, proven: bool) -> i64:
     """The clients with a proven address, or the other ones; of this source, or of all."""
     var count: i64 = 0
     for conn in live.conns.values():
-        if conn.is_proven == proven and (source == "" or _h3_source(conn.peer_addr) == source):
+        if conn.is_proven == proven and (source == "" or conn.source == source):
             count = count + 1
     count
 
@@ -311,9 +331,9 @@ fn _h3_open(mut live: _H3ServerLive, cid: [u8], original_cid: [u8], data: [u8], 
     if handle <= 0 or not quic_handle_feed(handle, data):
         return
     val names = [name, from_addr + " " + bytes_to_hex(cid)]
-    val conn = _H3Conn(handle: handle, names: names, peer_addr: from_addr, started_ms: time_now_monotonic_ms(),
-        is_proven: original_cid.len() > 0, due_ms: 0, inbox: [], h3_streams: {}, waiting: 0, uni_types: {}, uni_heads: {}, control: [],
-        settings_validated: false, has_told: false)
+    val conn = _H3Conn(handle: handle, names: names, peer_addr: from_addr, source: _h3_source(from_addr), started_ms: time_now_monotonic_ms(),
+        is_proven: original_cid.len() > 0, due_ms: 0, inbox: [], h3_streams: {}, sizes: {}, waiting: 0, unsent: [],
+        sent: -1, moved_ms: 0, uni_types: {}, uni_heads: {}, control: [], settings_validated: false, to_skip: 0, has_told: false)
     for one in names: live.by_id[one] = handle
     live.conns[handle] = conn
 
@@ -322,6 +342,9 @@ fn _h3_read(mut live: _H3ServerLive):
     # Nobody waits for a datagram while there is something to do.
     live.socket.set_nonblocking(live.is_busy)
     live.is_busy = false
+    if live.is_full:
+        live.is_full = false
+        thread_sleep(1)
     for count in 0..H3_MAX_READS:
         match live.socket.recv_from(65535):
             case Received(data, from_addr):
@@ -384,7 +407,7 @@ pub fn h3_server_process(server: H3Server) -> (H3Server, [H3ServerEvent]):
             continue
         var is_welcome = true
         if not conn.is_proven and quic_handle_is_validated(conn.handle):
-            is_welcome = _h3_has_room(live, _h3_source(conn.peer_addr))
+            is_welcome = _h3_has_room(live, conn.source)
             conn.is_proven = true
         if is_welcome:
             # Before the end of the connection is looked at: a request may come with it.
@@ -396,7 +419,7 @@ pub fn h3_server_process(server: H3Server) -> (H3Server, [H3ServerEvent]):
             # A client that lets the server open no stream goes without (RFC 9114 §6.2.1).
             val settings = H3Settings(max_field_section_size: H3_MAX_FIELD_SECTION_BYTES, qpack_max_table_capacity: 0, qpack_blocked_streams: 0)
             quic_handle_send_bytes(conn.handle, H3_SERVER_CONTROL, [0u8] + h3_encode_settings(settings), false)
-        # A packet that the socket refuses is lost, as on the network.
+        if _h3_is_stuck(conn): quic_handle_close(conn.handle, H3_EXCESSIVE_LOAD)
         _h3_flush(live, conn)
         val is_late = not quic_handle_is_established(conn.handle) and time_now_monotonic_ms() - conn.started_ms >= H3_HANDSHAKE_MS
         if quic_handle_expire(conn.handle) or is_late:
@@ -435,31 +458,82 @@ fn _h3_control(mut conn: _H3Conn, item: QuicStreamEventItem) -> i64:
         conn.uni_types.remove(item.stream_id)
     if which != 0x00:
         return 0
-    # ponytail: frames behind SETTINGS, such as GOAWAY, are not read.
-    if conn.settings_validated:
-        return 0
+    _h3_control_frames(conn, data)
+
+fn _h3_control_frames(mut conn: _H3Conn, data: [u8]) -> i64:
+    """More bytes of the control stream: SETTINGS first and once, then frames that this
+    server has no use for, such as GOAWAY (RFC 9114 §7.2)."""
     conn.control = conn.control + data
-    if conn.control.len() == 0:
-        return 0
-    if conn.control[0].to_i64() != H3_FRAME_SETTINGS:
-        return H3_MISSING_SETTINGS
-    val frame = h3_decode_frame(conn.control, 0)
-    if frame.is_none():
-        return if conn.control.len() > H3_MAX_SETTINGS_BYTES: H3_EXCESSIVE_LOAD else: 0
-    if h3_settings_decode_strict(frame.unwrap().0.payload).is_err():
-        return H3_SETTINGS_ERROR
-    conn.settings_validated = true
-    conn.control = []
+    if conn.control.len() > 0 and not conn.settings_validated:
+        if conn.control[0].to_i64() != H3_FRAME_SETTINGS:
+            return H3_MISSING_SETTINGS
+        val frame = h3_decode_frame(conn.control, 0)
+        if frame.is_none():
+            return if conn.control.len() > H3_MAX_SETTINGS_BYTES: H3_EXCESSIVE_LOAD else: 0
+        if h3_settings_decode_strict(frame.unwrap().0.payload).is_err():
+            return H3_SETTINGS_ERROR
+        conn.settings_validated = true
+        conn.control = conn.control.slice(frame.unwrap().1, conn.control.len())
+    while conn.control.len() > 0:
+        val skipped = if conn.control.len() < conn.to_skip: conn.control.len() else: conn.to_skip
+        conn.to_skip = conn.to_skip - skipped
+        conn.control = conn.control.slice(skipped, conn.control.len())
+        # The type and the length of the next one; either can come in parts.
+        var head: [i64] = []
+        var at: i64 = 0
+        for _ in 0..2:
+            match quic_varint_decode(conn.control, at):
+                case Ok(number):
+                    head.push(number.value)
+                    at = at + number.consumed
+                case Err(_): return 0
+            # Frames for other streams, a second SETTINGS, and types of HTTP/2 (§7.2.8).
+            if head.len() == 1 and [0, 1, 2, 4, 5, 6, 8, 9].contains(head[0]):
+                return H3_FRAME_UNEXPECTED
+        conn.control = conn.control.slice(at, conn.control.len())
+        conn.to_skip = head[1]
     0
 
-fn _h3_room(mine: i64, total: i64) -> i64:
-    """How many bytes a connection that has so many of the total can add."""
-    (if total < H3_SHARED_BYTES: H3_MAX_WAITING_BYTES else: H3_OWN_BYTES) - mine
+fn _h3_share(mine: i64, of_source: i64, total: i64) -> i64:
+    """How many bytes a connection can add that has so many itself, with the others
+    from its address so many, and with all others so many."""
+    (if total < H3_SHARED_BYTES and of_source < H3_SOURCE_BYTES: H3_MAX_WAITING_BYTES else: H3_OWN_BYTES) - mine
 
-fn _h3_answer(conn: _H3Conn, stream: H3Stream, status: i64, is_ended: bool):
+fn _h3_held(conn: _H3Conn, of_answers: bool) -> i64:
+    """The bytes of its answers that the client has not taken, or of its requests."""
+    if of_answers: QUIC_MAX_SEND_BUFFER - quic_handle_send_room(conn.handle) else: conn.waiting
+
+fn _h3_room(live: _H3ServerLive, conn: _H3Conn, of_answers: bool) -> i64:
+    var of_source: i64 = 0
+    var total: i64 = 0
+    for one in live.conns.values():
+        val held = _h3_held(one, of_answers)
+        total = total + held
+        if one.source == conn.source: of_source = of_source + held
+    _h3_share(_h3_held(conn, of_answers), of_source, total)
+
+fn _h3_done(mut conn: _H3Conn, id: i64):
+    """Nothing of this request is kept any more."""
+    if conn.h3_streams.contains(id):
+        conn.waiting = conn.waiting - conn.sizes[id]
+        conn.h3_streams.remove(id)
+        conn.sizes.remove(id)
+
+fn _h3_is_stuck(mut conn: _H3Conn) -> bool:
+    """Whether the client has taken next to nothing of what waits for it for 30 seconds."""
+    val sent = quic_handle_sent(conn.handle)
+    val now = time_now_monotonic_ms()
+    if sent < 0 or conn.sent < 0 or sent >= conn.sent + H3_LEAST_PROGRESS:
+        conn.sent = sent
+        conn.moved_ms = now
+    now - conn.moved_ms >= H3_STUCK_MS
+
+fn _h3_answer(mut conn: _H3Conn, stream: H3Stream, status: i64, is_ended: bool):
     """Answer a request that does not reach the application (RFC 9114 §4.1)."""
     stream.rejected = true
     stream.recv_buf = []
+    conn.waiting = conn.waiting - conn.sizes[stream.stream_id]
+    conn.sizes[stream.stream_id] = 0
     quic_handle_send_bytes(conn.handle, stream.stream_id, stream.encode_response(H3Response(status: status, headers: [], body: [])), true)
     if not is_ended: quic_handle_stop(conn.handle, stream.stream_id, H3_NO_ERROR)
 
@@ -475,11 +549,7 @@ fn _h3_events(mut live: _H3ServerLive, mut conn: _H3Conn) -> [H3ServerEvent]:
             continue
         if item.closed and not item.fin:
             # The client gave up the stream.
-            if conn.h3_streams.contains(id):
-                val left = conn.h3_streams[id].recv_buf.len()
-                conn.waiting = conn.waiting - left
-                live.waiting = live.waiting - left
-                conn.h3_streams.remove(id)
+            _h3_done(conn, id)
             quic_handle_refuse(conn.handle, id, H3_REQUEST_CANCELLED)
             continue
         if not conn.h3_streams.contains(id):
@@ -487,16 +557,18 @@ fn _h3_events(mut live: _H3ServerLive, mut conn: _H3Conn) -> [H3ServerEvent]:
                 quic_handle_refuse(conn.handle, id, H3_REQUEST_REJECTED)
                 continue
             conn.h3_streams[id] = H3Stream.create(id, "h3")
+            conn.sizes[id] = 0
         val stream = conn.h3_streams[id]
         if not stream.rejected:
-            val before = stream.recv_buf.len()
+            conn.sizes[id] = conn.sizes[id] + item.data.len()
+            conn.waiting = conn.waiting + item.data.len()
             if not stream.on_data(item.data):
                 # Content Too Large
                 _h3_answer(conn, stream, 413, item.fin)
-            elif not item.fin:
+            elif _h3_room(live, conn, false) < 0:
                 # Service Unavailable
-                if _h3_room(conn.waiting + item.data.len(), live.waiting) < 0: _h3_answer(conn, stream, 503, false)
-            else:
+                _h3_answer(conn, stream, 503, item.fin)
+            elif item.fin:
                 # The request is complete when its stream has ended.
                 val decoded = stream.try_decode_request()
                 if decoded.is_none():
@@ -509,10 +581,8 @@ fn _h3_events(mut live: _H3ServerLive, mut conn: _H3Conn) -> [H3ServerEvent]:
                     events.push(H3ServerEvent.Request(H3RequestEvent { connection: conn.handle, stream_id: id, headers: head + request.headers }))
                     if request.body.len() > 0:
                         events.push(H3ServerEvent.Data(H3DataEvent { connection: conn.handle, stream_id: id, data: request.body }))
-            conn.waiting = conn.waiting + stream.recv_buf.len() - before
-            live.waiting = live.waiting + stream.recv_buf.len() - before
         if item.closed or (item.fin and stream.rejected):
-            conn.h3_streams.remove(id)
+            _h3_done(conn, id)
         if item.closed:
             events.push(H3ServerEvent.Finished(H3FinishedEvent { connection: conn.handle, stream_id: id }))
     events
@@ -539,16 +609,14 @@ pub fn h3_server_respond(
     # A header that must not be sent: the peer still gets an answer.
     if answer.len() == 0:
         answer = stream.encode_response(H3Response(status: 500, headers: [], body: []))
-    var total: i64 = 0
-    for handle in live.conns.keys(): total = total + QUIC_MAX_SEND_BUFFER - quic_handle_send_room(handle)
-    val room = _h3_room(QUIC_MAX_SEND_BUFFER - quic_handle_send_room(connection), total)
+    val room = _h3_room(live, conn, true)
     if answer.len() > room:
         return Err("the answer is too long: {answer.len()} bytes, and the connection takes {if room > 0: room else: 0} now")
-    if quic_handle_send_bytes(connection, stream_id, answer, true) < 0:
-        return Err("the connection does not take the answer")
-    conn.h3_streams.remove(stream_id)
-    if not _h3_flush(live, conn):
-        return Err("the socket refused a packet of the answer")
+    val is_taken = quic_handle_send_bytes(connection, stream_id, answer, true) >= 0
+    _h3_done(conn, stream_id)
+    if not is_taken:
+        return Err("the client does not want the answer")
+    _h3_flush(live, conn)
     Ok(server)
 
 pub fn h3_server_close(server: H3Server) -> H3Server:
