@@ -864,14 +864,33 @@ pub fn mir_expr_kind_may_alias_place(k: HirExprKind) -> bool:
     """True when `k` may evaluate to an existing PLACE -- either a direct place
     read, an `unwrap`/`expect`/`unwrap_err`/`unwrap_or`/`unwrap_or_else` or
     built-in container `first`/`last`/`get`/`at` projection off a place/fallback,
-    or an `if`/`elif`/`match`/`??` wrapper whose value arms can return
-    one. Used by array/struct local-copy guards so `var m = if c: xs else: ys`
-    and `var a = pending.unwrap()` copy instead of aliasing `xs`/`ys`/`pending`."""
+    or a `do:`/`Block`/`if`/`elif`/`match`/`??`/`?` wrapper whose value arms can
+    return one. Used by array/struct local-copy guards so `var m = if c: xs else: ys`,
+    `cur = do: s.values[0]`, and `var a = pending.unwrap()` copy instead of aliasing."""
     if mir_expr_kind_is_place(k):
         return true
     match k:
         case Unwrap(inner):
             mir_expr_kind_may_alias_place(inner.kind)
+        case Try(inner):
+            mir_expr_kind_may_alias_place(inner.kind)
+        case Block(b):
+            mir_block_tail_may_alias_place(b)
+        case UnsafeBlock(b):
+            mir_block_tail_may_alias_place(b)
+        case LossBlock(b):
+            mir_block_tail_may_alias_place(b)
+        case NogradBlock(b):
+            mir_block_tail_may_alias_place(b)
+        case With(_, b):
+            mir_block_tail_may_alias_place(b)
+        case CfgSelect(_, arms, else_):
+            for arm in arms:
+                if mir_block_tail_may_alias_place(arm):
+                    return true
+            if val eb = else_:
+                return mir_block_tail_may_alias_place(eb)
+            false
         case MethodCall(receiver, method, args, _):
             val is_extractor = method == "unwrap" or method == "expect" or method == "unwrap_err" or method == "unwrap_or" or method == "unwrap_or_else"
             val is_builtin_container_extractor = (method == "first" or method == "last" or method == "get" or method == "at") and mir_is_builtin_container_receiver(receiver)

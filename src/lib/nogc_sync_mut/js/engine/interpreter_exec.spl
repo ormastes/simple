@@ -214,6 +214,15 @@ impl JsInterpreter:
     # parser put at the start of the body.
     me exec_var_stmt(name: text, init: JsExpression, env: i64) -> JsBrowserResult<JsValue>:
         val value = self.eval_expression(init, env)?
+        if self.control_thrown:
+            return Ok(JsValue.Undefined)
+        if self.env_stack.has_with:
+            val holder = self._with_holder(env, name)?
+            if self.control_thrown:
+                return Ok(JsValue.Undefined)
+            if val Some(scope) = holder:
+                self._assign_object_property(self._js_prop_id_w(scope), name, value)?
+                return Ok(value)
         val scope = self.env_stack.var_scope(env)
         if scope == self.global_env:
             self._define_global_var(name, value, true)
@@ -274,6 +283,18 @@ impl JsInterpreter:
     # (var_head) also writes the function-scoped binding, which outlives the
     # loop.
     me _bind_loop_var(iter_env: i64, env: i64, binding: text, var_head: bool, value: JsValue):
+        if binding.starts_with("="):
+            val target_name = binding.slice(1, binding.byte_len())
+            match self._assign_var_binding(env, target_name, value):
+                Ok(_): return
+                Err(_): return
+        if var_head and self.env_stack.has_with:
+            match self._with_holder(env, binding):
+                Ok(Some(scope)):
+                    match self._assign_object_property(self._js_prop_id_w(scope), binding, value):
+                        Ok(_): return
+                        Err(_): return
+                _: pass_dn
         self.env_stack.define_var(iter_env, binding, value)
         if var_head:
             val vscope = self.env_stack.var_scope(env)
@@ -284,6 +305,13 @@ impl JsInterpreter:
 
     me _bind_decl_name(name: text, value: JsValue, kind: text, env: i64):
         if kind == "var":
+            if self.env_stack.has_with:
+                match self._with_holder(env, name):
+                    Ok(Some(scope)):
+                        match self._assign_object_property(self._js_prop_id_w(scope), name, value):
+                            Ok(_): return
+                            Err(_): return
+                    _: pass_dn
             val scope = self.env_stack.var_scope(env)
             if scope == self.global_env:
                 self._define_global_var(name, value, true)
@@ -770,6 +798,15 @@ impl JsInterpreter:
             ci = ci + 1
         Ok(result)
 
+    me _refresh_has_with():
+        var i = 1
+        while i < self.env_stack.frames.len():
+            if self.env_stack.frames[i].bindings.has("%with"):
+                self.env_stack.has_with = true
+                return
+            i = i + 1
+        self.env_stack.has_with = false
+
     # For-in loop: iterate object keys
     # `with (object) body`: names resolve to the object's properties first.
     # ponytail: Symbol.unscopables is not consulted.
@@ -784,6 +821,7 @@ impl JsInterpreter:
         self.env_stack.has_with = true
         val outcome = self.exec_statement(JsStatement.Block(stmts: body), with_env)
         self._release_call_frames(with_env)
+        self._refresh_has_with()
         outcome
 
     # The object of the innermost `with` scope around `env` that has `name`.
@@ -791,12 +829,11 @@ impl JsInterpreter:
         for with_env in self.env_stack.with_scopes(env, name):
             val scope = self.env_stack.frames[with_env].bindings["%with"]
             val scope_id = self._js_prop_id(scope)
-            if scope_id >= 0:
-                val has = if self._is_proxy_id(scope_id): self._proxy_has(scope_id, name, env)? else: self._js_has_property(scope_id, name)
-                if self.control_thrown:
-                    return Ok(None)
-                if has:
-                    return Ok(Some(scope))
+            val has = if scope_id >= 0 and self._is_proxy_id(scope_id): self._proxy_has(scope_id, name, env)? else: self._js_value_has_property(scope, name)
+            if self.control_thrown:
+                return Ok(None)
+            if has:
+                return Ok(Some(scope))
         Ok(None)
 
     # The keys for...in visits: own enumerable ones first, then those of the

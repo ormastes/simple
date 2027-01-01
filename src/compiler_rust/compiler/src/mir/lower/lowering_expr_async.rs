@@ -497,7 +497,7 @@ impl<'a> MirLowerer<'a> {
 
     /// Todo 1139: who owns an object allocated now (0: nobody -- no
     /// transient scope or session will free it, so the compiler may).
-    fn emit_allocation_owner(&mut self) -> MirLowerResult<VReg> {
+    pub(super) fn emit_allocation_owner(&mut self) -> MirLowerResult<VReg> {
         self.with_func(|func, current_block| {
             let owner = func.new_vreg();
             func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {

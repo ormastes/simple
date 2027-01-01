@@ -1,0 +1,122 @@
+# @req REQ-SSPEC-LIB
+# @cover src/lib/nogc_sync_mut/js/engine/interpreter_exec.spl
+# @cover src/lib/nogc_sync_mut/js/engine/interpreter_eval.spl
+# @cover src/lib/nogc_sync_mut/js/engine/interpreter_eval_member.spl
+# @cover src/lib/nogc_sync_mut/js/engine/parser.spl
+# @cover src/lib/nogc_sync_mut/js/engine/jobs/coroutine.spl
+"""
+Reproducer for js_with_statement_semantic_gaps_2026-12-31.
+
+Covers all 7 reported gaps:
+1. `with (o) { var v = 7 }` updates `o.v` when `o` has `v` (and leaves outer `var v` unchanged).
+2. `delete x` inside `with (o)` deletes `o.x` and returns `true`.
+3. `for (a in ...)` inside `with (o)` writes keys to `o.a`.
+4. `yield` inside `with (o)` inside a generator suspends and resumes without throwing.
+5. `with ([3, 4]) { join("-") }` resolves array methods (`"3-4"`).
+6. `'a' in obj` is `true` for a getter-only property `a`, both outside and inside `with`.
+7. `EnvironmentStack.has_with` is cleared once a non-captured `with` exits.
+"""
+
+use std.spec.{describe, it, expect}
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+
+fn eval_with_interp(source: text) -> (text, bool):
+    val logger = JsLogger.new("js-with-repro", LogLevel.Error)
+    val interp = JsInterpreter.new(logger)
+    match JsParser.new(source, logger).parse_program():
+        Ok(stmts):
+            match interp.execute(stmts):
+                Ok(v): (js_to_string(v), interp.env_stack.has_with)
+                Err(e): ("ERR: {e.message}", interp.env_stack.has_with)
+        Err(e): ("PARSE: {e.message}", interp.env_stack.has_with)
+
+describe "JS with statement semantic gaps (reproducer)":
+    it "writes var initializer to the with object property when present":
+        val res = eval_with_interp(r"""
+            var v = 1;
+            var o = { v: 2 };
+            with (o) { var v = 7; }
+            "" + o.v + ":" + v;
+        """)
+        expect(res.0).to_equal("7:1")
+        expect(res.1).to_equal(false)
+
+    it "deletes the property from the with object on bare delete":
+        val res = eval_with_interp(r"""
+            var o = { x: 42 };
+            var deleted = false;
+            with (o) { deleted = delete x; }
+            "" + deleted + ":" + ("x" in o);
+        """)
+        expect(res.0).to_equal("true:false")
+        expect(res.1).to_equal(false)
+
+    it "writes bare for-in target to the with object":
+        val res = eval_with_interp(r"""
+            var o = { a: "init" };
+            var seen = [];
+            with (o) {
+                for (a in { p: 1, q: 2 }) {
+                    seen.push(o.a);
+                }
+            }
+            seen.join(",") + ":" + o.a;
+        """)
+        expect(res.0).to_equal("p,q:q")
+        expect(res.1).to_equal(false)
+
+    it "supports yield inside with in a generator":
+        val res = eval_with_interp(r"""
+            function* gen(o) {
+                with (o) {
+                    yield x;
+                    x = x + 10;
+                    yield x;
+                }
+            }
+            var obj = { x: 5 };
+            var it = gen(obj);
+            var a = it.next().value;
+            var b = it.next().value;
+            var c = it.next().done;
+            "" + a + "," + b + "," + c + "," + obj.x;
+        """)
+        expect(res.0).to_equal("5,15,true,15")
+        expect(res.1).to_equal(false)
+
+    it "resolves array methods inside with([3, 4])":
+        val res = eval_with_interp(r"""
+            var out = "";
+            with ([3, 4]) {
+                out = join("-") + ":" + length;
+            }
+            out;
+        """)
+        expect(res.0).to_equal("3-4:2")
+        expect(res.1).to_equal(false)
+
+    it "reports true for 'a' in an object with only a getter named a (outside and inside with)":
+        val res = eval_with_interp(r"""
+            var o = {};
+            Object.defineProperty(o, "a", { get: function() { return 99; } });
+            var outside_in = ("a" in o);
+            var inside_val = 0;
+            with (o) { inside_val = a; }
+            "" + outside_in + ":" + inside_val;
+        """)
+        expect(res.0).to_equal("true:99")
+        expect(res.1).to_equal(false)
+
+    it "clears EnvironmentStack.has_with after a non-captured with exits":
+        val res = eval_with_interp(r"""
+            var o = { k: 123 };
+            var r = 0;
+            with (o) { r = k; }
+            "" + r;
+        """)
+        expect(res.0).to_equal("123")
+        expect(res.1).to_equal(false)

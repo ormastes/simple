@@ -472,7 +472,26 @@ impl JsInterpreter:
             JsStatement.ExprStmt(expr):
                 return self._co_leaf(expr, env)
             JsStatement.VarDecl(name, init):
-                return self._co_decl(name, init, self.env_stack.var_scope(env), env)
+                val sig = self._co_leaf(init, env)
+                if not self._co_stop(sig):
+                    if self.env_stack.has_with:
+                        match self._with_holder(env, name):
+                            Ok(Some(scope)):
+                                match self._assign_object_property(self._js_prop_id_w(scope), name, self.co_leaf_value):
+                                    Ok(_): return sig
+                                    Err(e):
+                                        self.co_error = e
+                                        return SIG_ERROR
+                            Ok(None):
+                                if self.control_thrown:
+                                    return SIG_OK
+                                self.env_stack.define_var(self.env_stack.var_scope(env), name, self.co_leaf_value)
+                            Err(e):
+                                self.co_error = e
+                                return SIG_ERROR
+                    else:
+                        self.env_stack.define_var(self.env_stack.var_scope(env), name, self.co_leaf_value)
+                return sig
             JsStatement.VarHoist(names):
                 self.exec_var_hoist(names, env)
                 return SIG_OK
@@ -526,6 +545,8 @@ impl JsInterpreter:
                 return self._co_if(cond, then_body, else_body, env)
             JsStatement.While(cond, body):
                 return self._co_while(cond, body, env)
+            JsStatement.With(object, body):
+                return self._co_with(object, body, env)
             JsStatement.DoWhile(cond, body):
                 return self._co_do_while(cond, body, env)
             JsStatement.For(init, cond, update, body):
@@ -553,6 +574,58 @@ impl JsInterpreter:
         val sig = self._co_leaf(init, env)
         if not self._co_stop(sig):
             self.env_stack.define_var(target, name, self.co_leaf_value)
+        sig
+
+    # with (object) { body } inside a generator / async function.
+    # Phase 0 evaluates object and enters with_env; phase 1 runs body.
+    me _co_with(object: JsExpression, body: [JsStatement], env: i64) -> i64:
+        var phase = 0
+        var with_env = env
+        if self._co_resuming():
+            val f = self._co_take_frame()
+            phase = f.index
+            with_env = f.env
+        if phase == 0:
+            val sig = self._co_leaf(object, env)
+            if sig == SIG_SUSPEND:
+                self._co_push(JsCoFrame.at(0, env))
+                return sig
+            if self._co_stop(sig):
+                return sig
+            val scope = self.co_leaf_value
+            if strict_equals(scope, JsValue.Undefined) or strict_equals(scope, JsValue.Null):
+                match self._throw_type_error("Cannot convert undefined or null to object"):
+                    Ok(_): return SIG_OK
+                    Err(e):
+                        self.co_error = e
+                        return SIG_ERROR
+            with_env = self.env_stack.create_block_env(env)
+            self.env_stack.define_var(with_env, "%with", scope)
+            self.env_stack.has_with = true
+            phase = 1
+        val sig = self._co_list(body, with_env)
+        if sig == SIG_SUSPEND:
+            self._co_push(JsCoFrame.at(1, with_env))
+            return sig
+        self._release_call_frames(with_env)
+        if with_env > 0 and with_env < self.env_stack.frames.len() and self.env_stack.frames[with_env].bindings.has("%with"):
+            var kept_by_closure = false
+            for f in self.functions:
+                var cur = f.closure_env
+                var hops = 0
+                while cur >= with_env and cur < self.env_stack.env_parent_ids.len() and hops < 1024:
+                    if cur == with_env:
+                        kept_by_closure = true
+                        break
+                    cur = self.env_stack.env_parent_ids[cur]
+                    hops = hops + 1
+                if kept_by_closure:
+                    break
+            if not kept_by_closure:
+                var wf = self.env_stack.frames[with_env]
+                wf.bindings.remove("%with")
+                self.env_stack.frames[with_env] = wf
+        self._refresh_has_with()
         sig
 
     me _co_if(cond: JsExpression, then_body: [JsStatement], else_body: [JsStatement], env: i64) -> i64:

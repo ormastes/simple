@@ -25,7 +25,7 @@ use compiler.hir.hir_definitions.{HirModule}
 use compiler.hir.module_initialization_order.{imported_module_statements_as_initializers}
 use compiler.mir.mir_lowering.{MirLowering}
 use compiler.mir._MirLowering.module_lowering.*
-use compiler.mir.mir_data.{MirInstKind, MirOperandKind, MirConstValue, MirModule}
+use compiler.mir.mir_data.{MirInstKind, MirOperandKind, MirConstValue, MirModule, MirFunction}
 use test.helpers.native_program_run.{native_program_settings}
 use test.helpers.native_modules_run.{native_modules_output}
 
@@ -205,6 +205,21 @@ fn lowered_main_mir() -> MirModule:
     _MAIN_MIR_CACHE = Some(mir)
     mir
 
+fn clone_helpers_called(mfn: MirFunction) -> [text]:
+    """A struct clone is made in place or in a shared `__simple_m6_clone_*` function: one name for each call of one."""
+    var names: [text] = []
+    for blk in mfn.blocks:
+        for inst in blk.instructions:
+            match inst.kind:
+                case MirInstKind.Call(_, func_op, _):
+                    match func_op.kind:
+                        case MirOperandKind.Const(MirConstValue.Str(name), _):
+                            if name.starts_with("__simple_m6_clone_"):
+                                names.push(name)
+                        case _: ()
+                case _: ()
+    names
+
 fn count_mir_calls(mir: MirModule, fn_name: text, callee_name: text) -> i64:
     var count = -1
     for mfn in mir.functions.values():
@@ -220,6 +235,8 @@ fn count_mir_calls(mir: MirModule, fn_name: text, callee_name: text) -> i64:
                                         count = count + 1
                                 case _: ()
                         case _: ()
+            for helper in clone_helpers_called(mfn):
+                count = count + count_mir_calls(mir, helper, callee_name)
     count
 
 fn count_mir_block_prefix(mir: MirModule, fn_name: text, label_prefix: text) -> i64:
@@ -231,6 +248,8 @@ fn count_mir_block_prefix(mir: MirModule, fn_name: text, label_prefix: text) -> 
                 if val label = blk.label:
                     if label.starts_with(label_prefix):
                         count = count + 1
+            for helper in clone_helpers_called(mfn):
+                count = count + count_mir_block_prefix(mir, helper, label_prefix)
     count
 
 describe "imported read-only callees, stack.push(if ...), and builtin Ok/Err/Some elide struct-param copies":
