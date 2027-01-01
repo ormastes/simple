@@ -1,0 +1,198 @@
+#!/bin/sh
+# setup-windows-msvc-worker.shs — Provision and smoke-verify a Windows x64 MSVC
+# CI worker workspace using scripts/ci/windows-msvc-worker.shs.
+#
+# Uses scripts/lib/host.shs exclusively (zero raw host-specific constructs).
+#
+# Usage:
+#   sh scripts/ci/setup-windows-msvc-worker.shs --root DIR --llvm-root DIR
+#       [--receipt FILE] [--host-id ID] [--expected-llvm-version VER]
+#
+# Exit codes:
+#   0  success
+#   1  host check / preflight / Job Object smoke failed
+#   2  usage error
+set -u
+export LC_ALL=C
+
+SWW_SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+SWW_REPO_ROOT=$(CDPATH= cd -- "$SWW_SCRIPT_DIR/../.." && pwd -P)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$SWW_SCRIPT_DIR/../lib/host.shs"
+
+SWW_WORKER_SH="$SWW_REPO_ROOT/scripts/ci/windows-msvc-worker.shs"
+
+sww_usage() {
+    cat >&2 <<'EOF'
+usage:
+  setup-windows-msvc-worker.shs --root DIR --llvm-root DIR [options]
+    --root DIR                     Worker isolated root dir (required)
+    --llvm-root DIR                Pinned LLVM installation root (required)
+    --receipt FILE                 Combined worker setup SDN receipt path
+    --host-id ID                   Host identifier (default: COMPUTERNAME/HOSTNAME)
+    --expected-llvm-version VER    Expected LLVM version (default: 23.1.1)
+    -h, --help                     Show this help
+EOF
+}
+
+sww_die() { printf 'setup-windows-msvc-worker: %s\n' "$*" >&2; exit 2; }
+sww_fail() { printf 'setup-windows-msvc-worker: %s\n' "$*" >&2; exit 1; }
+
+sww_sdn_escape() {
+    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\r\n' '  '
+}
+
+sww_atomic_write() {
+    _aw_dest=$1
+    _aw_text=$2
+    mkdir -p "$(dirname -- "$_aw_dest")" || return 1
+    _aw_tmp="${_aw_dest}.tmp.$$"
+    printf '%s' "$_aw_text" > "$_aw_tmp" || { rm -f "$_aw_tmp"; return 1; }
+    mv -f "$_aw_tmp" "$_aw_dest"
+}
+
+sww_sdn_field() { # <file> <key>
+    [ -f "$1" ] || return 0
+    awk -v k="$2" '
+        { sub(/\r$/, "") }
+        index($0, k ": ") == 1 {
+            v = substr($0, length(k) + 3)
+            gsub(/^"|"$/, "", v)
+            print v
+            exit
+        }
+    ' "$1"
+}
+
+sww_find_windows_python() {
+    for _c in python python3; do
+        _p=$(command -v "$_c" 2>/dev/null || :)
+        [ -n "$_p" ] || continue
+        _os=$("$_p" -c "import os; print(os.name)" 2>/dev/null | tr -d '\r\n' || :)
+        if [ "$_os" = "nt" ]; then
+            printf '%s\n' "$_p"
+            return 0
+        fi
+    done
+    for _c in /c/dev/tool/Python312/python.exe /c/dev/tool/Python311/python.exe /c/Python312/python.exe; do
+        if [ -x "$_c" ]; then
+            _os=$("$_c" -c "import os; print(os.name)" 2>/dev/null | tr -d '\r\n' || :)
+            if [ "$_os" = "nt" ]; then
+                printf '%s\n' "$_c"
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+
+sww_root=""
+sww_llvm=""
+sww_receipt=""
+sww_host_id=""
+sww_expected_llvm="23.1.1"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root) [ $# -ge 2 ] || sww_die "missing --root value"; sww_root=$2; shift 2 ;;
+        --llvm-root) [ $# -ge 2 ] || sww_die "missing --llvm-root value"; sww_llvm=$2; shift 2 ;;
+        --receipt) [ $# -ge 2 ] || sww_die "missing --receipt value"; sww_receipt=$2; shift 2 ;;
+        --host-id) [ $# -ge 2 ] || sww_die "missing --host-id value"; sww_host_id=$2; shift 2 ;;
+        --expected-llvm-version) [ $# -ge 2 ] || sww_die "missing --expected-llvm-version value"; sww_expected_llvm=$2; shift 2 ;;
+        -h|--help) sww_usage; exit 0 ;;
+        *) sww_die "unknown option: $1" ;;
+    esac
+done
+
+[ -n "$sww_root" ] || sww_die "--root DIR is required"
+[ -n "$sww_llvm" ] || sww_die "--llvm-root DIR is required"
+
+sww_os=$(host_os) || sww_fail "unable to detect host OS"
+sww_arch=$(host_arch) || sww_fail "unable to detect host arch"
+if [ "$sww_os" != "windows" ] || [ "$sww_arch" != "x86_64" ]; then
+    sww_fail "requires windows/x86_64 host (got ${sww_os}/${sww_arch})"
+fi
+
+[ -f "$SWW_WORKER_SH" ] || sww_fail "missing worker helper: $SWW_WORKER_SH"
+[ -n "$sww_host_id" ] || sww_host_id="${COMPUTERNAME:-${HOSTNAME:-unknown}}"
+
+sww_root_posix=$(host_path_posix "$sww_root" 2>/dev/null || printf '%s' "$sww_root")
+sww_root_posix=${sww_root_posix%/}
+for _d in workspace cache receipts tmp; do
+    mkdir -p "${sww_root_posix}/${_d}" || sww_fail "failed to create ${sww_root_posix}/${_d}"
+done
+
+_ts=$(date -u +%Y%m%dT%H%M%SZ)
+_pf_receipt="${sww_root_posix}/receipts/preflight-${_ts}-$$.sdn"
+_pf_work="${sww_root_posix}/tmp/preflight-${_ts}-$$"
+if ! sh "$SWW_WORKER_SH" preflight \
+    --llvm-root "$sww_llvm" \
+    --work-dir "$_pf_work" \
+    --receipt "$_pf_receipt" \
+    --host-id "$sww_host_id" \
+    --expected-llvm-version "$sww_expected_llvm"; then
+    sww_fail "windows-msvc-worker preflight failed"
+fi
+
+_pf_status=$(sww_sdn_field "$_pf_receipt" status)
+[ "$_pf_status" = "pass" ] || sww_fail "preflight receipt status is '$_pf_status' (expected pass)"
+
+_smoke_py=$(sww_find_windows_python) || sww_fail "native Windows python not found for Job Object smoke"
+_smoke_py_win=$(host_path_native "$_smoke_py" w) || sww_fail "failed to convert python path"
+_smoke_dir="${sww_root_posix}/tmp/job-smoke-${_ts}-$$"
+_smoke_receipt="${sww_root_posix}/receipts/job-smoke-${_ts}-$$.sdn"
+if ! sh "$SWW_WORKER_SH" run-task \
+    --task worker-setup-job-smoke \
+    --out-dir "$_smoke_dir" \
+    --deadline-sec 30 \
+    --clean-env \
+    --receipt "$_smoke_receipt" \
+    -- "$_smoke_py_win" -c "print('job-object-smoke-ok')"; then
+    sww_fail "Job Object run-task smoke failed"
+fi
+
+_js_status=$(sww_sdn_field "$_smoke_receipt" status)
+[ "$_js_status" = "pass" ] || sww_fail "job smoke receipt status is '$_js_status' (expected pass)"
+grep -Fq "job-object-smoke-ok" "${_smoke_dir}/task.log" || sww_fail "job smoke log missing sentinel output"
+
+_ncpu=$(host_ncpu 2>/dev/null || printf '1')
+_mem=$(host_mem_total 2>/dev/null || printf '0')
+_pe_machine=$(sww_sdn_field "$_pf_receipt" pe_machine)
+_vc_dir=$(sww_sdn_field "$_pf_receipt" vc_tools_dir)
+_sdk_ver=$(sww_sdn_field "$_pf_receipt" windows_sdk_version)
+_clean_env=$(sww_sdn_field "$_pf_receipt" clean_env_smoke)
+_js_log_sha=$(sww_sdn_field "$_smoke_receipt" log_sha256)
+_src_sha=$(git -C "$SWW_REPO_ROOT" rev-parse HEAD 2>/dev/null || printf 'unknown')
+_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+_final_receipt="${sww_receipt:-${sww_root_posix}/receipts/worker-setup-latest.sdn}"
+_receipt_text=$(cat <<EOF
+schema: "simple-ci-windows-msvc-worker-setup-v1"
+status: "pass"
+host_id: "$(sww_sdn_escape "$sww_host_id")"
+host_os: "$(sww_sdn_escape "$sww_os")"
+host_arch: "$(sww_sdn_escape "$sww_arch")"
+host_ncpu: ${_ncpu}
+host_mem_total_mib: ${_mem}
+root: "$(sww_sdn_escape "$sww_root_posix")"
+llvm_root: "$(sww_sdn_escape "$sww_llvm")"
+expected_llvm_version: "$(sww_sdn_escape "$sww_expected_llvm")"
+preflight_status: "${_pf_status}"
+preflight_receipt: "$(sww_sdn_escape "$_pf_receipt")"
+pe_machine: "$(sww_sdn_escape "${_pe_machine:-unknown}")"
+vc_tools_dir: "$(sww_sdn_escape "${_vc_dir:-unknown}")"
+windows_sdk_version: "$(sww_sdn_escape "${_sdk_ver:-unknown}")"
+clean_env_smoke: "$(sww_sdn_escape "${_clean_env:-unknown}")"
+job_smoke_status: "${_js_status}"
+job_smoke_receipt: "$(sww_sdn_escape "$_smoke_receipt")"
+job_smoke_log_sha256: "$(sww_sdn_escape "${_js_log_sha:-none}")"
+keys_on_worker: false
+source_sha: "$(sww_sdn_escape "$_src_sha")"
+recorded_utc: "${_utc}"
+EOF
+)
+sww_atomic_write "$_final_receipt" "${_receipt_text}
+" || sww_fail "failed to write combined setup receipt: $_final_receipt"
+
+printf 'PASS: windows-msvc-worker-setup host=%s root=%s receipt=%s\n' \
+    "$sww_host_id" "$sww_root_posix" "$_final_receipt"
+exit 0

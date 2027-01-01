@@ -1,0 +1,376 @@
+#!/bin/sh
+# setup-ci-server.shs — Provision, verify, and render service templates for the
+# LAN Simple CI coordinator (ci.home.arpa).
+#
+# Uses scripts/lib/host.shs exclusively (zero raw host-specific constructs).
+# Non-secret only: tokens, passwords, and signing keys are never written here.
+#
+# Usage:
+#   sh scripts/ci/setup-ci-server.shs --root DIR [--init] [--check]
+#       [--render-service systemd|windows-task] [--receipt FILE]
+#       [--config FILE] [--policy FILE]
+#
+# Exit codes:
+#   0  success
+#   1  validation / reconciliation / directory check failed
+#   2  usage error
+set -u
+export LC_ALL=C
+
+SCS_SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+SCS_REPO_ROOT=$(CDPATH= cd -- "$SCS_SCRIPT_DIR/../.." && pwd -P)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$SCS_SCRIPT_DIR/../lib/host.shs"
+
+SCS_DEFAULT_CONFIG="$SCS_REPO_ROOT/config/ci/ci_home_arpa.sdn"
+SCS_DEFAULT_POLICY="$SCS_REPO_ROOT/config/ci/simple_ci_policy.sdn"
+SCS_PLAN_SH="$SCS_REPO_ROOT/scripts/ci/simple-ci-plan.shs"
+
+SCS_REQUIRED_DIRS="ledger ledger/leases cache cache/main_1 cache/main_2 cache/release_1 cache/release_2 cache/staging rr-state worktrees receipts logs"
+
+scs_usage() {
+    cat >&2 <<'EOF'
+usage:
+  setup-ci-server.shs --root DIR [options]
+    --root DIR                              Coordinator durable state root (required)
+    --init                                  Create isolated state directories
+    --check                                 Validate config, policy, dirs, and ledger
+    --render-service systemd|windows-task   Print non-secret service descriptor to stdout
+    --receipt FILE                          Write atomic SDN setup receipt
+    --config FILE                           Server SDN config (default: config/ci/ci_home_arpa.sdn)
+    --policy FILE                           CI policy SDN (default: config/ci/simple_ci_policy.sdn)
+    -h, --help                              Show this help
+EOF
+}
+
+scs_die() { printf 'setup-ci-server: %s\n' "$*" >&2; exit 2; }
+scs_fail() { printf 'setup-ci-server: %s\n' "$*" >&2; exit 1; }
+
+scs_sdn_escape() {
+    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\r\n' '  '
+}
+
+scs_xml_escape() {
+    printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g; s/"/\&quot;/g'
+}
+
+scs_atomic_write() {
+    _aw_dest=$1
+    _aw_text=$2
+    mkdir -p "$(dirname -- "$_aw_dest")" || return 1
+    _aw_tmp="${_aw_dest}.tmp.$$"
+    printf '%s' "$_aw_text" > "$_aw_tmp" || { rm -f "$_aw_tmp"; return 1; }
+    mv -f "$_aw_tmp" "$_aw_dest"
+}
+
+scs_now_utc() {
+    date -u +%Y-%m-%dT%H:%M:%SZ
+}
+
+scs_source_sha() {
+    _ss_sha=$(git -C "$SCS_REPO_ROOT" rev-parse HEAD 2>/dev/null || :)
+    case "$_ss_sha" in
+        '') printf '%s\n' 'unknown' ;;
+        *) printf '%s\n' "$_ss_sha" ;;
+    esac
+}
+
+scs_sdn_tsv() { # <file> -> section<TAB>name<TAB>key<TAB>value
+    awk '
+        { sub(/\r$/, "") }
+        /^[ \t]*#/ || /^[ \t]*$/ { next }
+        /^[^ \t]/ {
+            if (index($0, ":") > 0) {
+                k = $0; sub(/:.*/, "", k)
+                v = $0; sub(/^[^:]*:[ \t]*/, "", v)
+                if (v != "") {
+                    printf "top\t-\t%s\t%s\n", k, v
+                    sec = ""; name = ""
+                    next
+                }
+            }
+            line = $0
+            sub(/:[ \t]*$/, "", line)
+            n = split(line, a, /[ \t]+/)
+            if (n > 1) { sec = a[1]; name = a[2] } else { sec = a[1]; name = "-" }
+            next
+        }
+        sec != "" {
+            line = $0; sub(/^[ \t]+/, "", line)
+            k = line; sub(/:.*/, "", k)
+            v = line; sub(/^[^:]*:[ \t]*/, "", v)
+            printf "%s\t%s\t%s\t%s\n", sec, name, k, v
+        }
+    ' "$1"
+}
+
+scs_tsv_get() { # <tsv> <sec> <name> <key>
+    awk -F'\t' -v s="$2" -v n="$3" -v k="$4" '
+        $1 == s && $2 == n && $3 == k {
+            v = $4
+            gsub(/^"|"$/, "", v)
+            print v
+            exit
+        }
+    ' "$1"
+}
+
+scs_validate_config() { # <config-file> -> sets SCS_COORD_HOST
+    _vc_cfg=$1
+    [ -f "$_vc_cfg" ] || { printf 'setup-ci-server: config not found: %s\n' "$_vc_cfg" >&2; return 1; }
+    _vc_tsv=$(mktemp "${TMPDIR:-/tmp}/scs-cfg.XXXXXX") || return 1
+    scs_sdn_tsv "$_vc_cfg" > "$_vc_tsv"
+    _vc_err=0
+    _vc_bad() { printf 'FAIL: config %s\n' "$*" >&2; _vc_err=$((_vc_err + 1)); }
+
+    _vc_schema=$(scs_tsv_get "$_vc_tsv" top - schema)
+    [ "$_vc_schema" = "simple.ci.server.v1" ] || _vc_bad "schema must be simple.ci.server.v1 (got '$_vc_schema')"
+
+    SCS_COORD_HOST=$(scs_tsv_get "$_vc_tsv" coordinator - coordinator_host)
+    [ "$SCS_COORD_HOST" = "ci.home.arpa" ] || _vc_bad "coordinator.coordinator_host must be ci.home.arpa (got '$SCS_COORD_HOST')"
+
+    _vc_pol_ref=$(scs_tsv_get "$_vc_tsv" coordinator - policy_config)
+    [ "$_vc_pol_ref" = "config/ci/simple_ci_policy.sdn" ] || _vc_bad "coordinator.policy_config mismatch (got '$_vc_pol_ref')"
+    [ -f "$SCS_REPO_ROOT/$_vc_pol_ref" ] || _vc_bad "referenced policy_config missing: $_vc_pol_ref"
+
+    _vc_rr_ref=$(scs_tsv_get "$_vc_tsv" coordinator - round_robin_config)
+    [ "$_vc_rr_ref" = "config/ci/round_robin.sdn" ] || _vc_bad "coordinator.round_robin_config mismatch (got '$_vc_rr_ref')"
+    [ -f "$SCS_REPO_ROOT/$_vc_rr_ref" ] || _vc_bad "referenced round_robin_config missing: $_vc_rr_ref"
+
+    for _vc_sk in ledger cache_main_1 cache_main_2 cache_release_1 cache_release_2 cache_staging rr_state worktrees receipts logs; do
+        _vc_sv=$(scs_tsv_get "$_vc_tsv" state_layout - "$_vc_sk")
+        [ -n "$_vc_sv" ] || _vc_bad "missing state_layout.$_vc_sk"
+    done
+
+    for _vc_wk in host_id arch ncpu mem_total_mib llvm_version vc_tools_version windows_sdk_version initial_workers; do
+        _vc_wv=$(scs_tsv_get "$_vc_tsv" worker windows_msvc_pc "$_vc_wk")
+        [ -n "$_vc_wv" ] || _vc_bad "missing worker.windows_msvc_pc.$_vc_wk"
+    done
+
+    _vc_mac_status=$(scs_tsv_get "$_vc_tsv" worker macos_arm64_lane status)
+    [ -n "$_vc_mac_status" ] || _vc_bad "missing worker.macos_arm64_lane.status"
+
+    _vc_srepo=$(scs_tsv_get "$_vc_tsv" simply - simply_repo)
+    _vc_sevt=$(scs_tsv_get "$_vc_tsv" simply - simply_dispatch_event)
+    [ "$_vc_srepo" = "ormastes/simply" ] || _vc_bad "simply.simply_repo must be ormastes/simply (got '$_vc_srepo')"
+    [ "$_vc_sevt" = "simple-ci-release-tag" ] || _vc_bad "simply.simply_dispatch_event must be simple-ci-release-tag (got '$_vc_sevt')"
+
+    _vc_keys=$(scs_tsv_get "$_vc_tsv" signing - keys_on_worker)
+    _vc_scmd=$(scs_tsv_get "$_vc_tsv" signing - signer_command)
+    [ "$_vc_keys" = "false" ] || _vc_bad "signing.keys_on_worker must be false (got '$_vc_keys')"
+    [ "$_vc_scmd" = "sci-sign-v1" ] || _vc_bad "signing.signer_command must be sci-sign-v1 (got '$_vc_scmd')"
+
+    rm -f "$_vc_tsv"
+    [ "$_vc_err" -eq 0 ]
+}
+
+scs_render_systemd() { # <root> <config> <policy>
+    _rs_root=$1
+    _rs_cfg=$2
+    _rs_pol=$3
+    cat <<EOF
+# Non-secret systemd unit template for Simple CI coordinator (ci.home.arpa).
+# Store any credentials in an external root-only EnvironmentFile (0600), never in git.
+[Unit]
+Description=Simple CI Coordinator (${SCS_COORD_HOST:-ci.home.arpa})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=simple-ci
+Group=simple-ci
+WorkingDirectory=${SCS_REPO_ROOT}
+# EnvironmentFile=/etc/simple-ci/coordinator.env
+ExecStart=/bin/sh ${SCS_REPO_ROOT}/scripts/ci/setup-ci-server.shs --root ${_rs_root} --check --config ${_rs_cfg} --policy ${_rs_pol}
+ExecReload=/bin/sh ${SCS_REPO_ROOT}/scripts/ci/simple-ci-plan.shs slot-reconcile --ledger ${_rs_root}/ledger --policy ${_rs_pol}
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=${_rs_root}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+scs_render_windows_task() { # <root> <config> <policy>
+    _rw_root=$(scs_xml_escape "$1")
+    _rw_cfg=$(scs_xml_escape "$2")
+    _rw_pol=$(scs_xml_escape "$3")
+    _rw_repo=$(scs_xml_escape "$SCS_REPO_ROOT")
+    _rw_script=$(scs_xml_escape "$SCS_REPO_ROOT/scripts/ci/setup-ci-server.shs")
+    cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Non-secret Windows Scheduled Task template for Simple CI coordinator (ci.home.arpa). -->
+<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Simple CI Coordinator ($(scs_xml_escape "${SCS_COORD_HOST:-ci.home.arpa}")) check and ledger reconcile</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <BootTrigger>
+      <Enabled>true</Enabled>
+    </BootTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT10M</ExecutionTimeLimit>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>sh.exe</Command>
+      <Arguments>"${_rw_script}" --root "${_rw_root}" --check --config "${_rw_cfg}" --policy "${_rw_pol}"</Arguments>
+      <WorkingDirectory>${_rw_repo}</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+EOF
+}
+
+# -------------------------------------------------------------------- args ----
+scs_root=""
+scs_do_init=0
+scs_do_check=0
+scs_render=""
+scs_receipt=""
+scs_config="$SCS_DEFAULT_CONFIG"
+scs_policy="$SCS_DEFAULT_POLICY"
+SCS_COORD_HOST="ci.home.arpa"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root) [ $# -ge 2 ] || scs_die "missing --root value"; scs_root=$2; shift 2 ;;
+        --init) scs_do_init=1; shift ;;
+        --check) scs_do_check=1; shift ;;
+        --render-service) [ $# -ge 2 ] || scs_die "missing --render-service value"; scs_render=$2; shift 2 ;;
+        --receipt) [ $# -ge 2 ] || scs_die "missing --receipt value"; scs_receipt=$2; shift 2 ;;
+        --config) [ $# -ge 2 ] || scs_die "missing --config value"; scs_config=$2; shift 2 ;;
+        --policy) [ $# -ge 2 ] || scs_die "missing --policy value"; scs_policy=$2; shift 2 ;;
+        -h|--help) scs_usage; exit 0 ;;
+        *) scs_die "unknown option: $1" ;;
+    esac
+done
+
+[ -n "$scs_root" ] || scs_die "--root DIR is required"
+if [ "$scs_do_init" -eq 0 ] && [ "$scs_do_check" -eq 0 ] && [ -z "$scs_render" ]; then
+    scs_die "at least one of --init, --check, or --render-service is required"
+fi
+case "$scs_render" in
+    ""|systemd|windows-task) ;;
+    *) scs_die "--render-service must be systemd or windows-task (got '$scs_render')" ;;
+esac
+
+scs_root_posix=$(host_path_posix "$scs_root" 2>/dev/null || printf '%s' "$scs_root")
+scs_root_posix=${scs_root_posix%/}
+[ -n "$scs_root_posix" ] || scs_die "invalid --root path"
+
+scs_dirs_ok=false
+scs_policy_valid=false
+scs_config_valid=false
+scs_ledger_reconciled=false
+scs_status=pass
+
+if [ "$scs_do_init" -eq 1 ]; then
+    for _d in $SCS_REQUIRED_DIRS; do
+        mkdir -p "${scs_root_posix}/${_d}" || scs_fail "failed to create directory: ${scs_root_posix}/${_d}"
+    done
+    scs_dirs_ok=true
+fi
+
+if [ "$scs_do_check" -eq 1 ] || [ "$scs_do_init" -eq 1 ]; then
+    if ! scs_validate_config "$scs_config"; then
+        scs_status=fail
+        scs_fail "invalid server config: $scs_config"
+    fi
+    scs_config_valid=true
+
+    [ -f "$SCS_PLAN_SH" ] || scs_fail "missing planner script: $SCS_PLAN_SH"
+    if ! sh "$SCS_PLAN_SH" validate-policy --policy "$scs_policy" >&2; then
+        scs_status=fail
+        scs_fail "policy validation failed: $scs_policy"
+    fi
+    scs_policy_valid=true
+
+    _missing_dirs=0
+    for _d in $SCS_REQUIRED_DIRS; do
+        if [ ! -d "${scs_root_posix}/${_d}" ]; then
+            printf 'FAIL: missing state directory: %s/%s\n' "$scs_root_posix" "$_d" >&2
+            _missing_dirs=$((_missing_dirs + 1))
+        fi
+    done
+    if [ "$_missing_dirs" -gt 0 ]; then
+        scs_status=fail
+        scs_fail "$_missing_dirs required state directory(ies) missing under $scs_root_posix (run with --init)"
+    fi
+    scs_dirs_ok=true
+
+    if ! sh "$SCS_PLAN_SH" slot-reconcile --ledger "${scs_root_posix}/ledger" --policy "$scs_policy" >&2; then
+        scs_status=fail
+        scs_fail "ledger reconciliation failed: ${scs_root_posix}/ledger"
+    fi
+    scs_ledger_reconciled=true
+else
+    # Render-only still validates config syntax lightly when present.
+    if [ -f "$scs_config" ] && scs_validate_config "$scs_config"; then
+        scs_config_valid=true
+    fi
+fi
+
+if [ -n "$scs_render" ]; then
+    case "$scs_render" in
+        systemd) scs_render_systemd "$scs_root_posix" "$scs_config" "$scs_policy" ;;
+        windows-task) scs_render_windows_task "$scs_root_posix" "$scs_config" "$scs_policy" ;;
+    esac
+fi
+
+if [ -n "$scs_receipt" ]; then
+    _r_os=$(host_os 2>/dev/null || printf 'unknown')
+    _r_arch=$(host_arch 2>/dev/null || printf 'unknown')
+    _r_ncpu=$(host_ncpu 2>/dev/null || printf '0')
+    _r_mem=$(host_mem_total 2>/dev/null || printf '0')
+    _r_cfg_sha="none"
+    [ -f "$scs_config" ] && _r_cfg_sha=$(host_sha256_file "$scs_config" 2>/dev/null || printf 'none')
+    _r_pol_sha="none"
+    [ -f "$scs_policy" ] && _r_pol_sha=$(host_sha256_file "$scs_policy" 2>/dev/null || printf 'none')
+    _r_sha=$(scs_source_sha)
+    _r_utc=$(scs_now_utc)
+    _r_render=${scs_render:-none}
+    _r_text=$(cat <<EOF
+schema: "simple-ci-server-setup-receipt-v1"
+status: "${scs_status}"
+coordinator_host: "$(scs_sdn_escape "$SCS_COORD_HOST")"
+root: "$(scs_sdn_escape "$scs_root_posix")"
+config_path: "$(scs_sdn_escape "$scs_config")"
+config_sha256: "${_r_cfg_sha}"
+policy_path: "$(scs_sdn_escape "$scs_policy")"
+policy_sha256: "${_r_pol_sha}"
+config_valid: ${scs_config_valid}
+policy_valid: ${scs_policy_valid}
+dirs_ok: ${scs_dirs_ok}
+ledger_reconciled: ${scs_ledger_reconciled}
+rendered_service: "${_r_render}"
+host_os: "$(scs_sdn_escape "$_r_os")"
+host_arch: "$(scs_sdn_escape "$_r_arch")"
+host_ncpu: ${_r_ncpu}
+host_mem_total_mib: ${_r_mem}
+source_sha: "$(scs_sdn_escape "$_r_sha")"
+recorded_utc: "${_r_utc}"
+EOF
+)
+    scs_atomic_write "${scs_receipt}" "${_r_text}
+" || scs_fail "failed to write receipt: $scs_receipt"
+fi
+
+if [ -z "$scs_render" ]; then
+    printf 'PASS: ci-server-setup root=%s coordinator=%s config_valid=%s policy_valid=%s ledger_reconciled=%s\n' \
+        "$scs_root_posix" "$SCS_COORD_HOST" "$scs_config_valid" "$scs_policy_valid" "$scs_ledger_reconciled"
+fi
+exit 0
