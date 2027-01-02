@@ -323,13 +323,20 @@ static RtOwnedTreeSample owned_sample_process_group(pid_t pgid) {
         if (member <= 0 || processes[i].kp_proc.p_stat == SZOMB) continue;
         sample.pids++;
         struct proc_taskinfo ti;
-        if (proc_pidinfo(member, PROC_PIDTASKINFO, 0, &ti, (int)sizeof(ti)) == (int)sizeof(ti)) {
-            sample.charge_bytes = owned_saturating_add_u64(sample.charge_bytes, (uint64_t)ti.pti_resident_size);
-        }
+        memset(&ti, 0, sizeof(ti));
+        int ti_ok = proc_pidinfo(member, PROC_PIDTASKINFO, 0, &ti, (int)sizeof(ti)) == (int)sizeof(ti);
+        uint64_t mem_bytes = ti_ok ? (uint64_t)ti.pti_resident_size : 0;
         struct rusage_info_v2 ri;
+        memset(&ri, 0, sizeof(ri));
         if (proc_pid_rusage(member, RUSAGE_INFO_V2, (rusage_info_t*)&ri) == 0) {
+            if ((uint64_t)ri.ri_phys_footprint > mem_bytes) {
+                mem_bytes = (uint64_t)ri.ri_phys_footprint;
+            }
             sample.io_read_bytes = owned_saturating_add_u64(sample.io_read_bytes, ri.ri_diskio_bytesread);
             sample.io_write_bytes = owned_saturating_add_u64(sample.io_write_bytes, ri.ri_diskio_byteswritten);
+        }
+        if (mem_bytes > 0) {
+            sample.charge_bytes = owned_saturating_add_u64(sample.charge_bytes, mem_bytes);
         }
     }
     RT_OWNED_HOST_FREE(processes);
