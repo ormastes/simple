@@ -136,5 +136,6 @@ neither `cc/entity/layer_base.spl` nor `picture_layer_impl` exists.
 
 ## Deferred (owner decision, 2027-01-02)
 
-Not built for now: nothing in production draws through `src/lib/viz` or `src/lib/cc`. The code
-and its 57 passing examples stay. Take it up again when a renderer that uses it is planned.
+Not built for now: nothing in production draws through `src/lib/viz` or `src/lib/cc`. The "still RED"
+parts above are out of date: the files exist, and on 2026-12-18 all six specs passed (57 examples).
+The code and the specs stay. Take it up again when a renderer that uses it is planned.
