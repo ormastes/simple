@@ -125,6 +125,26 @@ static int zero_child_mode(int argc, char** argv) {
         VirtualFree(buf,0,MEM_RELEASE);
         return 0;
     }
+    if (argc==2 && strcmp(argv[1],"--v2-seq-leaf")==0) {
+        Sleep(20);
+        return 0;
+    }
+    if (argc==2 && strcmp(argv[1],"--v2-sequential-children")==0) {
+        char self[MAX_PATH], command[2*MAX_PATH];
+        if (!GetModuleFileNameA(NULL,self,sizeof(self))) return 81;
+        snprintf(command,sizeof(command),"\"%s\" --v2-seq-leaf",self);
+        for (int i=0; i<5; i++) {
+            STARTUPINFOA startup; PROCESS_INFORMATION child;
+            memset(&startup,0,sizeof(startup)); memset(&child,0,sizeof(child));
+            startup.cb=sizeof(startup);
+            if (!CreateProcessA(self,command,NULL,NULL,FALSE,DETACHED_PROCESS,NULL,NULL,&startup,&child)) return 82;
+            WaitForSingleObject(child.hProcess,10000);
+            DWORD ec=1; GetExitCodeProcess(child.hProcess,&ec);
+            CloseHandle(child.hThread); CloseHandle(child.hProcess);
+            if (ec!=0) return (int)ec;
+        }
+        return 0;
+    }
     if (argc==2 && strcmp(argv[1],"--v2-descendant-tree")==0) {
         char self[MAX_PATH], command[2*MAX_PATH];
         if (!GetModuleFileNameA(NULL,self,sizeof(self))) return 81;
@@ -617,6 +637,34 @@ int main(int argc, char** argv) {
             check("negative set_pending_limits cleared armed limits",
                   after_neg && r.exit_code == 0 && !r.kill_sent,
                   "armed pending limits leaked past negative set");
+        }
+
+        /* 11i. Concurrent pids_peak vs cumulative total_processes for sequential children. */
+        {
+            const char* argv[] = {self, "--v2-sequential-children", NULL};
+            RtOwnedProcessLimitsV2 lim;
+            memset(&lim, 0, sizeof(lim));
+            lim.version = RT_OWNED_PROCESS_LIMITS_VERSION;
+            lim.max_active_processes = 3;
+            RtOwnedProcessObservationV2 obs2;
+            bool ok = rt_process_run_owned_contained_bounded_v2(
+                self, argv, 15000, sizeof(out) - 1, &lim,
+                out, sizeof(out), err, sizeof(err), &r, &obs2);
+            printf("  info v2 sequential ok=%d exit=%lld viol=0x%llx total_procs=%lld pids_peak=%lld\n",
+                   ok ? 1 : 0, (long long)r.exit_code,
+                   (unsigned long long)obs2.limit_violations,
+                   (long long)obs2.total_processes,
+                   (long long)obs2.pids_peak);
+            check("v2 sequential children ok",
+                  ok && r.exit_code == 0 && obs2.limit_violations == 0,
+                  "sequential children failed or hit active-process limit");
+            check("v2 sequential total_processes >= 6",
+                  obs2.total_processes >= 6,
+                  "cumulative total_processes missing sequential children");
+            check("v2 sequential pids_peak tracks concurrency",
+                  obs2.pids_peak >= 2 && obs2.pids_peak <= 3 &&
+                  obs2.pids_peak < obs2.total_processes,
+                  "pids_peak tracked cumulative spawns instead of peak concurrency");
         }
     }
 

@@ -1,0 +1,69 @@
+# @cover test/01_unit/lib/gc_async_mut/gpu/browser_engine/script/simple_script_shared_jir_parity_spec.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Shared JIR Slot Invalidation Prevention (Non-Inlined Looped Functions)
+
+Prevention suite for `shared_jir_parity_invalidation_case_counts_inlined_call_2027-01-02`:
+- Verifies that repeatedly redefining a hot non-inlined function invalidates its
+  prior compiled JIR slot, records native entries for each version, keeps sandbox
+  count bounded (<= 1), and produces exact results across all versions.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{html_tree_builder_build}
+use std.gc_async_mut.gpu.browser_engine.script.console_buffer.{ConsoleBuffer}
+use std.gc_async_mut.gpu.browser_engine.script.simple_script_vm.{SimpleScriptDomVm}
+
+describe "Shared JIR slot invalidation prevention":
+    it "tracks native entries across three redefinitions of a non-inlined looped function":
+        step("Define, call, and redefine a looped function three times and assert native entries and outputs")
+        val dom = html_tree_builder_build("<html><body><div id='a'>0</div></body></html>")
+        var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+        vm.install_document(dom, true)
+
+        val v1_src =
+            "fn step_fn(x):\n" +
+            "    var r = x\n" +
+            "    var j = 0\n" +
+            "    while j < 2:\n" +
+            "        r = r + 1\n" +
+            "        j += 1\n" +
+            "    return r\n" +
+            "var s = 0\n" +
+            "var k = 0\n" +
+            "while k < 10:\n" +
+            "    s = step_fn(s)\n" +
+            "    k += 1\n" +
+            "print(s)\n"
+        expect(vm.execute(v1_src)).to_equal(true)
+        val idx1 = vm.store.fn_index["step_fn"]
+        expect(vm.store.jir_state.coordinator.native_entry_count(idx1 * 2) > 0).to_equal(true)
+
+        val v2_src =
+            "fn step_fn(x):\n" +
+            "    var r = 0\n" +
+            "    var j = 0\n" +
+            "    while j < 3:\n" +
+            "        r = r + x\n" +
+            "        j += 1\n" +
+            "    return r\n" +
+            "print(step_fn(1) + step_fn(2) + step_fn(3) + step_fn(4) + step_fn(5) + step_fn(6))\n"
+        expect(vm.execute(v2_src)).to_equal(true)
+        val idx2 = vm.store.fn_index["step_fn"]
+        expect(vm.store.jir_state.coordinator.native_entry_count(idx2 * 2) > 0).to_equal(true)
+
+        val v3_src =
+            "fn step_fn(x):\n" +
+            "    var r = x\n" +
+            "    var j = 0\n" +
+            "    while j < 4:\n" +
+            "        r = r + 2\n" +
+            "        j += 1\n" +
+            "    return r\n" +
+            "print(step_fn(1) + step_fn(2) + step_fn(3) + step_fn(4) + step_fn(5) + step_fn(6))\n"
+        expect(vm.execute(v3_src)).to_equal(true)
+        val idx3 = vm.store.fn_index["step_fn"]
+        expect(vm.store.jir_state.coordinator.native_entry_count(idx3 * 2) > 0).to_equal(true)
+        expect(vm.store.jir_state.coordinator.sandboxes.len() <= 1).to_equal(true)
+        expect(vm.logs).to_equal(["20", "63", "69"])
+        vm.close()

@@ -914,7 +914,58 @@ impl MirLowering:
         val link = self.m6_expr_direct_or_method_link_v1(expr)
         link != "" and fresh_map.has(link)
 
+    fn m6_is_list_method_call_v1(expr: HirExpr) -> bool:
+        """`expr` calls a method whose every result is a list of numbers that the caller alone holds."""
+        match expr.kind:
+            case HirExprKind.MethodCall(_, _, _, resolution):
+                match resolution:
+                    case StaticMethod(_, method_id) | InstanceMethod(_, method_id):
+                        self.m6_fresh_prim_array_returns.has(self.rsf_method_link_norm_v1(method_id))
+                    case _: false
+            case _: false
+
+    fn m6_local_is_list_call_v1(local: LocalId) -> bool:
+        """The code just emitted for `local` is a call of such a method, whatever the source looked like."""
+        val insts = self.builder.instructions
+        var k = insts.len() - 1
+        while k >= 0 and k >= insts.len() - 96:
+            match insts[k].kind:
+                case MirInstKind.Call(Some(dest), callee, _):
+                    if dest.id == local.id:
+                        return match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(name), _): self.m6_fresh_prim_array_returns.has(name.replace("::", "."))
+                            case _: false
+                case _: ()
+            k = k - 1
+        false
+
+    me m6_return_copies_list_leaf_v1(fn_def: HirFunction, leaf: HirExpr) -> bool:
+        """`leaf`, a result of `fn_def`, is the place of a list of numbers (`self.xs`, `self.rows[i]`, a local), and
+        `m6_materialize_returned_array_v1` hands out a copy of it. The caller is then the only holder. False where that
+        function copies nothing: a module or function without heap use, a parameter (it may be lent), and a place whose
+        type is not plainly a list (isolated, `any`, unknown). Such a result stays allocated."""
+        val attr = fn_def.func_attr
+        if attr.is_no_alloc or attr.is_boot or self.m6_module_or_target_is_noalloc_v1():
+            return false
+        match leaf.kind:
+            case HirExprKind.Field(_, _, _) | HirExprKind.Index(_, _): ()
+            case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                for p in fn_def.params:
+                    if p.symbol.id == sym.id:
+                        return false
+            case _:
+                return false
+        if val place_t = self.rsf_place_expr_type_v1(fn_def, leaf):
+            return match place_t.kind:
+                case HirTypeKind.Array(elem_t, _): rsf_type_is_primitive_scalar_v1(elem_t) or elem_t.kind == HirTypeKind.Char
+                case _: false
+        false
+
     fn m6_def_returns_fresh_record_v1(fn_def: HirFunction, target_sym: i64, fresh_map: Dict<text, bool>) -> bool:
+        val body_ix = rsf_body_index_new_v1()
+        self.m6_def_returns_fresh_record_ix_v1(fn_def, body_ix, target_sym, fresh_map)
+
+    fn m6_def_returns_fresh_record_ix_v1(fn_def: HirFunction, ix: RsfBodyIndexV1, target_sym: i64, fresh_map: Dict<text, bool>) -> bool:
         val leaves_opt = rsf_collect_return_leaves_v1(fn_def.body)
         val leaves = leaves_opt ?? []
         if leaves.len() == 0:
@@ -932,6 +983,7 @@ impl MirLowering:
         for p in fn_def.params:
             if leaf_counts.has(p.symbol.id):
                 return false
+        var ix_ref = ix
         for sid in leaf_syms:
             var let_count: i64 = 0
             var init_ok = false
@@ -954,7 +1006,8 @@ impl MirLowering:
                     work.push(child)
             if let_count != 1 or not init_ok:
                 return false
-            val bare = rsf_escape_scan_v1(fn_def.body, sid, sid)
+            ix_ref.ensure_v1(fn_def.body)
+            val bare = rsf_ix_escape_scan_v1(ix_ref, sid, sid, false, false)
             if bare != leaf_counts[sid]:
                 return false
         true
@@ -1442,10 +1495,17 @@ impl MirLowering:
                 seen_links[link_name] = true
 
         # 1. Non-escaping struct / unit / class parameter flags (field-chain-only reads).
+        var eligible_ixs: [RsfBodyIndexV1] = []
+        var eix_i = 0
+        while eix_i < eligible.len():
+            eligible_ixs.push(rsf_body_index_new_v1())
+            eix_i = eix_i + 1
         var ei = 0
         while ei < eligible.len():
             val fn_def: HirFunction = eligible[ei]
+            var fn_ix: RsfBodyIndexV1 = eligible_ixs[ei]
             val link_name = eligible_links[ei]
+            val cur_ei = ei
             ei = ei + 1
             if bad_links.has(link_name):
                 continue
@@ -1461,7 +1521,8 @@ impl MirLowering:
                     val cl_sym = self.m6_class_sym_v1(param.type_)
                     val me_val_self = pi == 0 and instance_method and fn_def.is_mutable and cl_sym < 0
                     if (su_sym >= 0 or cl_sym >= 0) and not me_val_self:
-                        if rsf_escape_scan_v1(fn_def.body, param.symbol.id, -1) == 0:
+                        fn_ix.ensure_v1(fn_def.body)
+                        if rsf_ix_escape_scan_v1(fn_ix, param.symbol.id, -1, false, false) == 0:
                             is_b = true
                     elif self.is_scalar_optional_type(param.type_):
                         if m6_scalar_option_param_borrowed_v1(fn_def.body, param.symbol.id):
@@ -1504,6 +1565,7 @@ impl MirLowering:
                 if is_b:
                     any_true = true
                 pi = pi + 1
+            eligible_ixs[cur_ei] = fn_ix
             if any_true:
                 self.m6_borrowing_params[link_name] = flags
 
@@ -1678,15 +1740,18 @@ impl MirLowering:
             ei = 0
             while ei < eligible.len():
                 val fn_def: HirFunction = eligible[ei]
+                var fn_ix: RsfBodyIndexV1 = eligible_ixs[ei]
                 val link_name = eligible_links[ei]
+                val cur_ei = ei
                 ei = ei + 1
                 if bad_links.has(link_name) or fresh_su.has(link_name):
                     continue
                 val ret_sym = self.m6_struct_or_unit_sym_v1(fn_def.return_type)
-                if ret_sym >= 0 and self.m6_def_returns_fresh_record_v1(fn_def, ret_sym, fresh_su):
+                if ret_sym >= 0 and self.m6_def_returns_fresh_record_ix_v1(fn_def, fn_ix, ret_sym, fresh_su):
                     fresh_su[link_name] = true
                     self.m6_fresh_unit_returns[link_name] = true
                     grew_su = true
+                eligible_ixs[cur_ei] = fn_ix
 
         # 3. Fresh class returns (2-pass fixpoint).
         var fresh_cl: Dict<text, bool> = {}
@@ -1698,15 +1763,18 @@ impl MirLowering:
             ei = 0
             while ei < eligible.len():
                 val fn_def: HirFunction = eligible[ei]
+                var fn_ix: RsfBodyIndexV1 = eligible_ixs[ei]
                 val link_name = eligible_links[ei]
+                val cur_ei = ei
                 ei = ei + 1
                 if bad_links.has(link_name) or fresh_cl.has(link_name):
                     continue
                 val ret_sym = self.m6_class_sym_v1(fn_def.return_type)
-                if ret_sym >= 0 and self.m6_def_returns_fresh_record_v1(fn_def, ret_sym, fresh_cl):
+                if ret_sym >= 0 and self.m6_def_returns_fresh_record_ix_v1(fn_def, fn_ix, ret_sym, fresh_cl):
                     fresh_cl[link_name] = true
                     self.m6_fresh_class_returns[link_name] = true
                     grew_cl = true
+                eligible_ixs[cur_ei] = fn_ix
 
         # 4. Fresh scalar Option, scalar/unit user-enum, and Result<scalar, scalar> returns.
         var scalar_enum_syms: Dict<i64, [text]> = {}
@@ -2343,6 +2411,8 @@ impl MirLowering:
                 var all_arr_ok = true
                 var any_heap_text_el = false
                 for leaf in leaves:
+                    if arr_kind == 1 and self.m6_return_copies_list_leaf_v1(fn_def, leaf):
+                        continue
                     var eff = leaf
                     val bsid = rsf_bare_symbol_v1(leaf)
                     if bsid >= 0:
@@ -2590,6 +2660,11 @@ impl MirLowering:
                 seen_links[lk] = true
             if has_mocks:
                 continue
+            var elig_ixs: [RsfBodyIndexV1] = []
+            var eix_x = 0
+            while eix_x < elig.len():
+                elig_ixs.push(rsf_body_index_new_v1())
+                eix_x = eix_x + 1
             var x_su: Dict<text, bool> = {}
             var g1 = true
             var p1 = 0
@@ -2599,15 +2674,18 @@ impl MirLowering:
                 var ei = 0
                 while ei < elig.len():
                     val fn_def = elig[ei]
+                    var fn_ix = elig_ixs[ei]
                     val link = elig_links[ei]
+                    val cur_ei = ei
                     ei = ei + 1
                     if mod_bad.has(link) or self.xmod_m6_fresh_bad.has(link) or x_su.has(link):
                         continue
                     val rsym = self.m6_struct_or_unit_sym_v1(fn_def.return_type)
-                    if rsym >= 0 and self.m6_def_returns_fresh_record_v1(fn_def, rsym, x_su):
+                    if rsym >= 0 and self.m6_def_returns_fresh_record_ix_v1(fn_def, fn_ix, rsym, x_su):
                         x_su[link] = true
                         self.xmod_m6_fresh_structs[link] = true
                         g1 = true
+                    elig_ixs[cur_ei] = fn_ix
             var x_pa: Dict<text, bool> = {}
             var x_ta: Dict<text, bool> = {}
             var g2 = true
@@ -2639,6 +2717,8 @@ impl MirLowering:
                     var ok_a = true
                     var any_ht = false
                     for leaf in leaves:
+                        if ak == 1 and not xmod.nogc_strict and self.m6_return_copies_list_leaf_v1(fn_def, leaf):
+                            continue
                         var eff = leaf
                         val bsid = rsf_bare_symbol_v1(leaf)
                         if bsid >= 0:

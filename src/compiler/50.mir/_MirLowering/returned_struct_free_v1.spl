@@ -154,6 +154,15 @@ fn rsf_bare_symbol_v1(expr: HirExpr) -> i64:
         case _:
             -1
 
+fn rsf_expr_is_plain_literal_v1(expr: HirExpr) -> bool:
+    """True for a number, bool, char, nil or text without interpolation, a negated literal, and an empty list."""
+    match expr.kind:
+        case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) | HirExprKind.BoolLit(_) | HirExprKind.CharLit(_) | HirExprKind.NilLit: true
+        case HirExprKind.StringLit(_, parts): not parts.?
+        case HirExprKind.Unary(_, inner): rsf_expr_is_plain_literal_v1(inner)
+        case HirExprKind.ArrayLit(elems, _): elems.len() == 0
+        case _: false
+
 fn rsf_mentioned_v1(root: HirNode, sym_id: i64) -> bool:
     """True when any Var/NamedVar of `sym_id` appears anywhere under `root`."""
     var work: [HirNode] = [root]
@@ -746,7 +755,7 @@ impl RsfBodyIndexV1:
             self.add_v1(child)
         self.end[pos] = self.kind.len()
 
-fn rsf_body_index_new_v1() -> RsfBodyIndexV1:
+pub fn rsf_body_index_new_v1() -> RsfBodyIndexV1:
     RsfBodyIndexV1(ready: false, nodes: [], kind: [], sym: [], aux: [], aux2: [], end: [], let_pos: {})
 
 fn rsf_ix_mentioned_v1(ix: RsfBodyIndexV1, lo: i64, hi: i64, sym_id: i64) -> bool:
@@ -791,13 +800,12 @@ fn rsf_ix_tail_mentions_v1(ix: RsfBodyIndexV1, blk: HirBlock, stmt_index: i64, s
                 return rsf_ix_count_mentions_v1(ix, start, stop, sym_id)
     rsf_count_symbol_mentions_tail_v1(blk.stmts, stmt_index + 1, blk.has, blk.value, sym_id)
 
-fn rsf_ix_escape_scan_v1(ix: RsfBodyIndexV1, target_id: i64, exempt_let_id: i64, allow_unwrap_cast_reads: bool, allow_overwrite: bool, tuple_arity: i64 = 0) -> i64:
-    """`rsf_escape_scan_ex_v1(fn_.body, ..)` over the index: same escapes (-1), same bare count."""
+fn rsf_ix_escape_scan_range_v1(ix: RsfBodyIndexV1, lo: i64, hi: i64, target_id: i64, exempt_let_id: i64, allow_unwrap_cast_reads: bool, allow_overwrite: bool, tuple_arity: i64 = 0) -> i64:
+    """`rsf_escape_scan_ex_v1` over the index subtree range `[lo, hi)`: same escapes (-1), same bare count."""
     var bare_count: i64 = 0
     var let_seen: i64 = 0
-    val n = ix.kind.len()
-    var i = 0
-    while i < n:
+    var i = lo
+    while i < hi:
         val k = ix.kind[i]
         var next = i + 1
         if k == RSF_IX_VAR_V1:
@@ -860,6 +868,10 @@ fn rsf_ix_escape_scan_v1(ix: RsfBodyIndexV1, target_id: i64, exempt_let_id: i64,
                 next = ix.end[i]
         i = next
     bare_count
+
+fn rsf_ix_escape_scan_v1(ix: RsfBodyIndexV1, target_id: i64, exempt_let_id: i64, allow_unwrap_cast_reads: bool, allow_overwrite: bool, tuple_arity: i64 = 0) -> i64:
+    """`rsf_escape_scan_ex_v1(fn_.body, ..)` over the index: same escapes (-1), same bare count."""
+    rsf_ix_escape_scan_range_v1(ix, 0, ix.kind.len(), target_id, exempt_let_id, allow_unwrap_cast_reads, allow_overwrite, tuple_arity)
 
 fn rsf_ix_iterated_v1(ix: RsfBodyIndexV1, sid: i64) -> bool:
     """`for e in sid` anywhere in the body: the loop reads the buffer across its whole body."""
@@ -2165,7 +2177,8 @@ impl MirLowering:
     me emit_pending_struct_releases_for_return_v1():
         for copied_list in self.loop_list_copies:
             if copied_list < 0:
-                self.emit_fresh_array_release_v1(LocalId(id: -1 - copied_list), true)
+                val pair_lid = -1 - copied_list
+                self.emit_fresh_array_release_v1(LocalId(id: pair_lid), true, self.rsf_get_loop_pair_inner_v1(pair_lid))
             else:
                 self.emit_array_buffer_free_v1(LocalId(id: copied_list))
         if (not self.free_returned_structs and not self.free_literal_object_locals) or self.returned_struct_release_frames.len() == 0:

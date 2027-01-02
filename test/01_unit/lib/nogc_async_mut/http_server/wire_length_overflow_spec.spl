@@ -3,7 +3,7 @@ Native arithmetic wraps and reads past the end give 0, so a length near 2^32,
 2^63 or 2^64 must be refused, not turned into a small one."""
 
 use std.spec
-use std.common.net.http_core.{body_decision, chunked_body_end_scan, content_length_from_text, decode_chunked_bounded, hex_chunk_size}
+use std.common.net.http_core.{body_decision, chunked_body_end_scan, content_length_from_text, decode_chunked_bounded, header_field_line_decision, hex_chunk_size}
 use std.concurrent.channel.{channel_new}
 use std.http.h2.hpack_primitives.{HpackIntResult, HpackStringResult, hpack_decode_int, hpack_decode_string}
 use std.http.ws.ws_parser.{ws_parse_frame}
@@ -12,15 +12,17 @@ use std.gc_async_mut.http.ws.ws_parser.{ws_parse_frame as gc_ws_parse_frame}
 use std.nogc_sync_mut.http.ws.ws_parser.{ws_parse_frame as sync_ws_parse_frame}
 use std.nogc_async_mut.io.quic.h3_stream.{QpackCodec}
 use std.nogc_sync_mut.http.h3.qpack_decoder.{QpackIntResult, qpack_decode_prefixed_int}
-use std.http_server.connection.{Connection}
+use std.http_server.connection.{Connection, _connection_has_token}
 use std.http_server.handler.{HandlerRegistry}
 use std.http_server.parser.{HttpRequestParser}
+use std.http_server.proxy.{async_proxy_parse_chunk_size, async_proxy_parse_header_request, async_proxy_request_content_length, async_proxy_request_transfer_chunked, async_proxy_request_unsupported_transfer_encoding, async_proxy_tunnel_requested}
 use std.http_server.range.{parse_range_header}
 use std.http_server.router.{AsyncRouter}
 use std.http_server.server.{build_default_pipeline}
 use std.http_server.types.{default_server_config}
 use std.http_server.worker_owner.{Worker}
 use std.nogc_sync_mut.http_server.parser.{parse_request}
+use std.nogc_sync_mut.http_server.proxy.{_proxy_connection_tokens}
 use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
 
 # Framing that two servers could read differently, with what must be answered.
@@ -30,6 +32,19 @@ val AMBIGUOUS = [
     "Content-Length: +5", "Content-Length: -5", "Content-Length: 0x5", "Content-Length: 5 5", "Content-Length: 5;",
     "Content-Length: 5.0", "Content-Length:", "Content-Length : 5",
     "Content-Length: 18446744073709551616", "Content-Length: 18446744073709551621"]
+
+# Only a space and a tab may stand around a field value (RFC 9110, 5.5). Another
+# server reads these as part of the value.
+val OTHER_BLANKS = ["\u{85}", "\u{a0}", "\u{1680}", "\u{2003}", "\u{2028}", "\u{3000}"]
+
+fn blank_framing() -> [(text, text)]:
+    """A field with such a blank before or after its value, with the status to answer."""
+    var fields = [("Transfer-Encoding: chun\u{212a}ed", "501")]
+    for blank in OTHER_BLANKS:
+        for field in [("Content-Length", "5", "400"), ("Transfer-Encoding", "chunked", "501")]:
+            fields.push(("{field.0}: {blank}{field.1}", field.2))
+            fields.push(("{field.0}: {field.1}{blank}", field.2))
+    fields
 
 fn sync_answer(listener: TcpListener, address: text, wire: text) -> text:
     """What the synchronous server's parser says about bytes from a socket."""
@@ -205,3 +220,43 @@ describe "lengths from the wire":
                     val expected = if fields.contains("Transfer-Encoding"): "501" else: "400"
                     expect("{fields}: {answer}").to_start_with("{fields}: {expected}")
                 val closed = listener.close()
+
+    it "takes only a space and a tab from around a field value":
+        expect(header_field_line_decision("A: \t v w\t ").2).to_equal("v w")
+        expect(header_field_line_decision("A: \t ").2).to_equal("")
+        for blank in OTHER_BLANKS:
+            expect(header_field_line_decision("A: {blank}v{blank}\t").2).to_equal("{blank}v{blank}")
+            expect(body_decision([("Transfer-Encoding", "{blank}chunked")], 1000, true).0).to_start_with("501")
+        expect(body_decision([("Transfer-Encoding", "\tChunked ")], 1000, true)).to_equal(("", 0, true))
+
+    it "refuses framing with another blank in the asynchronous server, whole and in two pieces":
+        for field in blank_framing():
+            for cut in [false, true]:
+                var parser = HttpRequestParser.new()
+                val head = "POST / HTTP/1.1\r\nHost: a\r\n{field.0}"
+                val refused = if cut: parser.feed(head).is_err() or parser.feed("\r\n\r\nhello").is_err() else: parser.feed(head + "\r\n\r\nhello").is_err()
+                expect("{field.0} {refused} {parser.error_message}").to_start_with("{field.0} true {field.1}")
+
+    it "refuses framing with another blank in the synchronous server":
+        var listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val address = listener.local_addr().unwrap()
+        for field in blank_framing():
+            expect("{field.0} {sync_answer(listener, address, "POST / HTTP/1.1\r\nHost: a\r\n{field.0}\r\n\r\nhello")}").to_start_with("{field.0} {field.1}")
+        val closed = listener.close()
+
+    it "refuses another blank in the framing a proxy reads":
+        expect(async_proxy_parse_chunk_size("5 \t")).to_equal(5)
+        expect(async_proxy_parse_chunk_size("5 ;a=b")).to_equal(5)
+        for blank in OTHER_BLANKS:
+            expect(async_proxy_parse_chunk_size("{blank}5")).to_equal(-1)
+            expect(async_proxy_parse_chunk_size("5{blank};a=b")).to_equal(-1)
+            val request = async_proxy_parse_header_request("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: {blank}5\r\nConnection: {blank}upgrade\r\n\r\n", "p").request
+            expect(request.headers[1].1).to_equal("{blank}5")
+            expect(async_proxy_request_content_length(request)).to_equal(-1)
+            expect(async_proxy_tunnel_requested(request)).to_equal(false)
+            expect(_connection_has_token(request.headers, "upgrade")).to_equal(false)
+            expect(_proxy_connection_tokens(request.headers)).to_equal(["{blank}upgrade"])
+        for coding in ["chun\u{212a}ed", "\u{a0}chunked", "x, chun\u{212a}ed"]:
+            val request = async_proxy_parse_header_request("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: {coding}\r\n\r\n", "p").request
+            expect(async_proxy_request_transfer_chunked(request)).to_equal(false)
+            expect(async_proxy_request_unsupported_transfer_encoding(request)).to_equal(true)

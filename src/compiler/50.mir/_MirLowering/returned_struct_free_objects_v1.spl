@@ -33,7 +33,7 @@ fn rsf_factory_method_name_ok_v1(method: text) -> bool:
         case _:
             true
 
-fn rsf_expr_to_block_v1(expr: HirExpr) -> HirBlock:
+pub fn rsf_expr_to_block_v1(expr: HirExpr) -> HirBlock:
     """View a lambda body expression as a HirBlock for escape / leaf scans."""
     match expr.kind:
         case HirExprKind.Block(inner):
@@ -270,6 +270,10 @@ impl MirLowering:
         count == 1
 
     fn rsf_def_fresh_object_shape_v1(fn_def: HirFunction) -> [i64]:
+        val body_ix = rsf_body_index_new_v1()
+        self.rsf_def_fresh_object_shape_ix_v1(fn_def, body_ix)
+
+    fn rsf_def_fresh_object_shape_ix_v1(fn_def: HirFunction, ix: RsfBodyIndexV1) -> [i64]:
         """`[symbol, leaf local, lends, leaf local, lends, ..]` when every
         `return e` and the tail of `fn_def` (including `If`/`IfChain`/`Block`
         branches) yields a fresh instance of the declared return type, else `[]`.
@@ -303,15 +307,17 @@ impl MirLowering:
             if leaf_counts.has(p.symbol.id):
                 return []
         var shape: [i64] = [ret_symbol]
+        var ix_ref = ix
         for sid in leaf_syms:
             if not self.rsf_single_object_let_v1(fn_def.body, sid, ret_symbol):
                 return []
-            val bare = rsf_escape_scan_v1(fn_def.body, sid, sid)
+            ix_ref.ensure_v1(fn_def.body)
+            val bare = rsf_ix_escape_scan_v1(ix_ref, sid, sid, false, false)
             if bare < leaf_counts[sid]:
                 return []
             var lends: i64 = 0
             if bare > leaf_counts[sid]:
-                lends = self.rsf_object_lend_count_v1(fn_def.body, sid, ret_symbol)
+                lends = self.rsf_ix_object_lend_count_v1(ix_ref, sid, ret_symbol)
             if bare != leaf_counts[sid] + lends:
                 return []
             shape = shape.push(sid)
@@ -373,6 +379,7 @@ impl MirLowering:
                 seen_links[link_name] = true
         # Optimistic start: every object parameter that does not escape on its own.
         var kept: [HirFunction] = []
+        var kept_ixs: [RsfBodyIndexV1] = []
         var links: [text] = []
         var bare_counts: Dict<text, [i64]> = {}
         for fn_def in candidates:
@@ -380,6 +387,7 @@ impl MirLowering:
             val instance_method = fn_def.is_method and not fn_def.is_static
             val any_method = fn_def.is_method or fn_def.is_static
             if not bad_links.has(link_name) and (any_method or not bad_names.has(fn_def.name)):
+                var fn_ix = rsf_body_index_new_v1()
                 var borrows: [i64] = []
                 var bares: [i64] = []
                 var pi = 0
@@ -392,7 +400,8 @@ impl MirLowering:
                         # A `me` method writes through `self`: classes only.
                         val me_value_self = pi == 0 and instance_method and fn_def.is_mutable and not self.rsf_symbol_is_class_v1(object_symbol)
                         if object_symbol >= 0 and not me_value_self:
-                            bare = rsf_escape_scan_v1(fn_def.body, param.symbol.id, -1)
+                            fn_ix.ensure_v1(fn_def.body)
+                            bare = rsf_ix_escape_scan_v1(fn_ix, param.symbol.id, -1, false, false)
                             if bare >= 0:
                                 borrowed = object_symbol
                     borrows = borrows.push(borrowed)
@@ -401,6 +410,7 @@ impl MirLowering:
                 self.object_borrow_params[link_name] = borrows
                 bare_counts[link_name] = bares
                 kept = kept.push(fn_def)
+                kept_ixs = kept_ixs.push(fn_ix)
                 links = links.push(link_name)
         # Greatest fixpoint: drop a parameter with a bare mention that is not a lend.
         var changed = true
@@ -409,6 +419,7 @@ impl MirLowering:
             var wi = 0
             while wi < kept.len():
                 val fn_def: HirFunction = kept[wi]
+                var fn_ix: RsfBodyIndexV1 = kept_ixs[wi]
                 val link_name = links[wi]
                 var borrows: [i64] = self.object_borrow_params[link_name]
                 val bares: [i64] = bare_counts[link_name]
@@ -416,10 +427,12 @@ impl MirLowering:
                 var pi = 0
                 while pi < borrows.len():
                     if borrows[pi] >= 0 and bares[pi] > 0:
-                        if self.rsf_object_lend_count_v1(fn_def.body, fn_def.params[pi].symbol.id, borrows[pi]) != bares[pi]:
+                        fn_ix.ensure_v1(fn_def.body)
+                        if self.rsf_ix_object_lend_count_v1(fn_ix, fn_def.params[pi].symbol.id, borrows[pi]) != bares[pi]:
                             borrows[pi] = -1
                             touched = true
                     pi = pi + 1
+                kept_ixs[wi] = fn_ix
                 if touched:
                     self.object_borrow_params[link_name] = borrows
                     changed = true
@@ -456,7 +469,9 @@ impl MirLowering:
             ki = 0
             while ki < kept.len():
                 val fn_def: HirFunction = kept[ki]
+                var fn_ix: RsfBodyIndexV1 = kept_ixs[ki]
                 val link_name = links[ki]
+                val cur_ki = ki
                 ki = ki + 1
                 if not self.fresh_object_returns.has(link_name):
                     var method_factory_ok = true
@@ -465,7 +480,8 @@ impl MirLowering:
                         if method_factory_ok and not fn_def.is_static:
                             method_factory_ok = fn_def.params.len() > 0 and self.rsf_object_type_symbol_v1(fn_def.params[0].type_) >= 0
                     if method_factory_ok:
-                        val shape = self.rsf_def_fresh_object_shape_v1(fn_def)
+                        val shape = self.rsf_def_fresh_object_shape_ix_v1(fn_def, fn_ix)
+                        kept_ixs[cur_ki] = fn_ix
                         if shape.len() > 0:
                             self.fresh_object_returns[link_name] = shape[0]
                             if fn_def.is_method or fn_def.is_static:
@@ -1400,7 +1416,14 @@ impl MirLowering:
     me rsf_inline_lambda_param_can_free_v1(body: HirExpr, sid: i64, layout: text) -> (bool, [i64]):
         """Check if a by-value inline lambda param snapshot may be freed on exit (and its inner fields)."""
         val body_blk = rsf_expr_to_block_v1(body)
-        if rsf_escape_scan_v1(body_blk, sid, -1) != 0:
+        val body_ix = rsf_body_index_new_v1()
+        self.rsf_inline_lambda_param_can_free_ix_v1(body_blk, body_ix, sid, layout)
+
+    me rsf_inline_lambda_param_can_free_ix_v1(body_blk: HirBlock, ix: RsfBodyIndexV1, sid: i64, layout: text) -> (bool, [i64]):
+        """Indexed twin of `rsf_inline_lambda_param_can_free_v1` sharing one body index across params."""
+        var ix_ref = ix
+        ix_ref.ensure_v1(body_blk)
+        if rsf_ix_escape_scan_v1(ix_ref, sid, -1, false, false) != 0:
             return (false, [])
         if self.rsf_has_transient_scope_control_v1(body_blk):
             return (false, [])

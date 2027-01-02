@@ -1,0 +1,127 @@
+# @cover src/compiler/70.backend/backend/_MirToLlvm/class_def.spl
+# @cover src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl
+# @cover src/compiler/70.backend/backend/_MirToLlvm/asm_constraints_helpers.spl
+"""
+Verify MirToLlvm caches ambient environment flags per module translation instead
+of hitting rt_env_get on every block/instruction/call, while still respecting
+env toggles between module translations and explicit policy overrides.
+"""
+
+use std.spec.*
+use std.io_runtime.{env_get_opt, env_set}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.mir.mir_instructions.{MirModule}
+
+fn save_env(key: text) -> text:
+    env_get_opt(key) ?? ""
+
+fn restore_env(key: text, prev: text):
+    env_set(key, prev)
+
+fn empty_mir_module(name: text) -> MirModule:
+    MirModule(name: name, functions: {}, statics: {}, constants: {}, types: {})
+
+describe "P2 MirToLlvm per-module ambient env flag cache":
+    it "caches SIMPLE_BOOTSTRAP, SIMPLE_BOOTSTRAP_DEBUG, SIMPLE_BOOTSTRAP_REAL_LLVM, and SIMPLE_ALLOW_UNLOWERED_MIR within one module translation":
+        val prev_boot = save_env("SIMPLE_BOOTSTRAP")
+        val prev_dbg = save_env("SIMPLE_BOOTSTRAP_DEBUG")
+        val prev_real = save_env("SIMPLE_BOOTSTRAP_REAL_LLVM")
+        val prev_unlow = save_env("SIMPLE_ALLOW_UNLOWERED_MIR")
+
+        env_set("SIMPLE_BOOTSTRAP", "0")
+        env_set("SIMPLE_BOOTSTRAP_DEBUG", "0")
+        env_set("SIMPLE_BOOTSTRAP_REAL_LLVM", "0")
+        env_set("SIMPLE_ALLOW_UNLOWERED_MIR", "0")
+
+        var gen = MirToLlvm.create("test.env.cache", CodegenTarget.X86_64, nil)
+        expect(gen.bootstrap_mode_enabled()).to_equal(false)
+        expect(gen.bootstrap_debug_enabled()).to_equal(false)
+        expect(gen.bootstrap_real_llvm_enabled()).to_equal(false)
+        expect(gen.allow_unlowered_mir_enabled()).to_equal(false)
+
+        # Flip process env mid-module: cached flags must NOT re-query rt_env_get.
+        env_set("SIMPLE_BOOTSTRAP", "1")
+        env_set("SIMPLE_BOOTSTRAP_DEBUG", "1")
+        env_set("SIMPLE_BOOTSTRAP_REAL_LLVM", "1")
+        env_set("SIMPLE_ALLOW_UNLOWERED_MIR", "1")
+
+        expect(gen.bootstrap_mode_enabled()).to_equal(false)
+        expect(gen.bootstrap_debug_enabled()).to_equal(false)
+        expect(gen.bootstrap_real_llvm_enabled()).to_equal(false)
+        expect(gen.allow_unlowered_mir_enabled()).to_equal(false)
+
+        # Next module translation refreshes the cached flags once.
+        gen.refresh_ambient_env_policy()
+        expect(gen.bootstrap_mode_enabled()).to_equal(true)
+        expect(gen.bootstrap_debug_enabled()).to_equal(true)
+        expect(gen.bootstrap_real_llvm_enabled()).to_equal(true)
+        expect(gen.allow_unlowered_mir_enabled()).to_equal(true)
+
+        # Flip back to 0 mid-module: cached true values remain stable.
+        env_set("SIMPLE_BOOTSTRAP", "0")
+        env_set("SIMPLE_BOOTSTRAP_DEBUG", "0")
+        env_set("SIMPLE_BOOTSTRAP_REAL_LLVM", "0")
+        env_set("SIMPLE_ALLOW_UNLOWERED_MIR", "0")
+
+        expect(gen.bootstrap_mode_enabled()).to_equal(true)
+        expect(gen.bootstrap_debug_enabled()).to_equal(true)
+        expect(gen.bootstrap_real_llvm_enabled()).to_equal(true)
+        expect(gen.allow_unlowered_mir_enabled()).to_equal(true)
+
+        restore_env("SIMPLE_BOOTSTRAP", prev_boot)
+        restore_env("SIMPLE_BOOTSTRAP_DEBUG", prev_dbg)
+        restore_env("SIMPLE_BOOTSTRAP_REAL_LLVM", prev_real)
+        restore_env("SIMPLE_ALLOW_UNLOWERED_MIR", prev_unlow)
+
+    it "refreshes ambient flags automatically at the start of translate_module_with_entry":
+        val prev_boot = save_env("SIMPLE_BOOTSTRAP")
+        val prev_dbg = save_env("SIMPLE_BOOTSTRAP_DEBUG")
+
+        env_set("SIMPLE_BOOTSTRAP", "0")
+        env_set("SIMPLE_BOOTSTRAP_DEBUG", "0")
+
+        var gen1 = MirToLlvm.create("test.env.refresh1", CodegenTarget.X86_64, nil)
+        expect(gen1.bootstrap_mode_enabled()).to_equal(false)
+
+        env_set("SIMPLE_BOOTSTRAP", "1")
+        # Still cached before translate_module_with_entry starts.
+        expect(gen1.bootstrap_mode_enabled()).to_equal(false)
+
+        val ir1 = gen1.translate_module_with_entry(empty_mir_module("m1"), false)
+        expect(ir1.len() > 0).to_equal(true)
+        expect(gen1.bootstrap_mode_enabled()).to_equal(true)
+
+        # New module translation on a fresh translator sees toggled env back to 0.
+        env_set("SIMPLE_BOOTSTRAP", "0")
+        var gen2 = MirToLlvm.create("test.env.refresh2", CodegenTarget.X86_64, nil)
+        val ir2 = gen2.translate_module_with_entry(empty_mir_module("m2"), false)
+        expect(ir2.len() > 0).to_equal(true)
+        expect(gen2.bootstrap_mode_enabled()).to_equal(false)
+
+        restore_env("SIMPLE_BOOTSTRAP", prev_boot)
+        restore_env("SIMPLE_BOOTSTRAP_DEBUG", prev_dbg)
+
+    it "preserves allow_ambient_codegen_policy and set_group_bootstrap_mode overrides":
+        val prev_boot = save_env("SIMPLE_BOOTSTRAP")
+        val prev_dbg = save_env("SIMPLE_BOOTSTRAP_DEBUG")
+
+        env_set("SIMPLE_BOOTSTRAP", "1")
+        env_set("SIMPLE_BOOTSTRAP_DEBUG", "1")
+
+        var gen = MirToLlvm.create("test.env.override", CodegenTarget.X86_64, nil)
+        expect(gen.bootstrap_mode_enabled()).to_equal(true)
+        expect(gen.bootstrap_debug_enabled()).to_equal(true)
+
+        gen.allow_ambient_codegen_policy = false
+        expect(gen.bootstrap_mode_enabled()).to_equal(false)
+        expect(gen.bootstrap_debug_enabled()).to_equal(false)
+        expect(gen.bootstrap_real_llvm_enabled()).to_equal(false)
+
+        gen.set_group_bootstrap_mode(true)
+        expect(gen.bootstrap_mode_enabled()).to_equal(true)
+        gen.set_group_bootstrap_mode(false)
+        expect(gen.bootstrap_mode_enabled()).to_equal(false)
+
+        restore_env("SIMPLE_BOOTSTRAP", prev_boot)
+        restore_env("SIMPLE_BOOTSTRAP_DEBUG", prev_dbg)

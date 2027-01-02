@@ -593,32 +593,41 @@ impl<'a> MirLowerer<'a> {
                     // interpret printed arg_orig0=1 u8_copy1=2, JIT printed
                     // arg_orig0=99 u8_copy1=99 -- the fixture's own definition of
                     // an engine with reference semantics.
+                    let array_copy_ty = self.type_registry.and_then(|tr| {
+                        if tr.get_array_element(effective_declared_ty).is_some() {
+                            Some(effective_declared_ty)
+                        } else if tr.get_array_element(value_ty).is_some() {
+                            Some(value_ty)
+                        } else {
+                            None
+                        }
+                    });
                     let is_array_place_alias = is_pushed_place
-                        || Self::hir_expr_is_place(&val.kind)
-                            && self
-                                .type_registry
-                                .and_then(|tr| {
-                                    tr.get_array_element(effective_declared_ty)
-                                        .or_else(|| tr.get_array_element(value_ty))
-                                })
-                                .is_some();
+                        || Self::hir_expr_is_place(&val.kind) && array_copy_ty.is_some();
                     // A provably dead, uniquely owned source hands its buffer
                     // over instead (`array_move.rs`): the JIT lane never frees
                     // the copy, so `var o = st.output; ...; st = St(output: o)`
                     // retained one stale copy per round-trip.
+                    let val_key = val as *const HirExpr as usize;
+                    let force_deep_copy =
+                        !self.deep_array_copies.is_empty() && self.deep_array_copies.contains(&val_key);
                     let is_array_place_alias =
-                        is_array_place_alias && !self.array_move_sites.let_locals.contains(&local_idx);
+                        is_array_place_alias && (force_deep_copy || !self.array_move_sites.let_locals.contains(&local_idx));
                     let vreg = if is_array_place_alias {
-                        self.with_func(|func, current_block| {
-                            let dest = func.new_vreg();
-                            let block = func.block_mut(current_block).unwrap();
-                            block.instructions.push(MirInst::Call {
-                                dest: Some(dest),
-                                target: CallTarget::from_name("rt_array_copy"),
-                                args: vec![vreg],
-                            });
-                            dest
-                        })?
+                        if let Some(copy_ty) = array_copy_ty.filter(|_| force_deep_copy) {
+                            self.copy_container_value_with_depth(vreg, copy_ty, None)?
+                        } else {
+                            self.with_func(|func, current_block| {
+                                let dest = func.new_vreg();
+                                let block = func.block_mut(current_block).unwrap();
+                                block.instructions.push(MirInst::Call {
+                                    dest: Some(dest),
+                                    target: CallTarget::from_name("rt_array_copy"),
+                                    args: vec![vreg],
+                                });
+                                dest
+                            })?
+                        }
                     } else {
                         vreg
                     };
@@ -1279,24 +1288,37 @@ impl<'a> MirLowerer<'a> {
                             // list and its slot holds a confirmed fresh
                             // buffer. The field takes it; the local is no
                             // longer released on any later edge of the list.
-                            let moved_source = released_source.filter(|o| {
-                                self.array_move_sites
-                                    .field_store_move_stmts
-                                    .get(&(stmt as *const HirStmt as usize))
-                                    == Some(o)
-                                    && self.block_release_ready.contains_key(o)
-                            });
+                            let val_key = value as *const HirExpr as usize;
+                            let force_deep_copy =
+                                !self.deep_array_copies.is_empty() && self.deep_array_copies.contains(&val_key);
+                            let moved_source = if force_deep_copy {
+                                None
+                            } else {
+                                released_source.filter(|o| {
+                                    self.array_move_sites
+                                        .field_store_move_stmts
+                                        .get(&(stmt as *const HirStmt as usize))
+                                        == Some(o)
+                                        && self.block_release_ready.contains_key(o)
+                                })
+                            };
                             if let Some(o) = moved_source {
                                 self.block_release_ready.remove(&o);
                                 released_source_settled = true;
                             }
-                            let handed_over = handed_over || moved_source.is_some();
+                            let handed_over = !force_deep_copy && (handed_over || moved_source.is_some());
+                            let field_array_ty = self.type_registry.and_then(|tr| {
+                                if tr.get_array_element(target.ty).is_some() {
+                                    Some(target.ty)
+                                } else if tr.get_array_element(ty).is_some() {
+                                    Some(ty)
+                                } else {
+                                    None
+                                }
+                            });
                             let is_array_place = !handed_over
                                 && Self::hir_expr_is_place(&value.kind)
-                                && self
-                                    .type_registry
-                                    .and_then(|tr| tr.get_array_element(target.ty).or_else(|| tr.get_array_element(ty)))
-                                    .is_some();
+                                && field_array_ty.is_some();
                             let dict_type = |t: TypeId| {
                                 self.type_registry
                                     .and_then(|tr| tr.get(t))
@@ -1308,17 +1330,25 @@ impl<'a> MirLowerer<'a> {
                                 && (dict_type(target.ty) || dict_type(ty));
                             released_source_settled |= is_array_place;
                             let val_reg = if is_array_place || is_dict_place {
-                                let copy_fn = if is_dict_place { "rt_dict_copy" } else { "rt_array_copy" };
-                                self.with_func(|func, current_block| {
-                                    let dest = func.new_vreg();
-                                    let block = func.block_mut(current_block).unwrap();
-                                    block.instructions.push(MirInst::Call {
-                                        dest: Some(dest),
-                                        target: CallTarget::from_name(copy_fn),
-                                        args: vec![val_reg],
-                                    });
-                                    dest
-                                })?
+                                if is_array_place && force_deep_copy {
+                                    self.copy_container_value_with_depth(
+                                        val_reg,
+                                        field_array_ty.unwrap_or(ty),
+                                        None,
+                                    )?
+                                } else {
+                                    let copy_fn = if is_dict_place { "rt_dict_copy" } else { "rt_array_copy" };
+                                    self.with_func(|func, current_block| {
+                                        let dest = func.new_vreg();
+                                        let block = func.block_mut(current_block).unwrap();
+                                        block.instructions.push(MirInst::Call {
+                                            dest: Some(dest),
+                                            target: CallTarget::from_name(copy_fn),
+                                            args: vec![val_reg],
+                                        });
+                                        dest
+                                    })?
+                                }
                             } else {
                                 val_reg
                             };
@@ -3516,10 +3546,20 @@ impl<'a> MirLowerer<'a> {
                 // likes, except into a proven-fresh non-escaping local literal.
                 let body_runs_hidden_code = !iterable_is_fresh_unshared && self.stmts_run_hidden_code(body);
                 // Calls that write neither the list nor, when the loop variable
-                // is a copy of its element, anything in an element.
+                // is a copy of its element (value struct or inner container),
+                // anything inside an element.
                 let list_ty = list_items_field.map_or(iterable.ty, |(_, field_ty)| field_ty);
+                let element_holds_inner_container = self.type_registry.is_some_and(|registry| {
+                    super::stored_array_copy::type_holds_mutable_container(
+                        registry,
+                        &self.type_value_kinds,
+                        element_ty,
+                    )
+                });
                 let watched = if self.copies_as_value_struct(element_ty) {
                     vec![(list_ty, true), (element_ty, true)]
+                } else if element_holds_inner_container {
+                    vec![(list_ty, true)]
                 } else {
                     vec![(list_ty, false)]
                 };
@@ -3570,6 +3610,35 @@ impl<'a> MirLowerer<'a> {
                         check_place(iterable) || iterable_origin.is_some_and(check_place)
                     }
                 };
+                let snapshot_deep_elements = can_snapshot_for_array
+                    && iterable_is_array_place
+                    && !iterable_is_fresh_unshared
+                    && element_holds_inner_container
+                    && (body_runs_hidden_code || {
+                        let reaches = |ty: crate::hir::TypeId, target: crate::hir::TypeId| self.type_reaches(ty, target);
+                        let is_builtin_container = |ty: crate::hir::TypeId| self.is_builtin_container(ty);
+                        let global_reaches = |target: crate::hir::TypeId| self.global_may_reach_type(target);
+                        let is_shareable = |ty: crate::hir::TypeId| self.is_shareable_ref_type(ty);
+                        let check_deep = |place: &HirExpr| {
+                            let root_captured = super::array_move::place_root_local_pub(place)
+                                .is_some_and(|r| self.array_move_sites.captured_locals.contains(&r));
+                            super::array_move::stmts_may_write_inner_container(
+                                body,
+                                body,
+                                place,
+                                element_ty,
+                                *pattern_local,
+                                ro,
+                                root_captured,
+                                &reaches,
+                                &is_builtin_container,
+                                Some(&global_reaches),
+                                Some(&is_shareable),
+                            )
+                        };
+                        check_deep(iterable) || iterable_origin.is_some_and(check_deep)
+                    });
+                let body_may_change_iterable = body_may_change_iterable || snapshot_deep_elements;
                 let self_iterable_elem_field_write = can_snapshot_for_array
                     && iterable_is_array_place
                     && !iterable_is_fresh_unshared
@@ -3581,9 +3650,12 @@ impl<'a> MirLowerer<'a> {
                         *pattern_local,
                         &|ty, target| self.type_reaches(ty, target),
                     );
-                let snapshot_struct_elements =
-                    body_may_change_iterable && (struct_alias_write || self_iterable_elem_field_write);
-                let entry_snapshot = if body_may_change_iterable {
+                let snapshot_struct_elements = !snapshot_deep_elements
+                    && body_may_change_iterable
+                    && (struct_alias_write || self_iterable_elem_field_write);
+                let entry_snapshot = if snapshot_deep_elements {
+                    Some(self.copy_container_value_with_depth(collection_reg, list_ty, None)?)
+                } else if body_may_change_iterable {
                     Some(self.with_func(|func, current_block| {
                         let dest = func.new_vreg();
                         let block = func.block_mut(current_block).unwrap();
@@ -3874,6 +3946,7 @@ impl<'a> MirLowerer<'a> {
                 // Stage 2 SEGVs were that miss
                 // (doc/08_tracking/bug/seed_for_in_struct_copy_shallow_release_stage2_segv_2026-12-12.md).
                 let elide_for_struct_copy = snapshot_struct_elements
+                    || snapshot_deep_elements
                     || !self.copies_as_value_struct(element_ty)
                     || !(pattern_local.is_some_and(|p| {
                         let may_be_value_struct = |ty: crate::hir::TypeId| self.may_copy_as_value_struct(ty);

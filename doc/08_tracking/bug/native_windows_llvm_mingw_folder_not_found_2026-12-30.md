@@ -2,7 +2,7 @@
 
 - **Id:** native_windows_llvm_mingw_folder_not_found_2026-12-30
 - **Severity:** P2: the link ends with an error, after all modules were compiled
-- **Status:** VERIFICATION PENDING (P2) — source fixed 2026-12-30 (0970324f87), `windows_llvm_mingw_default_spec.spl` 6/6 PASS 2026-12-31; proof with a Windows release binary pending.
+- **Status:** CLOSED (P2, FIXED) — source fixed 2026-12-30 (`0970324f87`), verified live 2027-01-02 on Windows x86_64 `rc-1.0.0-rc.92` `simple.exe` (`SHA-256: 15e86c8c9e8d7a3be9681ad547e0723d9cbed7301f93a41e5d3f9c7c02d8eac3`): `windows_llvm_mingw_default_spec.spl` `6/6 PASS` (`287005ms`, `peak_rss=4477088KiB`).
 
 rc.86 on the GitHub runner windows-2025: `~/.simple/toolchains/llvm-mingw-20260922-ucrt-x86_64/bin/clang.exe` exists, and
 the link ends with `[cc-detect] error: only MSVC-flavoured LLVM found (C:/Program Files/LLVM/bin/clang.exe)`.

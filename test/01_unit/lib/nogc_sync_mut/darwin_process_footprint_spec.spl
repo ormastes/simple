@@ -1,0 +1,79 @@
+# Darwin compressor-aware process memory accounting (ri_phys_footprint) spec.
+use std.spec
+use std.nogc_sync_mut.io.darwin_image_owner.{darwin_process_rss_snapshot}
+use std.nogc_sync_mut.io_runtime.{host_os, getpid}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+
+fn _parse_nonneg_int(s: text) -> i64:
+    val trimmed = s.trim()
+    if trimmed == "":
+        return -1
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < trimmed.len():
+        val ch = trimmed.substring(i, i + 1)
+        var d: i64 = -1
+        if ch == "0": d = 0
+        elif ch == "1": d = 1
+        elif ch == "2": d = 2
+        elif ch == "3": d = 3
+        elif ch == "4": d = 4
+        elif ch == "5": d = 5
+        elif ch == "6": d = 6
+        elif ch == "7": d = 7
+        elif ch == "8": d = 8
+        elif ch == "9": d = 9
+        else:
+            return -1
+        acc = acc * 10 + d
+        i = i + 1
+    acc
+
+fn _find_pid_kib_in_snapshot(snapshot: text, target_pid: i64) -> i64:
+    for raw_line in snapshot.split("\n"):
+        val line = raw_line.trim()
+        if line == "":
+            continue
+        val parts = line.split(" ")
+        if parts.len() >= 3:
+            val pid_val = _parse_nonneg_int(parts[0])
+            if pid_val == target_pid:
+                return _parse_nonneg_int(parts[2])
+    -1
+
+describe "Darwin ri_phys_footprint compressor-aware memory accounting":
+    it "pins rusage_info_v2 layout constants and max(resident, phys_footprint) across Darwin owners":
+        val owner_src = file_read("src/lib/nogc_sync_mut/io/darwin_image_owner.spl") ?? ""
+        expect(owner_src).to_contain("extern fn proc_pid_rusage(pid: i32, flavor: i32, buffer: i64) -> i32")
+        expect(owner_src).to_contain("val DARWIN_RUSAGE_INFO_V2: i32 = 2")
+        expect(owner_src).to_contain("val DARWIN_RUSAGE_INFO_V2_SIZE: i64 = 160")
+        expect(owner_src).to_contain("val DARWIN_RI_PHYS_FOOTPRINT_OFFSET: i64 = 72")
+        expect(owner_src).to_contain("DARWIN_RI_PHYS_FOOTPRINT_OFFSET")
+        expect(owner_src).to_contain("free(rusage_buf)")
+
+        val limit_src = file_read("src/runtime/platform/runtime_memory_limit.h") ?? ""
+        expect(limit_src).to_contain("proc_pid_rusage")
+        expect(limit_src).to_contain("ri.ri_phys_footprint")
+
+        val owned_src = file_read("src/runtime/runtime_process_owned.c") ?? ""
+        expect(owned_src).to_contain("ri.ri_phys_footprint")
+
+        val rt_src = file_read("src/runtime/runtime.c") ?? ""
+        expect(rt_src).to_contain("ri.ri_phys_footprint")
+
+        val legacy_src = file_read("src/runtime/runtime_legacy_core.c") ?? ""
+        expect(legacy_src).to_contain("ri.ri_phys_footprint")
+
+        val abi_src = file_read("src/compiler/70.backend/backend/interpreter_run_abi.spl") ?? ""
+        expect(abi_src).to_contain("name == \"proc_pid_rusage\" and host == \"macos\"")
+
+    it "reports positive KiB memory for the current process in darwin_process_rss_snapshot on macOS":
+        if host_os() == "macos":
+            val snap_res = darwin_process_rss_snapshot()
+            expect(snap_res.is_ok()).to_equal(true)
+            val snap = snap_res.unwrap()
+            val self_pid = getpid()
+            val self_kib = _find_pid_kib_in_snapshot(snap, self_pid)
+            expect(self_kib).to_be_greater_than(0)
+        else:
+            expect(darwin_process_rss_snapshot()).to_equal(Err("Darwin process query unavailable on this platform"))

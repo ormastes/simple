@@ -1,10 +1,10 @@
 use compiler.hir.function_cold_attrs_v1.{cold_driver_manifest_attr_v1, cold_has_driver_manifest_attr_v1}
-use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use std.nogc_sync_mut.io.file_ops.{file_read_text, file_is_regular_no_follow}
 use compiler.driver.unit_identity.{UnitIdentity, unit_identity_encode}
 use compiler.driver.cache.action_key.{interface_digest_of_source}
 use compiler.driver.cache.compile_options_hash.{compile_options_hash_to_bytes, smf_compile_options_identity_hash_v1}
 use compiler.driver.watcher.smf_manifest.{smf_manifest_host_abi_digest, smf_effective_target_triple_v1, update_smf_manifest_entry}
-use std.io_runtime.{is_file, env_get_opt, env_set, env_remove_process}
+use std.io_runtime.{is_file, file_size_raw, env_get_opt, env_set, env_remove_process}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 # Driver AOT SMF and self-contained outputs.
 
@@ -42,7 +42,7 @@ use compiler.mir.mir_data.{MirModule}
 use compiler.driver.driver_build.smf_staged_parts_v1.{
     smf_parts_assemble_manifests_v1}
 use compiler.driver.driver_build.smf_object_spool_v1.{SmfObjectSpoolV1, smf_object_spool_put_v1,
-    smf_object_spool_get_v1, smf_object_spool_part_names_v1,
+    smf_object_spool_put_ref_v1, smf_object_spool_get_v1, smf_object_spool_part_names_v1,
     smf_object_spool_release_v1, smf_object_spool_count_v1}
 use compiler.driver.driver_source_loading.{_driver_physical_source_key}
 use compiler.driver.cache.cache_root.{machine_cache_root}
@@ -82,6 +82,13 @@ fn _smf_resolve_build_target_v1(option_target: text) -> text:
     if trimmed != "":
         return trimmed
     (env_get_opt("SIMPLE_NATIVE_BUILD_TARGET") ?? "").trim()
+
+fn _smf_reusable_native_object_ready_v1(path: text) -> bool:
+    if path == "":
+        return false
+    if not file_is_regular_no_follow(path):
+        return false
+    file_size_raw(path) >= 4
 
 fn smf_render_launch_metadata(target: Target) -> text:
     "simple_launch_metadata:\n" +
@@ -228,8 +235,22 @@ impl CompilerDriver:
         for name in names:
             if not ctx.mir_modules.contains_key(name):
                 continue
-            smf_log_trace(ctx.logger, "compiling module for SMF: {name}")
             val module = ctx.mir_modules[name]
+            var reused_path = ""
+            if self.native_staged_codegen.smf_reusable_native_objects.contains_key(name):
+                val candidate_path = self.native_staged_codegen.smf_reusable_native_objects[name]
+                if _smf_reusable_native_object_ready_v1(candidate_path):
+                    reused_path = candidate_path
+            if reused_path != "":
+                smf_log_trace(ctx.logger, "reusing native object for SMF: {name} -> {reused_path}")
+                self.native_staged_codegen.smf_part_objects = smf_object_spool_put_ref_v1(
+                    self.native_staged_codegen.smf_part_objects, name, reused_path)
+                if self.native_staged_codegen.smf_part_objects.error != "":
+                    return "SMF object spool: {self.native_staged_codegen.smf_part_objects.error}"
+                self.native_staged_codegen.smf_part_manifests[name] = smf_module_driver_manifest_bytes_v1(module)
+                self.native_staged_codegen.smf_reused_native_object_names = self.native_staged_codegen.smf_reused_native_object_names.push(name)
+                continue
+            smf_log_trace(ctx.logger, "compiling module for SMF: {name}")
             # Same arguments as the unscoped chain (target_cpu "", no storage
             # bindings, nil retained options) so the object bytes are unchanged;
             # the per-module transient scope reclaims the codegen scratch, which

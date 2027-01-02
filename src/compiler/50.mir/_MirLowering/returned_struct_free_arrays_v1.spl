@@ -79,6 +79,15 @@ var _rsf_owned_struct_array_fields_v1: Dict<text, text> = {}
 # A scan replaced one of the two results since the last promotion.
 var _rsf_scan_results_dirty_v1: bool = false
 
+# Per-function pair-list tracking for copied value-struct slots and loop-copy inner-free plans
+# (native_pair_struct_copies_memory_grows_2026-12-31). Reset per lowered function and saved/restored
+# across nested helper lowerings: the next function reads the tables of the last one, also after a
+# scope end, so rsf_scan_results_promote_v1 keeps them.
+var _rsf_pair_copied_slots_v1: Dict<i64, [text]> = {}
+var _rsf_loop_pair_inners_v1: Dict<i64, [i64]> = {}
+# The two tables were replaced since the last promotion.
+var _rsf_pair_tracking_dirty_v1: bool = false
+
 # Other modules change these variables through a function: the seed's native build
 # makes a local of a `_` variable that is imported with `.*` and assigned.
 pub fn rsf_owned_struct_array_fields_reset_v1():
@@ -94,6 +103,10 @@ pub fn rsf_rc3_last_let_copied_set_v1(copied: bool):
 pub fn rsf_scan_results_promote_v1() -> bool:
     """Call in each paused transient scope: later functions and modules read both scan results.
     A promotion walks every entry, so it runs only after a scan."""
+    if _rsf_pair_tracking_dirty_v1:
+        if not promote_and_release_transient_owner_roots([_rsf_pair_copied_slots_v1]) or not promote_and_release_transient_owner_roots([_rsf_loop_pair_inners_v1]):
+            return false
+        _rsf_pair_tracking_dirty_v1 = false
     if not _rsf_scan_results_dirty_v1:
         return true
     val kept = promote_and_release_transient_owner_roots([_rsf_fresh_scalar_prim_array_returns_v1]) and
@@ -101,6 +114,39 @@ pub fn rsf_scan_results_promote_v1() -> bool:
     if kept:
         _rsf_scan_results_dirty_v1 = false
     kept
+
+impl MirLowering:
+    me rsf_reset_pair_slot_tracking_v1():
+        _rsf_pair_copied_slots_v1 = {}
+        _rsf_loop_pair_inners_v1 = {}
+        _rsf_pair_tracking_dirty_v1 = true
+
+    fn rsf_snapshot_pair_copied_slots_v1() -> Dict<i64, [text]>:
+        _rsf_pair_copied_slots_v1
+
+    me rsf_restore_pair_copied_slots_v1(saved: Dict<i64, [text]>):
+        _rsf_pair_copied_slots_v1 = saved
+
+    fn rsf_snapshot_loop_pair_inners_v1() -> Dict<i64, [i64]>:
+        _rsf_loop_pair_inners_v1
+
+    me rsf_restore_loop_pair_inners_v1(saved: Dict<i64, [i64]>):
+        _rsf_loop_pair_inners_v1 = saved
+
+    me rsf_set_pair_copied_slots_v1(pairs_local_id: i64, slots: [text]):
+        _rsf_pair_copied_slots_v1[pairs_local_id] = slots
+
+    fn rsf_get_pair_copied_slots_v1(pairs_local_id: i64) -> [text]:
+        _rsf_pair_copied_slots_v1.get(pairs_local_id) ?? []
+
+    me rsf_set_loop_pair_inner_v1(pairs_local_id: i64, inner: [i64]):
+        if inner.len() > 0:
+            _rsf_loop_pair_inners_v1[pairs_local_id] = inner
+        elif _rsf_loop_pair_inners_v1.has(pairs_local_id):
+            _rsf_loop_pair_inners_v1[pairs_local_id] = []
+
+    fn rsf_get_loop_pair_inner_v1(pairs_local_id: i64) -> [i64]:
+        _rsf_loop_pair_inners_v1.get(pairs_local_id) ?? []
 
 fn rsf_array_literal_dup_place_v1(elements: [HirExpr], index: i64) -> bool:
     """Element `index` is a pure place that ANOTHER element of the same literal repeats (`[x, x]`,
@@ -656,6 +702,10 @@ impl MirLowering:
         assign_pushes
 
     fn rsf_param_safe_for_overwrite_arg_v1(fn_def: HirFunction, psid: i64, layout: text) -> bool:
+        val body_ix = rsf_body_index_new_v1()
+        self.rsf_param_safe_for_overwrite_arg_ix_v1(fn_def, body_ix, psid, layout)
+
+    fn rsf_param_safe_for_overwrite_arg_ix_v1(fn_def: HirFunction, ix: RsfBodyIndexV1, psid: i64, layout: text) -> bool:
         """True when parameter `psid` never escapes except as a deep-copied `Let` initializer or scalar/len read."""
         if self.nogc_strict:
             return false
@@ -693,8 +743,10 @@ impl MirLowering:
             for leaf in leaves:
                 if rsf_bare_symbol_v1(leaf) == psid:
                     leaf_mentions = leaf_mentions + 1
-        val bare = rsf_escape_scan_v1(fn_def.body, psid, -1)
-        val reads = self.rsf_array_read_exempt_count_v1(fn_def.body, psid, layout)
+        var ix_ref = ix
+        ix_ref.ensure_v1(fn_def.body)
+        val bare = rsf_ix_escape_scan_v1(ix_ref, psid, -1, false, false)
+        val reads = self.rsf_ix_array_read_exempt_count_v1(ix_ref, psid, layout)
         bare >= 0 and bare == init_mentions + reads + leaf_mentions
 
     me rsf_pushed_leaf_local_ok_v1(fn_def: HirFunction, sid: i64, layout: text) -> bool:
@@ -1206,11 +1258,12 @@ impl MirLowering:
                         scalar_prim_candidates.push(fn_def)
                         scalar_prim_candidate_links.push(link_name)
                     if layout == RSF_PRIM_LAYOUT_V1 and not self.nogc_strict:
+                        var fn_ix = rsf_body_index_new_v1()
                         var safe_flags: [bool] = []
                         for p in fn_def.params:
                             val p_ok = (not p.is_mutable and p.name != "self" and p.name != "me"
                                 and self.rsf_array_prim_elem_v1(p.type_)
-                                and self.rsf_param_safe_for_overwrite_arg_v1(fn_def, p.symbol.id, layout))
+                                and self.rsf_param_safe_for_overwrite_arg_ix_v1(fn_def, fn_ix, p.symbol.id, layout))
                             safe_flags.push(p_ok)
                         safe_param_map[link_name] = safe_flags
         for link_name in order:
@@ -1437,7 +1490,9 @@ impl MirLowering:
                                     self.rsf_field_chains_private_rc3_v1(loop_body, loop_var.id, elem_layout, true)
                                 else:
                                     self.rsf_field_chains_all_scalar_v1(loop_body, loop_var.id, elem_layout)
-                                if rsf_escape_scan_v1(loop_body, loop_var.id, loop_var.id) == 0 and for_chains_ok:
+                                var loop_ix = rsf_body_index_new_v1()
+                                loop_ix.ensure_v1(loop_body)
+                                if rsf_ix_escape_scan_v1(loop_ix, loop_var.id, loop_var.id, false, false) == 0 and for_chains_ok:
                                     count = count + 1
                         case HirExprKind.Index(indexed, index_expr):
                             # `r[i]` of a primitive array is a word read (seed `array_read_exempt(.., prim)`).
@@ -1500,10 +1555,14 @@ impl MirLowering:
                                             self.rsf_field_chains_private_rc3_v1(loop_body, loop_var.id, elem_layout, true)
                                         else:
                                             self.rsf_field_chains_all_scalar_v1(loop_body, loop_var.id, elem_layout)
-                                        if rsf_escape_scan_v1(loop_body, loop_var.id, loop_var.id) == 0 and ix_for_chains_ok:
+                                        val loop_lo = ix.end[i + 1]
+                                        val loop_hi = ix.end[i]
+                                        if rsf_ix_escape_scan_range_v1(ix, loop_lo, loop_hi, loop_var.id, loop_var.id, false, false) == 0 and ix_for_chains_ok:
                                             count = count + 1
                                     case _: ()
                             case _: ()
+                elif elem_layout != "" and ix.aux[i] < 0 and ix.sym[i] != sid:
+                    count = count + self.rsf_pair_for_array_read_exempt_v1(ix.nodes[i], sid, elem_layout, struct_elems)
             elif k == RSF_IX_INDEX_V1:
                 if rsf_buffer_only_layout_v1(elem_layout) and ix.sym[i] == sid:
                     val index_node: HirNode = ix.nodes[i]
@@ -2109,21 +2168,28 @@ impl MirLowering:
                     if declared_layout != "" and declared_layout != elem_layout:
                         return
             case HirExprKind.MethodCall(mc_recv, mc_method, mc_args, _):
-                if rsf_expr_is_fresh_fold_array_v1(init_expr) and self.rsf_receiver_is_array_v1(fn_, mc_recv):
+                if self.m6_is_list_method_call_v1(init_expr):
+                    # As a call of a function; `maybe_register_array_let_v1` looks at the call that was emitted.
+                    elem_layout = RSF_PRIM_LAYOUT_V1
+                    if rsf_let_type_present_v1(stmt.kind) and self.rsf_array_value_elem_layout_v1(rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1())) != "":
+                        return
+                    mode = 2
+                elif rsf_expr_is_fresh_fold_array_v1(init_expr) and self.rsf_receiver_is_array_v1(fn_, mc_recv):
                     elem_layout = RSF_TEXT_LAYOUT_V1
                     if rsf_let_type_present_v1(stmt.kind):
                         val declared_fold: HirType = rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1())
                         if self.rsf_array_prim_elem_v1(declared_fold):
                             elem_layout = RSF_PRIM_LAYOUT_V1
                     mode = 8
-                elif ((mc_method == "zip" and mc_args.len() == 1) or (mc_method == "enumerate" and mc_args.len() == 0)):
+                elif ((mc_method == "zip" and mc_args.len() == 1) or ((mc_method == "enumerate" or mc_method == "entries" or mc_method == "items") and mc_args.len() == 0)):
                     # A pair list has its own, stricter rule: only `pairs.len()` and `for p in pairs` with `p.N`.
                     val holds_list = match rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1()).kind:
                         case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Array(_, _): true
                         case _: false
-                    if holds_list and rsf_pairs_stay_v1(fn_.body, -1, sid) and
-                        rsf_count_symbol_mentions_block_v1(fn_.body, sid) == 1 + rsf_ix_later_mentions_v1(ix, fn_, blk, stmt_index, sid):
-                        self.array_release_syms[sid] = 9
+                    if holds_list and rsf_pairs_stay_v1(fn_.body, -1, sid):
+                        val later = rsf_ix_later_mentions_v1(ix, fn_, blk, stmt_index, sid)
+                        if rsf_ix_count_mentions_v1(ix, 0, ix.kind.len(), sid) == 1 + later:
+                            self.array_release_syms[sid] = 9
                     return
                 else:
                     val chain_depth = self.rsf_pushed_chain_depth_v1(init_expr)
@@ -2259,8 +2325,14 @@ impl MirLowering:
             return
         var owned = false
         if mode == 2:
+            val method_call = match init_expr.kind:
+                case HirExprKind.MethodCall(_, _, _, _): true
+                case _: false
             val link = self.rsf_expr_array_call_link_v1(init_expr)
-            if link == "":
+            if method_call:
+                if not self.m6_local_is_list_call_v1(init_local):
+                    return
+            elif link == "":
                 # A generic call admitted at scan time: released only when it really went to a fresh clone.
                 val spec_link = self.generic_spec_redirected_v1(init_local)
                 if spec_link == "" or not self.fresh_array_returns.has(spec_link) or self.generic_spec_call_kind_v1(init_expr) != 2:
@@ -2268,7 +2340,7 @@ impl MirLowering:
             elif self.last_plain_struct_call_local != init_local.id or self.last_plain_struct_call_name != link:
                 return
             # For a buffer-only callee, element words remain valid after release.
-            owned = link == "" or not rsf_buffer_only_layout_v1(self.fresh_array_returns[link])
+            owned = not method_call and (link == "" or not rsf_buffer_only_layout_v1(self.fresh_array_returns[link]))
         elif mode == 8:
             if not self.fresh_fold_array_locals.has(init_local.id) or not self.local_is_runtime_array(bound_local):
                 return
@@ -2277,6 +2349,10 @@ impl MirLowering:
             if self.last_pair_list != init_local.id or not self.local_is_runtime_array(bound_local):
                 return
             owned = true
+            if val active_fn = self.active_return_hir_fn:
+                val pair_inner = self.rsf_pair_list_free_inner_v1(init_local.id, active_fn.body, sym_id, -1)
+                if pair_inner.len() > 0:
+                    self.array_release_inner_syms[sym_id] = pair_inner
         elif mode == 6:
             val effective_array_copy = if array_copy_dest >= 0: array_copy_dest else: self.last_array_value_copy_local
             if self.nogc_strict or bound_local.id != effective_array_copy or bound_local.id == init_local.id or not self.local_is_runtime_array(bound_local):

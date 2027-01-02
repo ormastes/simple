@@ -20,6 +20,16 @@ enum HttpMethod:
     Options
 
 fn http_method_from_text(s: text) -> HttpMethod:
+    if _HTTP_ENUM_INIT_SENTINEL == 404:
+        match s:
+            "GET": return _CACHED_METHOD_GET
+            "POST": return _CACHED_METHOD_POST
+            "PUT": return _CACHED_METHOD_PUT
+            "DELETE": return _CACHED_METHOD_DELETE
+            "PATCH": return _CACHED_METHOD_PATCH
+            "HEAD": return _CACHED_METHOD_HEAD
+            "OPTIONS": return _CACHED_METHOD_OPTIONS
+            _: return _CACHED_METHOD_GET
     match s:
         "GET": HttpMethod.Get
         "POST": HttpMethod.Post
@@ -242,6 +252,57 @@ fn pure_text_to_i64(s: text) -> i64:
         result = 0 - result
     return result
 
+# Immutable pre-main singletons for common unit enum variants. Initialized
+# strictly single-threaded during module startup before main() begins, so
+# concurrent worker threads only perform read-only accesses (zero data races).
+# `_HTTP_ENUM_INIT_SENTINEL` is computed via `http_status_code(_CACHED_STATUS_NOT_FOUND)`
+# AFTER all cached singletons, so it stays .bss-zero (0 != 404) if another
+# module's global initializer calls `HttpResponse.ok(...)` before this module
+# has finished initializing.
+val _CACHED_METHOD_GET: HttpMethod = HttpMethod.Get
+val _CACHED_METHOD_POST: HttpMethod = HttpMethod.Post
+val _CACHED_METHOD_PUT: HttpMethod = HttpMethod.Put
+val _CACHED_METHOD_DELETE: HttpMethod = HttpMethod.Delete
+val _CACHED_METHOD_PATCH: HttpMethod = HttpMethod.Patch
+val _CACHED_METHOD_HEAD: HttpMethod = HttpMethod.Head
+val _CACHED_METHOD_OPTIONS: HttpMethod = HttpMethod.Options
+val _CACHED_STATUS_OK: HttpStatus = HttpStatus.Ok
+val _CACHED_STATUS_FOUND: HttpStatus = HttpStatus.Found
+val _CACHED_STATUS_SEE_OTHER: HttpStatus = HttpStatus.SeeOther
+val _CACHED_STATUS_NOT_FOUND: HttpStatus = HttpStatus.NotFound
+val _HTTP_ENUM_INIT_SENTINEL: i32 = http_status_code(_CACHED_STATUS_NOT_FOUND)
+
+fn _types_ascii_eq_ignore_case(a: text, b: text) -> bool:
+    val n = a.byte_len()
+    if n != b.byte_len():
+        return false
+    var i: i64 = 0
+    while i < n:
+        var ca = a.byte_at(i) as i64
+        if ca >= 65 and ca <= 90:
+            ca = ca + 32
+        var cb = b.byte_at(i) as i64
+        if cb >= 65 and cb <= 90:
+            cb = cb + 32
+        if ca != cb:
+            return false
+        i = i + 1
+    true
+
+fn _types_ascii_eq_lower(s: text, lower: text) -> bool:
+    val n = s.byte_len()
+    if n != lower.byte_len():
+        return false
+    var i: i64 = 0
+    while i < n:
+        var b = s.byte_at(i) as i64
+        if b >= 65 and b <= 90:
+            b = b + 32
+        if b != (lower.byte_at(i) as i64):
+            return false
+        i = i + 1
+    true
+
 class HttpRequest:
     method: HttpMethod
     path: text
@@ -266,16 +327,14 @@ class HttpRequest:
         )
 
     fn header(name: text) -> text:
-        val lower_name = name.to_lower()
         for pair in self.headers:
-            if pair.0.to_lower() == lower_name:
+            if _types_ascii_eq_ignore_case(pair.0, name):
                 return pair.1
         return ""
 
     fn has_header(name: text) -> bool:
-        val lower_name = name.to_lower()
         for pair in self.headers:
-            if pair.0.to_lower() == lower_name:
+            if _types_ascii_eq_ignore_case(pair.0, name):
                 return true
         return false
 
@@ -360,42 +419,42 @@ class HttpResponse:
 
     static fn ok(body: text) -> HttpResponse:
         HttpResponse(
-            status: HttpStatus.Ok,
+            status: if _HTTP_ENUM_INIT_SENTINEL == 404: _CACHED_STATUS_OK else: HttpStatus.Ok,
             headers: [("Content-Type", "text/plain; charset=utf-8")],
             body: body
         )
 
     static fn json(body: text) -> HttpResponse:
         HttpResponse(
-            status: HttpStatus.Ok,
+            status: if _HTTP_ENUM_INIT_SENTINEL == 404: _CACHED_STATUS_OK else: HttpStatus.Ok,
             headers: [("Content-Type", "application/json; charset=utf-8")],
             body: body
         )
 
     static fn html(body: text) -> HttpResponse:
         HttpResponse(
-            status: HttpStatus.Ok,
+            status: if _HTTP_ENUM_INIT_SENTINEL == 404: _CACHED_STATUS_OK else: HttpStatus.Ok,
             headers: [("Content-Type", "text/html; charset=utf-8")],
             body: body
         )
 
     static fn redirect(url: text) -> HttpResponse:
         HttpResponse(
-            status: HttpStatus.Found,
+            status: if _HTTP_ENUM_INIT_SENTINEL == 404: _CACHED_STATUS_FOUND else: HttpStatus.Found,
             headers: [("Location", url)],
             body: ""
         )
 
     static fn see_other(url: text) -> HttpResponse:
         HttpResponse(
-            status: HttpStatus.SeeOther,
+            status: if _HTTP_ENUM_INIT_SENTINEL == 404: _CACHED_STATUS_SEE_OTHER else: HttpStatus.SeeOther,
             headers: [("Location", url)],
             body: ""
         )
 
     static fn not_found() -> HttpResponse:
         HttpResponse(
-            status: HttpStatus.NotFound,
+            status: if _HTTP_ENUM_INIT_SENTINEL == 404: _CACHED_STATUS_NOT_FOUND else: HttpStatus.NotFound,
             headers: [("Content-Type", "text/plain; charset=utf-8")],
             body: "404 Not Found"
         )
@@ -414,16 +473,15 @@ class HttpResponse:
     me with_content_type(ct: text) -> HttpResponse:
         var new_headers: [(text, text)] = []
         for pair in self.headers:
-            if pair.0.to_lower() != "content-type":
+            if not _types_ascii_eq_lower(pair.0, "content-type"):
                 new_headers.push(pair)
         new_headers.push(("Content-Type", ct))
         self.headers = new_headers
         return self
 
     fn header(name: text) -> text:
-        val lower_name = name.to_lower()
         for pair in self.headers:
-            if pair.0.to_lower() == lower_name:
+            if _types_ascii_eq_ignore_case(pair.0, name):
                 return pair.1
         ""
 

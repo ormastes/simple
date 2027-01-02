@@ -1,0 +1,45 @@
+"""
+## Purpose and audience
+Purpose: Prevention for `net_client_empty_tls_lists_stay_2026-12-27` — the slot
+keeps its TLS buffers when they are empty. What one connection left in them must
+still never reach the next one that gets the slot.
+"""
+# @req: REQ-SIMPLEOS-ADV-NET-TLS
+# @cover src/lib/nogc_async_mut/net_service/client.spl
+
+use std.spec.*
+use std.nogc_async_mut.net_service.client.{NetClient, NET_SLOT_SPAN, net_client_limits_default}
+
+fn fill(client: NetClient, s: i64):
+    client.sockets[s].tls_in = [1u8, 2u8, 3u8]
+    client.sockets[s].tls_in_off = 2
+    client.sockets[s].tls_out = [4u8, 5u8]
+    client.sockets[s].tls_out_off = 1
+
+fn left_in(client: NetClient, s: i64) -> text:
+    val it = client.sockets[s]
+    "{it.tls_in.len()} {it.tls_in_off} {it.tls_out.len()} {it.tls_out_off}"
+
+describe "a NetClient slot that is used again":
+    it "has empty TLS buffers after the connection was released":
+        val client = NetClient.standalone(net_client_limits_default())
+        val s = client._install_socket(-1, [104u8], 0, 1) % NET_SLOT_SPAN
+        fill(client, s)
+        expect(left_in(client, s)).to_equal("3 2 2 1")
+        client._release_socket_tls(s, false)
+        expect(left_in(client, s)).to_equal("0 0 0 0")
+
+    it "has empty TLS buffers when the next connection is installed":
+        val client = NetClient.standalone(net_client_limits_default())
+        val s = client._install_socket(-1, [104u8], 0, 1) % NET_SLOT_SPAN
+        fill(client, s)
+        client.sockets[s].conn = 0
+        expect(client._install_socket(-1, [104u8], 0, 1) % NET_SLOT_SPAN).to_equal(s)
+        expect(left_in(client, s)).to_equal("0 0 0 0")
+
+    it "takes new bytes after it was emptied":
+        val client = NetClient.standalone(net_client_limits_default())
+        val s = client._install_socket(-1, [104u8], 0, 1) % NET_SLOT_SPAN
+        client._release_socket_tls(s, false)
+        fill(client, s)
+        expect(left_in(client, s)).to_equal("3 2 2 1")

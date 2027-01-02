@@ -152,6 +152,10 @@ pub struct Lowerer {
     pub(super) global_init_functions: HashMap<String, String>,
     /// Set of globals that are defined locally in this module (not imported).
     pub(super) local_globals: HashSet<String>,
+    /// Set of module-level value bindings (`val`/`var`/`const`/`static`), as
+    /// opposed to declared functions or type constructors. Calling one with
+    /// named arguments is refused per Decision 35 (`[E-NAMED-ARG-FUNCTION-VALUE]`).
+    pub(super) module_value_globals: HashSet<String>,
     /// Set of globals that are immutable (val/const, not var).
     pub(super) immutable_globals: HashSet<String>,
     /// Set of function names that are marked with #[pure] (CTR-031)
@@ -501,6 +505,16 @@ pub struct Lowerer {
     /// by its own module's declaration, not the last one registered. See
     /// `doc/08_tracking/bug/seed_jit_extern_return_type_last_wins_2026-11-27.md`.
     pub(super) flatten_extern_owner_returns: HashMap<String, Vec<(Option<String>, TypeId)>>,
+    /// Flattened unit only: extern name -> (declaring owner, resolved parameter
+    /// types, resolved return type) for every `extern fn` declaration of that
+    /// name. Co-compiled modules may declare one runtime symbol with different
+    /// parameter shapes (e.g. `parser_types_expr.spl`'s
+    /// `rt_tuple_get<T>(tuple: i64, index: i64) -> T?` vs `rt_prims.spl`'s
+    /// `rt_tuple_get(pair: (i64, i64), index: i64) -> i64`). Without this, the
+    /// last declaration overwrites `extern_param_types` globally and MIR skips
+    /// unboxing an `any`-typed argument into a raw `i64` slot (bug
+    /// `seed_jit_check_refuses_every_file_with_a_type_name_2026-12-31`).
+    pub(super) flatten_extern_owner_params: HashMap<String, Vec<(Option<String>, Vec<TypeId>, TypeId)>>,
     /// Link symbols reserved by explicit runtime declarations. A same-named
     /// Simple function gets an owner-qualified implementation symbol, so an
     /// explicit call of the C target cannot bind the Simple definition.
@@ -830,6 +844,7 @@ impl Lowerer {
             global_init_structs: HashMap::new(),
             global_init_functions: HashMap::new(),
             local_globals: HashSet::new(),
+            module_value_globals: HashSet::new(),
             immutable_globals: HashSet::new(),
             pure_functions: HashSet::new(),
             proven_nonescaping_functions: HashSet::new(),
@@ -887,6 +902,7 @@ impl Lowerer {
             import_alias_bindings: HashMap::new(),
             flatten_fn_owners: HashMap::new(),
             flatten_extern_owner_returns: HashMap::new(),
+            flatten_extern_owner_params: HashMap::new(),
             runtime_link_symbols: HashSet::new(),
             flatten_extern_owner_links: HashMap::new(),
             flattened_extern_reexports: crate::value::ExternReexports::default(),
@@ -1016,6 +1032,7 @@ impl Lowerer {
             global_init_structs: HashMap::new(),
             global_init_functions: HashMap::new(),
             local_globals: HashSet::new(),
+            module_value_globals: HashSet::new(),
             immutable_globals: HashSet::new(),
             pure_functions: HashSet::new(),
             proven_nonescaping_functions: HashSet::new(),
@@ -1073,6 +1090,7 @@ impl Lowerer {
             import_alias_bindings: HashMap::new(),
             flatten_fn_owners: HashMap::new(),
             flatten_extern_owner_returns: HashMap::new(),
+            flatten_extern_owner_params: HashMap::new(),
             runtime_link_symbols: HashSet::new(),
             flatten_extern_owner_links: HashMap::new(),
             flattened_extern_reexports: crate::value::ExternReexports::default(),
@@ -1225,6 +1243,7 @@ impl Lowerer {
             global_init_structs: HashMap::new(),
             global_init_functions: HashMap::new(),
             local_globals: HashSet::new(),
+            module_value_globals: HashSet::new(),
             immutable_globals: HashSet::new(),
             pure_functions: HashSet::new(),
             proven_nonescaping_functions: HashSet::new(),
@@ -1282,6 +1301,7 @@ impl Lowerer {
             import_alias_bindings: HashMap::new(),
             flatten_fn_owners: HashMap::new(),
             flatten_extern_owner_returns: HashMap::new(),
+            flatten_extern_owner_params: HashMap::new(),
             runtime_link_symbols: HashSet::new(),
             flatten_extern_owner_links: HashMap::new(),
             flattened_extern_reexports: crate::value::ExternReexports::default(),
@@ -1900,6 +1920,7 @@ impl Lowerer {
         // `doc/08_tracking/bug/flattened_lane_does_not_mangle_duplicate_function_names_2026-08-10.md`.
         self.flatten_fn_owners.clear();
         self.flatten_extern_owner_returns.clear();
+        self.flatten_extern_owner_params.clear();
         self.runtime_link_symbols.clear();
         self.flatten_extern_owner_links.clear();
         self.flattened_extern_reexports = crate::value::ExternReexports::default();
@@ -2095,6 +2116,33 @@ impl Lowerer {
             .iter()
             .find(|(owner, _)| *owner == self.current_function_owner)
             .map(|(_, ty)| *ty)
+    }
+
+    /// Full function signature (`HirType::Function { params, ret }`) of a call
+    /// to extern `name` as declared by the CALLING module when co-compiled
+    /// modules (or an imported extern) disagree on its parameter types.
+    ///
+    /// MIR's `callee_param_types` reads `HirType::Function` on `callee.ty`
+    /// before falling back to the flat `HirModule::extern_param_types` map, so
+    /// stamping this signature onto the call's `Global` callee keeps argument
+    /// coercion (e.g. unboxing `any -> i64` for `rt_tuple_get`) faithful to the
+    /// calling module's own declaration.
+    pub(super) fn owner_scoped_extern_fn_type(&mut self, name: &str) -> Option<TypeId> {
+        let decls = self.flatten_extern_owner_params.get(name)?;
+        let (params, ret) = decls
+            .iter()
+            .find(|(owner, _, _)| *owner == self.current_function_owner)
+            .map(|(_, params, ret)| (params.clone(), *ret))?;
+        let flat_differs = self
+            .module
+            .extern_param_types
+            .get(name)
+            .is_some_and(|flat| flat != &params);
+        let owners_differ = decls.iter().any(|(_, other_params, _)| other_params != &params);
+        if !flat_differs && !owners_differ {
+            return None;
+        }
+        Some(self.module.types.register(crate::hir::HirType::Function { params, ret }))
     }
 
     /// Resolve an explicit C alias from the module that wrote the reference.

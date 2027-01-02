@@ -2425,6 +2425,10 @@ number and all of them run before anything that may write or release a record. W
 matter, so no callee has to be judged. It passes only the node kinds it names. Two traps: a call may sit under a field
 (`h.give().g`) or be a field name without parentheses, and a call evaluates its arguments in an order of its own.
 Spec: `val_record_read_before_write_spec`.
+A call between the binding and the last read is allowed when `rsf_call_leaves_layout_alone_v1` proves that it writes no such
+record. That walk sees child nodes only. The default of an omitted field is no child node of the constructor, yet it runs
+there: `rsf_construction_runs_no_code_v1` refuses every type with a default that is not a plain literal, and every class.
+Spec: `val_record_harmless_call_no_copy_prevention_spec`.
 
 ## Seed: does a call make the loop copy its list (2026-12-31)
 

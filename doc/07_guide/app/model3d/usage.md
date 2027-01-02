@@ -48,3 +48,11 @@ simple model3d view part.scene.sdn --do "iso left cut-x pick:128,96 wider hide" 
 Parts of the engineering application come here with
 `partdown build <file> --out part.scene.sdn` (repository `ormastes/simple-engineering`,
 `docs/partdown.md`).
+
+## Stopping the tool
+
+`render`, `view --out` and `gen` write the new file beside the old one and swap them at the
+end. Stopped halfway, they leave the previous file whole, and at most a leftover named
+`<file>.tmp.<process>.<number>` that can be deleted. Pipes, devices, and files in a folder that
+may not be written have no such protection. Other hard links to a swapped file keep the old
+content.

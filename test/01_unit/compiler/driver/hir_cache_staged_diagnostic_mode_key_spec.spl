@@ -7,7 +7,8 @@
 Purpose: pin that the HIR cache key separates the staged-diagnostic modes
 that HIR lowering reads from the environment (`SIMPLE_CHAR_CONDITION`,
 `SIMPLE_CHAR_INT_CONTEXT`, `SIMPLE_CASE_NONE_SCALAR`, and the
-`SIMPLE_SAFETY_PROFILE` values that force them), so an entry lowered in warn
+`SIMPLE_SAFETY_PROFILE` values that force them) and the text index switch
+(`SIMPLE_TEXT_INDEX_CHAR`), so an entry lowered in warn
 mode is never served to an error-mode build. Audience: compiler engineers
 maintaining `src/compiler/80.driver/driver_hir_cache.spl`.
 
@@ -41,15 +42,15 @@ use compiler.driver.driver_hir_cache.{hir_cache_key}
 
 val KEY_SRC: text = "test/fixtures/compiler/hir_cache_source_identity/left.spl"
 val KEY_CLOSURE: text = "staged-diagnostic-mode-frozen-closure"
-val MODE_NAMES: [text] = ["SIMPLE_CHAR_CONDITION", "SIMPLE_CHAR_INT_CONTEXT", "SIMPLE_CASE_NONE_SCALAR", "SIMPLE_SAFETY_PROFILE"]
+val MODE_NAMES: [text] = ["SIMPLE_CHAR_CONDITION", "SIMPLE_CHAR_INT_CONTEXT", "SIMPLE_CASE_NONE_SCALAR", "SIMPLE_SAFETY_PROFILE", "SIMPLE_TEXT_INDEX_CHAR"]
 
-fn key_with(name: text, value: text) -> text:
+fn key_with(name: text, value: text?) -> text:
     var saved: [(text, text?)] = []
     for mode_name in MODE_NAMES:
         saved.push((mode_name, env_get(mode_name)))
         env_remove_process(mode_name)
-    if value != "":
-        env_set(name, value)
+    if val configured = value:
+        env_set(name, configured)
     val key = hir_cache_key(KEY_SRC, KEY_CLOSURE, false)
     for entry in saved:
         if entry.1.?:
@@ -64,19 +65,35 @@ describe "HIR cache key and staged diagnostic modes":
     it "separates SIMPLE_CHAR_CONDITION=error from the default":
         # @req: REQ-SSPEC-UNIT
         step("char condition error mode gets its own key")
-        expect(key_with("SIMPLE_CHAR_CONDITION", "error") == key_with("SIMPLE_CHAR_CONDITION", "")).to_equal(false)
+        expect(key_with("SIMPLE_CHAR_CONDITION", Some("error")) == key_with("SIMPLE_CHAR_CONDITION", None)).to_equal(false)
 
     it "separates the SIMPLE_CHAR_INT_CONTEXT=warn opt-down from its error default":
         # @req: REQ-SSPEC-UNIT
         step("char int context warn mode gets its own key")
-        expect(key_with("SIMPLE_CHAR_INT_CONTEXT", "warn") == key_with("SIMPLE_CHAR_INT_CONTEXT", "")).to_equal(false)
+        expect(key_with("SIMPLE_CHAR_INT_CONTEXT", Some("warn")) == key_with("SIMPLE_CHAR_INT_CONTEXT", None)).to_equal(false)
 
     it "separates the SIMPLE_CASE_NONE_SCALAR=warn opt-down from its error default":
         # @req: REQ-SSPEC-UNIT
         step("case None on a scalar warn mode gets its own key")
-        expect(key_with("SIMPLE_CASE_NONE_SCALAR", "warn") == key_with("SIMPLE_CASE_NONE_SCALAR", "")).to_equal(false)
+        expect(key_with("SIMPLE_CASE_NONE_SCALAR", Some("warn")) == key_with("SIMPLE_CASE_NONE_SCALAR", None)).to_equal(false)
 
     it "separates the critical profile, which forces the char checks to error":
         # @req: REQ-SSPEC-UNIT
         step("critical profile gets its own key")
-        expect(key_with("SIMPLE_SAFETY_PROFILE", "critical") == key_with("SIMPLE_SAFETY_PROFILE", "")).to_equal(false)
+        expect(key_with("SIMPLE_SAFETY_PROFILE", Some("critical")) == key_with("SIMPLE_SAFETY_PROFILE", None)).to_equal(false)
+
+    it "keys the normalized text index mode":
+        # @req: REQ-SSPEC-UNIT
+        step("unset and explicitly empty both share the default text mode key")
+        val unset = key_with("SIMPLE_TEXT_INDEX_CHAR", None)
+        val empty = key_with("SIMPLE_TEXT_INDEX_CHAR", Some(""))
+        val text_mode = key_with("SIMPLE_TEXT_INDEX_CHAR", Some("0"))
+        val char_mode = key_with("SIMPLE_TEXT_INDEX_CHAR", Some("1"))
+        expect(unset == text_mode).to_equal(true)
+        expect(empty == text_mode).to_equal(true)
+        expect(key_with("SIMPLE_TEXT_INDEX_CHAR", Some("false")) == text_mode).to_equal(true)
+        expect(key_with("SIMPLE_TEXT_INDEX_CHAR", Some("off")) == text_mode).to_equal(true)
+        step("char mode has a separate key and its aliases share it")
+        expect(unset == char_mode).to_equal(false)
+        expect(key_with("SIMPLE_TEXT_INDEX_CHAR", Some("true")) == char_mode).to_equal(true)
+        expect(key_with("SIMPLE_TEXT_INDEX_CHAR", Some("on")) == char_mode).to_equal(true)

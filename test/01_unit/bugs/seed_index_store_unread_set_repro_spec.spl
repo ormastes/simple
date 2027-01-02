@@ -1,0 +1,54 @@
+# @req REQ-SSPEC-UNIT
+# @tag: unit, compiler, seed, jit
+# @cover src/compiler_rust/compiler/src/codegen/instr/calls.rs
+# Reproducer spec for seed_index_store_known_by_missing_result_2026-12-23.
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run, file_write, dir_create_all}
+use app.io.sysinfo_ops.{getpid}
+
+describe "Seed JIT keeps unread a.set(9, v) non-trapping across all array writers":
+    it "allows unread out-of-range a.set(9, v) to continue for i64, u8, bool, text, u32, u64, f64, and generic arrays":
+        val bin = simple_binary()
+        val root = "build/tmp/jit_index_store_repro_{getpid()}"
+        expect(dir_create_all(root)).to_equal(true)
+        val probe = root + "/unread_set_all_writers.spl"
+        val src = "fn main() -> i64:\n" +
+            "    var ai: [i64] = [10, 20, 30]\n" +
+            "    ai.set(9, 99)\n" +
+            "    if ai.len() != 3 or ai[0] != 10 or ai[2] != 30: return 1\n" +
+            "    var au8: [u8] = [1, 2, 3]\n" +
+            "    au8.set(9, 99)\n" +
+            "    if au8.len() != 3 or au8[0] != 1 or au8[2] != 3: return 2\n" +
+            "    var ab: [bool] = [true, false, true]\n" +
+            "    ab.set(9, false)\n" +
+            "    if ab.len() != 3 or not ab[0] or ab[1] or not ab[2]: return 3\n" +
+            "    var at: [text] = [\"a\", \"b\", \"c\"]\n" +
+            "    at.set(9, \"z\")\n" +
+            "    if at.len() != 3 or at[0] != \"a\" or at[2] != \"c\": return 4\n" +
+            "    var au32: [u32] = [1, 2, 3]\n" +
+            "    au32.set(9, 99)\n" +
+            "    if au32.len() != 3 or au32[0] != 1 or au32[2] != 3: return 5\n" +
+            "    var au64: [u64] = [1, 2, 3]\n" +
+            "    au64.set(9, 99)\n" +
+            "    if au64.len() != 3 or au64[0] != 1 or au64[2] != 3: return 6\n" +
+            "    var af: [f64] = [1.0, 2.0, 3.0]\n" +
+            "    af.set(9, 9.0)\n" +
+            "    if af.len() != 3 or af[0] != 1.0 or af[2] != 3.0: return 7\n" +
+            "    var ag: [any] = [10, 20, 30]\n" +
+            "    ag.set(9, 99)\n" +
+            "    if ag.len() != 3: return 8\n" +
+            "    0\n"
+        expect(file_write(probe, src)).to_equal(true)
+
+        val (_, _, code_jit) = process_run(
+            "env",
+            ["SIMPLE_LIB=src", "SIMPLE_EXECUTION_MODE=jit", bin, "run", probe]
+        )
+        expect(code_jit).to_equal(0)
+
+        val (_, _, code_interp) = process_run(
+            "env",
+            ["SIMPLE_LIB=src", "SIMPLE_EXECUTION_MODE=interpreter", bin, "run", probe]
+        )
+        expect(code_interp).to_equal(0)

@@ -1,0 +1,127 @@
+# @cover src/lib/nogc_async_mut/engine/physics/joints3d.spl
+# @req REQ-SSPEC-UNIT
+"""
+# 3D Light-to-Turn Joint Chain Prevention Suite
+
+Prevention tests for `physics_joints3d_unstable_light_to_turn_2027_01_02`:
+1. Verifies long and extreme-lever light-to-turn chains (2 and 12 balls of 1 cm and 5 cm,
+   0.25 m and 1.0 m levers, 60 Hz and 120 Hz, 2 substeps) with `add_sphere_collider` stay
+   bounded and finite with zero damping.
+2. Verifies small-inertia box chains also stay stable.
+3. Verifies well-resolved bodies remain untouched: exact free two-body angular momentum
+   (`-4.0`, tol `1e-9`) and energy (`11.2`, tol `1e-6`) conservation.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.engine.ids.{NodeId, RawHandle}
+use std.common.math.{math_abs, math_sqrt}
+use std.nogc_async_mut.engine.physics.config.{default_physics_config_3d, Vec3}
+use std.nogc_async_mut.engine.physics.world3d.{PhysicsWorld3D}
+
+fn node(idx: i64) -> NodeId:
+    NodeId(raw: RawHandle.new(idx, 1))
+
+fn within(actual: f64, expected: f64, tol: f64) -> bool:
+    math_abs(actual - expected) < tol
+
+fn run_sphere_chain(n: i64, radius: f64, lever: f64, hz: f64, seconds: f64) -> f64:
+    val dt = 1.0 / hz
+    val steps = (seconds * hz) as i64
+    var config = default_physics_config_3d()
+    config.gravity = Vec3(x: 0.0, y: -9.81, z: 0.0)
+    config.fixed_timestep = dt
+    config.sub_steps = 2
+    var world = PhysicsWorld3D.create(config)
+    val _ = world.add_static_body(node(1), 0.0, 0.0, 0.0)
+    val spacing = 2.0 * lever
+    for k in 0..n:
+        val id = 2 + k
+        val x = lever + (k as f64) * spacing
+        val b = world.add_dynamic_body(node(id), x, 0.0, 0.0, 1.0)
+        val _ = world.add_sphere_collider(node(id), radius)
+        world.bodies.linear_damping[b] = 0.0
+        world.bodies.angular_damping[b] = 0.0
+        val _ = world.add_ball_joint(node(id - 1), node(id), (k as f64) * spacing, 0.0, 0.0)
+    var max_v = 0.0
+    for _s in 0..steps:
+        world.fixed_step(dt)
+        for k in 0..n:
+            val v = world.get_velocity(node(2 + k))
+            val sp = math_sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+            if sp != sp or sp > max_v:
+                max_v = sp
+    max_v
+
+describe "PhysicsWorld3D light-to-turn joint chain prevention":
+    it "stabilizes extreme 1 cm and 5 cm sphere chains across 60 Hz and 120 Hz and long levers":
+        step("Run 2-body and 12-body chains at 1 cm and 5 cm radii on 0.25 m and 1.0 m levers")
+        val cases = [
+            (2, 0.01, 0.25, 120.0),
+            (2, 0.01, 1.0, 60.0),
+            (5, 0.05, 0.25, 60.0),
+            (12, 0.01, 1.0, 60.0),
+            (12, 0.01, 1.0, 120.0)
+        ]
+        for c in cases:
+            val mv = run_sphere_chain(c.0, c.1, c.2, c.3, 1.5)
+            expect(mv == mv).to_equal(true)
+            expect(mv < 50.0).to_equal(true)
+
+    it "stabilizes small-inertia box chains on long levers":
+        step("Run a 5-body chain of 0.05 m half-extent boxes 0.5 m apart at 60 Hz")
+        val dt = 1.0 / 60.0
+        var config = default_physics_config_3d()
+        config.gravity = Vec3(x: 0.0, y: -9.81, z: 0.0)
+        config.fixed_timestep = dt
+        config.sub_steps = 2
+        var world = PhysicsWorld3D.create(config)
+        val _ = world.add_static_body(node(1), 0.0, 0.0, 0.0)
+        for k in 0..5:
+            val id = 2 + k
+            val b = world.add_dynamic_body(node(id), 0.25 + (k as f64) * 0.5, 0.0, 0.0, 1.0)
+            val _ = world.add_box_collider(node(id), 0.05, 0.05, 0.05)
+            world.bodies.linear_damping[b] = 0.0
+            world.bodies.angular_damping[b] = 0.0
+            val _ = world.add_ball_joint(node(id - 1), node(id), (k as f64) * 0.5, 0.0, 0.0)
+        var max_v = 0.0
+        for _s in 0..120:
+            world.fixed_step(dt)
+            for k in 0..5:
+                val v = world.get_velocity(node(2 + k))
+                val sp = math_sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+                if sp != sp or sp > max_v:
+                    max_v = sp
+        expect(max_v == max_v).to_equal(true)
+        expect(max_v < 25.0).to_equal(true)
+
+    it "preserves exact angular momentum and energy on well-resolved free ball-joint pairs":
+        step("Strike one of two free bodies of unit inertia and verify L=-4 and 2E=11.2")
+        val dt = 1.0 / 120.0
+        var config = default_physics_config_3d()
+        config.gravity = Vec3(x: 0.0, y: 0.0, z: 0.0)
+        config.velocity_iterations = 2
+        config.sub_steps = 1
+        var world = PhysicsWorld3D.create(config)
+        val _ = world.add_static_body(node(1), 0.0, 0.0, 0.0)
+        val b1 = world.add_dynamic_body(node(2), -1.0, 0.0, 0.0, 1.0)
+        val b2 = world.add_dynamic_body(node(3), 1.0, 0.0, 0.0, 3.0)
+        world.bodies.set_inverse_inertia(b1, [1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
+        world.bodies.set_inverse_inertia(b2, [1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
+        world.bodies.linear_damping[b1] = 0.0
+        world.bodies.angular_damping[b1] = 0.0
+        world.bodies.linear_damping[b2] = 0.0
+        world.bodies.angular_damping[b2] = 0.0
+        val _ = world.add_ball_joint(node(2), node(3), 0.0, 0.0, 0.0)
+        world.bodies.vel_y[b1] = 4.0
+        for _k in 0..120:
+            world.step(dt)
+        val a = world.get_velocity(node(2))
+        val b = world.get_velocity(node(3))
+        val pa = world.get_position(node(2))
+        val pb = world.get_position(node(3))
+        val wa = world.get_angular_velocity(node(2)).z
+        val wb = world.get_angular_velocity(node(3)).z
+        val turn = pa.x * a.y - pa.y * a.x + 3.0 * (pb.x * b.y - pb.y * b.x) + wa + wb
+        val two_e = a.x * a.x + a.y * a.y + 3.0 * (b.x * b.x + b.y * b.y) + wa * wa + wb * wb
+        expect(within(turn, -4.0, 0.000000001)).to_equal(true)
+        expect(within(two_e, 11.2, 0.000001)).to_equal(true)

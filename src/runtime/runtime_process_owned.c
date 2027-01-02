@@ -323,13 +323,20 @@ static RtOwnedTreeSample owned_sample_process_group(pid_t pgid) {
         if (member <= 0 || processes[i].kp_proc.p_stat == SZOMB) continue;
         sample.pids++;
         struct proc_taskinfo ti;
-        if (proc_pidinfo(member, PROC_PIDTASKINFO, 0, &ti, (int)sizeof(ti)) == (int)sizeof(ti)) {
-            sample.charge_bytes = owned_saturating_add_u64(sample.charge_bytes, (uint64_t)ti.pti_resident_size);
-        }
+        memset(&ti, 0, sizeof(ti));
+        int ti_ok = proc_pidinfo(member, PROC_PIDTASKINFO, 0, &ti, (int)sizeof(ti)) == (int)sizeof(ti);
+        uint64_t mem_bytes = ti_ok ? (uint64_t)ti.pti_resident_size : 0;
         struct rusage_info_v2 ri;
+        memset(&ri, 0, sizeof(ri));
         if (proc_pid_rusage(member, RUSAGE_INFO_V2, (rusage_info_t*)&ri) == 0) {
+            if ((uint64_t)ri.ri_phys_footprint > mem_bytes) {
+                mem_bytes = (uint64_t)ri.ri_phys_footprint;
+            }
             sample.io_read_bytes = owned_saturating_add_u64(sample.io_read_bytes, ri.ri_diskio_bytesread);
             sample.io_write_bytes = owned_saturating_add_u64(sample.io_write_bytes, ri.ri_diskio_byteswritten);
+        }
+        if (mem_bytes > 0) {
+            sample.charge_bytes = owned_saturating_add_u64(sample.charge_bytes, mem_bytes);
         }
     }
     RT_OWNED_HOST_FREE(processes);
@@ -7763,8 +7770,14 @@ static bool owned_win_run_bounded_v2_impl(const char* cmd, const char* const* ar
             obs_v2->io_write_bytes = (int64_t)acct.IoInfo.WriteTransferCount;
             obs_v2->total_processes = (int64_t)acct.BasicInfo.TotalProcesses;
             obs_v2->active_processes_at_exit = (int64_t)acct.BasicInfo.ActiveProcesses;
-            obs_v2->pids_peak = obs_v2->total_processes > peak_live_procs
-                ? obs_v2->total_processes : peak_live_procs;
+            int64_t concurrent_peak = peak_live_procs;
+            if (obs_v2->active_processes_at_exit > concurrent_peak) {
+                concurrent_peak = obs_v2->active_processes_at_exit;
+            }
+            if (concurrent_peak == 0 && obs_v2->total_processes > 0) {
+                concurrent_peak = 1;
+            }
+            obs_v2->pids_peak = concurrent_peak;
             obs_v2->evidence_flags |= RT_PROCESS_EVIDENCE_DIRECT_CHILD_RUSAGE |
                                       RT_PROCESS_EVIDENCE_TREE_PIDS;
         }

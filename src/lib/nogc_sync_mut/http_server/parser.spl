@@ -6,11 +6,19 @@
 
 use std.nogc_sync_mut.io.tcp.{TcpStream}
 use std.nogc_sync_mut.io.external_text_io.{io_legacy_utf8}
+use std.nogc_sync_mut.sosix.network.{sosix_tcp_read, sosix_tcp_set_read_timeout}
+use std.nogc_sync_mut.sosix.time.sosix_time_now_unix_micros
+use std.nogc_sync_mut.sffi.host_heap.{heap_arrays_owned_by_value, heap_release_sole_u8_array, heap_release_sole_array}
+use std.nogc_async_mut.sffi.transient.{transient_session_heap_live_v1, transient_array_scope_state_v1}
+use std.common.string_core.{string_free}
+use std.common.text_bytes.{utf8_bytes_valid, bytes_to_text}
 use std.common.base_encoding.{base_encoding_facade_bytes_to_text_lossy}
 use std.common.net.http_core.{request_path_form, request_authority_error}
 use std.nogc_sync_mut.http_server.types.{
-    HttpRequest, HttpMethod, http_method_from_text
+    HttpRequest, HttpResponse, HttpMethod, HttpStatus, http_method_from_text, http_method_to_text
 }
+use std.nogc_sync_mut.http_server.router.{Route, Router, match_static_route_path_bytes}
+use std.nogc_sync_mut.http_server.response.{write_response_limited_for_method_fd, write_error_limited_fd}
 # Shared protocol core — single source of truth for limits and header policy
 # across the sync and async servers (see src/lib/common/net/http_core.spl).
 # `export use` so existing importers of this module keep seeing the limit
@@ -69,8 +77,56 @@ class HttpScalarLineOwnedV1:
 fn _scalar_line(ahead: HttpScalarReadAheadV1, line: text, status: i32, error: text) -> HttpScalarLineOwnedV1:
     HttpScalarLineOwnedV1(ahead: ahead, line: line, status: status, error: error)
 
+val _PARSER_EMPTY_BYTES: [u8] = []
+
+fn _can_manual_free_in_parser() -> bool:
+    if heap_arrays_owned_by_value():
+        return false
+    if transient_session_heap_live_v1():
+        return false
+    if transient_array_scope_state_v1() != 0:
+        return false
+    true
+
+fn _release_sole_u8_array(bytes: [u8]):
+    if bytes.len() == 0 or not _can_manual_free_in_parser():
+        return
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_u8_array(bytes)
+
+fn _release_private_error_headers(headers: [(text, text)]):
+    if headers.len() == 0 or not _can_manual_free_in_parser():
+        return
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_array(headers)
+
+fn _dispatch_and_write_fd(fd: i64, router: Router, req: HttpRequest, max_response_bytes: i64) -> bool:
+    val resp = router.dispatch(req)
+    write_response_limited_for_method_fd(
+        fd, resp, http_method_to_text(req.method), max_response_bytes, true, false)
+
+fn _parser_error_status(message: text) -> HttpStatus:
+    if message.starts_with("413"):
+        return HttpStatus.PayloadTooLarge
+    if message.starts_with("417"):
+        return HttpStatus.ExpectationFailed
+    if message.starts_with("431"):
+        return HttpStatus.RequestHeaderFieldsTooLarge
+    if message.starts_with("501"):
+        return HttpStatus.NotImplemented
+    if message.starts_with("408"):
+        return HttpStatus.BadRequest
+    HttpStatus.BadRequest
+
+fn _release_sole_text(s: text):
+    if s == "" or not _can_manual_free_in_parser():
+        return
+    val _ = string_free(s)
+
 fn _scalar_decode_line(ahead: HttpScalarReadAheadV1, bytes: [u8]) -> HttpScalarLineOwnedV1:
-    match io_legacy_utf8(bytes):
+    val decoded = io_legacy_utf8(bytes)
+    _release_sole_u8_array(bytes)
+    match decoded:
         Ok(value): _scalar_line(ahead, value, SCALAR_LINE_OK, "")
         Err(message): _scalar_line(ahead, "", SCALAR_LINE_ERROR, message)
 
@@ -82,11 +138,20 @@ fn _scalar_read_line(stream: TcpStream, ahead: HttpScalarReadAheadV1, max_bytes:
     var bytes: [u8] = []
     loop:
         if out.cursor >= out.chunk.len():
+            val prev_chunk = out.chunk
+            val prev_chunk_text = out.chunk_text
+            out.chunk = _PARSER_EMPTY_BYTES
+            out.chunk_text = ""
+            out.chunk_text_ok = false
+            _release_sole_u8_array(prev_chunk)
+            _release_sole_text(prev_chunk_text)
             match stream.read(SCALAR_READ_CHUNK):
                 Err(e):
+                    _release_sole_u8_array(bytes)
                     return _scalar_line(out, "", SCALAR_LINE_ERROR, "{e}")
                 Ok(chunk):
                     if chunk.len() == 0:
+                        _release_sole_u8_array(chunk)
                         if bytes.len() == 0:
                             return _scalar_line(out, "", SCALAR_LINE_EOF, "end of stream")
                         return _scalar_decode_line(out, bytes)
@@ -131,7 +196,13 @@ fn _scalar_read_line(stream: TcpStream, ahead: HttpScalarReadAheadV1, max_bytes:
         if b == 10u8:
             return _scalar_decode_line(out, bytes)
         if bytes.len() > max_bytes:
-            return _scalar_line(out, "", SCALAR_LINE_TOO_LONG, "{bytes.len()}")
+            val bad_len = bytes.len()
+            _release_sole_u8_array(bytes)
+            return _scalar_line(out, "", SCALAR_LINE_TOO_LONG, "{bad_len}")
+
+fn _release_ahead(ahead: HttpScalarReadAheadV1):
+    _release_sole_u8_array(ahead.chunk)
+    _release_sole_text(ahead.chunk_text)
 
 # Exactly `count` body bytes: buffered read-ahead first, then the socket.
 fn _scalar_read_body(stream: TcpStream, ahead: HttpScalarReadAheadV1, count: i64) -> Result<[u8], text>:
@@ -238,31 +309,38 @@ fn parse_request(stream: TcpStream) -> Result<HttpRequest, text>:
 fn parse_request_with_limits(stream: TcpStream, max_request_line: i32, max_header_count: i32, max_header_line: i32, max_body: i32) -> Result<HttpRequest, text>:
     return parse_request_with_policy_limits(stream, max_request_line, max_header_count, max_header_line, max_body, max_header_count + 1)
 
-fn parse_request_with_policy_limits(stream: TcpStream, max_request_line: i32, max_header_count: i32, max_header_line: i32, max_body: i32, max_read_iters: i32) -> Result<HttpRequest, text>:
+fn _parse_request_with_initial_chunk(stream: TcpStream, initial_chunk: [u8], max_request_line: i32, max_header_count: i32, max_header_line: i32, max_body: i32, max_read_iters: i32) -> Result<HttpRequest, text>:
     if max_request_line <= 0 or max_header_count < 0 or max_header_line <= 0 or max_body < 0 or max_read_iters <= 0:
+        _release_sole_u8_array(initial_chunk)
         return Err("400 Invalid parser limits")
-    var ahead = HttpScalarReadAheadV1(chunk: [], cursor: 0, chunk_text: "", chunk_text_ok: false)
+    var ahead = HttpScalarReadAheadV1(chunk: initial_chunk, cursor: 0, chunk_text: "", chunk_text_ok: false)
     val first = _scalar_read_line(stream, ahead, (max_request_line as i64) + 2)
     ahead = first.ahead
     if first.status == SCALAR_LINE_TOO_LONG:
+        _release_ahead(ahead)
         _drain_oversized_input(stream)
         return Err("431 Request line too long: {first.error} bytes")
     if first.status != SCALAR_LINE_OK:
+        _release_ahead(ahead)
         return Err("Failed to read request line: {first.error}")
     val request_line = first.line
     # A newline-less line here means EOF mid-line (see RUNTIME_READ_LINE_CAP).
     if line_truncated_by_runtime(request_line):
+        _release_ahead(ahead)
         _drain_oversized_input(stream)
         return Err("431 Request line too long: truncated at {RUNTIME_READ_LINE_CAP} bytes without a newline")
     if not request_line.ends_with("\n"):
+        _release_ahead(ahead)
         return Err("400 Incomplete request line")
     val line = request_line_without_terminator(request_line)
     if line == "":
+        _release_ahead(ahead)
         return Err("Empty request line")
 
     # Count the request-line payload exactly in bytes. Trimming first would let
     # leading/trailing whitespace evade the configured byte bound.
     if line.byte_len() > max_request_line:
+        _release_ahead(ahead)
         _drain_oversized_input(stream)
         return Err("431 Request line too long: {line.byte_len()} bytes")
 
@@ -272,11 +350,14 @@ fn parse_request_with_policy_limits(stream: TcpStream, max_request_line: i32, ma
     val version = parsed.2
 
     if method_str == "" or raw_path == "" or not _method_supported(method_str):
+        _release_ahead(ahead)
         return Err("Malformed request line")
     if version != "HTTP/1.1" and version != "HTTP/1.0":
+        _release_ahead(ahead)
         return Err("Unsupported HTTP version")
 
     val method = http_method_from_text(method_str)
+    val canonical_version = if version == "HTTP/1.1": "HTTP/1.1" else: "HTTP/1.0"
 
     var path = raw_path
     var query = ""
@@ -292,26 +373,32 @@ fn parse_request_with_policy_limits(stream: TcpStream, max_request_line: i32, ma
     loop:
         read_iters = read_iters + 1
         if read_iters > max_read_iters:
+            _release_ahead(ahead)
             _drain_oversized_input(stream)
             return Err("408 Request header read iteration limit exceeded")
         val next = _scalar_read_line(stream, ahead, (max_header_line as i64) + 2)
         ahead = next.ahead
         if next.status == SCALAR_LINE_TOO_LONG:
+            _release_ahead(ahead)
             _drain_oversized_input(stream)
             return Err("431 Header line too long: {next.error} bytes")
         if next.status != SCALAR_LINE_OK:
             # EOF before the empty header terminator is incomplete
             # framing, not an implicit end-of-headers marker.
+            _release_ahead(ahead)
             return Err("400 Incomplete request headers")
         val header_line = next.line
         # A newline-less line here means EOF mid-line (see RUNTIME_READ_LINE_CAP).
         if line_truncated_by_runtime(header_line):
+            _release_ahead(ahead)
             _drain_oversized_input(stream)
             return Err("431 Header line too long: truncated at {RUNTIME_READ_LINE_CAP} bytes without a newline")
         if not header_line.ends_with("\n"):
+            _release_ahead(ahead)
             return Err("400 Incomplete request headers")
         val header_payload = request_line_without_terminator(header_line)
         if header_payload.byte_len() > max_header_line:
+            _release_ahead(ahead)
             _drain_oversized_input(stream)
             return Err("431 Header line too long: {header_payload.byte_len()} bytes")
         if header_payload == "":
@@ -319,21 +406,26 @@ fn parse_request_with_policy_limits(stream: TcpStream, max_request_line: i32, ma
         # AC-1 / finding 2: header count limit
         header_count = header_count + 1
         if header_count > max_header_count:
+            _release_ahead(ahead)
             _drain_oversized_input(stream)
             return Err("431 Too many headers: {header_count}")
         val field = sync_header_field_line_decision(header_payload)
         if field.0 != "":
+            _release_ahead(ahead)
             return Err(field.0)
         headers.push((field.1, field.2))
 
     val decision = headers_decision(headers, max_body)
     if decision.0 != "":
+        _release_ahead(ahead)
         return Err(decision.0)
-    val host_error = request_host_error(headers, version)
+    val host_error = request_host_error(headers, canonical_version)
     if host_error != "":
+        _release_ahead(ahead)
         return Err(host_error)
-    val authority_error = request_authority_error(headers, version, raw_path)
+    val authority_error = request_authority_error(headers, canonical_version, raw_path)
     if authority_error != "":
+        _release_ahead(ahead)
         return Err(authority_error)
     val content_length = decision.1
 
@@ -342,22 +434,572 @@ fn parse_request_with_policy_limits(stream: TcpStream, max_request_line: i32, ma
     if content_length > 0:
         match _scalar_read_body(stream, ahead, content_length as i64):
             Ok(data):
+                _release_ahead(ahead)
                 body_bytes = data
                 match request_body_decode(data, request_content_type(headers), false):
                     Ok(decoded): body = decoded
                     Err(error): return Err(error)
-            Err(error): return Err(error)
+            Err(error):
+                _release_ahead(ahead)
+                return Err(error)
+    else:
+        _release_ahead(ahead)
 
     return Ok(HttpRequest(
         method: method,
         path: path,
         query: query,
-        version: version,
+        version: canonical_version,
         headers: headers,
         body: body,
         remote_addr: "",
         body_bytes: body_bytes
     ))
+
+fn parse_request_with_policy_limits(stream: TcpStream, max_request_line: i32, max_header_count: i32, max_header_line: i32, max_body: i32, max_read_iters: i32) -> Result<HttpRequest, text>:
+    _parse_request_with_initial_chunk(stream, _PARSER_EMPTY_BYTES, max_request_line, max_header_count, max_header_line, max_body, max_read_iters)
+
+fn _chunk_matches_text(chunk: [u8], start: i64, end: i64, target: text) -> bool:
+    val len = end - start
+    if len != target.byte_len():
+        return false
+    var i: i64 = 0
+    while i < len:
+        if (chunk[(start + i) as i32] as i64) != (target.byte_at(i) as i64):
+            return false
+        i = i + 1
+    true
+
+fn _chunk_header_name_is_token(chunk: [u8], start: i64, end: i64) -> bool:
+    if start >= end:
+        return false
+    var i = start
+    while i < end:
+        val code = chunk[i as i32] as i64
+        val alpha = (code >= 65 and code <= 90) or (code >= 97 and code <= 122)
+        val digit = code >= 48 and code <= 57
+        val symbol = (
+            code == 33 or code == 35 or code == 36 or code == 37 or
+            code == 38 or code == 39 or code == 42 or code == 43 or
+            code == 45 or code == 46 or code == 94 or code == 95 or
+            code == 96 or code == 124 or code == 126
+        )
+        if not alpha and not digit and not symbol:
+            return false
+        i = i + 1
+    true
+
+fn _chunk_has_ctl_byte(chunk: [u8], start: i64, end: i64, allow_tab: bool) -> bool:
+    var i = start
+    while i < end:
+        val code = chunk[i as i32] as i64
+        if (code < 32 and (not allow_tab or code != 9)) or code == 127:
+            return true
+        i = i + 1
+    false
+
+fn _decode_chunk_slice_utf8(chunk: [u8], start: i64, end: i64) -> text?:
+    if start >= end:
+        return Some("")
+    var slice: [u8] = []
+    var i = start
+    while i < end:
+        slice.push(chunk[i as i32])
+        i = i + 1
+    if not utf8_bytes_valid(slice):
+        _release_sole_u8_array(slice)
+        return None
+    val decoded = bytes_to_text(slice)
+    _release_sole_u8_array(slice)
+    Some(decoded)
+
+fn _match_static_header_name(chunk: [u8], start: i64, end: i64) -> text:
+    val len = end - start
+    if len == 4:
+        if _chunk_matches_text(chunk, start, end, "Host"): return "Host"
+        if _chunk_matches_text(chunk, start, end, "host"): return "host"
+    elif len == 6:
+        if _chunk_matches_text(chunk, start, end, "Accept"): return "Accept"
+        if _chunk_matches_text(chunk, start, end, "Cookie"): return "Cookie"
+        if _chunk_matches_text(chunk, start, end, "Origin"): return "Origin"
+        if _chunk_matches_text(chunk, start, end, "Pragma"): return "Pragma"
+    elif len == 7:
+        if _chunk_matches_text(chunk, start, end, "Referer"): return "Referer"
+    elif len == 10:
+        if _chunk_matches_text(chunk, start, end, "Connection"): return "Connection"
+        if _chunk_matches_text(chunk, start, end, "connection"): return "connection"
+        if _chunk_matches_text(chunk, start, end, "User-Agent"): return "User-Agent"
+        if _chunk_matches_text(chunk, start, end, "user-agent"): return "user-agent"
+    elif len == 12:
+        if _chunk_matches_text(chunk, start, end, "Content-Type"): return "Content-Type"
+        if _chunk_matches_text(chunk, start, end, "content-type"): return "content-type"
+        if _chunk_matches_text(chunk, start, end, "X-Request-Id"): return "X-Request-Id"
+    elif len == 13:
+        if _chunk_matches_text(chunk, start, end, "Authorization"): return "Authorization"
+        if _chunk_matches_text(chunk, start, end, "Cache-Control"): return "Cache-Control"
+    elif len == 14:
+        if _chunk_matches_text(chunk, start, end, "Content-Length"): return "Content-Length"
+        if _chunk_matches_text(chunk, start, end, "content-length"): return "content-length"
+    elif len == 15:
+        if _chunk_matches_text(chunk, start, end, "Accept-Encoding"): return "Accept-Encoding"
+        if _chunk_matches_text(chunk, start, end, "Accept-Language"): return "Accept-Language"
+        if _chunk_matches_text(chunk, start, end, "X-Forwarded-For"): return "X-Forwarded-For"
+    elif len == 16:
+        if _chunk_matches_text(chunk, start, end, "X-Forwarded-Host"): return "X-Forwarded-Host"
+    elif len == 17:
+        if _chunk_matches_text(chunk, start, end, "X-Forwarded-Proto"): return "X-Forwarded-Proto"
+    ""
+
+fn _match_static_header_value(chunk: [u8], start: i64, end: i64) -> text:
+    val len = end - start
+    if len == 0:
+        return ""
+    if len == 3:
+        if _chunk_matches_text(chunk, start, end, "*/*"): return "*/*"
+    elif len == 5:
+        if _chunk_matches_text(chunk, start, end, "close"): return "close"
+    elif len == 10:
+        if _chunk_matches_text(chunk, start, end, "keep-alive"): return "keep-alive"
+        if _chunk_matches_text(chunk, start, end, "text/plain"): return "text/plain"
+    elif len == 16:
+        if _chunk_matches_text(chunk, start, end, "application/json"): return "application/json"
+    elif len == 24:
+        if _chunk_matches_text(chunk, start, end, "text/plain; charset=utf-8"): return "text/plain; charset=utf-8"
+    elif len == 31:
+        if _chunk_matches_text(chunk, start, end, "application/json; charset=utf-8"): return "application/json; charset=utf-8"
+    ""
+
+fn _fd_read_chunk_with_deadline(fd: i64, size: i64, read_deadline_us: i64) -> [u8]?:
+    if read_deadline_us > 0:
+        val remaining_ms = (read_deadline_us - sosix_time_now_unix_micros()) / 1000
+        if remaining_ms <= 0:
+            return None
+        val armed = unsafe(capabilities: [ffi]):
+            sosix_tcp_set_read_timeout(fd, remaining_ms)
+        if not armed:
+            return None
+    unsafe(capabilities: [ffi]):
+        sosix_tcp_read(fd, size)
+
+fn _fd_read_body_bytes(fd: i64, read_deadline_us: i64, chunk: [u8], cursor: i64, count: i64) -> Result<[u8], text>:
+    var body: [u8] = []
+    var i = cursor
+    val clen = chunk.len()
+    while i < clen and body.len() < count:
+        body.push(chunk[i as i32])
+        i = i + 1
+    _release_sole_u8_array(chunk)
+    while body.len() < count:
+        val remaining = count - body.len()
+        if val more = _fd_read_chunk_with_deadline(fd, remaining, read_deadline_us):
+            if more.len() == 0 or more.len() > remaining:
+                _release_sole_u8_array(more)
+                _release_sole_u8_array(body)
+                return Err("400 Failed to read request body")
+            if body.len() == 0 and more.len() == count:
+                return Ok(more)
+            for b in more:
+                body.push(b)
+            _release_sole_u8_array(more)
+        else:
+            _release_sole_u8_array(body)
+            return Err("400 Failed to read request body")
+    Ok(body)
+
+fn _drain_oversized_input_fd(fd: i64):
+    val deadline_us = sosix_time_now_unix_micros() + 100000
+    var drained: i64 = 0
+    while drained < OVERSIZED_DRAIN_CAP:
+        if val chunk = _fd_read_chunk_with_deadline(fd, SCALAR_READ_CHUNK, deadline_us):
+            val n = chunk.len()
+            _release_sole_u8_array(chunk)
+            if n == 0:
+                break
+            drained = drained + n
+        else:
+            break
+    val _ = unsafe(capabilities: [ffi]):
+        sosix_tcp_set_read_timeout(fd, -1)
+
+fn _parse_and_serve_from_single_chunk(
+    fd: i64,
+    read_deadline_us: i64,
+    chunk: [u8],
+    max_request_line: i32,
+    max_header_count: i32,
+    max_header_line: i32,
+    max_body: i32,
+    max_read_iters: i32,
+    router: Router,
+    host_hint: text,
+    remote_addr: text,
+    max_response_bytes: i64
+) -> bool:
+    val clen = chunk.len()
+    if clen == 0:
+        _release_sole_u8_array(chunk)
+        return write_error_limited_fd(fd, HttpStatus.BadRequest, "Failed to read request line: end of stream", max_response_bytes)
+
+    var scan: i64 = 0
+    var req_nl: i64 = -1
+    val req_line_cap = (max_request_line as i64) + 2
+    while scan < clen:
+        if (chunk[scan as i32] as i64) == 10:
+            req_nl = scan
+            break
+        scan = scan + 1
+        if scan > req_line_cap:
+            _release_sole_u8_array(chunk)
+            _drain_oversized_input_fd(fd)
+            return write_error_limited_fd(fd, HttpStatus.RequestHeaderFieldsTooLarge, "431 Request line too long: {scan} bytes", max_response_bytes)
+    if req_nl < 0:
+        var fallback_stream = TcpStream.from_accepted_fd(fd)
+        fallback_stream.read_deadline_us = read_deadline_us
+        match _parse_request_with_initial_chunk(
+            fallback_stream, chunk, max_request_line, max_header_count,
+            max_header_line, max_body, max_read_iters):
+            Ok(req):
+                var r = req
+                r.remote_addr = remote_addr
+                return _dispatch_and_write_fd(fd, router, r, max_response_bytes)
+            Err(error):
+                val msg = if error == "": "400 Request parser returned no request" else: error
+                return write_error_limited_fd(fd, _parser_error_status(msg), msg, max_response_bytes)
+
+    var probe = req_nl + 1
+    var hdr_block_complete = false
+    var probe_iters: i32 = 0
+    val hdr_line_cap = (max_header_line as i64) + 2
+    while probe < clen:
+        var nl: i64 = -1
+        var p = probe
+        while p < clen:
+            if (chunk[p as i32] as i64) == 10:
+                nl = p
+                break
+            p = p + 1
+            if (p - probe) > hdr_line_cap:
+                break
+        if nl < 0:
+            break
+        probe_iters = probe_iters + 1
+        if probe_iters > max_read_iters:
+            break
+        var line_end = nl
+        if line_end > probe and (chunk[(line_end - 1) as i32] as i64) == 13:
+            line_end = line_end - 1
+        if line_end == probe:
+            hdr_block_complete = true
+            break
+        probe = nl + 1
+
+    if not hdr_block_complete:
+        var fallback_stream = TcpStream.from_accepted_fd(fd)
+        fallback_stream.read_deadline_us = read_deadline_us
+        match _parse_request_with_initial_chunk(
+            fallback_stream, chunk, max_request_line, max_header_count,
+            max_header_line, max_body, max_read_iters):
+            Ok(req):
+                var r = req
+                r.remote_addr = remote_addr
+                return _dispatch_and_write_fd(fd, router, r, max_response_bytes)
+            Err(error):
+                val msg = if error == "": "400 Request parser returned no request" else: error
+                return write_error_limited_fd(fd, _parser_error_status(msg), msg, max_response_bytes)
+
+    var req_end = req_nl
+    if req_end > 0 and (chunk[(req_end - 1) as i32] as i64) == 13:
+        req_end = req_end - 1
+    if req_end == 0:
+        _release_sole_u8_array(chunk)
+        return write_error_limited_fd(fd, HttpStatus.BadRequest, "Empty request line", max_response_bytes)
+    if req_end > (max_request_line as i64):
+        _release_sole_u8_array(chunk)
+        _drain_oversized_input_fd(fd)
+        return write_error_limited_fd(fd, HttpStatus.RequestHeaderFieldsTooLarge, "431 Request line too long: {req_end} bytes", max_response_bytes)
+
+    if (chunk[0] as i64) == 32 or (chunk[(req_end - 1) as i32] as i64) == 32:
+        _release_sole_u8_array(chunk)
+        return write_error_limited_fd(fd, HttpStatus.BadRequest, "Malformed request line", max_response_bytes)
+    var sp1: i64 = -1
+    var sp2: i64 = -1
+    var extra_sp = false
+    var has_ctl = false
+    var ri: i64 = 0
+    while ri < req_end:
+        val b = chunk[ri as i32] as i64
+        if b < 32 or b == 127:
+            has_ctl = true
+            break
+        if b == 32:
+            if sp1 < 0:
+                sp1 = ri
+            elif sp2 < 0:
+                sp2 = ri
+            else:
+                extra_sp = true
+                break
+        ri = ri + 1
+    if has_ctl or extra_sp or sp1 <= 0 or sp2 <= sp1 + 1 or sp2 + 1 >= req_end:
+        _release_sole_u8_array(chunk)
+        return write_error_limited_fd(fd, HttpStatus.BadRequest, "Malformed request line", max_response_bytes)
+
+    var method = http_method_from_text("GET")
+    var method_ok = false
+    if _chunk_matches_text(chunk, 0, sp1, "GET"):
+        method_ok = true
+    elif _chunk_matches_text(chunk, 0, sp1, "POST"):
+        method = http_method_from_text("POST")
+        method_ok = true
+    elif _chunk_matches_text(chunk, 0, sp1, "PUT"):
+        method = http_method_from_text("PUT")
+        method_ok = true
+    elif _chunk_matches_text(chunk, 0, sp1, "DELETE"):
+        method = http_method_from_text("DELETE")
+        method_ok = true
+    elif _chunk_matches_text(chunk, 0, sp1, "PATCH"):
+        method = http_method_from_text("PATCH")
+        method_ok = true
+    elif _chunk_matches_text(chunk, 0, sp1, "HEAD"):
+        method = http_method_from_text("HEAD")
+        method_ok = true
+    elif _chunk_matches_text(chunk, 0, sp1, "OPTIONS"):
+        method = http_method_from_text("OPTIONS")
+        method_ok = true
+    if not method_ok:
+        _release_sole_u8_array(chunk)
+        return write_error_limited_fd(fd, HttpStatus.BadRequest, "Malformed request line", max_response_bytes)
+
+    var version = ""
+    if _chunk_matches_text(chunk, sp2 + 1, req_end, "HTTP/1.1"):
+        version = "HTTP/1.1"
+    elif _chunk_matches_text(chunk, sp2 + 1, req_end, "HTTP/1.0"):
+        version = "HTTP/1.0"
+    else:
+        _release_sole_u8_array(chunk)
+        return write_error_limited_fd(fd, HttpStatus.BadRequest, "Unsupported HTTP version", max_response_bytes)
+
+    val target_start = sp1 + 1
+    val target_end = sp2
+    var qpos: i64 = -1
+    var path_has_percent = false
+    var ti = target_start
+    while ti < target_end:
+        val tb = chunk[ti as i32] as i64
+        if tb == 63 and qpos < 0:
+            qpos = ti
+            break
+        if tb == 37:
+            path_has_percent = true
+        ti = ti + 1
+    val path_end = if qpos >= 0: qpos else: target_end
+
+    var path = ""
+    val raw_path_is_origin_form = (chunk[target_start as i32] as i64) == 47
+    if not path_has_percent:
+        path = match_static_route_path_bytes(router.routes, chunk, target_start, path_end)
+    if path == "":
+        if val decoded_path = _decode_chunk_slice_utf8(chunk, target_start, path_end):
+            path = if path_has_percent: request_path_form(decoded_path) else: decoded_path
+        else:
+            _release_sole_u8_array(chunk)
+            return write_error_limited_fd(fd, HttpStatus.BadRequest, "Failed to read request line: invalid utf-8", max_response_bytes)
+
+    var query = ""
+    if qpos >= 0 and qpos + 1 < target_end:
+        if val decoded_query = _decode_chunk_slice_utf8(chunk, qpos + 1, target_end):
+            query = decoded_query
+        else:
+            _release_sole_u8_array(chunk)
+            return write_error_limited_fd(fd, HttpStatus.BadRequest, "Failed to read request line: invalid utf-8", max_response_bytes)
+
+    var raw_path = path
+    if not raw_path_is_origin_form:
+        if val decoded_target = _decode_chunk_slice_utf8(chunk, target_start, target_end):
+            raw_path = decoded_target
+        else:
+            _release_sole_u8_array(chunk)
+            return write_error_limited_fd(fd, HttpStatus.BadRequest, "Failed to read request line: invalid utf-8", max_response_bytes)
+
+    var headers: [(text, text)] = []
+    var header_count: i32 = 0
+    var read_iters: i32 = 0
+    var cursor = req_nl + 1
+    loop:
+        read_iters = read_iters + 1
+        if read_iters > max_read_iters:
+            _release_sole_u8_array(chunk)
+            _release_private_error_headers(headers)
+            _drain_oversized_input_fd(fd)
+            return write_error_limited_fd(fd, HttpStatus.BadRequest, "408 Request header read iteration limit exceeded", max_response_bytes)
+        var nl = cursor
+        while nl < clen and (chunk[nl as i32] as i64) != 10:
+            nl = nl + 1
+        var hend = nl
+        if hend > cursor and (chunk[(hend - 1) as i32] as i64) == 13:
+            hend = hend - 1
+        if (hend - cursor) > (max_header_line as i64):
+            val over_len = hend - cursor
+            _release_sole_u8_array(chunk)
+            _release_private_error_headers(headers)
+            _drain_oversized_input_fd(fd)
+            return write_error_limited_fd(fd, HttpStatus.RequestHeaderFieldsTooLarge, "431 Header line too long: {over_len} bytes", max_response_bytes)
+        if hend == cursor:
+            cursor = nl + 1
+            break
+        header_count = header_count + 1
+        if header_count > max_header_count:
+            _release_sole_u8_array(chunk)
+            _release_private_error_headers(headers)
+            _drain_oversized_input_fd(fd)
+            return write_error_limited_fd(fd, HttpStatus.RequestHeaderFieldsTooLarge, "431 Too many headers: {header_count}", max_response_bytes)
+        val first_b = chunk[cursor as i32] as i64
+        if first_b == 32 or first_b == 9:
+            _release_sole_u8_array(chunk)
+            _release_private_error_headers(headers)
+            return write_error_limited_fd(fd, HttpStatus.BadRequest, "400 Obsolete folded header is not supported", max_response_bytes)
+        var colon: i64 = -1
+        var hi = cursor
+        while hi < hend:
+            if (chunk[hi as i32] as i64) == 58:
+                colon = hi
+                break
+            hi = hi + 1
+        if colon < 0:
+            _release_sole_u8_array(chunk)
+            _release_private_error_headers(headers)
+            return write_error_limited_fd(fd, HttpStatus.BadRequest, "400 Malformed header line", max_response_bytes)
+        if not _chunk_header_name_is_token(chunk, cursor, colon):
+            _release_sole_u8_array(chunk)
+            _release_private_error_headers(headers)
+            return write_error_limited_fd(fd, HttpStatus.BadRequest, "400 Invalid header name", max_response_bytes)
+        val raw_vstart = colon + 1
+        if _chunk_has_ctl_byte(chunk, raw_vstart, hend, true):
+            _release_sole_u8_array(chunk)
+            _release_private_error_headers(headers)
+            return write_error_limited_fd(fd, HttpStatus.BadRequest, "400 Invalid header value", max_response_bytes)
+        var vstart = raw_vstart
+        var vend = hend
+        while vstart < vend:
+            val vb = chunk[vstart as i32] as i64
+            if vb == 32 or vb == 9:
+                vstart = vstart + 1
+            else:
+                break
+        while vend > vstart:
+            val vb = chunk[(vend - 1) as i32] as i64
+            if vb == 32 or vb == 9:
+                vend = vend - 1
+            else:
+                break
+        var hname = _match_static_header_name(chunk, cursor, colon)
+        if hname == "":
+            if val decoded_name = _decode_chunk_slice_utf8(chunk, cursor, colon):
+                hname = decoded_name
+            else:
+                _release_sole_u8_array(chunk)
+                _release_private_error_headers(headers)
+                return write_error_limited_fd(fd, HttpStatus.BadRequest, "400 Invalid header name", max_response_bytes)
+        var hval = ""
+        if vend > vstart:
+            if host_hint != "" and (hname == "Host" or hname == "host") and _chunk_matches_text(chunk, vstart, vend, host_hint):
+                hval = host_hint
+            else:
+                hval = _match_static_header_value(chunk, vstart, vend)
+                if hval == "":
+                    if val decoded_val = _decode_chunk_slice_utf8(chunk, vstart, vend):
+                        hval = decoded_val
+                    else:
+                        _release_sole_u8_array(chunk)
+                        _release_private_error_headers(headers)
+                        return write_error_limited_fd(fd, HttpStatus.BadRequest, "400 Incomplete request headers", max_response_bytes)
+        headers.push((hname, hval))
+        cursor = nl + 1
+
+    val decision = headers_decision(headers, max_body)
+    if decision.0 != "":
+        val err_msg = decision.0
+        _release_sole_u8_array(chunk)
+        _release_private_error_headers(headers)
+        return write_error_limited_fd(fd, _parser_error_status(err_msg), err_msg, max_response_bytes)
+    val host_error = request_host_error(headers, version)
+    if host_error != "":
+        _release_sole_u8_array(chunk)
+        _release_private_error_headers(headers)
+        return write_error_limited_fd(fd, _parser_error_status(host_error), host_error, max_response_bytes)
+    val authority_error = request_authority_error(headers, version, raw_path)
+    if authority_error != "":
+        _release_sole_u8_array(chunk)
+        _release_private_error_headers(headers)
+        return write_error_limited_fd(fd, _parser_error_status(authority_error), authority_error, max_response_bytes)
+    val content_length = decision.1
+
+    if content_length > 0:
+        match _fd_read_body_bytes(fd, read_deadline_us, chunk, cursor, content_length as i64):
+            Ok(data):
+                match request_body_decode(data, request_content_type(headers), false):
+                    Ok(decoded):
+                        val req = HttpRequest(
+                            method: method,
+                            path: path,
+                            query: query,
+                            version: version,
+                            headers: headers,
+                            body: decoded,
+                            remote_addr: remote_addr,
+                            body_bytes: data
+                        )
+                        return _dispatch_and_write_fd(fd, router, req, max_response_bytes)
+                    Err(error):
+                        _release_private_error_headers(headers)
+                        return write_error_limited_fd(fd, _parser_error_status(error), error, max_response_bytes)
+            Err(error):
+                _release_private_error_headers(headers)
+                return write_error_limited_fd(fd, _parser_error_status(error), error, max_response_bytes)
+
+    _release_sole_u8_array(chunk)
+    val req = HttpRequest(
+        method: method,
+        path: path,
+        query: query,
+        version: version,
+        headers: headers,
+        body: "",
+        remote_addr: remote_addr
+    )
+    _dispatch_and_write_fd(fd, router, req, max_response_bytes)
+
+fn parse_and_serve_fd_with_hints(
+    fd: i64,
+    read_deadline_us: i64,
+    max_request_line: i32,
+    max_header_count: i32,
+    max_header_line: i32,
+    max_body: i32,
+    max_read_iters: i32,
+    router: Router,
+    host_hint: text,
+    remote_addr: text,
+    max_response_bytes: i64
+) -> bool:
+    if max_request_line <= 0 or max_header_count < 0 or max_header_line <= 0 or max_body < 0 or max_read_iters <= 0:
+        return write_error_limited_fd(fd, HttpStatus.BadRequest, "400 Invalid parser limits", max_response_bytes)
+    if read_deadline_us > 0:
+        val remaining_ms = (read_deadline_us - sosix_time_now_unix_micros()) / 1000
+        if remaining_ms <= 0:
+            return write_error_limited_fd(fd, HttpStatus.BadRequest, "Failed to read request line: read deadline exceeded", max_response_bytes)
+        val armed = unsafe(capabilities: [ffi]):
+            sosix_tcp_set_read_timeout(fd, remaining_ms)
+        if not armed:
+            return write_error_limited_fd(fd, HttpStatus.BadRequest, "Failed to read request line: read deadline exceeded", max_response_bytes)
+    val first_opt = unsafe(capabilities: [ffi]):
+        sosix_tcp_read(fd, SCALAR_READ_CHUNK)
+    if val got = first_opt:
+        return _parse_and_serve_from_single_chunk(
+            fd, read_deadline_us, got, max_request_line, max_header_count,
+            max_header_line, max_body, max_read_iters, router, host_hint,
+            remote_addr, max_response_bytes)
+    write_error_limited_fd(fd, HttpStatus.BadRequest, "Failed to read request line: read failed", max_response_bytes)
 
 # sync_header_field_line_decision parses one header line (terminator removed)
 # for the scalar and the vector parser: obsolete line folding is refused, then
@@ -383,6 +1025,16 @@ fn headers_decision(headers: [(text, text)], max_body: i32) -> (text, i32):
     val d = body_decision(headers, max_body, false)
     (d.0, d.1)
 
+fn _text_has_non_ws(s: text) -> bool:
+    val n = s.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i) as i64
+        if b != 32 and b != 9 and b != 10 and b != 13:
+            return true
+        i = i + 1
+    false
+
 # HTTP/1.1 requires exactly one non-empty Host field (RFC 9112 §3.2).  Treat
 # duplicates as invalid even when their values agree: accepting them leaves
 # authority selection dependent on which copy a downstream component uses.
@@ -391,16 +1043,16 @@ fn request_host_error(headers: [(text, text)], version: text) -> text:
     if version != "HTTP/1.1":
         return ""
     var host_count: i32 = 0
-    var host_value = ""
+    var host_non_empty = false
     for header in headers:
         if _parser_ascii_eq_lower(header.0, "host"):
             host_count = host_count + 1
-            host_value = header.1.trim()
+            host_non_empty = _text_has_non_ws(header.1)
     if host_count == 0:
         return "400 Missing Host header"
     if host_count > 1:
         return "400 Multiple Host headers"
-    if host_value == "":
+    if not host_non_empty:
         return "400 Empty Host header"
     return ""
 
@@ -449,6 +1101,7 @@ fn to_i32_safe(s: text) -> i32:
     return v
 
 export parse_request, parse_request_with_limits, parse_request_with_policy_limits, parse_request_line
+export parse_and_serve_fd_with_hints
 export request_line_without_terminator
 export to_i32_safe, headers_decision, sync_header_field_line_decision
 export request_host_error, request_body_decode, request_body_binary_allowed, request_body_is_textual, request_content_type

@@ -7172,6 +7172,7 @@ int64_t rt_raw_f64_to_string(double v);
 static int64_t rt_core_format_array_like(RtCoreArray* array, int is_tuple);
 static int64_t rt_core_format_dict(RtCoreDict* dict);
 static int64_t rt_core_format_enum(RtCoreEnum* e, int64_t value);
+static int64_t rt_core_format_struct_any(int64_t value);
 
 int64_t rt_to_string(int64_t value) {
     RtCoreString* s = rt_core_as_string(value);
@@ -7212,6 +7213,10 @@ int64_t rt_to_string(int64_t value) {
             }
             return rt_string_new((const uint8_t*)"<unit>", 6);
         }
+    }
+    {
+        int64_t struct_str = rt_core_format_struct_any(value);
+        if (struct_str != rt_core_nil()) return struct_str;
     }
 
     char buf[64];
@@ -7486,6 +7491,89 @@ void rt_enum_register_renderer(int32_t enum_id, RtEnumRenderFn render) {
 static RtEnumRenderFn rt_enum_renderer_of(int64_t enum_id) {
     RtEnumRenderSlot* slot = rt_enum_render_find((uint64_t)(uint32_t)enum_id + 1, 0);
     return slot ? atomic_load_explicit(&slot->render, memory_order_acquire) : NULL;
+}
+
+/* Record/struct/class render functions for values crossing into `any`
+ * (parameters, global `[any]`, `Dict<K, any>`). Mirrors `rt_enum_render_slots`:
+ * lockless write-once table keyed by 56-bit nominal type id, paired with the
+ * active memory owner's `rt_struct_type_table` via `rt_struct_type_ensure_nominal`
+ * and `rt_struct_type_id` (so both SIMPLE_RUNTIME_MEMORY_OWNER=1 and standalone
+ * builds share one registry, and `rt_free` unregisters freed pointers automatically). */
+#define RT_STRUCT_RENDER_SLOTS 1024
+typedef int64_t (*RtStructRenderFn)(int64_t, int64_t);
+typedef struct RtStructRenderSlot {
+    _Atomic uint64_t key;          /* nominal_id + 1; 0 = empty */
+    _Atomic(RtStructRenderFn) render;
+} RtStructRenderSlot;
+SPL_BSS_SECTION("spl_struct_renderers") static RtStructRenderSlot rt_struct_render_slots[RT_STRUCT_RENDER_SLOTS];
+static _Atomic int rt_struct_renderer_ever_used = 0;
+static _Thread_local int rt_struct_render_depth = 0;
+int64_t rt_struct_type_ensure_nominal(int64_t value, int64_t type_id);
+
+static RtStructRenderSlot* rt_struct_render_find(uint64_t key, int claim) {
+    uint64_t h = key * 0x9E3779B97F4A7C15ull;
+    for (uint32_t i = 0; i < RT_STRUCT_RENDER_SLOTS; i++) {
+        RtStructRenderSlot* slot = &rt_struct_render_slots[(h + i) & (RT_STRUCT_RENDER_SLOTS - 1)];
+        uint64_t cur = atomic_load_explicit(&slot->key, memory_order_acquire);
+        if (cur == key) return slot;
+        if (cur == 0) {
+            if (!claim) return NULL;
+            uint64_t expected = 0;
+            if (atomic_compare_exchange_strong_explicit(&slot->key, &expected, key,
+                    memory_order_acq_rel, memory_order_acquire)) {
+                return slot;
+            }
+            if (expected == key) return slot;
+        }
+    }
+    return NULL;
+}
+
+static RtStructRenderFn rt_struct_renderer_of(uint64_t nom_id) {
+    if (nom_id == 0) return NULL;
+    RtStructRenderSlot* slot = rt_struct_render_find(nom_id + 1, 0);
+    return slot ? atomic_load_explicit(&slot->render, memory_order_acquire) : NULL;
+}
+
+void rt_struct_register_any_renderer(int64_t value, int64_t type_id, RtStructRenderFn render) {
+    if (!render || type_id == 0) return;
+    int64_t nom = rt_struct_type_ensure_nominal(value, type_id);
+    if (nom == 0) return;
+    uint64_t key = (uint64_t)nom + 1;
+    RtStructRenderSlot* slot = rt_struct_render_find(key, 0);
+    if (slot && atomic_load_explicit(&slot->render, memory_order_acquire)) {
+        atomic_store_explicit(&rt_struct_renderer_ever_used, 1, memory_order_release);
+        return;
+    }
+    slot = rt_struct_render_find(key, 1);
+    if (!slot) return;
+    RtStructRenderFn expected = NULL;
+    atomic_compare_exchange_strong_explicit(&slot->render, &expected, render,
+        memory_order_release, memory_order_relaxed);
+    atomic_store_explicit(&rt_struct_renderer_ever_used, 1, memory_order_release);
+}
+
+static int64_t rt_core_format_struct_any(int64_t value) {
+    if (!atomic_load_explicit(&rt_struct_renderer_ever_used, memory_order_acquire)) {
+        return rt_core_nil();
+    }
+    uintptr_t raw = (uintptr_t)value;
+    uintptr_t tag = raw & (uintptr_t)RT_VALUE_TAG_MASK;
+    uintptr_t ptr = raw & ~(uintptr_t)RT_VALUE_TAG_MASK;
+    if ((tag != 0 && tag != RT_VALUE_TAG_HEAP) || ptr < 4096) {
+        return rt_core_nil();
+    }
+    int64_t nom = rt_struct_type_id((int64_t)(ptr | (uintptr_t)1));
+    if (nom == 0) return rt_core_nil();
+    RtStructRenderFn rfn = rt_struct_renderer_of((uint64_t)nom);
+    if (!rfn) return rt_core_nil();
+    int depth = rt_struct_render_depth;
+    if (depth >= 8) return rt_string_new((const uint8_t*)"<record>", 8);
+    rt_struct_render_depth = depth + 1;
+    int64_t out = rfn((int64_t)ptr, (int64_t)depth);
+    rt_struct_render_depth = depth;
+    if (!rt_core_as_string(out)) return rt_core_nil();
+    return out;
 }
 
 #define RT_DISC_OK   2405352012u
@@ -12182,15 +12270,9 @@ static void rt_core_transient_raw_reclaim_batch(void** raws, size_t count) {
      * unregisters each entry safely while the table is scanned. */
     spl_free_batch_v1((uint8_t**)raws, count);
 #else
-    rt_struct_alloc_lock_acquire();
-    for (size_t i = 0; i < count; i++) rt_struct_alloc_unregister_locked(raws[i]);
-    rt_struct_alloc_lock_release();
+    rt_struct_alloc_unregister_batch((uint8_t**)raws, count);
     rt_struct_type_unregister_batch((uint8_t**)raws, count);
-    rt_persistent_raw_lock_acquire();
-    if (rt_persistent_raw_cap != 0 && rt_persistent_raw_len != 0) {
-        for (size_t i = 0; i < count; i++) rt_persistent_raw_unregister_locked(raws[i]);
-    }
-    rt_persistent_raw_lock_release();
+    rt_persistent_raw_unregister_batch((uint8_t**)raws, count);
     for (size_t i = 0; i < count; i++) {
         /* Now that sampled guard slots are registered here too, reclaim
          * must not hand one to free(): a slot is a page-aligned mmap
@@ -12321,6 +12403,22 @@ int64_t rt_struct_type_id(int64_t value) {
     uint64_t flags = 0;
     if (!rt_struct_type_lookup_ptr((void*)ptr, &flags)) return 0;
     return (int64_t)RT_BASIC_NOMINAL_ID(flags);
+}
+
+int64_t rt_struct_type_ensure_nominal(int64_t value, int64_t type_id) {
+    uintptr_t raw = (uintptr_t)value;
+    uintptr_t tag = raw & (uintptr_t)RT_VALUE_TAG_MASK;
+    uintptr_t ptr = raw & ~(uintptr_t)RT_VALUE_TAG_MASK;
+    if ((tag != 0 && tag != RT_VALUE_TAG_HEAP) || ptr < 4096) return 0;
+    uint64_t nom_id = RT_BASIC_NOMINAL_ID((uint64_t)type_id);
+    if (nom_id == 0) return 0;
+    uint64_t existing_flags = 0;
+    if (rt_struct_type_lookup_ptr((void*)ptr, &existing_flags)) {
+        uint64_t existing_nom = RT_BASIC_NOMINAL_ID(existing_flags);
+        if (existing_nom != 0) return (int64_t)existing_nom;
+    }
+    (void)rt_struct_type_register_ptr((void*)ptr, nom_id);
+    return (int64_t)nom_id;
 }
 
 int8_t rt_struct_receiver_valid(int64_t receiver, int64_t byte_offset, int64_t access_width) {
