@@ -1,0 +1,74 @@
+# Reproducer spec for HIR interpreter `mut` tuple-element copy-back gap
+# (doc/08_tracking/bug/list_param_write_without_mut_lost_under_run_2026-12-29.md:40).
+#
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn run_interp(source: text) -> text:
+    val module = parse_full_frontend(source, "tuple_mut_repro.spl", "tuple_mut_repro", Logger(level: 0))
+    var lowering = HirLowering.with_filename("tuple_mut_repro.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(BackendResult.Value(Value.Int(n))): "{n}"
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+describe "HIR interpreter mut tuple-element copy-back reproducer":
+    it "writes back mut parameter mutations to tuple elements t.0 and t.1":
+        val src = """
+fn wipe(mut xs: [i64]):
+    var i = 0
+    while i < xs.len():
+        xs[i] = 0
+        i = i + 1
+
+fn main() -> text:
+    var t = ([1, 2], [3, 4])
+    wipe(t.0)
+    wipe(t.1)
+    "{t.0[0]},{t.0[1]}|{t.1[0]},{t.1[1]}"
+"""
+        expect(run_interp(src)).to_equal("0,0|0,0")
+
+    it "writes back mut parameter mutations to a tuple taken out of Ok((a, b))":
+        val src = """
+fn make_keys() -> Result<([i64], [i64]), text>:
+    Ok(([5, 6], [7, 8]))
+
+fn wipe(mut xs: [i64]):
+    xs[0] = 0
+    xs[1] = 0
+
+fn main() -> text:
+    var r = make_keys()
+    val a = match r:
+        case Ok(pair):
+            wipe(pair.0)
+            "{pair.0[0]},{pair.0[1]}|{pair.1[0]},{pair.1[1]}"
+        case Err(_): "err"
+    wipe(r.unwrap().0)
+    val b = "{r.unwrap().0[0]},{r.unwrap().0[1]}|{r.unwrap().1[0]},{r.unwrap().1[1]}"
+    "{a}::{b}"
+"""
+        expect(run_interp(src)).to_equal("0,0|7,8::0,0|7,8")
+
+    it "persists t.0.push(x) and t.0[0] = v on tuple elements":
+        val src = """
+fn main() -> text:
+    var t = ([1, 2], [3, 4])
+    t.0.push(9)
+    t.0[0] = 99
+    t.1[1] = 88
+    "{t.0.len()}:{t.0[0]},{t.0[2]}|{t.1[0]},{t.1[1]}"
+"""
+        expect(run_interp(src)).to_equal("3:99,9|3,88")

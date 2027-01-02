@@ -36,7 +36,9 @@ use compiler.backend.interpreter.{
 
 extern fn rt_heap_ref_wellformed<T>(value: T) -> bool
 
-fn interp_untyped_sources(module: HirModule) -> UntypedSources:
+val _interp_places_empty_claimed: Dict<text, bool> = {}
+
+fn interp_untyped_sources(module: &HirModule) -> UntypedSources:
     var out = UntypedSources(values: {}, lists: {})
     for f in module.functions.values():
         var work: [HirNode] = hir_children_of_block(f.body)
@@ -75,7 +77,7 @@ fn interp_slot_index(names: [text], args: [HirCallArg], at: i64) -> i64:
     if at < names.len(): at else: -1
 
 # The words of rt_typed_f64_store_type_trap (runtime_native.c).
-pub fn interp_float_store_refusal(element: HirType) -> text?:
+pub fn interp_float_store_refusal(element: &HirType) -> text?:
     match element.kind:
         case HirTypeKind.Float(bits): Some("f{bits} array store: only a float can be stored into a packed [f{bits}] array (an integer is not converted). Refusing to store another type.")
         case _: None
@@ -98,7 +100,7 @@ val INTERP_OBJECT_ROOT = "$object:"
 # (tuple/struct) evaluated once by copyout_prepin_place / eval_computed_index_arg.
 val INTERP_DICT_KEY_ROOT = "$dictkey:"
 
-fn interp_pinned_index_key_expr(key: Value, template: HirExpr, span: Span) -> Result<HirExpr, BackendError>:
+fn interp_pinned_index_key_expr(key: Value, template: &HirExpr, span: &Span) -> Result<HirExpr, BackendError>:
     match key:
         case Value.Int(i):
             return Ok(interp_hir_expr_with_kind(template, HirExprKind.IntLit(i, None)))
@@ -111,7 +113,7 @@ fn interp_pinned_index_key_expr(key: Value, template: HirExpr, span: Span) -> Re
                 return Err(BackendError.runtime_error("dictionary key is absent", Some(span)))
             Err(BackendError.type_error("dict key must be text, int, struct, or tuple", Some(span)))
 
-fn interp_object_place(place: HirExpr, value: Value) -> HirExpr:
+fn interp_object_place(place: &HirExpr, value: Value) -> HirExpr:
     """`place`, or the instance itself when that is what it holds."""
     match value:
         case Value.Object(object):
@@ -119,13 +121,14 @@ fn interp_object_place(place: HirExpr, value: Value) -> HirExpr:
             interp_hir_expr_with_kind(place, HirExprKind.NamedVar(SymbolId(id: -1), "{INTERP_OBJECT_ROOT}{instance.handle}"))
         case _: place
 
-fn interp_place_behind_call(place: HirExpr) -> bool:
+fn interp_place_behind_call(place: &HirExpr) -> bool:
     interp_place_root_runs_code(place) and not interp_place_has_range(place)
 
-fn interp_place_has_range(place: HirExpr) -> bool:
+fn interp_place_has_range(place: &HirExpr) -> bool:
     """`f().xs[1..3]` is a cut, not a place."""
     match place.kind:
         case HirExprKind.Field(fb, _, _): interp_place_has_range(fb)
+        case HirExprKind.TupleIndex(tb, _): interp_place_has_range(tb)
         case HirExprKind.Index(ib, ix):
             match ix.kind:
                 case HirExprKind.Range(_, _, _, _): true
@@ -140,7 +143,7 @@ fn interp_receiver_write_back_exit():
     if _interp_receiver_write_back_depth > 0:
         _interp_receiver_write_back_depth = _interp_receiver_write_back_depth - 1
 
-fn interp_opened_base(place: HirExpr) -> HirExpr?:
+fn interp_opened_base(place: &HirExpr) -> HirExpr?:
     """`o` for `o!`, `o.unwrap()` and `o.expect(..)`: each opens the place `o`."""
     match place.kind:
         case HirExprKind.Unwrap(base): Some(base)
@@ -151,32 +154,32 @@ fn interp_opened_base(place: HirExpr) -> HirExpr?:
             None
         case _: None
 
-fn interp_is_plain_text(e: HirExpr) -> bool:
+fn interp_is_plain_text(e: &HirExpr) -> bool:
     match e.kind:
         case HirExprKind.StringLit(_, parts): (parts ?? []).len() == 0
         case HirExprKind.NamedVar(_, _) | HirExprKind.Var(_): true
         case _: false
 
-fn interp_changed_base(place: HirExpr) -> HirExpr?:
+fn interp_changed_base(place: &HirExpr) -> HirExpr?:
     """`a` for `a.push(2)`: a changing builtin hands back its receiver."""
     match place.kind:
         case HirExprKind.MethodCall(base, method, _, MethodResolution.Unresolved):
             if interp_method_hands_back_receiver(method): Some(base) else: None
         case _: None
 
-fn interp_end_element_base(place: HirExpr) -> HirExpr?:
+fn interp_end_element_base(place: &HirExpr) -> HirExpr?:
     """`rows` for `rows.last()` and `rows.first()`."""
     match place.kind:
         case HirExprKind.MethodCall(base, method, args, MethodResolution.Unresolved):
             if args.len() == 0 and (method == "last" or method == "first"): Some(base) else: None
         case _: None
 
-fn interp_is_last_call(place: HirExpr) -> bool:
+fn interp_is_last_call(place: &HirExpr) -> bool:
     match place.kind:
         case HirExprKind.MethodCall(_, method, _, _): method == "last"
         case _: false
 
-fn interp_with_base(place: HirExpr, base: HirExpr) -> HirExpr:
+fn interp_with_base(place: &HirExpr, base: &HirExpr) -> HirExpr:
     match place.kind:
         case HirExprKind.Unwrap(_): interp_hir_expr_with_kind(place, HirExprKind.Unwrap(base))
         case HirExprKind.MethodCall(_, method, args, resolution):
@@ -188,7 +191,7 @@ fn interp_method_hands_back_receiver(method: text) -> bool:
         case "push" | "append" | "insert" | "extend" | "clear" | "reverse" | "sort" | "set" | "fill" | "sort_by" | "write_span" | "fill_span": true
         case _: false
 
-fn interp_place_root_runs_code(place: HirExpr) -> bool:
+fn interp_place_root_runs_code(place: &HirExpr) -> bool:
     """A Field/Index chain whose root is neither a variable nor `*r`: storing
     into it reads the root again, so `box().items.push(1)` called box() twice."""
     var cur = place
@@ -199,6 +202,9 @@ fn interp_place_root_runs_code(place: HirExpr) -> bool:
         match cur.kind:
             case HirExprKind.Field(fb, _, _):
                 cur = fb
+                chain = true
+            case HirExprKind.TupleIndex(tb, _):
+                cur = tb
                 chain = true
             case HirExprKind.Index(ib, _):
                 cur = ib
@@ -221,7 +227,7 @@ fn interp_is_builtin_collection(resolution: MethodResolution) -> bool:
         case MethodResolution.BuiltinCollection(_): true
         case _: false
 
-fn interp_method_gives_temporary(base: HirExpr, method: text) -> bool:
+fn interp_method_gives_temporary(base: &HirExpr, method: text) -> bool:
     """Whether `base.method(..)` is a value of its own. A changing list method
     hands back its receiver (`a.push(2).push(3)` is two pushes onto `a`), an
     accessor may hand out what its receiver holds."""
@@ -243,7 +249,7 @@ fn interp_receiver_is_temporary(receiver: HirExprKind) -> bool:
         case HirExprKind.MethodCall(base, method, _, _): interp_method_gives_temporary(base, method)
         case _: false
 
-fn _spy_record_oob_if_active_v1(ctx: EvalContext, idx_val: i64, length_val: i64, span: Span):
+fn _spy_record_oob_if_active_v1(ctx: EvalContext, idx_val: i64, length_val: i64, span: &Span):
     if val sess = ctx.spy_session:
         if spy_hir_family_enabled_v1(ctx.spy_session, ctx.module.name, ctx.env.spy_active_fn, SanitizerFamilyV1.Address, true):
             spy_hir_record_bounds_fault_v1(
@@ -251,7 +257,7 @@ fn _spy_record_oob_if_active_v1(ctx: EvalContext, idx_val: i64, length_val: i64,
                 ctx.module.name, ctx.env.spy_active_fn, span.file, span.line, span.col
             )
 
-fn _interp_index_elems(elems: [Value], i: i64, oob_message: text, span: Span) -> Result<Value, BackendError>:
+fn _interp_index_elems(elems: [Value], i: i64, oob_message: text, span: &Span) -> Result<Value, BackendError>:
     """Bounds-checked element read. `elems` is a parameter so the caller's
     array is not copied (a typed `val` rebind of a place copies it)."""
     val n = elems.len()
@@ -304,7 +310,7 @@ fn _interp_array_with(mut elems: [Value], idx: i64, value: Value) -> [Value]:
     elems[idx] = value
     elems
 
-fn _interp_plain_var_name(expr: HirExpr, ctx: EvalContext) -> text:
+fn _interp_plain_var_name(expr: &HirExpr, ctx: EvalContext) -> text:
     """Name of a plain local/global variable expression, else ""."""
     match expr.kind:
         case HirExprKind.NamedVar(_, name): name
@@ -312,7 +318,7 @@ fn _interp_plain_var_name(expr: HirExpr, ctx: EvalContext) -> text:
         case _: ""
 
 # @allow(primitive_api) internal package-scoped interpreter object-handle peek
-pub(package) fn interp_peek_object_handle(expr: HirExpr, ctx: EvalContext) -> i64:
+pub(package) fn interp_peek_object_handle(expr: &HirExpr, ctx: EvalContext) -> i64:
     """Return the `ObjectStore` handle for a side-effect-free `obj` or `obj.sub`
     expression resolving to `Value.Object`, else -1. Never calls `get_field`
     or `resolve_binding` so container ownership marks stay intact."""
@@ -348,7 +354,7 @@ pub(package) fn interp_peek_object_handle(expr: HirExpr, ctx: EvalContext) -> i6
             case _: ()
     -1
 
-pub(package) fn interp_peek_object_field_container(expr: HirExpr, ctx: EvalContext) -> Value?:
+pub(package) fn interp_peek_object_field_container(expr: &HirExpr, ctx: EvalContext) -> Value?:
     """Non-escaping peek of `obj.f` / `obj.sub.f` when it resolves to an Array
     or Dict field on a `Value.Object`. Leaves `Value.Struct` and arbitrary
     expressions untouched."""
@@ -446,7 +452,7 @@ struct EvaluatedIndexArgument:
     value: Value
     place: HirExpr
 
-pub fn interp_hir_expr_with_kind(e: HirExpr, kind: HirExprKind) -> HirExpr:
+pub fn interp_hir_expr_with_kind(e: &HirExpr, kind: HirExprKind) -> HirExpr:
     HirExpr(
         kind: kind,
         has_type_: e.has_type_,
@@ -458,10 +464,10 @@ pub fn interp_hir_expr_with_kind(e: HirExpr, kind: HirExprKind) -> HirExpr:
         implicit_option_binding: e.implicit_option_binding
     )
 
-pub fn interp_struct_spread_base_expr_v1(arg: HirCallArg) -> HirExpr?:
+pub fn interp_struct_spread_base_expr_v1(arg: &HirCallArg) -> HirExpr?:
     if arg.has_name:
         return None
-    val arg_expr: HirExpr = arg.value
+    val arg_expr: &HirExpr = arg.value
     match arg_expr.kind:
         case HirExprKind.Range(start, end, _, _):
             if start.is_none() and end.is_some():
@@ -501,7 +507,7 @@ fn _interp_slice_elems(elems: [Value], lo: i64, hi: i64) -> [Value]:
         si = si + 1
     sliced
 
-fn interp_int_meets_float(value: Value, slot: HirType) -> bool:
+fn interp_int_meets_float(value: Value, slot: &HirType) -> bool:
     match slot.kind:
         case HirTypeKind.Float(_):
             match value:
@@ -510,7 +516,7 @@ fn interp_int_meets_float(value: Value, slot: HirType) -> bool:
                 case _: false
         case _: false
 
-fn interp_type_is_concrete(t: HirType) -> bool:
+fn interp_type_is_concrete(t: &HirType) -> bool:
     if not rt_heap_ref_wellformed(t):
         return false
     match t.kind:
@@ -520,7 +526,7 @@ fn interp_type_is_concrete(t: HirType) -> bool:
         case _: true
 
 @allow(primitive_api)  # reason: internal cross-module HIR interpreter unsigned type query
-pub fn interp_type_has_unsigned_int(t: HirType) -> bool:
+pub fn interp_type_has_unsigned_int(t: &HirType) -> bool:
     if not rt_heap_ref_wellformed(t):
         return false
     match t.kind:
@@ -542,7 +548,7 @@ pub fn interp_type_has_unsigned_int(t: HirType) -> bool:
         case _: false
 
 @allow(primitive_api)  # reason: internal cross-module HIR interpreter f32 format type query
-pub fn interp_type_has_f32(t: HirType) -> bool:
+pub fn interp_type_has_f32(t: &HirType) -> bool:
     if not rt_heap_ref_wellformed(t):
         return false
     match t.kind:
@@ -564,10 +570,10 @@ pub fn interp_type_has_f32(t: HirType) -> bool:
         case _: false
 
 @allow(primitive_api)  # reason: internal cross-module HIR interpreter runtime format type query
-pub fn interp_type_needs_format_type(t: HirType) -> bool:
+pub fn interp_type_needs_format_type(t: &HirType) -> bool:
     interp_type_has_unsigned_int(t) or interp_type_has_f32(t)
 
-fn interp_type_is_built_in(t: HirType) -> bool:
+fn interp_type_is_built_in(t: &HirType) -> bool:
     """Whether `t` names no declared type. The symbol of a declared type counts
     only in the module that wrote it."""
     match t.kind:
@@ -577,7 +583,7 @@ fn interp_type_is_built_in(t: HirType) -> bool:
         case HirTypeKind.Dict(kt, vt): interp_type_is_built_in(kt) and interp_type_is_built_in(vt)
         case _: false
 
-fn interp_unsigned_conversion_type(method: text, span: Span) -> HirType?:
+fn interp_unsigned_conversion_type(method: text, span: &Span) -> HirType?:
     match method:
         case "to_u64" | "to_usize": Some(HirType(kind: HirTypeKind.Int(64, false), span: span))
         case "to_u32": Some(HirType(kind: HirTypeKind.Int(32, false), span: span))
@@ -585,7 +591,7 @@ fn interp_unsigned_conversion_type(method: text, span: Span) -> HirType?:
         case "to_u8": Some(HirType(kind: HirTypeKind.Int(8, false), span: span))
         case _: None
 
-fn interp_builtin_method_type(rt: HirType, method: text, span: Span) -> HirType?:
+fn interp_builtin_method_type(rt: &HirType, method: text, span: &Span) -> HirType?:
     """The type a built-in method gives on a receiver of type `rt`."""
     match rt.kind:
         case HirTypeKind.Array(el, _) | HirTypeKind.Slice(el):
@@ -627,7 +633,7 @@ fn interp_builtin_method_type(rt: HirType, method: text, span: Span) -> HirType?
                 case _: None
         case _: None
 
-fn interp_int_suffix_type(suffix: text, span: Span) -> HirType?:
+fn interp_int_suffix_type(suffix: text, span: &Span) -> HirType?:
     match suffix:
         case "u64": Some(HirType(kind: HirTypeKind.Int(64, false), span: span))
         case "u32": Some(HirType(kind: HirTypeKind.Int(32, false), span: span))
@@ -654,7 +660,7 @@ fn interp_value_needs_type_for_format(v: Value) -> bool:
         case _: false
 
 impl InterpreterBackendImpl:
-    fn copyout_computed_index(e: HirExpr) -> bool:
+    fn copyout_computed_index(e: &HirExpr) -> bool:
         match e.kind:
             case HirExprKind.Index(_, key):
                 match key.kind:
@@ -663,7 +669,7 @@ impl InterpreterBackendImpl:
                     case _: true
             case _: interp_place_behind_call(e)
 
-    fn eval_place_behind_call(e: HirExpr, ctx: EvalContext) -> Result<EvaluatedIndexArgument, BackendError>:
+    fn eval_place_behind_call(e: &HirExpr, ctx: EvalContext) -> Result<EvaluatedIndexArgument, BackendError>:
         """`held().r` as an argument: its value, and the place a `mut` parameter
         writes back to. Each step runs once. A class instance on the way is the
         same object for every holder, so the place starts again at its handle;
@@ -675,6 +681,10 @@ impl InterpreterBackendImpl:
                 val field_owner: Value = interp_present_inner(field_base.value)
                 val field_place = interp_hir_expr_with_kind(e, HirExprKind.Field(interp_object_place(field_base.place, field_owner), fname, fres))
                 Ok(EvaluatedIndexArgument(value: self.read_field(field_owner, fname, e.span, ctx)?, place: field_place))
+            case HirExprKind.TupleIndex(tb, tidx):
+                val tup_base = self.eval_place_behind_call(tb, ctx)?
+                val tup_slot = interp_hir_expr_with_kind(e, HirExprKind.TupleIndex(tup_base.place, tidx))
+                Ok(EvaluatedIndexArgument(value: self.read_index_value(tup_base.value, Value.Int(tidx), e.span, ctx)?, place: tup_slot))
             case HirExprKind.Index(ib, ix):
                 val list = self.eval_place_behind_call(ib, ctx)?
                 val key: Value = self.deref_value(self.eval_expr(ix, ctx)?, ctx)
@@ -695,7 +705,7 @@ impl InterpreterBackendImpl:
                 val handed_on: Value = self.deref_value(self.eval_expr(e, ctx)?, ctx)
                 Ok(EvaluatedIndexArgument(value: handed_on, place: self.copyout_list_call_place(e, ctx) ?? e))
 
-    fn eval_computed_index_arg(e: HirExpr, ctx: EvalContext) -> Result<EvaluatedIndexArgument, BackendError>:
+    fn eval_computed_index_arg(e: &HirExpr, ctx: EvalContext) -> Result<EvaluatedIndexArgument, BackendError>:
         if interp_place_behind_call(e):
             return self.eval_place_behind_call(e, ctx)
         # Evaluate the base before the key, as eval_index_expr does. Pin the
@@ -703,11 +713,11 @@ impl InterpreterBackendImpl:
         match e.kind:
             case HirExprKind.Index(base, index):
                 # An inner call-computed index (`rows[f()][g()]`) runs once too.
-                val base_in: HirExpr = base
+                val base_in: &HirExpr = base
                 var base_e: HirExpr = base_in
                 if interp_copyout_pin_candidate(base_in):
                     base_e = self.copyout_prepin_expr(base_in, ctx)?
-                val key_e: HirExpr = index
+                val key_e: &HirExpr = index
                 val raw_base = self.eval_expr(base_e, ctx)?
                 val owner = match raw_base:
                     case Value.Ref(_, _): self.deref_value(raw_base, ctx)
@@ -802,26 +812,23 @@ impl InterpreterBackendImpl:
                 case _: ()
         self.value_to_string(value)
 
-    fn eval_index_expr(base: HirExpr, index: HirExpr, span: Span, ctx: EvalContext) -> Result<Value, BackendError>:
+    fn eval_index_expr(base: &HirExpr, index: &HirExpr, span: &Span, ctx: EvalContext) -> Result<Value, BackendError>:
         # Task #112 (class-in-array): reading a CLASS element out of an array
         # yields the element's `Value.Object(handle)` verbatim so reference
         # semantics survive container extraction; structs stay inline copies.
-        # Typed rebinds: `base`/`index` erase to ANY on stage4.
-        val idx_base_e: HirExpr = base
-        val idx_key_e: HirExpr = index
         # An element read on a plain variable reads the binding without
         # forgetting its ownership: the array itself does not escape, so a
         # later push or index store into it still writes in place.
         val peek_name = if ctx.strict_mem:
             ""
         else:
-            match idx_base_e.kind:
+            match base.kind:
                 case HirExprKind.NamedVar(_, name): name
                 case HirExprKind.Var(sym): resolve_sym_name(sym, ctx)
                 case _: ""
         var raw_base_v: Value = Value.Nil
         var have_base = false
-        val key_is_pure = interp_pure_or_lit_arg(idx_key_e)
+        val key_is_pure = interp_pure_or_lit_arg(index)
         if peek_name != "":
             val peeked: Value = ctx.env.resolve_binding_peek(peek_name).value ?? Value.Nil
             match peeked:
@@ -834,27 +841,100 @@ impl InterpreterBackendImpl:
                         have_base = true
                 case _: ()
         elif not ctx.strict_mem and key_is_pure:
-            if val peeked_field = interp_peek_object_field_container(idx_base_e, ctx):
+            if val peeked_field = interp_peek_object_field_container(base, ctx):
                 raw_base_v = peeked_field
                 have_base = true
         if not have_base:
-            raw_base_v = self.eval_expr(idx_base_e, ctx)?
+            raw_base_v = self.eval_expr(base, ctx)?
         val idx_base_v = match raw_base_v:
             case Value.Ref(_, _): self.deref_value(raw_base_v, ctx)
             case _: raw_base_v
-        match idx_key_e.kind:
+        match index.kind:
             case HirExprKind.Range(r_start_opt, r_end_opt, r_inclusive, r_step_opt):
                 if r_step_opt.is_none():
                     return self.eval_range_index_value(idx_base_v, r_start_opt, r_end_opt, r_inclusive, span, ctx)
             case _: ()
-        val raw_key_v = self.eval_expr(idx_key_e, ctx)?
+        val raw_key_v = self.eval_expr(index, ctx)?
         val idx_key_v = match raw_key_v:
             case Value.Ref(_, _): self.deref_value(raw_key_v, ctx)
-            case Value.Option(_): interp_open_accessor(idx_key_e, raw_key_v, ctx)?
+            case Value.Option(_): interp_open_accessor(index, raw_key_v, ctx)?
             case _: raw_key_v
         self.read_index_value(idx_base_v, idx_key_v, span, ctx)
 
-    fn eval_slice_bound_opt(bound_opt: HirExpr?, span: Span, ctx: EvalContext) -> Result<i64?, BackendError>:
+    fn eval_index_expr_allow_dict_miss_v1(base: &HirExpr, index: &HirExpr, span: &Span, ctx: EvalContext) -> Result<(Value, bool), BackendError>:
+        """Evaluate `base[index]` inside an optional/coalesce context (`??`, `.?`,
+        `?.`, `if val`, `?`): a missing dict key yields `(Value.Nil, true)` instead
+        of raising `dict key not found`, while absent dict keys (Decision 32),
+        invalid key types, and non-dict indexing errors keep their normal errors."""
+        var raw_base_v: Value = Value.Nil
+        var have_base = false
+        match base.kind:
+            case HirExprKind.Index(inner_base, inner_index):
+                val (inner_val, inner_missed) = self.eval_index_expr_allow_dict_miss_v1(inner_base, inner_index, base.span, ctx)?
+                if inner_missed:
+                    return Ok((Value.Nil, true))
+                raw_base_v = inner_val
+                have_base = true
+            case _: ()
+        if not have_base:
+            val peek_name = if ctx.strict_mem:
+                ""
+            else:
+                match base.kind:
+                    case HirExprKind.NamedVar(_, name): name
+                    case HirExprKind.Var(sym): resolve_sym_name(sym, ctx)
+                    case _: ""
+            val key_is_pure = interp_pure_or_lit_arg(index)
+            if peek_name != "":
+                val peeked: Value = ctx.env.resolve_binding_peek(peek_name).value ?? Value.Nil
+                match peeked:
+                    case Value.Array(_):
+                        raw_base_v = peeked
+                        have_base = true
+                    case Value.Dict(_):
+                        if key_is_pure:
+                            raw_base_v = peeked
+                            have_base = true
+                    case _: ()
+            elif not ctx.strict_mem and key_is_pure:
+                if val peeked_field = interp_peek_object_field_container(base, ctx):
+                    raw_base_v = peeked_field
+                    have_base = true
+            if not have_base:
+                raw_base_v = self.eval_expr(base, ctx)?
+        val idx_base_v = match raw_base_v:
+            case Value.Ref(_, _): self.deref_value(raw_base_v, ctx)
+            case _: raw_base_v
+        match index.kind:
+            case HirExprKind.Range(r_start_opt, r_end_opt, r_inclusive, r_step_opt):
+                if r_step_opt.is_none():
+                    val sliced = self.eval_range_index_value(idx_base_v, r_start_opt, r_end_opt, r_inclusive, span, ctx)?
+                    return Ok((sliced, false))
+            case _: ()
+        val raw_key_v = self.eval_expr(index, ctx)?
+        val idx_key_v = match raw_key_v:
+            case Value.Ref(_, _): self.deref_value(raw_key_v, ctx)
+            case Value.Option(_): interp_open_accessor(index, raw_key_v, ctx)?
+            case _: raw_key_v
+        match idx_base_v:
+            case Value.Dict(dict_entries):
+                val de: Dict<text, Value> = dict_entries
+                val dk_opt: text? = backend_dict_key_encode_v1(idx_key_v)
+                if dk_opt.is_none():
+                    if interp_absent(idx_key_v):
+                        return Err(BackendError.runtime_error("dictionary key is absent", Some(span)))
+                    return Err(BackendError.type_error("dict key must be text, int, struct, or tuple", Some(span)))
+                val dk: text = dk_opt.unwrap()
+                val dv_opt: Value? = de.get(dk)
+                if dv_opt.is_some():
+                    val dv: Value = dv_opt.unwrap()
+                    return Ok((dv, false))
+                return Ok((Value.Nil, true))
+            case _:
+                val v = self.read_index_value(idx_base_v, idx_key_v, span, ctx)?
+                Ok((v, false))
+
+    fn eval_slice_bound_opt(bound_opt: HirExpr?, span: &Span, ctx: EvalContext) -> Result<i64?, BackendError>:
         if val bound_e = bound_opt:
             val raw_v = self.eval_expr(bound_e, ctx)?
             val bound_v = match raw_v:
@@ -865,7 +945,7 @@ impl InterpreterBackendImpl:
                 case _: return Err(BackendError.type_error("slice index must be an integer", Some(span)))
         Ok(None)
 
-    fn eval_range_index_value(idx_base_v: Value, r_start_opt: HirExpr?, r_end_opt: HirExpr?, r_inclusive: bool, span: Span, ctx: EvalContext) -> Result<Value, BackendError>:
+    fn eval_range_index_value(idx_base_v: Value, r_start_opt: HirExpr?, r_end_opt: HirExpr?, r_inclusive: bool, span: &Span, ctx: EvalContext) -> Result<Value, BackendError>:
         val lo_opt = self.eval_slice_bound_opt(r_start_opt, span, ctx)?
         val hi_opt = self.eval_slice_bound_opt(r_end_opt, span, ctx)?
         match idx_base_v:
@@ -878,7 +958,7 @@ impl InterpreterBackendImpl:
             case _:
                 Err(BackendError.type_error("indexing requires an array", Some(span)))
 
-    fn read_index_value(idx_base_v: Value, idx_key_v: Value, span: Span, ctx: EvalContext) -> Result<Value, BackendError>:
+    fn read_index_value(idx_base_v: Value, idx_key_v: Value, span: &Span, ctx: EvalContext) -> Result<Value, BackendError>:
         match idx_base_v:
             case Value.Array(arr_elems):
                 # Pass the payload to a typed parameter instead of rebinding it
@@ -939,6 +1019,68 @@ impl InterpreterBackendImpl:
     fn try_construct_struct(type_name: text, args: [HirCallArg], arg_values: [Value], ctx: EvalContext) -> Result<Value, BackendError>?:
         self.try_construct_struct_typed(type_name, [], args, arg_values, ctx, ctx)
 
+    fn check_struct_field_arg_v1(type_name: text, fname: text, arg_t: &HirCallArg, df_chk: &HirField, eff_df_type: &HirType, held_in: Value, ctor_saved_acc: text, ctx: EvalContext) -> Result<Value, BackendError>:
+        var held = held_in
+        var slot_type: HirType? = None
+        val held_needs_open = match held:
+            case Value.Option(_) | Value.Nil | Value.Result(_, _): true
+            case _: false
+        if held_needs_open:
+            if ctor_saved_acc != "" and ctor_saved_acc != "some" and not ctor_saved_acc.ends_with(":ok"):
+                var fa_e = arg_t.value
+                var fa_acc = match fa_e.kind:
+                    case HirExprKind.MethodCall(_, fam, faa, _): faa.len() == 0 and ["pop", "first", "last", "min", "max"].contains(fam)
+                    case _: false
+                var fa_d = 0
+                while not fa_acc and fa_d < 8:
+                    var next_fa: HirExpr? = None
+                    match fa_e.kind:
+                        case HirExprKind.Call(fcal, fargs, _):
+                            if fargs.len() == 1:
+                                val fnm = match fcal.kind:
+                                    case HirExprKind.NamedVar(_, fnm_): fnm_
+                                    case HirExprKind.Var(fs): resolve_sym_name(fs, ctx)
+                                    case _: ""
+                                if fnm == "Ok" or fnm == "Err" or fnm == "Some":
+                                    next_fa = Some(fargs[0].value)
+                        case HirExprKind.MethodCall(_, fmn, fargs, _):
+                            if (fmn == "Ok" or fmn == "Err" or fmn == "Some") and fargs.len() == 1:
+                                next_fa = Some(fargs[0].value)
+                        case HirExprKind.EnumLit(_, fvar, fpay):
+                            if fvar == "Ok" or fvar == "Err" or fvar == "Some":
+                                if val fp = fpay:
+                                    match fp:
+                                        case HirEnumPayload.Tuple(fex):
+                                            if fex.len() == 1:
+                                                next_fa = Some(fex[0])
+                                        case _: ()
+                        case _: ()
+                    if val nfa = next_fa:
+                        fa_e = nfa
+                        fa_acc = match fa_e.kind:
+                            case HirExprKind.MethodCall(_, fam2, faa2, _): faa2.len() == 0 and ["pop", "first", "last", "min", "max"].contains(fam2)
+                            case _: false
+                        fa_d = fa_d + 1
+                    else:
+                        break
+                if fa_acc:
+                    ctx.env.mark_array_accessor(ctor_saved_acc)
+            match interp_open_into(held, eff_df_type, ctx, arg_t.span):
+                case Err(e):
+                    if ctx.env.array_accessor != "":
+                        ctx.env.take_array_accessor()
+                    return Err(e)
+                case Ok(opened): held = opened
+            if ctx.env.array_accessor != "":
+                ctx.env.take_array_accessor()
+        val narrow = self.check_narrow_slot(arg_t.value, eff_df_type, ctx)?
+        if narrow:
+            slot_type = Some(eff_df_type)
+        held = interp_check_scalar_place_v1(held, df_chk.type_, "field '{type_name}.{fname}'", arg_t.span)?
+        if val st = slot_type:
+            return Ok(interp_narrow_init(arg_t.value, held, st))
+        Ok(held)
+
     fn try_construct_struct_typed(type_name: text, call_type_args: [HirType], args: [HirCallArg], arg_values: [Value], caller_ctx: EvalContext, ctx: EvalContext) -> Result<Value, BackendError>?:
         var decl_fields: [HirField] = []
         var decl_type_params: [HirTypeParam] = []
@@ -947,36 +1089,26 @@ impl InterpreterBackendImpl:
         # keep VALUE semantics (inline Value.Struct). Track which we matched.
         var is_class = false
         if ctx.has_struct_index:
-            val s_opt: HirStruct? = ctx.struct_by_name.get(type_name)
-            if s_opt.is_some():
-                val s: HirStruct = s_opt.unwrap()
+            if val s = ctx.struct_by_name.get(type_name):
                 decl_fields = s.fields
                 decl_type_params = s.type_params
                 found_type = true
-            else:
-                val c_opt: HirClass? = ctx.class_by_name.get(type_name)
-                if c_opt.is_some():
-                    val c: HirClass = c_opt.unwrap()
-                    decl_fields = c.fields
-                    decl_type_params = c.type_params
-                    found_type = true
-                    is_class = true
+            elif val c = ctx.class_by_name.get(type_name):
+                decl_fields = c.fields
+                decl_type_params = c.type_params
+                found_type = true
+                is_class = true
         else:
             val idx = self.ensure_module_index(ctx.module, ctx)
-            val s_opt: HirStruct? = idx.struct_by_name.get(type_name)
-            if s_opt.is_some():
-                val s: HirStruct = s_opt.unwrap()
+            if val s = idx.struct_by_name.get(type_name):
                 decl_fields = s.fields
                 decl_type_params = s.type_params
                 found_type = true
-            else:
-                val c_opt: HirClass? = idx.class_by_name.get(type_name)
-                if c_opt.is_some():
-                    val c: HirClass = c_opt.unwrap()
-                    decl_fields = c.fields
-                    decl_type_params = c.type_params
-                    found_type = true
-                    is_class = true
+            elif val c = idx.class_by_name.get(type_name):
+                decl_fields = c.fields
+                decl_type_params = c.type_params
+                found_type = true
+                is_class = true
         if not found_type:
             # Imported struct/class: its declaration lives in the provider
             # module. The calling module's scope binding decides which one,
@@ -992,48 +1124,57 @@ impl InterpreterBackendImpl:
             if val scoped = self.scoped_type_owner_module(type_name, ctx):
                 return self.try_construct_struct_typed(type_name, call_type_args, args, arg_values, caller_ctx, self.module_context(scoped, ctx))
             if ctx.has_type_owner:
-                val owner_opt: HirModule? = ctx.type_owner.get(type_name)
-                if owner_opt.is_some():
-                    val owner: HirModule = owner_opt.unwrap()
+                if val owner = ctx.type_owner.get(type_name):
                     if owner.name != ctx.module.name:
                         return self.try_construct_struct_typed(type_name, call_type_args, args, arg_values, caller_ctx, self.module_context(owner, ctx))
             else:
-                val owner_opt: HirModule? = ctx.fn_owner.get(type_name)
-                if owner_opt.is_some():
-                    val owner: HirModule = owner_opt.unwrap()
+                if val owner = ctx.fn_owner.get(type_name):
                     if owner.name != ctx.module.name:
                         return self.try_construct_struct_typed(type_name, call_type_args, args, arg_values, caller_ctx, self.module_context(owner, ctx))
             return None
         var bound_type_args: [HirType] = []
         var tp_bindings: Dict<text, HirType> = {}
-        if decl_type_params.len() > 0:
+        val has_tp_bindings = if decl_type_params.len() > 0:
             bound_type_args = self.infer_struct_type_args(decl_type_params, decl_fields, call_type_args, args, caller_ctx)
             if bound_type_args.len() > 0:
                 tp_bindings = interp_build_type_bindings_from_args(decl_type_params, bound_type_args)
                 if tp_bindings.len() > 0 and interp_bindings_have_narrow(tp_bindings):
                     caller_ctx.env.has_generic_narrow_types = true
+            tp_bindings.len() > 0
+        else:
+            false
         var fields: Dict<text, Value> = {}
         val n_args = args.len()
         val n_vals = arg_values.len()
         val n_decl = decl_fields.len()
         # Named arguments win: an unnamed argument takes the next declared
-        # field that no named argument claims (parity with seed & native
-        # constructor_argument_fields_v1 / lower_struct_construct).
-        var claimed: Dict<text, bool> = {}
+        # field that no named argument claims. Only allocate `claimed` when
+        # both named and unnamed arguments appear in the same call.
+        var has_named_arg = false
+        var has_unnamed_arg = false
         var ci = 0
         while ci < n_args:
-            val ca: HirCallArg = args[ci]
-            if ca.has_name and ca.name != "":
-                claimed[ca.name] = true
+            if args[ci].has_name and args[ci].name != "":
+                has_named_arg = true
+            else:
+                has_unnamed_arg = true
             ci = ci + 1
-        val ctor_saved_acc = ctx.env.take_array_accessor()
+        val needs_claimed = has_named_arg and has_unnamed_arg
+        var claimed: Dict<text, bool> = _interp_places_empty_claimed
+        if needs_claimed:
+            claimed = {}
+            ci = 0
+            while ci < n_args:
+                if args[ci].has_name and args[ci].name != "":
+                    claimed[args[ci].name] = true
+                ci = ci + 1
+        val ctor_saved_acc = if ctx.env.array_accessor != "": ctx.env.take_array_accessor() else: ""
         var i = 0
         var pos_i = 0
         while i < n_args:
-            val arg_t: HirCallArg = args[i]
             var is_spread = false
-            if not arg_t.has_name:
-                match arg_t.value.kind:
+            if not args[i].has_name:
+                match args[i].value.kind:
                     case HirExprKind.Range(spread_start, spread_end, _, _):
                         is_spread = spread_start.is_none() and spread_end.is_some()
                     case _: ()
@@ -1042,140 +1183,93 @@ impl InterpreterBackendImpl:
                     val base_v = self.deref_value(arg_values[i], ctx)
                     match base_v:
                         case Value.Struct(_, base_fields):
-                            val bf: Dict<text, Value> = base_fields
-                            for df_s in decl_fields:
-                                val dfs: HirField = df_s
-                                if not fields.has(dfs.name) and bf.has(dfs.name):
-                                    fields[dfs.name] = bf[dfs.name]
+                            var sdi = 0
+                            while sdi < n_decl:
+                                val sfn = decl_fields[sdi].name
+                                if not fields.has(sfn) and base_fields.has(sfn):
+                                    fields[sfn] = base_fields[sfn]
+                                sdi = sdi + 1
                         case Value.Object(objv):
                             val ov: ObjectValue = objv
-                            for df_o in decl_fields:
-                                val dfo: HirField = df_o
-                                if not fields.has(dfo.name):
-                                    if val fv = ctx.env.store.get_field(ov.handle, dfo.name):
-                                        fields[dfo.name] = fv
+                            var odi = 0
+                            while odi < n_decl:
+                                val ofn = decl_fields[odi].name
+                                if not fields.has(ofn):
+                                    if val fv = ctx.env.store.get_field(ov.handle, ofn):
+                                        fields[ofn] = fv
+                                odi = odi + 1
                         case _:
-                            return Some(Err(BackendError.type_error("struct spread base must be a struct or class instance", Some(arg_t.span))))
+                            return Some(Err(BackendError.type_error("struct spread base must be a struct or class instance", Some(args[i].span))))
                 i = i + 1
                 continue
-            val is_named = arg_t.has_name and arg_t.name != ""
-            if not is_named:
+            val is_named = args[i].has_name and args[i].name != ""
+            if not is_named and needs_claimed:
                 while pos_i < n_decl:
-                    val cand: HirField = decl_fields[pos_i]
-                    if not claimed.has(cand.name):
+                    if not claimed.has(decl_fields[pos_i].name):
                         break
                     pos_i = pos_i + 1
             val fname = if is_named:
-                arg_t.name
+                args[i].name
             elif pos_i < n_decl:
-                val df: HirField = decl_fields[pos_i]
-                df.name
+                decl_fields[pos_i].name
             else:
                 ""
             if not is_named:
                 pos_i = pos_i + 1
             if fname != "" and i < n_vals:
-                var slot_type: HirType? = None
                 var held = arg_values[i]
-                for df_chk_ in decl_fields:
-                    val df_chk: HirField = df_chk_
-                    if df_chk.name == fname:
-                        val eff_df_type: HirType = if tp_bindings.len() > 0: interp_subst_hir_type(df_chk.type_, tp_bindings) else: df_chk.type_
-                        val held_needs_open = match held:
-                            case Value.Option(_) | Value.Nil | Value.Result(_, _): true
-                            case _: false
-                        if held_needs_open:
-                            if ctor_saved_acc != "" and ctor_saved_acc != "some" and not ctor_saved_acc.ends_with(":ok"):
-                                var fa_e = arg_t.value
-                                var fa_acc = match fa_e.kind:
-                                    case HirExprKind.MethodCall(_, fam, faa, _): faa.len() == 0 and ["pop", "first", "last", "min", "max"].contains(fam)
-                                    case _: false
-                                var fa_d = 0
-                                while not fa_acc and fa_d < 8:
-                                    var next_fa: HirExpr? = None
-                                    match fa_e.kind:
-                                        case HirExprKind.Call(fcal, fargs, _):
-                                            if fargs.len() == 1:
-                                                val fnm = match fcal.kind:
-                                                    case HirExprKind.NamedVar(_, fnm_): fnm_
-                                                    case HirExprKind.Var(fs): resolve_sym_name(fs, ctx)
-                                                    case _: ""
-                                                if fnm == "Ok" or fnm == "Err" or fnm == "Some":
-                                                    next_fa = Some(fargs[0].value)
-                                        case HirExprKind.MethodCall(_, fmn, fargs, _):
-                                            if (fmn == "Ok" or fmn == "Err" or fmn == "Some") and fargs.len() == 1:
-                                                next_fa = Some(fargs[0].value)
-                                        case HirExprKind.EnumLit(_, fvar, fpay):
-                                            if fvar == "Ok" or fvar == "Err" or fvar == "Some":
-                                                if val fp = fpay:
-                                                    match fp:
-                                                        case HirEnumPayload.Tuple(fex):
-                                                            if fex.len() == 1:
-                                                                next_fa = Some(fex[0])
-                                                        case _: ()
-                                        case _: ()
-                                    if val nfa = next_fa:
-                                        fa_e = nfa
-                                        fa_acc = match fa_e.kind:
-                                            case HirExprKind.MethodCall(_, fam2, faa2, _): faa2.len() == 0 and ["pop", "first", "last", "min", "max"].contains(fam2)
-                                            case _: false
-                                        fa_d = fa_d + 1
-                                    else:
-                                        break
-                                if fa_acc:
-                                    ctx.env.mark_array_accessor(ctor_saved_acc)
-                            match interp_open_into(held, eff_df_type, ctx, arg_t.span):
-                                case Err(e):
-                                    if ctx.env.array_accessor != "":
-                                        ctx.env.take_array_accessor()
-                                    return Some(Err(e))
-                                case Ok(opened): held = opened
-                            if ctx.env.array_accessor != "":
-                                ctx.env.take_array_accessor()
-                        match self.check_narrow_slot(arg_t.value, eff_df_type, ctx):
+                var dci = 0
+                while dci < n_decl:
+                    if decl_fields[dci].name == fname:
+                        val checked_f = if has_tp_bindings:
+                            val subst_df_ty = interp_subst_hir_type(decl_fields[dci].type_, tp_bindings)
+                            self.check_struct_field_arg_v1(type_name, fname, args[i], decl_fields[dci], subst_df_ty, held, ctor_saved_acc, ctx)
+                        else:
+                            self.check_struct_field_arg_v1(type_name, fname, args[i], decl_fields[dci], decl_fields[dci].type_, held, ctor_saved_acc, ctx)
+                        match checked_f:
                             case Err(e): return Some(Err(e))
-                            case Ok(narrow):
-                                if narrow: slot_type = Some(eff_df_type)
-                        val stopped = interp_check_scalar_place_v1(held, df_chk.type_, "field '{type_name}.{fname}'", arg_t.span)
-                        if stopped.is_err(): return Some(stopped)
-                        held = stopped.unwrap()
+                            case Ok(fv): held = fv
                         break
-                fields[fname] = if slot_type.is_some(): interp_narrow_init(arg_t.value, held, slot_type.unwrap()) else: held
+                    dci = dci + 1
+                fields[fname] = held
             i = i + 1
         # A field the call omits takes its declared default, evaluated in the
         # declaring module (ctx is already that module's for an imported type).
         # Without this, `LinuxOciRequestV1(...)` without `mounts:` built a value
         # with no `mounts`, and P4 failed with "no such field: mounts".
-        for df in decl_fields:
-            val dfield: HirField = df
-            if dfield.has_default and not fields.has(dfield.name):
-                val eff_def_type: HirType = if tp_bindings.len() > 0: interp_subst_hir_type(dfield.type_, tp_bindings) else: dfield.type_
-                match self.validate_contextual_integer_slot(dfield.default, eff_def_type, ctx):
-                    case Err(e): return Some(Err(e))
-                    case Ok(_): ()
-                ctx.env.enter_module(ctx.module.name)
-                val default_value = self.eval_expr(dfield.default, ctx)
-                ctx.env.leave_module()
-                match default_value:
-                    case Ok(dv):
-                        var raw_dv = dv
-                        val dv_needs_open = match raw_dv:
-                            case Value.Option(_) | Value.Nil | Value.Result(_, _): true
-                            case _: false
-                        if dv_needs_open and not interp_is_uninit_marker_init(dfield.default):
-                            match interp_open_into(raw_dv, eff_def_type, ctx, dfield.default.span):
-                                case Err(e): return Some(Err(e))
-                                case Ok(opened): raw_dv = opened
-                        val stopped = interp_check_scalar_place_v1(raw_dv, dfield.type_, "field '{type_name}.{dfield.name}'", dfield.default.span)
-                        if stopped.is_err(): return Some(stopped)
-                        fields[dfield.name] = interp_narrow_init(dfield.default, stopped.unwrap(), eff_def_type)
-                    case Err(e): return Some(Err(e))
-            elif not fields.has(dfield.name):
-                match dfield.type_.kind:
-                    case HirTypeKind.Optional(_):
-                        val none_v: Value? = None
-                        fields[dfield.name] = backend_value_option_v1(none_v)
-                    case _: ()
+        var ddi = 0
+        while ddi < n_decl:
+            val dfn = decl_fields[ddi].name
+            if not fields.has(dfn):
+                if decl_fields[ddi].has_default:
+                    val eff_def_type = if has_tp_bindings: interp_subst_hir_type(decl_fields[ddi].type_, tp_bindings) else: decl_fields[ddi].type_
+                    match self.validate_contextual_integer_slot(decl_fields[ddi].default, eff_def_type, ctx):
+                        case Err(e): return Some(Err(e))
+                        case Ok(_): ()
+                    ctx.env.enter_module(ctx.module.name)
+                    val default_value = self.eval_expr(decl_fields[ddi].default, ctx)
+                    ctx.env.leave_module()
+                    match default_value:
+                        case Ok(dv):
+                            var raw_dv = dv
+                            val dv_needs_open = match raw_dv:
+                                case Value.Option(_) | Value.Nil | Value.Result(_, _): true
+                                case _: false
+                            if dv_needs_open and not interp_is_uninit_marker_init(decl_fields[ddi].default):
+                                match interp_open_into(raw_dv, eff_def_type, ctx, decl_fields[ddi].default.span):
+                                    case Err(e): return Some(Err(e))
+                                    case Ok(opened): raw_dv = opened
+                            val stopped = interp_check_scalar_place_v1(raw_dv, decl_fields[ddi].type_, "field '{type_name}.{dfn}'", decl_fields[ddi].default.span)
+                            if stopped.is_err(): return Some(stopped)
+                            fields[dfn] = interp_narrow_init(decl_fields[ddi].default, stopped.unwrap(), eff_def_type)
+                        case Err(e): return Some(Err(e))
+                else:
+                    match decl_fields[ddi].type_.kind:
+                        case HirTypeKind.Optional(_):
+                            val none_v: Value? = None
+                            fields[dfn] = backend_value_option_v1(none_v)
+                        case _: ()
+            ddi = ddi + 1
         # `ctx` is the declaring module's here, for an imported type too.
         val identity = interp_type_identity(type_name, "", ctx)
         if is_class:
@@ -1188,7 +1282,7 @@ impl InterpreterBackendImpl:
             return Some(Ok(Value.Object(ObjectValue(class_name: identity, handle: handle))))
         Some(Ok(Value.Struct(identity, fields)))
 
-    fn constructor_context(callee: HirExpr, type_name: text, ctx: EvalContext) -> EvalContext:
+    fn constructor_context(callee: &HirExpr, type_name: text, ctx: EvalContext) -> EvalContext:
         """Where `type_name(...)` is looked up: the module that declares the type
         the callee names, when several modules declare one of that name
         (an import alias beside a local type)."""
@@ -1252,7 +1346,7 @@ impl InterpreterBackendImpl:
                     return cur
         cur
 
-    fn write_ref_value(ref_val: Value, new_val: Value, ctx: EvalContext, span: Span) -> Result<(), BackendError>:
+    fn write_ref_value(ref_val: Value, new_val: Value, ctx: EvalContext, span: &Span) -> Result<(), BackendError>:
         match ref_val:
             case Value.Ref(target, is_mut):
                 if not is_mut:
@@ -1275,7 +1369,7 @@ impl InterpreterBackendImpl:
             case _:
                 Err(BackendError.type_error("expected reference value", Some(span)))
 
-    fn eval_ref_expr(operand: HirExpr, mutable: bool, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+    fn eval_ref_expr(operand: &HirExpr, mutable: bool, ctx: EvalContext, span: &Span) -> Result<Value, BackendError>:
         var var_name: text = ""
         var scope_idx: i64 = -1
         var ref_name = ""
@@ -1311,13 +1405,13 @@ impl InterpreterBackendImpl:
         val rid = ctx.env.refs.alloc(cur, mutable, scope_idx, ref_name)
         Ok(Value.Ref(Value.Int(rid), mutable))
 
-    fn assign_compound_place(place: HirExpr, op: HirAssignOp?, value: Value, ctx: EvalContext, span: Span) -> Result<(), BackendError>:
+    fn assign_compound_place(place: &HirExpr, op: HirAssignOp?, value: Value, ctx: EvalContext, span: &Span) -> Result<(), BackendError>:
         """Field (`a.f = v`) and index (`xs[i] = v`, `d[k] = v`) targets.
         Reached after the name match, so it also serves native builds, whose
         index discriminants never equal the hash("Field") fast path."""
         match place.kind:
             case HirExprKind.Field(fbase, ffield, _):
-                val fb: HirExpr = fbase
+                val fb: &HirExpr = fbase
                 val fname: text = ffield
                 val owner = self.eval_expr(fb, ctx)?
                 match owner:
@@ -1363,7 +1457,7 @@ impl InterpreterBackendImpl:
                     case _:
                         Err(BackendError.not_implemented("field assignment target must be a class instance or struct"))
             case HirExprKind.Index(ibase, iexpr):
-                val ib: HirExpr = ibase
+                val ib: &HirExpr = ibase
                 # `name[i] = v` on a plain variable: reading a variable has no
                 # side effects, so the key is evaluated first and ownership is
                 # checked after it (a key that reads the array forgets it).
@@ -1526,13 +1620,29 @@ impl InterpreterBackendImpl:
                                                         if interp_absent(fkey):
                                                             return Err(BackendError.runtime_error("dictionary key is absent", Some(span)))
                                                         return Err(BackendError.runtime_error("dict key must be text, int, struct, or tuple", Some(span)))
+                                            case Value.Tuple(ftelems):
+                                                match fkey:
+                                                    case Value.Int(fti):
+                                                        val ftn_len = ftelems.len()
+                                                        val ftidx = if fti < 0: ftn_len + fti else: fti
+                                                        if ftidx < 0 or ftidx >= ftn_len:
+                                                            return Err(BackendError.runtime_error("tuple index out of bounds: index is {fti} but length is {ftn_len}", Some(span)))
+                                                        var ftassigned: Value = value
+                                                        if op.?:
+                                                            ftassigned = self.apply_assign_op(op.unwrap(), ftelems[ftidx], value, place, span, ctx)?
+                                                        var ftcloned: [Value] = _interp_places_copy_values(ftelems)
+                                                        ftcloned[ftidx] = ftassigned
+                                                        ctx.env.store.set_field(ov.handle, fname, Value.Tuple(ftcloned))
+                                                        return Ok(())
+                                                    case _:
+                                                        return Err(BackendError.runtime_error("tuple index must be an integer", Some(span)))
                                             case Value.Ref(_, _):
                                                 val _ = ctx.env.store.get_field(ov.handle, fname)
                                                 raw_container = cur_field_v
                                                 early_key = Some(fkey)
                                                 have_container = true
                                             case _:
-                                                return Err(BackendError.not_implemented("index assignment target must be an array or dict"))
+                                                return Err(BackendError.not_implemented("index assignment target must be an array, dict, or tuple"))
                                     case Value.Struct(_, sfields):
                                         val sf: Dict<text, Value> = sfields
                                         val sf_opt: Value? = sf.get(fname)
@@ -1620,8 +1730,54 @@ impl InterpreterBackendImpl:
                                     Err(BackendError.runtime_error("dictionary key is absent", Some(span)))
                                 else:
                                     Err(BackendError.runtime_error("dict key must be text, int, struct, or tuple", Some(span)))
+                    case Value.Tuple(elements):
+                        match key:
+                            case Value.Int(i):
+                                val n = elements.len()
+                                val idx = if i < 0: n + i else: i
+                                if idx < 0 or idx >= n:
+                                    return Err(BackendError.runtime_error("tuple index out of bounds: index is {i} but length is {n}", Some(span)))
+                                var assigned: Value = value
+                                if op.?:
+                                    assigned = self.apply_assign_op(op.unwrap(), elements[idx], value, place, span, ctx)?
+                                var updated: [Value] = _interp_places_copy_values(elements)
+                                updated[idx] = assigned
+                                val new_tuple = Value.Tuple(updated)
+                                if container_is_ref and self.resolve_ref_id(raw_container) >= 0:
+                                    self.write_ref_value(raw_container, new_tuple, ctx, span)
+                                else:
+                                    self.store_place(ib, new_tuple, ctx, span)
+                            case _:
+                                Err(BackendError.runtime_error("tuple index must be an integer", Some(span)))
                     case _:
-                        Err(BackendError.not_implemented("index assignment target must be an array or dict"))
+                        Err(BackendError.not_implemented("index assignment target must be an array, dict, or tuple"))
+            case HirExprKind.TupleIndex(tbase, tidx):
+                val tb: HirExpr = tbase
+                val raw_tup = self.eval_expr(tb, ctx)?
+                var tup_is_ref = false
+                val tup = match raw_tup:
+                    case Value.Ref(_, _):
+                        tup_is_ref = true
+                        self.deref_value(raw_tup, ctx)
+                    case _: raw_tup
+                match tup:
+                    case Value.Tuple(elements):
+                        val n = elements.len()
+                        val idx = if tidx < 0: n + tidx else: tidx
+                        if idx < 0 or idx >= n:
+                            return Err(BackendError.runtime_error("tuple index out of bounds: index is {tidx} but length is {n}", Some(span)))
+                        var assigned: Value = value
+                        if op.?:
+                            assigned = self.apply_assign_op(op.unwrap(), elements[idx], value, place, span, ctx)?
+                        var updated: [Value] = _interp_places_copy_values(elements)
+                        updated[idx] = assigned
+                        val new_tuple = Value.Tuple(updated)
+                        if tup_is_ref and self.resolve_ref_id(raw_tup) >= 0:
+                            self.write_ref_value(raw_tup, new_tuple, ctx, span)
+                        else:
+                            self.store_place(tb, new_tuple, ctx, span)
+                    case _:
+                        Err(BackendError.type_error("tuple index on a non-tuple value", Some(span)))
             case HirExprKind.Unary(uop, inner):
                 val uop_t: HirUnaryOp = uop
                 match uop_t:
@@ -1637,22 +1793,25 @@ impl InterpreterBackendImpl:
             case _:
                 Err(BackendError.not_implemented("assignment target not implemented at {span.file}:{span.line}:{span.col}"))
 
-    fn pin_receiver_root(receiver: HirExpr, ctx: EvalContext) -> Result<HirExpr, BackendError>:
+    fn pin_receiver_root(receiver: &HirExpr, ctx: EvalContext) -> Result<HirExpr, BackendError>:
         """`box().items.push(1)` as a receiver keeps its call, on a pinned root:
         it runs when the outer method reads its receiver, once."""
         if val changed = interp_changed_base(receiver):
             return Ok(interp_with_base(receiver, self.pin_receiver_root(changed, ctx)?))
         self.pin_place_root(receiver, ctx)
 
-    fn pin_place_root(place: HirExpr, ctx: EvalContext) -> Result<HirExpr, BackendError>:
+    fn pin_place_root(place: &HirExpr, ctx: EvalContext) -> Result<HirExpr, BackendError>:
         """`place` with its root evaluated once and bound in the current scope,
         which the caller opens and closes. Only for interp_place_root_runs_code."""
         match place.kind:
             case HirExprKind.Field(fb, fname, fres):
-                val field_base: HirExpr = self.pin_place_root(fb, ctx)?
+                val field_base: &HirExpr = self.pin_place_root(fb, ctx)?
                 Ok(interp_hir_expr_with_kind(place, HirExprKind.Field(field_base, fname, fres)))
+            case HirExprKind.TupleIndex(tb, tidx):
+                val tup_base: HirExpr = self.pin_place_root(tb, ctx)?
+                Ok(interp_hir_expr_with_kind(place, HirExprKind.TupleIndex(tup_base, tidx)))
             case HirExprKind.Index(ib, ix):
-                val index_base: HirExpr = self.pin_place_root(ib, ctx)?
+                val index_base: &HirExpr = self.pin_place_root(ib, ctx)?
                 Ok(interp_hir_expr_with_kind(place, HirExprKind.Index(index_base, ix)))
             case _:
                 if val opened = interp_opened_base(place):
@@ -1665,17 +1824,17 @@ impl InterpreterBackendImpl:
                 ctx.env.define(name, root)
                 Ok(interp_hir_expr_with_kind(place, HirExprKind.NamedVar(SymbolId(id: -1), name)))
 
-    fn eval_pinned_method_call(call: HirExpr, receiver: HirExpr, method: text, args: [HirCallArg], resolution: MethodResolution, ctx: EvalContext) -> Result<Value, BackendError>:
+    fn eval_pinned_method_call(call: &HirExpr, receiver: &HirExpr, method: text, args: [HirCallArg], resolution: MethodResolution, ctx: EvalContext) -> Result<Value, BackendError>:
         """`held().r.bump()`: held() runs once and the method works on a place
         that starts at the value it gave, so a change to `r` is stored there."""
-        val pinned: HirExpr = self.pin_receiver_root(receiver, ctx)?
+        val pinned: &HirExpr = self.pin_receiver_root(receiver, ctx)?
         self.eval_expr(interp_hir_expr_with_kind(call, HirExprKind.MethodCall(pinned, method, args, resolution)), ctx)
 
-    fn assign_pinned_place(place: HirExpr, op: HirAssignOp?, value: Value, ctx: EvalContext, span: Span) -> Result<(), BackendError>:
+    fn assign_pinned_place(place: &HirExpr, op: HirAssignOp?, value: Value, ctx: EvalContext, span: &Span) -> Result<(), BackendError>:
         val pinned = self.copyout_prepin_expr(self.pin_place_root(place, ctx)?, ctx)?
         self.assign_compound_place(pinned, op, value, ctx, span)
 
-    fn store_opened_place(opt_place: HirExpr, value: Value, ctx: EvalContext, span: Span) -> Result<(), BackendError>:
+    fn store_opened_place(opt_place: &HirExpr, value: Value, ctx: EvalContext, span: &Span) -> Result<(), BackendError>:
         """Store through `o!`: `o` keeps its form, Ok(..), Some(..) or the bare value."""
         val held = self.eval_expr(opt_place, ctx)?
         match held:
@@ -1691,7 +1850,7 @@ impl InterpreterBackendImpl:
             case _:
                 self.store_place(opt_place, value, ctx, span)
 
-    fn store_place(place: HirExpr, value: Value, ctx: EvalContext, span: Span) -> Result<(), BackendError>:
+    fn store_place(place: &HirExpr, value: Value, ctx: EvalContext, span: &Span) -> Result<(), BackendError>:
         """Write `value` to an assignable place: a variable, or a field of a
         class instance / value-type struct (nested struct fields are rebuilt
         outward until a variable or a class instance owns them)."""
@@ -1699,7 +1858,7 @@ impl InterpreterBackendImpl:
         if place_disc == 21232742 or place_disc == 14:  # hash("Field") | native index
             match place.kind:
                 case HirExprKind.Field(pbase, pfield, _):
-                    val pb: HirExpr = pbase
+                    val pb: &HirExpr = pbase
                     val pf: text = pfield
                     val owner = self.eval_expr(pb, ctx)?
                     match owner:
@@ -1765,21 +1924,21 @@ impl InterpreterBackendImpl:
         if ctx.has_struct_index:
             val s_opt: HirStruct? = ctx.struct_by_name.get(type_name)
             if s_opt.is_some():
-                val s: HirStruct = s_opt.unwrap()
+                val s: &HirStruct = s_opt.unwrap()
                 return s.fields
             val c_opt: HirClass? = ctx.class_by_name.get(type_name)
             if c_opt.is_some():
-                val c: HirClass = c_opt.unwrap()
+                val c: &HirClass = c_opt.unwrap()
                 return c.fields
         else:
             val idx = self.ensure_module_index(ctx.module, ctx)
             val s_opt: HirStruct? = idx.struct_by_name.get(type_name)
             if s_opt.is_some():
-                val s: HirStruct = s_opt.unwrap()
+                val s: &HirStruct = s_opt.unwrap()
                 return s.fields
             val c_opt: HirClass? = idx.class_by_name.get(type_name)
             if c_opt.is_some():
-                val c: HirClass = c_opt.unwrap()
+                val c: &HirClass = c_opt.unwrap()
                 return c.fields
         if not ctx.has_type_owner and not ctx.has_fn_owner:
             return []
@@ -1792,13 +1951,13 @@ impl InterpreterBackendImpl:
         if ctx.has_type_owner:
             val owner_opt: HirModule? = ctx.type_owner.get(type_name)
             if owner_opt.is_some():
-                val owner: HirModule = owner_opt.unwrap()
+                val owner: &HirModule = owner_opt.unwrap()
                 if owner.name != ctx.module.name:
                     return self.resolve_decl_fields_for_type(type_name, self.module_context(owner, ctx))
         else:
             val owner_opt: HirModule? = ctx.fn_owner.get(type_name)
             if owner_opt.is_some():
-                val owner: HirModule = owner_opt.unwrap()
+                val owner: &HirModule = owner_opt.unwrap()
                 if owner.name != ctx.module.name:
                     return self.resolve_decl_fields_for_type(type_name, self.module_context(owner, ctx))
         []
@@ -1814,21 +1973,21 @@ impl InterpreterBackendImpl:
         if ctx.has_struct_index:
             val s_opt: HirStruct? = ctx.struct_by_name.get(type_name)
             if s_opt.is_some():
-                val s: HirStruct = s_opt.unwrap()
+                val s: &HirStruct = s_opt.unwrap()
                 return s.type_params
             val c_opt: HirClass? = ctx.class_by_name.get(type_name)
             if c_opt.is_some():
-                val c: HirClass = c_opt.unwrap()
+                val c: &HirClass = c_opt.unwrap()
                 return c.type_params
         else:
             val idx = self.ensure_module_index(ctx.module, ctx)
             val s_opt: HirStruct? = idx.struct_by_name.get(type_name)
             if s_opt.is_some():
-                val s: HirStruct = s_opt.unwrap()
+                val s: &HirStruct = s_opt.unwrap()
                 return s.type_params
             val c_opt: HirClass? = idx.class_by_name.get(type_name)
             if c_opt.is_some():
-                val c: HirClass = c_opt.unwrap()
+                val c: &HirClass = c_opt.unwrap()
                 return c.type_params
         if not ctx.has_type_owner and not ctx.has_fn_owner:
             return []
@@ -1841,13 +2000,13 @@ impl InterpreterBackendImpl:
         if ctx.has_type_owner:
             val owner_opt: HirModule? = ctx.type_owner.get(type_name)
             if owner_opt.is_some():
-                val owner: HirModule = owner_opt.unwrap()
+                val owner: &HirModule = owner_opt.unwrap()
                 if owner.name != ctx.module.name:
                     return self.resolve_decl_type_params_for_type(type_name, self.module_context(owner, ctx))
         else:
             val owner_opt: HirModule? = ctx.fn_owner.get(type_name)
             if owner_opt.is_some():
-                val owner: HirModule = owner_opt.unwrap()
+                val owner: &HirModule = owner_opt.unwrap()
                 if owner.name != ctx.module.name:
                     return self.resolve_decl_type_params_for_type(type_name, self.module_context(owner, ctx))
         []
@@ -1863,21 +2022,21 @@ impl InterpreterBackendImpl:
         if ctx.has_struct_index:
             val s_opt: HirStruct? = ctx.struct_by_name.get(type_name)
             if s_opt.is_some():
-                val s: HirStruct = s_opt.unwrap()
+                val s: &HirStruct = s_opt.unwrap()
                 return Some(s.symbol)
             val c_opt: HirClass? = ctx.class_by_name.get(type_name)
             if c_opt.is_some():
-                val c: HirClass = c_opt.unwrap()
+                val c: &HirClass = c_opt.unwrap()
                 return Some(c.symbol)
         else:
             val idx = self.ensure_module_index(ctx.module, ctx)
             val s_opt: HirStruct? = idx.struct_by_name.get(type_name)
             if s_opt.is_some():
-                val s: HirStruct = s_opt.unwrap()
+                val s: &HirStruct = s_opt.unwrap()
                 return Some(s.symbol)
             val c_opt: HirClass? = idx.class_by_name.get(type_name)
             if c_opt.is_some():
-                val c: HirClass = c_opt.unwrap()
+                val c: &HirClass = c_opt.unwrap()
                 return Some(c.symbol)
         if not ctx.has_type_owner and not ctx.has_fn_owner:
             return None
@@ -1890,13 +2049,13 @@ impl InterpreterBackendImpl:
         if ctx.has_type_owner:
             val owner_opt: HirModule? = ctx.type_owner.get(type_name)
             if owner_opt.is_some():
-                val owner: HirModule = owner_opt.unwrap()
+                val owner: &HirModule = owner_opt.unwrap()
                 if owner.name != ctx.module.name:
                     return self.resolve_decl_symbol_for_type(type_name, self.module_context(owner, ctx))
         else:
             val owner_opt: HirModule? = ctx.fn_owner.get(type_name)
             if owner_opt.is_some():
-                val owner: HirModule = owner_opt.unwrap()
+                val owner: &HirModule = owner_opt.unwrap()
                 if owner.name != ctx.module.name:
                     return self.resolve_decl_symbol_for_type(type_name, self.module_context(owner, ctx))
         None
@@ -1917,14 +2076,14 @@ impl InterpreterBackendImpl:
         var claimed: Dict<text, bool> = {}
         var ci = 0
         while ci < n_args:
-            val ca: HirCallArg = args[ci]
+            val ca: &HirCallArg = args[ci]
             if ca.has_name and ca.name != "":
                 claimed[ca.name] = true
             ci = ci + 1
         var pos_i = 0
         var i = 0
         while i < n_args:
-            val arg_t: HirCallArg = args[i]
+            val arg_t: &HirCallArg = args[i]
             var is_spread = false
             if not arg_t.has_name:
                 match arg_t.value.kind:
@@ -1985,7 +2144,7 @@ impl InterpreterBackendImpl:
                 out.push(HirType(kind: HirTypeKind.Error, span: tp.span))
         out
 
-    fn index_store_value(target: HirExpr, init: HirExpr, value: Value, ctx: EvalContext) -> Result<Value, BackendError>:
+    fn index_store_value(target: &HirExpr, init: &HirExpr, value: Value, ctx: EvalContext) -> Result<Value, BackendError>:
         """`value` as the element that `target`, an `xs[i]`, stores."""
         match target.kind:
             case HirExprKind.Index(base, _):
@@ -2000,7 +2159,7 @@ impl InterpreterBackendImpl:
                 Ok(value)
             case _: Ok(value)
 
-    fn list_may_check(list: HirExpr, value: Value, ctx: EvalContext) -> bool:
+    fn list_may_check(list: &HirExpr, value: Value, ctx: EvalContext) -> bool:
         """Whether the list `list` may refuse or change `value`; decided by the
         name of its variable or field (Environment.place_checks)."""
         match list.kind:
@@ -2012,13 +2171,13 @@ impl InterpreterBackendImpl:
                 val name = _interp_plain_var_name(list, ctx)
                 name == "" or ctx.env.place_checks(name, value)
 
-    fn list_refuses(init: HirExpr, value: Value, ctx: EvalContext) -> bool:
+    fn list_refuses(init: &HirExpr, value: Value, ctx: EvalContext) -> bool:
         match value:
             case Value.String(_) | Value.Bool(_) | Value.Nil: true
             case Value.Int(_): self.expr_is_any(init, ctx)
             case _: false
 
-    fn reach_place(target: HirExpr, ctx: EvalContext) -> Result<(), BackendError>:
+    fn reach_place(target: &HirExpr, ctx: EvalContext) -> Result<(), BackendError>:
         """Run the owner and the index of `target` before a store that ends the
         program, as compiled code does: an index out of range is the error then."""
         match target.kind:
@@ -2033,7 +2192,7 @@ impl InterpreterBackendImpl:
             case _: ()
         Ok(())
 
-    fn stored_float(target: HirExpr, value: HirExpr, held: Value, ctx: EvalContext) -> Result<Value, BackendError>:
+    fn stored_float(target: &HirExpr, value: &HirExpr, held: Value, ctx: EvalContext) -> Result<Value, BackendError>:
         """`held` as `target` stores it when that is declared f64 or f32."""
         if self.assigns_float(target, value, ctx):
             if val place = self.assigned_place(target, ctx):
@@ -2041,7 +2200,7 @@ impl InterpreterBackendImpl:
                 return interp_float_place(held, place)
         Ok(held)
 
-    fn stored_scalar_place(target: HirExpr, value: HirExpr, held: Value, ctx: EvalContext) -> Result<Value, BackendError>:
+    fn stored_scalar_place(target: &HirExpr, value: &HirExpr, held: Value, ctx: EvalContext) -> Result<Value, BackendError>:
         """`held` as `target` stores it when `target` is declared Int, Float, or Bool."""
         if val place = self.assigned_place(target, ctx):
             match place.kind:
@@ -2060,7 +2219,7 @@ impl InterpreterBackendImpl:
                 case _: ()
         Ok(held)
 
-    fn resolve_field_declared_type(fbase: HirExpr, ffield: text, ctx: EvalContext) -> HirType?:
+    fn resolve_field_declared_type(fbase: &HirExpr, ffield: text, ctx: EvalContext) -> HirType?:
         var owner_name = ""
         var owner_type_args: [HirType] = []
         if val base_ty = self.resolve_assign_slot_type(fbase, ctx):
@@ -2133,14 +2292,14 @@ impl InterpreterBackendImpl:
                 return Some(interp_subst_env_type(field_ty, ctx))
         None
 
-    fn resolve_assign_slot_type(target: HirExpr, ctx: EvalContext) -> HirType?:
+    fn resolve_assign_slot_type(target: &HirExpr, ctx: EvalContext) -> HirType?:
         if not rt_heap_ref_wellformed(target):
             return None
         val tgt_disc: i64 = interp_enum_discriminant_raw(target.kind)
         if tgt_disc == 21232742 or tgt_disc == 14:  # hash("Field") | native index
             match target.kind:
                 case HirExprKind.Field(fbase, ffield, _):
-                    val fb: HirExpr = fbase
+                    val fb: &HirExpr = fbase
                     val fnm: text = ffield
                     return self.resolve_field_declared_type(fb, fnm, ctx)
                 case _: ()
@@ -2172,8 +2331,8 @@ impl InterpreterBackendImpl:
                         return ctx.module.symbols.get_symbol_type_raw(sym.id)
                 None
             case HirExprKind.Index(ibase, iexpr):
-                val ib: HirExpr = ibase
-                val ix: HirExpr = iexpr
+                val ib: &HirExpr = ibase
+                val ix: &HirExpr = iexpr
                 if val base_ty = self.resolve_assign_slot_type(ib, ctx):
                     match base_ty.kind:
                         case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem):
@@ -2183,23 +2342,38 @@ impl InterpreterBackendImpl:
                             if is_range:
                                 return Some(HirType(kind: HirTypeKind.Slice(elem), span: target.span))
                             return Some(elem)
+                        case HirTypeKind.Tuple(elems):
+                            match ix.kind:
+                                case HirExprKind.IntLit(ti, _):
+                                    if ti >= 0 and ti < elems.len():
+                                        return Some(elems[ti])
+                                case _: ()
+                        case _: ()
+                None
+            case HirExprKind.TupleIndex(tbase, tidx):
+                val tb: HirExpr = tbase
+                if val base_ty = self.resolve_assign_slot_type(tb, ctx):
+                    match base_ty.kind:
+                        case HirTypeKind.Tuple(elems):
+                            if tidx >= 0 and tidx < elems.len():
+                                return Some(elems[tidx])
                         case _: ()
                 None
             case _: None
 
-    fn resolve_expr_hir_type(expr: HirExpr, ctx: EvalContext) -> HirType?:
+    fn resolve_expr_hir_type(expr: &HirExpr, ctx: EvalContext) -> HirType?:
         """Resolve the static HIR type of an expression for unsigned integer
         ordering and typed container formatting (`[u64]`, `[[u64]]`, `u64?`, etc.)."""
         self.resolve_expr_hir_type_depth(expr, ctx, 0)
 
-    fn resolve_expr_hir_type_depth(expr: HirExpr, ctx: EvalContext, depth: i64) -> HirType?:
+    fn resolve_expr_hir_type_depth(expr: &HirExpr, ctx: EvalContext, depth: i64) -> HirType?:
         if depth > 12 or not rt_heap_ref_wellformed(expr):
             return None
         val disc: i64 = interp_enum_discriminant_raw(expr.kind)
         if disc == 21232742 or disc == 14:  # hash("Field") | native index
             match expr.kind:
                 case HirExprKind.Field(fbase, ffield, _):
-                    val fb: HirExpr = fbase
+                    val fb: &HirExpr = fbase
                     val fnm: text = ffield
                     if val fty = self.resolve_field_declared_type(fb, fnm, ctx):
                         if interp_type_is_concrete(fty):
@@ -2250,8 +2424,8 @@ impl InterpreterBackendImpl:
                             return Some(sym_ty)
                 return self.resolve_untyped_symbol_type_depth(sym.id, ctx, depth + 1)
             case HirExprKind.Index(ibase, iexpr):
-                val ib: HirExpr = ibase
-                val ix: HirExpr = iexpr
+                val ib: &HirExpr = ibase
+                val ix: &HirExpr = iexpr
                 if val base_ty = self.resolve_expr_hir_type_depth(ib, ctx, depth + 1):
                     match base_ty.kind:
                         case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem):
@@ -2384,7 +2558,7 @@ impl InterpreterBackendImpl:
                             var st_call_args: [HirCallArg] = []
                             for sf_ in st_fields:
                                 val sf_name: text = sf_[0]
-                                val sf_expr: HirExpr = sf_[1]
+                                val sf_expr: &HirExpr = sf_[1]
                                 st_call_args.push(HirCallArg(has_name: true, name: sf_name, value: sf_expr, span: sf_expr.span))
                             val inferred_targs = self.infer_struct_type_args(decl_tps, decl_fields, [], st_call_args, ctx)
                             if inferred_targs.len() > 0:
@@ -2492,7 +2666,7 @@ impl InterpreterBackendImpl:
                 None
             case _: None
 
-    fn declared_result_type(fn_: HirFunction, own: bool) -> HirType?:
+    fn declared_result_type(fn_: &HirFunction, own: bool) -> HirType?:
         """The result `fn_` declares; of a function of another module only a
         type that needs no symbol of that module."""
         if interp_type_is_concrete(fn_.return_type) and (own or interp_type_is_built_in(fn_.return_type)): return Some(fn_.return_type)
@@ -2516,7 +2690,7 @@ impl InterpreterBackendImpl:
                     case _: ()
         None
 
-    fn expr_is_any(e: HirExpr, ctx: EvalContext) -> bool:
+    fn expr_is_any(e: &HirExpr, ctx: EvalContext) -> bool:
         """Whether the static type of `e` is `any`. Lowering leaves many nodes
         without a type; a node that nothing marks as `any` answers false."""
         if not rt_heap_ref_wellformed(e):
@@ -2561,7 +2735,7 @@ impl InterpreterBackendImpl:
             return interp_type_is_any(callee.return_type)
         false
 
-    fn expr_holds_any(e: HirExpr, ctx: EvalContext) -> bool:
+    fn expr_holds_any(e: &HirExpr, ctx: EvalContext) -> bool:
         """Whether `e` is `any`, or a list or dict of `any`."""
         if val slot = self.resolve_assign_slot_type(e, ctx):
             match slot.kind:
@@ -2569,15 +2743,15 @@ impl InterpreterBackendImpl:
                 case _: ()
         self.expr_is_any(e, ctx)
 
-    fn value_for_element(init: HirExpr, value: Value, element: HirType, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+    fn value_for_element(init: &HirExpr, value: Value, element: &HirType, ctx: EvalContext, span: &Span) -> Result<Value, BackendError>:
         """`value`, written as `init`, as an element of a list of `element`. In a
         list of a number type or bool a value of another type is a type error;
         only an integer that is not hidden in `any` widens to a float."""
         val from_any = interp_int_meets_float(value, element) and self.expr_is_any(init, ctx)
         self.checked_element(value, init, from_any, element, ctx, span)
 
-    fn checked_element(value: Value, init: HirExpr, from_any: bool, element: HirType, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
-        val eff_elem: HirType = if ctx.env.has_active_type_params(): interp_subst_env_type(element, ctx) else: element
+    fn checked_element(value: Value, init: &HirExpr, from_any: bool, element: &HirType, ctx: EvalContext, span: &Span) -> Result<Value, BackendError>:
+        val eff_elem: &HirType = if ctx.env.has_active_type_params(): interp_subst_env_type(element, ctx) else: element
         match eff_elem.kind:
             case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool: ()
             case HirTypeKind.Optional(opt_inner):
@@ -2608,7 +2782,7 @@ impl InterpreterBackendImpl:
             return self.eval_cast_written(plain, interp_hir_expr_unsigned_ctx(init, ctx), eff_elem, span)
         Ok(interp_narrow_to_slot(plain, eff_elem))
 
-    fn value_for_list(receiver: HirExpr, init: HirExpr, value: Value, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+    fn value_for_list(receiver: &HirExpr, init: &HirExpr, value: Value, ctx: EvalContext, span: &Span) -> Result<Value, BackendError>:
         """`value` as an element of the array type `receiver` is declared with."""
         if not self.list_may_check(receiver, value, ctx):
             return Ok(value)
@@ -2619,7 +2793,7 @@ impl InterpreterBackendImpl:
                 case _: ()
         Ok(value)
 
-    fn values_for_list(receiver: HirExpr, source: HirExpr, values: [Value], ctx: EvalContext, span: Span) -> Result<[Value], BackendError>:
+    fn values_for_list(receiver: &HirExpr, source: &HirExpr, values: [Value], ctx: EvalContext, span: &Span) -> Result<[Value], BackendError>:
         """The elements of `source` as elements of the array `receiver`: a list
         of integers does not join a list of floats."""
         if val declared = self.resolve_assign_slot_type(receiver, ctx):
@@ -2629,7 +2803,7 @@ impl InterpreterBackendImpl:
                 case _: ()
         Ok(values)
 
-    fn span_for_list(receiver: HirExpr, source: HirExpr, values: [Value], from: i64, count: i64, ctx: EvalContext, span: Span) -> Result<[Value], BackendError>:
+    fn span_for_list(receiver: &HirExpr, source: &HirExpr, values: [Value], from: i64, count: i64, ctx: EvalContext, span: &Span) -> Result<[Value], BackendError>:
         """The `count` elements of `values` at `from`, a span inside it, as
         elements of the array `receiver`. The parts of a written list have types
         of their own, so it is checked whole."""
@@ -2644,7 +2818,7 @@ impl InterpreterBackendImpl:
             at = at + 1
         if written: Ok(part) else: self.values_for_list(receiver, source, part, ctx, span)
 
-    fn assigns_float(target: HirExpr, value: HirExpr, ctx: EvalContext) -> bool:
+    fn assigns_float(target: &HirExpr, value: &HirExpr, ctx: EvalContext) -> bool:
         """Whether `target` may be declared f64 or f32, or be an entry of a dict of
         them, while `value` is not a literal; a true still needs its type."""
         match value.kind:
@@ -2671,7 +2845,7 @@ impl InterpreterBackendImpl:
             self.note_module_members(ctx.module, ctx)
             for module in ctx.env.modules_by_name.values(): self.note_module_members(module, ctx)
 
-    fn note_module_members(module: HirModule, ctx: EvalContext):
+    fn note_module_members(module: &HirModule, ctx: EvalContext):
         for s in module.structs.values():
             for f in s.fields:
                 ctx.env.note_member_kind(f.name, f.type_)
@@ -2700,7 +2874,7 @@ impl InterpreterBackendImpl:
     # after it run. The callee binds and checks the last one itself. The loops call
     # these for a text, a bool or nil that another argument follows.
 
-    fn stop_at_call_arg(callee: HirExpr, args: [HirCallArg], at: i64, value: Value, ctx: EvalContext) -> Result<(), BackendError>:
+    fn stop_at_call_arg(callee: &HirExpr, args: [HirCallArg], at: i64, value: Value, ctx: EvalContext) -> Result<(), BackendError>:
         val name = _interp_plain_var_name(callee, ctx)
         if name == "": return Ok(())
         if not ctx.fn_by_name.has(name):
@@ -2726,7 +2900,7 @@ impl InterpreterBackendImpl:
             if val fn_ = self.method_of_key(interp_method_key(sym.name), ctx): return self.stop_at_param(fn_.params, first, args, at, value)
         Ok(())
 
-    fn stop_at_receiver_arg(receiver: HirExpr, held: Value, method: text, args: [HirCallArg], at: i64, value: Value, ctx: EvalContext) -> Result<(), BackendError>:
+    fn stop_at_receiver_arg(receiver: &HirExpr, held: Value, method: text, args: [HirCallArg], at: i64, value: Value, ctx: EvalContext) -> Result<(), BackendError>:
         if not self.names_float(method, ctx): return Ok(())
         match held:
             case Value.Function(_):
@@ -2776,7 +2950,7 @@ impl InterpreterBackendImpl:
         if slot >= 0: interp_float_place(value, fields[slot].type_)?
         Ok(())
 
-    fn call_is_unsigned(e: HirExpr, ctx: EvalContext) -> bool:
+    fn call_is_unsigned(e: &HirExpr, ctx: EvalContext) -> bool:
         match e.kind:
             case HirExprKind.Call(callee, _, _):
                 if val fn_ = self.resolve_function_by_name(_interp_plain_var_name(callee, ctx), ctx):
@@ -2790,7 +2964,7 @@ impl InterpreterBackendImpl:
                 false
             case _: false
 
-    fn assigned_place(target: HirExpr, ctx: EvalContext) -> HirType?:
+    fn assigned_place(target: &HirExpr, ctx: EvalContext) -> HirType?:
         """The declared type of the variable, field or dict value `target`."""
         match target.kind:
             case HirExprKind.Index(base, _):
@@ -2801,14 +2975,14 @@ impl InterpreterBackendImpl:
                 None
             case _: self.resolve_assign_slot_type(target, ctx)
 
-    fn joined_value(left: HirExpr, source: HirExpr, value: Value, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+    fn joined_value(left: &HirExpr, source: &HirExpr, value: Value, ctx: EvalContext, span: &Span) -> Result<Value, BackendError>:
         """`value`, or for a list its elements as elements of the array `left`."""
         match value:
             case Value.Array(items): Ok(backend_value_array_v1(self.values_for_list(left, source, items, ctx, span)?))
             case _: Ok(value)
 
-    fn values_for_element(source: HirExpr, values: [Value], element: HirType, ctx: EvalContext, span: Span) -> Result<[Value], BackendError>:
-        val eff_el: HirType = if ctx.env.has_active_type_params(): interp_subst_env_type(element, ctx) else: element
+    fn values_for_element(source: &HirExpr, values: [Value], element: &HirType, ctx: EvalContext, span: &Span) -> Result<[Value], BackendError>:
+        val eff_el: &HirType = if ctx.env.has_active_type_params(): interp_subst_env_type(element, ctx) else: element
         match eff_el.kind:
             case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Result(_, _): ()
             case HirTypeKind.Optional(opt_inner):
@@ -2876,7 +3050,7 @@ impl InterpreterBackendImpl:
                 ctx.env.take_array_accessor()
         Ok(out)
 
-    fn assign_slot_is_plain(target: HirExpr, ctx: EvalContext) -> bool:
+    fn assign_slot_is_plain(target: &HirExpr, ctx: EvalContext) -> bool:
         """Whether `target` holds a T: its declared type, else the value it holds."""
         if val slot_type = self.resolve_assign_slot_type(target, ctx):
             return not interp_type_keeps_option(slot_type)
@@ -2895,7 +3069,7 @@ impl InterpreterBackendImpl:
                     not (target.has_type_ and interp_type_keeps_option(target.type_))
             case _: true
 
-    fn value_for_place(target: HirExpr, init: HirExpr, value: Value, ctx: EvalContext) -> Result<Value, BackendError>:
+    fn value_for_place(target: &HirExpr, init: &HirExpr, value: Value, ctx: EvalContext) -> Result<Value, BackendError>:
         """`value`, written as `init`, as `target = init` stores it."""
         var held = value
         match target.kind:
@@ -2909,7 +3083,7 @@ impl InterpreterBackendImpl:
                 self.stored_scalar_place(target, init, held, ctx)
             case _: self.stored_scalar_place(target, init, held, ctx)
 
-    fn exec_assign_stmt(target: HirExpr, op: HirAssignOp?, value: HirExpr, span: Span, ctx: EvalContext) -> Result<(), BackendError>:
+    fn exec_assign_stmt(target: &HirExpr, op: HirAssignOp?, value: &HirExpr, span: &Span, ctx: EvalContext) -> Result<(), BackendError>:
         if op.is_some() and interp_copyout_pin_candidate(target):
             # Decision 49 for `PLACE op= value`: fix the place (owner and every
             # index/key value, left to right, each part once) before running
@@ -2933,19 +3107,26 @@ impl InterpreterBackendImpl:
             return self.exec_assign_stmt_body(pinned_target, op, value, span, ctx)
         self.exec_assign_stmt_body(target, op, value, span, ctx)
 
-    fn exec_assign_stmt_body(target: HirExpr, op: HirAssignOp?, value: HirExpr, span: Span, ctx: EvalContext) -> Result<(), BackendError>:
+    fn exec_assign_stmt_body(target: &HirExpr, op: HirAssignOp?, value: &HirExpr, span: &Span, ctx: EvalContext) -> Result<(), BackendError>:
         var stored_slot: HirType? = None
-        val eff_target_type: HirType = if target.has_type_ and ctx.env.has_active_type_params(): interp_subst_env_type(target.type_, ctx) else: target.type_
-        val may_be_narrow = target.has_type_ and match eff_target_type.kind:
-            case HirTypeKind.Int(bits, _): bits < 64
-            case _: true
-        if may_be_narrow:
-            # Bits and shifts take a literal as a pattern or a count.
+        if target.has_type_:
             val held_to_range = match op:
                 case None | Some(HirAssignOp.Add) | Some(HirAssignOp.Sub) | Some(HirAssignOp.Mul) | Some(HirAssignOp.Div) | Some(HirAssignOp.Mod): true
                 case _: false
-            if held_to_range and self.check_narrow_slot(value, eff_target_type, ctx)? and op.is_none():
-                stored_slot = Some(eff_target_type)
+            if held_to_range:
+                if ctx.env.has_active_type_params():
+                    val subst_tgt_ty = interp_subst_env_type(target.type_, ctx)
+                    val may_be_narrow = match subst_tgt_ty.kind:
+                        case HirTypeKind.Int(bits, _): bits < 64
+                        case _: true
+                    if may_be_narrow and self.check_narrow_slot(value, subst_tgt_ty, ctx)? and op.is_none():
+                        stored_slot = Some(subst_tgt_ty)
+                else:
+                    val may_be_narrow = match target.type_.kind:
+                        case HirTypeKind.Int(bits, _): bits < 64
+                        case _: true
+                    if may_be_narrow and self.check_narrow_slot(value, target.type_, ctx)? and op.is_none():
+                        stored_slot = Some(target.type_)
         if not op.?:
             var may_need_ctx_int = false
             if rt_heap_ref_wellformed(value):
@@ -2975,11 +3156,11 @@ impl InterpreterBackendImpl:
             case _: false
         if assign_needs_open:
             if val open_slot = self.assigned_place(target, ctx):
-                val eff_open_slot: HirType = if ctx.env.has_active_type_params(): interp_subst_env_type(open_slot, ctx) else: open_slot
+                val eff_open_slot: &HirType = if ctx.env.has_active_type_params(): interp_subst_env_type(open_slot, ctx) else: open_slot
                 new_value = interp_open_into(new_value, eff_open_slot, ctx, value.span)?
             elif op.is_some() and interp_is_option(new_value):
                 if val open_slot2 = self.resolve_assign_slot_type(target, ctx):
-                    val eff_open_slot2: HirType = if ctx.env.has_active_type_params(): interp_subst_env_type(open_slot2, ctx) else: open_slot2
+                    val eff_open_slot2: &HirType = if ctx.env.has_active_type_params(): interp_subst_env_type(open_slot2, ctx) else: open_slot2
                     new_value = interp_open_into(new_value, eff_open_slot2, ctx, value.span)?
         match op:
             case None:
@@ -3045,9 +3226,8 @@ impl InterpreterBackendImpl:
         if tgt_disc_c == 21232742 or tgt_disc_c == 14:  # hash("Field") | native index
             match target.kind:
                 case HirExprKind.Field(fbase, ffield, _):
-                    val ab: HirExpr = fbase
                     val afld: text = ffield
-                    val base_v = self.eval_expr(ab, ctx)?
+                    val base_v = self.eval_expr(fbase, ctx)?
                     match base_v:
                         case Value.Object(objv):
                             val ov: ObjectValue = objv
@@ -3081,24 +3261,22 @@ impl InterpreterBackendImpl:
                                             ctx.env.store.set_field(ov.handle, afld, new_value)
                                     return Ok(())
                                 case Value.Struct(stype, sfields):
-                                    val sf: Dict<text, Value> = sfields
-                                    val cur_f: Value? = sf.get(afld)
+                                    val cur_f: Value? = sfields.get(afld)
                                     if cur_f.is_none():
                                         return Err(BackendError.runtime_error("no such field: {afld}", Some(span)))
                                     val fval = if op.?: self.apply_assign_op(op.unwrap(), cur_f.unwrap(), new_value, target, span, ctx)? else: new_value
-                                    return self.write_ref_value(base_v, self.struct_with_field(stype, sf, afld, fval), ctx, span)
+                                    return self.write_ref_value(base_v, self.struct_with_field(stype, sfields, afld, fval), ctx, span)
                                 case _:
                                     return Err(BackendError.not_implemented("field assignment target must be a class instance"))
                         case Value.Struct(stype, sfields):
                             # Value-type struct: rebuild it with the
                             # field replaced and store it back into
                             # the place it was read from.
-                            val sf: Dict<text, Value> = sfields
-                            val cur_f: Value? = sf.get(afld)
+                            val cur_f: Value? = sfields.get(afld)
                             if cur_f.is_none():
                                 return Err(BackendError.runtime_error("no such field: {afld}", Some(span)))
                             val fval = if op.?: self.apply_assign_op(op.unwrap(), cur_f.unwrap(), new_value, target, span, ctx)? else: new_value
-                            return self.store_place(ab, self.struct_with_field(stype, sf, afld, fval), ctx, span)
+                            return self.store_place(fbase, self.struct_with_field(stype, sfields, afld, fval), ctx, span)
                         case _:
                             return Err(BackendError.not_implemented("field assignment target must be a class instance"))
                 case _:
@@ -3143,12 +3321,15 @@ impl InterpreterBackendImpl:
                 ctx.env.store_binding(binding.scope_index, tgt_name, combined)
             else:
                 ctx.env.assign(tgt_name, new_value)
-                var next_vty: HirType? = None
-                if val rv_ty = self.resolve_expr_hir_type(value, ctx) ?? assign_ret_vty:
-                    val eff_rv = interp_subst_env_type(rv_ty, ctx)
-                    if interp_type_is_concrete(eff_rv) and interp_type_needs_format_type(eff_rv):
-                        next_vty = Some(eff_rv)
-                ctx.env.assign_value_type(tgt_name, next_vty)
+                val tgt_decl_ty = ctx.env.lookup_declared_type(tgt_name)
+                val tgt_has_concrete_decl = if val dt = tgt_decl_ty: interp_type_is_concrete(dt) else: false
+                if not tgt_has_concrete_decl:
+                    var next_vty: HirType? = None
+                    if val rv_ty = self.resolve_expr_hir_type(value, ctx) ?? assign_ret_vty:
+                        val eff_rv = interp_subst_env_type(rv_ty, ctx)
+                        if interp_type_is_concrete(eff_rv) and interp_type_needs_format_type(eff_rv):
+                            next_vty = Some(eff_rv)
+                    ctx.env.assign_value_type(tgt_name, next_vty)
             # First real write clears the strict-mem uninit mark
             # (mirrors CowEnv::insert/assign in the Rust seed).
             if ctx.strict_mem:

@@ -8,9 +8,15 @@
 # constant values, macro invocations (they regenerate their members on parse),
 # and generic / `@inline` / `const fn` bodies (importers need them).
 #
-# Five surface facts are read from a function BODY. A body that can carry one
+# Six surface facts are read from a function BODY. A body that can carry one
 # is kept VERBATIM, so the parser reads the same text on both sides and no
 # rule of the parser is re-implemented here:
+#   - untyped return types: any function or method whose header omits `-> T`
+#     derives its surface return contract (`inferred_unit_return_v1`,
+#     `inferred_simple_return_name_v1`, `inferred_tuple_elements_v1`,
+#     `tail_ref_v1`) from its body; blanking it to `pass_do_nothing` turns it
+#     into `ExprKind.TupleLit([])` and misclassifies value-returning functions
+#     and methods as `Unit` across the `file->obj` worker boundary;
 #   - implicit-static promotion (parser_decls_use.spl,
 #     method_name_is_implicitly_static): `fn new|create|default|from_*`
 #     without a receiver is static only when its body text never mentions
@@ -99,6 +105,40 @@ fn _skel_header_v1(lines: [text], index: i64) -> (i64, bool):
             return (-1, true)
         end = end + 1
     (-1, true)
+
+fn _skel_params_end_v1(decl: text, open: i64) -> i64:
+    var depth = 0
+    var quote = 0
+    var i = open
+    while i < decl.byte_len():
+        val b = decl.byte_at(i)
+        if quote != 0:
+            if b == 92: i = i + 1
+            elif b == quote: quote = 0
+        elif b == 34 or b == 39: quote = b
+        elif b == 40: depth = depth + 1
+        elif b == 41:
+            depth = depth - 1
+            if depth == 0: return i
+        i = i + 1
+    i
+
+# True only when a body-bearing function/method header explicitly states a
+# return type (`-> T` after the closing `)` of its parameter list, never a
+# `->` inside a callback parameter type like `cb: fn() -> i64`). Headers
+# without an explicit return type keep their body verbatim because surface
+# extraction reads inferred Unit, simple scalar, tuple, and tail-call return
+# types from the body.
+fn _skel_header_states_return_v1(header: text) -> bool:
+    val decl = _skel_strip_modifiers_v1(header.trim())
+    val open = decl.index_of("(")
+    if open < 0:
+        return decl.contains("->")
+    val close = _skel_params_end_v1(decl, open)
+    if close >= decl.byte_len():
+        return false
+    val rest = decl.substring(close + 1).trim()
+    not rest.starts_with(":") and rest.contains("->")
 
 # Identifier character policy mirrors compiler.core.lexer_chars.is_ident_char.
 fn _skel_ident_char_v1(c: text) -> bool:
@@ -356,9 +396,9 @@ pub fn module_surface_skeleton_v1(source: text) -> text:
             header = header + " " + module_tldr_strip_line_comment_v1(lines[h]).trim()
             h = h + 1
         var k = header_end + 1
-        # Body-derived surface facts (see the header): one pass over the body
-        # before it is blanked. Any hit keeps the whole body.
-        var keep = keep_body
+        # Body-derived surface facts (see the header): untyped headers keep
+        # their body verbatim; otherwise scan the body once before blanking.
+        var keep = keep_body or not _skel_header_states_return_v1(header)
         val self_decides = not keep and _skel_implicit_static_name_v1(line)
         var first_line = true
         var prev_ended_pipe = false

@@ -1,0 +1,44 @@
+# @cover src/compiler/70.backend/backend/interpreter_run_abi.spl 1%
+# Regression spec: HIR interpreter must bind `rt_file_sync` and `rt_dir_sync`
+# so source-interpreted CLI tools (e.g. `simple bug-add` via SdnDatabase
+# `atomic_write_exclusive`) can flush files and directories without trapping
+# on `unbound extern function: rt_file_sync`.
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_write_text}
+use std.nogc_async_mut.io.time_ops.{time_now_micros}
+use compiler.backend.backend_types.{Value}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
+
+fn abi_bool(name: text, args: [Value]) -> i64:
+    match interpreter_run_abi(name, "lib.nogc_sync_mut.sffi.fs", true, args, []):
+        case Some(Ok(Value.Bool(v))): if v: 1 else: 0
+        case _: -1
+
+fn abi_err(name: text, args: [Value]) -> text:
+    match interpreter_run_abi(name, "lib.nogc_sync_mut.sffi.fs", true, args, []):
+        case Some(Err(e)): e.message
+        case _: ""
+
+describe "HIR interpreter rt_file_sync and rt_dir_sync ABI":
+    it "syncs an existing file and directory and returns false for missing paths":
+        val root = "build/tmp_interp_file_sync_abi_{time_now_micros()}"
+        val _rm0 = dir_remove_all(root)
+        expect(dir_create_all(root)).to_equal(true)
+        val path = root + "/probe.sdn"
+        expect(file_write_text(path, "strings |id, value|\n")).to_equal(true)
+
+        expect(abi_bool("rt_file_sync", [Value.String(path)])).to_equal(1)
+        expect(abi_bool("rt_dir_sync", [Value.String(root)])).to_equal(1)
+        expect(abi_bool("rt_file_sync", [Value.String(root + "/no_such_file.sdn")])).to_equal(0)
+        expect(abi_bool("rt_dir_sync", [Value.String(root + "/no_such_dir")])).to_equal(0)
+        expect(abi_bool("rt_dir_sync", [Value.String(path)])).to_equal(0)
+
+        val _rm1 = dir_remove_all(root)
+
+    it "rejects wrong arity or non-text path arguments cleanly":
+        expect(abi_err("rt_file_sync", [])).to_contain("rt_file_sync")
+        expect(abi_err("rt_file_sync", [Value.Int(1)])).to_contain("must be text")
+        expect(abi_err("rt_dir_sync", [])).to_contain("rt_dir_sync")
+        expect(abi_err("rt_dir_sync", [Value.Int(2)])).to_contain("must be text")

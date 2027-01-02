@@ -271,7 +271,8 @@ impl Lowerer {
                 if args.len() == 1
                     && matches!(
                         &func.kind,
-                        HirExprKind::Global(name) if name == "Some" || name == "Option::Some"
+                        HirExprKind::Global(name)
+                            if matches!(name.as_str(), "Some" | "Option::Some" | "Option.Some" | "Option_dot_Some")
                     )
                 {
                     let arg = args.remove(0);

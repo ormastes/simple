@@ -11,7 +11,7 @@ use std.io.quic.quic_packet.{quic_varint_encode}
 use std.io.quic.quic_tls13.{QuicPeerLimits, QuicTls13Config, _qtls_decode_tp}
 use nogc_async_mut.quic.quic_connection.{
     QuicConnection, _QSESS, _QuicLiveSess, _qfac_frames_in, _qfac_payload, _qfac_session, _qfac_stream_frame,
-    _qfac_stream_out, _qfac_take_events, _qfac_use_limits, quic_stream_recv_bytes, quic_take_stream_events
+    _qfac_count_told, _qfac_stream_out, _qfac_take_events, _qfac_tick, _qfac_use_limits, quic_stream_recv_bytes, quic_take_stream_events
 }
 
 val NO_KEYS = QuicPacketKeys(aead_key: [], iv: [], hp_key: [])
@@ -194,7 +194,46 @@ describe "what this side sends":
         _qfac_stream_out(s, 0, filled(7, 3000), true)
         expect(sent(s)).to_equal("0:0+1024")
         receive(s, limit(5, [0, 9]))
-        expect("{sent(s)}, {s.waiting} wait, {s.app.sent[0].frames.len()} to repeat").to_equal("type 4/0/1024, 0 wait, 0 to repeat")
+        expect("{sent(s)}, {s.waiting} wait").to_equal("type 4/0/1024, 0 wait")
+        # Both packets are lost: only RESET_STREAM goes out again.
+        _qfac_tick(s, 5000)
+        expect(sent(s)).to_equal("type 4/0/1024")
+
+    it "ends a connection that causes frame after frame and acknowledges none":
+        for answers in [false, true]:
+            var s = session(1048576, 65536, 0)
+            var rounds: i64 = 0
+            while rounds < 60 and not s.closed:
+                # The client gives up 50 streams in both directions.
+                var frames: [u8] = []
+                for i in 0..50:
+                    val name = quic_varint_encode(4 * (50 * rounds + i))
+                    frames = frames + [4u8] + name + [0u8, 0u8, 5u8] + name + [0u8]
+                receive(s, frames)
+                rounds = rounds + 1
+                if s.closed: break
+                _qfac_take_events(s)
+                sent(s)
+                if answers:
+                    # An ACK of every packet so far.
+                    receive(s, [2u8] + quic_varint_encode(s.crypto.app_pn - 1) + [0u8, 0u8] + quic_varint_encode(s.crypto.app_pn - 1))
+            # 50 RESET_STREAM in a round and one MAX_STREAMS: 1000 are passed in the 20th.
+            expect("{rounds} rounds, {outcome(s)}").to_equal(if answers: "60 rounds, open" else: "20 rounds, error 1")
+
+    it "sends data that waits for its repeat no more after a reset, and forgets the stream":
+        var s = session(1024, 65536, 0)
+        receive(s, _qfac_stream_frame(0, 0, [1u8], true))
+        _qfac_stream_out(s, 0, filled(7, 1000), true)
+        sent(s)
+        _qfac_tick(s, 5000)
+        expect(s.app.unsent.len()).to_equal(1)
+        receive(s, limit(5, [0, 9]))
+        expect(sent(s)).to_equal("type 4/0/1000")
+        _qfac_count_told(s)
+        expect("{s.told} told, {s.given_up.len()} given up").to_equal("1 told, 1 given up")
+        s.app.sent = []
+        _qfac_count_told(s)
+        expect("{s.told} told, {s.given_up.len()} given up").to_equal("0 told, 0 given up")
 
     it "keeps an idle connection for its time after the first packet that asks for an ACK":
         var s = session(100, 100, 1)

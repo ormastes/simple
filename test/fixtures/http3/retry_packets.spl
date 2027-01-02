@@ -1,0 +1,85 @@
+# Retry packets and their tokens. Run by quic_retry_spec.spl as compiled code.
+
+use std.common.binary_inspect.{bytes_to_hex}
+use std.common.crypto.aes_gcm.{aes128_key_expansion}
+use std.common.string_core.{text_to_bytes}
+use std.io.quic.quic_cert_verify.{QuicUnixTime, quic_build_ed25519_cert_fixture}
+use std.io.quic.quic_crypto.{derive_initial_secrets}
+use std.io.quic.quic_packet.{_quic_retry_schedule, QUIC_RETRY_KEY, QuicUnprotectResult, quic_retry_packet, unprotect_quic_packet}
+use nogc_async_mut.quic.quic_address_token.{quic_token_make, quic_token_open}
+use nogc_async_mut.quic.quic_connection.{
+    _QSESS, QuicConnection, quic_accept, quic_config_client_tls, quic_config_server_tls, quic_connect,
+    quic_feed_udp_bytes, quic_get_outgoing_bytes, quic_refusal
+}
+
+val CID: [u8] = [0x83u8, 0x94u8, 0xc8u8, 0xf0u8, 0x3eu8, 0x51u8, 0x57u8, 0x08u8]
+val OWN: [u8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+val NEXT: [u8] = [9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8]
+val NOW = QuicUnixTime(seconds: 1735689600)
+
+fn filled(value: i64) -> [u8]:
+    var out: [u8] = []
+    for _ in 0..32: out.push(value as u8)
+    out
+
+# The connection id of the other side in a long packet.
+fn target(packet: [u8]) -> [u8]:
+    packet.slice(6, 6 + packet[5].to_i64())
+
+fn token_of(packet: [u8]) -> text:
+    val at = 6 + packet[5].to_i64()
+    "to {bytes_to_hex(target(packet))}, token of {packet[at + 1 + packet[at].to_i64()].to_i64()} bytes, {packet.len()} bytes"
+
+fn main():
+    # RFC 9001 appendix A.4
+    # The second one uses the key schedule of the first.
+    for _ in 0..2:
+        print bytes_to_hex(quic_retry_packet(CID, [], [0xf0u8, 0x67u8, 0xa5u8, 0x50u8, 0x2au8, 0x42u8, 0x62u8, 0xb5u8], text_to_bytes("token")))
+    print "the schedule is kept: {_quic_retry_schedule == aes128_key_expansion(QUIC_RETRY_KEY)}"
+
+    val secret = filled(7)
+    val token = quic_token_make(secret, "127.0.0.1:5000", NEXT, CID, 100000)
+    print "token: {token.len()} bytes, {bytes_to_hex(quic_token_open(secret, "127.0.0.1:5000", NEXT, token, 100000))}"
+    print "after 10000 ms: {quic_token_open(secret, "127.0.0.1:5000", NEXT, token, 110000).len()}, 10001: {quic_token_open(secret, "127.0.0.1:5000", NEXT, token, 110001).len()}, before: {quic_token_open(secret, "127.0.0.1:5000", NEXT, token, 99999).len()}"
+    print "another port: {quic_token_open(secret, "127.0.0.1:5001", NEXT, token, 100000).len()}, id: {quic_token_open(secret, "127.0.0.1:5000", OWN, token, 100000).len()}, secret: {quic_token_open(filled(8), "127.0.0.1:5000", NEXT, token, 100000).len()}"
+    var wrong = 0
+    for i in 0..token.len():
+        var changed = token.slice(0, token.len())
+        changed[i] = changed[i] ^ 1u8
+        if quic_token_open(secret, "127.0.0.1:5000", NEXT, changed, 100000).len() > 0: wrong = wrong + 1
+    print "one bit changed: {wrong} accepted, cut: {quic_token_open(secret, "127.0.0.1:5000", NEXT, token.slice(0, 40), 100000).len()}, none: {quic_token_open(secret, "127.0.0.1:5000", NEXT, [], 100000).len()}"
+
+    # A client gets a Retry packet.
+    val chain = quic_build_ed25519_cert_fixture(filled(17), filled(34), "localhost",
+        QuicUnixTime(seconds: 1704067200), QuicUnixTime(seconds: 1893456000))
+    val config = quic_config_client_tls("localhost", "h3", [chain[1]], NOW)
+    val client = quic_connect("localhost", "0102030405060708", config)
+    val first = quic_get_outgoing_bytes(client).packets[0]
+    print "first: {target(first).len()} bytes of id, token of {first[15 + first[14].to_i64()].to_i64()} bytes"
+    val chosen = target(first)
+    quic_feed_udp_bytes(client, quic_retry_packet(OWN + [0u8], OWN, NEXT, filled(1)))
+    print "for another packet: {quic_get_outgoing_bytes(client).packets.len()} packets"
+    quic_feed_udp_bytes(client, quic_retry_packet(chosen, OWN, NEXT, []))
+    print "no token: {quic_get_outgoing_bytes(client).packets.len()} packets"
+    quic_feed_udp_bytes(client, quic_retry_packet(chosen, OWN, NEXT, filled(1)))
+    for packet in quic_get_outgoing_bytes(client).packets: print "retried: {token_of(packet)}"
+    quic_feed_udp_bytes(client, quic_retry_packet(NEXT, OWN, CID, filled(2)))
+    print "once more: {quic_get_outgoing_bytes(client).packets.len()} packets"
+
+    # A server that has sent no Retry packet does not get past the client that saw one.
+    for is_changed in [false, true]:
+        val one = quic_connect("localhost", "0102030405060708", config)
+        if is_changed:
+            var machine = _QSESS[one.handle].tls.unwrap()
+            machine.retry_cid = NEXT
+        val server = quic_accept("0102030405060708", quic_config_server_tls("h3", [chain[0]], filled(34), NOW))
+        for _ in 0..4:
+            for packet in quic_get_outgoing_bytes(one).packets: quic_feed_udp_bytes(server, packet)
+            for packet in quic_get_outgoing_bytes(server).packets: quic_feed_udp_bytes(one, packet)
+        print "ids changed {is_changed}: server connected {_QSESS.contains(server.handle) and _QSESS[server.handle].established}"
+
+    match unprotect_quic_packet(quic_refusal(CID, OWN), 0, 8, derive_initial_secrets(CID).1, -1):
+        case Ok(packet): print "refusal: from {bytes_to_hex(packet.src_conn_id)}, {bytes_to_hex(packet.payload)}"
+        case Err(error): print "refusal: {error}"
+
+main()

@@ -101,6 +101,7 @@ pub(crate) fn int_times(
             )?;
             let result = crate::interpreter::interpreter_helpers::eval_lambda_body(
                 &body,
+                params.return_type(),
                 &mut local_env,
                 functions,
                 classes,
@@ -647,6 +648,7 @@ pub fn handle_bool_methods(
                     )?;
                     let result = crate::interpreter::interpreter_helpers::eval_lambda_body(
                         &body,
+                        params.return_type(),
                         &mut local_env,
                         functions,
                         classes,
@@ -681,6 +683,7 @@ pub fn handle_bool_methods(
                 )?;
                 return Ok(Some(crate::interpreter::interpreter_helpers::eval_lambda_body(
                     &body,
+                    params.return_type(),
                     &mut local_env,
                     functions,
                     classes,
