@@ -1,0 +1,205 @@
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @cover src/compiler/70.backend/backend/env.spl
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# Bug: stage2_run_memory_grows_with_every_call_2026-12-31
+"""
+A by-value struct parameter is a private copy, and native code never gives most
+of those copies back. The HIR interpreter passed whole functions, blocks and
+expressions that way, rebound struct elements into typed locals, cloned
+`scope_declared_types` dicts per parameter bind, and re-resolved expression
+types on every assignment to concretely typed locals. Together those retained
+80-250 KB per interpreted call.
+
+This reproducer pins:
+1. All interpreter functions and env type helpers take HIR/Span/SymbolId nodes
+   by reference (`&T`).
+2. Hot-path `env.spl`, `interpreter_places.spl`, and `interpreter_calls.spl`
+   zero-clone / fast-skip contracts remain intact.
+3. Native MIR+LLVM lowering of the exact `&T` + `while`-index + `if val` dict
+   lookup + in-place `[Dict]` scope-pool pattern emits zero `__simple_m6_clone`,
+   zero `spl_copy_container`, and zero `rt_dict_new` in the hot loop, and runs
+   60,000 rounds cleanly under both `SIMPLE_NATIVE_TEXT_RC=0` and
+   `SIMPLE_NATIVE_TEXT_RC=3`.
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, cwd_process, process_run_timeout, env_get_opt, env_set_process, env_remove_process}
+use test.helpers.native_program_run.{native_program_build}
+
+val BACKEND_DIR: text = "src/compiler/70.backend/backend/"
+val NODE_TYPES: [text] = [
+    "HirFunction", "HirExpr", "HirType", "HirBlock", "HirStmt", "HirModule",
+    "HirParam", "HirField", "HirCallArg", "HirPattern", "HirStruct",
+    "HirClass", "HirEnum", "HirVariant", "HirSymbol", "HirConst", "HirImpl",
+    "SymbolId", "Span"
+]
+
+fn by_value_node_params(file: text) -> [text]:
+    var found: [text] = []
+    for raw in file_read(BACKEND_DIR + file).split("\n"):
+        val line = raw.trim()
+        if line.starts_with("fn ") or line.starts_with("me ") or line.starts_with("pub fn ") or line.starts_with("pub(package) fn "):
+            for node in NODE_TYPES:
+                if line.contains(": {node},") or line.contains(": {node})"):
+                    found.push("{file}: {line}")
+                    break
+    found
+
+fn env_by_value_hir_helpers() -> [text]:
+    var found: [text] = []
+    for raw in file_read(BACKEND_DIR + "env.spl").split("\n"):
+        val line = raw.trim()
+        if line.starts_with("fn ") or line.starts_with("me ") or line.starts_with("pub fn "):
+            if line.contains("jit_dispatch"):
+                continue
+            for node in NODE_TYPES:
+                if line.contains(": {node},") or line.contains(": {node})"):
+                    found.push("env.spl: {line}")
+                    break
+    found
+
+val NATIVE_HOTPATH_SRC: text = r"""
+struct FakeType:
+    bits: i64
+    signed: bool
+
+struct FakeParam:
+    name: text
+    ty: FakeType
+
+struct FakeStmt:
+    op: i64
+    arg: i64
+
+struct FakeFn:
+    name: text
+    params: [FakeParam]
+    stmts: [FakeStmt]
+    ret_ty: FakeType
+
+class FakeEnv:
+    scope_types: [Dict<text, FakeType>]
+    free_types: [Dict<text, FakeType>]
+    table: Dict<text, FakeFn>
+
+fn read_type_bits(t: &FakeType) -> i64:
+    if t.signed: t.bits else: t.bits + 1
+
+fn read_stmt(s: &FakeStmt, acc: i64) -> i64:
+    (acc + s.op + s.arg) % 1000003
+
+fn bind_param(env: FakeEnv, p: &FakeParam, slot: i64) -> i64:
+    env.scope_types[slot].set(p.name, p.ty)
+    read_type_bits(p.ty)
+
+fn run_call(env: FakeEnv, f: &FakeFn, acc: i64) -> i64:
+    val pool_n = env.free_types.len()
+    if pool_n > 0:
+        env.scope_types.push(env.free_types[pool_n - 1])
+        env.free_types.pop()
+    val slot = env.scope_types.len() - 1
+    var out = acc
+    var pi = 0
+    val np = f.params.len()
+    while pi < np:
+        out = out + bind_param(env, f.params[pi], slot)
+        pi = pi + 1
+    var si = 0
+    val ns = f.stmts.len()
+    while si < ns:
+        out = read_stmt(f.stmts[si], out)
+        si = si + 1
+    out = out + read_type_bits(f.ret_ty)
+    env.scope_types[slot].clear()
+    if env.scope_types[slot].len() == 0:
+        env.free_types.push(env.scope_types[slot])
+    env.scope_types.pop()
+    out
+
+fn dispatch_round(env: FakeEnv, name: text, acc: i64) -> i64:
+    if val f = env.table.get(name):
+        return run_call(env, f, acc)
+    acc
+
+fn main() -> i64:
+    val ty = FakeType(bits: 64, signed: true)
+    val f = FakeFn(
+        name: "add",
+        params: [FakeParam(name: "a", ty: ty), FakeParam(name: "b", ty: ty)],
+        stmts: [FakeStmt(op: 1, arg: 2), FakeStmt(op: 3, arg: 4)],
+        ret_ty: ty
+    )
+    var tbl: Dict<text, FakeFn> = {}
+    tbl["add"] = f
+    var empty_d: Dict<text, FakeType> = {}
+    val env = FakeEnv(scope_types: [], free_types: [empty_d], table: tbl)
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < 60000:
+        acc = dispatch_round(env, "add", acc)
+        i = i + 1
+    print "acc={acc} free={env.free_types.len()} active={env.scope_types.len()}"
+    0
+"""
+
+fn run_built_with_text_rc(name: text, rc_val: text) -> text:
+    val prev = env_get_opt("SIMPLE_NATIVE_TEXT_RC")
+    env_set_process("SIMPLE_NATIVE_TEXT_RC", rc_val)
+    val (out, err, rc) = process_run_timeout(cwd_process() + "/build/test/native_program_run/" + name + "/main.exe", [], 60000)
+    if val old = prev:
+        env_set_process("SIMPLE_NATIVE_TEXT_RC", old)
+    else:
+        env_remove_process("SIMPLE_NATIVE_TEXT_RC")
+    if rc != 0: "exit " + rc.to_text() + " after: " + out + err else: out
+
+describe "HIR interpreter: nodes are passed by reference":
+    it "the call path takes no HIR node, Span or SymbolId by value":
+        expect(by_value_node_params("interpreter_calls.spl")).to_equal([])
+        expect(by_value_node_params("interpreter_expr.spl")).to_equal([])
+
+    it "statements, places, env helpers and the smaller parts neither":
+        expect(by_value_node_params("interpreter_control.spl")).to_equal([])
+        expect(by_value_node_params("interpreter_places.spl")).to_equal([])
+        expect(by_value_node_params("interpreter_place_args.spl")).to_equal([])
+        expect(by_value_node_params("interpreter_optional.spl")).to_equal([])
+        expect(by_value_node_params("interpreter_binop.spl")).to_equal([])
+        expect(by_value_node_params("interpreter_compare.spl")).to_equal([])
+        expect(by_value_node_params("interpreter_convert.spl")).to_equal([])
+        expect(by_value_node_params("interpreter_aop_weave.spl")).to_equal([])
+        expect(by_value_node_params("interpreter.spl")).to_equal([])
+        expect(env_by_value_hir_helpers()).to_equal([])
+
+    it "keeps in-place declared-type pooling, concrete-assign type skip, and clean-frame vs_slots skip":
+        val env_src = file_read(BACKEND_DIR + "env.spl")
+        expect(env_src.contains("var dt: Dict<text, HirType> = self.scope_declared_types[")).to_equal(false)
+        expect(env_src.contains("var popped_dt: Dict<text, HirType> = self.scope_declared_types[")).to_equal(false)
+        expect(env_src.contains("self.scope_declared_types[last_idx].set(name, t)")).to_equal(true)
+        expect(env_src.contains("val _env_empty_arg_value_types: Dict<i64, HirType> = {}")).to_equal(true)
+        expect(env_src.contains("val _env_empty_hir_types: [HirType] = []")).to_equal(true)
+        val places_src = file_read(BACKEND_DIR + "interpreter_places.spl")
+        expect(places_src.contains("if not tgt_has_concrete_decl:")).to_equal(true)
+        val calls_src = file_read(BACKEND_DIR + "interpreter_calls.spl")
+        expect(calls_src.contains("if ctx.env.frame_write_gen != vs_entry_gen:")).to_equal(true)
+
+    it "emits zero struct/dict clones in native LLVM IR and runs 60,000 rounds under TEXT_RC=0 and TEXT_RC=3":
+        val build_err = native_program_build(NATIVE_HOTPATH_SRC, "interp_ref_hotpath_repro")
+        expect(build_err).to_equal("")
+        val ir = file_read(cwd_process() + "/build/test/native_program_run/interp_ref_hotpath_repro/main0.ll")
+        var in_hot_fn = false
+        var clone_or_dict_alloc_hits: [text] = []
+        for line in ir.split("\n"):
+            if line.starts_with("define "):
+                in_hot_fn = (
+                    line.contains(".read_type_bits(") or
+                    line.contains(".read_stmt(") or
+                    line.contains(".bind_param(") or
+                    line.contains(".run_call(") or
+                    line.contains(".dispatch_round(")
+                )
+            elif in_hot_fn:
+                if line.contains("__simple_m6_clone") or line.contains("spl_copy_container") or line.contains("rt_dict_new"):
+                    clone_or_dict_alloc_hits.push(line.trim())
+        expect(clone_or_dict_alloc_hits).to_equal([])
+        val out_rc0 = run_built_with_text_rc("interp_ref_hotpath_repro", "0")
+        val out_rc3 = run_built_with_text_rc("interp_ref_hotpath_repro", "3")
+        expect(out_rc0).to_equal(out_rc3)
+        expect(out_rc0.contains("free=1 active=0")).to_equal(true)
