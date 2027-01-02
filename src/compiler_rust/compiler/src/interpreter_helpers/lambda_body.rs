@@ -70,10 +70,12 @@ pub(crate) fn eval_lambda_body(
     let nodes = match body {
         Expr::DoBlock(nodes) | Expr::UnsafeBlock(nodes, _) => nodes,
         _ => {
-            return match evaluate_expr(body, env, functions, classes, enums, impl_methods) {
+            let res = match evaluate_expr(body, env, functions, classes, enums, impl_methods) {
                 Err(CompileError::ArmReturn(v)) => Ok(*v),
                 other => other,
             };
+            crate::interpreter::interpreter_call::publish_live_bound_globals(env);
+            return res;
         }
     };
     let block = Block {
@@ -82,8 +84,14 @@ pub(crate) fn eval_lambda_body(
     };
     let (flow, last_val) =
         match crate::interpreter::block_exec::exec_block_fn(&block, env, functions, classes, enums, impl_methods) {
-            Ok(pair) => pair,
-            Err(CompileError::ArmReturn(v)) => return Ok(*v),
+            Ok(pair) => {
+                crate::interpreter::interpreter_call::publish_live_bound_globals(env);
+                pair
+            }
+            Err(CompileError::ArmReturn(v)) => {
+                crate::interpreter::interpreter_call::publish_live_bound_globals(env);
+                return Ok(*v);
+            }
             Err(err) => return Err(err),
         };
     match flow {

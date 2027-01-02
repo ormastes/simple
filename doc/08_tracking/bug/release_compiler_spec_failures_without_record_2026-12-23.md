@@ -162,3 +162,18 @@ Status remains **OPEN** for the 3 remaining specs:
 - `codegen/int_width_boxing_matrix_class_spec.spl` (1/2): off-limits Rust seed interpreter lacks `tuple.get` on the control arm.
 - `driver/native_mir_selective_worker_spec.spl` (0/1, load error): its 4 imported `native_mir_selective_*`/`driver_mir_selective_*` modules were deliberately removed on 2026-10-31 (`40.mono` cleanup) and are already tracked in `doc/08_tracking/bug/specs_import_modules_missing_from_tree_2026-12-23.md` awaiting user disposition ("restore nothing, tag nothing, delete no spec").
 - `backend/vhdl_clocked_global_state_contract_spec.spl` (8/10): Tests 3 & 4 (RV64IMAC and RV32 qualified entry closures, also tracked in `vhdl_backend_specs_eight_failures_after_mirstatic_field_2026-12-22.sdn`) pass `SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE=1` which skips `entry_closure_walk` (`missing module surface`), while switching to `0` walks 15,065 lines of RTL and exceeds the 300s seed interpreter timeout (needs compiled native pure-Simple runner to verify).
+
+## Wave 5F-76 fix: `int_width_boxing_matrix_class_spec.spl` (2026-12-31, base `2bbe5ed37d`)
+
+Host: `linux-x86_64`, rebuilt Rust seed `src/compiler_rust/target/debug/simple` (`sha256:1f58b94e128c1844209aef4c0af1fd820aa51d3f9e0d4802114d360d50fee6d2`).
+
+- Fixed `codegen/int_width_boxing_matrix_class_spec.spl`: **1/2 -> 2/2 PASS** (0 spec edits; probe `probe_int_width_boxing_matrix_jit.spl` **37/37 PASS, 0 FAIL, DONE** under both `SIMPLE_EXECUTION_MODE=interpreter` and `=jit`).
+- Root cause: `Value::LabeledTuple` method dispatch in `src/compiler_rust/compiler/src/interpreter_method/mod.rs` accidentally placed `collections::handle_tuple_methods(...)` inside `if let Some(index) = labels.iter().position(|label| label == method)`, so calling `.get(1)` (or `.len()`, `.first()`, `.last()`, etc.) on `(left: "label", right: 9)` skipped builtin tuple methods whenever no field shared the method name. Also aligned HIR lowering (`src/compiler_rust/compiler/src/hir/lower/expr/mod.rs`) so all builtin tuple methods take precedence over same-named callable labels on both engines, hardened negative-index bounds in `interpreter_method/collections.rs` via `usize::try_from`, and added `Value::LabeledTuple` parity in trait impl lookup, `tuple.zip`, builtin `len()`, and the `in` operator.
+- Verified dual-engine Rust regression tests (`tuple_get_and_int_width_matrix` 2/2 PASS covering all 8 integer widths `i8`/`i16`/`i32`/`i64`/`u8`/`u16`/`u32`/`u64` across all 4 erased-slot boundaries plus labeled/unlabeled `tuple.get` bounds and precedence; `non_callable_callee` 47/47 PASS) and sibling codegen specs (`tuple_destructuring_assign_class_spec.spl` 2/2 PASS, `wide_int_boundary_class_spec.spl` 3/3 PASS, `packed_array_copy_roundtrip_spec.spl` 5/5 PASS).
+- Evidence: `doc/08_tracking/evidence/wave5f76_int_width_boxing_matrix_2026-12-31.md`.
+
+### Remaining open in this tracking shard (2 specs)
+
+Status remains **OPEN** for the 2 remaining specs:
+- `driver/native_mir_selective_worker_spec.spl` (0/1, load error): 4 removed `40.mono` modules tracked in `doc/08_tracking/bug/specs_import_modules_missing_from_tree_2026-12-23.md` awaiting user disposition.
+- `backend/vhdl_clocked_global_state_contract_spec.spl` (8/10): Tests 3 & 4 (RV64IMAC and RV32 qualified entry closures exceeding the 300s seed interpreter timeout when `CLOSURE=0`).

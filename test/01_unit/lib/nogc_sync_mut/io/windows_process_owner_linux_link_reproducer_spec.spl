@@ -1,0 +1,94 @@
+# Reproducer spec for bug:
+# doc/08_tracking/bug/db/seed_full_cli_build_links_windows_imports_on_linux_2026-12-31.sdn
+#
+# Verifies that the five kernel32 ABI wrappers in windows_process_owner_abi.spl
+# (GetProcessHeap, HeapAlloc, HeapFree, GetModuleFileNameW, UpdateProcThreadAttribute)
+# and the Windows process owner entrypoints in windows_process_owner.spl fail closed
+# on non-Windows hosts without referencing Win32 symbols at link time, while keeping
+# cross-platform layout and command-line helpers operational.
+
+use std.spec.*
+use std.nogc_sync_mut.io.windows_process_owner_abi.{
+    windows_abi_pointer_bits,
+    windows_abi_get_process_heap,
+    windows_abi_heap_alloc,
+    windows_abi_heap_free,
+    windows_abi_get_module_file_name_w,
+    windows_abi_update_proc_thread_attribute
+}
+use std.nogc_sync_mut.io.windows_process_owner.{
+    WindowsProcessRequestV1,
+    WindowsProcessLeaseV1,
+    WindowsProcessAdmissionV1,
+    windows_process_quote_arg_v1,
+    windows_process_build_command_line_v1,
+    windows_process_directory_no_follow_v1,
+    windows_process_file_digest_v1,
+    windows_process_admit_v1,
+    windows_process_cancel_v1,
+    windows_process_poll_v1,
+    windows_process_collect_v1,
+    windows_process_peak_memory_v1,
+    windows_process_memory_limit_v1
+}
+
+describe "Windows process owner Linux link reproducer":
+    it "fails closed for the 5 kernel32 ABI wrappers on non-Windows hosts":
+        expect(windows_abi_pointer_bits() == 32 or windows_abi_pointer_bits() == 64).to_equal(true)
+        @when(os="windows"):
+        expect(windows_abi_get_process_heap() != 0).to_equal(true)
+        @else:
+        val heap = unsafe(capabilities: [ffi]): windows_abi_get_process_heap()
+        val alloc = unsafe(capabilities: [ffi, raw_ptr]): windows_abi_heap_alloc(0, 64)
+        val freed = unsafe(capabilities: [ffi, raw_ptr]): windows_abi_heap_free(0, 0)
+        val modlen = unsafe(capabilities: [ffi, raw_ptr]): windows_abi_get_module_file_name_w(0, 0, 260)
+        val updated = unsafe(capabilities: [ffi, raw_ptr]): windows_abi_update_proc_thread_attribute(0, 131074, 0, 8)
+        expect(heap).to_equal(0)
+        expect(alloc).to_equal(0)
+        expect(freed).to_equal(0i32)
+        expect(modlen).to_equal(0)
+        expect(updated).to_equal(0i32)
+        @end
+
+    it "keeps cross-platform quoting working and fails closed on non-Windows process owner operations":
+        expect(windows_process_quote_arg_v1("hello world")).to_equal("\"hello world\"")
+        val built = windows_process_build_command_line_v1("C:\\tool\\app.exe", ["a b"])
+        expect(built.is_ok()).to_equal(true)
+        @when(os="windows"):
+        expect(built.unwrap()).to_contain("app.exe")
+        @else:
+        val no_follow = unsafe(capabilities: [ffi, raw_ptr]): windows_process_directory_no_follow_v1("C:\\Windows")
+        val digest = unsafe(capabilities: [ffi]): windows_process_file_digest_v1("C:\\Windows\\System32\\cmd.exe")
+        expect(no_follow).to_equal(false)
+        expect(digest).to_equal("")
+        val req = WindowsProcessRequestV1(
+            program: "C:\\Windows\\System32\\cmd.exe",
+            producer_digest: "0000000000000000000000000000000000000000000000000000000000000000",
+            args: ["/c", "exit 0"],
+            environment: [],
+            directory: "C:\\Windows",
+            inputs: [],
+            stdout_path: "C:\\Temp\\out.txt",
+            stderr_path: "C:\\Temp\\err.txt",
+            timeout_ms: 1000
+        )
+        val admission = unsafe(capabilities: [ffi, raw_ptr]): windows_process_admit_v1(req, 0)
+        var rejected = false
+        match admission:
+            case WindowsProcessAdmissionV1.RejectedBeforeStart(reason):
+                rejected = reason.contains("unavailable on this platform")
+            case _:
+                rejected = false
+        expect(rejected).to_equal(true)
+        val lease = WindowsProcessLeaseV1(slot: 0)
+        val cancelled = unsafe(capabilities: [ffi]): windows_process_cancel_v1(lease)
+        val polled = unsafe(capabilities: [ffi, raw_ptr]): windows_process_poll_v1(lease)
+        val collected = unsafe(capabilities: [ffi, raw_ptr]): windows_process_collect_v1(lease)
+        val peak = unsafe(capabilities: [ffi, raw_ptr]): windows_process_peak_memory_v1(lease)
+        val limit = unsafe(capabilities: [ffi, raw_ptr]): windows_process_memory_limit_v1(lease)
+        expect(cancelled.is_err()).to_equal(true)
+        expect(polled.is_err()).to_equal(true)
+        expect(collected.is_err()).to_equal(true)
+        expect(peak.is_err()).to_equal(true)
+        expect(limit.is_err()).to_equal(true)
+        @end

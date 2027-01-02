@@ -557,7 +557,8 @@ mod tests {
             captures_offset: 32,
             closure_kind: 9,
         };
-        let (_, isa) = create_isa_and_flags(&BackendSettings::aot_for_target(Target::host())).unwrap();
+        // The JIT settings: cranelift-jit writes PLT entries (is_pic) on x86_64 only.
+        let (_, isa) = create_isa_and_flags(&BackendSettings::jit()).unwrap();
         let mut jit_builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
         jit_builder.symbol("rt_seed_closure_abi_v1", get_abi as *const () as *const u8);
         jit_builder.symbol(FAST_RECENT_SYM, RECENT.as_ptr() as *const u8);
@@ -711,7 +712,8 @@ mod tests {
             captures_offset: 24,
             closure_kind: 6,
         };
-        let (_, isa) = create_isa_and_flags(&BackendSettings::aot_for_target(Target::host())).unwrap();
+        // The JIT settings: cranelift-jit writes PLT entries (is_pic) on x86_64 only.
+        let (_, isa) = create_isa_and_flags(&BackendSettings::jit()).unwrap();
         let mut jit_builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
         jit_builder.symbol("rt_seed_closure_abi_v1", get_abi as *const () as *const u8);
         jit_builder.symbol(FAST_RECENT_SYM, RECENT.as_ptr() as *const u8);

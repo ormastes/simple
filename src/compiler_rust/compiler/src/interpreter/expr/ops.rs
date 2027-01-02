@@ -1063,11 +1063,19 @@ pub(super) fn eval_op_expr(
                 _ => {} // Fall through to normal handling
             }
 
+            // `==`, `!=`, `is` and the presence operators take an absent value.
+            let needs_present = !matches!(
+                op,
+                BinOp::Eq | BinOp::NotEq | BinOp::Is | BinOp::In | BinOp::NotIn | BinOp::And | BinOp::Or
+            );
             let (mut left_val, mut right_val) = match pre_evaluated {
                 Some(values) => values,
                 None if !matches!(left.as_ref(), Expr::Float(_)) && !matches!(right.as_ref(), Expr::Float(_)) => {
                     let _g = crate::interpreter::push_expected_target_type(None);
                     let lv = evaluate_expr(left, env, functions, classes, enums, impl_methods)?;
+                    if needs_present {
+                        crate::interpreter::interpreter_call::stop_absent_accessor(left, &lv, env, functions, classes)?;
+                    }
                     let rv = evaluate_expr(right, env, functions, classes, enums, impl_methods)?;
                     (lv, rv)
                 }
@@ -1110,6 +1118,11 @@ pub(super) fn eval_op_expr(
                     (left_val, right_val)
                 }
             };
+            if needs_present {
+                for (operand, value) in [(left, &left_val), (right, &right_val)] {
+                    crate::interpreter::interpreter_call::stop_absent_accessor(operand, value, env, functions, classes)?;
+                }
+            }
             if matches!(op, BinOp::Eq | BinOp::NotEq) {
                 if let Some(equal) = crate::interpreter::numeric_array::indexed_integer_equality(
                     (left, &left_val), (right, &right_val), env, functions, classes,
@@ -2047,7 +2060,9 @@ pub(super) fn eval_op_expr(
                             };
                             Ok(Value::Bool(found ^ negate))
                         }
-                        Value::Tuple(tup) => Ok(Value::Bool(tup.contains(&left_val) ^ negate)),
+                        Value::Tuple(tup) | Value::LabeledTuple { values: tup, .. } => {
+                            Ok(Value::Bool(tup.contains(&left_val) ^ negate))
+                        }
                         Value::Dict(dict) => {
                             let key = left_val.to_key_string();
                             Ok(Value::Bool(crate::interpreter::module_dict_contains(&dict, &key) ^ negate))
@@ -2284,6 +2299,9 @@ pub(super) fn eval_op_expr(
                 let _clear = crate::interpreter::push_expected_target_type(None);
                 evaluate_expr(operand, env, functions, classes, enums, impl_methods)?
             };
+            if matches!(op, UnaryOp::Neg | UnaryOp::BitNot) {
+                crate::interpreter::interpreter_call::stop_absent_accessor(operand, &val, env, functions, classes)?;
+            }
 
             // Check for unit type safety
             if let Value::Unit { value, suffix, family } = &val {

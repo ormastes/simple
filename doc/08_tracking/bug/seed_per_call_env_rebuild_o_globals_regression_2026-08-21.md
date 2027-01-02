@@ -306,3 +306,17 @@ Not pursued in this lane: structural src/compiler_rust CowEnv follow-up; confirm
   - **`cargo test -p simple-compiler value_tests`:** `not_run` (no Cargo in Wave H).
 - Evidence: [wave_h3_p3_seed_interp_vp_2026-12-21.md](../evidence/wave_h3_p3_seed_interp_vp_2026-12-21.md).
 - Remains `verification_pending`.
+
+## Update 2026-12-31 (Wave 5F85 fix, kept OPEN on separate lint-cost-budget gate)
+
+- Fixed the top-level O(module globals) per-call scan in `src/compiler_rust/compiler/src/value.rs` (`CowEnv::bound_publish_candidate_entries` / `bound_publish_candidate_len` / `has_bound_publish_candidates` intersecting `nonlocal_overlay`, `dirty_names U refreshed_globals`, and `global_bindings` when `scope` is `None`), `src/compiler_rust/compiler/src/interpreter_call/core/function_exec.rs`, and `src/compiler_rust/compiler/src/perf_counters.rs`.
+- Rebuilt release seed (`linux-x86_64`, SHA-256 `e34c677be26e446d2a754c9e8dd564276a171a2261cf404bcceccef8d0cc7006`):
+  - **20,000 cross-module calls from module top-level (`SIMPLE_PERF_COUNTERS=1`):**
+    - `var` globals: `n=0` `0.198s` (`SCANNED=0`) -> `n=1024` `0.198s` (`SCANNED=0`) -> `n=4096` `0.171s` (`SCANNED=0`, `NONLOCAL=82,000,000`, `PUBLISHED=0`; down from `4.422s` / `82,000,000` scanned, **25.9x faster**, flat O(1)).
+    - `val` globals: `n=0` `0.153s` (`SCANNED=0`) -> `n=1024` `0.175s` (`SCANNED=0`) -> `n=4096` `0.180s` (`SCANNED=0`, `NONLOCAL=82,000,000`, `PUBLISHED=0`; down from `4.208s` / `82,000,000` scanned, **23.4x faster**, flat O(1)).
+    - Inside `fn main()` (`n=4096`): `0.165s` (`SCANNED=0`, down from `0.239s` / `24,099` scanned).
+  - **Rust Cargo tests:** `value::tests` `153/153`, `refreshed_globals_do_not_clobber_newer_callee_writes` `1/1`, `seed_toplevel_publish_globals_scaling` (`SIMPLE_ENV_AUDIT=1`) `3/3`, `interpreter_call_env_o_args` `2/2`, `interpreter_flattened_module_globals` `51/51`, `interpreter_block_closure_globals_test` `7/7`.
+  - **Simple specs:** `seed_toplevel_publish_globals_repro_spec.spl` `2/2` PASS, `env_scope_bucket_hoist_contract_spec.spl` `2/2` PASS, `call_entry_publish_scan_spec.spl` `3/3` PASS (`narrow=0`, `wide=0`, `extra=0`, `PUBLISHED=200`).
+  - **`check-lint-cost-budget.shs --fixture src/compiler/80.driver/driver_types.spl --budget 60`:** still **FAIL** (`RC=1`, `load=1.68`, `concurrent simple=0`; constant per-node interpreted body cost dominates, separate from O(module globals) publish).
+- Evidence: [wave5f85_seed_toplevel_publish_globals_2026-12-31.md](../evidence/wave5f85_seed_toplevel_publish_globals_2026-12-31.md).
+- Kept `open` honestly while `crit_lint_cost_budget` remains red.

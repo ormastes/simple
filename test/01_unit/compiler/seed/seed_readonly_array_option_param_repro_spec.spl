@@ -1,0 +1,64 @@
+# Reproducer spec for seed_array_and_option_parameter_share_caller_storage_2026-12-31
+#
+# Verifies that a read-only `[i64]` or `S?` parameter passed by value does not
+# observe in-place writes made by the callee through a global alias (`hit()`).
+
+use std.spec.{describe, it, expect}
+
+struct ValS:
+    n: i64
+
+class GlobalHold:
+    arr: [i64]
+    o: ValS?
+
+var _gh = GlobalHold(arr: [3], o: Some(ValS(n: 3)))
+
+fn reset_gh_pair():
+    _gh = GlobalHold(arr: [3, 17], o: Some(ValS(n: 3)))
+
+fn reset_gh_single():
+    _gh = GlobalHold(arr: [3], o: Some(ValS(n: 3)))
+
+fn hit_global():
+    _gh.arr[0] = 103
+    _gh.o!.n = 103
+
+fn rd_array_after_hit(a: [i64]) -> i64:
+    hit_global()
+    a[0]
+
+fn rd_option_after_hit(o: ValS?) -> i64:
+    hit_global()
+    o!.n
+
+fn rd_option_or_default_after_hit(o: ValS?) -> i64:
+    hit_global()
+    if o.is_some():
+        o!.n
+    else:
+        -1
+
+describe "Seed read-only array and Option parameter aliasing reproducer":
+    it "preserves [i64] parameter elements when callee mutates caller global storage":
+        reset_gh_pair()
+        val got = rd_array_after_hit(_gh.arr)
+
+        expect(got).to_equal(3)
+        expect(_gh.arr[0]).to_equal(103)
+        expect(_gh.arr[1]).to_equal(17)
+
+    it "preserves S? parameter payload when callee mutates caller global storage":
+        reset_gh_single()
+        val got = rd_option_after_hit(_gh.o)
+
+        expect(got).to_equal(3)
+        expect(_gh.o!.n).to_equal(103)
+
+    it "handles None Option parameter cleanly across global mutation":
+        reset_gh_single()
+        val none_opt: ValS? = None
+        val got = rd_option_or_default_after_hit(none_opt)
+
+        expect(got).to_equal(-1)
+        expect(_gh.o!.n).to_equal(103)

@@ -95,6 +95,23 @@ unsafe fn dict_ordered_slots(data: *const RuntimeValue, capacity: u64, len: u64,
     order.into_iter().map(|(_, i)| i).collect()
 }
 
+/// Snapshot all occupied `(key, value)` pairs in insertion order.
+/// Takes no locks; safe to call inside `with_typed_ptr`.
+pub(crate) unsafe fn dict_ordered_entries(d: *const RuntimeDict) -> Vec<(RuntimeValue, RuntimeValue)> {
+    let len = (*d).len as usize;
+    if len == 0 || (*d).data.is_null() {
+        return Vec::new();
+    }
+    let order = dict_ordered_slots((*d).data, (*d).capacity, (*d).len, (*d).next_seq);
+    let mut out = Vec::with_capacity(order.len());
+    for idx in order {
+        let k = *(*d).data.add(idx * 2);
+        let v = *(*d).data.add(idx * 2 + 1);
+        out.push((k, v));
+    }
+    out
+}
+
 /// Allocate a NIL-initialized slot array for `capacity` entries.
 unsafe fn dict_alloc_slots(capacity: u64) -> *mut RuntimeValue {
     let size = dict_slots_bytes(capacity);

@@ -493,7 +493,7 @@ class WasmBodyCompiler:
             self.code.push(self.ctl.results[idx])
         self.code.push(self.nlocals + self.ctl.heights[idx])
 
-fn _compile_body(mut r: WasmReader, mut m: WasmModule, nlocals: i64, nresults: i64, mut func: WasmFunc):
+fn _compile_body(mut r: WasmReader, mut m: WasmModule, nlocals: i64, nresults: i64, mut func: WasmFunc, mut types: WasmBodyTypes):
     var c = WasmBodyCompiler(code: [], h: 0, max_h: 0, nlocals: nlocals, ctl: WasmCompileCtl.create(), bb_ops: [], bb_pcs: [])
     c.ctl.push(0, 0, 0, nresults, -1, -1)
     var bt: [i64] = [0, 0]
@@ -821,11 +821,15 @@ fn _compile_body(mut r: WasmReader, mut m: WasmModule, nlocals: i64, nresults: i
             c.push_vals(1)
         elif op == 0x43:
             c.reset_bb()
+            types.const_types.push(c.code.len())
+            types.const_types.push(WASM_T_F32)
             c.code.push(0x41)
             c.code.push(r.fixed(4))
             c.push_vals(1)
         elif op == 0x44:
             c.reset_bb()
+            types.const_types.push(c.code.len())
+            types.const_types.push(WASM_T_F64)
             c.code.push(0x42)
             c.code.push(r.fixed(8))
             c.push_vals(1)
@@ -851,6 +855,8 @@ fn _compile_body(mut r: WasmReader, mut m: WasmModule, nlocals: i64, nresults: i
             if r.failed or not _is_valid_reftype(rt):
                 r.fail("invalid reference type")
                 return
+            types.const_types.push(c.code.len())
+            types.const_types.push(rt)
             c.code.push(0x42)
             c.code.push(-1)
             c.push_vals(1)
@@ -865,6 +871,8 @@ fn _compile_body(mut r: WasmReader, mut m: WasmModule, nlocals: i64, nresults: i
             if r.failed or fi >= m.func_type_indices.len():
                 r.fail("unknown function")
                 return
+            types.const_types.push(c.code.len())
+            types.const_types.push(WASM_T_FUNCREF)
             c.code.push(0x42)
             c.code.push(fi)
             c.push_vals(1)
@@ -1355,6 +1363,7 @@ fn _section_code(mut r: WasmReader, mut m: WasmModule):
             r.fail("unexpected end")
             return
         var nlocals = ft.params.len()
+        var types = WasmBodyTypes(local_groups: [], const_types: [])
         var g = 0
         while g < ngroups and not r.failed:
             val cnt = r.uleb32()
@@ -1366,10 +1375,13 @@ fn _section_code(mut r: WasmReader, mut m: WasmModule):
             if nlocals > 50000:
                 r.fail("too many locals")
                 return
+            types.local_groups.push(cnt)
+            types.local_groups.push(lt)
             g = g + 1
         var func = WasmFunc(type_index: ti, param_count: ft.params.len(), result_count: ft.results.len(), local_count: nlocals, max_height: 0, code: [])
-        _compile_body(r, m, nlocals, ft.results.len(), func)
+        _compile_body(r, m, nlocals, ft.results.len(), func, types)
         m.funcs.push(func)
+        m.body_types.push(types)
         r.end = saved_end
         r.pos = body_end
         i = i + 1

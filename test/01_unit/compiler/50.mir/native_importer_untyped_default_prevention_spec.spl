@@ -1,0 +1,265 @@
+# @cover src/compiler/20.hir/hir_lowering/module_surface_declarations.spl 15%
+# @cover src/compiler/20.hir/hir_lowering/module_surface_registry_index.spl 15%
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_import_registration.spl 10%
+# @cover src/compiler/50.mir/_MirLowering/declaration_default_bindings_v1.spl 10%
+#
+# Prevention spec for native_importer_untyped_default_param_wrong_value_2026-12-31:
+#   - aliased, wildcard, and multi-hop chained imported constants
+#   - arithmetic, method calls, arrays, and tuples over imported constants
+#   - explicit return types (-> text, -> f64, -> struct) preserved even when an
+#     untyped default calls an imported function not resolved on the surface
+#   - function-value calls and named arguments on functions with inferred defaults
+
+use std.spec.{describe, it, expect}
+use test.helpers.native_modules_run.{native_modules_output}
+
+fn run_three(name: text, own2: text, own: text, app: text) -> text:
+    val m2 = "own2_prv_" + name
+    val m1 = "own_prv_" + name
+    native_modules_output(
+        [m2, m1, "app_prv_" + name],
+        [own2, own.replace("use own2.", "use " + m2 + "."), app.replace("use own.", "use " + m1 + ".")],
+        "imp_def_prev_" + name
+    )
+
+fn run_four(name: text, own3: text, own2: text, own: text, app: text) -> text:
+    val m3 = "own3_prv_" + name
+    val m2 = "own2_prv_" + name
+    val m1 = "own_prv_" + name
+    native_modules_output(
+        [m3, m2, m1, "app_prv_" + name],
+        [
+            own3,
+            own2.replace("use own3.", "use " + m3 + "."),
+            own.replace("use own2.", "use " + m2 + "."),
+            app.replace("use own.", "use " + m1 + ".")
+        ],
+        "imp_def_prev_" + name
+    )
+
+val EXPR_OWN2 = r"""
+pub val K8 = 10u8
+pub val KF = 1.5
+pub val KI = 7
+pub val KS = "  abc  "
+"""
+
+val EXPR_OWN = r"""
+use own2.{K8 as M8, KF as MF, KI, KS}
+
+pub fn k_add_i(n = KI + 1) -> text:
+    "<{n}>"
+
+pub fn k_add_f(n = MF + 1.0) -> f64:
+    n + 1.0
+
+pub fn k_trim(n = KS.trim()) -> text:
+    "<{n}>"
+
+pub fn k_arr(n = [MF, 2.5]) -> f64:
+    n[0] + n[1]
+
+pub fn k_tup(n = (M8, MF)) -> text:
+    "<{n.0},{n.1}>"
+"""
+
+val EXPR_APP = r"""
+use own.{k_add_i, k_add_f, k_trim, k_arr, k_tup}
+
+fn main():
+    val f_add_i = k_add_i
+    val f_add_f = k_add_f
+    print("{k_add_i()} {f_add_i(3)} {k_add_f()} {f_add_f(4.0)} {k_trim()} {k_trim("ok")} {k_arr()} {k_arr([1.0, 2.0])} {k_tup()} {k_tup((4u8, 3.5))}")
+"""
+
+val CHAIN_OWN3 = r"""
+pub val BASE_U8 = 12u8
+pub val BASE_F = 2.5
+pub val BASE_S = "  hi  "
+"""
+
+val CHAIN_OWN2 = r"""
+use own3.*
+pub val MID_U8 = BASE_U8
+pub val MID_F = BASE_F
+pub val MID_S = BASE_S
+"""
+
+val CHAIN_OWN = r"""
+use own2.*
+
+pub fn k_u8(n = MID_U8) -> text:
+    "<{n}>"
+
+pub fn k_f(n = MID_F) -> f64:
+    n + 0.5
+
+pub fn k_s(n = MID_S.trim()) -> text:
+    "<{n}>"
+"""
+
+val CHAIN_APP = r"""
+use own.{k_u8, k_f, k_s}
+
+fn main():
+    print("{k_u8()} {k_u8(4u8)} {k_f()} {k_f(1.5)} {k_s()} {k_s("go")}")
+"""
+
+val EXPLICIT_RET_OWN2 = r"""
+pub fn make_f() -> f64:
+    2.5
+"""
+
+val EXPLICIT_RET_OWN = r"""
+use own2.{make_f}
+
+pub struct Pair:
+    v: f64
+
+pub fn k_text(n = make_f()) -> text:
+    "<{n}>"
+
+pub fn k_f64(n = make_f()) -> f64:
+    n + 1.0
+
+pub fn k_pair(n = make_f()) -> Pair:
+    Pair(v: n + 2.0)
+"""
+
+val EXPLICIT_RET_APP = r"""
+use own.{Pair, k_text, k_f64, k_pair}
+
+fn main():
+    val s = k_text()
+    val x = k_f64()
+    val p = k_pair()
+    print("{s} {s.len()} {k_text(4.5)} {x + 1.0} {k_f64(3.5)} {p.v} {k_pair(5.0).v}")
+"""
+
+val NAMED_OWN = r"""
+fn fa(a):
+    a
+
+pub fn k_named(prefix: text = "p", n: i64 = fa(4)) -> text:
+    "{prefix}:{n}"
+
+pub fn k_named_local() -> text:
+    k_named(prefix: "q")
+"""
+
+val NAMED_APP = r"""
+use own.{k_named, k_named_local}
+
+fn main():
+    print("{k_named()} {k_named_local()} {k_named(n: 9)} {k_named(prefix: "r", n: 7)}")
+"""
+
+val MIXED_TUPLE_OWN2 = r"""
+pub val MF = 1.5
+pub val KB = true
+"""
+
+val MIXED_TUPLE_OWN = r"""
+use own2.{MF, KB}
+
+pub fn k_suf_imp(n = (10u8, MF)) -> text:
+    "<{n.0},{n.1}>"
+
+pub fn k_not_imp(n = (not KB, 1)) -> text:
+    "<{n.0},{n.1}>"
+"""
+
+val MIXED_TUPLE_APP = r"""
+use own.{k_suf_imp, k_not_imp}
+
+fn main():
+    print("{k_suf_imp()} {k_suf_imp((4u8, 2.5))} {k_not_imp()} {k_not_imp((true, 9))}")
+"""
+
+val FAIL_CLOSED_OWN = r"""
+type VoidAlias = ()
+
+pub enum Shape:
+    Pair(a: i64, b: i64)
+
+pub struct Meter:
+    v: i64
+
+impl Meter:
+    static fn make() -> f64:
+        3.5
+
+    fn len(self) -> text:
+        "m:{self.v}"
+
+fn id_any(x: any) -> any:
+    x
+
+fn apply_f(cb) -> f64:
+    cb(1)
+    2.5
+
+fn pair() -> tuple:
+    (1, 2.5)
+
+fn noop_alias() -> VoidAlias:
+    ()
+
+fn helper() -> f64:
+    3.5
+
+pub fn k_cb(n = apply_f(id_any)) -> f64:
+    n + 1.0
+
+pub fn k_pair(n = pair()) -> text:
+    "<{n.0},{n.1}>"
+
+pub fn k_void_alias(n = noop_alias()) -> text:
+    "<{n}>"
+
+pub fn k_reord_enum(n = Shape.Pair(b: 2, a: 1)) -> text:
+    match n:
+        case Shape.Pair(a, b): "{a}:{b}"
+
+pub fn k_reord_enum_local() -> text:
+    k_reord_enum()
+
+pub fn k_impl_prec(n = Meter(v: 4).len()) -> text:
+    "<{n}>"
+
+pub fn k_shadow_call(helper: i64, n = helper()) -> text:
+    "{helper}:{n}"
+
+pub fn k_shadow_owner(Meter: i64, n = Meter.make()) -> text:
+    "{Meter}:{n}"
+"""
+
+val FAIL_CLOSED_APP = r"""
+use own.{Shape, k_cb, k_pair, k_void_alias, k_reord_enum, k_reord_enum_local, k_impl_prec, k_shadow_call, k_shadow_owner}
+
+fn main():
+    print("{k_cb()} {k_cb(4.5)} {k_pair()} {k_pair((3, 4.5))} {k_void_alias("ok")} {k_reord_enum_local()} {k_reord_enum(Shape.Pair(a: 8, b: 9))} {k_impl_prec()} {k_impl_prec("hi")} {k_shadow_call(7, "sc")} {k_shadow_owner(9, "so")}")
+"""
+
+describe "native importer untyped default prevention (2026-12-31)":
+    it "handles aliased imported constants in arithmetic, methods, arrays, tuples, and fn values":
+        expect(run_three("expr", EXPR_OWN2, EXPR_OWN, EXPR_APP)).to_equal("<8> <3> 3.5 5.0 <abc> <ok> 4.0 3.0 <10,1.5> <4,3.5>\n")
+
+    it "handles wildcard and multi-hop chained imported constants (own3 -> own2 -> own)":
+        expect(run_four("chain", CHAIN_OWN3, CHAIN_OWN2, CHAIN_OWN, CHAIN_APP)).to_equal("<12> <4> 3.0 2.0 <hi> <go>\n")
+
+    it "never degrades explicit return types (-> text, -> f64, -> struct) when a default calls an imported fn":
+        expect(run_three("explicit_ret", EXPLICIT_RET_OWN2, EXPLICIT_RET_OWN, EXPLICIT_RET_APP)).to_equal("<2.5> 5 <4.5> 4.5 4.5 4.5 7.0\n")
+
+    it "unboxes Any-returning function defaults on named-argument calls":
+        val m = "own_prv_named"
+        val out = native_modules_output([m, "app_prv_named"], [NAMED_OWN, NAMED_APP.replace("use own.", "use " + m + ".")], "imp_def_prev_named")
+        expect(out).to_equal("p:4 q:4 p:9 r:7\n")
+
+    it "handles tuple defaults mixing suffixed literals or unary not with imported constants":
+        expect(run_three("mixed_tup", MIXED_TUPLE_OWN2, MIXED_TUPLE_OWN, MIXED_TUPLE_APP)).to_equal("<10,1.5> <4,2.5> <false,1> <true,9>\n")
+
+    it "handles dynamic-callback callees, bare tuple returns, Unit aliases, reordered enum args, and param shadowing":
+        val m = "own_prv_fc"
+        val out = native_modules_output([m, "app_prv_fc"], [FAIL_CLOSED_OWN, FAIL_CLOSED_APP.replace("use own.", "use " + m + ".")], "imp_def_prev_fc")
+        expect(out).to_equal("3.5 5.5 <1,2.5> <3,4.5> <ok> 1:2 8:9 <m:4> <hi> 7:sc 9:so\n")

@@ -1,9 +1,12 @@
-# Which loops need no copy of the struct they read from a list, dict, `zip` or `enumerate`.
+# Which loops need no copy of the struct they read from a list, dict, `zip` or `enumerate`, and the release
+# of the copy when a loop needs one.
 
 use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
 use compiler.hir.generated.hir_children.{HirNode, hir_children_of, hir_children_of_block}
 use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir.mir_types.{LocalId, LocalKind, MirType, MirTypeKind}
+use compiler.mir.mir_instruction_support.{MirBinOp, mir_operand_copy}
 use compiler.mir._MirLowering.module_lowering.{mir_lower_env_get}
 use compiler.mir._MirLowering.returned_struct_free_v1.*
 use compiler.mir._MirLowering.returned_struct_free_structs_v1.*
@@ -38,6 +41,51 @@ fn rsf_mentioned_in_block_v1(body: HirBlock, sym_id: i64) -> bool:
             return true
     false
 
+fn rsf_pair_slot_v1(expr: HirExpr, pair_id: i64) -> i64:
+    """N of `pair.N` / `pair[N]`, else -1."""
+    if pair_id < 0:
+        return -1
+    match expr.kind:
+        case HirExprKind.TupleIndex(base, position):
+            if rsf_bare_symbol_v1(base) == pair_id: position else: -1
+        case HirExprKind.Index(base, position):
+            match position.kind:
+                case HirExprKind.IntLit(value, _): if rsf_bare_symbol_v1(base) == pair_id: value else: -1
+                case _: -1
+        case _: -1
+
+fn rsf_pairs_stay_v1(body: HirBlock, pair_id: i64, list_id: i64) -> bool:
+    """True when nothing in `body` keeps a pair of an `xs.zip(ys)` / `xs.enumerate()` list: every mention of the
+    loop variable `pair_id` is `pair.N`, and every mention of the list `list_id` (-1 = it has no name) after its
+    one `Let` is `list.len()` or a `for p in list` that keeps this rule for `p`. A lambda may keep either: refused."""
+    if (pair_id < 0 and list_id < 0) or rsf_body_has_lambda_v1(body):
+        return false
+    var pair_reads: i64 = 0
+    var list_reads: i64 = 0
+    var work: [HirNode] = hir_children_of_block(body)
+    var index = 0
+    while index < work.len():
+        val node: HirNode = work[index]
+        index = index + 1
+        match node:
+            case HirNode.Expr(expr):
+                if rsf_pair_slot_v1(expr, pair_id) >= 0: pair_reads = pair_reads + 1
+                match expr.kind:
+                    case HirExprKind.MethodCall(receiver, method, args, _):
+                        if list_id >= 0 and method == "len" and args.len() == 0 and rsf_bare_symbol_v1(receiver) == list_id:
+                            list_reads = list_reads + 1
+                    case HirExprKind.For(var_, iter, loop_body, _):
+                        if list_id >= 0 and rsf_bare_symbol_v1(iter) == list_id:
+                            if not rsf_pairs_stay_v1(loop_body, var_.id, -1):
+                                return false
+                            list_reads = list_reads + 1
+                    case _: ()
+            case _: ()
+        for child in hir_children_of(node):
+            work.push(child)
+    (pair_id < 0 or rsf_count_symbol_mentions_block_v1(body, pair_id) == pair_reads) and
+        (list_id < 0 or rsf_count_symbol_mentions_block_v1(body, list_id) == list_reads + 1)
+
 fn rsf_loop_list_root_v1(expr: HirExpr) -> i64:
     """The variable that a looped-over place starts from, also through an index or an unwrap; else -1."""
     match expr.kind:
@@ -51,6 +99,16 @@ fn rsf_loop_list_root_v1(expr: HirExpr) -> i64:
                 case HirExprKind.ArrayLit(_, _): rsf_loop_list_root_v1(owner)
                 case _: -1
         case _: -1
+
+fn rsf_call_passes_v1(expr: HirExpr, sid: i64) -> bool:
+    """`expr` is a call with the bare variable `sid` as an argument."""
+    val args = match expr.kind:
+        case HirExprKind.Call(_, call_args, _): call_args
+        case HirExprKind.MethodCall(_, _, call_args, _): call_args
+        case _: []
+    for arg in args:
+        if rsf_bare_symbol_v1(arg.value) == sid: return true
+    false
 
 impl MirLowering:
     me rsf_for_loop_struct_copy_elidable_v1(body: HirBlock, loop_var_id: i64, collection_sym_id: i64, elem_layout: text) -> bool:
@@ -152,6 +210,105 @@ impl MirLowering:
             return rsf_mentioned_in_block_v1(body, root)
         rsf_block_may_change_place_v1(body, list, root, {}, {}) or rsf_block_hands_out_place_v1(body, list)
 
+    me frees_pairs_after_loop_v1(pairs: LocalId, body: HirBlock, pair: SymbolId) -> bool:
+        """`for pair in xs.zip(ys)` / `xs.enumerate()`: the list `pairs` and its pairs end with the loop."""
+        pairs.id == self.last_pair_list and self.packed_f64_lane_target_v1() and rsf_pairs_stay_v1(body, pair.id, -1)
+
+    fn list_symbol_v1(list: HirExpr) -> i64:
+        rsf_bare_symbol_v1(list)
+
+    me pair_list_slots_borrowable_v1(list_id: i64, init: HirExpr) -> bool:
+        """`val pairs = xs.zip(ys)` / `xs.enumerate()`, released by this function: true when its pairs can hold the
+        structs of the lists themselves. Nothing in the function changes the lists, and a struct in a pair is only
+        read down to a number or bool (`p.0.a`), or bound to a name (which copies it)."""
+        if (self.array_release_syms.get(list_id) ?? 0) != 9:
+            return false
+        var lists: [HirExpr] = []
+        match init.kind:
+            case HirExprKind.MethodCall(receiver, _, args, _):
+                lists.push(receiver)
+                if args.len() == 1: lists.push(args[0].value)
+            case _: return false
+        val layouts = self.pair_slot_layouts_v1(lists)
+        if layouts.len() != 2:
+            return false
+        if val fn_ = self.active_return_hir_fn:
+            # Only a `Let` of the function's own statement list: what runs after it is then what follows it.
+            var at = 0
+            while at < fn_.body.stmts.len():
+                val stmt = fn_.body.stmts[at]
+                at = at + 1
+                match stmt.kind:
+                    case HirStmtKind.Let(symbol, _, _):
+                        if symbol.id == list_id:
+                            break
+                    case _: ()
+                if at == fn_.body.stmts.len():
+                    return false
+            val rest = HirBlock(stmts: fn_.body.stmts[at:], has: fn_.body.has, value: fn_.body.value, span: fn_.body.span)
+            for list in lists:
+                # Only a list with a name of its own: one behind a field may belong to an object that has another name.
+                if rsf_bare_symbol_v1(list) < 0 or self.for_body_may_change_list_v1(rest, list):
+                    return false
+            return self.rsf_pair_slots_only_read_v1(rest, list_id, -1, layouts)
+        false
+
+    me pair_slot_layouts_v1(lists: [HirExpr]) -> [text]:
+        """The value struct in each slot of the pairs of `xs.zip(ys)` (`[xs, ys]`) or `xs.enumerate()` (`[xs]`);
+        "" = another element. Empty when a list's type is not known."""
+        var layouts: [text] = if lists.len() == 1: [""] else: []
+        if val fn_ = self.active_return_hir_fn:
+            for list in lists:
+                if val list_type = self.rsf_place_expr_type_v1(fn_, list):
+                    layouts.push(self.rsf_array_value_elem_layout_v1(list_type))
+                else:
+                    return []
+            return layouts
+        []
+
+    me rsf_pair_slots_only_read_v1(body: HirBlock, list_id: i64, pair_id: i64, layouts: [text]) -> bool:
+        var work: [HirNode] = hir_children_of_block(body)
+        var index = 0
+        while index < work.len():
+            val node: HirNode = work[index]
+            index = index + 1
+            var descend = true
+            match node:
+                case HirNode.Stmt(stmt):
+                    match stmt.kind:
+                        case HirStmtKind.Let(_, _, bound):
+                            if rsf_pair_slot_v1(bound, pair_id) >= 0: descend = false
+                        case HirStmtKind.Assign(target, _, _):
+                            # `p.0.a = 5` writes to the pair, never to the list.
+                            if pair_id >= 0 and rsf_mentioned_v1(HirNode.Expr(target), pair_id): return false
+                        case _: ()
+                case HirNode.Expr(expr):
+                    val slot = rsf_pair_slot_v1(expr, pair_id)
+                    if slot >= 0 and (slot >= layouts.len() or layouts[slot] != ""):
+                        return false
+                    match expr.kind:
+                        case HirExprKind.Field(base, _, _):
+                            var root: HirExpr = base
+                            var walking = true
+                            while walking:
+                                match root.kind:
+                                    case HirExprKind.Field(inner, _, _): root = inner
+                                    case _: walking = false
+                            val read = rsf_pair_slot_v1(root, pair_id)
+                            if read >= 0 and read < layouts.len() and layouts[read] != "":
+                                if not self.rsf_field_chain_ends_scalar_v1(expr, layouts[read]):
+                                    return false
+                                descend = false
+                        case HirExprKind.For(var_, iter, loop_body, _):
+                            if pair_id < 0 and rsf_bare_symbol_v1(iter) == list_id and not self.rsf_pair_slots_only_read_v1(loop_body, list_id, var_.id, layouts):
+                                return false
+                        case _: ()
+                case _: ()
+            if descend:
+                for child in hir_children_of(node):
+                    work.push(child)
+        true
+
     me for_tuple_slot_copy_elidable_v1(body: HirBlock, loop_var_id: i64, lists: [HirExpr]) -> bool:
         """`for (a, b) in xs.zip(ys)` / `xs.enumerate()` / `d`: true when the tuple is only
         taken apart at the top of `body` (each struct is copied, or proven read-only, there)
@@ -181,7 +338,7 @@ impl MirLowering:
                 return false
         true
 
-    me rsf_collect_for_destructure_elidable_syms_v1(body: HirBlock, loop_var_id: i64, collection_sym_id: i64) -> [i64]:
+    me rsf_collect_for_destructure_elidable_syms_v1(body: HirBlock, loop_var_id: i64, collection_sym_id: i64, slot_layouts: [text] = []) -> [i64]:
         """Return destructured value-struct binding symbol IDs from leading
         `Let(sym, ty, __elem[idx])` statements in `body` (emitted by HIR for
         `for (i, p) in ps.enumerate()` and `for (k, v) in d`) whose per-iteration
@@ -209,6 +366,10 @@ impl MirLowering:
                                     if val sym_info = self.symbols.get_symbol_raw(sym.id):
                                         if val sym_ty = sym_info.type_:
                                             elem_layout = self.rsf_value_struct_layout_key_v1(sym_ty)
+                                if elem_layout == "":
+                                    # HIR gives the names of `for (a, b) in xs.zip(ys)` no type.
+                                    val slot = rsf_pair_slot_v1(init_expr, loop_var_id)
+                                    if slot < slot_layouts.len(): elem_layout = slot_layouts[slot]
                                 if elem_layout != "":
                                     candidate_syms.push(sym.id)
                                     candidate_layouts.push(elem_layout)
@@ -232,3 +393,124 @@ impl MirLowering:
                 elidable.push(target_id)
             i = i + 1
         elidable
+
+    me open_loop_copy_release_v1(body: HirBlock, sid: i64, layout: text, element: LocalId, copied: LocalId, copied_tree: [i64]) -> bool:
+        """`for v in list` made `copied` from `element` for this round: open a release frame around the body that
+        frees it on every way out. True when the frame is open (the caller pops it after the body). Only when
+        nothing in the body can keep the block: `v` is read through its fields or handed to a parameter that is
+        copied on entry or only read (`literal_lend_params`; confirmed as each call is lowered)."""
+        if not self.free_returned_structs or not self.literal_struct_releases or (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3":
+            return false
+        var plain_frame = false
+        if val fn_ = self.active_return_hir_fn:
+            val flags = self.rsf_cached_body_flags_v1(fn_)
+            plain_frame = not fn_.has_suspension and not fn_.is_async and not fn_.is_gpu_kernel and (flags & (RSF_BODY_FLAG_ERROR | RSF_BODY_FLAG_TRANSIENT_SCOPE)) == 0
+        if not plain_frame:
+            return false
+        val bare = rsf_escape_scan_v1(body, sid, -1)
+        if bare < 0:
+            return false
+        val starts = self.rsf_lend_starts_in_v1(body, sid, layout, bare)
+        if starts.len() != bare or starts.contains(-1):
+            return false
+        val inner = if self.rsf_field_chains_all_scalar_v1(body, sid, layout):
+            self.rsf_intersect_inner_trees_v1(self.rsf_entry_copy_inner_tree_v1(layout), copied_tree)
+        else:
+            []
+        # An element that is no plain record (nil, a boxed option) comes back uncopied: it stays the list's.
+        var b = self.builder
+        val word = b.emit_bitcast(mir_operand_copy(copied), MirType.i64())
+        val element_word = b.emit_bitcast(mir_operand_copy(element), MirType.i64())
+        val made = b.emit_binop(MirBinOp.Ne, mir_operand_copy(word), mir_operand_copy(element_word), MirType.bool())
+        var own = word
+        if inner.len() == 0:
+            # The word to free, or 0: `emit_loop_copy_release_v1` needs no branch on any way out.
+            val untag_mask = b.emit_const_int(-8)
+            val block_word = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(word), mir_operand_copy(untag_mask), MirType.i64())
+            val made_word = b.emit_cast(mir_operand_copy(made), MirType.i64())
+            own = b.emit_binop(MirBinOp.Mul, mir_operand_copy(block_word), mir_operand_copy(made_word), MirType.i64())
+        else:
+            own = b.new_local(None, MirType.i64(), LocalKind.Var)
+            b.emit_copy(own, b.emit_const_int(0))
+            val own_block = b.new_block(Some("loop_copy_own"))
+            val done_block = b.new_block(Some("loop_copy_done"))
+            b.terminate_if(mir_operand_copy(made), own_block, done_block)
+            b.switch_to_block(own_block)
+            b.emit_copy(own, word)
+            b.terminate_goto(done_block)
+            b.switch_to_block(done_block)
+        self.builder = b
+        self.literal_struct_release_syms[sid] = layout
+        if inner.len() > 0:
+            self.returned_struct_inner_syms[sid] = inner
+        if bare > 0:
+            self.param_copy_lend_planned[sid] = bare
+            self.param_copy_lend_layout[sid] = layout
+        var lends: [i64] = [self.loop_stack.len()]
+        for start in starts:
+            lends.push(start)
+        self.loop_copy_lends[sid] = lends
+        self.push_struct_release_frame_v1()
+        self.returned_struct_bound_locals[sid] = own.id
+        self.returned_struct_release_frames[self.returned_struct_release_frames.len() - 1] = [sid]
+        if inner.len() == 0:
+            # Of `word`, not of `own`: the ownership pass takes a masked and multiplied word for a mere test and
+            # could free the record as well; this use tells it that the word goes on.
+            val token = self.rsf_object_token_v1(word)
+            self.returned_struct_scope_tokens[sid] = token.id
+        else:
+            self.rsf_record_object_unscoped_v1(sid, own)
+        true
+
+    me emit_loop_copy_release_v1(own: LocalId, release_ok: LocalId):
+        """Free the loop copy `own` when `release_ok` is 1. Straight-line: the word is 0 when nothing may be freed
+        (`rt_object_release_ok` answers 0 or 1, `rt_free` ignores 0), so an exit gets no blocks of its own."""
+        var b = self.builder
+        val free_pointer_type = MirType.ptr(MirType(kind: MirTypeKind.I8), false)
+        val word = b.emit_binop(MirBinOp.Mul, mir_operand_copy(own), mir_operand_copy(release_ok), MirType.i64())
+        val block = b.emit_cast(mir_operand_copy(word), free_pointer_type)
+        _ = b.emit_call(rsf_rt_operand_v1("rt_free", [free_pointer_type], MirType.unit()), [mir_operand_copy(block)], MirType.unit())
+        self.builder = b
+
+    fn rsf_lend_starts_in_v1(body: HirBlock, sid: i64, layout: text, bare: i64) -> [i64]:
+        """Source start of each call in `body` that lends `sid`, once per lent argument. `bare` mentions of `sid`
+        are there to be lent. [-1] when `body` has a closure."""
+        var starts: [i64] = []
+        var work: [HirNode] = hir_children_of_block(body)
+        var index = 0
+        while index < work.len():
+            val node: HirNode = work[index]
+            index = index + 1
+            match node:
+                case HirNode.Expr(expr):
+                    match expr.kind:
+                        case HirExprKind.Lambda(_, _, _): return [-1]
+                        case _: ()
+                    if starts.len() < bare and rsf_call_passes_v1(expr, sid):
+                        for lend in 0..self.rsf_call_lend_count_in_v1(expr, sid, layout, self.literal_lend_params):
+                            starts.push(expr.span.start)
+                case _: ()
+            for child in hir_children_of(node):
+                work.push(child)
+        starts
+
+    fn rsf_lends_done_on_edge_v1(sid: i64) -> bool:
+        """May this edge free `sid`? Every planned lend is confirmed; or `sid` is a loop copy and the edge is an
+        exit (`release_edge_end`) in its own loop where every lend written before the exit is confirmed: a lend
+        written later has not run in this round. In an inner loop it may have, so that edge keeps the block."""
+        if self.param_copy_lends_confirmed_v1(sid):
+            return true
+        if self.param_copy_lend_bad.has(sid) or not self.loop_copy_lends.has(sid) or self.release_edge_end <= 0:
+            return false
+        val lends: [i64] = self.loop_copy_lends[sid]
+        if self.loop_stack.len() != lends[0]:
+            return false
+        var before: i64 = 0
+        var i = 1
+        while i < lends.len():
+            if lends[i] <= 0:
+                return false
+            if lends[i] < self.release_edge_end:
+                before = before + 1
+            i = i + 1
+        before == (self.param_copy_lend_confirmed.get(sid) ?? 0)

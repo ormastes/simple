@@ -1,0 +1,94 @@
+# Reproducer spec for seed_native_interp_call_switch_returns_nil_2026-12-23
+#
+# Single-file native compile (simple compile f.spl --native) of a function
+# requiring the interpreter (e.g. `.?` TryOperator):
+#   1. Default mode refuses the compile with a semantic error naming the function.
+#   2. SIMPLE_BOOTSTRAP=1 also refuses the compile (no bootstrap bypass).
+#   3. Explicit SIMPLE_NATIVE_ALLOW_INTERP_CALLS=1 compiles a binary whose
+#      rt_interp_call terminates with exit 70 and a stderr diagnostic instead
+#      of returning nil and exiting 0.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{process_run, file_write, file_exists, dir_create_all, env_get, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+val REPRO_SRC = 'fn slow(v: i64?) -> text:' + "\n" + '    if v.?:' + "\n" + '        return "some"' + "\n" + '    "none"' + "\n\n" + 'fn main() -> i32:' + "\n" + '    val s = slow(1)' + "\n" + '    print "got {s}"' + "\n" + '    0' + "\n"
+
+fn _trim_trailing_slash(path: text) -> text:
+    var out = path.replace("\\", "/")
+    while out.len() > 1 and out.ends_with("/"):
+        out = out.slice(0, out.len() - 1)
+    out
+
+fn _temp_root(tag: text) -> text:
+    val base = _trim_trailing_slash(get_temp_dir())
+    base + "/seed_interp_call_repro_" + tag + "_" + str(getpid()) + "_" + str(time_now_unix_micros())
+
+fn _seed_bin() -> text:
+    val b1 = env_get("SIMPLE_BINARY") ?? ""
+    if b1 != "":
+        return b1
+    val b2 = env_get("SIMPLE_BIN") ?? ""
+    if b2 != "":
+        return b2
+    if file_exists("src/compiler_rust/target/release/simple"):
+        return "src/compiler_rust/target/release/simple"
+    "bin/simple"
+
+describe "Seed native interp-call switch reproducer":
+    it "refuses interp-fallback single-file native compile by default and under SIMPLE_BOOTSTRAP=1":
+        val dir = _temp_root("refuse")
+        val created = dir_create_all(dir)
+        val src = dir + "/repro.spl"
+        val out_def = dir + "/out_default"
+        val out_boot = dir + "/out_bootstrap"
+        val wrote = file_write(src, REPRO_SRC)
+        val bin = _seed_bin()
+
+        val c_def = process_run("env", ["-u", "SIMPLE_BOOTSTRAP", "-u", "SIMPLE_NATIVE_ALLOW_INTERP_CALLS", bin, "compile", src, "--native", "-o", out_def])
+        val c_boot = process_run("env", ["-u", "SIMPLE_NATIVE_ALLOW_INTERP_CALLS", "SIMPLE_BOOTSTRAP=1", bin, "compile", src, "--native", "-o", out_boot])
+
+        val def_exists = file_exists(out_def)
+        val boot_exists = file_exists(out_boot)
+        val cleaned = dir_remove(dir, true)
+
+        expect(created).to_equal(true)
+        expect(wrote).to_equal(true)
+        expect(cleaned).to_equal(true)
+        expect(c_def[2] != 0).to_equal(true)
+        expect(c_def[1].contains("cannot compile to standalone native binary")).to_equal(true)
+        expect(c_def[1].contains("slow")).to_equal(true)
+        expect(def_exists).to_equal(false)
+        expect(c_boot[2] != 0).to_equal(true)
+        expect(c_boot[1].contains("cannot compile to standalone native binary")).to_equal(true)
+        expect(c_boot[1].contains("slow")).to_equal(true)
+        expect(boot_exists).to_equal(false)
+
+    it "aborts with exit 70 instead of nil and exit 0 when forced with SIMPLE_NATIVE_ALLOW_INTERP_CALLS=1":
+        val dir = _temp_root("allow")
+        val created = dir_create_all(dir)
+        val src = dir + "/repro.spl"
+        val out_bin = dir + "/out_allow"
+        val wrote = file_write(src, REPRO_SRC)
+        val bin = _seed_bin()
+
+        val compiled = process_run("env", ["-u", "SIMPLE_BOOTSTRAP", "SIMPLE_NATIVE_ALLOW_INTERP_CALLS=1", bin, "compile", src, "--native", "-o", out_bin])
+        var run_rc: i64 = -1
+        var run_out: text = ""
+        var run_err: text = ""
+        if compiled[2] == 0:
+            val ran = process_run(out_bin, [])
+            run_out = ran[0]
+            run_err = ran[1]
+            run_rc = ran[2]
+
+        val cleaned = dir_remove(dir, true)
+
+        expect(created).to_equal(true)
+        expect(wrote).to_equal(true)
+        expect(cleaned).to_equal(true)
+        expect(compiled[2]).to_equal(0)
+        expect(run_rc).to_equal(70)
+        expect(run_out.contains("got ")).to_equal(false)
+        expect(run_err.contains("interpreter call 'slow' is unavailable")).to_equal(true)

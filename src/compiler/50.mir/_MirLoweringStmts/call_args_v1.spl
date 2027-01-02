@@ -114,11 +114,15 @@ impl MirLowering:
                         self.error_fatal("named argument to Any-bearing method requires declared parameter binding", Some(arg.span))
                         return self.builder.emit_const_int(0)
                     case _: ()
-            return self.lower_expr(arg.value)
+            val named_arg_local = self.lower_expr(arg.value)
+            self.maybe_degrade_passed_declared_list_arg_v1(arg.value, None, false)
+            return named_arg_local
         if param_index < 0 or param_index >= param_types.len():
-            return self.lower_expr(arg.value)
+            val unk_arg_local = self.lower_expr(arg.value)
+            self.maybe_degrade_passed_declared_list_arg_v1(arg.value, None, false)
+            return unk_arg_local
         val declared_param_type: HirType = param_types[param_index]
-        var arg_local: LocalId = self.kept_exists_bool_slot_v1(self.lower_expr_for_slot(exists_in_bool_place_v1(arg.value, declared_param_type), declared_param_type), declared_param_type)
+        var arg_local: LocalId = self.kept_exists_bool_slot_v1(self.lower_expr_for_slot(exists_in_bool_place_v1(self.lent_module_variable_argument_v1(arg.value, declared_param_type), declared_param_type), declared_param_type), declared_param_type)
         self.check_result_slot_payload_records(arg_local, declared_param_type, "Result argument", arg.span)
         arg_local = self.coerce_native_trait_object(arg_local, arg.value, declared_param_type)
         arg_local = self.float_to_int_slot_local_v1(arg_local, declared_param_type)
@@ -139,8 +143,7 @@ impl MirLowering:
                 else:
                     if declared_param_type.kind == HirTypeKind.Any:
                         arg_local = self.scalar_option_word_v1(arg_local, false)
-                        arg_local = self.box_unit_for_any_v1(arg_local)
-                        arg_local = self.box_tuple_for_any_expr_v1(arg_local, arg.value)
+                        arg_local = self.box_value_for_any_v1(arg_local, arg.value)
                     arg_local = self.box_runtime_generic_argument_v1(arg_local)
             case HirTypeKind.Optional(optional_inner):
                 var erased_opt_slot = false
@@ -158,6 +161,8 @@ impl MirLowering:
                         val arg_before_opt = arg_local
                         arg_local = self.ensure_option_handle(arg_local, declared_param_type)
                         arg_local = self.coerce_int_option_to_float_option_v1(arg_before_opt, arg_local, declared_param_type, arg_int_opt_src_hir)
+                    elif self.function_of_slot_v1(optional_inner) != None:
+                        arg_local = self.ensure_option_handle(arg_local, declared_param_type)
             case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
                 # The reverse direction: a scalar Optional passed where the
                 # plain scalar is declared hands over its payload; an absent one stops.
@@ -182,6 +187,7 @@ impl MirLowering:
                 val _restored_dict_bound = erased_callback_hir_bindings_swap_v1(dict_bound)
                 if dict_bound.len() > 0:
                     arg_local = self.encode_erased_dict_arg_v1(arg_local, declared_param_type, dict_bound, [])
+        self.maybe_degrade_passed_declared_list_arg_v1(arg.value, Some(declared_param_type), false)
         arg_local
 
     fn erased_bare_arg_needs_encode_v1(bound_t: HirType, mode: i64) -> bool:
@@ -693,8 +699,9 @@ impl MirLowering:
             case _:
                 value
 
-    me prepare_mut_ref_primitive_expr_v1(expr: HirExpr, param_type: HirType, prelowered_local: LocalId?) -> MirMutRefArgPrepared:
+    me prepare_mut_ref_primitive_expr_v1(source: HirExpr, param_type: HirType, prelowered_local: LocalId?) -> MirMutRefArgPrepared:
         """Prepare stack-slot carrier and writeback metadata for `mut <primitive>`."""
+        val expr = self.lent_module_variable_argument_v1(source, param_type)
         val inner_opt = mir_mut_ref_primitive_inner_v1(param_type)
         if not inner_opt.?:
             return MirMutRefArgPrepared(
@@ -1158,6 +1165,7 @@ impl MirLowering:
                 if param_index >= 0 and param_index < param_types.len():
                     val prep = self.prepare_mut_ref_primitive_expr_v1(arg.value, param_types[param_index], None)
                     if prep.matched:
+                        self.maybe_degrade_passed_declared_list_arg_v1(arg.value, None, true)
                         operands = operands.push(prep.operand)
                         if prep.has_writeback:
                             writebacks = writebacks.push(prep.writeback)
@@ -1211,6 +1219,7 @@ impl MirLowering:
             if param_index >= 0 and param_index < param_types.len():
                 val prep = self.prepare_mut_ref_primitive_expr_v1(arg.value, param_types[param_index], None)
                 if prep.matched:
+                    self.maybe_degrade_passed_declared_list_arg_v1(arg.value, None, true)
                     lowered_op = prep.operand
                     if prep.has_writeback:
                         writebacks = writebacks.push(prep.writeback)

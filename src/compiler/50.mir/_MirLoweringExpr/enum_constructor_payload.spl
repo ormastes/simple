@@ -527,6 +527,10 @@ impl MirLowering:
                     case HirExprKind.StringLit(s_ch, None):
                         return mir_single_scalar_code_point(s_ch).is_some()
                     case _: return false
+            case HirTypeKind.Function(_, _, _):
+                return true
+            case HirTypeKind.Tuple(_):
+                return self.tuple_needs_slot_types_v1(expected)
             case HirTypeKind.Optional(nested_inner):
                 if self.enum_payload_is_builtin_none(expression):
                     return false
@@ -540,6 +544,11 @@ impl MirLowering:
         # once and checked before the container acquires its declared metadata.
         val errors_before = self.errors.len()
         match expected.kind:
+            case HirTypeKind.Function(_, _, _):
+                return self.lower_expr_for_slot(expression, expected)
+            case HirTypeKind.Tuple(_):
+                if self.tuple_needs_slot_types_v1(expected):
+                    return self.lower_expr_for_slot(expression, expected)
             case HirTypeKind.Char:
                 return self.lower_expr_for_char_slot_v1(expression)
             case HirTypeKind.Optional(opt_inner):
@@ -907,7 +916,7 @@ impl MirLowering:
                     val converted = builder.emit_cast(mir_operand_copy(local), target)
                     self.builder = builder
                     return converted
-            case HirTypeKind.Any: return self.box_runtime_value(local)
+            case HirTypeKind.Any: return self.box_runtime_value(self.box_tuple_for_any_v1(local))
             case _: ()
         local
 
@@ -2382,8 +2391,9 @@ impl MirLowering:
                 d.emit_const(id_local, MirConstValue.Int(enum_id), MirType.i64())
                 val disc_local = d.new_temp(MirType.i64())
                 d.emit_const(disc_local, MirConstValue.Int(dec_discs[vi]), MirType.i64())
+                val rebuild_ctor_sym = if kind == 1: "rt_enum_new_raw_f64" else: self.enum_constructor_symbol_v1(enum_name, dec_variants[vi])
                 val ctor_fn = MirOperand(kind: MirOperandKind.Const(
-                    MirConstValue.Str(self.enum_constructor_symbol_v1(enum_name, dec_variants[vi])),
+                    MirConstValue.Str(rebuild_ctor_sym),
                     MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
                 ), call_origin: MirCallOrigin.Runtime)
                 val rebuilt = d.emit_call(ctor_fn, [mir_operand_copy(id_local), mir_operand_copy(disc_local), mir_operand_copy(decoded)], MirType.i64())

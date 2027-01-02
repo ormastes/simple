@@ -580,6 +580,8 @@ pub struct ActorDef {
 pub struct TypeAliasDef {
     pub span: Span,
     pub name: String,
+    /// `T` and `E = Er` of `type R<T, E = Er> = Result<T, E>`.
+    pub generic_params: Vec<GenericParam>,
     pub ty: Type,
     pub visibility: Visibility,
     /// Refinement predicate: `where self > 0`

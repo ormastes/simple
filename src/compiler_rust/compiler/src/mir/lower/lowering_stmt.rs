@@ -1396,12 +1396,9 @@ impl<'a> MirLowerer<'a> {
                     HirExprKind::Index { receiver, index } => {
                         // Key before container (Stage 2 order): a key that rebinds
                         // the container (`g[bump()] = 1`) stores into the new array.
-                        let mut index_reg = self.lower_expr(index)?;
+                        let index_reg = self.lower_expr(index)?;
                         let receiver_reg = self.lower_expr(receiver)?;
                         let by_position = self.is_indexed_by_position(receiver.ty);
-                        if by_position {
-                            index_reg = self.position_of_index(index, index.ty, index_reg)?;
-                        }
 
                         // Only known integer values take the raw-byte store;
                         // `any` and non-integers (nil, float, bool, text, ...)
@@ -1504,9 +1501,9 @@ impl<'a> MirLowerer<'a> {
                             )
                             && self.is_f64_lane_array(receiver.ty);
                         if is_f64_array_set {
-                            // Packed `[f64]` store: raw index, raw double, no
-                            // box. The runtime checks the layout, so a boxed
-                            // array behind a `[f64]` type still stores correctly.
+                            // Packed `[f64]` store: out-of-line runtime call takes a
+                            // signed position, so keep `position_of_index`.
+                            let index_reg = self.position_of_index(index, index.ty, index_reg)?;
                             self.with_func(|func, current_block| {
                                 let block = func.block_mut(current_block).unwrap();
                                 block.instructions.push(MirInst::Call {
@@ -1516,6 +1513,8 @@ impl<'a> MirLowerer<'a> {
                                 });
                             })?;
                         } else if is_u8_array_set {
+                            // Inlined store checks `index < len` unsigned when stamped `u64`.
+                            let index_reg = self.stamp_unsigned_index(index.ty, index_reg)?;
                             self.with_func(|func, current_block| {
                                 let block = func.block_mut(current_block).unwrap();
                                 block.instructions.push(MirInst::Call {
@@ -1525,6 +1524,8 @@ impl<'a> MirLowerer<'a> {
                                 });
                             })?;
                         } else if is_u32_array_set {
+                            // Inlined store checks `index < len` unsigned when stamped `u64`.
+                            let index_reg = self.stamp_unsigned_index(index.ty, index_reg)?;
                             self.with_func(|func, current_block| {
                                 let block = func.block_mut(current_block).unwrap();
                                 block.instructions.push(MirInst::Call {
@@ -1534,6 +1535,8 @@ impl<'a> MirLowerer<'a> {
                                 });
                             })?;
                         } else if is_u64_array_set {
+                            // Inlined store checks `index < len` unsigned when stamped `u64`.
+                            let index_reg = self.stamp_unsigned_index(index.ty, index_reg)?;
                             self.with_func(|func, current_block| {
                                 let block = func.block_mut(current_block).unwrap();
                                 block.instructions.push(MirInst::Call {
@@ -1543,10 +1546,9 @@ impl<'a> MirLowerer<'a> {
                                 });
                             })?;
                         } else if is_i64_array_set {
-                            // Layout-aware signed store: a value outside the
-                            // inline 61-bit range packs the array in place
-                            // instead of heap-boxing (and leaking) one box per
-                            // store.
+                            // Layout-aware signed store: out-of-line runtime call takes a
+                            // signed position, so keep `position_of_index`.
+                            let index_reg = self.position_of_index(index, index.ty, index_reg)?;
                             self.with_func(|func, current_block| {
                                 let block = func.block_mut(current_block).unwrap();
                                 block.instructions.push(MirInst::Call {
@@ -1556,6 +1558,8 @@ impl<'a> MirLowerer<'a> {
                                 });
                             })?;
                         } else if is_text_array_set {
+                            // Inlined store checks `index < len` unsigned when stamped `u64`.
+                            let index_reg = self.stamp_unsigned_index(index.ty, index_reg)?;
                             self.with_func(|func, current_block| {
                                 let block = func.block_mut(current_block).unwrap();
                                 block.instructions.push(MirInst::Call {
@@ -1575,6 +1579,11 @@ impl<'a> MirLowerer<'a> {
                                     "the index of an array store must be an integer".to_string(),
                                 ));
                             }
+                            let index_reg = if by_position {
+                                self.position_of_index(index, index.ty, index_reg)?
+                            } else {
+                                index_reg
+                            };
                             // Box index if it's a native type (int index for arrays)
                             let boxed_index = {
                                 let needs_int_boxing = matches!(
@@ -2317,12 +2326,17 @@ impl<'a> MirLowerer<'a> {
                 }
                 let stmt_temp_base = self.stmt_temp_regs.len();
                 let ret_reg = if let Some(v) = value {
-                    let reg = self.lower_expr(v)?;
+                    let ret_ty = self.with_func(|func, _| func.return_type)?;
+                    let reg = match &v.kind {
+                        HirExprKind::ArrayRepeat { value, count } if self.is_f64_lane_repeat(value, ret_ty) => {
+                            self.lower_f64_array_repeat_expr(value, count, ret_ty)?
+                        }
+                        _ => self.lower_expr(v)?,
+                    };
                     // `fn give() -> i64?: return 7` returns into a tagged-value
                     // slot; returning the raw word 7 made `7 & 7 == 7` an
                     // invalid tag, printed as `<value:0x7>` by rt_to_string and
                     // unwrapped to nil by `!`. Same rule as a `T?`/`Any` local.
-                    let ret_ty = self.with_func(|func, _| func.return_type)?;
                     // `-> f64` returning `3` returns a float constant.
                     let reg = self.float_slot_from_int_literal(ret_ty, v, reg)?;
                     let reg = self.box_scalar_for_tagged_slot(ret_ty, v.ty, reg)?;
@@ -2596,7 +2610,22 @@ impl<'a> MirLowerer<'a> {
                     && matches!(expr.kind, HirExprKind::StructInit { .. });
                 let prev_track_coerced = self.track_struct_init_coerced_tokens;
                 self.track_struct_init_coerced_tokens = track_discarded_coerced;
-                let lower_res = self.lower_expr(expr);
+                let expr_key = expr as *const HirExpr as usize;
+                let is_fn_return_tail = !self.dead_value_stmts.contains(&stmt_key)
+                    && self.lambda_frames.is_empty()
+                    && self.example_scopes.is_empty()
+                    && self.return_value_exprs.contains(&expr_key);
+                let lower_res = if is_fn_return_tail {
+                    let ret_ty = self.with_func(|func, _| func.return_type)?;
+                    match &expr.kind {
+                        HirExprKind::ArrayRepeat { value, count } if self.is_f64_lane_repeat(value, ret_ty) => {
+                            self.lower_f64_array_repeat_expr(value, count, ret_ty)
+                        }
+                        _ => self.lower_expr(expr),
+                    }
+                } else {
+                    self.lower_expr(expr)
+                };
                 self.track_struct_init_coerced_tokens = prev_track_coerced;
                 let vreg = lower_res?;
                 // Returned-struct release (a): a non-tail call statement to a
@@ -5527,7 +5556,7 @@ impl<'a> MirLowerer<'a> {
     /// so loop exit / `break` / `return` / example exit can free every copied
     /// element cleanly once (and skip freeing if empty or already reclaimed by
     /// a transient scope).
-    fn emit_snapshot_struct_elements(
+    pub(super) fn emit_snapshot_struct_elements(
         &mut self,
         snapshot: VReg,
         element_ty: TypeId,

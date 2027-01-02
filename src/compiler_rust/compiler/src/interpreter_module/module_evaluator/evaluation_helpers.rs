@@ -182,7 +182,12 @@ fn record_import_binding(
     // `ModuleBindings::insert` is a no-op for an identical binding — the
     // common case for the lazy re-imports the lint/parse hot path performs
     // per declaration — so the shared table is not copied for it.
-    crate::interpreter::record_owner_binding(importer, local_name.to_owned(), binding);
+    crate::interpreter::record_owner_binding(Arc::clone(&importer), local_name.to_owned(), binding);
+    crate::interpreter::record_owner_explicit_source(
+        importer,
+        local_name.to_owned(),
+        (Arc::clone(source_owner), source_name.to_owned()),
+    );
 }
 
 /// Re-export counterpart of [`record_import_binding`]: when the source module
@@ -837,9 +842,9 @@ pub(super) fn process_imports_and_assignments(
                         local_enums,
                         impl_methods,
                     );
-                    if strict {
-                        if let Err(err) = evaluated {
-                            return Err(err);
+                    if let Err(err) = &evaluated {
+                        if strict || crate::interpreter::is_ambiguous_private_global_error(err) {
+                            return Err(evaluated.unwrap_err());
                         }
                     }
                     if let Ok(value) = evaluated
@@ -968,18 +973,46 @@ pub(super) fn process_imports_and_assignments(
             Node::Assignment(stmt) => {
                 // Evaluate module-level assignments
                 let _exec_owner = enter_module_exec_owner(module_path);
+                fn check_module_assign_target_ambiguity(
+                    target: &Expr,
+                    env: &mut Env,
+                    global_functions: &mut HashMap<String, Arc<FunctionDef>>,
+                    global_classes: &mut HashMap<String, Arc<ClassDef>>,
+                ) -> Result<(), CompileError> {
+                    if let Expr::Tuple(targets) = target {
+                        for sub in targets {
+                            check_module_assign_target_ambiguity(sub, env, global_functions, global_classes)?;
+                        }
+                        return Ok(());
+                    }
+                    if let Some(name) = crate::interpreter::expr::receiver_root_identifier(target) {
+                        crate::interpreter::interpreter_module::force_all_lazy_imports_for_private_global(
+                            name,
+                            env,
+                            global_functions,
+                            global_classes,
+                        )?;
+                        crate::interpreter::check_ambiguous_private_global(name, env)?;
+                    }
+                    Ok(())
+                }
+                check_module_assign_target_ambiguity(&stmt.target, env, global_functions, global_classes)?;
                 if let Expr::Identifier(name) = &stmt.target {
                     if let Some(value) = initialized.get(name, Some(&stmt.value)) {
                         env.insert(name.clone(), value.clone());
                         exports.insert(name.clone(), value);
                         continue;
                     }
-                    if stmt.op == simple_parser::ast::AssignOp::Assign {
-                        if let Some(slot_ty) = crate::interpreter::global_declared_slot_type(env, name) {
-                            crate::impl_duplicate_check::check_declared_integer_literal(Some(&slot_ty), &stmt.value)
+                    let slot_ty = if stmt.op == simple_parser::ast::AssignOp::Assign {
+                        let slot_ty = crate::interpreter::global_declared_slot_type(env, name);
+                        if let Some(ref slot_ty) = slot_ty {
+                            crate::impl_duplicate_check::check_declared_integer_literal(Some(slot_ty), &stmt.value)
                                 .map_err(CompileError::semantic)?;
                         }
-                    }
+                        slot_ty
+                    } else {
+                        None
+                    };
                     let evaluated =
                         evaluate_expr(
                             &stmt.value,
@@ -989,17 +1022,33 @@ pub(super) fn process_imports_and_assignments(
                             local_enums,
                             impl_methods,
                         );
-                    if strict {
-                        if let Err(err) = evaluated {
-                            return Err(err);
+                    if let Err(err) = &evaluated {
+                        if strict || crate::interpreter::is_ambiguous_private_global_error(err) {
+                            return Err(evaluated.unwrap_err());
                         }
                     }
                     if let Ok(value) = evaluated {
-                        env.insert(name.clone(), value.clone());
-                        // Export vars so they're visible after import
-                        exports.insert(name.clone(), value.clone());
-                        // Sync to MODULE_GLOBALS for the same reason as Node::Let above
-                        record_owned_global(module_path, name, &value);
+                        let value = crate::interpreter::coerce_to_declared_type(value, slot_ty.as_ref());
+                        let imported_target = module_path.map(module_owner_key).and_then(|mid_owner| {
+                            if crate::interpreter::owned_global(&mid_owner, name).is_some() {
+                                return None;
+                            }
+                            let (src_owner, src_name) = crate::interpreter::owner_bindings(&mid_owner)?
+                                .get(name)
+                                .map(std::borrow::Cow::into_owned)?;
+                            let mut declarers = crate::interpreter::global_declarers_from([(src_owner, src_name)]);
+                            (declarers.len() == 1).then(|| declarers.pop().unwrap())
+                        });
+                        if let Some((target_owner, target_name)) = imported_target {
+                            env.insert(name.clone(), value.clone());
+                            crate::interpreter::set_owned_global(&target_owner, &target_name, value, false);
+                        } else {
+                            env.insert(name.clone(), value.clone());
+                            // Export vars so they're visible after import
+                            exports.insert(name.clone(), value.clone());
+                            // Sync to MODULE_GLOBALS for the same reason as Node::Let above
+                            record_owned_global(module_path, name, &value);
+                        }
                     }
                 } else if strict {
                     let init_classes = init_classes_view(&mut init_classes_cache, local_classes, global_classes);
@@ -1571,7 +1620,13 @@ fn process_use_stmt(
             }
             Ok(())
         }
-        Err(e) if super::super::module_loader::is_unprovided_use_error(&e) || e.to_string().contains("ambiguous import of `") => Err(e),
+        Err(e)
+            if super::super::module_loader::is_unprovided_use_error(&e)
+                || crate::interpreter::is_ambiguous_private_global_error(&e)
+                || e.to_string().contains("ambiguous import of `") =>
+        {
+            Err(e)
+        }
         Err(e) if super::super::module_loader::is_circular_import_error(&e) => Err(e),
         Err(e)
             if crate::interpreter::interpreter_module::lazy_init_strict()
@@ -1618,7 +1673,13 @@ fn process_export_stmt(
     } else {
         // Re-export: export X, Y from module
         let loaded = match load_export_source(export_stmt, module_path, global_functions, global_classes, global_enums) {
-            Err(e) if super::super::module_loader::is_unprovided_use_error(&e) || e.to_string().contains("ambiguous import of `") => return Err(e),
+            Err(e)
+                if super::super::module_loader::is_unprovided_use_error(&e)
+                    || crate::interpreter::is_ambiguous_private_global_error(&e)
+                    || e.to_string().contains("ambiguous import of `") =>
+            {
+                return Err(e);
+            }
             other => other,
         };
         if let Ok((source_dict, source_owner)) = loaded {

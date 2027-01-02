@@ -5,7 +5,8 @@ use compiler.hir.hir_lowering.types.{HirLowering}
 use compiler.hir.hir_lowering.items.*
 use compiler.types.type_infer.*
 use compiler.types.type_infer_types.{HmInferContext}
-use compiler.tools.lint.check_diagnostic.{CheckDiagnostic, check_inference_diagnostic, check_diagnostic_text, check_lowering_diagnostic}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.tools.lint.check_diagnostic.{CheckDiagnostic, check_parser_diagnostic, check_inference_diagnostic, check_diagnostic_text, check_lowering_diagnostic}
 use compiler.semantics.resolve.{resolve_methods}
 use compiler.semantics.lint.hir_frontend_diagnostics.{run_hir_check_diagnostics, hir_frontend_finding_render, frontend_diag_enabled}
 use compiler.tools.lint.any_rules.{any_rules_mask_from_env, any_rules_for_hir, any_rules_report_lines}
@@ -88,13 +89,29 @@ pub fn simple_syntax_check_result(diagnostic_count: u32) -> SimpleSemanticCheckR
 # rules below honour the SIMPLE_FRONTEND_DIAG=0 kill switch
 # (hir_frontend_diagnostics.frontend_diag_enabled).
 
+# The errors `parse_and_build_module` found in the module it built last. It looks
+# at the whole module (duplicates, an assignment above its declaration, mixins,
+# aliases) after a parse that had no error, and returns the module all the same:
+# a caller that does not ask here reports a refused file as clean.
+# Bug: check_passes_file_the_frontend_refused_2026-12-31
+pub fn check_frontend_errors(path: text) -> [CheckDiagnostic]:
+    var records: [CheckDiagnostic] = []
+    if parser_has_errors():
+        for raw in parser_get_errors():
+            records.push(check_parser_diagnostic(path, raw))
+    records
+
 pub fn simple_semantic_check_source(source: text, path: text) -> SimpleSemanticCheckResult:
     val parsed = parse_and_build_module(source, path)
+    val frontend_errors: [CheckDiagnostic] = check_frontend_errors(path)
     var lowering = HirLowering.with_filename(path)
     val hir = lowering.lower_module(parsed)
     var diagnostics: [text] = []
     var warnings: [text] = []
     var diagnostic_records: [CheckDiagnostic] = []
+    for record in frontend_errors:
+        diagnostics.push(check_diagnostic_text(record))
+        diagnostic_records.push(record)
     for message in lowering.diagnostic_messages:
         if message.starts_with("HIR lowering warning "):
             warnings.push("HIR lowering: {message}")

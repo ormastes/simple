@@ -1,0 +1,94 @@
+# @req bug seed_jit_optional_scalar_text_shows_some_2026-12-24
+# @req bug seed_jit_static_optional_parameter_text_2026-12-24
+# @req bug seed_jit_prints_optional_scalar_wrong_2026-12-23
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_builtin.rs
+# @cover src/compiler_rust/compiler/src/interpreter/node_exec.rs
+# @cover src/compiler_rust/compiler/src/interpreter/expr/literals.rs
+# @cover src/compiler_rust/compiler/src/interpreter_extern/mod.rs
+"""
+Prevention spec for the Wave 5F-60 optional-scalar bare-format cluster.
+
+Prevents regressions across integer widths (`i8?`..`u64?`), `f32?`, `f64?`,
+`bool?` (including `false`), static/instance/trait/free-fn/alias `T?`
+parameters, `-> T?` function results, `print` vs `"{x}"` parity, `{x:?}`
+debug format preservation, and `Option<f64>` / erased `any` boundaries.
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_write, file_delete, getpid}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+fn run_program(mode: text, tag: text, source: text) -> text:
+    val bin = self_exe_path() ?? "missing"
+    val path = get_temp_dir().replace("\\", "/") + "/wave5f60_" + tag + "_{getpid()}_" + mode + ".spl"
+    val _ = file_write(path, source)
+    val strict = if mode == "jit": "SIMPLE_JIT_STRICT_ALL=1 " else: ""
+    val out = shell("SIMPLE_RUST_SEED_WARNING=0 SIMPLE_EXECUTION_MODE=" + mode + " " + strict + "\"" + bin + "\" run " + path + " 2>&1; echo \"exit=$?\"").stdout
+    val _ = file_delete(path)
+    out
+
+describe "seed optional scalar bare-format prevention":
+    it "keeps all scalar optional widths, floats, bool false, and nil bare while preserving debug format":
+        val prog = """fn main():
+    val a: [i32] = [-7i32]
+    val qi: i32? = a.last()
+    val u: u64? = 18446744073709551615u64
+    val f32v: f32? = 0.1f32
+    val f64v: f64? = 0.1
+    val bf: bool? = false
+    val n: i64? = nil
+    val m: i64? = None
+    print "{qi} {u} {f32v} {f64v} {bf} {n} {m}"
+    print qi
+    print bf
+    print f32v
+    print n
+    print "{qi:?} {bf:?} {f64v:?} {n:?} {m:?}"
+"""
+        val expected = "-7 18446744073709551615 0.1 0.1 false nil nil\n-7\nfalse\n0.1\nnil\nOption::Some(-7) Option::Some(false) Option::Some(0.1) Option::None Option::None\nexit=0\n"
+        expect(run_program("interpreter", "widths", prog)).to_equal(expected)
+        expect(run_program("jit", "widths", prog)).to_equal(expected)
+
+    it "keeps static, instance, free-fn, alias params and function results bare in both engines":
+        val prog = """type MaybeInt = i64?
+struct Boxed:
+    k: i64
+    static fn st(x: i64?) -> text: "{x}"
+    fn inst(x: i64?) -> text: "{x}"
+    fn ali(x: MaybeInt) -> text: "{x}"
+fn free_f(x: i64?) -> text: "{x}"
+fn make_i(ok: bool) -> i64?:
+    if ok: 3 else: nil
+fn make_b(ok: bool) -> bool?:
+    if ok: false else: nil
+fn main():
+    val p: i64? = 3
+    val z: i64? = nil
+    val b = Boxed(k: 1)
+    print "{Boxed.st(p)} {b.inst(p)} {b.ali(p)} {free_f(p)}"
+    print "{Boxed.st(z)} {b.inst(z)} {free_f(z)}"
+    print "{make_i(true)} {make_i(false)} {make_b(true)} {make_b(false)}"
+    print make_i(true)
+    print make_b(true)
+"""
+        val expected = "3 3 3 3\nnil nil nil\n3 nil false nil\n3\nfalse\nexit=0\n"
+        expect(run_program("interpreter", "params", prog)).to_equal(expected)
+        expect(run_program("jit", "params", prog)).to_equal(expected)
+
+    it "preserves Option<f64> and erased any boundaries":
+        val prog = """fn show_any(x: any) -> text: "{x}"
+fn relay(x): x
+fn main():
+    val o: Option<f64> = Some(1.5)
+    val n: Option<f64> = None
+    val p = "12".parse_int()
+    val pn = "zz".parse_int()
+    print "{o} {n}"
+    print "{show_any(p)} {show_any(pn)}"
+    print "{relay(p)} {relay(pn)}"
+    print "{p} {pn}"
+"""
+        val expected = "Option::Some(1.5) Option::None\nOption::Some(12) Option::None\nOption::Some(12) Option::None\n12 nil\nexit=0\n"
+        expect(run_program("interpreter", "erased", prog)).to_equal(expected)
+        expect(run_program("jit", "erased", prog)).to_equal(expected)

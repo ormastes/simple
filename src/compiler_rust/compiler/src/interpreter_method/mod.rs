@@ -606,7 +606,7 @@ fn try_exec_ufcs_method(
     }
     crate::interpreter::interpreter_call::gate_private_call(&func.name, &func)?;
     if let Some(rest) = func.params.get(1..) {
-        crate::interpreter::interpreter_call::reject_accessor_args(&func.name, rest, args, env, classes, enums)?;
+        crate::interpreter::interpreter_call::reject_accessor_args(&func.name, rest, args, env, functions, classes, enums)?;
         crate::interpreter::interpreter_call::reject_typed_literal_args_for_slice(rest, args)
             .map_err(|e| crate::interpreter::interpreter_call::name_callee(e, &func))?;
     }
@@ -1569,12 +1569,12 @@ fn evaluate_method_call_inner(
         // callable field of an object -- once no builtin tuple method took
         // the name, the same order as HIR lowering.
         Value::LabeledTuple { labels, values } => {
+            if let Some(result) =
+                collections::handle_tuple_methods(values, method, args, env, functions, classes, enums, impl_methods)?
+            {
+                return Ok(result);
+            }
             if let Some(index) = labels.iter().position(|label| label == method) {
-                if let Some(result) =
-                    collections::handle_tuple_methods(values, method, args, env, functions, classes, enums, impl_methods)?
-                {
-                    return Ok(result);
-                }
                 if let Some(element) = values.get(index) {
                     if let Some(result) =
                         call_callable_field(element, args, env, functions, classes, enums, impl_methods)?
@@ -1835,7 +1835,7 @@ fn evaluate_method_call_inner(
                 let variant_opt = enum_def.variants.iter().find(|v| v.name == method);
                 if let Some(variant) = variant_opt {
                     super::interpreter_call::validate_enum_variant_arity(&enum_def, method, args.len())?;
-                    super::interpreter_call::reject_accessor_payload(&enum_def, method, args, env, classes, enums)?;
+                    super::interpreter_call::reject_accessor_payload(&enum_def, method, args, env, functions, classes, enums)?;
                     // Construct enum variant with payload
                     let has_fields = variant.fields.as_ref().is_some_and(|f| !f.is_empty());
                     if !has_fields && args.is_empty() {
@@ -2373,7 +2373,7 @@ fn evaluate_method_call_inner(
             | Value::FrozenByteArray(_)
             | Value::FixedSizeArray { .. } => &["array", "Array"],
             Value::Dict(_) | Value::FrozenDict(_) => &["dict", "Dict"],
-            Value::Tuple(_) => &["tuple", "Tuple"],
+            Value::Tuple(_) | Value::LabeledTuple { .. } => &["tuple", "Tuple"],
             _ => &[],
         };
 

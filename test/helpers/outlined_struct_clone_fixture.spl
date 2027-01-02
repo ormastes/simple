@@ -1,0 +1,251 @@
+"""The program and the counters shared by the specs of the outlined struct clone and the shared exit epilogue."""
+
+use std.env.variables.{env_has, env_get, env_set, env_unset}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+pub val OUTLINE_SOURCE = """
+struct LeafRec:
+    v: i64
+
+struct MidRec:
+    leaf: LeafRec
+    flag: i64
+
+struct BigRec:
+    a: i64
+    b: i64
+    mid: MidRec
+    leaf2: LeafRec
+    tag: text
+
+struct TinyPt:
+    x: i64
+    y: i64
+
+struct BagRec:
+    items: [i64]
+    count: i64
+
+struct GenBig<T>:
+    first: T
+    a: i64
+    b: i64
+    c: i64
+
+fn sink(x: i64) -> i64:
+    x + 1
+
+fn multi_copy_big(r: BigRec) -> i64:
+    val c1 = r
+    val c2 = r
+    val c3 = r
+    val c4 = r
+    val c5 = r
+    sink(c1.a + c2.b + c3.mid.flag + c4.mid.leaf.v + c5.leaf2.v)
+
+fn other_copy_big(r: BigRec) -> BigRec:
+    val d1 = r
+    val d2 = r
+    if d1.a > 0:
+        return d1
+    d2
+
+fn copy_tiny(p: TinyPt) -> TinyPt:
+    val q = p
+    q
+
+fn copy_bag_a(b: BagRec) -> BagRec:
+    val c1 = b
+    val c2 = b
+    if c1.count > 0:
+        return c1
+    c2
+
+fn copy_bag_b(b: BagRec) -> BagRec:
+    val d = b
+    d
+
+fn copy_gen(g: GenBig<i64>) -> GenBig<i64>:
+    val h = g
+    h
+
+fn multi_ret_val(r: BigRec, k: i64) -> i64:
+    if k == 0:
+        return sink(r.a)
+    if k == 1:
+        return sink(r.b)
+    if k == 2:
+        return sink(r.mid.flag)
+    if k == 3:
+        return sink(r.mid.leaf.v)
+    if k == 4:
+        return sink(r.leaf2.v)
+    if k == 5:
+        return sink(r.a + r.b)
+    if k == 6:
+        return sink(r.a + 10)
+    sink(r.b + 20)
+
+fn multi_ret_void(r: BigRec, k: i64):
+    if k == 0:
+        sink(r.a)
+        return
+    if k == 1:
+        sink(r.b)
+        return
+    if k == 2:
+        sink(r.mid.flag)
+        return
+    if k == 3:
+        sink(r.mid.leaf.v)
+        return
+    if k == 4:
+        sink(r.leaf2.v)
+        return
+    sink(r.a + r.b)
+
+fn multi_ret_text(r: BigRec, k: i64) -> text:
+    if k == 0:
+        val s0 = "a" + "b"
+        sink(r.a)
+        return s0
+    if k == 1:
+        val s1 = "c" + "d"
+        sink(r.b)
+        return s1
+    val s2 = "e" + "f"
+    sink(r.mid.flag)
+    s2
+
+fn multi_ret_arr(r: BigRec, k: i64) -> [i64]:
+    if k == 0:
+        val a0 = [r.a, r.b]
+        sink(r.a)
+        return a0
+    if k == 1:
+        val a1 = [r.mid.flag, r.leaf2.v]
+        sink(r.b)
+        return a1
+    val a2 = [r.a + 1, r.b + 2]
+    sink(r.mid.leaf.v)
+    a2
+
+enum SmallTag:
+    Alpha
+    Beta
+
+fn multi_ret_enum(r: BigRec, k: i64) -> SmallTag:
+    if k == 0:
+        sink(r.a)
+        return SmallTag.Alpha
+    sink(r.b)
+    SmallTag.Beta
+
+fn loop_overwrite_big(n: i64) -> i64:
+    var acc = BigRec(a: 1, b: 2, mid: MidRec(leaf: LeafRec(v: 3), flag: 4), leaf2: LeafRec(v: 5), tag: "ok")
+    var i = 0
+    while i < n:
+        var nx = acc
+        nx.a = nx.a + 1
+        acc = nx
+        i = i + 1
+    acc.a
+"""
+
+pub fn lower_outline_fixture_full(m6_enabled: bool, free_param_copies: bool, free_returned: bool, free_boxed: bool, rc_level: text) -> (MirModule, text):
+    val had_rc = env_has("SIMPLE_NATIVE_TEXT_RC")
+    val prev_rc = env_get("SIMPLE_NATIVE_TEXT_RC") ?? ""
+    if rc_level != "":
+        val _s = env_set("SIMPLE_NATIVE_TEXT_RC", rc_level)
+    else:
+        val _u = env_unset("SIMPLE_NATIVE_TEXT_RC")
+    val ast = parse_full_frontend(OUTLINE_SOURCE, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: OUTLINE_SOURCE, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module("app.main", surfaces)
+    val hir = hl.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var ml = MirLowering.new(hir.symbols)
+    # A build whose struct aggregates are heap blocks: only there may a copy be outlined.
+    ml.heap_struct_aggregates = true
+    ml.m6_release_drops_enabled = m6_enabled
+    ml.free_param_struct_copies = free_param_copies
+    ml.free_returned_structs = free_returned
+    ml.free_boxed_numbers = free_boxed
+    ml.prescan_module_struct_names(providers, "app.main")
+    val mir = ml.lower_module(hir)
+    if had_rc:
+        val _r = env_set("SIMPLE_NATIVE_TEXT_RC", prev_rc)
+    else:
+        val _u2 = env_unset("SIMPLE_NATIVE_TEXT_RC")
+    var errs = ""
+    for e in ml.errors:
+        if e.fatal:
+            errs = errs + e.message + "\n"
+    (mir, errs)
+
+pub fn lower_outline_fixture(m6_enabled: bool, free_param_copies: bool) -> (MirModule, text):
+    lower_outline_fixture_full(m6_enabled, free_param_copies, false, false, "")
+
+pub fn find_fn(mir: MirModule, suffix: text) -> MirFunction?:
+    for f in mir.functions.values():
+        if f.name == suffix or f.name.ends_with(".{suffix}") or f.name.ends_with("__{suffix}"):
+            return Some(f)
+    None
+
+pub fn count_blocks_with_label(f: MirFunction, label_want: text) -> i64:
+    var n: i64 = 0
+    for b in f.blocks:
+        if val lbl = b.label:
+            if lbl == label_want:
+                n = n + 1
+    n
+
+pub fn count_calls_with_prefix(f: MirFunction, prefix: text) -> i64:
+    var n: i64 = 0
+    for b in f.blocks:
+        for inst in b.instructions:
+            match inst.kind:
+                case MirInstKind.Call(_, callee, _):
+                    match callee.kind:
+                        case MirOperandKind.Const(MirConstValue.Str(name), _):
+                            if name.starts_with(prefix):
+                                n = n + 1
+                        case _: ()
+                case _: ()
+    n
+
+pub fn count_calls_exact(f: MirFunction, target: text) -> i64:
+    var n: i64 = 0
+    for b in f.blocks:
+        for inst in b.instructions:
+            match inst.kind:
+                case MirInstKind.Call(_, callee, _):
+                    match callee.kind:
+                        case MirOperandKind.Const(MirConstValue.Str(name), _):
+                            if name == target:
+                                n = n + 1
+                        case _: ()
+                case _: ()
+    n
+
+pub fn count_ret_blocks(f: MirFunction) -> i64:
+    var n: i64 = 0
+    for b in f.blocks:
+        match b.terminator:
+            case MirTerminator.Ret(_): n = n + 1
+            case _: ()
+    n

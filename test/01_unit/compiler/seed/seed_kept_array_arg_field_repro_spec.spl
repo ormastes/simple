@@ -1,0 +1,89 @@
+# Reproducer spec for seed_kept_array_argument_shares_buffer_with_field_2026-12-30
+#
+# Verifies that passing a class/struct array field (`self.data`) to a callee
+# that keeps the array in a global container (`M = [b]`) copies at the keep
+# site inside the callee so later writes through `M` (or through `self.data`)
+# do not alias across `plain()`, `adv()` with direct indexing, or `adv()` with
+# a helper call.
+
+use std.spec.{describe, it, expect}
+
+var _kept_blobs: [[u8]] = []
+
+fn reset_kept_blobs():
+    _kept_blobs = []
+
+fn set_kept_second_byte(v: u8):
+    _kept_blobs[0][1] = v
+
+fn keep_blob(b: [u8]) -> i64:
+    if _kept_blobs.len() == 1 and _kept_blobs[0].len() == b.len() and _kept_blobs[0][0] == b[0]:
+        return 1
+    _kept_blobs = [b]
+    0
+
+fn read_second_byte(b: [u8]) -> i64:
+    b[1].to_i64()
+
+class FontBlob:
+    data: [u8]
+
+    me plain():
+        val _s = keep_blob(self.data)
+
+    me later_direct() -> i64:
+        self.data[1].to_i64()
+
+    me adv_direct() -> i64:
+        val s = keep_blob(self.data)
+        s + self.later_direct()
+
+    me later_call() -> i64:
+        read_second_byte(self.data)
+
+    me adv_call() -> i64:
+        val s = keep_blob(self.data)
+        s + self.later_call()
+
+describe "Seed kept array argument field aliasing reproducer":
+    it "isolates self.data when plain() passes it to keep_blob without a later own read":
+        reset_kept_blobs()
+        var f = FontBlob(data: [1u8, 7u8, 5u8])
+        f.plain()
+        set_kept_second_byte(9u8)
+
+        expect(f.data[1].to_i64()).to_equal(7)
+        expect(_kept_blobs[0][1].to_i64()).to_equal(9)
+
+    it "isolates self.data when adv_direct() reads self.data[1] after keep_blob":
+        reset_kept_blobs()
+        var f = FontBlob(data: [2u8, 7u8, 5u8])
+        val first_adv = f.adv_direct()
+        set_kept_second_byte(9u8)
+        val second_adv = f.adv_direct()
+
+        expect(first_adv).to_equal(7)
+        expect(f.data[1].to_i64()).to_equal(7)
+        expect(second_adv).to_equal(8)
+        expect(_kept_blobs[0][1].to_i64()).to_equal(9)
+
+    it "isolates self.data when adv_call() calls a read-only helper after keep_blob":
+        reset_kept_blobs()
+        var f = FontBlob(data: [3u8, 7u8, 5u8])
+        val first_adv = f.adv_call()
+        set_kept_second_byte(9u8)
+        val second_adv = f.adv_call()
+
+        expect(first_adv).to_equal(7)
+        expect(f.data[1].to_i64()).to_equal(7)
+        expect(second_adv).to_equal(8)
+        expect(_kept_blobs[0][1].to_i64()).to_equal(9)
+
+    it "isolates the kept global snapshot from subsequent mutations to self.data":
+        reset_kept_blobs()
+        var f = FontBlob(data: [4u8, 7u8, 5u8])
+        f.plain()
+        f.data[1] = 11u8
+
+        expect(f.data[1].to_i64()).to_equal(11)
+        expect(_kept_blobs[0][1].to_i64()).to_equal(7)

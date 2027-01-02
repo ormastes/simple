@@ -10,6 +10,55 @@ use crate::hir::lower::error::{LowerError, LowerResult};
 use crate::hir::lower::lowerer::Lowerer;
 use crate::hir::types::*;
 
+/// `200u8 + 100u8` as the literal 44. A MIR integer constant carries no width,
+/// so with two literals the backend could not see that the result has to wrap,
+/// and compiled code gave 300. The result wraps when both sides have the narrow
+/// type `ty`, or the unsuffixed one fits into it (decision 22).
+/// Bug: doc/08_tracking/bug/db/interp_uint_mixed_int_arith_diverges_from_jit_2026-11-06.sdn
+fn fold_narrow_literals(
+    op: &ast::BinOp,
+    left: &Expr,
+    left_hir: &HirExpr,
+    right: &Expr,
+    right_hir: &HirExpr,
+    ty: TypeId,
+) -> Option<HirExpr> {
+    let (min, max) = match ty {
+        TypeId::I8 => (i8::MIN as i64, i8::MAX as i64),
+        TypeId::I16 => (i16::MIN as i64, i16::MAX as i64),
+        TypeId::I32 => (i32::MIN as i64, i32::MAX as i64),
+        TypeId::U8 => (0, u8::MAX as i64),
+        TypeId::U16 => (0, u16::MAX as i64),
+        TypeId::U32 => (0, u32::MAX as i64),
+        _ => return None,
+    };
+    let operand = |source: &Expr, lowered: &HirExpr| match lowered.kind {
+        HirExprKind::Integer(n)
+            if (min..=max).contains(&n) && (lowered.ty == ty || matches!(source, Expr::Integer(_))) =>
+        {
+            Some(n)
+        }
+        _ => None,
+    };
+    let (a, b) = (operand(left, left_hir)?, operand(right, right_hir)?);
+    let wide = match op {
+        ast::BinOp::Add => a.wrapping_add(b),
+        ast::BinOp::Sub => a.wrapping_sub(b),
+        ast::BinOp::Mul => a.wrapping_mul(b),
+        _ => return None,
+    };
+    let value = match ty {
+        TypeId::I8 => wide as i8 as i64,
+        TypeId::I16 => wide as i16 as i64,
+        TypeId::I32 => wide as i32 as i64,
+        _ => wide & max,
+    };
+    Some(HirExpr {
+        kind: HirExprKind::Integer(value),
+        ty,
+    })
+}
+
 impl Lowerer {
     /// Lower a binary operation to HIR
     ///
@@ -420,7 +469,25 @@ impl Lowerer {
             None
         };
         self.expected_target_type = operand_target;
-        let left_res = self.lower_expr(left, ctx);
+        // `==`, `!=`, `is`, `in` and the presence operators take an absent value.
+        let needs_present = !matches!(
+            op,
+            ast::BinOp::Eq
+                | ast::BinOp::NotEq
+                | ast::BinOp::Is
+                | ast::BinOp::In
+                | ast::BinOp::NotIn
+                | ast::BinOp::And
+                | ast::BinOp::Or
+                | ast::BinOp::AndSuspend
+                | ast::BinOp::OrSuspend
+                | ast::BinOp::PipeForward
+        );
+        let left_res = if needs_present {
+            self.lower_present_operand(left, ctx)
+        } else {
+            self.lower_expr(left, ctx)
+        };
         self.expected_target_type = saved_target;
         let mut left_hir = left_res?;
         if let (ast::BinOp::Is, Expr::Identifier(name)) = (op, right) {
@@ -429,7 +496,11 @@ impl Lowerer {
             }
         }
         self.expected_target_type = operand_target;
-        let right_res = self.lower_expr(right, ctx);
+        let right_res = if needs_present {
+            self.lower_present_operand(right, ctx)
+        } else {
+            self.lower_expr(right, ctx)
+        };
         self.expected_target_type = saved_target;
         let mut right_hir = right_res?;
         // Compare a guarded sequence to a bare sequence by value. Comparisons
@@ -852,6 +923,10 @@ impl Lowerer {
             _ => left_hir.ty,
         };
 
+        if let Some(folded) = fold_narrow_literals(op, left, &left_hir, right, &right_hir, ty) {
+            return Ok(folded);
+        }
+
         let mut lowered = HirExpr {
             kind: HirExprKind::Binary {
                 op: (*op).into(),
@@ -905,6 +980,8 @@ impl Lowerer {
         // (seed_jit_dotq_coalesce_parity_2026-11-06).
         let operand_hir = if matches!(op, ast::UnaryOp::Not) && matches!(operand, Expr::ExistsCheck(_)) {
             Box::new(self.lower_condition(operand, ctx)?)
+        } else if matches!(op, ast::UnaryOp::Neg | ast::UnaryOp::BitNot) {
+            Box::new(self.lower_present_operand(operand, ctx)?)
         } else {
             Box::new(self.lower_expr(operand, ctx)?)
         };

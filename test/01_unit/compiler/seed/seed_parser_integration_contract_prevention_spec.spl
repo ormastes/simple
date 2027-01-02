@@ -1,0 +1,67 @@
+# Prevention spec for seed_parser_integration_tests_seven_failing_2026-12-23
+#
+# Verifies unambiguous same-indent / deeper-indent / dedented leading operators,
+# rejection of ambiguous attached leading operators (`-1`, `-x`, `*p`, `&x`),
+# rejection of Python `def`, and parity across interpreter and strict JIT.
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run, file_write}
+use std.env.variables.{env_get}
+
+fn resolve_bin_p() -> text:
+    val env_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+    if env_bin != "":
+        return env_bin
+    simple_binary()
+
+describe "seed parser integration contract prevention":
+    it "executes spaced same-indent, deeper-indent, and dedented forms in interpreter and strict JIT":
+        val bin = resolve_bin_p()
+        val p = "/tmp/seed_parser_leading_op_prev_ok.spl"
+        val src = "fn spaced_after_blank(c: text) -> i64:\n" +
+            "    if c == \"f\": return 15\n\n" +
+            "    - 1\n" +
+            "fn deeper_sub() -> i64:\n" +
+            "    val s = 10\n" +
+            "        - 5\n" +
+            "    return s\n" +
+            "fn dedented_neg(n: i64) -> i64:\n" +
+            "    var i = 0\n" +
+            "    while i < n:\n" +
+            "        i = i + 1\n" +
+            "    -1\n" +
+            "fn main():\n" +
+            "    print(spaced_after_blank(\"f\").to_string() + \",\" + deeper_sub().to_string() + \",\" + dedented_neg(2).to_string())\n"
+        expect(file_write(p, src)).to_equal(true)
+        for mode in ["interpreter", "jit"]:
+            val (o, e, c) = process_run("env", [
+                "SIMPLE_RUST_SEED_WARNING=0",
+                "SIMPLE_JIT_STRICT=1",
+                "SIMPLE_EXECUTION_MODE={mode}",
+                bin,
+                "run",
+                p
+            ])
+            expect(if c == 0: o.trim() else: e).to_equal("14,5,-1")
+            expect(e.contains("[jit-fallback]")).to_equal(false)
+
+    it "rejects ambiguous attached leading operators after blank line and assignment":
+        val bin = resolve_bin_p()
+        val p = "/tmp/seed_parser_leading_op_prev_bad.spl"
+        val cases = [
+            "fn f(c: text) -> i64:\n    if c == \"f\": return 15\n\n    -1\n",
+            "fn f(c: text) -> i64:\n    var r = 0\n    if c == \"f\": r = 15\n    -1\n    return r\n"
+        ]
+        for bad in cases:
+            expect(file_write(p, bad)).to_equal(true)
+            val (o, e, c) = process_run("env", ["SIMPLE_RUST_SEED_WARNING=0", bin, "run", p])
+            expect(c != 0).to_equal(true)
+            expect(o + e).to_contain("ambiguous leading operator")
+
+    it "rejects Python def syntax cleanly":
+        val bin = resolve_bin_p()
+        val p = "/tmp/seed_parser_python_def_prev.spl"
+        expect(file_write(p, "def foo():\n    return 1\n")).to_equal(true)
+        val (_o, _e, c) = process_run("env", ["SIMPLE_RUST_SEED_WARNING=0", bin, "run", p])
+        expect(c != 0).to_equal(true)

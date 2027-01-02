@@ -1,0 +1,204 @@
+# @cover src/lib/nogc_sync_mut/db/dbfs_driver/device_commit_owner.spl
+# @req REQ-SSPEC-LOCAL-001
+"""
+# DBFS: failed device write prevention suite
+
+Distinct prevention spec for `dbfs_fsync_ok_after_failed_write_2026-12-31`:
+exercises repeated consecutive checkpoint failures, interleaved failed appends
+and checkpoint rewrites across both 512-byte and 4096-byte sectors, persistent
+suspect-sector refusal across multiple operations, and full recovery followed
+by multi-generation power-cut remounts.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.db.dbfs_driver.{DbFsDriver}
+use std.fs_driver.block_device.{BlockDevice}
+use std.fs_driver.types.{Path, OpenFlags}
+use std.fs_driver.error.{FsError}
+use std.common.string_core.{text_to_bytes}
+
+val PREV_BLOCKS: i64 = 32
+val PREV_SLOT0: i64 = PREV_BLOCKS - 2
+val PREV_SLOT1: i64 = PREV_BLOCKS - 1
+
+var _p_written: [[u8]] = []
+var _p_flushed: [[u8]] = []
+var _p_sector_size: i64 = 512
+var _p_fail_lba: i64 = -1
+var _p_fail_left: i64 = 0
+var _p_damage: text = ""
+var _p_fail_flush: bool = false
+var _p_unreadable_lba: i64 = -1
+
+struct PrevFaultDevice:
+    blocks: i64
+
+fn _prev_damage(old: [u8], new: [u8], kind: text) -> [u8]:
+    if kind == "unchanged": return old
+    if kind == "complete": return new
+    var out: [u8] = []
+    for i in 0..new.len():
+        if kind == "torn":
+            out.push(if i < 64: new[i] else: old[i])
+        else:
+            out.push(0x5Au8)
+    out
+
+impl BlockDevice for PrevFaultDevice:
+    me fn read_sector(lba: u64) -> Result<[u8], text>:
+        if lba as i64 >= self.blocks: return Err("range")
+        if lba as i64 == _p_unreadable_lba: return Err("unreadable")
+        Ok(_p_written[lba as i64])
+    me fn write_sector(lba: u64, data: [u8]) -> Result<bool, text>:
+        val at = lba as i64
+        if at >= self.blocks: return Err("range")
+        if at == _p_fail_lba and _p_fail_left != 0:
+            _p_fail_left = _p_fail_left - 1
+            _p_written[at] = _prev_damage(_p_written[at], data, _p_damage)
+            return Err("injected")
+        _p_written[at] = data
+        if at == _p_unreadable_lba: _p_unreadable_lba = -1
+        Ok(true)
+    fn sector_size() -> u32:
+        _p_sector_size as u32
+    me fn flush() -> Result<bool, text>:
+        if _p_fail_flush: return Err("flush-injected")
+        _p_flushed = _p_written
+        Ok(true)
+
+fn _prev_fresh(sector_size: i64) -> DbFsDriver:
+    var zero: [u8] = []
+    for i in 0..sector_size: zero.push(0u8)
+    _p_written = []
+    for i in 0..PREV_BLOCKS: _p_written.push(zero)
+    _p_flushed = _p_written
+    _p_sector_size = sector_size
+    _p_fail_lba = -1
+    _p_fail_left = 0
+    _p_damage = ""
+    _p_fail_flush = false
+    _p_unreadable_lba = -1
+    DbFsDriver.open_on_device(PrevFaultDevice(blocks: PREV_BLOCKS), 0, PREV_BLOCKS).unwrap()
+
+fn _prev_put(driver: DbFsDriver, path: text, content: text) -> bool:
+    val opened = driver.open_path(Path(raw: path), OpenFlags.create_write())
+    if opened.is_err(): return false
+    val written = driver.write_handle(opened.unwrap(), content)
+    driver.close_handle(opened.unwrap()).unwrap()
+    written.is_ok()
+
+fn _prev_append(driver: DbFsDriver, path: text, content: text) -> bool:
+    val opened = driver.open_path(Path(raw: path), OpenFlags.create_write())
+    if opened.is_err(): return false
+    val handle = opened.unwrap()
+    val size = driver.stat_path(Path(raw: path)).unwrap().size
+    val written = driver.pwrite_bytes_handle(handle, size, text_to_bytes(content))
+    driver.close_handle(handle).unwrap()
+    written.is_ok()
+
+fn _prev_sync(driver: DbFsDriver, path: text) -> Result<(), FsError>:
+    val handle = driver.open_path(Path(raw: path), OpenFlags.read_only()).unwrap()
+    val synced = driver.fsync(handle)
+    driver.close_handle(handle).unwrap()
+    synced
+
+fn _prev_state(driver: DbFsDriver, paths: [text]) -> text:
+    var out: [text] = []
+    for path in paths:
+        val stat = driver.stat_path(Path(raw: path))
+        if stat.is_err():
+            out.push("-")
+        else:
+            val handle = driver.open_path(Path(raw: path), OpenFlags.read_only()).unwrap()
+            val content = driver.read_handle(handle, stat.unwrap().size)
+            driver.close_handle(handle).unwrap()
+            out.push(if content.is_err(): "unreadable" else: content.unwrap())
+    out.join(",")
+
+fn _prev_after_power_cut(paths: [text]) -> text:
+    val kept = _p_written
+    val kept_left = _p_fail_left
+    val kept_flush = _p_fail_flush
+    _p_written = _p_flushed
+    _p_fail_left = 0
+    _p_fail_flush = false
+    val opened = DbFsDriver.open_on_device(PrevFaultDevice(blocks: PREV_BLOCKS), 0, PREV_BLOCKS)
+    val shown = if opened.is_err(): "volume does not open" else: _prev_state(opened.unwrap(), paths)
+    _p_written = kept
+    _p_fail_left = kept_left
+    _p_fail_flush = kept_flush
+    shown
+
+fn _prev_tail_sector(content: text) -> i64:
+    val wanted = text_to_bytes(content)
+    for lba in 1..PREV_BLOCKS - 2:
+        if _p_written[lba].slice(0, wanted.len()) == wanted: return lba
+    -1
+
+describe "DBFS failed-write durability prevention":
+    it "survives alternating slot-0 and slot-1 torn failures across multiple generations":
+        val driver = _prev_fresh(512)
+        expect(_prev_put(driver, "/a", "g1")).to_equal(true)
+        expect(_prev_sync(driver, "/a").is_ok()).to_equal(true)
+
+        step("Fail slot 1 with torn bytes, recover, then advance durable generation to slot 1")
+        _p_fail_lba = PREV_SLOT1
+        _p_fail_left = 1
+        _p_damage = "torn"
+        expect(_prev_put(driver, "/b", "bad1")).to_equal(false)
+        expect(_prev_sync(driver, "/a").is_ok()).to_equal(true)
+        expect(_prev_after_power_cut(["/a", "/b"])).to_equal("g1,-")
+
+        expect(_prev_put(driver, "/b", "g2")).to_equal(true)
+        expect(_prev_sync(driver, "/a").is_ok()).to_equal(true)
+        expect(_prev_after_power_cut(["/a", "/b"])).to_equal("g1,g2")
+
+        step("Now slot 0 is the next target; fail slot 0 with garbage, verify g1/g2 remain durable")
+        _p_fail_lba = PREV_SLOT0
+        _p_fail_left = 1
+        _p_damage = "garbage"
+        expect(_prev_put(driver, "/a", "bad2")).to_equal(false)
+        expect(_prev_sync(driver, "/a").is_ok()).to_equal(true)
+        expect(_prev_after_power_cut(["/a", "/b"])).to_equal("g1,g2")
+
+    it "rejects every write and fsync while a damaged append-in-place sector stays unrestorable":
+        val driver = _prev_fresh(512)
+        expect(_prev_put(driver, "/log", "alpha")).to_equal(true)
+        expect(_prev_sync(driver, "/log").is_ok()).to_equal(true)
+        val data_lba = _prev_tail_sector("alpha")
+        expect(data_lba > 0).to_equal(true)
+
+        step("Inject persistent garbage failures on the shared tail data sector")
+        _p_fail_lba = data_lba
+        _p_fail_left = -1
+        _p_damage = "garbage"
+        expect(_prev_append(driver, "/log", "+beta")).to_equal(false)
+        expect(_prev_sync(driver, "/log").is_err()).to_equal(true)
+        expect(_prev_put(driver, "/other", "blocked")).to_equal(false)
+        expect(_prev_sync(driver, "/log").is_err()).to_equal(true)
+        expect(_prev_after_power_cut(["/log", "/other"])).to_equal("alpha,-")
+
+        step("Clear device fault and verify fsync restores the suspect sector cleanly")
+        _p_fail_left = 0
+        expect(_prev_sync(driver, "/log").is_ok()).to_equal(true)
+        expect(_prev_state(driver, ["/log", "/other"])).to_equal("alpha,-")
+        expect(_prev_after_power_cut(["/log", "/other"])).to_equal("alpha,-")
+        expect(_prev_append(driver, "/log", "+ok")).to_equal(true)
+        expect(_prev_sync(driver, "/log").is_ok()).to_equal(true)
+        expect(_prev_after_power_cut(["/log"])).to_equal("alpha+ok")
+
+    it "keeps 4096-byte volume consistent after unreadable slot and failed flush":
+        val driver = _prev_fresh(4096)
+        expect(_prev_put(driver, "/big", "initial")).to_equal(true)
+        expect(_prev_sync(driver, "/big").is_ok()).to_equal(true)
+
+        step("Make slot 1 unreadable, fail flush once, then succeed on retry")
+        _p_unreadable_lba = PREV_SLOT1
+        _p_fail_flush = true
+        expect(_prev_put(driver, "/big", "updated")).to_equal(true)
+        expect(_prev_sync(driver, "/big").is_err()).to_equal(true)
+        expect(_prev_after_power_cut(["/big"])).to_equal("initial")
+
+        _p_fail_flush = false
+        expect(_prev_sync(driver, "/big").is_ok()).to_equal(true)
+        expect(_prev_after_power_cut(["/big"])).to_equal("updated")

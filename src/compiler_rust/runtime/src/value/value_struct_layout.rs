@@ -32,9 +32,16 @@ pub fn rt_struct_type_id_of(v: RuntimeValue) -> i64 {
 
 pub const RT_STRUCT_VALUE_BYTES_QUERY_TAG: u64 = 0x5;
 pub const RT_STRUCT_VALUE_LAYOUT_QUERY_TAG: u64 = 0x7;
+pub const RT_STRUCT_SIZE_HAS_LAYOUT_BIT: u64 = 1u64 << 62;
+pub const RT_STRUCT_SIZE_BYTES_MASK: u64 = 0x0000_0000_000F_FFFF;
+pub const RT_STRUCT_SIZE_LAYOUT_SHIFT: u32 = 20;
+pub const RT_STRUCT_LAYOUT_MASK: u64 = 0x0000_03FF_FFFF_FFFF;
 pub const RT_STRUCT_LAYOUT_PRESENT_BIT: u64 = 0x1;
 pub const RT_STRUCT_LAYOUT_HAS_VTABLE_BIT: u64 = 0x2;
 pub const RT_STRUCT_LAYOUT_MAX_FIELDS: usize = 13;
+
+pub const RT_BASIC_TYPE_ID_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF;
+pub const RT_BASIC_STRUCT_HEADER: u64 = 0x9100_0000_0000_0000;
 
 pub const RT_SFIELD_AUTO: u32 = 0;
 pub const RT_SFIELD_RAW64: u32 = 1;
@@ -42,6 +49,30 @@ pub const RT_SFIELD_BOOL: u32 = 2;
 pub const RT_SFIELD_F64: u32 = 3;
 pub const RT_SFIELD_F32: u32 = 4;
 pub const RT_SFIELD_TAGGED: u32 = 5;
+
+#[inline]
+pub fn pack_struct_size_layout(bytes: usize, layout_desc: u64) -> i64 {
+    let clamped = bytes.max(8);
+    if layout_desc == 0 || clamped > RT_STRUCT_SIZE_BYTES_MASK as usize {
+        return clamped as i64;
+    }
+    let clean_layout = (layout_desc | RT_STRUCT_LAYOUT_PRESENT_BIT) & RT_STRUCT_LAYOUT_MASK;
+    ((clamped as u64) | (clean_layout << RT_STRUCT_SIZE_LAYOUT_SHIFT) | RT_STRUCT_SIZE_HAS_LAYOUT_BIT) as i64
+}
+
+/// Allocate a fresh Cranelift value-struct block with `RT_BASIC_STRUCT_HEADER`,
+/// preserving its nominal `type_id`, byte size, and packed `layout_desc`.
+#[inline]
+pub unsafe fn alloc_value_struct_raw(bytes: usize, layout_desc: u64, nominal_type_id: i64) -> *mut u8 {
+    let actual_bytes = bytes.max(8);
+    let packed_size = pack_struct_size_layout(actual_bytes, layout_desc);
+    let flags = (RT_BASIC_STRUCT_HEADER | ((nominal_type_id as u64) & RT_BASIC_TYPE_ID_MASK)) as i64;
+    let ptr = rt_struct_alloc_typed(packed_size, flags);
+    if !ptr.is_null() {
+        std::ptr::write_bytes(ptr, 0, actual_bytes);
+    }
+    ptr
+}
 
 #[inline]
 pub fn unpack_struct_layout_field_kind(layout_desc: u64, field_index: usize) -> u32 {

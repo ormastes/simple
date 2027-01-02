@@ -80,6 +80,10 @@ class WasmInstance:
     # memory write range since the last `take_dirty` (embedder mirroring)
     dirty_lo: i64
     dirty_hi: i64
+    # the same for the native tier, which keeps a memory of its own; embedder
+    # writes count here too (see wasm_jir_tier.spl)
+    tier_lo: i64
+    tier_hi: i64
     # nested invocations saved while a host call is outstanding
     saved: [i64]
     steps: i64
@@ -154,6 +158,16 @@ class WasmInstance:
         out
 
     me mark_dirty(lo: i64, hi: i64):
+        self.mark_embedder_dirty(lo, hi)
+        self.mark_tier_dirty(lo, hi)
+
+    me mark_tier_dirty(lo: i64, hi: i64):
+        if self.tier_lo < 0 or lo < self.tier_lo:
+            self.tier_lo = lo
+        if hi > self.tier_hi:
+            self.tier_hi = hi
+
+    me mark_embedder_dirty(lo: i64, hi: i64):
         if self.dirty_lo < 0 or lo < self.dirty_lo:
             self.dirty_lo = lo
         if hi > self.dirty_hi:
@@ -177,6 +191,7 @@ class WasmInstance:
         if wi >= 0 and wi < words.len():
             words[wi] = (words[wi] & ((-1) ^ (0xFF << sh))) | (b << sh)
             self.mem_words = words
+        self.mark_tier_dirty(addr, addr + 1)
         true
 
 fn _canon_types(m: WasmModule) -> [i64]:
@@ -227,7 +242,7 @@ pub fn wasm_instance_new(m: WasmModule) -> WasmInstance:
             tables: [], table_max: [], data_dropped: [], elem_dropped: [],
             canon_types: [], stack: [], frame_func: [], frame_pc: [],
             frame_fp: [], fsp: 0, s_func: -1, s_pc: 0, s_sp: 0, s_fp: 0, entry_fsp: 0, running: false,
-            pending_import: -1, host_arg_base: 0, results: [], trap: "decode: " + m.error, dirty_lo: -1, dirty_hi: -1, saved: [], steps: 0, max_steps: WASM_MAX_STEPS)
+            pending_import: -1, host_arg_base: 0, results: [], trap: "decode: " + m.error, dirty_lo: -1, dirty_hi: -1, tier_lo: -1, tier_hi: -1, saved: [], steps: 0, max_steps: WASM_MAX_STEPS)
     var globals: [i64] = _zeros(m.globals.len())
     var tables: [[i64]] = []
     var table_max: [i64] = []
@@ -256,7 +271,7 @@ pub fn wasm_instance_new(m: WasmModule) -> WasmInstance:
         tables: tables, table_max: table_max, data_dropped: data_dropped, elem_dropped: elem_dropped,
         canon_types: _canon_types(m), stack: _zeros(4096), frame_func: _zeros(256), frame_pc: _zeros(256),
         frame_fp: _zeros(256), fsp: 0, s_func: -1, s_pc: 0, s_sp: 0, s_fp: 0, entry_fsp: 0, running: false,
-        pending_import: -1, host_arg_base: 0, results: [], trap: init_trap, dirty_lo: -1, dirty_hi: -1, saved: [], steps: 0, max_steps: WASM_MAX_STEPS)
+        pending_import: -1, host_arg_base: 0, results: [], trap: init_trap, dirty_lo: -1, dirty_hi: -1, tier_lo: -1, tier_hi: -1, saved: [], steps: 0, max_steps: WASM_MAX_STEPS)
     if init_trap == "" and m.has_memory:
         if inst.grow_memory(m.memory_min) < 0:
             inst.trap = "memory size exceeds engine limit"
@@ -511,8 +526,8 @@ fn _wasm_run(mut inst: WasmInstance) -> i64:
     var fp = inst.s_fp
     var fsp = inst.fsp
     val entry_fsp = inst.entry_fsp
-    var dirty_lo = inst.dirty_lo
-    var dirty_hi = inst.dirty_hi
+    var dirty_lo = -1
+    var dirty_hi = -1
     var trap_out: [text] = [""]
     var status = WASM_STATUS_OK
     var steps = inst.steps
@@ -985,14 +1000,10 @@ fn _wasm_run(mut inst: WasmInstance) -> i64:
             # bulk memory / table ops
             inst.memory = mem
             inst.mem_words = mem_words
-            inst.dirty_lo = dirty_lo
-            inst.dirty_hi = dirty_hi
             val new_sp = _wasm_exec_ext(inst, op, code, pc, sp, stack, trap_out)
             mem = inst.memory
             mem_words = inst.mem_words
             mem_len = mem.len()
-            dirty_lo = inst.dirty_lo
-            dirty_hi = inst.dirty_hi
             if new_sp < 0:
                 status = WASM_STATUS_TRAP
                 running = false
@@ -1003,8 +1014,8 @@ fn _wasm_run(mut inst: WasmInstance) -> i64:
     inst.memory = mem
     inst.mem_words = mem_words
     inst.globals = globals
-    inst.dirty_lo = dirty_lo
-    inst.dirty_hi = dirty_hi
+    if dirty_lo >= 0:
+        inst.mark_dirty(dirty_lo, dirty_hi)
     inst.s_func = fi
     inst.s_pc = pc
     inst.s_sp = sp

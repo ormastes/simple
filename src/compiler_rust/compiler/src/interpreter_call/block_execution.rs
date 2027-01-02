@@ -135,6 +135,12 @@ fn module_global_target(name: &str, env: &Env) -> Option<ModuleGlobalTarget> {
     if env.is_local(name) {
         return None;
     }
+    if let Some((owner, source_name)) = env.global_binding(name) {
+        return Some(ModuleGlobalTarget::Owned {
+            owner,
+            name: source_name,
+        });
+    }
     let current_owner = CURRENT_EXEC_MODULE.with(|cell| cell.borrow().clone());
     let Some(owner) = current_owner else {
         return MODULE_GLOBALS
@@ -153,6 +159,26 @@ fn module_global_target(name: &str, env: &Env) -> Option<ModuleGlobalTarget> {
             .map(std::borrow::Cow::into_owned)
             .map(|(owner, name)| ModuleGlobalTarget::Owned { owner, name })
     })
+}
+
+fn collect_assign_global_targets(
+    target: &simple_parser::ast::Expr,
+    env: &Env,
+    out: &mut Vec<(String, ModuleGlobalTarget)>,
+) {
+    match target {
+        simple_parser::ast::Expr::Identifier(name) => {
+            if let Some(gt) = module_global_target(name, env) {
+                out.push((name.clone(), gt));
+            }
+        }
+        simple_parser::ast::Expr::Tuple(targets) => {
+            for sub in targets {
+                collect_assign_global_targets(sub, env, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn seed_module_global(target: &ModuleGlobalTarget, local_name: &str, env: &mut Env) {
@@ -259,6 +285,14 @@ fn inject_mixins(class_def: &ClassDef) -> ClassDef {
     }
     updated.methods.extend(mixin_methods);
     updated
+}
+
+/// The values a `for` loop visits; `1..` yields them one at a time.
+fn loop_values(iterable: &Value) -> Result<Box<dyn Iterator<Item = Value>>, CompileError> {
+    match crate::interpreter::interpreter_helpers::open_range_values(iterable) {
+        Some(values) => Ok(values),
+        None => Ok(Box::new(get_iterator_values(iterable)?.into_iter())),
+    }
 }
 
 fn get_iterator_values(iterable: &Value) -> Result<Vec<Value>, CompileError> {
@@ -426,13 +460,7 @@ fn exec_block_while(
                 WhileConditionDecision::Stop => break,
                 WhileConditionDecision::Run => None,
                 WhileConditionDecision::RunWithBindings(bindings) => {
-                    let mut saved = Vec::with_capacity(bindings.len());
-                    for (name, value) in bindings {
-                        saved.push((name.clone(), env.get(&name).cloned()));
-                        env.enter_block_local(name.clone());
-                        env.insert(name, value);
-                    }
-                    Some(saved)
+                    Some(crate::interpreter::bind_block_scope_shadows(bindings, env))
                 }
             };
 
@@ -448,7 +476,7 @@ fn exec_block_while(
             // The pattern is scoped to this iteration's body. Restore before
             // deciding continue/break/error so the next condition and every
             // outward exit observe the pre-binding environment.
-            crate::interpreter::restore_block_scope_shadows(saved, env);
+            crate::interpreter::restore_scoped_user_shadows(saved, env);
         }
 
         match body_result {
@@ -601,13 +629,9 @@ pub(super) fn exec_block_closure_into(
             }
             Node::Assignment(assign_stmt) => {
                 lazy_assign_target(&assign_stmt.target, &mut local_env, functions, classes)?;
-                let global_target = match &assign_stmt.target {
-                    simple_parser::ast::Expr::Identifier(name) => {
-                        module_global_target(name, &local_env).map(|target| (name.clone(), target))
-                    }
-                    _ => None,
-                };
-                if let Some((name, target)) = &global_target {
+                let mut global_targets = Vec::new();
+                collect_assign_global_targets(&assign_stmt.target, &local_env, &mut global_targets);
+                for (name, target) in &global_targets {
                     seed_module_global(target, name, &mut local_env);
                 }
                 let control = if assign_stmt.op != simple_parser::ast::AssignOp::Assign {
@@ -617,7 +641,7 @@ pub(super) fn exec_block_closure_into(
                 }?;
                 match control {
                     crate::interpreter::Control::Next => {
-                        if let Some((name, target)) = global_target {
+                        for (name, target) in global_targets {
                             sync_module_global(target, &name, &mut local_env);
                         }
                         last_value = Value::Nil;
@@ -790,7 +814,7 @@ pub(super) fn exec_block_closure_into(
                                 enums,
                                 impl_methods,
                             );
-                            crate::interpreter::restore_block_scope_shadows(saved, &mut local_env);
+                            crate::interpreter::restore_scoped_user_shadows(saved, &mut local_env);
                             last_value = branch?;
                             handled = true;
                         }
@@ -820,7 +844,7 @@ pub(super) fn exec_block_closure_into(
                                     enums,
                                     impl_methods,
                                 );
-                                crate::interpreter::restore_block_scope_shadows(saved, &mut local_env);
+                                crate::interpreter::restore_scoped_user_shadows(saved, &mut local_env);
                                 last_value = branch?;
                                 handled = true;
                             }
@@ -891,7 +915,7 @@ pub(super) fn exec_block_closure_into(
                                         enums,
                                         impl_methods,
                                     );
-                                    crate::interpreter::restore_block_scope_shadows(saved, &mut local_env);
+                                    crate::interpreter::restore_scoped_user_shadows(saved, &mut local_env);
                                     last_value = branch?;
                                     handled = true;
                                     break;
@@ -933,7 +957,7 @@ pub(super) fn exec_block_closure_into(
                                             enums,
                                             impl_methods,
                                         );
-                                        crate::interpreter::restore_block_scope_shadows(saved, &mut local_env);
+                                        crate::interpreter::restore_scoped_user_shadows(saved, &mut local_env);
                                         last_value = branch?;
                                         handled = true;
                                         break;
@@ -1001,7 +1025,7 @@ pub(super) fn exec_block_closure_into(
                     enums,
                     impl_methods,
                 )?;
-                let iter_values = get_iterator_values(&iterable)?;
+                let iter_values = loop_values(&iterable)?;
                 // Loop variable is SCOPED TO THE LOOP — see the sibling site
                 // below and `exec_for` in interpreter_control.rs. This is the
                 // closure/block executor, which is the path an `it` block body
@@ -1010,7 +1034,7 @@ pub(super) fn exec_block_closure_into(
                 // variable" stayed red while a top-level repro passed.
                 // doc/08_tracking/bug/for_loop_variable_leaks_into_enclosing_scope_2026-08-04.md
                 let for_saved_scope = save_pattern_scope(&for_stmt.pattern, &mut local_env);
-                'for_loop_own: for val in iter_values.into_iter() {
+                'for_loop_own: for val in iter_values {
                     // A comma loop pattern is ALWAYS a tuple destructure,
                     // whatever the iterable is; there is no enumerate
                     // shorthand. See `bind_for_pattern_value` and
@@ -1064,6 +1088,7 @@ pub(super) fn exec_block_closure_into(
                         if let Some(guard) = &arm.guard {
                             let mut guard_env = local_env.clone();
                             for (name, value) in &bindings {
+                                guard_env.discard_local_use_override(name);
                                 guard_env.enter_block_local(name.clone());
                                 guard_env.insert(name.clone(), value.clone());
                             }
@@ -1085,16 +1110,8 @@ pub(super) fn exec_block_closure_into(
                             }
                         }
                         // Scope arm bindings to the arm body; restore what
-                        // they shadowed afterwards (match-arm binding leak fix).
-                        let mut shadowed: Vec<(String, Option<Value>)> = Vec::with_capacity(bindings.len());
-                        for (name, value) in bindings {
-                            let prev = local_env.insert(name.clone(), value);
-                            // Block-local, as in `exec_match_core`: otherwise the
-                            // read prefers a same-named module global (e.g. the
-                            // `sdn.value` namespace for `case Failure(value):`).
-                            local_env.enter_block_local(name.clone());
-                            shadowed.push((name, prev));
-                        }
+                        // they shadowed afterwards (including outer local-`use` metadata).
+                        let shadowed = crate::interpreter::bind_block_scope_shadows(bindings, &mut local_env);
                         let arm_result = exec_block_closure_mut(
                             &arm.body.statements,
                             &mut local_env,
@@ -1113,17 +1130,7 @@ pub(super) fn exec_block_closure_into(
                             &mut local_env,
                             classes,
                         );
-                        for (name, prev) in shadowed.into_iter().rev() {
-                            local_env.exit_block_local(&name);
-                            match prev {
-                                Some(v) => {
-                                    local_env.insert(name, v);
-                                }
-                                None => {
-                                    local_env.remove(&name);
-                                }
-                            }
-                        }
+                        crate::interpreter::restore_scoped_user_shadows(shadowed, &mut local_env);
                         last_value = arm_result?;
                         matched = true;
                         break;
@@ -1324,88 +1331,7 @@ pub(super) fn exec_block_closure_into(
             // code (e.g. std.crypto.sha1) unable to resolve its own imports.
             // See doc/08_tracking/bug/block_scoped_use_no_op_symbol_resolution_2026-08-18.md
             Node::UseStmt(use_stmt) => {
-                let current_file = crate::interpreter::get_current_file();
-                // `enums` is borrowed immutably in this signature, so the
-                // loader gets a local clone to register the imported closure's
-                // enums into -- and that clone used to be dropped on the floor.
-                // The old comment here claimed those enums "reach the
-                // interpreter through GLOBAL_ENUMS"; nothing on this path put
-                // them there, so a block-scoped import of a module whose
-                // closure defines an enum loaded the FUNCTIONS and lost the
-                // ENUMS, and the first use failed at run time with
-                // "enum `X` not found in this scope". Publish them below.
-                // See doc/08_tracking/bug/function_local_use_loses_enum_scope_2026-09-12.md
-                let mut merged_enums = enums.clone();
-                let loaded = crate::interpreter::interpreter_module::load_and_merge_module(
-                    use_stmt,
-                    current_file.as_deref(),
-                    functions,
-                    classes,
-                    &mut merged_enums,
-                )?;
-                // Publish enums the import brought in to the cross-module
-                // registry every enum lookup already falls back to
-                // (interpreter/expr/calls.rs, interpreter_call/mod.rs,
-                // interpreter_method/mod.rs). Only names the local map does not
-                // already carry are published, so a local definition is never
-                // clobbered by an import.
-                GLOBAL_ENUMS.with(|cell| {
-                    let mut registry = cell.borrow_mut();
-                    for (enum_name, enum_def) in merged_enums.iter() {
-                        if !enums.contains_key(enum_name) {
-                            registry.insert(enum_name.clone(), Arc::clone(enum_def));
-                        }
-                    }
-                });
-                if let Value::Dict(exports) = &loaded {
-                    // Mirrors the module-scope unpack rules in interpreter_eval:
-                    // Group imports bind only the named items, Glob binds all,
-                    // Single/Aliased bind the module dict only and unpack nothing.
-                    let mut bind_one = |name: &str, value: &Value| {
-                        if let Value::Function { def, .. } = value {
-                            functions.insert(name.to_string(), Arc::clone(def));
-                        }
-                        local_env.insert(name.to_string(), value.clone());
-                        MODULE_GLOBALS.with(|cell| {
-                            cell.borrow_mut().insert(name.to_string(), value.clone());
-                        });
-                    };
-                    match &use_stmt.target {
-                        ImportTarget::Group(items) => {
-                            for item_target in items {
-                                match item_target {
-                                    ImportTarget::Single(name) => {
-                                        if let Some(v) = crate::interpreter::module_dict_get(exports, name) {
-                                            bind_one(name, &v);
-                                        }
-                                    }
-                                    ImportTarget::Aliased { name, alias } => {
-                                        if let Some(v) = crate::interpreter::module_dict_get(exports, name) {
-                                            bind_one(alias, &v);
-                                        }
-                                    }
-                                    // Nested groups are not supported at module
-                                    // scope either; stay consistent.
-                                    _ => {}
-                                }
-                            }
-                        }
-                        ImportTarget::Glob => {
-                            crate::interpreter::module_dict_for_each_visible(exports, |name, value| {
-                                // Never glob-import `main`: it would be picked up
-                                // by the entry-point fallback and run instead of
-                                // the script's own main. Same guard as module
-                                // scope. A NAMED import of `main` is an explicit
-                                // opt-in and is not filtered.
-                                if matches!(value, Value::Function { .. }) && name == "main" {
-                                    return;
-                                }
-                                bind_one(name, value);
-                            });
-                        }
-                        ImportTarget::Single(_) | ImportTarget::Aliased { .. } => {}
-                    }
-                }
+                crate::interpreter::exec_local_use_stmt(use_stmt, &mut local_env, functions, classes, enums)?;
                 last_value = Value::Nil;
             }
             Node::Const(const_stmt) => {
@@ -1606,12 +1532,14 @@ fn exec_block_closure_mut(
     let _enum_scope = crate::interpreter::enter_block_enum_scope();
     let mut impl_scope = BlockImplScope::default();
     let saved_enum_state = crate::interpreter::save_block_enum_state(local_env);
+    let saved_use_scope = crate::interpreter::save_block_use_scope(local_env);
     let shadows = crate::interpreter::capture_node_scope_shadows(nodes, local_env);
     let mut deferred = Vec::new();
     let result = exec_block_closure_mut_inner(
         nodes, local_env, functions, classes, enums, impl_methods, &mut deferred, &mut impl_scope,
     );
     let result = finish_closure_defers(result, deferred, local_env, functions, classes, enums, impl_methods);
+    crate::interpreter::restore_block_use_scope(saved_use_scope, local_env);
     crate::interpreter::restore_block_scope_shadows(shadows, local_env);
     crate::interpreter::restore_block_enum_state(saved_enum_state, local_env);
     result
@@ -1725,13 +1653,9 @@ fn exec_block_closure_mut_inner<'a>(
             }
             Node::Assignment(assign_stmt) => {
                 lazy_assign_target(&assign_stmt.target, local_env, functions, classes)?;
-                let global_target = match &assign_stmt.target {
-                    simple_parser::ast::Expr::Identifier(name) => {
-                        module_global_target(name, local_env).map(|target| (name.clone(), target))
-                    }
-                    _ => None,
-                };
-                if let Some((name, target)) = &global_target {
+                let mut global_targets = Vec::new();
+                collect_assign_global_targets(&assign_stmt.target, local_env, &mut global_targets);
+                for (name, target) in &global_targets {
                     seed_module_global(target, name, local_env);
                 }
                 let control = if assign_stmt.op != simple_parser::ast::AssignOp::Assign {
@@ -1741,7 +1665,7 @@ fn exec_block_closure_mut_inner<'a>(
                 }?;
                 match control {
                     crate::interpreter::Control::Next => {
-                        if let Some((name, target)) = global_target {
+                        for (name, target) in global_targets {
                             sync_module_global(target, &name, local_env);
                         }
                         last_value = Value::Nil;
@@ -1789,7 +1713,7 @@ fn exec_block_closure_mut_inner<'a>(
                                 enums,
                                 impl_methods,
                             );
-                            crate::interpreter::restore_block_scope_shadows(saved, local_env);
+                            crate::interpreter::restore_scoped_user_shadows(saved, local_env);
                             last_value = branch?;
                             handled = true;
                         }
@@ -1819,7 +1743,7 @@ fn exec_block_closure_mut_inner<'a>(
                                     enums,
                                     impl_methods,
                                 );
-                                crate::interpreter::restore_block_scope_shadows(saved, local_env);
+                                crate::interpreter::restore_scoped_user_shadows(saved, local_env);
                                 last_value = branch?;
                                 handled = true;
                             }
@@ -1887,7 +1811,7 @@ fn exec_block_closure_mut_inner<'a>(
                                         enums,
                                         impl_methods,
                                     );
-                                    crate::interpreter::restore_block_scope_shadows(saved, local_env);
+                                    crate::interpreter::restore_scoped_user_shadows(saved, local_env);
                                     last_value = branch?;
                                     handled = true;
                                     break;
@@ -1929,7 +1853,7 @@ fn exec_block_closure_mut_inner<'a>(
                                             enums,
                                             impl_methods,
                                         );
-                                        crate::interpreter::restore_block_scope_shadows(saved, local_env);
+                                        crate::interpreter::restore_scoped_user_shadows(saved, local_env);
                                         last_value = branch?;
                                         handled = true;
                                         break;
@@ -1988,12 +1912,12 @@ fn exec_block_closure_mut_inner<'a>(
             }
             Node::For(for_stmt) => {
                 let iterable = evaluate_expr(&for_stmt.iterable, local_env, functions, classes, enums, impl_methods)?;
-                let iter_values = get_iterator_values(&iterable)?;
+                let iter_values = loop_values(&iterable)?;
                 // Loop variable is SCOPED TO THE LOOP — sibling of the
                 // `'for_loop_own` site above; both are closure/block executors.
                 // doc/08_tracking/bug/for_loop_variable_leaks_into_enclosing_scope_2026-08-04.md
                 let for_saved_scope = save_pattern_scope(&for_stmt.pattern, local_env);
-                'for_loop: for val in iter_values.into_iter() {
+                'for_loop: for val in iter_values {
                     // A comma loop pattern is ALWAYS a tuple destructure,
                     // whatever the iterable is; there is no enumerate
                     // shorthand. See `bind_for_pattern_value` and
@@ -2040,6 +1964,7 @@ fn exec_block_closure_mut_inner<'a>(
                         if let Some(guard) = &arm.guard {
                             let mut guard_env = local_env.clone();
                             for (name, value) in &bindings {
+                                guard_env.discard_local_use_override(name);
                                 guard_env.enter_block_local(name.clone());
                                 guard_env.insert(name.clone(), value.clone());
                             }
@@ -2061,16 +1986,8 @@ fn exec_block_closure_mut_inner<'a>(
                             }
                         }
                         // Scope arm bindings to the arm body; restore what
-                        // they shadowed afterwards (match-arm binding leak fix).
-                        let mut shadowed: Vec<(String, Option<Value>)> = Vec::with_capacity(bindings.len());
-                        for (name, value) in bindings {
-                            let prev = local_env.insert(name.clone(), value);
-                            // Block-local, as in `exec_match_core`: otherwise the
-                            // read prefers a same-named module global (e.g. the
-                            // `sdn.value` namespace for `case Failure(value):`).
-                            local_env.enter_block_local(name.clone());
-                            shadowed.push((name, prev));
-                        }
+                        // they shadowed afterwards (including outer local-`use` metadata).
+                        let shadowed = crate::interpreter::bind_block_scope_shadows(bindings, local_env);
                         let arm_result = exec_block_closure_mut(
                             &arm.body.statements,
                             local_env,
@@ -2089,17 +2006,7 @@ fn exec_block_closure_mut_inner<'a>(
                             local_env,
                             classes,
                         );
-                        for (name, prev) in shadowed.into_iter().rev() {
-                            local_env.exit_block_local(&name);
-                            match prev {
-                                Some(v) => {
-                                    local_env.insert(name, v);
-                                }
-                                None => {
-                                    local_env.remove(&name);
-                                }
-                            }
-                        }
+                        crate::interpreter::restore_scoped_user_shadows(shadowed, local_env);
                         last_value = arm_result?;
                         matched = true;
                         break;
@@ -2377,6 +2284,10 @@ fn exec_block_closure_mut_inner<'a>(
             // catch-all below and no advice ever ran.
             Node::AopAdvice(advice) => {
                 super::core::aop_runtime::register_advice(advice, functions)?;
+                last_value = Value::Nil;
+            }
+            Node::UseStmt(use_stmt) => {
+                crate::interpreter::exec_local_use_stmt(use_stmt, local_env, functions, classes, enums)?;
                 last_value = Value::Nil;
             }
             _ => {

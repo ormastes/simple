@@ -1,0 +1,58 @@
+# An index on a value of unknown type is checked
+#
+# A generic function returns a `[T]`; the caller reads an element that is a
+# list and indexes that. Each answer is the one of the interpreter. The native
+# programs are linked with the C runtime.
+#
+# Bug: native_index_of_unknown_value_unchecked_2026-12-31
+
+use std.spec.{describe, it, expect}
+use test.helpers.native_program_run.{native_program_output}
+
+val LL_TURN = "struct P:\n    x: i64\n    q: f64\n\nfn turn<T>(xs: [T], k: i64) -> [T]:\n    var out: [T] = []\n" +
+    "    for i in 0..k:\n        out.push(xs[i % xs.len()])\n    out\n\nfn main() -> i64:\n"
+
+fn ll_run(name: text, body: text) -> text:
+    native_program_output(LL_TURN + body + "    0\n", name)
+
+describe "an index on a value of unknown type":
+    it "reads numbers from a list in a list":
+        val body = "    val a = [1, 2, 3, 4, 5, 6]\n    val l = turn([a, a], 2)\n    val n: i64 = l[1][3]\n" +
+            "    print \"\{l[1][3]\} \{l[1][5]\} \{l[1][-1]\} \{l[1][3] + 1\} \{n + 1\}\"\n" +
+            "    val f = [1.5, 2.5, 3.5]\n    val m = turn([f, f], 2)\n    print \"\{m[1][2]\} \{m[1][2] + 1.0\}\"\n" +
+            "    val u: [u8] = [1u8, 200u8]\n    val b = turn([u, u], 2)\n    print \"\{b[1][1]\}\"\n" +
+            "    val d = turn([[[1, 2], [3, 4]]], 2)\n    print \"\{d[1][1][0]\}\"\n"
+        expect(ll_run("ll_numbers", body)).to_equal("4 6 6 5 5\n3.5 4.5\n200\n3\n")
+
+    it "reads text, bool and structs":
+        val body = "    val a = [\"a\" + \"b\", \"c\" + \"d\"]\n    val l = turn([a, a], 2)\n    val t: text = l[1][0]\n" +
+            "    print \"\{l[1][1]\} \{t.len()\}\"\n    val b = turn([[true, false]], 2)\n    print \"\{b[1][0]\} \{b[1][1]\}\"\n" +
+            "    val p = turn([[P(x: 1, q: 1.5), P(x: 2, q: 2.5)]], 2)\n    val s: P = p[1][1]\n    print \"\{s.x\} \{s.q\}\"\n"
+        expect(ll_run("ll_heap", body)).to_equal("cd 2\ntrue false\n2 2.5\n")
+
+    it "reads a character of a text and an entry of a dict":
+        val body = "    val a = turn([\"abc\", \"def\"], 2)\n    print \"\{a[1][2]\}\"\n    var d: Dict<text, i64> = \{\}\n    d[\"k\"] = 5\n" +
+            "    val l = turn([d], 2)\n    print \"\{l[1][\"k\"]\}\"\n    var e: Dict<i64, text> = \{\}\n    e[40] = \"forty\"\n" +
+            "    val m = turn([e], 2)\n    print \"\{m[1][40]\}\"\n"
+        expect(ll_run("ll_bases", body)).to_equal("f\n5\nforty\n")
+
+    it "reads what a write to a list in a list stored":
+        val body = "    var l = turn([[1, 2, 3], [4, 5, 6]], 2)\n    l[1][2] = 77\n    l[1][0] += 5\n    print \"\{l[1][2]\} \{l[1][0]\} \{l[0][2]\}\"\n"
+        expect(ll_run("ll_write", body)).to_equal("77 9 3\n")
+
+    it "stops at an index past the end":
+        val body = "    val l = turn([[1, 2, 3]], 2)\n    val i = 3\n    print \"\{l[1][i]\}\"\n    print \"after\"\n"
+        val shown = ll_run("ll_past_end", body)
+        expect(shown.contains("exit 97")).to_equal(true)
+        expect(shown.contains("after\n")).to_equal(false)
+
+    it "walks a list in a list":
+        val body = "    val l = turn([[1.5, 2.5]], 2)\n    var s = 0.0\n    for x in l[1]: s = s + x\n    print \"\{s\}\"\n" +
+            "    val m = turn([[1, 2, 3]], 2)\n    var ys: [i64] = []\n    for x in m[1]:\n        if x == 3: ys.push(x)\n    print \"\{ys[0]\} \{ys.len()\}\"\n"
+        expect(ll_run("ll_walk", body)).to_equal("4.0\n3 1\n")
+
+    it "keeps the plain load of a pointer":
+        val source = "extern fn calloc(n: i64, size: i64) -> *i64\nextern fn memset(p: *i64, c: i64, n: i64) -> *i64\n\n" +
+            "fn second(p: *i64) -> i64:\n    unsafe:\n        p[1]\n\nfn main() -> i64:\n    unsafe:\n" +
+            "        val p = memset(calloc(4, 8), 1, 32)\n        print \"\{p[1]\} \{second(p)\}\"\n    0\n"
+        expect(native_program_output(source, "ll_pointer")).to_equal("72340172838076673 72340172838076673\n")

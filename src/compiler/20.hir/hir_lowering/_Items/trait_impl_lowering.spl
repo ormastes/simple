@@ -281,9 +281,7 @@ impl HirLowering:
         self.current_method_self_type = Some(HirType(kind: HirTypeKind.Named(symbol, []), span: trait_.span))
         for method in trait_.methods:
             val method_kind = if method.is_static: SymbolKind.Function else: SymbolKind.Method
-            self.typing_trait_method = true
             val method_type = self.declared_callable_type(method, Some(symbol))
-            self.typing_trait_method = false
             val method_name = self.symbols.method_symbol_name(symbol, method.name)
             val existing_trait_method = self.symbols.lookup_or_invalid(method_name)
             val trait_method_sym = if existing_trait_method.is_valid():
@@ -300,9 +298,7 @@ impl HirLowering:
         # methods. Retain its declared owner; dynamic lowering must not infer
         # a receiver or its ABI from the first user argument.
         for m in trait_.methods:
-            self.typing_trait_method = true
             var hir_fn = self.lower_function(m)
-            self.typing_trait_method = false
             # #158 Phase B: a method of a GENERIC trait is an erased
             # template even when the method itself declares no type params.
             # lower_function only sees the method's own type params, so the
@@ -352,33 +348,6 @@ impl HirLowering:
             self.lowered_trait_count_value = self.lowered_trait_count_value + 1
         self.lowered_traits[trait_.name] = hir_trait
         hir_trait
-
-    me record_trait_unit_methods_v1(impls: [Impl], module_traits: Dict<text, ParserTrait>):
-        """Fill `trait_unit_methods` before any method of this module is typed.
-        A trait answers for an owner through `impl Trait for T` and through
-        `class T with Trait`; the body may stand in any impl block of T. A trait
-        that is not known here speaks for every method of its own impl block."""
-        self.trait_unit_methods = {}
-        for impl_ in impls:
-            if not impl_.has_trait_ and not impl_.with_trait_candidate: continue
-            val owner_name = parser_type_kind_named_name(impl_.type_.kind)
-            val trait_name = parser_type_kind_named_name(impl_.trait_.kind)
-            var known = false
-            var trait_methods: [ParserFunction] = []
-            if module_traits.contains_key(trait_name):
-                val local_trait: ParserTrait = module_traits[trait_name]
-                trait_methods = local_trait.methods
-                known = true
-            elif self.imported_traits.contains_key(trait_name):
-                val imported_trait: ParserTrait = self.imported_traits[trait_name]
-                trait_methods = imported_trait.methods
-                known = true
-            for method in trait_methods:
-                if not method.has_return_type:
-                    self.trait_unit_methods["{owner_name}::{method.name}"] = true
-            if not known and impl_.has_trait_:
-                for method_name in impl_.methods.keys():
-                    self.trait_unit_methods["{owner_name}::{method_name}"] = true
 
     me with_trait_candidate_conforms(impl_: Impl) -> bool:
         """A `class X with Trait:` candidate (exactly one `with` name, see
@@ -563,9 +532,7 @@ impl HirLowering:
             val fn_ = impl_.methods[name]
             val primitive_method_name = hir_primitive_impl_method_name(
                 self.symbols, type_, trait_, has_trait, self.module_filename, name)
-            self.typing_trait_method = self.trait_unit_methods.contains_key("{impl_owner_name}::{name}")
             var hir_fn = self.lower_function(fn_, primitive_method_name, type_params)
-            self.typing_trait_method = false
             if owner_is_unit and hir_fn.is_mutable and not hir_fn.is_static:
                 val unit_owner_name = self.symbols.symbol_display_name(SymbolId(id: impl_owner_id), impl_owner_name)
                 self.report_unit_write_v1("unit/newtype `{unit_owner_name}` cannot declare `me {name}()` because units are never mutated in place: store a new value, p = {unit_owner_name}(...)", hir_fn.span)
@@ -785,6 +752,49 @@ impl HirLowering:
             span: at.span
         )
 
+    fn unannotated_cast_number_type_v1(target: Type, span: Span) -> HirType?:
+        if parser_type_kind_named_args(target.kind).len() != 0:
+            return None
+        match parser_type_kind_named_name(target.kind):
+            case "i8": Some(HirType(kind: HirTypeKind.Int(8, true), span: span))
+            case "i16": Some(HirType(kind: HirTypeKind.Int(16, true), span: span))
+            case "i32": Some(HirType(kind: HirTypeKind.Int(32, true), span: span))
+            case "i64": Some(HirType(kind: HirTypeKind.Int(64, true), span: span))
+            case "u8": Some(HirType(kind: HirTypeKind.Int(8, false), span: span))
+            case "u16": Some(HirType(kind: HirTypeKind.Int(16, false), span: span))
+            case "u32": Some(HirType(kind: HirTypeKind.Int(32, false), span: span))
+            case "u64": Some(HirType(kind: HirTypeKind.Int(64, false), span: span))
+            case "f32": Some(HirType(kind: HirTypeKind.Float(32), span: span))
+            case "f64": Some(HirType(kind: HirTypeKind.Float(64), span: span))
+            case _: None
+
+    me unannotated_tuple_const_elem_type_v1(value: Expr, span: Span) -> HirType:
+        match value.kind:
+            case ExprKind.FloatLexeme(lexeme):
+                if lexeme.ends_with("f32"): HirType(kind: HirTypeKind.Float(32), span: span)
+                else: HirType(kind: HirTypeKind.Float(64), span: span)
+            case ExprKind.Cast(_, target):
+                val cast_target: Type = target
+                if val num_ty = self.unannotated_cast_number_type_v1(cast_target, span):
+                    num_ty
+                else:
+                    HirType(kind: HirTypeKind.Infer(0, 0), span: span)
+            case ExprKind.Unary(op, operand):
+                val un_op: UnaryOp = op
+                val un_operand: Expr = operand
+                match un_op:
+                    case UnaryOp.Neg | UnaryOp.BitNot:
+                        val inner = self.unannotated_tuple_const_elem_type_v1(un_operand, span)
+                        match inner.kind:
+                            case HirTypeKind.Int(_, _): inner
+                            case HirTypeKind.Float(_): if un_op == UnaryOp.Neg: inner else: HirType(kind: HirTypeKind.Infer(0, 0), span: span)
+                            case _: HirType(kind: HirTypeKind.Infer(0, 0), span: span)
+                    case _: HirType(kind: HirTypeKind.Infer(0, 0), span: span)
+            case ExprKind.TupleLit(elements):
+                self.unannotated_const_type(value, span)
+            case _:
+                self.unannotated_const_type(value, span)
+
     me unannotated_const_type(value: Expr, span: Span) -> HirType:
         """Type of an unannotated module constant, settled from its
         initializer shape alone.
@@ -804,6 +814,18 @@ impl HirLowering:
             case ExprKind.FloatLexeme(_): HirType(kind: HirTypeKind.Float(64), span: span)
             case ExprKind.StringLit(_, _): HirType(kind: HirTypeKind.Str, span: span)
             case ExprKind.BoolLit(_): HirType(kind: HirTypeKind.Bool, span: span)
+            case ExprKind.TupleLit(elements):
+                val tuple_elements: [Expr] = elements
+                if tuple_elements.len() == 0:
+                    return HirType(kind: HirTypeKind.Infer(0, 0), span: span)
+                var elem_types: [HirType] = []
+                for raw_elem in tuple_elements:
+                    val elem_expr: Expr = raw_elem
+                    val elem_ty = self.unannotated_tuple_const_elem_type_v1(elem_expr, span)
+                    if not hir_const_type_settled(elem_ty):
+                        return HirType(kind: HirTypeKind.Infer(0, 0), span: span)
+                    elem_types = elem_types.push(elem_ty)
+                HirType(kind: HirTypeKind.Tuple(elem_types), span: span)
             case ExprKind.Unary(op, operand):
                 val un_op: UnaryOp = op
                 val un_operand: Expr = operand
@@ -875,6 +897,111 @@ impl HirLowering:
         if hir_const_type_settled(settled): self.cast_typed_consts[symbol.id] = true
         settled
 
+    me lowered_param_default_type_v1(default_: HirExpr, span: Span) -> HirType:
+        """Type for an untyped parameter with a default expression.
+        Top-level scalar casts (`n = 10u8`, `n = 2 as f64`) stay `Infer`/`Any`
+        so callers passing wider scalars (`k(300)`) keep dynamic semantics;
+        a tuple default containing suffixed literals or numeric casts
+        (`n = (10u64, 1.5)`, `n = (10 as i32, 1.5)`) settles to its concrete
+        Tuple type so native tuple storage matches the parameter ABI.
+        A Unit-typed default (e.g. a call to a void/docstring function) never
+        settles a parameter to Unit, which would drop the LLVM parameter slot."""
+        val infer = HirType(kind: HirTypeKind.Infer(0, 0), span: span)
+        val without_casts = self.lowered_const_value_type(default_, span, false)
+        if hir_const_type_settled(without_casts):
+            match without_casts.kind:
+                case HirTypeKind.Unit: return infer
+                case _: return without_casts
+        match default_.kind:
+            case HirExprKind.TupleLit(_):
+                val with_casts = self.lowered_const_value_type(default_, span, true)
+                if hir_const_type_settled(with_casts) and not hir_type_has_optional_tuple_member_v1(with_casts):
+                    return with_casts
+            case _: ()
+        without_casts
+
+    me lowered_method_call_value_type_v1(receiver: HirExpr, method: text, resolution: MethodResolution, span: Span, with_casts: bool) -> HirType:
+        val infer = HirType(kind: HirTypeKind.Infer(0, 0), span: span)
+        match resolution:
+            case MethodResolution.InstanceMethod(_, method_id) | MethodResolution.StaticMethod(_, method_id):
+                if val minfo = self.symbols.get_symbol_raw(method_id.id):
+                    if minfo.generic_param_count == 0:
+                        if val mty = minfo.type_:
+                            match mty.kind:
+                                case HirTypeKind.Function(_, ret, _):
+                                    val ret_t: HirType = ret
+                                    match ret_t.kind:
+                                        case HirTypeKind.Unit: return infer
+                                        case _:
+                                            if hir_const_type_settled(ret_t): return ret_t
+                                case _: ()
+            case _: ()
+        match receiver.kind:
+            case HirExprKind.ArrayLit(_, _) | HirExprKind.ArrayRepeat(_, _, _):
+                match method:
+                    case "len": return HirType(kind: HirTypeKind.Int(64, true), span: span)
+                    case "is_empty" | "contains": return HirType(kind: HirTypeKind.Bool, span: span)
+                    case "join": return HirType(kind: HirTypeKind.Str, span: span)
+                    case _: ()
+            case HirExprKind.DictLit(_, _, _):
+                match method:
+                    case "len": return HirType(kind: HirTypeKind.Int(64, true), span: span)
+                    case "is_empty" | "has" | "contains" | "contains_key": return HirType(kind: HirTypeKind.Bool, span: span)
+                    case _: ()
+            case _: ()
+        val recv_ty = self.lowered_const_value_type(receiver, span, with_casts)
+        match recv_ty.kind:
+            case HirTypeKind.Str:
+                match method:
+                    case "trim" | "strip" | "trim_start" | "trim_left" | "trim_end" | "trim_right" | "trim_start_matches" | "trim_end_matches" | "to_lower" | "lower" | "to_upper" | "upper" | "replace" | "repeat" | "substring" | "slice" | "char_at":
+                        return HirType(kind: HirTypeKind.Str, span: span)
+                    case "len" | "byte_len" | "char_code_at" | "byte_at":
+                        return HirType(kind: HirTypeKind.Int(64, true), span: span)
+                    case "contains" | "starts_with" | "ends_with" | "is_empty":
+                        return HirType(kind: HirTypeKind.Bool, span: span)
+                    case "split" | "lines":
+                        return HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Str, span: span), None), span: span)
+                    case _: ()
+            case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
+                match method:
+                    case "len": return HirType(kind: HirTypeKind.Int(64, true), span: span)
+                    case "is_empty" | "contains": return HirType(kind: HirTypeKind.Bool, span: span)
+                    case "join": return HirType(kind: HirTypeKind.Str, span: span)
+                    case _: ()
+            case HirTypeKind.Dict(dk, dv):
+                match method:
+                    case "len": return HirType(kind: HirTypeKind.Int(64, true), span: span)
+                    case "is_empty" | "has" | "contains" | "contains_key": return HirType(kind: HirTypeKind.Bool, span: span)
+                    case "keys": if hir_const_type_settled(dk): return HirType(kind: HirTypeKind.Array(dk, None), span: span)
+                    case "values": if hir_const_type_settled(dv): return HirType(kind: HirTypeKind.Array(dv, None), span: span)
+                    case _: ()
+            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_):
+                match method:
+                    case "to_text" | "to_string": return HirType(kind: HirTypeKind.Str, span: span)
+                    case "to_f64": return HirType(kind: HirTypeKind.Float(64), span: span)
+                    case "to_i64": return HirType(kind: HirTypeKind.Int(64, true), span: span)
+                    case _: ()
+            case HirTypeKind.Bool | HirTypeKind.Char:
+                match method:
+                    case "to_text" | "to_string": return HirType(kind: HirTypeKind.Str, span: span)
+                    case _: ()
+            case HirTypeKind.Named(owner_sym, args):
+                if args.len() == 0:
+                    if val method_id = self.symbols.lookup_method_in_type_raw(owner_sym.id, method):
+                        if val minfo = self.symbols.get_symbol_raw(method_id.id):
+                            if minfo.generic_param_count == 0:
+                                if val mty = minfo.type_:
+                                    match mty.kind:
+                                        case HirTypeKind.Function(_, ret, _):
+                                            val ret_t: HirType = ret
+                                            match ret_t.kind:
+                                                case HirTypeKind.Unit: return infer
+                                                case _:
+                                                    if hir_const_type_settled(ret_t): return ret_t
+                                        case _: ()
+            case _: ()
+        infer
+
     me lowered_const_value_type(value: HirExpr, span: Span, with_casts: bool) -> HirType:
         """Type of an unannotated module global, settled from its LOWERED
         initializer when the shape alone (`unannotated_const_type`) cannot.
@@ -906,11 +1033,48 @@ impl HirLowering:
             return value.type_
         match value.kind:
             case HirExprKind.IntLit(_, suffix):
-                if suffix.?: infer else: HirType(kind: HirTypeKind.Int(64, true), span: span)
+                if val s = suffix:
+                    if with_casts:
+                        match s:
+                            case "i8": HirType(kind: HirTypeKind.Int(8, true), span: span)
+                            case "i16": HirType(kind: HirTypeKind.Int(16, true), span: span)
+                            case "i32": HirType(kind: HirTypeKind.Int(32, true), span: span)
+                            case "i64": HirType(kind: HirTypeKind.Int(64, true), span: span)
+                            case "u8": HirType(kind: HirTypeKind.Int(8, false), span: span)
+                            case "u16": HirType(kind: HirTypeKind.Int(16, false), span: span)
+                            case "u32": HirType(kind: HirTypeKind.Int(32, false), span: span)
+                            case "u64": HirType(kind: HirTypeKind.Int(64, false), span: span)
+                            case _: infer
+                    else:
+                        infer
+                else:
+                    HirType(kind: HirTypeKind.Int(64, true), span: span)
             case HirExprKind.FloatLit(_, suffix):
-                if suffix.?: infer else: HirType(kind: HirTypeKind.Float(64), span: span)
-            case HirExprKind.FloatLexeme(_, suffix):
-                if suffix.?: infer else: HirType(kind: HirTypeKind.Float(64), span: span)
+                if val s = suffix:
+                    if with_casts:
+                        match s:
+                            case "f32": HirType(kind: HirTypeKind.Float(32), span: span)
+                            case "f64": HirType(kind: HirTypeKind.Float(64), span: span)
+                            case _: infer
+                    else:
+                        infer
+                else:
+                    HirType(kind: HirTypeKind.Float(64), span: span)
+            case HirExprKind.FloatLexeme(lexeme, suffix):
+                if val s = suffix:
+                    if with_casts:
+                        match s:
+                            case "f32": HirType(kind: HirTypeKind.Float(32), span: span)
+                            case "f64": HirType(kind: HirTypeKind.Float(64), span: span)
+                            case _: infer
+                    else:
+                        infer
+                elif lexeme.ends_with("f32"):
+                    if with_casts: HirType(kind: HirTypeKind.Float(32), span: span) else: infer
+                elif lexeme.ends_with("f64"):
+                    if with_casts: HirType(kind: HirTypeKind.Float(64), span: span) else: infer
+                else:
+                    HirType(kind: HirTypeKind.Float(64), span: span)
             case HirExprKind.StringLit(_, _): HirType(kind: HirTypeKind.Str, span: span)
             case HirExprKind.BoolLit(_): HirType(kind: HirTypeKind.Bool, span: span)
             case HirExprKind.CharLit(_): HirType(kind: HirTypeKind.Char, span: span)
@@ -952,6 +1116,11 @@ impl HirLowering:
                             if val imported_inferred = self.lookup_imported_const_inferred_type(const_sym.id):
                                 if hir_const_type_settled(imported_inferred):
                                     return imported_inferred
+                        case SymbolKind.Function:
+                            if const_info.generic_param_count == 0:
+                                if val fn_type = const_info.type_:
+                                    if hir_const_type_settled(fn_type):
+                                        return fn_type
                         case _: ()
                 infer
             case HirExprKind.Binary(cat_op, cat_left, cat_right):
@@ -1020,6 +1189,25 @@ impl HirLowering:
                                 if hir_const_type_settled(ret_t): ret_t else: infer
                             case _: infer
                     case _: infer
+            case HirExprKind.MethodCall(mc_recv, mc_method, _, mc_res):
+                val recv_expr: HirExpr = mc_recv
+                self.lowered_method_call_value_type_v1(recv_expr, mc_method, mc_res, span, with_casts)
+            case HirExprKind.StaticCall(_, _, _, sc_res):
+                match sc_res:
+                    case MethodResolution.StaticMethod(_, method_id):
+                        if val minfo = self.symbols.get_symbol_raw(method_id.id):
+                            if minfo.generic_param_count == 0:
+                                if val mty = minfo.type_:
+                                    match mty.kind:
+                                        case HirTypeKind.Function(_, ret, _):
+                                            val ret_t: HirType = ret
+                                            match ret_t.kind:
+                                                case HirTypeKind.Unit: return infer
+                                                case _:
+                                                    if hir_const_type_settled(ret_t): return ret_t
+                                        case _: ()
+                    case _: ()
+                infer
             case HirExprKind.ArrayLit(elements, _):
                 # An empty literal has no element evidence; the configured
                 # empty-array default is a guess, not a declaration.

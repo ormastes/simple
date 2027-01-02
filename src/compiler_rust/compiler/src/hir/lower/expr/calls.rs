@@ -1565,11 +1565,7 @@ impl Lowerer {
 
             // Check for spawn
             if name == BUILTIN_SPAWN && args.len() == 1 && !has_user_binding {
-                let body_hir = Box::new(self.lower_expr(&args[0].value, ctx)?);
-                return Ok(HirExpr {
-                    kind: HirExprKind::ActorSpawn { body: body_hir },
-                    ty: TypeId::I64,
-                });
+                return self.lower_spawn(&args[0].value, ctx);
             }
 
             // Check for join
@@ -3331,7 +3327,7 @@ impl Lowerer {
         // Reorder named args to declared field slots and fill defaulted/omitted fields.
         let provided: Vec<(Option<&str>, &Expr)> = args.iter().map(|a| (a.name.as_deref(), &a.value)).collect();
         let (fields_hir, binding) = self.lower_struct_init_fields(name, struct_ty, &provided, None, ctx)?;
-        Ok(Self::finish_struct_init(struct_ty, fields_hir, binding))
+        Ok(self.instantiate_constructed(Self::finish_struct_init(struct_ty, fields_hir, binding)))
     }
 
     /// `T(args)` runs `T.__init__`, or a `new` of that arity without a return type
@@ -3408,7 +3404,7 @@ impl Lowerer {
             .map(|a| (a.name.as_deref(), &a.value))
             .collect();
         let (fields_hir, binding) = self.lower_struct_init_fields(name, struct_ty, &provided, Some(base), ctx)?;
-        Ok(Self::finish_struct_init(struct_ty, fields_hir, binding))
+        Ok(self.instantiate_constructed(Self::finish_struct_init(struct_ty, fields_hir, binding)))
     }
 
     pub(super) fn lower_bitfield_constructor(

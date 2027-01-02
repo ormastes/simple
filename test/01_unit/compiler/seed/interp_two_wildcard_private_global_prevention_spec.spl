@@ -1,0 +1,358 @@
+# Prevention spec for interp_two_wildcard_owners_private_global_silent_2026-12-31
+#
+# Prevents false positives and edge-case regressions across both
+# `--mode=interpreter` and strict `--mode=jit`:
+# - unused `_tmp` with two wildcard imports succeeds,
+# - local `var _tmp`, parameter `_tmp`, and `for _tmp` shadow cleanly,
+# - module's own `var _tmp` / `val _tmp` shadow cleanly,
+# - explicit `use left.{_tmp}` disambiguates in either order,
+# - single wildcard owner `use left.*` still writes `left._tmp` even with an
+#   unrelated colliding module in the program,
+# - duplicate `use left.*` of the same owner is not ambiguous,
+# - mixed `var`/`val` private globals across two wildcard imports refuse.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_write, file_delete, file_exists, dir_create_all, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+fn run_both_modes_prev(seed_bin: text, entry: text) -> (i64, text, text, i64, text, text):
+    val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+    val prev_mode = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+    val prev_entry = env_get("SIMPLE_JIT_SCRIPT_ENTRY") ?? ""
+    val prev_strict = env_get("SIMPLE_JIT_STRICT") ?? ""
+    val prev_strict_all = env_get("SIMPLE_JIT_STRICT_ALL") ?? ""
+
+    env_set("SIMPLE_RUST_SEED_WARNING", "0")
+    env_set("SIMPLE_EXECUTION_MODE", "interpreter")
+    env_set("SIMPLE_JIT_SCRIPT_ENTRY", "")
+    env_set("SIMPLE_JIT_STRICT", "")
+    env_set("SIMPLE_JIT_STRICT_ALL", "")
+    val (i_out, i_err, i_code) = process_run_bounded(seed_bin, ["run", "--mode=interpreter", entry], 30000, 65536)
+
+    env_set("SIMPLE_EXECUTION_MODE", "jit")
+    env_set("SIMPLE_JIT_SCRIPT_ENTRY", "1")
+    env_set("SIMPLE_JIT_STRICT", "1")
+    env_set("SIMPLE_JIT_STRICT_ALL", "1")
+    val (j_out, j_err, j_code) = process_run_bounded(seed_bin, ["run", "--mode=jit", entry], 30000, 65536)
+
+    env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+    env_set("SIMPLE_EXECUTION_MODE", prev_mode)
+    env_set("SIMPLE_JIT_SCRIPT_ENTRY", prev_entry)
+    env_set("SIMPLE_JIT_STRICT", prev_strict)
+    env_set("SIMPLE_JIT_STRICT_ALL", prev_strict_all)
+    (i_code, i_out.trim(), i_out + i_err, j_code, j_out.trim(), j_out + j_err)
+
+describe "Seed two wildcard owners private global prevention":
+    it "pins all disambiguation, shadowing, and mixed-kind regressions in Rust integration tests":
+        val test_rs = file_read("src/compiler_rust/compiler/tests/interp_two_wildcard_private_global.rs")
+        expect(test_rs).to_contain("fn unused_private_global_with_two_wildcards_succeeds()")
+        expect(test_rs).to_contain("fn own_module_and_local_declarations_shadow_two_wildcards()")
+        expect(test_rs).to_contain("fn explicit_import_disambiguates_in_both_orders()")
+        expect(test_rs).to_contain("fn single_wildcard_owner_duplicate_and_diamond_reexport_succeed()")
+        expect(test_rs).to_contain("fn mixed_var_val_const_static_private_globals_refused()")
+        expect(test_rs).to_contain("fn facade_selective_disambiguates_and_ambiguous_facade_refuses()")
+        expect(test_rs).to_contain("fn direct_call_on_ambiguous_private_global_callable_refused()")
+        expect(test_rs).to_contain("fn nested_field_and_indexed_field_assignments_refused()")
+        expect(test_rs).to_contain("fn hoisted_local_does_not_bypass_ambiguity_before_decl_while_nil_local_succeeds()")
+        expect(test_rs).to_contain("fn function_local_use_explicit_writes_through_and_local_wildcards_refuse()")
+        expect(test_rs).to_contain("fn function_local_use_does_not_leak_across_sibling_functions()")
+        expect(test_rs).to_contain("fn block_closure_lambda_and_if_local_use_parity()")
+        expect(test_rs).to_contain("fn lazy_wildcard_imports_refuse_ambiguity_and_single_owner_writes_through()")
+        expect(test_rs).to_contain("fn unflattened_local_use_isolated_from_flattened_toplevel_owner()")
+        expect(test_rs).to_contain("fn entry_top_level_lambdas_and_lazy_lambdas_refuse_ambiguity()")
+        expect(test_rs).to_contain("fn block_and_closure_local_use_writeback_without_cross_owner_corruption()")
+        expect(test_rs).to_contain("fn function_local_use_allowed_alongside_enclosing_selective_import()")
+        expect(test_rs).to_contain("fn unflattened_local_use_dynamic_inits_and_helper_fns_in_jit()")
+        expect(test_rs).to_contain("fn block_scoped_local_use_does_not_leak_across_branches_or_outer_scope()")
+        expect(test_rs).to_contain("fn tuple_destructuring_assignment_refuses_ambiguity_and_writes_back_disambiguated()")
+        expect(test_rs).to_contain("fn unflattened_local_use_helper_fn_preserves_owner_and_private_visibility()")
+        expect(test_rs).to_contain("fn imported_module_toplevel_disambiguated_write_under_lazy_and_local_use()")
+        expect(test_rs).to_contain("fn unflattened_local_use_private_call_refused_and_wildcard_pub_not_poisoned()")
+        expect(test_rs).to_contain("fn lazy_tuple_assignment_in_block_closure_and_unflattened_toplevel_non_ident_ambiguity()")
+        expect(test_rs).to_contain("fn order_independent_unflattened_callable_and_private_glob_non_shadowing()")
+        expect(test_rs).to_contain("fn unflattened_facade_lazy_glob_no_sibling_leak_and_own_fn_precedence()")
+        expect(test_rs).to_contain("fn block_scoped_local_use_callable_and_call_site_candidate_precedence()")
+        expect(test_rs).to_contain("fn block_lifo_shadow_unwind_and_local_use_preserves_params_and_enclosing_locals()")
+        expect(test_rs).to_contain("fn local_use_preserves_params_locals_and_handles_hoisted_let_after_use()")
+
+    it "preserves unused, local/own shadowing, explicit disambiguation, single/duplicate owner, and rejects var/val mix":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val dir = "build/_lanez4_two_wildcard_prev"
+            dir_create_all(dir)
+            val left_p = dir + "/left.spl"
+            val right_p = dir + "/right.spl"
+            val right_val_p = dir + "/right_val.spl"
+            val filler_p = dir + "/filler.spl"
+            val entry_p = dir + "/main.spl"
+
+            file_write(left_p, "var _tmp: i64 = 10\npub fn owner_tmp() -> i64:\n    _tmp\n")
+            file_write(right_p, "var _tmp: i64 = 20\npub fn right_tmp() -> i64:\n    _tmp\n")
+            file_write(right_val_p, "val _tmp: i64 = 20\npub fn right_val_tmp() -> i64:\n    _tmp\n")
+
+            val main_std = "use filler." + r"{" + "work" + r"}" + "\nuse left." + r"{" + "owner_tmp" + r"}" + "\nuse right." + r"{" + "right_tmp" + r"}" + "\nfn main():\n    val w = work()\n    print(w.to_string() + \",\" + owner_tmp().to_string() + \",\" + right_tmp().to_string())\n"
+
+            # 1. Unused `_tmp` with two wildcard imports succeeds
+            file_write(filler_p, "use left.*\nuse right.*\npub fn work() -> i64:\n    owner_tmp() + right_tmp()\n")
+            file_write(entry_p, main_std)
+            val (i1, io1, _, j1, jo1, _) = run_both_modes_prev(seed_bin, entry_p)
+            expect(i1).to_equal(0)
+            expect(io1).to_equal("30,10,20")
+            expect(j1).to_equal(0)
+            expect(jo1).to_equal("30,10,20")
+
+            # 2. Local `var _tmp`, param `_tmp`, and `for _tmp` shadow cleanly
+            file_write(filler_p, "use left.*\nuse right.*\nfn add_param(_tmp: i64) -> i64:\n    _tmp + 1\npub fn work() -> i64:\n    var _tmp: i64 = 5\n    _tmp += 2\n    var acc: i64 = _tmp\n    for _tmp in [1, 2, 3]:\n        acc += _tmp\n    acc + add_param(4)\n")
+            file_write(entry_p, main_std)
+            val (i2, io2, _, j2, jo2, _) = run_both_modes_prev(seed_bin, entry_p)
+            expect(i2).to_equal(0)
+            expect(io2).to_equal("18,10,20")
+            expect(j2).to_equal(0)
+            expect(jo2).to_equal("18,10,20")
+
+            # 3. Module's own `var _tmp` shadows cleanly
+            file_write(filler_p, "use left.*\nuse right.*\nvar _tmp: i64 = 5\npub fn work() -> i64:\n    _tmp = 9\n    _tmp\n")
+            file_write(entry_p, main_std)
+            val (i3, io3, _, j3, jo3, _) = run_both_modes_prev(seed_bin, entry_p)
+            expect(i3).to_equal(0)
+            expect(io3).to_equal("9,10,20")
+            expect(j3).to_equal(0)
+            expect(jo3).to_equal("9,10,20")
+
+            # 4. Explicit `use left.{_tmp}` before `use right.*` disambiguates to left
+            file_write(filler_p, "use left." + r"{" + "_tmp" + r"}" + "\nuse right.*\npub fn work() -> i64:\n    _tmp = 1\n    _tmp + 1\n")
+            file_write(entry_p, main_std)
+            val (i4, io4, _, j4, jo4, _) = run_both_modes_prev(seed_bin, entry_p)
+            expect(i4).to_equal(0)
+            expect(io4).to_equal("2,1,20")
+            expect(j4).to_equal(0)
+            expect(jo4).to_equal("2,1,20")
+
+            # 5. Explicit `use left.{_tmp}` after `use left.*` and `use right.*` disambiguates to left
+            file_write(filler_p, "use left.*\nuse right.*\nuse left." + r"{" + "_tmp" + r"}" + "\npub fn work() -> i64:\n    _tmp = 1\n    _tmp + 1\n")
+            file_write(entry_p, main_std)
+            val (i5, io5, _, j5, jo5, _) = run_both_modes_prev(seed_bin, entry_p)
+            expect(i5).to_equal(0)
+            expect(io5).to_equal("2,1,20")
+            expect(j5).to_equal(0)
+            expect(jo5).to_equal("2,1,20")
+
+            # 6. Single wildcard owner `use left.*` still writes `left._tmp`
+            file_write(filler_p, "use left.*\npub fn work() -> i64:\n    _tmp = 1\n    _tmp + 1\n")
+            file_write(entry_p, main_std)
+            val (i6, io6, _, j6, jo6, _) = run_both_modes_prev(seed_bin, entry_p)
+            expect(i6).to_equal(0)
+            expect(io6).to_equal("2,1,20")
+            expect(j6).to_equal(0)
+            expect(jo6).to_equal("2,1,20")
+
+            # 7. Duplicate `use left.*` of the same owner is not ambiguous
+            file_write(filler_p, "use left.*\nuse left.*\npub fn work() -> i64:\n    _tmp = 1\n    _tmp + 1\n")
+            file_write(entry_p, main_std)
+            val (i7, io7, _, j7, jo7, _) = run_both_modes_prev(seed_bin, entry_p)
+            expect(i7).to_equal(0)
+            expect(io7).to_equal("2,1,20")
+            expect(j7).to_equal(0)
+            expect(jo7).to_equal("2,1,20")
+
+            # 8. Mixed `var` (left) + `val` (right_val) private globals refuse as ambiguous
+            file_write(filler_p, "use left.*\nuse right_val.*\npub fn work() -> i64:\n    _tmp + 1\n")
+            file_write(entry_p, "use filler." + r"{" + "work" + r"}" + "\nfn main():\n    print(work())\n")
+            val (i8, _, im8, j8, _, jm8) = run_both_modes_prev(seed_bin, entry_p)
+            val expected = "ambiguous private global `_tmp` must be imported explicitly"
+            expect(i8 != 0).to_equal(true)
+            expect(im8).to_contain(expected)
+            expect(j8 != 0).to_equal(true)
+            expect(jm8).to_contain(expected)
+
+            # 9. Re-export facade selective import `use facade_l.{_tmp}` + `use right.*` disambiguates to left
+            val facade_l_p = dir + "/facade_l.spl"
+            file_write(facade_l_p, "export use left.*\n")
+            file_write(filler_p, "use facade_l." + r"{" + "_tmp" + r"}" + "\nuse right.*\npub fn work() -> i64:\n    _tmp = 7\n    _tmp\n")
+            file_write(entry_p, main_std)
+            val (i9, io9, _, j9, jo9, _) = run_both_modes_prev(seed_bin, entry_p)
+            expect(i9).to_equal(0)
+            expect(io9).to_equal("7,7,20")
+            expect(j9).to_equal(0)
+            expect(jo9).to_equal("7,7,20")
+
+            # 10. Function-body local explicit `use left.{_tmp}; _tmp = 8` writes through to left in both modes
+            file_write(filler_p, "use left.*\nuse right.*\npub fn work() -> i64:\n    use left." + r"{" + "_tmp" + r"}" + "\n    _tmp = 8\n    _tmp\n")
+            file_write(entry_p, main_std)
+            val (i10, io10, _, j10, jo10, _) = run_both_modes_prev(seed_bin, entry_p)
+            expect(i10).to_equal(0)
+            expect(io10).to_equal("8,8,20")
+            expect(j10).to_equal(0)
+            expect(jo10).to_equal("8,8,20")
+
+            # 11. Local `val _tmp: i64? = nil` shadows cleanly
+            file_write(filler_p, "use left.*\nuse right.*\npub fn work() -> i64:\n    val _tmp: i64? = nil\n    _tmp ?? 7\n")
+            file_write(entry_p, main_std)
+            val (i11, io11, _, j11, jo11, _) = run_both_modes_prev(seed_bin, entry_p)
+            expect(i11).to_equal(0)
+            expect(io11).to_equal("7,10,20")
+            expect(j11).to_equal(0)
+            expect(jo11).to_equal("7,10,20")
+
+            # 12. Function-body `use facade_l.{_tmp}; _tmp = 8` disambiguates to left in both modes
+            file_write(filler_p, "use left.*\nuse right.*\npub fn work() -> i64:\n    use facade_l." + r"{" + "_tmp" + r"}" + "\n    _tmp = 8\n    _tmp\n")
+            file_write(entry_p, main_std)
+            val (i12, io12, _, j12, jo12, _) = run_both_modes_prev(seed_bin, entry_p)
+            expect(i12).to_equal(0)
+            expect(io12).to_equal("8,8,20")
+            expect(j12).to_equal(0)
+            expect(jo12).to_equal("8,8,20")
+
+            # 13. Sibling function `use left.*` does not leak into sibling `use right.*`
+            file_write(filler_p, "fn first() -> i64:\n    use left.*\n    0\npub fn work() -> i64:\n    use right.*\n    val z = first()\n    _tmp = 7\n    _tmp + z\n")
+            file_write(entry_p, "use filler." + r"{" + "work" + r"}" + "\nfn main():\n    print(work())\n")
+            val (i13, io13, _, j13, jo13, _) = run_both_modes_prev(seed_bin, entry_p)
+            expect(i13).to_equal(0)
+            expect(io13).to_equal("7")
+            expect(j13).to_equal(0)
+            expect(jo13).to_equal("7")
+
+            # 14. Lambda explicit `use left.{_tmp}` & `use facade_l.{_tmp}` disambiguate and write back
+            file_write(filler_p, "use left.*\nuse right.*\npub fn work() -> i64:\n    val f = \\:\n        use facade_l." + r"{" + "_tmp" + r"}" + "\n        _tmp = 8\n        _tmp\n    f()\n")
+            file_write(entry_p, main_std)
+            val (i14, io14, _, j14, jo14, _) = run_both_modes_prev(seed_bin, entry_p)
+            expect(i14).to_equal(0)
+            expect(io14).to_equal("8,8,20")
+            expect(j14).to_equal(0)
+            expect(jo14).to_equal("8,8,20")
+
+            # 15. Single `use lazy left.*` writes through to `left._tmp`
+            file_write(filler_p, "use lazy left.*\npub fn work() -> i64:\n    _tmp = 9\n    _tmp\n")
+            file_write(entry_p, "use filler." + r"{" + "work" + r"}" + "\nuse left." + r"{" + "owner_tmp" + r"}" + "\nfn main():\n    val w = work()\n    print(w.to_string() + \",\" + owner_tmp().to_string())\n")
+            val (i15, io15, _, j15, jo15, _) = run_both_modes_prev(seed_bin, entry_p)
+            expect(i15).to_equal(0)
+            expect(io15).to_equal("9,9")
+            expect(j15).to_equal(0)
+            expect(jo15).to_equal("9,9")
+
+            # 16. Unflattened function-body `use right.{_tmp}` alongside flattened top-level `use left.*` (write + read-before-write)
+            val main_left_only = "use filler." + r"{" + "work" + r"}" + "\nuse left." + r"{" + "owner_tmp" + r"}" + "\nfn main():\n    val w = work()\n    print(w.to_string() + \",\" + owner_tmp().to_string())\n"
+            file_write(filler_p, "use left.*\npub fn work() -> i64:\n    use right." + r"{" + "_tmp" + r"}" + "\n    _tmp = 99\n    _tmp\n")
+            file_write(entry_p, main_left_only)
+            val (i16a, io16a, _, j16a, jo16a, _) = run_both_modes_prev(seed_bin, entry_p)
+            expect(i16a).to_equal(0)
+            expect(io16a).to_equal("99,10")
+            expect(j16a).to_equal(0)
+            expect(jo16a).to_equal("99,10")
+
+            file_write(filler_p, "use left.*\npub fn work() -> i64:\n    use right." + r"{" + "_tmp" + r"}" + "\n    _tmp\n")
+            file_write(entry_p, main_left_only)
+            val (i16b, io16b, _, j16b, jo16b, _) = run_both_modes_prev(seed_bin, entry_p)
+            expect(i16b).to_equal(0)
+            expect(io16b).to_equal("20,10")
+            expect(j16b).to_equal(0)
+            expect(jo16b).to_equal("20,10")
+
+            # 17. `if`-expr, `.map` lambda, and entry-level lambda `use left.{_tmp}` write back `left._tmp` without corrupting `right._tmp`
+            file_write(filler_p, "use left.*\nuse right.*\npub fn work() -> i64:\n    val x = if true:\n        use left." + r"{" + "_tmp" + r"}" + "\n        _tmp = 8\n        _tmp\n    else:\n        0\n    x\n")
+            file_write(entry_p, main_std)
+            val (i17a, io17a, _, j17a, jo17a, _) = run_both_modes_prev(seed_bin, entry_p)
+            expect(i17a).to_equal(0)
+            expect(io17a).to_equal("8,8,20")
+            expect(j17a).to_equal(0)
+            expect(jo17a).to_equal("8,8,20")
+
+            file_write(filler_p, "use left.*\nuse right.*\npub fn work() -> i64:\n    val xs = [1].map(\\x:\n        use left." + r"{" + "_tmp" + r"}" + "\n        _tmp = 8\n        _tmp + x - 1\n    )\n    xs[0]\n")
+            file_write(entry_p, main_std)
+            val (i17b, io17b, _, j17b, jo17b, _) = run_both_modes_prev(seed_bin, entry_p)
+            expect(i17b).to_equal(0)
+            expect(io17b).to_equal("8,8,20")
+            expect(j17b).to_equal(0)
+            expect(jo17b).to_equal("8,8,20")
+
+            file_write(entry_p, "use left.*\nuse right.*\nval f = \\:\n    use left." + r"{" + "_tmp" + r"}" + "\n    _tmp = 8\n    _tmp\nval w = f()\nprint(w.to_string() + \",\" + owner_tmp().to_string() + \",\" + right_tmp().to_string())\n")
+            val (i17c, io17c, _, _, _, _) = run_both_modes_prev(seed_bin, entry_p)
+            expect(i17c).to_equal(0)
+            expect(io17c).to_equal("8,8,20")
+
+            file_write(entry_p, "use left.*\nuse right.*\nfn main():\n    val f = \\:\n        use left." + r"{" + "_tmp" + r"}" + "\n        _tmp = 8\n        _tmp\n    val w = f()\n    print(w.to_string() + \",\" + owner_tmp().to_string() + \",\" + right_tmp().to_string())\n")
+            val (i17d, io17d, _, j17d, jo17d, _) = run_both_modes_prev(seed_bin, entry_p)
+            expect(i17d).to_equal(0)
+            expect(io17d).to_equal("8,8,20")
+            expect(j17d).to_equal(0)
+            expect(jo17d).to_equal("8,8,20")
+
+            # 18. Function-local `use left.{_tmp}` allowed alongside enclosing `use left.{owner_tmp}`
+            file_write(filler_p, "use left." + r"{" + "owner_tmp" + r"}" + "\npub fn work() -> i64:\n    use left." + r"{" + "_tmp" + r"}" + "\n    _tmp = 8\n    _tmp\n")
+            file_write(entry_p, main_left_only)
+            val (i18, io18, _, j18, jo18, _) = run_both_modes_prev(seed_bin, entry_p)
+            expect(i18).to_equal(0)
+            expect(io18).to_equal("8,8")
+            expect(j18).to_equal(0)
+            expect(jo18).to_equal("8,8")
+
+            # 19. Unflattened right dynamic initializers (`_base + 10`, `init_val()`, unimported `_other = init_val()`)
+            val left_dyn_p = dir + "/left_dyn.spl"
+            val right_dyn_p = dir + "/right_dyn.spl"
+            file_write(left_dyn_p, "var _base: i64 = 900\nvar _tmp: i64 = 2\npub fn read_l() -> i64:\n    _tmp\n")
+            file_write(filler_p, "use left_dyn.*\npub fn work() -> i64:\n    use right_dyn." + r"{" + "_tmp" + r"}" + "\n    _tmp\n")
+            val main_dyn = "use filler." + r"{" + "work" + r"}" + "\nuse left_dyn." + r"{" + "read_l" + r"}" + "\nfn main():\n    val w = work()\n    print(w.to_string() + \",\" + read_l().to_string())\n"
+            file_write(entry_p, main_dyn)
+            for r_src in [
+                "val _base: i64 = 10\nvar _tmp: i64 = _base + 10\n",
+                "fn init_val() -> i64:\n    20\nvar _tmp: i64 = init_val()\n",
+                "fn init_val() -> i64:\n    20\nvar _other: i64 = init_val()\nvar _tmp: i64 = 20\n",
+                "val _base: i64 = 10\nfn init_val() -> i64:\n    _base + 10\nvar _tmp: i64 = init_val()\n",
+                "fn helper2() -> i64:\n    20\nfn init_val() -> i64:\n    helper2()\nvar _tmp: i64 = init_val()\n",
+            ]:
+                file_write(right_dyn_p, r_src)
+                val (i19, io19, _, j19, jo19, _) = run_both_modes_prev(seed_bin, entry_p)
+                expect(i19).to_equal(0)
+                expect(io19).to_equal("20,2")
+                expect(j19).to_equal(0)
+                expect(jo19).to_equal("20,2")
+            file_delete(right_dyn_p)
+            file_delete(left_dyn_p)
+
+            # 20. Cross-directory unflattened `sub_b/right.spl` private `init_val()` vs `sub_a/left.spl` private `init_val()`
+            val sub_a_dir = dir + "/sub_a"
+            val sub_b_dir = dir + "/sub_b"
+            dir_create_all(sub_a_dir)
+            dir_create_all(sub_b_dir)
+            val sub_a_p = sub_a_dir + "/left_cd.spl"
+            val sub_b_p = sub_b_dir + "/right_cd.spl"
+            file_write(sub_a_p, "fn init_val() -> i64:\n    900\nvar _tmp: i64 = 2\npub fn read_l() -> i64:\n    _tmp\n")
+            file_write(sub_b_p, "fn init_val() -> i64:\n    20\nvar _tmp: i64 = init_val()\n")
+            file_write(filler_p, "use sub_a.left_cd.*\npub fn work() -> i64:\n    use sub_b.right_cd." + r"{" + "_tmp" + r"}" + "\n    _tmp\n")
+            file_write(entry_p, "use filler." + r"{" + "work" + r"}" + "\nuse sub_a.left_cd." + r"{" + "read_l" + r"}" + "\nfn main():\n    val w = work()\n    print(w.to_string() + \",\" + read_l().to_string())\n")
+            val (i20, io20, _, j20, jo20, _) = run_both_modes_prev(seed_bin, entry_p)
+            expect(i20).to_equal(0)
+            expect(io20).to_equal("20,2")
+            expect(j20).to_equal(0)
+            expect(jo20).to_equal("20,2")
+            file_delete(sub_b_p)
+            file_delete(sub_a_p)
+
+            # 21. Disambiguated top-level tuple destructuring `(_tmp, y) = (8, 9)` writes back to `left._tmp`
+            file_write(entry_p, "use left.*\nuse right.*\nuse left." + r"{" + "_tmp" + r"}" + "\nvar y: i64 = 0\n(_tmp, y) = (8, 9)\nprint(_tmp.to_string() + \",\" + owner_tmp().to_string() + \",\" + right_tmp().to_string())\n")
+            val (i21, io21, _, j21, jo21, _) = run_both_modes_prev(seed_bin, entry_p)
+            expect(i21).to_equal(0)
+            expect(io21).to_equal("8,8,20")
+            expect(j21).to_equal(0)
+            expect(jo21).to_equal("8,8,20")
+
+            # 22. Imported module top-level disambiguated write under `use lazy mid.{read_m}`
+            file_write(filler_p, "use left.*\nuse right.*\nuse left." + r"{" + "_tmp" + r"}" + "\n_tmp = 8\npub fn read_m() -> i64:\n    _tmp\n")
+            file_write(entry_p, "use left." + r"{" + "owner_tmp" + r"}" + "\nuse right." + r"{" + "right_tmp" + r"}" + "\nuse lazy filler." + r"{" + "read_m" + r"}" + "\nfn main():\n    val m = read_m()\n    print(m.to_string() + \",\" + owner_tmp().to_string() + \",\" + right_tmp().to_string())\n")
+            val (i22, io22, _, j22, jo22, _) = run_both_modes_prev(seed_bin, entry_p)
+            expect(i22).to_equal(0)
+            expect(io22).to_equal("8,8,20")
+            expect(j22).to_equal(0)
+            expect(jo22).to_equal("8,8,20")
+
+            file_delete(facade_l_p)
+            file_delete(entry_p)
+            file_delete(filler_p)
+            file_delete(right_val_p)
+            file_delete(right_p)
+            file_delete(left_p)
+        else:
+            val lowerer_rs = file_read("src/compiler_rust/compiler/src/hir/lower/lowerer.rs")
+            expect(lowerer_rs).to_contain("fn flatten_glob_global_declarers(")

@@ -1,0 +1,52 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/80.driver/cache/journal/checkpoint_superblock_v1.spl
+"""
+`x?` leaves the function with the absent value of `x`. In a function that
+declares neither an optional nor a Result, the caller then reads that absent
+value as the declared type. The type check refuses the form
+(`[E-RETURN-TYPE] (?)`), also behind a test that `x` is present; the Rust seed
+runs it. `checkpoint_superblock_v1.spl` held it four times, so a self-hosted
+compiler refused every program that reaches the cache journal.
+Bug: question_mark_in_plain_return_function_2026-12-31
+"""
+
+use std.spec.{describe, it, expect, before_each}
+use std.io_runtime.{file_read}
+use std.nogc_async_mut.io.env_ops.{env_set}
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+
+val QP_PRE = "struct Slot:\n    n: i64\n\nenum State:\n    Empty\n    Selected(Slot)\n\nclass Box:\n    slot: Slot?\n\n"
+
+fn qp_refusals(source: text, path: text) -> i64:
+    var lowering = HirLowering.with_filename(path)
+    val receipt = collect_module_fn_value_receipt_v1("qp", lowering.lower_module(parse_and_build_module(source, path)))
+    var count = 0
+    for line in receipt.errors:
+        if line.contains("[E-RETURN-TYPE] (?)"): count = count + 1
+    count
+
+fn qp_form(body: text) -> i64:
+    qp_refusals(QP_PRE + body + "\n", "form.spl")
+
+describe "a question mark in a function that declares a plain result":
+    before_each:
+        env_set("SIMPLE_OPTION_CENSUS", "0")
+        env_set("SIMPLE_BOOTSTRAP", "0")
+
+    it "is refused, also behind a test that the value is present":
+        expect(qp_form("fn pick(b: Box, ok: bool) -> State:\n    if ok:\n        val s = b.slot?\n        return State.Selected(s)\n    State.Empty")).to_equal(1)
+        expect(qp_form("fn pick(b: Box, ok: bool) -> State:\n    if ok: return State.Selected(b.slot?)\n    State.Empty")).to_equal(1)
+
+    it "is accepted where the function can carry the absent value":
+        expect(qp_form("fn pick(b: Box) -> State?:\n    val s = b.slot?\n    Some(State.Selected(s))")).to_equal(0)
+
+    it "is not needed: a match or unwrap opens the value":
+        expect(qp_form("fn pick(b: Box, ok: bool) -> State:\n    if ok: return State.Selected(b.slot.unwrap())\n    State.Empty")).to_equal(0)
+        expect(qp_form("fn pick(b: Box) -> State:\n    val s = match b.slot:\n        case Some(slot): slot\n        case None: return State.Empty\n    State.Selected(s)")).to_equal(0)
+
+    it "is gone from the checkpoint superblock":
+        val path = "src/compiler/80.driver/cache/journal/checkpoint_superblock_v1.spl"
+        expect(qp_refusals(file_read(path), path)).to_equal(0)

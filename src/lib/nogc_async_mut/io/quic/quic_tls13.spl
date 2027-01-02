@@ -37,13 +37,23 @@ val QTLS_EXT_KEY_SHARE: i64 = 0x0033
 val QTLS_EXT_QUIC_TP: i64 = 0x0039
 val QTLS_TP_ORIG_DCID: i64 = 0x00
 val QTLS_TP_MAX_IDLE: i64 = 0x01
+val QTLS_TP_MAX_UDP_PAYLOAD: i64 = 0x03
 val QTLS_TP_MAX_DATA: i64 = 0x04
 val QTLS_TP_MAX_STREAM_BIDI_L: i64 = 0x05
 val QTLS_TP_MAX_STREAM_BIDI_R: i64 = 0x06
 val QTLS_TP_MAX_STREAM_UNI: i64 = 0x07
 val QTLS_TP_MAX_STREAMS_BIDI: i64 = 0x08
 val QTLS_TP_MAX_STREAMS_UNI: i64 = 0x09
+val QTLS_TP_NO_MIGRATION: i64 = 0x0c
+val QTLS_TP_ACK_EXPONENT: i64 = 0x0a
+val QTLS_TP_ACK_DELAY: i64 = 0x0b
+val QTLS_TP_CID_LIMIT: i64 = 0x0e
 val QTLS_TP_INITIAL_SCID: i64 = 0x0f
+# The original and the retried connection id, the reset token and the preferred address.
+val QTLS_TP_OF_SERVER: [i64] = [0x00, 0x10, 0x02, 0x0d]
+# A longer datagram is dropped unread.
+val QUIC_MAX_DATAGRAM: i64 = 1500
+export QUIC_MAX_DATAGRAM
 val QTLS_STAGE_FAILED: i64 = -1
 val QTLS_STAGE_INIT: i64 = 0
 val QTLS_STAGE_WAIT_EE: i64 = 1
@@ -73,6 +83,21 @@ class QuicTls13FlightChunk:
     level: QuicEncryptionLevel
     raw_msg: [u8]
 
+class QuicPeerLimits:
+    """What the peer lets this side send, as its transport parameters tell it. One
+    that it leaves out is 0 (RFC 9000 §18.2)."""
+    max_data: i64
+    # For streams that the peer has opened, for those of this side, and for
+    # unidirectional ones.
+    stream_data_of_peer: i64
+    stream_data_of_own: i64
+    stream_data_uni: i64
+    streams_bidi: i64
+    streams_uni: i64
+
+fn _qtls_no_limits() -> QuicPeerLimits:
+    QuicPeerLimits(max_data: 0, stream_data_of_peer: 0, stream_data_of_own: 0, stream_data_uni: 0, streams_bidi: 0, streams_uni: 0)
+
 class QuicTls13Step:
     outbound: [QuicTls13FlightChunk]
     install_handshake_keys: bool
@@ -83,8 +108,6 @@ class QuicTls13Step:
     server_app_keys: QuicPacketKeys?
     handshake_complete: bool
     peer_idle_timeout_ms: i64
-    peer_max_data: i64
-    peer_max_streams_bidi: i64
     error: text
 
 class QuicTls13Machine:
@@ -103,16 +126,14 @@ class QuicTls13Machine:
     peer_alpn: text
     peer_scid: [u8]
     peer_idle_timeout_ms: i64
-    peer_max_data: i64
-    peer_max_streams_bidi: i64
+    peer_limits: QuicPeerLimits
     error: text
 
 class _QtlsTpParsed:
     has_scid: bool
     scid: [u8]
     idle_ms: i64
-    max_data: i64
-    max_streams_bidi: i64
+    limits: QuicPeerLimits
 
 class _QtlsExt:
     ext_type: i64
@@ -194,15 +215,14 @@ fn _qtls_new_machine(cfg: QuicTls13Config, st: QuicTlsState) -> QuicTls13Machine
         client_random: [], server_random: [], ephemeral_scalar: [], ephemeral_pub: [],
         transcript: [], handshake_secret: [], client_hs_traffic: [], server_hs_traffic: [],
         peer_leaf_pub: [], peer_alpn: "", peer_scid: [],
-        peer_idle_timeout_ms: 0, peer_max_data: 0, peer_max_streams_bidi: 0, error: ""
+        peer_idle_timeout_ms: 0, peer_limits: _qtls_no_limits(), error: ""
     )
 
 fn _qtls_empty_step() -> QuicTls13Step:
     QuicTls13Step(
         outbound: [], install_handshake_keys: false, client_hs_keys: None, server_hs_keys: None,
         install_app_keys: false, client_app_keys: None, server_app_keys: None,
-        handshake_complete: false, peer_idle_timeout_ms: 0, peer_max_data: 0,
-        peer_max_streams_bidi: 0, error: ""
+        handshake_complete: false, peer_idle_timeout_ms: 0, error: ""
     )
 
 fn _qtls_fail(machine: QuicTls13Machine, reason: text) -> (QuicTls13Machine, QuicTls13Step):
@@ -270,6 +290,8 @@ fn _qtls_encode_tp(cfg: QuicTls13Config) -> [u8]:
     if cfg.is_server and cfg.local_cid.len() > 0:
         _qtls_push_tp_b(out, QTLS_TP_ORIG_DCID, cfg.local_cid)
     _qtls_push_tp_v(out, QTLS_TP_MAX_IDLE, if cfg.max_idle_timeout_ms > 0: cfg.max_idle_timeout_ms else: 30000)
+    _qtls_push_tp_v(out, QTLS_TP_MAX_UDP_PAYLOAD, QUIC_MAX_DATAGRAM)
+    _qtls_push_tp_b(out, QTLS_TP_NO_MIGRATION, [])
     _qtls_push_tp_v(out, QTLS_TP_MAX_DATA, if cfg.initial_max_data > 0: cfg.initial_max_data else: 1048576)
     val msd = if cfg.initial_max_stream_data > 0: cfg.initial_max_stream_data else: 262144
     _qtls_push_tp_v(out, QTLS_TP_MAX_STREAM_BIDI_L, msd)
@@ -281,13 +303,13 @@ fn _qtls_encode_tp(cfg: QuicTls13Config) -> [u8]:
         _qtls_push_tp_b(out, QTLS_TP_INITIAL_SCID, cfg.local_cid)
     out
 
-fn _qtls_decode_tp(data: [u8]) -> Result<_QtlsTpParsed, text>:
+fn _qtls_decode_tp(data: [u8], of_client: bool) -> Result<_QtlsTpParsed, text>:
+    """The transport parameters of the peer (RFC 9000 §18.2, §7.4)."""
     var pos: i64 = 0
-    var has_scid = false
     var scid: [u8] = []
-    var idle_ms: i64 = 30000
-    var max_data: i64 = 1048576
-    var max_streams_bidi: i64 = 100
+    var seen: [i64] = []
+    # The numbers of the parameters 0 to 14.
+    var number: [i64] = [0, 0, 0, 65527, 0, 0, 0, 0, 0, 0, 3, 25, 0, 0, 2]
     while pos < data.len():
         var tp_id: i64 = 0
         var tp_len: i64 = 0
@@ -303,24 +325,32 @@ fn _qtls_decode_tp(data: [u8]) -> Result<_QtlsTpParsed, text>:
                 pos = pos + r.consumed
         if tp_len < 0 or tp_len > data.len() - pos:
             return Err("tp truncated")
+        if seen.contains(tp_id):
+            return Err("tp {tp_id} comes twice")
+        if of_client and QTLS_TP_OF_SERVER.contains(tp_id):
+            return Err("tp {tp_id} comes from a client")
+        # Unknown ones are ignored; a peer sends as many as fit in its message.
+        if tp_id <= 0x10:
+            seen.push(tp_id)
         val vb = _qtls_slice(data, pos, tp_len)
         if tp_id == QTLS_TP_INITIAL_SCID:
-            has_scid = true
             scid = vb
-        elif tp_id == QTLS_TP_MAX_IDLE:
+        elif tp_id == QTLS_TP_MAX_IDLE or (tp_id >= QTLS_TP_MAX_UDP_PAYLOAD and tp_id <= QTLS_TP_ACK_DELAY) or tp_id == QTLS_TP_CID_LIMIT:
             match quic_varint_decode(vb, 0):
-                case Ok(vr): idle_ms = vr.value
-                case Err(e): return Err("tp idle: {e}")
-        elif tp_id == QTLS_TP_MAX_DATA:
-            match quic_varint_decode(vb, 0):
-                case Ok(vr): max_data = vr.value
-                case Err(e): return Err("tp max_data: {e}")
-        elif tp_id == QTLS_TP_MAX_STREAMS_BIDI:
-            match quic_varint_decode(vb, 0):
-                case Ok(vr): max_streams_bidi = vr.value
-                case Err(e): return Err("tp max_streams_bidi: {e}")
+                case Err(e): return Err("tp {tp_id}: {e}")
+                case Ok(r):
+                    if r.consumed != tp_len:
+                        return Err("tp {tp_id}: a wrong length")
+                    number[tp_id] = r.value
         pos = pos + tp_len
-    Ok(_QtlsTpParsed(has_scid: has_scid, scid: scid, idle_ms: idle_ms, max_data: max_data, max_streams_bidi: max_streams_bidi))
+    if number[QTLS_TP_MAX_UDP_PAYLOAD] < 1200 or number[QTLS_TP_ACK_EXPONENT] > 20 or number[QTLS_TP_ACK_DELAY] >= 16384 or number[QTLS_TP_CID_LIMIT] < 2 or number[QTLS_TP_MAX_STREAMS_BIDI] > 1152921504606846976 or number[QTLS_TP_MAX_STREAMS_UNI] > 1152921504606846976:
+        return Err("tp out of range")
+    Ok(_QtlsTpParsed(has_scid: seen.contains(QTLS_TP_INITIAL_SCID), scid: scid, idle_ms: number[QTLS_TP_MAX_IDLE],
+        limits: QuicPeerLimits(max_data: number[QTLS_TP_MAX_DATA],
+            # "Local" is the side that sends the parameters.
+            stream_data_of_peer: number[QTLS_TP_MAX_STREAM_BIDI_L], stream_data_of_own: number[QTLS_TP_MAX_STREAM_BIDI_R],
+            stream_data_uni: number[QTLS_TP_MAX_STREAM_UNI],
+            streams_bidi: number[QTLS_TP_MAX_STREAMS_BIDI], streams_uni: number[QTLS_TP_MAX_STREAMS_UNI])))
 
 fn _qtls_parse_exts(data: [u8], off: i64, limit: i64) -> Result<[_QtlsExt], text>:
     var out: [_QtlsExt] = []
@@ -473,15 +503,14 @@ fn _qtls_server_on_ch(machine: QuicTls13Machine, body: [u8], raw: [u8]) -> (Quic
     val tp_opt = _qtls_find_ext(exts, QTLS_EXT_QUIC_TP)
     if tp_opt.is_none():
         return _qtls_fail(m, "ClientHello missing quic_transport_parameters")
-    match _qtls_decode_tp(tp_opt.body):
+    match _qtls_decode_tp(tp_opt.body, true):
         case Err(e): return _qtls_fail(m, "ClientHello TP: {e}")
         case Ok(tp):
             if m.cfg.expected_peer_cid.len() > 0 and (not tp.has_scid or not _qtls_eq(tp.scid, m.cfg.expected_peer_cid)):
                 return _qtls_fail(m, "ClientHello initial_source_connection_id mismatch")
             m.peer_scid = tp.scid
             m.peer_idle_timeout_ms = tp.idle_ms
-            m.peer_max_data = tp.max_data
-            m.peer_max_streams_bidi = tp.max_streams_bidi
+            m.peer_limits = tp.limits
     val ks = _qtls_find_ext(exts, QTLS_EXT_KEY_SHARE)
     if ks.is_none():
         return _qtls_fail(m, "ClientHello missing key_share")
@@ -567,8 +596,6 @@ fn _qtls_server_on_ch(machine: QuicTls13Machine, body: [u8], raw: [u8]) -> (Quic
     step.client_hs_keys = derive_quic_keys(c_hs)
     step.server_hs_keys = derive_quic_keys(s_hs)
     step.peer_idle_timeout_ms = m.peer_idle_timeout_ms
-    step.peer_max_data = m.peer_max_data
-    step.peer_max_streams_bidi = m.peer_max_streams_bidi
     step.outbound = [
         QuicTls13FlightChunk(level: QuicEncryptionLevel.Initial, raw_msg: sh_raw),
         QuicTls13FlightChunk(level: QuicEncryptionLevel.Handshake, raw_msg: ee_raw),
@@ -633,22 +660,19 @@ fn _qtls_client_on_ee(machine: QuicTls13Machine, body: [u8], raw: [u8]) -> (Quic
     val tp_opt = _qtls_find_ext(exts, QTLS_EXT_QUIC_TP)
     if tp_opt.is_none():
         return _qtls_fail(m, "EncryptedExtensions missing quic_transport_parameters")
-    match _qtls_decode_tp(tp_opt.body):
+    match _qtls_decode_tp(tp_opt.body, false):
         case Err(e): return _qtls_fail(m, "EE TP: {e}")
         case Ok(tp):
             if m.cfg.expected_peer_cid.len() > 0 and (not tp.has_scid or not _qtls_eq(tp.scid, m.cfg.expected_peer_cid)):
                 return _qtls_fail(m, "server initial_source_connection_id mismatch")
             m.peer_scid = tp.scid
             m.peer_idle_timeout_ms = tp.idle_ms
-            m.peer_max_data = tp.max_data
-            m.peer_max_streams_bidi = tp.max_streams_bidi
+            m.peer_limits = tp.limits
     m.peer_alpn = m.cfg.alpn
     _qtls_append(m.transcript, raw)
     m.stage = QTLS_STAGE_WAIT_CERT
     var step = _qtls_empty_step()
     step.peer_idle_timeout_ms = m.peer_idle_timeout_ms
-    step.peer_max_data = m.peer_max_data
-    step.peer_max_streams_bidi = m.peer_max_streams_bidi
     (m, step)
 
 fn _qtls_client_on_cert(machine: QuicTls13Machine, body: [u8], raw: [u8]) -> (QuicTls13Machine, QuicTls13Step):
@@ -718,8 +742,6 @@ fn _qtls_on_finished(machine: QuicTls13Machine, body: [u8], raw: [u8]) -> (QuicT
     step.server_app_keys = s_app
     step.handshake_complete = true
     step.peer_idle_timeout_ms = m.peer_idle_timeout_ms
-    step.peer_max_data = m.peer_max_data
-    step.peer_max_streams_bidi = m.peer_max_streams_bidi
     if not m.cfg.is_server:
         val cfin_raw = _qtls_wrap_hs(TLS_HS_FINISHED, _qtls_finished_mac(m.client_hs_traffic, th_sfin))
         _qtls_append(m.transcript, cfin_raw)
@@ -766,5 +788,5 @@ pub fn quic_tls13_on_handshake_msg(
         return _qtls_on_finished(machine, msg_body, raw_msg)
     _qtls_fail(machine, "out-of-order TLS 1.3 handshake message")
 
-export QuicTls13Config, QuicTls13FlightChunk, QuicTls13Step, QuicTls13Machine
+export QuicTls13Config, QuicPeerLimits, QuicTls13FlightChunk, QuicTls13Step, QuicTls13Machine
 export quic_tls13_client_start, quic_tls13_server_new, quic_tls13_on_handshake_msg

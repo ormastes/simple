@@ -127,6 +127,8 @@ impl JsInterpreter:
                 return self._nest_out(self.exec_if(cond, then_body, else_body, env), 2)
             JsStatement.While(cond, body):
                 return self._nest_out(self.exec_while(cond, body, env), 2)
+            JsStatement.With(object, body):
+                return self._nest_out(self.exec_with(object, body, env), 2)
             JsStatement.For(init, cond, update, body):
                 val init_s = if val Some(s) = init: s else: JsStatement.ExprStmt(expr: JsExpression.Literal(value: JsValue.Undefined))
                 val cond_e = if val Some(e) = cond: e else: JsExpression.Literal(value: JsValue.Boolean(v: true))
@@ -212,6 +214,15 @@ impl JsInterpreter:
     # parser put at the start of the body.
     me exec_var_stmt(name: text, init: JsExpression, env: i64) -> JsBrowserResult<JsValue>:
         val value = self.eval_expression(init, env)?
+        if self.control_thrown:
+            return Ok(JsValue.Undefined)
+        if self.env_stack.has_with:
+            val holder = self._with_holder(env, name)?
+            if self.control_thrown:
+                return Ok(JsValue.Undefined)
+            if val Some(scope) = holder:
+                self._assign_object_property(self._js_prop_id_w(scope), name, value)?
+                return Ok(value)
         val scope = self.env_stack.var_scope(env)
         if scope == self.global_env:
             self._define_global_var(name, value, true)
@@ -272,6 +283,18 @@ impl JsInterpreter:
     # (var_head) also writes the function-scoped binding, which outlives the
     # loop.
     me _bind_loop_var(iter_env: i64, env: i64, binding: text, var_head: bool, value: JsValue):
+        if binding.starts_with("="):
+            val target_name = binding.slice(1, binding.byte_len())
+            match self._assign_var_binding(env, target_name, value):
+                Ok(_): return
+                Err(_): return
+        if var_head and self.env_stack.has_with:
+            match self._with_holder(env, binding):
+                Ok(Some(scope)):
+                    match self._assign_object_property(self._js_prop_id_w(scope), binding, value):
+                        Ok(_): return
+                        Err(_): return
+                _: pass_dn
         self.env_stack.define_var(iter_env, binding, value)
         if var_head:
             val vscope = self.env_stack.var_scope(env)
@@ -282,6 +305,13 @@ impl JsInterpreter:
 
     me _bind_decl_name(name: text, value: JsValue, kind: text, env: i64):
         if kind == "var":
+            if self.env_stack.has_with:
+                match self._with_holder(env, name):
+                    Ok(Some(scope)):
+                        match self._assign_object_property(self._js_prop_id_w(scope), name, value):
+                            Ok(_): return
+                            Err(_): return
+                    _: pass_dn
             val scope = self.env_stack.var_scope(env)
             if scope == self.global_env:
                 self._define_global_var(name, value, true)
@@ -768,7 +798,74 @@ impl JsInterpreter:
             ci = ci + 1
         Ok(result)
 
+    me _refresh_has_with():
+        var i = 1
+        while i < self.env_stack.frames.len():
+            if self.env_stack.frames[i].bindings.has("%with"):
+                self.env_stack.has_with = true
+                return
+            i = i + 1
+        self.env_stack.has_with = false
+
     # For-in loop: iterate object keys
+    # `with (object) body`: names resolve to the object's properties first.
+    # ponytail: Symbol.unscopables is not consulted.
+    me exec_with(object: JsExpression, body: [JsStatement], env: i64) -> JsBrowserResult<JsValue>:
+        val scope = self.eval_expression(object, env)?
+        if self.control_thrown:
+            return Ok(JsValue.Undefined)
+        if strict_equals(scope, JsValue.Undefined) or strict_equals(scope, JsValue.Null):
+            return self._throw_type_error("Cannot convert undefined or null to object")
+        val with_env = self.env_stack.create_block_env(env)
+        self.env_stack.define_var(with_env, "%with", scope)
+        self.env_stack.has_with = true
+        val outcome = self.exec_statement(JsStatement.Block(stmts: body), with_env)
+        self._release_call_frames(with_env)
+        self._refresh_has_with()
+        outcome
+
+    # The object of the innermost `with` scope around `env` that has `name`.
+    me _with_holder(env: i64, name: text) -> JsBrowserResult<JsValue?>:
+        for with_env in self.env_stack.with_scopes(env, name):
+            val scope = self.env_stack.frames[with_env].bindings["%with"]
+            val scope_id = self._js_prop_id(scope)
+            val has = if scope_id >= 0 and self._is_proxy_id(scope_id): self._proxy_has(scope_id, name, env)? else: self._js_value_has_property(scope, name)
+            if self.control_thrown:
+                return Ok(None)
+            if has:
+                return Ok(Some(scope))
+        Ok(None)
+
+    # The keys for...in visits: own enumerable ones first, then those of the
+    # prototype chain; a proxy answers through its ownKeys trap.
+    me _for_in_keys(target: JsValue, env: i64) -> JsBrowserResult<[text]>:
+        var keys: [text] = []
+        var seen: {text: bool} = {}
+        match target:
+            JsValue.Array(_): seen["length"] = true
+            _: pass_dn
+        var current_id = self._js_prop_id(target)
+        var depth = 0
+        while current_id >= 0 and depth < 64:
+            if self._is_proxy_id(current_id):
+                for key in self._proxy_own_keys(current_id, env)?:
+                    if not seen.contains(key):
+                        keys.push(key)
+                return Ok(keys)
+            # A non-enumerable property still hides an inherited one.
+            for slot in self.object_store.object_slots(current_id):
+                val key = self.object_store.prop_keys[slot]
+                if key != "__proto__" and not key.starts_with("__simple_") and not seen.contains(key):
+                    seen[key] = true
+                    if self.object_store.prop_enumerables[slot]:
+                        keys.push(key)
+            val proto_id = _get_obj_id(self.get_object_property(current_id, "__proto__"))
+            if proto_id == current_id:
+                break
+            current_id = proto_id
+            depth = depth + 1
+        Ok(keys)
+
     me exec_for_in(binding: text, object: JsExpression, body: [JsStatement], env: i64) -> JsBrowserResult<JsValue>:
         val var_head = _js_for_var_head(binding, body)
         val my_label = self.pending_loop_label
@@ -776,48 +873,36 @@ impl JsInterpreter:
         val obj_val = self.eval_expression(object, env)?
         var result = JsValue.Undefined
         var should_exit = false
-        match obj_val:
-            JsValue.Object(id):
-                val obj = self.object_store.get_object(id)
-                var i = 0
-                val len = obj.properties.len()
-                while i < len:
-                    val prop = obj.properties[i]
-                    if prop.enumerable:
-                        val iter_env = self.env_stack.create_block_env(env)
-                        self._bind_loop_var(iter_env, env, binding, var_head, JsValue.String(v: prop.key))
-                        var bi = 0
-                        val blen = body.len()
-                        while bi < blen:
-                            val bstep = self.exec_statement(body[bi], iter_env)
-                            if bstep.is_err():
-                                self._release_call_frames(iter_env)
-                                return bstep
-                            result = bstep?
-                            if self.control_return or self.control_thrown:
-                                should_exit = true
-                                break
-                            if self.control_break:
-                                if self.break_label == "":
-                                    self.control_break = false
-                                should_exit = true
-                                break
-                            if self.control_continue:
-                                if self.break_label != "" and self.break_label != my_label:
-                                    should_exit = true
-                                    break
-                                self.control_continue = false
-                                self.break_label = ""
-                                break
-                            bi = bi + 1
-                        self._release_call_frames(iter_env)
-                        if should_exit:
-                            break
-                    i = i + 1
-                    if should_exit:
+        for key in self._for_in_keys(obj_val, env)?:
+            val iter_env = self.env_stack.create_block_env(env)
+            self._bind_loop_var(iter_env, env, binding, var_head, JsValue.String(v: key))
+            var bi = 0
+            val blen = body.len()
+            while bi < blen:
+                val bstep = self.exec_statement(body[bi], iter_env)
+                if bstep.is_err():
+                    self._release_call_frames(iter_env)
+                    return bstep
+                result = bstep?
+                if self.control_return or self.control_thrown:
+                    should_exit = true
+                    break
+                if self.control_break:
+                    if self.break_label == "":
+                        self.control_break = false
+                    should_exit = true
+                    break
+                if self.control_continue:
+                    if self.break_label != "" and self.break_label != my_label:
+                        should_exit = true
                         break
-            _:
-                self.logger.warn("for...in requires an object")
+                    self.control_continue = false
+                    self.break_label = ""
+                    break
+                bi = bi + 1
+            self._release_call_frames(iter_env)
+            if should_exit:
+                break
         Ok(result)
 
     # For-of loop: iterate array elements

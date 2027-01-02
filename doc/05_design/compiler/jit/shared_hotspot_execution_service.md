@@ -517,7 +517,62 @@ normal Simple frontend's IR; (6) JS baseline.
 
 Fuel for JIR code exists on sandbox handles, so guest input goes there; the
 unfuelled gate of §8.4 stays closed for it on raw handles. Step (3) is
-implemented (item 665); step (2) still needs the WASM producer.
+implemented (item 665); step (2) is implemented over it (§8.7).
+
+### 8.7 The WASM producer and its tier (TODO 584, 2026-12-31)
+
+Code: `src/lib/nogc_sync_mut/js/wasm/wasm_jir_lower.spl` (producer) and
+`wasm_jir_tier.spl` (tier). `WasmEngineStore.invoke` puts the tier in front of
+`wasm_invoke` for calls from JS; it uses the JS tier's
+`WebSharedJitCoordinator`, one per instance, because JIR memory belongs to a
+compiled module.
+
+**Validation.** `wasm_decode` checks stack heights, not operand types, so the
+producer types every operand over reachable code. It refuses the function on a
+mismatch, and refuses every function of a module that did not decode. The
+decoder records what the flat code loses (`WasmModule.body_types`: declared
+local types, and constants that are not i32/i64).
+
+**A native call is a transaction.** The interpreter's memory and globals are
+the state of record; native code works on the sandbox's copy. A normal return
+within the step budget commits the written range, globals, result and step
+count. Every other outcome discards the copy and runs the call again in the
+interpreter, which then produces the exact trap text, step count and memory.
+This is the guard exit of this tier: lowered code has no imports, so nothing it
+does is visible before the commit. Three discarded calls close the tier.
+
+**Memory.** JIR page 0 is a mailbox (steps, written range, globals); WASM
+address `a` is JIR address `a + 65536`, added without wrapping. The size is
+compiled in: `memory.grow` is refused, and the page count is compared on every
+entry, so growth by other guest code or by JS closes the tier for the instance.
+
+**Steps.** Each block adds the interpreter's own count for it, so a budget is
+exceeded at the same step. Native fuel only bounds the discarded run.
+
+**Refused by name** (`wasm-jir-...`): f32, references, multi-value, more than 5
+parameters, `call_indirect`, imports, table and bulk operations, `memory.grow`,
+`clz`/`ctz`/`popcnt`, unsigned i64 and saturating truncation, f64 unary
+operations other than `abs`/`neg`, f64 `min`/`max`/`copysign`, and any caller of
+a refused function. Limits: 8192 code slots and 8192 JIR instructions per
+module, 512 blocks and 256 registers per function, 256 branch-table arms, 256
+memory pages.
+
+**When it goes native.** Only when a call's measured interpreter time exceeds
+twice the estimated crossings (one per call, one per 5 words in, one per word
+out). Measured on the seed `/home/yoon/dev/impl-todo-target/bootstrap/simple`
+(`run`, JIT host): fib(24) 290 ms -> 1.5 ms; 100,000 rounds of a 64 KiB load
+plus a store into 256 bytes 103 ms -> 45 ms; first native call 27 to 70 ms. A
+loop that rewrites 64 KiB stays in the interpreter: a crossing costs about
+0.4 ms and the seed has no bulk copy for JIR memory.
+
+**Seeds.** A seed without JIR memory opcodes refuses the module (`E-JIR-020`)
+and every call stays in the interpreter, numeric functions included, because
+every module declares the mailbox.
+
+**Open.** Limits are per instance; there is no budget over all instances of a
+page. Under a JIT host the interpreter's f64 add, sub, mul and div are wrong
+(`wasm_numeric_ops.spl`, older than this tier) and native code is right, so
+such a function's results change when it goes native.
 
 ## 9. Entered-code evidence (D14)
 

@@ -1,0 +1,88 @@
+# @cover src/lib/gc_async_mut/web/browser_session.spl
+# @cover src/lib/nogc_sync_mut/js/engine/interpreter_eval_member.spl
+# Tracks: doc/08_tracking/todo/todo_db.sdn row 709
+"""
+## Purpose and audience
+Pins what a script sees right after `el.innerHTML = html`: jQuery, Vue templates and Alpine all build their nodes this way. Readers: browser maintainers.
+## Operator workflow
+bin/simple test test/03_system/feature/js/libs/page_inner_html_nodes_spec.spl
+## Compatibility and limitations
+Expected values are what the HTML standard gives. Table foster-parenting is not covered. The host drops comments when it re-parses the page after a script.
+## Verification guidance and troubleshooting
+Each case runs in one shared page, in order; reproduce by evaluating the script in a BrowserSession page.
+"""
+# Lifecycle: doc/00_llm_process/feature_expert/browser/skill.md
+# @manual_section: primary
+
+use std.spec
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+use std.js.types.js_types.{JsValue}
+
+# @step: Run the scripts in one page and collect each completion value
+fn run_in_page(scripts: [text]) -> [text]:
+    var session = BrowserSession.new()
+    if val Err(e) = session.open_html("https://dom.test/index.html", "<div id=\"app\">hi</div>"):
+        return ["OpenError: {e}"]
+    var out: [text] = []
+    for script in scripts:
+        match session.eval_script(script):
+            Ok(JsValue.String(s)): out.push(s)
+            Ok(other): out.push("not a string: {other}")
+            Err(e): out.push("Error: {e}")
+    out
+
+describe "innerHTML builds child nodes":
+    it "gives the same script the parsed nodes":
+        # @req REQ-JSLIB-UI-104
+        step("Write innerHTML on created and page elements and read the nodes back")
+        # @capture(exec): completion values of the page scripts
+        val got = run_in_page([
+            "var d = document.createElement('div'); d.innerHTML = '<p id=\"z\" class=k>a &amp; <b>c</b></p><!--n--><br><i>q</i>'; [d.childNodes.length, d.children.length, d.firstChild.tagName, d.firstChild.childNodes.length, d.firstChild.textContent, d.firstChild.className, d.lastChild.previousSibling.tagName, d.childNodes[1].nodeType].join('|')",
+            "String(document.getElementById('z'))",
+            "d.innerHTML = '<ul><li>1<li>2</ul>x<script>a<b</script>'; [d.childNodes.length, d.firstChild.children.length, d.childNodes[1].data, d.lastChild.textContent].join('|')",
+            "var app = document.getElementById('app'); app.innerHTML = '<em id=\"e\">one</em><u>two</u>'; [app.children.length, document.getElementById('e').textContent, app.textContent].join('|')",
+            "[document.getElementById('app').innerHTML, document.getElementById('e').parentNode.id, document.querySelectorAll('u').length].join('|')",
+            "app.innerHTML = ''; [app.childNodes.length, document.getElementById('e'), app.firstChild].join('|')",
+            "var h = document.implementation.createHTMLDocument('t'); h.body.innerHTML = '<form></form><form></form>'; [h.body.childNodes.length, h.title, h.nodeType, document.querySelectorAll('form').length].join('|')",
+            "['script', 'style', 'textarea'].map(function (t) { var r = document.createElement(t); r.innerHTML = 'q<b1 > c</b>&amp;'; return [r.childNodes.length, r.children.length, r.textContent].join(':'); }).join('|')",
+            "d.innerHTML = '<div>'.repeat(20) + 'x' + '</div>'.repeat(20); [d.querySelectorAll('div').length, d.textContent, d.firstChild.innerHTML.length].join('|')",
+            "['script', 'style'].forEach(function (t) { var r = document.createElement(t); r.textContent = 'x</' + t + '><img id=\"inj\">'; document.getElementById('app').appendChild(r); }); 'set'",
+            "[document.querySelectorAll('img').length, String(document.getElementById('inj'))].join('|')",
+            "document.getElementById('app').innerHTML = 'p<!--n-->q'; document.getElementById('app').innerHTML",
+            "var a2 = document.getElementById('app'); [a2.textContent, document.body.innerHTML.indexOf('#comment')].join('|')",
+            "a2.innerHTML = ''; 'set'",
+            "document.getElementById('app').textContent + '|' + document.getElementById('app').innerHTML",
+            "var a3 = document.getElementById('app'); a3.innerHTML = '<i>o</i>'; a3.innerHTML = ''; a3.appendChild(document.createElement('p')).textContent = 'new'; ['script', 'style', 'title'].forEach(function (t) { var r = document.createElement(t); r.innerHTML = '</' + t + '><img>'; a3.appendChild(r); }); a3.setAttribute('title', '\"><img>&amp;'); 'set'",
+            "var a4 = document.getElementById('app'); [a4.firstChild.tagName, a4.firstChild.textContent, document.querySelectorAll('img').length, a4.getAttribute('title')].join('|')",
+            "a4.innerHTML = '<div id=\"w1\"></div><div id=\"w2\"></div><style id=\"w3\">a{}</style>'; var w = document.getElementById('w1'); var c1 = document.createElement('div'); c1.innerHTML = '<b>x</b>'; c1.textContent = 'y'; w.appendChild(c1); var c2 = document.createElement('div'); c2.innerHTML = '<b>x</b>'; c2.textContent = ''; w.appendChild(c2); var c3 = document.createElement('div'); c3.innerHTML = '<b>x</b>'; c3.innerText = 'z<'; w.appendChild(c3); var c4 = document.createElement('div'); c4.innerHTML = 'x<i>k</i>'; c4.firstChild.textContent = '5'; w.appendChild(c4); w.innerHTML",
+            "document.getElementById('w1').innerHTML",
+            "document.getElementById('w3').innerHTML = '</style><img>'; document.getElementById('w2').setAttribute('x onclick', '1'); 'set'",
+            "[document.querySelectorAll('img').length, document.getElementById('w3').children.length, String(document.getElementById('w2').getAttribute('onclick'))].join('|')",
+            "var tw = document.getElementById('w1'); tw.innerHTML = ''; var t1 = document.createTextNode('old'); t1.data = 'n1'; t1.nodeValue = 'n1'; tw.appendChild(t1); var t2 = document.createTextNode('old'); t2.nodeValue = 'n2'; tw.appendChild(t2); var t3 = document.createTextNode('old'); t3.textContent = 'n3'; tw.appendChild(t3); t2.data = 'n2b'; [tw.innerHTML, tw.lastChild.data].join('|')"])
+        step("Verify every value")
+        # oracle: HTML standard, fragment parsing and the DOM node lists
+        expect(got).to_equal([
+            "4|3|P|2|a & c|k|BR|8",
+            "null",
+            "3|2|x|a<b",
+            "2|one|onetwo",
+            "<em id=\"e\">one</em><u>two</u>|app|1",
+            "0||",
+            "2|t|9|0",
+            "1:0:q<b1 > c</b>&amp;|1:0:q<b1 > c</b>&amp;|1:0:q<b1 > c</b>&",
+            "20|x|210",
+            "set",
+            "0|null",
+            "p<!--n-->q",
+            "pq|-1",
+            "set",
+            "|",
+            "set",
+            "P|new|0|\"><img>&amp;",
+            "<div>y</div><div></div><div>z&lt;</div><div>5<i>k</i></div>",
+            "<div>y</div><div></div><div>z&lt;</div><div>5<i>k</i></div>",
+            "set",
+            "0|0|null",
+            "n1n2n3|n3"])

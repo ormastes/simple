@@ -53,6 +53,7 @@ use compiler.mir._MirLowering.returned_struct_free_structs_v1.*
 use compiler.mir._MirLowering.returned_struct_free_arrays_v1.*
 use compiler.mir._MirLowering.returned_struct_free_objects_v1.*
 use compiler.mir._MirLowering.generic_struct_spec_v1.*
+use compiler.mir._MirLowering.struct_refill_v2.*
 use compiler.mir._MirLoweringExpr.method_calls_literals.*
 use compiler.mir._MirLoweringExpr.method_calls_option_result_v1.*
 use compiler.mir._MirLoweringExpr.method_calls_array_ops_v1.*
@@ -468,6 +469,7 @@ impl MirLowering:
                     pi = pi + 1
                 val free_syms: [i64] = self.collect_free_var_syms(body, param_syms, [])
                 var snap: Dict<i64, LocalId> = {}
+                self.invalidate_declared_lists_referenced_by_lambda_v1(lam)
                 var fi = 0
                 while fi < free_syms.len():
                     val fsid = free_syms[fi]
@@ -486,12 +488,13 @@ impl MirLowering:
                                 live_local = own_array
                         elif cap_is_mut and self.local_is_runtime_dict(live_local) and not self.option_value_locals.contains(live_local.id) and not self.nil_locals.contains(live_local.id):
                             val live_dict_ty = self.lookup_local_type(live_local)
-                            val (b_dc, own_dict) = mir_copy_dict_value_v1(self.builder, live_local, live_dict_ty)
-                            self.builder = b_dc
+                            val own_dict = self.emit_copy_dict_value_v4(live_local, live_dict_ty)
                             self.runtime_dict_locals[own_dict.id] = true
                             self.mark_runtime_value_local(own_dict.id)
                             if self.runtime_elem_value_type.contains(live_local.id):
                                 self.runtime_elem_value_type[own_dict.id] = self.runtime_elem_value_type[live_local.id]
+                            if self.array_element_struct_syms.contains(live_local.id):
+                                self.array_element_struct_syms[own_dict.id] = self.array_element_struct_syms[live_local.id]
                             self.copy_local_hir_type_metadata(live_local.id, own_dict.id)
                             live_local = own_dict
                         val ty = self.lookup_local_type(live_local)
@@ -553,6 +556,19 @@ impl MirLowering:
         if not self.lambda_bindings.has(sid):
             return None
         val lam: HirExpr = self.lambda_bindings[sid]
+        var declared_fn_params: [HirType] = []
+        var declared_fn_ret: HirType? = None
+        var declared_fn_opt = self.lambda_variable_type_v1(sid, None)
+        if declared_fn_opt == None:
+            val bound_loc = self.find_local(sid)
+            if bound_loc.id >= 0:
+                declared_fn_opt = self.find_local_hir_type(bound_loc.id)
+        if val decl_fn = declared_fn_opt:
+            match decl_fn.kind:
+                case HirTypeKind.Function(dp, dr, _):
+                    declared_fn_params = dp
+                    declared_fn_ret = Some(dr)
+                case _: ()
         match lam.kind:
             case Lambda(params, body, _):
                 # Lower each argument expression FIRST, in the caller's live
@@ -563,7 +579,17 @@ impl MirLowering:
                 var ai = 0
                 while ai < params.len():
                     if ai < args.len():
-                        arg_locals = arg_locals.push(self.lower_expr(args[ai].value))
+                        var arg_local = self.lower_expr(args[ai].value)
+                        if ai < declared_fn_params.len():
+                            if self.native_trait_value_type(declared_fn_params[ai]) or self.native_trait_array_target_v1(declared_fn_params[ai]):
+                                arg_local = self.coerce_native_trait_object(arg_local, args[ai].value, declared_fn_params[ai])
+                        val inl_param_ty: HirType? = if ai < declared_fn_params.len(): Some(declared_fn_params[ai]) else: Some(params[ai].type_)
+                        if val check_inl_ty = inl_param_ty:
+                            if check_inl_ty != None:
+                                self.check_list_for_slot_v1(args[ai].value, arg_local, check_inl_ty)
+                                self.check_list_at_integer_list_v1(arg_local, check_inl_ty)
+                        self.maybe_degrade_passed_declared_list_arg_v1(args[ai].value, inl_param_ty, false)
+                        arg_locals = arg_locals.push(arg_local)
                     ai = ai + 1
                 # By-value capture: swap in the local_map snapshot taken at
                 # `val f = \x: ...` bind time so free-variable references in
@@ -578,7 +604,11 @@ impl MirLowering:
                 var snap: Dict<i64, LocalId> = {}
                 if self.lambda_capture_snapshot.has(sid):
                     snap = self.lambda_capture_snapshot[sid]
-                Some(self.lower_inline_lambda_body_with_locals(params, body, arg_locals, args, snap))
+                var inlined = self.lower_inline_lambda_body_with_locals(params, body, arg_locals, args, snap)
+                if val ret_hir = declared_fn_ret:
+                    if self.native_trait_value_type(ret_hir) or self.native_trait_array_target_v1(ret_hir):
+                        inlined = self.coerce_native_trait_object(inlined, body, ret_hir)
+                Some(inlined)
             case _:
                 None
 
@@ -629,6 +659,7 @@ impl MirLowering:
         """Bind capture snapshot (if any) and parameters, snapshotting mutable/escaping
         value-struct parameters so caller storage keeps value semantics (todo 900),
         lower the body, restore local bindings, and free non-escaping param snapshots."""
+        self.invalidate_declared_lists_in_expr_v1(body)
         val saved_ids = self.local_symbol_ids
         val saved_values = self.local_symbol_values
         val saved_index_slots = self.local_symbol_index_slots
@@ -704,7 +735,12 @@ impl MirLowering:
         var ai = 0
         while ai < params.len():
             if ai < args.len():
-                arg_locals = arg_locals.push(self.lower_expr(args[ai].value))
+                val iife_arg_local = self.lower_expr(args[ai].value)
+                if params[ai].type_ != None:
+                    self.check_list_for_slot_v1(args[ai].value, iife_arg_local, params[ai].type_)
+                    self.check_list_at_integer_list_v1(iife_arg_local, params[ai].type_)
+                self.maybe_degrade_passed_declared_list_arg_v1(args[ai].value, Some(params[ai].type_), false)
+                arg_locals = arg_locals.push(iife_arg_local)
             ai = ai + 1
         self.lower_inline_lambda_with_locals(params, body, arg_locals)
 
@@ -1566,7 +1602,19 @@ impl MirLowering:
                 if binder_name != "":
                     val arg_expr: HirExpr = call_arg.value
                     var actual_hir: HirType? = None
-                    if arg_expr.has_type_ and arg_expr.type_ != None:
+                    # `apply(\q: q.0 == 1, v)`: the `any` after the lambda is not
+                    # lowered yet; its declaration has the type.
+                    val declared_arg = match arg_expr.kind:
+                        case HirExprKind.Field(arg_base, arg_field, _): self.field_read_declared_type_v1(arg_base, arg_field)
+                        case _: self.receiver_declared_type(arg_expr)
+                    if val declared = declared_arg:
+                        match declared.kind:
+                            case HirTypeKind.Any:
+                                if not element_binder: actual_hir = Some(declared)
+                            case HirTypeKind.Array(member, _) | HirTypeKind.Slice(member):
+                                if element_binder and member.kind == HirTypeKind.Any: actual_hir = Some(member)
+                            case _: ()
+                    if actual_hir == None and arg_expr.has_type_ and arg_expr.type_ != None:
                         var candidate_opt: HirType? = None
                         if element_binder:
                             val arg_hir: HirType = arg_expr.type_
@@ -1655,6 +1703,16 @@ impl MirLowering:
                                     case _: false
                                 if not cand_is_any and erased_hir_binding_actual_ready_v1(candidate) and self.erased_type_param_name_v1(candidate) == "":
                                     actual_hir = Some(candidate)
+                    if actual_hir == None and not element_binder:
+                        match arg_expr.kind:
+                            case HirExprKind.Call(ctor_callee, _, ctor_type_args):
+                                match ctor_callee.kind:
+                                    case HirExprKind.Var(ctor_sym) | HirExprKind.NamedVar(ctor_sym, _):
+                                        if val ctor_info = self.symbols.get_symbol_raw(ctor_sym.id):
+                                            if ctor_info.kind == SymbolKind.Struct or ctor_info.kind == SymbolKind.Class:
+                                                actual_hir = Some(HirType(kind: HirTypeKind.Named(ctor_sym, ctor_type_args), span: arg_expr.span))
+                                    case _: ()
+                            case _: ()
                     if val resolved_hir = actual_hir:
                         if bindings.contains(binder_name):
                             val existing_hir: HirType = bindings[binder_name]

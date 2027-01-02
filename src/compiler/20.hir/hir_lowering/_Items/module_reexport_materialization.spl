@@ -21,7 +21,7 @@ use compiler.hir.hir_lowering.types.HirLowering
 use compiler.hir.hir_lowering.context_helpers.*
 use compiler.hir.hir_lowering.module_surface.*
 use compiler.hir.hir_lowering.module_surface_types.{module_surface_export_origin_index_lookup, ModuleSurfaceExportOriginLookup}
-use compiler.hir.hir_lowering.module_surface_export_index.{module_surface_syntactically_exports}
+use compiler.hir.hir_lowering.module_surface_export_index.{module_surface_declares_item, module_surface_syntactically_exports}
 use compiler.hir.hir_lowering.module_surface_registry_index.{module_surface_resolve_absolute_key}
 use compiler.hir.hir_lowering.module_surface_source_identity.{module_surface_package_name_from_name}
 use compiler.hir.hir_lowering.expressions.*
@@ -900,6 +900,13 @@ impl HirLowering:
         import_span: Span,
         materialize_enum: bool
     ):
+        # When `imported_mod` does not declare `dependency` itself and explicitly
+        # imports `dependency` by name (`use b.{C}`), defer directly to step 2
+        # (`materialize_imported_callable_explicit_dependency`) so an unexported
+        # glob (`use a.*`) in `imported_mod` is never chased over its named import.
+        if not module_surface_declares_item(imported_mod, dependency) and
+           hir_surface_has_explicit_named_import_v1(imported_mod, dependency):
+            return
         val local_name = "{imported_mod.module_name}::{dependency}"
         val declared_enum_tag = if materialize_enum: " E" else: " -"
         val declared_tail_key = "D " + local_name + declared_enum_tag
@@ -1052,6 +1059,33 @@ impl HirLowering:
                         selected_target = candidate_target
                         selected_item = candidate_item
                 import_index = import_index + 1
+            var route_index: i64 = 0
+            while route_index < imported_mod.export_route_locals.len() and
+                  route_index < imported_mod.export_route_sources.len() and
+                  route_index < imported_mod.export_route_is_glob.len() and
+                  route_index < imported_mod.export_route_target_indices.len():
+                if not imported_mod.export_route_is_glob[route_index] and
+                   imported_mod.export_route_locals[route_index] == dependency:
+                    val route_target = imported_mod.export_route_target_indices[route_index]
+                    if route_target >= 0 and
+                       route_target < self.module_surfaces.surfaces.len() and
+                       route_target != imported_mod.physical_index:
+                        val exp_source = imported_mod.export_route_sources[route_index]
+                        val candidate: HirReexportSource = self.canonical_callable_dependency_candidate(
+                            route_target, exp_source)
+                        if candidate.found:
+                            if hir_ambig_dep_trace_enabled():
+                                hir_ambig_dep_trace("sweep-candidate route=export owner={imported_mod.module_name} dep={dependency} route_idx={route_index} target={self.module_surfaces.surfaces[candidate.module_index].module_name} item={candidate.item_name}")
+                            if selected_rank == 1 and
+                               (selected_target != candidate.module_index or
+                                selected_item != candidate.item_name):
+                                ambiguous = true
+                            if selected_rank < 1:
+                                ambiguous = false
+                            selected_rank = 1
+                            selected_target = candidate.module_index
+                            selected_item = candidate.item_name
+                route_index = route_index + 1
             if hir_ambig_dep_trace_enabled():
                 val sweep_verdict_name = if selected_target >= 0: self.module_surfaces.surfaces[selected_target].module_name else: "<none>"
                 hir_ambig_dep_trace("sweep-verdict owner={imported_mod.module_name} dep={dependency} ambiguous={ambiguous} selected_target={sweep_verdict_name} selected_item={selected_item}")
@@ -2148,7 +2182,7 @@ impl HirLowering:
             self.record_foreign_method_return(type_key, provider, method, owner_raw, call_span)
 
     me record_foreign_method_return(type_key: text, provider: ModuleSurface, method: ModuleSurfaceCallable, owner_raw: i64, call_span: Span):
-        if (not method.has_return_type and method.inferred_tuple_elements_v1.len() == 0) or method.type_params.len() > 0:
+        if (not method.has_return_type and method.inferred_tuple_elements_v1.len() == 0 and not method.inferred_unit_return_v1 and method.inferred_simple_return_name_v1 == "") or method.type_params.len() > 0:
             return
         # `Self` is the receiver's type, not that of the method being lowered.
         val caller_self_type = self.current_method_self_type

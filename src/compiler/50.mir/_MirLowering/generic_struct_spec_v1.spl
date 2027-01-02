@@ -1568,6 +1568,44 @@ impl MirLowering:
         out_fn.body = rel_body.0
         Some(out_fn)
 
+    me generic_spec_widens_tuple_v1(body: HirBlock, returns_any: bool, module_functions: [HirFunction], args: [HirCallArg]) -> bool:
+        """A tuple argument for a body that hands a value to an `any`: a call with
+        an `any` parameter, a `val a: any`, an `any` result. The erased body does
+        not know the tuple and could not make a runtime tuple of it."""
+        var has_tuple = false
+        for arg in args:
+            if val given = self.generic_spec_static_type_v1(arg.value):
+                match given.kind:
+                    case HirTypeKind.Tuple(_): has_tuple = true
+                    case _: ()
+        if not has_tuple: return false
+        if returns_any: return true
+        var work: [HirNode] = hir_children_of_block(body)
+        var index = 0
+        while index < work.len():
+            val node: HirNode = work[index]
+            index = index + 1
+            match node:
+                case HirNode.Expr(expr):
+                    match expr.kind:
+                        case HirExprKind.Call(callee, _, _):
+                            match callee.kind:
+                                case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                                    for candidate in module_functions:
+                                        if candidate.symbol.id == sym.id and candidate.params.any(\p: p.type_.kind == HirTypeKind.Any): return true
+                                    if self.resolved_call_hir_param_types(sym).any(\t: t.kind == HirTypeKind.Any): return true
+                                case _: ()
+                        case _: ()
+                case HirNode.Stmt(stmt):
+                    match stmt.kind:
+                        case HirStmtKind.Let(_, held, _):
+                            if held.kind == HirTypeKind.Any: return true
+                        case _: ()
+                case _: ()
+            for child in hir_children_of(node):
+                work.push(child)
+        false
+
     me generic_spec_plan_v1(callee_symbol: SymbolId, call_name: text, args: [HirCallArg]) -> (text, [i64]):
         """`(link name of the $__spec_ clone, argument indices whose own call-site copy is skipped)` for a
         plain call of a generic free fn with value-struct / structural-eq type args; `("", [])` keeps the erased call."""
@@ -1600,7 +1638,8 @@ impl MirLowering:
                     same_name_count = same_name_count + 1
             if same_name_count != 1:
                 return ("", no_skip)
-        val may_compare = gss_may_compare(raw_fn.body, module_functions)
+        # A clone for a tuple is made the same way for both reasons.
+        val may_compare = gss_may_compare(raw_fn.body, module_functions) or self.generic_spec_widens_tuple_v1(raw_fn.body, raw_fn.return_type.kind == HirTypeKind.Any, module_functions, args)
         if provider_index >= 0 and not may_compare:
             # Non-comparing cross-module generics keep their existing single erased ABI.
             return ("", no_skip)

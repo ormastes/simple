@@ -58,6 +58,9 @@ pub fn compile_load<M: Module>(
             var
         };
         let val = builder.use_var(var);
+        let val = ctx
+            .block_visit_order
+            .maybe_anchor_var(builder, var, val, ctx.entry_block);
         // Cranelift Variables transport floats across blocks and closure
         // captures as promoted f64 bit patterns in I64 (see
         // body::coerce_to_i64_typed and rt_closure_get_capture). Recover the
