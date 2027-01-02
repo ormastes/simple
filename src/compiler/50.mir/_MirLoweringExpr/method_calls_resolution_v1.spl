@@ -684,7 +684,8 @@ impl MirLowering:
                 # The callee mutates its receiver in place. Its return value
                 # is an independent result (bool/int/Self/unit), never an
                 # implicit replacement for the receiver's owning field/slot.
-                self.emit_method_writeback(wb_kind, actual_im_wb_base, wb_index, wb_field_idx, actual_im_wb_receiver)
+                if self.is_mutating_method(method):
+                    self.emit_method_writeback(wb_kind, actual_im_wb_base, wb_index, wb_field_idx, actual_im_wb_receiver)
                 self.emit_mut_ref_primitive_writebacks_v1(instance_writebacks)
                 self.release_method_temp_objects_v1(method_operand, receiver, args, resolution, final_instance_args)
                 self.confirm_method_param_copy_lends_v1(method_operand, receiver, args, resolution, final_instance_args)
@@ -807,7 +808,17 @@ impl MirLowering:
                 val defer_free_receiver_for_mut_ref = (wb_kind == 0 and not has_prelowered_method_receiver and
                     not (chr_method_shape and chr_has_custom_owner) and free_param_types.len() > 0 and
                     mir_mut_ref_primitive_inner_v1(free_param_types[0]).?)
-                if defer_free_receiver_for_mut_ref:
+                var free_mut_recv_direct_ptr = false
+                if defer_free_receiver_for_mut_ref and not recv_is_ref_unary:
+                    match receiver.kind:
+                        case HirExprKind.Var(f_vs) | HirExprKind.NamedVar(f_vs, _):
+                            val f_existing_local = self.find_local(f_vs.id)
+                            if f_existing_local.id >= 0 and ufcs_local_slot_addr_mode_v1(self, f_existing_local) == 2:
+                                free_mut_recv_matched = true
+                                free_mut_recv_direct_ptr = true
+                                free_initial_operands = free_initial_operands.push(mir_operand_copy(f_existing_local))
+                        case _: ()
+                if defer_free_receiver_for_mut_ref and not free_mut_recv_matched:
                     val recv_prep = self.prepare_mut_ref_primitive_expr_v1(receiver, free_param_types[0], None)
                     if recv_prep.matched:
                         free_mut_recv_matched = true
@@ -832,20 +843,34 @@ impl MirLowering:
                     effective_wb_receiver = loaded_free.recv
                     var free_recv_operand = mir_operand_copy(effective_wb_receiver)
                     if selected_func_id.id == func_id.id and free_param_types.len() > 0 and mir_mut_ref_primitive_inner_v1(free_param_types[0]).?:
-                        val def_recv_prelowered: LocalId? = if recv_is_ref_unary: None else: Some(effective_wb_receiver)
-                        val recv_prep = self.prepare_mut_ref_primitive_expr_v1(receiver, free_param_types[0], def_recv_prelowered)
-                        if recv_prep.matched:
+                        if ufcs_local_slot_addr_mode_v1(self, effective_wb_receiver) == 2:
                             free_mut_recv_matched = true
-                            free_mut_recv_slot = recv_prep.slot
-                            free_mut_recv_inner_mir = recv_prep.inner_mir_type
-                            free_recv_operand = recv_prep.operand
-                            if wb_kind == 0 and recv_prep.has_writeback:
-                                free_mut_recv_wb_list = free_mut_recv_wb_list.push(recv_prep.writeback)
+                            free_mut_recv_direct_ptr = true
+                            free_recv_operand = mir_operand_copy(effective_wb_receiver)
+                        else:
+                            val def_recv_prelowered: LocalId? = if wb_kind != 0: Some(effective_wb_receiver) elif recv_is_ref_unary: None else: Some(effective_wb_receiver)
+                            val recv_prep = self.prepare_mut_ref_primitive_expr_v1(receiver, free_param_types[0], def_recv_prelowered)
+                            if recv_prep.matched:
+                                free_mut_recv_matched = true
+                                free_mut_recv_slot = recv_prep.slot
+                                free_mut_recv_inner_mir = recv_prep.inner_mir_type
+                                free_recv_operand = recv_prep.operand
+                                if (wb_kind == 0 or wb_kind == 5) and recv_prep.has_writeback:
+                                    free_mut_recv_wb_list = free_mut_recv_wb_list.push(recv_prep.writeback)
                     if not free_mut_recv_matched:
-                        val free_receiver_arg = if selected_func_id.id == func_id.id and free_param_types.len() > 0:
+                        var free_receiver_arg = if selected_func_id.id == func_id.id and free_param_types.len() > 0:
                             self.coerce_native_trait_object(effective_wb_receiver, receiver, free_param_types[0])
                         else:
                             effective_wb_receiver
+                        if selected_func_id.id == func_id.id and free_param_types.len() > 0:
+                            match free_param_types[0].kind:
+                                case HirTypeKind.Ref(_, false):
+                                    if ufcs_local_slot_addr_mode_v1(self, free_receiver_arg) > 0:
+                                        val ref_inner_mir_def = ufcs_slot_addr_inner_mir_v1(self, free_receiver_arg)
+                                        var b_def_load = self.builder
+                                        free_receiver_arg = b_def_load.emit_load(mir_operand_copy(free_receiver_arg), ref_inner_mir_def)
+                                        self.builder = b_def_load
+                                case _: ()
                         free_recv_operand = mir_operand_copy(free_receiver_arg)
                     free_operands = [free_recv_operand]
                     for op_item in deferred_free_args.operands:
@@ -866,20 +891,34 @@ impl MirLowering:
                             if self.struct_method_key_present_v1(owner_method_key):
                                 selected_func_id = self.struct_method_syms[owner_method_key]
                         if selected_func_id.id == func_id.id and free_param_types.len() > 0 and mir_mut_ref_primitive_inner_v1(free_param_types[0]).?:
-                            val free_recv_prelowered: LocalId? = if recv_is_ref_unary: None else: Some(free_receiver)
-                            val recv_prep = self.prepare_mut_ref_primitive_expr_v1(receiver, free_param_types[0], free_recv_prelowered)
-                            if recv_prep.matched:
+                            if ufcs_local_slot_addr_mode_v1(self, free_receiver) == 2:
                                 free_mut_recv_matched = true
-                                free_mut_recv_slot = recv_prep.slot
-                                free_mut_recv_inner_mir = recv_prep.inner_mir_type
-                                free_initial_operands = free_initial_operands.push(recv_prep.operand)
-                                if wb_kind == 0 and recv_prep.has_writeback:
-                                    free_mut_recv_wb_list = free_mut_recv_wb_list.push(recv_prep.writeback)
+                                free_mut_recv_direct_ptr = true
+                                free_initial_operands = free_initial_operands.push(mir_operand_copy(free_receiver))
+                            else:
+                                val free_recv_prelowered: LocalId? = if wb_kind != 0: Some(free_receiver) elif recv_is_ref_unary: None else: Some(free_receiver)
+                                val recv_prep = self.prepare_mut_ref_primitive_expr_v1(receiver, free_param_types[0], free_recv_prelowered)
+                                if recv_prep.matched:
+                                    free_mut_recv_matched = true
+                                    free_mut_recv_slot = recv_prep.slot
+                                    free_mut_recv_inner_mir = recv_prep.inner_mir_type
+                                    free_initial_operands = free_initial_operands.push(recv_prep.operand)
+                                    if (wb_kind == 0 or wb_kind == 5) and recv_prep.has_writeback:
+                                        free_mut_recv_wb_list = free_mut_recv_wb_list.push(recv_prep.writeback)
                         if not free_mut_recv_matched:
-                            val free_receiver_arg = if selected_func_id.id == func_id.id and free_param_types.len() > 0:
+                            var free_receiver_arg = if selected_func_id.id == func_id.id and free_param_types.len() > 0:
                                 self.coerce_native_trait_object(free_receiver, receiver, free_param_types[0])
                             else:
                                 free_receiver
+                            if selected_func_id.id == func_id.id and free_param_types.len() > 0:
+                                match free_param_types[0].kind:
+                                    case HirTypeKind.Ref(_, false):
+                                        if ufcs_local_slot_addr_mode_v1(self, free_receiver_arg) > 0:
+                                            val ref_inner_mir_free = ufcs_slot_addr_inner_mir_v1(self, free_receiver_arg)
+                                            var b_free_load = self.builder
+                                            free_receiver_arg = b_free_load.emit_load(mir_operand_copy(free_receiver_arg), ref_inner_mir_free)
+                                            self.builder = b_free_load
+                                    case _: ()
                             free_initial_operands = free_initial_operands.push(mir_operand_copy(free_receiver_arg))
                     val free_pack = self.lower_explicit_call_args_with_writebacks_v1(free_initial_operands, args, free_param_types, 1, selected_func_id)
                     free_operands = free_pack.operands
@@ -894,13 +933,14 @@ impl MirLowering:
                 val final_free_args = self.pad_trailing_default_args(func_operand, free_operands, Some(selected_func_id))
                 var b = self.builder
                 val result = b.emit_call(func_operand, final_free_args, return_type)
-                if free_mut_recv_matched and wb_kind != 0:
+                if free_mut_recv_matched and not free_mut_recv_direct_ptr and wb_kind >= 1 and wb_kind <= 4:
                     effective_wb_receiver = b.emit_load(mir_operand_copy(free_mut_recv_slot), free_mut_recv_inner_mir)
                 self.builder = b
                 # The callee mutates its receiver in place. Its return value
                 # is an independent result (bool/int/Self/unit), never an
                 # implicit replacement for the receiver's owning field/slot.
-                self.emit_method_writeback(wb_kind, effective_wb_base, wb_index, wb_field_idx, effective_wb_receiver)
+                if wb_kind >= 1 and wb_kind <= 4 and (free_mut_recv_matched or self.is_mutating_method(method)):
+                    self.emit_method_writeback(wb_kind, effective_wb_base, wb_index, wb_field_idx, effective_wb_receiver)
                 self.emit_mut_ref_primitive_writebacks_v1(free_mut_recv_wb_list)
                 self.emit_mut_ref_primitive_writebacks_v1(free_writebacks)
                 if val result_local = result:
@@ -1251,7 +1291,8 @@ impl MirLowering:
                             self.note_plain_method_call_v1(im_method_operand, im_final_args.len(), receiver, im_result)
                             # Keep the mutated receiver, independently of the
                             # method's declared return type and returned value.
-                            self.emit_method_writeback(wb_kind, actual_um_wb_base, wb_index, wb_field_idx, actual_um_wb_receiver)
+                            if self.is_mutating_method(method):
+                                self.emit_method_writeback(wb_kind, actual_um_wb_base, wb_index, wb_field_idx, actual_um_wb_receiver)
                             self.emit_mut_ref_primitive_writebacks_v1(im_writebacks)
                             self.release_resolved_method_temp_objects_v1(im_method_operand, receiver, args, resolved_method_id, -1, im_final_args)
                             if val im_result_local = im_result:

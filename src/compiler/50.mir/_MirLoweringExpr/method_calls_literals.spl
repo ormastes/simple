@@ -82,6 +82,87 @@ fn receiver_is_range_slice(receiver: HirExpr) -> bool:
                 case _: false
         case _: false
 
+fn _mcl_hir_type_allows_ufcs_mut_ref_prim_v1(ty: HirType) -> bool:
+    match ty.kind:
+        case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char |
+             HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
+            true
+        case HirTypeKind.Ref(inner, true):
+            match inner.kind:
+                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char |
+                     HirTypeKind.Infer(_, _) | HirTypeKind.Error:
+                    true
+                case _:
+                    false
+        case _:
+            false
+
+fn _mcl_wb_place_allows_ufcs_mut_ref_primitive_v1(ml: MirLowering, place: HirExpr) -> bool:
+    """True when `place` can be a primitive place (or bare scalar module global)
+    for `&mut <primitive>` UFCS writeback without touching known non-primitive receivers."""
+    if ml.declared_record_receiver_owner(place) >= 0:
+        return false
+    if place.has_type_ and place.type_ != None:
+        if not _mcl_hir_type_allows_ufcs_mut_ref_prim_v1(place.type_):
+            return false
+    if val decl_ty = ml.receiver_declared_type(place):
+        if not _mcl_hir_type_allows_ufcs_mut_ref_prim_v1(decl_ty):
+            return false
+    match place.kind:
+        case HirExprKind.Var(gs) | HirExprKind.NamedVar(gs, _):
+            if gs.id < 0 or ml.find_local(gs.id).id >= 0 or not ml.global_symbol_ids.contains(gs.id):
+                return false
+            if val gsym = ml.symbols.get_symbol_raw(gs.id):
+                if val gty = gsym.type_:
+                    if not _mcl_hir_type_allows_ufcs_mut_ref_prim_v1(gty):
+                        return false
+            if val gstatic = ml.find_global_static(gs.id):
+                if not ml.module_variable_is_its_slot_v1(gs.id, gstatic.type_):
+                    return false
+            true
+        case HirExprKind.Field(base, fname, _):
+            if val fty = ml.declared_field_hir_type(base, fname):
+                if not _mcl_hir_type_allows_ufcs_mut_ref_prim_v1(fty):
+                    return false
+            true
+        case HirExprKind.Index(base, _):
+            if base.has_type_ and base.type_ != None:
+                match base.type_.kind:
+                    case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem) | HirTypeKind.Dict(_, elem):
+                        if not _mcl_hir_type_allows_ufcs_mut_ref_prim_v1(elem):
+                            return false
+                    case HirTypeKind.Str:
+                        return false
+                    case _: ()
+            if val bdecl = ml.receiver_declared_type(base):
+                match bdecl.kind:
+                    case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem) | HirTypeKind.Dict(_, elem):
+                        if not _mcl_hir_type_allows_ufcs_mut_ref_prim_v1(elem):
+                            return false
+                    case HirTypeKind.Str:
+                        return false
+                    case _: ()
+            match base.kind:
+                case HirExprKind.Var(bsym) | HirExprKind.NamedVar(bsym, _):
+                    val blocal = ml.find_local(bsym.id)
+                    if blocal.id >= 0:
+                        if ml.local_is_str(blocal) or ml.local_hir_type_is_str(blocal) or ml.array_element_struct_syms.contains(blocal.id):
+                            return false
+                        if val bhir = ml.find_local_hir_type(blocal.id):
+                            match bhir.kind:
+                                case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem) | HirTypeKind.Dict(_, elem):
+                                    if not _mcl_hir_type_allows_ufcs_mut_ref_prim_v1(elem):
+                                        return false
+                                case HirTypeKind.Str:
+                                    return false
+                                case _: ()
+                case _: ()
+            true
+        case HirExprKind.TupleIndex(_, _):
+            true
+        case _:
+            false
+
 # Raw tagged type-kind discriminant, routed through the canonical runtime
 # value-accessor owner (compiler.common.value_access); this module declares no
 # runtime extern of its own.
@@ -1603,11 +1684,27 @@ impl MirLowering:
                     val receiver_local = if has_prelowered_method_receiver: prelowered_method_receiver else: self.lower_expr(receiver)
                     return self.lower_text_slice_v1(receiver_local, args, receiver.span, bracket_slice)
 
-        if self.is_mutating_method(method) and not receiver_is_range_slice(receiver):
+        val is_builtin_mutating = self.is_mutating_method(method)
+        var wb_target_expr = receiver
+        var ufcs_mut_ref_prim = false
+        if (resolution_is_unresolved or resolution_is_free_function) and not has_prelowered_method_receiver and static_receiver_name == "":
+            if ufcs_free_fn_takes_mut_ref_primitive_v1(self, method, args.len()):
+                var candidate_wb_expr = receiver
+                match receiver.kind:
+                    case HirExprKind.Unary(uop, uop_inner):
+                        match uop:
+                            case HirUnaryOp.RefMut:
+                                candidate_wb_expr = uop_inner
+                            case _: ()
+                    case _: ()
+                if _mcl_wb_place_allows_ufcs_mut_ref_primitive_v1(self, candidate_wb_expr):
+                    ufcs_mut_ref_prim = true
+                    wb_target_expr = candidate_wb_expr
+        if (is_builtin_mutating or ufcs_mut_ref_prim) and not receiver_is_range_slice(wb_target_expr):
             if mir_mc_trace_state == 1:
                 eprint("[mir-method-call] writeback-enter method={method}\n")
             if wb_kind == 0:
-                val wb_prep = self.prepare_wb_place_v1(receiver, receiver_type, args.len() > 0)
+                val wb_prep = self.prepare_wb_place_v1(wb_target_expr, receiver_type, args.len() > 0)
                 wb_kind = wb_prep.kind
                 wb_base = wb_prep.base
                 wb_index = wb_prep.index
@@ -1616,12 +1713,12 @@ impl MirLowering:
                 wb_deferred = wb_prep.deferred
                 if wb_kind == 0 and args.len() > 0 and not resolution_is_static_method and static_receiver_name == "" and method != "__plus_merge__":
                     var bare_global_sym_id: i64 = -1
-                    match receiver.kind:
+                    match wb_target_expr.kind:
                         case Var(gs): bare_global_sym_id = gs.id
                         case NamedVar(gs, _): bare_global_sym_id = gs.id
                         case _: ()
                     if bare_global_sym_id >= 0 and self.find_local(bare_global_sym_id).id < 0 and self.global_symbol_ids.contains(bare_global_sym_id):
-                        wb_receiver = if has_prelowered_method_receiver: prelowered_method_receiver else: self.lower_expr(receiver)
+                        wb_receiver = if has_prelowered_method_receiver: prelowered_method_receiver else: self.lower_expr(wb_target_expr)
                         wb_kind = 5
                         wb_deferred = true
         if mir_mc_trace_state == 1:
