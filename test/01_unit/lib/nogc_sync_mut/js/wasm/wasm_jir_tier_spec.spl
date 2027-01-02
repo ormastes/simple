@@ -449,6 +449,9 @@ describe "WebAssembly native tier: policy":
         var store = WasmEngineStore.create()
         var inst = wasm_instance_new(m)
         val slot = store.add(4, inst)
+        step("under an interpreted host, as here, it would never compile")
+        expect(store.tiers[slot].closed).to_equal(WASM_JIR_INTERPRETED_HOST)
+        store.tiers[slot].closed = ""
         step("a crossing of ten seconds is never worth it")
         store.tiers[slot].host_call_us = 10000000
         for _call in 0..3:
@@ -465,3 +468,65 @@ describe "WebAssembly native tier: policy":
         step("a collected instance takes its native code with it")
         expect(store.sweep_freed([false, false, false, false, true])).to_equal(1)
         expect(store.tiers.len()).to_equal(0)
+
+    it "compiles within one budget for all instances of a page":
+        # @req REQ-SSPEC-LIB
+        val m = module_of([body([I32], [I32], [], [0x03, 0x40, 0x20, 0, 0x41, 1, 0x6B, 0x22, 0, 0x0D, 0, 0x0B, 0x20, 0])], -1, [])
+        val budget = WasmCompileBudget.create()
+        expect(budget.units_left).to_equal(WASM_COMPILE_UNITS_PER_PAGE)
+        step("the first instance pays, in units and in the task's steps")
+        budget.task_steps = 20000000
+        var first = WasmJirTier.create(true)
+        first.budget = budget
+        var one = wasm_instance_new(m)
+        expect(wasm_tier_invoke(first, one, 0, [5])).to_equal(WASM_STATUS_OK)
+        expect(first.native_calls).to_equal(1)
+        val cost = WASM_COMPILE_UNITS_PER_PAGE - budget.units_left
+        expect(cost > 512).to_equal(true)
+        expect(20000000 - budget.task_steps).to_equal(cost * WASM_COMPILE_STEPS_PER_UNIT)
+        step("a task without the steps for any module does not start one")
+        budget.task_steps = 1000
+        var second = WasmJirTier.create(true)
+        second.budget = budget
+        var two = wasm_instance_new(m)
+        expect(wasm_tier_invoke(second, two, 0, [5])).to_equal(WASM_STATUS_OK)
+        expect(second.lowerings).to_equal(0)
+        expect(second.refusal(0)).to_equal("")
+        expect(budget.task_steps).to_equal(1000)
+        step("the next task may")
+        budget.task_steps = 20000000
+        expect(wasm_tier_invoke(second, two, 0, [5])).to_equal(WASM_STATUS_OK)
+        expect(second.native_calls).to_equal(1)
+        step("a page that has spent its units stays interpreted, with the same results")
+        budget.units_left = cost - 1
+        var third = WasmJirTier.create(true)
+        third.budget = budget
+        var three = wasm_instance_new(m)
+        for _call in 0..3:
+            expect(wasm_tier_invoke(third, three, 0, [5])).to_equal(WASM_STATUS_OK)
+            expect(three.results).to_equal([0])
+            expect(three.steps).to_equal(one.steps)
+        first.close("done")
+        second.close("done")
+
+    it "starts over with the page's memory after a restored clone reopens it":
+        # @req REQ-SSPEC-LIB
+        var store = WasmEngineStore.create()
+        var inst = wasm_instance_new(module_of([load64()], 1, []))
+        val slot = store.add(4, inst)
+        expect(inst.write_byte(8, 77)).to_equal(true)
+        store.tiers[slot].closed = ""
+        store.tiers[slot].always = true
+        for _call in 0..2:
+            expect(store.invoke(slot, inst, 0, [8])).to_equal(WASM_STATUS_OK)
+        expect(store.tiers[slot].native_calls).to_equal(1)
+        store.close_tiers()
+        expect(store.tiers[slot].closed).to_equal("wasm-jir-closed")
+        store.reopen_tiers()
+        store.tiers[slot].closed = ""
+        store.tiers[slot].always = true
+        for _call in 0..2:
+            expect(store.invoke(slot, inst, 0, [8])).to_equal(WASM_STATUS_OK)
+            expect(inst.results).to_equal([77])
+        expect(store.tiers[slot].native_calls).to_equal(1)
+        store.close_tiers()
