@@ -737,8 +737,10 @@ its own. Both live in `HotspotService` slots; a name is only an entry in
   parameters, and the check in `jit_hotspot_analysis_has_semantic_proof`.
 
 Nothing that is compiled now can need a deopt exit it does not have. The manager
-compiles the unmodified source at the baseline tier; it accepts no specialized
-source, so the code rests on no assumption that can break. Its units therefore
+compiles only the registered source (`tiered_jit_baseline_compile_source`) at the
+baseline tier. A specialized source may still be registered as advice, but no
+path compiles it, and no producer sets `typed_mir`, so plans that depend on
+analysis stay refused. The code rests on no assumption that can break; its units
 register with `NoRecovery` and no dependencies. A unit that does name a
 dependency is refused under `NoRecovery` (`dependency-needs-recovery`), and no
 unit passes the baseline tier, because no optimizing compiler exists.
