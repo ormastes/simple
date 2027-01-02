@@ -24,6 +24,9 @@ use compiler.common.attributes.{
     parse_vhdl_hardware_attrs
 }
 use compiler.hir.hir_lowering.module_surface_types.{
+    ModuleSurface,
+    ModuleSurfaceCallable,
+    ModuleSurfaceImpl,
     MODULE_SURFACE_CALLEE_RSF_HARMLESS_V1,
     MODULE_SURFACE_CALLEE_RSF_FRESH_RETURN_V1
 }
@@ -1334,4 +1337,202 @@ pub fn module_surface_rsf_summary_digest_from_map_v1(summaries: Dict<text, Modul
 pub fn module_surface_rsf_summary_digest_v1(module_: ParserModule) -> text:
     module_surface_rsf_summary_digest_from_map_v1(module_surface_rsf_module_summaries_v1(module_))
 
+val _MS_RSF_WIRE_HEADER_V1: text = "rsf-summary-v1"
+
+fn _ms_rsf_clear_rsf_bits_v1(flags: i64) -> i64:
+    var out = flags
+    if (out & MODULE_SURFACE_CALLEE_RSF_HARMLESS_V1) != 0:
+        out = out - MODULE_SURFACE_CALLEE_RSF_HARMLESS_V1
+    if (out & MODULE_SURFACE_CALLEE_RSF_FRESH_RETURN_V1) != 0:
+        out = out - MODULE_SURFACE_CALLEE_RSF_FRESH_RETURN_V1
+    out
+
+fn _ms_rsf_encode_map_v1(summaries: Dict<text, ModuleSurfaceRsfSummaryV1>) -> text:
+    val sorted_keys = _ms_rsf_sort_texts(summaries.keys())
+    var lines: [text] = [_MS_RSF_WIRE_HEADER_V1]
+    for k in sorted_keys:
+        if k.contains("\t") or k.contains("\n") or k.contains("\r"):
+            continue
+        val row: ModuleSurfaceRsfSummaryV1 = summaries[k]
+        if row.local_state != 1 and row.local_state != 2:
+            continue
+        val sorted_deps = _ms_rsf_sort_texts(row.imp_deps)
+        var deps_ok = true
+        for dep in sorted_deps:
+            if not dep.starts_with("imp:") or dep.contains("\t") or dep.contains("\n") or dep.contains("\r") or dep.contains(","):
+                deps_ok = false
+                break
+        if not deps_ok:
+            continue
+        val expected_settled = if sorted_deps.len() > 0:
+            0
+        elif row.local_state == 2:
+            MODULE_SURFACE_CALLEE_RSF_HARMLESS_V1 | MODULE_SURFACE_CALLEE_RSF_FRESH_RETURN_V1
+        else:
+            MODULE_SURFACE_CALLEE_RSF_HARMLESS_V1
+        lines.push("{k}\t{row.local_state}\t{expected_settled}\t{sorted_deps.join(\",\")}")
+    lines.join("\n") + "\n"
+
+fn _ms_rsf_decode_map_v1(encoded: text) -> Dict<text, ModuleSurfaceRsfSummaryV1>?:
+    if encoded == "":
+        return None
+    val lines = encoded.split("\n")
+    if lines.len() == 0 or lines[0] != _MS_RSF_WIRE_HEADER_V1:
+        return None
+    var out: Dict<text, ModuleSurfaceRsfSummaryV1> = {}
+    var idx = 1
+    while idx < lines.len():
+        val line = lines[idx]
+        idx = idx + 1
+        if line == "":
+            continue
+        val fields = line.split("\t")
+        if fields.len() != 4:
+            return None
+        val key = fields[0]
+        if not ((key.starts_with("fn:") and key.byte_len() > 3) or (key.starts_with("meth:") and key.byte_len() > 5)):
+            return None
+        if out.contains_key(key):
+            return None
+        val state = fields[1].to_int() ?? -1
+        if state != 1 and state != 2:
+            return None
+        val settled = fields[2].to_int() ?? -1
+        val raw_deps = fields[3]
+        var deps: [text] = []
+        if raw_deps != "":
+            for d in raw_deps.split(","):
+                if not d.starts_with("imp:") or d.byte_len() <= 5:
+                    return None
+                val rest = d.substring(4)
+                val sep = rest.index_of(":") ?? -1
+                if sep <= 0 or sep + 1 >= rest.byte_len():
+                    return None
+                deps.push(d)
+        val expected_settled = if deps.len() > 0:
+            0
+        elif state == 2:
+            MODULE_SURFACE_CALLEE_RSF_HARMLESS_V1 | MODULE_SURFACE_CALLEE_RSF_FRESH_RETURN_V1
+        else:
+            MODULE_SURFACE_CALLEE_RSF_HARMLESS_V1
+        if settled != expected_settled:
+            return None
+        out[key] = ModuleSurfaceRsfSummaryV1(
+            local_state: state,
+            settled_flags: settled,
+            imp_deps: deps
+        )
+    Some(out)
+
+fn _ms_rsf_extract_surface_map_v1(surface: ModuleSurface) -> Dict<text, ModuleSurfaceRsfSummaryV1>:
+    var out: Dict<text, ModuleSurfaceRsfSummaryV1> = {}
+    if surface.nogc_strict or surface.has_mock_decls_v1 or surface.worker_placeholder_v1:
+        return out
+    var ci = 0
+    while ci < surface.callable_values.len():
+        val c: ModuleSurfaceCallable = surface.callable_values[ci]
+        if c.name != "" and c.rsf_local_harmless_state_v1 > 0:
+            val settled = c.callee_summary_flags_v1 & (MODULE_SURFACE_CALLEE_RSF_HARMLESS_V1 | MODULE_SURFACE_CALLEE_RSF_FRESH_RETURN_V1)
+            out["fn:" + c.name] = ModuleSurfaceRsfSummaryV1(
+                local_state: c.rsf_local_harmless_state_v1,
+                settled_flags: settled,
+                imp_deps: c.rsf_harmless_deps_v1
+            )
+        ci = ci + 1
+    var ii = 0
+    while ii < surface.impls.len():
+        val impl_row: ModuleSurfaceImpl = surface.impls[ii]
+        if not impl_row.has_trait_ and parser_type_kind_named_args(impl_row.type_.kind).len() == 0:
+            val owner = parser_type_kind_named_name(impl_row.type_.kind)
+            if owner != "":
+                for mname in impl_row.methods.keys():
+                    val m: ModuleSurfaceCallable = impl_row.methods[mname]
+                    if mname != "" and m.rsf_local_harmless_state_v1 > 0:
+                        val settled = m.callee_summary_flags_v1 & (MODULE_SURFACE_CALLEE_RSF_HARMLESS_V1 | MODULE_SURFACE_CALLEE_RSF_FRESH_RETURN_V1)
+                        out["meth:" + owner + "." + mname] = ModuleSurfaceRsfSummaryV1(
+                            local_state: m.rsf_local_harmless_state_v1,
+                            settled_flags: settled,
+                            imp_deps: m.rsf_harmless_deps_v1
+                        )
+        ii = ii + 1
+    out
+
+pub fn module_surface_rsf_encode_from_module_v1(module_: ParserModule) -> text:
+    """Compute and wire-encode RSF harmlessness summaries for a full-source ParserModule."""
+    _ms_rsf_encode_map_v1(module_surface_rsf_module_summaries_v1(module_))
+
+pub fn module_surface_rsf_encode_from_surface_v1(surface: ModuleSurface) -> text:
+    """Wire-encode RSF harmlessness summaries already computed on a ModuleSurface."""
+    _ms_rsf_encode_map_v1(_ms_rsf_extract_surface_map_v1(surface))
+
+# reason: boolean validation predicate for wire-encoded RSF summary payloads
+@allow(primitive_api)
+pub fn module_surface_rsf_encoded_valid_v1(encoded: text) -> bool:
+    _ms_rsf_decode_map_v1(encoded).is_some()
+
+pub fn module_surface_rsf_digest_from_encoded_v1(encoded: text) -> text:
+    """Deterministic RSF summary digest from a validated wire payload, or \"\" on invalid/empty."""
+    match _ms_rsf_decode_map_v1(encoded):
+        case Some(decoded): module_surface_rsf_summary_digest_from_map_v1(decoded)
+        case None: ""
+
+pub fn module_surface_apply_rsf_encoded_v1(surface: ModuleSurface, encoded: text) -> ModuleSurface:
+    """Apply validated wire-encoded RSF harmlessness summaries onto an unfrozen
+    TLDR-stub or skeleton-parsed ModuleSurface. Fails closed on invalid payloads
+    or nogc_strict / mocked / placeholder / frozen surfaces."""
+    if surface.frozen or surface.nogc_strict or surface.has_mock_decls_v1 or surface.worker_placeholder_v1:
+        return surface
+    val decoded_opt = _ms_rsf_decode_map_v1(encoded)
+    if decoded_opt.is_none():
+        return surface
+    val summaries = decoded_opt.unwrap()
+    var updated: ModuleSurface = surface
+    var ci = 0
+    while ci < updated.callable_values.len():
+        var c: ModuleSurfaceCallable = updated.callable_values[ci]
+        val base_flags = _ms_rsf_clear_rsf_bits_v1(c.callee_summary_flags_v1)
+        val key = "fn:" + c.name
+        if c.name != "" and summaries.contains_key(key):
+            val row: ModuleSurfaceRsfSummaryV1 = summaries[key]
+            c.callee_summary_flags_v1 = base_flags | row.settled_flags
+            c.rsf_local_harmless_state_v1 = row.local_state
+            c.rsf_harmless_deps_v1 = row.imp_deps
+        else:
+            c.callee_summary_flags_v1 = base_flags
+            c.rsf_local_harmless_state_v1 = 0
+            c.rsf_harmless_deps_v1 = []
+        updated.callable_values[ci] = c
+        if updated.callables.contains_key(c.name):
+            updated.callables[c.name] = c
+        ci = ci + 1
+    var ii = 0
+    while ii < updated.impls.len():
+        var impl_row: ModuleSurfaceImpl = updated.impls[ii]
+        val impl_owner = if not impl_row.has_trait_ and parser_type_kind_named_args(impl_row.type_.kind).len() == 0:
+            parser_type_kind_named_name(impl_row.type_.kind)
+        else:
+            ""
+        var impl_dirty = false
+        for mname in impl_row.methods.keys():
+            var m: ModuleSurfaceCallable = impl_row.methods[mname]
+            val base_flags = _ms_rsf_clear_rsf_bits_v1(m.callee_summary_flags_v1)
+            val key = if impl_owner != "": "meth:" + impl_owner + "." + mname else: ""
+            if key != "" and summaries.contains_key(key):
+                val row: ModuleSurfaceRsfSummaryV1 = summaries[key]
+                m.callee_summary_flags_v1 = base_flags | row.settled_flags
+                m.rsf_local_harmless_state_v1 = row.local_state
+                m.rsf_harmless_deps_v1 = row.imp_deps
+            else:
+                m.callee_summary_flags_v1 = base_flags
+                m.rsf_local_harmless_state_v1 = 0
+                m.rsf_harmless_deps_v1 = []
+            impl_row.methods[mname] = m
+            impl_dirty = true
+        if impl_dirty:
+            updated.impls[ii] = impl_row
+        ii = ii + 1
+    updated.rsf_summary_digest_v1 = module_surface_rsf_summary_digest_from_map_v1(summaries)
+    updated
+
 export ModuleSurfaceRsfSummaryV1, module_surface_rsf_module_summaries_v1, module_surface_rsf_summary_digest_from_map_v1, module_surface_rsf_summary_digest_v1
+export module_surface_rsf_encode_from_module_v1, module_surface_rsf_encode_from_surface_v1, module_surface_rsf_encoded_valid_v1, module_surface_rsf_digest_from_encoded_v1, module_surface_apply_rsf_encoded_v1
