@@ -1,0 +1,201 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/struct_refill_v2.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_structs_v1.spl
+"""
+# When `val m = xs[i]` needs no copy of the record
+
+`val m = xs[i]` keeps the values the record had when it was read. When every
+read of `m` is a number and runs before anything that could write a record, no
+copy is needed to keep that promise. Every other use still gets its own copy.
+"""
+
+# @tag: unit, compiler, mir, memory, perf
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{CompileOptions, CompileMode}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use test.helpers.native_program_run.{native_program_output}
+
+val PROGRAM = r"""struct P:
+    f: i64
+    g: i64
+    t: text
+class H:
+    xs: [P]
+    c: i64
+    me bump() -> i64:
+        self.c = self.c + 1
+        self.c
+    me poke() -> i64:
+        self.xs[0].f = 9
+        1
+    me drop() -> i64:
+        self.xs = []
+        1
+    me give() -> P:
+        self.xs[0].f = 9
+        self.xs[1]
+fn fill(n: i64) -> [P]:
+    var xs: [P] = []
+    for i in 0..n: xs.push(P(f: i + 3, g: 1, t: "a{i}"))
+    xs
+fn mk() -> H: H(xs: fill(3), c: 0)
+fn sub(a: i64, b: i64) -> i64: a * 10 + b
+fn cheap_loop(xs: [P], h: H) -> i64:
+    var s = 0
+    for i in 0..xs.len():
+        val m = xs[i]
+        s = s + m.f + h.bump()
+    s
+fn cheap_two(h: H) -> i64:
+    val m = h.xs[0]
+    val k = h.xs[1]
+    var s = 0
+    s = s + m.f + k.f + m.g + k.g
+    h.poke()
+    s
+fn cheap_filter(xs: [P], h: H) -> i64:
+    var s = 0
+    for i in 0..xs.len():
+        val m = xs[i]
+        if m.f > 3:
+            s = s + m.f
+            h.poke()
+    s
+fn cheap_last(h: H) -> i64:
+    val m = h.xs[0]
+    sub(m.g, m.f)
+fn cheap_poke_after(h: H) -> i64:
+    val m = h.xs[0]
+    m.f * 10 + h.poke()
+fn copy_later(h: H) -> i64:
+    val m = h.xs[0]
+    h.poke()
+    m.f
+fn copy_same_expr(h: H) -> i64:
+    val m = h.xs[0]
+    h.poke() * 10 + m.f
+fn copy_split(h: H) -> i64:
+    val m = h.xs[0]
+    m.f * 100 + h.poke() * 10 + m.f
+fn copy_argument(h: H) -> i64:
+    val m = h.xs[0]
+    sub(b: m.f, a: h.poke())
+fn copy_target(h: H) -> i64:
+    val m = h.xs[0]
+    var out = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    out[m.f] = h.poke()
+    out[3]
+fn copy_in_loop(h: H) -> i64:
+    val m = h.xs[0]
+    var s = 0
+    for i in 0..2:
+        s = s * 10 + m.f
+        h.poke()
+    s
+fn copy_store(h: H) -> i64:
+    val m = h.xs[0]
+    h.xs[0].f = 9
+    m.f
+fn copy_replaced(h: H) -> i64:
+    val m = h.xs[0]
+    h.drop()
+    val n = h.xs.len()
+    m.f + n
+fn copy_behind_call(h: H) -> i64:
+    val m = h.xs[0]
+    val n = h.give().g + 1
+    m.f + n
+fn copy_behind_field(h: H) -> i64:
+    val m = h.xs[0]
+    val n = h.give().g
+    m.f + n
+fn copy_text(h: H) -> i64:
+    val m = h.xs[1]
+    m.t.len()
+fn copy_kept(h: H) -> P:
+    val m = h.xs[0]
+    m
+fn main() -> i64:
+    val a = cheap_loop(fill(3), mk())
+    val b = cheap_two(mk())
+    val c = cheap_filter(fill(3), mk())
+    val d = cheap_last(mk())
+    val e = cheap_poke_after(mk())
+    print "cheap {a} {b} {c} {d} {e}"
+    val f = copy_later(mk())
+    val g = copy_same_expr(mk())
+    val i = copy_split(mk())
+    val j = copy_argument(mk())
+    val k = copy_target(mk())
+    val l = copy_in_loop(mk())
+    val m = copy_store(mk())
+    val n = copy_replaced(mk())
+    val o = copy_text(mk())
+    val r = copy_behind_call(mk())
+    val s = copy_behind_field(mk())
+    val h = mk()
+    val q = copy_kept(h)
+    h.poke()
+    print "copy {f} {g} {i} {j} {k} {l} {m} {n} {o} {q.f} {r} {s}"
+    0
+"""
+
+fn lowered(source: text) -> MirModule:
+    val ast = parse_full_frontend(source, "rbw.spl", "rbw", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("rbw.spl")
+    val hir = hir_lowering.lower_module(ast)
+    var options = CompileOptions.default()
+    options.mode = CompileMode.Aot
+    options.backend = "llvm"
+    var lowering = MirLowering.new(hir.symbols)
+    lowering.use_release_passes(driver_mir_release_passes(options))
+    var closure: Dict<text, HirModule> = {}
+    closure["rbw"] = hir
+    lowering.prescan_module_struct_names(closure, "rbw")
+    lowering.prescan_literal_lend_closure_v1(closure)
+    lowering.lower_module(hir)
+
+# The functions whose name starts with `prefix`, each with the number of records it builds.
+fn records_built(module: MirModule, prefix: text) -> [text]:
+    var found: [text] = []
+    for f in module.functions.values():
+        val name = f.name.replace("rbw.", "")
+        if not name.starts_with(prefix): continue
+        var built = 0
+        for block in f.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.Aggregate(_, _, _): built = built + 1
+                    case _: ()
+        found.push("{name}={built}")
+    found
+
+val MODULE = lowered(PROGRAM)
+
+describe "val m = xs[i]":
+    it "copies no record when all reads run before any write":
+        val built = records_built(MODULE, "cheap_")
+        expect(built.len()).to_equal(5)
+        for entry in built:
+            expect(entry).to_end_with("=0")
+
+    it "copies the record when a write may run before a read, or the record is kept":
+        val built = records_built(MODULE, "copy_")
+        expect(built.len()).to_equal(12)
+        for entry in built:
+            expect(entry.ends_with("=0")).to_equal(false)
+
+    it "gives the values of the moment of the read in a native program":
+        val out = native_program_output(PROGRAM, "val_record_read_before_write")
+        expect(out).to_contain("cheap 18 9 9 13 31\n")
+        expect(out).to_contain("copy 3 13 313 13 1 33 3 3 2 3 5 4\n")

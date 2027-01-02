@@ -1,6 +1,6 @@
 # A struct refill slot takes the option box of its source for its own block
 
-Status: open
+Status: closed (2027-01-02)
 
 - Severity: P2. **No accepted program is known that shows it**: the type check of `native-build` refuses each of the
   programs below (E-OPTION-UNGUARDED-ASSIGN). The repair is a guard in the lowering, not the repair of a known failure.
@@ -39,3 +39,26 @@ The other adoptions name a literal or the result of a constructor call, never a 
 
 Specs: `native_struct_refill_boxed_source_repro_spec`, `native_struct_refill_boxed_source_prevention_spec`; both fail
 without the change. Not checked: a compiler built from these sources.
+
+## Second cause, 2027-01-02
+
+Since #22534 larger records (four or more fields, or a list field) are copied by a helper function. Like the
+inline copy, the helper returns its argument itself for an absent value or a boxed option. The drop insertion
+(`mir_m6_ownership_v1.spl`) took every helper result for a new record. In
+
+```
+val mixed = [maybe_s(51), maybe_s(52)]
+var f = mixed[0]
+f = mixed[1]
+mixed
+```
+
+it freed both boxes of the list. The prevention spec was red on e2a31818815a. Not checked: a compiler built from the
+repaired sources.
+
+Repair: the pass compares the result with the argument right after the call and keeps the word when they are equal (the
+lent word). It travels with the value through variables, joins, `Some(..)` and trait objects to the drop, which frees
+every other block as before. The comparison belongs to the call: at the drop the list may be gone already.
+
+Spec: `native_clone_helper_lent_source_spec` (five record shapes; list, dict, field and call as the source; loop, branch,
+absent value; memory stays flat for records that the variable owns).

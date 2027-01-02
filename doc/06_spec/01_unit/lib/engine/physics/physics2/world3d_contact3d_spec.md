@@ -20,7 +20,7 @@ Before this fix, `PhysicsWorld3D` detected contacts in full 3D but its solver on
 | Category | Standard Library |
 | Status | Active |
 | Source | `test/01_unit/lib/engine/physics/physics2/world3d_contact3d_spec.spl` |
-| Updated | 2026-07-20 |
+| Updated | 2027-01-01 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Overview
@@ -55,26 +55,26 @@ separates them.
 
 #### sphere falling along z onto a static box resolves penetration and kills z relative velocity
 
+**Manual warnings:**
+- invalid manual visibility metadata: # @manual scenario evidence (expected show, folded, detail, or skip)
+
+
+- sphere falling along z onto a static box resolves penetration and kills z relative velocity
 - Drop a dynamic sphere onto a static box floor under -z gravity
-- var world = PhysicsWorld3D create
-- world add static body
-- world add box collider
-- world add dynamic body
-- world add sphere collider
-- world step
 - The floor must stop the sphere and absorb its downward velocity
    - Expected: pos.z > -1.0 is true
    - Expected: math_abs(vel.z) < 5.0 is true
-- world destroy
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 21 lines folded for reproduction.
+Runnable source: 23 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
+# @req REQ-SSPEC-LIB
+step("sphere falling along z onto a static box resolves penetration and kills z relative velocity")
 step("Drop a dynamic sphere onto a static box floor under -z gravity")
 var world = PhysicsWorld3D.create(z_gravity_config())
 val floor = make_node(0)
@@ -102,27 +102,22 @@ world.destroy()
 
 #### off-axis oblique impact produces angular velocity on a non-z axis
 
+- off-axis oblique impact produces angular velocity on a non-z axis
 - Rest a sphere on the floor, then push it sideways every step
-- var world = PhysicsWorld3D create
-- world add static body
-- world add box collider
-- world add dynamic body
-- world add sphere collider
-- world apply force
-- world step
 - Sliding friction on a z-normal floor must spin the sphere about y, not z
    - Expected: pos.z > -1.0 is true
    - Expected: math_abs(ang.y) > 0.001 is true
-- world destroy
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 24 lines folded for reproduction.
+Runnable source: 26 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
+# @req REQ-SSPEC-LIB
+step("off-axis oblique impact produces angular velocity on a non-z axis")
 step("Rest a sphere on the floor, then push it sideways every step")
 var world = PhysicsWorld3D.create(z_gravity_config())
 val floor = make_node(0)
@@ -153,27 +148,23 @@ world.destroy()
 
 #### xy-plane scene (all z=0) matches pre-fix behavior — regression
 
+- xy-plane scene (all z=0) matches pre-fix behavior — regression
 - Run the same drop scenario rotated into the xy plane (z stays 0 throughout)
-- var world = PhysicsWorld3D create
-- world add static body
-- world add box collider
-- world add dynamic body
-- world add sphere collider
-- world step
 - z must stay exactly 0.0 -- the 3D fix must not disturb a pure-2D scene
    - Expected: pos.y > -1.0 is true
    - Expected: pos.x equals `0.0`
    - Expected: pos.z equals `0.0`
-- world destroy
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 18 lines folded for reproduction.
+Runnable source: 20 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
+# @req REQ-SSPEC-LIB
+step("xy-plane scene (all z=0) matches pre-fix behavior — regression")
 step("Run the same drop scenario rotated into the xy plane (z stays 0 throughout)")
 var world = PhysicsWorld3D.create(default_physics_config_3d())
 val floor = make_node(0)
@@ -198,37 +189,28 @@ world.destroy()
 
 #### Begin -> Stay -> End contact event sequence over 3 steps
 
+- Begin -> Stay -> End contact event sequence over 3 steps
 - Configure a deterministic zero-gravity anchor + mover pair
-- var config = default physics config 3d
-- config gravity = Vec3
-- var world = PhysicsWorld3D create
-- world add static body
-- world add sphere collider
-- world add dynamic body
-- world add sphere collider
 - Step once: the spheres first overlap this frame
-- world step
    - Expected: events1.len() equals `1`
    - Expected: events1[0].phase equals `CONTACT_PHASE_BEGIN`
 - Step again with no new force: contact continues (STAY)
-- world step
    - Expected: events2.len() equals `1`
    - Expected: events2[0].phase equals `CONTACT_PHASE_STAY`
 - Push the mover away with a large force until the spheres separate (END)
-- world apply force
-- world step
    - Expected: events3.len() equals `1`
    - Expected: events3[0].phase equals `CONTACT_PHASE_END`
-- world destroy
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 40 lines folded for reproduction.
+Runnable source: 44 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
+# @req REQ-SSPEC-LIB
+step("Begin -> Stay -> End contact event sequence over 3 steps")
 step("Configure a deterministic zero-gravity anchor + mover pair")
 var config = default_physics_config_3d()
 config.backend = PhysicsBackend.CpuScalar
@@ -263,6 +245,8 @@ expect(events2[0].phase).to_equal(CONTACT_PHASE_STAY)
 
 step("Push the mover away with a large force until the spheres separate (END)")
 world.apply_force(mover, 100.0, 0.0, 0.0)
+world.step(0.1)
+# Contacts are found before bodies move, so the next step notices.
 world.step(0.1)
 val events3 = world.events()
 expect(events3.len()).to_equal(1)

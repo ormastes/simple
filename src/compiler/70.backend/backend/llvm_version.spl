@@ -14,7 +14,9 @@ use std.common.crypto.sha256.{sha256_text}
 use std.common.contracts.sosix.descriptor_stat_v1.{DESCRIPTOR_STAT_BYTES_V1}
 use std.nogc_sync_mut.io.descriptor_stat_v1.{descriptor_stat_snapshot_into_v1, descriptor_stat_word_v1}
 use std.nogc_sync_mut.ptr.raw.{rt_alloc, rt_free}
-use std.nogc_sync_mut.sffi.fs.{file_open, file_close}
+use std.nogc_sync_mut.sffi.fs.{file_open, file_close, file_canonicalize}
+use std.nogc_sync_mut.io.native_tool_authority_v1.{native_tool_strict_requested_v1}
+use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1}
 
 # ============================================================================
 # Version Constants
@@ -164,6 +166,8 @@ fn _parse_tool_version_output(out: text, err: text, code: i64) -> LlvmVersionInf
 
 val _TOOL_VERSION_MEMO_SCHEMA = "simple-tool-ver-memo-v2"
 val _TOOL_VERSION_RACY_MARGIN_NS: i64 = 2000000000
+# scope-safe: only populated when no transient scope is open (transient_array_scope_state_v1() == 0)
+var _TOOL_VERSION_INPROC_CACHE: Dict<text, LlvmVersionInfo> = {}
 
 fn _tool_ver_cache_base_v1() -> text:
     val override_dir = (env_get_nullable("SIMPLE_TOOL_PROBE_CACHE_DIR") ?? "").trim()
@@ -178,22 +182,71 @@ fn _tool_ver_cache_base_v1() -> text:
     "/tmp/simple-tool-version-v1"
 
 fn _tool_ver_cache_disabled_v1() -> bool:
-    (env_get_nullable("SIMPLE_RT_OBJ_CACHE") ?? "") == "0" or
+    native_tool_strict_requested_v1() or
+        (env_get_nullable("SIMPLE_RT_OBJ_CACHE") ?? "") == "0" or
         (env_get_nullable("SIMPLE_TOOL_PROBE_NOCACHE") ?? "") == "1"
+
+fn _tool_ver_basename_v1(path: text) -> text:
+    val norm = path.replace("\\", "/")
+    val parts = norm.split("/")
+    var base = if parts.len() > 0: parts[parts.len() - 1].to_lower() else: ""
+    if base.ends_with(".exe") or base.ends_with(".cmd") or base.ends_with(".bat"):
+        base = base.substring(0, base.byte_len() - 4)
+    base
+
+fn _tool_ver_is_launcher_wrapper_v1(path: text) -> bool:
+    val base = _tool_ver_basename_v1(path)
+    base == "ccache" or base == "sccache" or base == "distcc" or base == "icecc" or base == "xcrun"
+
+fn _tool_ver_canonical_path_v1(path: text) -> text:
+    val canon = file_canonicalize(path) ?? ""
+    canon.replace("\\", "/")
+
+fn _tool_ver_is_darwin_xcselect_stub_v1(norm: text, canon: text) -> bool:
+    val os = host_os()
+    if os != "macos" and os != "darwin":
+        return false
+    norm.starts_with("/usr/bin/") or canon.starts_with("/usr/bin/")
+
+fn _tool_ver_identity_settled_v1(identity: text, ref_ns: i64, mtime_ns: i64, ctime_ns: i64) -> bool:
+    if identity == "":
+        return false
+    if identity.starts_with("stat:"):
+        if ref_ns <= 0 or mtime_ns <= 0 or ctime_ns <= 0:
+            return false
+        val horizon = ref_ns - _TOOL_VERSION_RACY_MARGIN_NS
+        if mtime_ns >= horizon or ctime_ns >= horizon:
+            return false
+    true
+
+fn _tool_ver_target_key_v1(norm: text, canon: text) -> text:
+    if norm == "" or canon == "":
+        return ""
+    "{norm.byte_len()}:{norm}|{canon.byte_len()}:{canon}"
+
+fn _tool_ver_inproc_key_v1(norm: text, canon: text, identity: text) -> text:
+    val target_key = _tool_ver_target_key_v1(norm, canon)
+    if target_key == "" or identity == "":
+        return ""
+    "{target_key}|{identity}"
 
 # Exact file identity for tool-version memoization:
 # - Non-Windows AOT native: exact descriptor stat (dev, ino_lo, ino_hi, size, mtime_ns, ctime_ns)
 #   guarded by the racy-horizon margin on both mtime_ns and ctime_ns.
 # - Windows and interpreter: exact content SHA-256 (never trusts whole-second mtime + size).
-fn _tool_ver_identity_v2(path: text) -> (text, i64, i64):
+# Callers pass the canonicalized target path so symlinked tools (e.g. Homebrew,
+# Debian alternatives) resolve to their backing regular file.
+fn _tool_ver_identity_v2(canon_path: text) -> (text, i64, i64):
+    if canon_path == "":
+        return ("", -1, -1)
     if host_os() == "windows" or not process_runtime_is_aot_native_v1():
-        if not file_is_regular_no_follow(path):
+        if not file_is_regular_no_follow(canon_path):
             return ("", -1, -1)
-        val digest = file_hash_sha256_or_empty(path)
-        if digest.len() != 64:
+        val digest = file_hash_sha256_or_empty(canon_path)
+        if digest.byte_len() != 64:
             return ("", -1, -1)
         return ("sha256:{digest}", -1, -1)
-    val fd = file_open(path, 0)
+    val fd = file_open(canon_path, 0)
     if fd < 0:
         return ("", -1, -1)
     val buf = unsafe(capabilities: [ffi, raw_ptr]):
@@ -224,26 +277,28 @@ fn _tool_ver_identity_v2(path: text) -> (text, i64, i64):
         rt_free(buf)
     ("stat:{dev}\t{ino_lo}\t{ino_hi}\t{sz}\t{mtime}\t{ctime}", mtime, ctime)
 
-fn _tool_ver_memo_load_v1(path: text, identity: text, mtime_ns: i64, ctime_ns: i64) -> LlvmVersionInfo:
+fn _tool_ver_memo_load_v1(norm: text, canon: text, identity: text, mtime_ns: i64, ctime_ns: i64) -> LlvmVersionInfo:
     if identity == "" or _tool_ver_cache_disabled_v1():
         return LlvmVersionInfo.unknown()
-    val norm = path.replace("\\", "/")
-    val norm_key = sha256_text(norm)
-    if norm_key.len() != 64:
+    val target_key = _tool_ver_target_key_v1(norm, canon)
+    if target_key == "":
+        return LlvmVersionInfo.unknown()
+    val norm_key = sha256_text(target_key)
+    if norm_key.byte_len() != 64:
         return LlvmVersionInfo.unknown()
     val base = _tool_ver_cache_base_v1()
     val memo_path = "{base}/{norm_key}.v2"
     val seal_path = "{memo_path}.sha256"
     val body = file_read_nullable(memo_path) ?? ""
     val seal = file_read_nullable(seal_path) ?? ""
-    if body == "" or seal.len() != 64:
+    if body == "" or seal.byte_len() != 64:
         return LlvmVersionInfo.unknown()
     if sha256_text(body) != seal:
         return LlvmVersionInfo.unknown()
     val lines = body.split("\n")
     if lines.len() < 8:
         return LlvmVersionInfo.unknown()
-    if lines[0] != _TOOL_VERSION_MEMO_SCHEMA or lines[1] != norm:
+    if lines[0] != _TOOL_VERSION_MEMO_SCHEMA or lines[1] != target_key:
         return LlvmVersionInfo.unknown()
     val ref_ns = parse_int_safe(lines[2])
     if ref_ns <= 0:
@@ -262,18 +317,20 @@ fn _tool_ver_memo_load_v1(path: text, identity: text, mtime_ns: i64, ctime_ns: i
         return LlvmVersionInfo.unknown()
     LlvmVersionInfo(major: major, minor: minor, patch: patch, raw: raw)
 
-fn _tool_ver_memo_store_v1(path: text, ref_ns: i64, identity: text, ver: LlvmVersionInfo):
+fn _tool_ver_memo_store_v1(norm: text, canon: text, ref_ns: i64, identity: text, ver: LlvmVersionInfo):
     if identity == "" or not ver.is_known():
         return
     if _tool_ver_cache_disabled_v1():
         return
-    val norm = path.replace("\\", "/")
-    val norm_key = sha256_text(norm)
-    if norm_key.len() != 64:
+    val target_key = _tool_ver_target_key_v1(norm, canon)
+    if target_key == "":
         return
-    val body = "{_TOOL_VERSION_MEMO_SCHEMA}\n{norm}\n{ref_ns}\n{identity}\n{ver.major}\n{ver.minor}\n{ver.patch}\n{ver.raw}\n"
+    val norm_key = sha256_text(target_key)
+    if norm_key.byte_len() != 64:
+        return
+    val body = "{_TOOL_VERSION_MEMO_SCHEMA}\n{target_key}\n{ref_ns}\n{identity}\n{ver.major}\n{ver.minor}\n{ver.patch}\n{ver.raw}\n"
     val seal = sha256_text(body)
-    if seal.len() != 64:
+    if seal.byte_len() != 64:
         return
     val base = _tool_ver_cache_base_v1()
     if not dir_create_all(base):
@@ -301,12 +358,28 @@ fn detect_tool_version_at(path: text) -> LlvmVersionInfo:
     """Detect LLVM/Clang version directly from an already-resolved tool path."""
     if path == "":
         return LlvmVersionInfo.unknown()
+    val norm = path.replace("\\", "/")
     val cache_disabled = _tool_ver_cache_disabled_v1()
+    val canon = if not cache_disabled: _tool_ver_canonical_path_v1(path) else: ""
+    val is_wrapper = (
+        _tool_ver_is_launcher_wrapper_v1(norm) or
+        (canon != "" and _tool_ver_is_launcher_wrapper_v1(canon))
+    )
+    val is_darwin_stub = _tool_ver_is_darwin_xcselect_stub_v1(norm, canon)
+    val cache_eligible = (not cache_disabled) and canon != "" and (not is_wrapper) and (not is_darwin_stub)
     val ref_ns = time_now_unix_micros() * 1000
-    val (identity, mtime_ns, ctime_ns) = if not cache_disabled: _tool_ver_identity_v2(path) else: ("", -1, -1)
-    if not cache_disabled:
-        val cached = _tool_ver_memo_load_v1(path, identity, mtime_ns, ctime_ns)
+    val (identity, mtime_ns, ctime_ns) = if cache_eligible: _tool_ver_identity_v2(canon) else: ("", -1, -1)
+    val inproc_settled = cache_eligible and _tool_ver_identity_settled_v1(identity, ref_ns, mtime_ns, ctime_ns)
+    val inproc_key = if inproc_settled: _tool_ver_inproc_key_v1(norm, canon, identity) else: ""
+    if inproc_key != "" and _TOOL_VERSION_INPROC_CACHE.contains_key(inproc_key):
+        val hit = _TOOL_VERSION_INPROC_CACHE[inproc_key]
+        if hit.is_known():
+            return hit
+    if cache_eligible:
+        val cached = _tool_ver_memo_load_v1(norm, canon, identity, mtime_ns, ctime_ns)
         if cached.is_known():
+            if inproc_key != "" and transient_array_scope_state_v1() == 0:
+                _TOOL_VERSION_INPROC_CACHE[inproc_key] = cached
             return cached
     var ver = LlvmVersionInfo.unknown()
     if host_os() == "windows":
@@ -320,8 +393,10 @@ fn detect_tool_version_at(path: text) -> LlvmVersionInfo:
     else:
         val (out, err, code) = process_run(path, ["--version"])
         ver = _parse_tool_version_output(out, err, code)
-    if not cache_disabled and ver.is_known():
-        _tool_ver_memo_store_v1(path, ref_ns, identity, ver)
+    if cache_eligible and ver.is_known():
+        if inproc_key != "" and transient_array_scope_state_v1() == 0:
+            _TOOL_VERSION_INPROC_CACHE[inproc_key] = ver
+        _tool_ver_memo_store_v1(norm, canon, ref_ns, identity, ver)
     ver
 
 fn _detect_version_for_candidates(candidates: [text]) -> LlvmVersionInfo:

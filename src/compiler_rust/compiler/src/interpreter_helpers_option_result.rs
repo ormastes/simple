@@ -97,7 +97,7 @@ pub(crate) fn call_callable(
                 enums,
                 impl_methods,
             )?;
-            eval_lambda_body(&body, &mut local_env, functions, classes, enums, impl_methods)
+            eval_lambda_body(&body, params.return_type(), &mut local_env, functions, classes, enums, impl_methods)
         }
         Value::Function { def, captured_env, .. } => {
             let mut call_env = Env::clone(&captured_env);

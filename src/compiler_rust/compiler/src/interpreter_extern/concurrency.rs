@@ -425,6 +425,7 @@ pub fn rt_thread_spawn_isolated_with_context(
     spawn_isolated_worker(
         handle_id,
         body,
+        params.return_type().cloned(),
         local_env,
         functions,
         classes,
@@ -452,7 +453,11 @@ fn isolated_entry_as_lambda(entry: &Value) -> Option<(LambdaParams, Box<Expr>, E
                 args: call_args,
             });
             let defaults = def.params.iter().map(|p| p.default.clone()).collect();
-            Some((LambdaParams::new(params, defaults), body, Env::clone(captured_env)))
+            Some((
+                LambdaParams::with_return_type(params, defaults, def.return_type.clone()),
+                body,
+                Env::clone(captured_env),
+            ))
         }
         _ => None,
     }
@@ -523,6 +528,7 @@ pub fn rt_thread_spawn_isolated_with_args_context(
     spawn_isolated_worker(
         handle_id,
         body,
+        params.return_type().cloned(),
         local_env,
         functions,
         classes,
@@ -544,6 +550,7 @@ pub fn rt_thread_spawn_isolated_with_args_context(
 fn spawn_isolated_worker(
     handle_id: i64,
     body: Box<Expr>,
+    return_type: Option<simple_parser::ast::Type>,
     mut local_env: Env,
     functions: &HashMap<String, Arc<FunctionDef>>,
     classes: &HashMap<String, Arc<ClassDef>>,
@@ -571,9 +578,11 @@ fn spawn_isolated_worker(
                 // through that module's lazy imports.
                 let _closure_origin =
                     crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&local_env);
+                let _fn_return_guard = crate::interpreter::push_current_fn_return_type(return_type.clone());
+                let _expected_guard = crate::interpreter::push_expected_target_type(return_type.clone());
                 let body_value =
                     evaluate_expr(&body, &mut local_env, &mut functions, &mut classes, &enums, &impl_methods)?;
-                match &body_value {
+                let raw = match &body_value {
                     Value::BlockClosure { .. } => exec_block_value(
                         body_value.clone(),
                         &mut local_env,
@@ -581,9 +590,13 @@ fn spawn_isolated_worker(
                         &mut classes,
                         &enums,
                         &impl_methods,
-                    ),
-                    _ => Ok(body_value),
-                }
+                    )?,
+                    _ => body_value,
+                };
+                Ok::<Value, CompileError>(crate::interpreter::interpreter_helpers::convert_lambda_return_value(
+                    raw,
+                    return_type.as_ref(),
+                ))
             }));
             match outcome {
                 Ok(Ok(val)) => Ok(val),

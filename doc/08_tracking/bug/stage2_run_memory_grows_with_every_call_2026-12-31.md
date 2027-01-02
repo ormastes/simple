@@ -1,6 +1,6 @@
 # Self-hosted `simple run`: every function call keeps 100 KB and more until the process ends
 
-Status: open
+Status: verification_pending
 
 - Severity: P1
 - Found 2026-12-31, linux x86_64, after a host ran out of memory.
@@ -90,3 +90,24 @@ the memory of loading, parsing and lowering. Here the program is loaded and memo
 ## Done when
 
 A native self-hosted compiler runs the three programs above with 6,000 and with 60,000 rounds, and the peak differs by less than 64 MB.
+
+## Source Fix (2027-01-02)
+
+Source fix applied across `src/compiler/70.backend/backend/env.spl` and all 11 `src/compiler/70.backend/backend/interpreter*.spl` files:
+
+1. **Read-only HIR/Span/SymbolId parameters passed by reference (`&T`)**: completed the WIP (`cb241a0b6a`) across all 12 files including post-WIP functions (`interp_hir_type_is_optional_v1`, `interp_exists_present_optional_result_v1`, `enum_pattern_head_matches_typed`, `run_module_initializer`, `process_trait`, `process_impl`, and read-only `env.spl` helpers).
+2. **Eliminated native LLVM IR per-call struct/Dict clones**:
+   - Replaced `for` loops and local rebinds over HIR statement/parameter/argument/field arrays with `while` direct indexing and helper calls taking `&T` (removing unfreed `__simple_m6_clone` / `spl_copy_container_*` calls).
+   - Mutated `scope_declared_types` and `scope_value_types` in `env.spl` in place via `.set(...)`, `.remove(...)`, `.clear()`, and direct pool reuse instead of binding local `Dict<text, HirType>` copies (`rt_dict_new` + per-entry deep clones on every call).
+   - Added shared empty sentinels for pending arg value types, pending call type args, and empty call arg/value lists.
+3. **Removed redundant per-call type resolution & container merges**:
+   - `exec_assign_stmt_body` (`interpreter_places.spl`) skips `resolve_expr_hir_type(value, ctx)` when the target variable already has a concrete declared type (addressing the `resolve_expr_hir_type_depth` / `resolve_field_declared_type` / `resolve_function_by_name` allocations in the gdb profile).
+   - `call_hir_function` (`interpreter_calls.spl`) gates `merge_val_struct_containers` on `ctx.env.frame_write_gen` so read-only calls skip container field merging, and avoids `Dict` copies when merging.
+   - `try_construct_struct_typed` (`interpreter_places.spl`) avoids `Dict` allocation for positional/uniform struct construction and clones zero `HirStruct` / `HirCallArg` nodes.
+   - `eval_builtin_method_call` (`interpreter_control.spl`) avoids cloning `receiver: HirExpr` and `args` per call.
+
+### Verification Status
+
+- Reproducer spec (`test/01_unit/compiler/backend/interpreter_hir_params_by_reference_repro_spec.spl`): 4/4 PASS, including native MIR+LLVM IR verification (`0` `__simple_m6_clone`, `spl_copy_container`, or `rt_dict_new` in hot-path functions) and 60,000-round native execution under both `SIMPLE_NATIVE_TEXT_RC=0` and `SIMPLE_NATIVE_TEXT_RC=3`.
+- Prevention spec (`test/01_unit/compiler/backend/interpreter_shared_tree_unwritten_prevention_spec.spl`): 7/7 PASS (shared HIR tree non-mutation, all 3 benchmark shapes, concrete vs dynamic assignment type tracking, `&mut` write on `val` struct container field).
+- Pending closure: rebuild a fresh Stage-2 self-hosted compiler containing this fix and measure the 3 benchmark programs above at 6,000 vs 60,000 rounds to confirm peak RSS difference < 64 MB.

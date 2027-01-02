@@ -4536,22 +4536,45 @@ impl<'a> IntoIterator for &'a ArrayData {
     }
 }
 
-/// Parameter names of a lambda value, and the default of each parameter a call
-/// may leave out. Derefs to the names.
+/// Parameter names of a lambda value, the default of each parameter a call
+/// may leave out, and the declared return type (`fn(...) -> RetType:`), if any.
+/// Derefs to the names.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct LambdaParams {
     names: Vec<String>,
     /// Empty when no parameter has a default.
     defaults: Vec<Option<Expr>>,
+    /// Declared return type (`fn(...) -> RetType: ...`), when present.
+    return_type: Option<simple_parser::ast::Type>,
 }
 
 impl LambdaParams {
     pub fn new(names: Vec<String>, defaults: Vec<Option<Expr>>) -> Self {
-        Self { names, defaults }
+        Self {
+            names,
+            defaults,
+            return_type: None,
+        }
+    }
+
+    pub fn with_return_type(
+        names: Vec<String>,
+        defaults: Vec<Option<Expr>>,
+        return_type: Option<simple_parser::ast::Type>,
+    ) -> Self {
+        Self {
+            names,
+            defaults,
+            return_type,
+        }
     }
 
     pub fn default_of(&self, index: usize) -> Option<&Expr> {
         self.defaults.get(index).and_then(Option::as_ref)
+    }
+
+    pub fn return_type(&self) -> Option<&simple_parser::ast::Type> {
+        self.return_type.as_ref()
     }
 }
 
