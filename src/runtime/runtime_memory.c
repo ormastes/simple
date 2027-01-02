@@ -1019,6 +1019,22 @@ int64_t rt_struct_type_id(int64_t value) {
     return (int64_t)RT_BASIC_NOMINAL_ID(flags);
 }
 
+int64_t rt_struct_type_ensure_nominal(int64_t value, int64_t type_id) {
+    uintptr_t raw = (uintptr_t)value;
+    uintptr_t tag = raw & (uintptr_t)7;
+    uintptr_t ptr = raw & ~(uintptr_t)7;
+    if ((tag != 0 && tag != 1) || ptr < 4096) return 0;
+    uint64_t nom_id = RT_BASIC_NOMINAL_ID((uint64_t)type_id);
+    if (nom_id == 0) return 0;
+    uint64_t existing_flags = 0;
+    if (rt_struct_type_lookup_ptr((void*)ptr, &existing_flags)) {
+        uint64_t existing_nom = RT_BASIC_NOMINAL_ID(existing_flags);
+        if (existing_nom != 0) return (int64_t)existing_nom;
+    }
+    (void)rt_struct_type_register_ptr((void*)ptr, nom_id);
+    return (int64_t)nom_id;
+}
+
 int8_t rt_struct_receiver_valid(
     int64_t receiver, int64_t byte_offset, int64_t access_width) {
     if (receiver == 0 || byte_offset < 0 || access_width <= 0) return 0;
