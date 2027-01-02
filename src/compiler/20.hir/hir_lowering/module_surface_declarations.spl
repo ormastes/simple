@@ -18,6 +18,7 @@ use compiler.frontend.parser_types_expr.{Type, TypeKind, Expr, ExprKind, UnaryOp
 use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface, ModuleSurfaceCallable, ModuleSurfaceTailRef, ModuleSurfaceComposite, ModuleSurfaceCompositeIndex, ModuleSurfaceConst, ModuleSurfaceDeclarationAuthorityIndex, ModuleSurfaceEnum, ModuleSurfaceExportOriginIndex, ModuleSurfaceField, ModuleSurfaceImpl, ModuleSurfaceParam, ModuleSurfaceScalarConstV1, ModuleSurfaceTrait, ModuleSurfaceTypeAlias, module_surface_declaration_authority_index_empty, module_surface_declaration_authority_index_put, module_surface_export_origin_index_empty, module_surface_export_origin_index_put, module_surface_parser_types_equal, module_surface_type_with_self_v1, MODULE_SURFACE_CALLEE_ENTRY_COPY_SHAPE_V1, MODULE_SURFACE_CALLEE_FREE_ME_P0_V1}
 use compiler.hir.hir_lowering.module_surface_source_identity.{module_surface_canonical_path, module_surface_logical_name_from_path, module_surface_fold_std_alias, module_surface_package_name_from_name}
 use compiler.hir.hir_lowering.module_surface_semantic_projection.{module_surface_semantic_projection, module_surface_semantic_hex_limb, module_surface_calls_unannotated_param_v1}
+use compiler.hir.hir_lowering.module_surface_rsf_harmless_v1.{ModuleSurfaceRsfSummaryV1, module_surface_rsf_module_summaries_v1, module_surface_rsf_summary_digest_from_map_v1}
 use compiler.common.attributes.{parse_function_attrs, parse_export_attrs, parse_layout_attrs, parse_driver_manifest_attrs, parse_vhdl_hardware_attrs}
 use compiler.frontend.core.types.{primitive_integer_bit_width_from_name, custom_primitive_integer_bit_width_by_name}
 use compiler.common.assurance.unsafe_capabilities.{UnsafeCapability, unsafe_capability_set_contains, unknown_unsafe_capability_names}
@@ -2824,6 +2825,8 @@ pub fn module_surface_from_owner(
     val module_local: ParserModule = module_surface_owner_value(owner)
     val semantic_hex = module_surface_semantic_projection(module_local)
     val semantic_cacheable = semantic_hex.len() == 64
+    val rsf_summaries = module_surface_rsf_module_summaries_v1(module_local)
+    val rsf_summary_digest = module_surface_rsf_summary_digest_from_map_v1(rsf_summaries)
     var callables: Dict<text, ModuleSurfaceCallable> = {}
     var callable_names: [text] = []
     for name in module_local.functions.keys():
@@ -2904,6 +2907,12 @@ pub fn module_surface_from_owner(
         if name == "tiles" or name == "gemm_region" or name == "gemm_region_ready" or
                 name == "gemm_region_two_slot_ready" or name == "gemm_region_two_slot_ready_cpu":
             callable.cooperative_tile_literal_defaults_v1 = cooperative_tile_literal_rows_v1(source.module_name, function_)
+        val rsf_fn_key = "fn:" + name
+        if rsf_summaries.contains_key(rsf_fn_key):
+            val rsf_row: ModuleSurfaceRsfSummaryV1 = rsf_summaries[rsf_fn_key]
+            callable.callee_summary_flags_v1 = callable.callee_summary_flags_v1 | rsf_row.settled_flags
+            callable.rsf_local_harmless_state_v1 = rsf_row.local_state
+            callable.rsf_harmless_deps_v1 = rsf_row.imp_deps
         callables[name] = callable
         callable_names = callable_names.push(name)
 
@@ -3066,7 +3075,25 @@ pub fn module_surface_from_owner(
 
     var impls: [ModuleSurfaceImpl] = []
     for impl_ in module_local.impls:
-        impls = impls.push(module_surface_impl_from_impl_with_module_v1(impl_, Some(module_local)))
+        var surf_impl = module_surface_impl_from_impl_with_module_v1(impl_, Some(module_local))
+        if not surf_impl.has_trait_ and parser_type_kind_named_args(surf_impl.type_.kind).len() == 0:
+            val impl_owner_name = parser_type_kind_named_name(surf_impl.type_.kind)
+            if impl_owner_name != "":
+                var updated_methods = surf_impl.methods
+                var any_rsf_meth = false
+                for mname in updated_methods.keys():
+                    val rsf_mkey = "meth:" + impl_owner_name + "." + mname
+                    if rsf_summaries.contains_key(rsf_mkey):
+                        val rsf_row: ModuleSurfaceRsfSummaryV1 = rsf_summaries[rsf_mkey]
+                        var mcall: ModuleSurfaceCallable = updated_methods[mname]
+                        mcall.callee_summary_flags_v1 = mcall.callee_summary_flags_v1 | rsf_row.settled_flags
+                        mcall.rsf_local_harmless_state_v1 = rsf_row.local_state
+                        mcall.rsf_harmless_deps_v1 = rsf_row.imp_deps
+                        updated_methods[mname] = mcall
+                        any_rsf_meth = true
+                if any_rsf_meth:
+                    surf_impl.methods = updated_methods
+        impls = impls.push(surf_impl)
 
     var type_aliases: Dict<text, ModuleSurfaceTypeAlias> = {}
     for name in module_local.type_aliases.keys():
@@ -3308,7 +3335,8 @@ pub fn module_surface_from_owner(
         constants: constants,
         export_origins: origin_hints.origins,
         export_origin_index: origin_hints,
-        declaration_authority_index: declaration_authorities
+        declaration_authority_index: declaration_authorities,
+        rsf_summary_digest_v1: rsf_summary_digest
     ))
 
 fn _module_local_name_matches_source(module_local_name: text, source_path: text, source_module_name: text) -> bool:

@@ -553,9 +553,27 @@ exceeded at the same step. Native fuel only bounds the discarded run.
 parameters, `call_indirect`, imports, table and bulk operations, `memory.grow`,
 `clz`/`ctz`/`popcnt`, unsigned i64 and saturating truncation, f64 unary
 operations other than `abs`/`neg`, f64 `min`/`max`/`copysign`, and any caller of
-a refused function. Limits: 8192 code slots and 8192 JIR instructions per
-module, 512 blocks and 256 registers per function, 256 branch-table arms, 256
-memory pages.
+a refused function. Limits: 1024 code slots, 256 blocks and 256 registers per
+function; 4096 code slots and 4096 JIR instructions per module; 256
+branch-table arms; 256 memory pages. The hot function and what it reaches are
+lowered first, then the other exports that still fit.
+
+**Compile budget.** A compiled host never frees what a compilation allocates,
+so a page may spend 32768 units (code slots read, JIR instructions made, native
+memory pages, 512 per module) and no more: `WasmCompileBudget`. The
+`BrowserSession` owns it and hands it to each page's engine store, so neither a
+new instance nor navigation refills it, and a rolled-back script gets nothing
+back. Refused functions are charged too. Each unit also costs the running task
+64 script steps, and no compilation starts in a task that could not pay for the
+largest module. Past the budget, calls stay interpreted
+(`wasm-jir-page-budget`). Measured 2027-01-01, seed as below: the worst module
+found spends the budget in 8 compilations of at most 150 ms each.
+
+**Interpreted hosts.** When the engine itself is interpreted
+(`is_interpreter_runtime`), the tier is closed from the start
+(`wasm-jir-interpreted-host`): compiling takes far longer there than it saves.
+On the seed this is every browser page today, because the JS engine does not
+compile under `run` and falls back to the interpreter.
 
 **When it goes native.** Only when a call's measured interpreter time exceeds
 twice the estimated crossings (one per call, one per 5 words in, one per word
@@ -569,10 +587,8 @@ loop that rewrites 64 KiB stays in the interpreter: a crossing costs about
 and every call stays in the interpreter, numeric functions included, because
 every module declares the mailbox.
 
-**Open.** Limits are per instance; there is no budget over all instances of a
-page. Under a JIT host the interpreter's f64 add, sub, mul and div are wrong
-(`wasm_numeric_ops.spl`, older than this tier) and native code is right, so
-such a function's results change when it goes native.
+**Open.** Compiled code is not reused when the same module is instantiated
+again: it contains the instance's memory.
 
 ## 9. Entered-code evidence (D14)
 

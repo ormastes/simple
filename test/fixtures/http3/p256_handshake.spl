@@ -1,0 +1,212 @@
+# TLS 1.3 handshakes of a server with a P-256 certificate, alone or beside one with
+# Ed25519. Prints what each side says. Run by quic_p256_handshake_spec.spl as
+# compiled code.
+
+use std.common.string_core.{text_to_bytes}
+use std.io.quic.quic_cert_verify.{QuicUnixTime, quic_build_ed25519_cert_fixture, quic_ecdsa_signature_from_der, quic_server_key, quic_server_sign, quic_signature_holds}
+use std.io.quic.quic_crypto.{QuicCryptoState, QuicEncryptionLevel}
+use std.io.quic.quic_tls13.{
+    QuicTlsIdentity, QuicTls13Config, QuicTls13Machine, QuicTls13Step,
+    quic_tls13_client_start, quic_tls13_server_new, quic_tls13_on_handshake_msg
+}
+use std.io.quic.quic_udp_transport.{QuicUdpTransport}
+use std.io.quic.h3_stream.{H3_FRAME_HEADERS, h3_encode_frame, QpackCodec}
+use nogc_async_mut.quic.quic_connection.{_qfac_frames_in, _qfac_payload, _qfac_session, quic_config_server_tls}
+use nogc_async_mut.quic.h3_server.{H3Server, H3ServerState, h3_server_new, h3_server_process, h3_server_respond, h3_server_close}
+use test.fixtures.http3.p256_identity.{P256_LEAF, P256_ROOT, P256_NUMBER, P256_POINT, of_hex, p256_pkcs8, p256_sec1}
+
+val CID: [u8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+val SEED = of_hex("22".repeat(32))
+val ED25519 = quic_build_ed25519_cert_fixture(of_hex("11".repeat(32)), SEED, "localhost",
+    QuicUnixTime(seconds: 1704067200), QuicUnixTime(seconds: 1893456000))
+
+fn config(identities: [QuicTlsIdentity], roots: [[u8]]) -> QuicTls13Config:
+    val is_server = identities.len() > 0
+    QuicTls13Config(
+        is_server: is_server, server_name: if is_server: "" else: "localhost", alpn: "h3",
+        cert_chain: if is_server: identities[0].cert_chain else: [],
+        private_key_der_or_seed: if is_server: identities[0].private_key_der_or_seed else: [],
+        trust_anchors: roots, now: QuicUnixTime(seconds: 1735689600), local_cid: CID, expected_peer_cid: CID,
+        max_idle_timeout_ms: 30000, initial_max_data: 1048576, initial_max_stream_data: 262144,
+        initial_max_streams_bidi: 100, initial_max_streams_uni: 100, require_client_cert: false,
+        more_identities: identities.slice(1, identities.len()))
+
+fn of_p256() -> QuicTlsIdentity:
+    QuicTlsIdentity(cert_chain: [of_hex(P256_LEAF)], private_key_der_or_seed: p256_pkcs8(P256_NUMBER))
+
+fn of_ed25519() -> QuicTlsIdentity:
+    QuicTlsIdentity(cert_chain: [ED25519[0]], private_key_der_or_seed: SEED)
+
+fn give(machine: QuicTls13Machine, level: QuicEncryptionLevel, raw: [u8]) -> (QuicTls13Machine, QuicTls13Step):
+    quic_tls13_on_handshake_msg(machine, level, raw[0].to_i64(), raw.slice(4, raw.len()), raw)
+
+# The ClientHello with these two signature algorithms in place of ours, ed25519 and
+# ecdsa_secp256r1_sha256.
+fn offering(hello: [u8], first: i64, second: i64) -> [u8]:
+    var out = hello.slice(0, hello.len())
+    for i in 0..hello.len() - 9:
+        if hello.slice(i, i + 10) == [0u8, 13u8, 0u8, 6u8, 0u8, 4u8, 8u8, 7u8, 4u8, 3u8]:
+            for (at, scheme) in [(i + 6, first), (i + 8, second)]:
+                out[at] = (scheme / 256).to_u8()
+                out[at + 1] = (scheme % 256).to_u8()
+            return out
+    []
+
+# What a server with these certificates answers a client that offers these algorithms.
+fn choice(name: text, identities: [QuicTlsIdentity], first: i64, second: i64):
+    val (_, hello) = quic_tls13_client_start(config([], [ED25519[1]]))
+    val (_, flight) = give(quic_tls13_server_new(config(identities, [])).unwrap(), QuicEncryptionLevel.Initial, offering(hello.outbound[0].raw_msg, first, second))
+    if flight.error != "":
+        print "{name}: {flight.error}, {flight.outbound.len()} messages"
+        return
+    # The certificate follows the lengths of the message, of the context, of the list and its own.
+    val certificate = flight.outbound[2].raw_msg
+    val length = certificate.len() - 13
+    val sent = certificate.slice(11, 11 + length)
+    val of = if sent == of_hex(P256_LEAF): "the P-256 certificate" elif sent == ED25519[0]: "the Ed25519 certificate" else: "another certificate"
+    val verify = flight.outbound[3].raw_msg
+    print "{name}: {of}, algorithm {verify[4].to_i64() * 256 + verify[5].to_i64()}"
+
+# What the server sends back, without packets, when the ClientHello offers these
+# algorithms (-1: in an extension that no one knows): a CONNECTION_CLOSE frame.
+fn farewell(name: text, scheme: i64):
+    val (_, start) = quic_tls13_client_start(config([], [ED25519[1]]))
+    var hello = offering(start.outbound[0].raw_msg, 0x0804, if scheme < 0: 0x0403 else: scheme)
+    if scheme < 0:
+        for i in 0..hello.len() - 9:
+            if hello.slice(i, i + 8) == [0u8, 13u8, 0u8, 6u8, 0u8, 4u8, 8u8, 4u8]:
+                hello[i] = 0x1au8
+                hello[i + 1] = 0x1au8
+    val cfg = config([of_p256(), of_ed25519()], [])
+    var session = _qfac_session(cfg, CID, QuicCryptoState.create(), quic_tls13_server_new(cfg).unwrap())
+    session.peer_validated = true
+    session.crypto.initial_largest_pn = 0
+    _qfac_frames_in(session, session.initial, [6u8, 0u8, (64 + hello.len() / 256).to_u8(), (hello.len() % 256).to_u8()] + hello)
+    print "{name}: {_qfac_payload(session, session.initial).0.map(\b: "{b.to_i64()}").join(" ")}"
+
+# A key with one byte changed is taken, when that byte says nothing about the key, or
+# refused with a text that is always the same.
+fn damaged(name: text, identity: QuicTlsIdentity):
+    var taken = 0
+    var texts: [text] = []
+    for at in 0..identity.private_key_der_or_seed.len():
+        for bits in [1, 128, 255]:
+            var key = identity.private_key_der_or_seed.slice(0, identity.private_key_der_or_seed.len())
+            key[at] = (key[at].to_i64() ^ bits).to_u8()
+            match quic_tls13_server_new(config([QuicTlsIdentity(cert_chain: identity.cert_chain, private_key_der_or_seed: key)], [])):
+                case Ok(_): taken = taken + 1
+                case Err(reason):
+                    if not texts.contains(reason): texts.push(reason)
+    print "{name}: {taken} of {3 * identity.private_key_der_or_seed.len()} taken; {texts.join(" / ")}"
+
+# A handshake between our client and our server; <change> alters CertificateVerify.
+fn exchange(name: text, identity: QuicTlsIdentity, root: [u8], change: fn([u8]) -> [u8]):
+    val (client, hello) = quic_tls13_client_start(config([], [root]))
+    var (server, flight) = give(quic_tls13_server_new(config([identity], [])).unwrap(), QuicEncryptionLevel.Initial, hello.outbound[0].raw_msg)
+    var now = client
+    var said: [text] = []
+    for i in 0..flight.outbound.len():
+        val chunk = flight.outbound[i]
+        val (next, step) = give(now, chunk.level, if i == 3: change(chunk.raw_msg) else: chunk.raw_msg)
+        now = next
+        if step.error != "":
+            print "{name}: {step.error}"
+            return
+        said.push("{chunk.raw_msg[0].to_i64()}")
+        for answer in step.outbound:
+            val (_, end) = give(server, answer.level, answer.raw_msg)
+            said.push("client {answer.raw_msg[0].to_i64()}")
+            said.push(if end.error == "" and end.handshake_complete and step.handshake_complete and end.client_app_keys.unwrap().aead_key == step.client_app_keys.unwrap().aead_key: "one key" else: "no end {end.error}")
+    print "{name}: {said.join(", ")}"
+
+fn same(message: [u8]) -> [u8]: message
+fn last_bit(message: [u8]) -> [u8]:
+    var out = message.slice(0, message.len())
+    out[out.len() - 1] = (out[out.len() - 1].to_i64() ^ 1).to_u8()
+    out
+fn as_ed25519(message: [u8]) -> [u8]:
+    message.slice(0, 4) + [8u8, 7u8] + message.slice(6, message.len())
+fn without_der(message: [u8]) -> [u8]:
+    val fixed = quic_ecdsa_signature_from_der(message.slice(8, message.len())).unwrap()
+    message.slice(0, 1) + [0u8, 0u8, 68u8] + [4u8, 3u8, 0u8, 64u8] + fixed
+# The signature that the same server made in another handshake.
+var earlier: [u8] = []
+fn of_earlier(message: [u8]) -> [u8]:
+    val out = if earlier.len() > 0: earlier else: message
+    earlier = message
+    out
+
+fn is_connected(server: H3Server) -> bool:
+    match server.state:
+        case Connected: true
+        case _: false
+
+# A request and its answer over the loopback interface.
+fn over_udp():
+    val now = QuicUnixTime(seconds: 1735689600)
+    var server = h3_server_new("127.0.0.1", 0, quic_config_server_tls("h3", [of_hex(P256_LEAF)], p256_sec1(P256_NUMBER), now))
+    var client = QuicUdpTransport.bind_client("127.0.0.1:0").unwrap()
+    client.set_recv_timeout(200)
+    val address = "127.0.0.1:{server.port}"
+    val key = client.open_connection(address)
+    client.configure_client_tls(key, "localhost", "h3", [of_hex(P256_ROOT)], now)
+    client.send_initial_packet(key, address)
+    var is_asked = false
+    for _ in 0..10:
+        val (next, events) = h3_server_process(server)
+        server = next
+        for event in events:
+            match event:
+                case Request(request):
+                    print "udp: request {request.headers.len()}"
+                    server = h3_server_respond(server, request.connection, request.stream_id, 200, [], text_to_bytes("hello")).unwrap()
+                case _: pass
+        for event in client.poll_once():
+            match event:
+                case StreamData(_, stream, data):
+                    # Streams 3, 7 and 11 are the server's own.
+                    if stream == 0:
+                        print "udp: the answer ends with hello: {data.slice(data.len() - 5, data.len()) == text_to_bytes("hello")}"
+                        h3_server_close(server)
+                        return
+                case _: pass
+        if is_connected(server) and not is_asked:
+            is_asked = true
+            client.send_stream_bytes(key, 0, h3_encode_frame(H3_FRAME_HEADERS, QpackCodec.create().encode_headers([
+                (":method", "GET"), (":path", "/"), (":scheme", "https"), (":authority", "localhost")])), true)
+    print "udp: no answer"
+
+fn main():
+    val root = of_hex(P256_ROOT)
+    exchange("p-256", of_p256(), root, same)
+    exchange("ed25519", of_ed25519(), ED25519[1], same)
+    exchange("a changed signature", of_p256(), root, last_bit)
+    exchange("another algorithm", of_p256(), root, as_ed25519)
+    exchange("no DER", of_p256(), root, without_der)
+    exchange("the first of two", of_p256(), root, of_earlier)
+    exchange("the signature of the first", of_p256(), root, of_earlier)
+    val spki = of_hex("3059301306072a8648ce3d020106082a8648ce3d030107034200" + P256_POINT)
+    val signature = quic_server_sign(quic_server_key([of_hex(P256_LEAF)], p256_pkcs8(P256_NUMBER)).unwrap(), [1u8]).unwrap()
+    for (name, key) in [("the key", spki), ("a key off the curve", last_bit(spki)), ("a key that is cut", spki.slice(0, 90))]:
+        print "{name}: {quic_signature_holds(key, [1u8], signature)}"
+    exchange("another root", of_p256(), ED25519[1], same)
+
+    # 0x0403 and 0x0807; 0x0503 is P-384, 0x0804 RSA.
+    choice("p-256 offered", [of_ed25519(), of_p256()], 0x0804, 0x0403)
+    choice("ed25519 offered", [of_p256(), of_ed25519()], 0x0804, 0x0807)
+    choice("both, p-256 first here", [of_p256(), of_ed25519()], 0x0807, 0x0403)
+    choice("both, ed25519 first here", [of_ed25519(), of_p256()], 0x0403, 0x0807)
+    choice("neither", [of_p256(), of_ed25519()], 0x0804, 0x0503)
+    choice("p-256 only", [of_p256()], 0x0804, 0x0807)
+    farewell("no algorithm in common", 0x0503)
+    farewell("no signature_algorithms", -1)
+    damaged("PKCS#8", of_p256())
+    damaged("SEC1", QuicTlsIdentity(cert_chain: [of_hex(P256_LEAF)], private_key_der_or_seed: p256_sec1(P256_NUMBER)))
+    damaged("Ed25519", QuicTlsIdentity(cert_chain: [ED25519[0]], private_key_der_or_seed: of_hex("302e020100300506032b657004220420") + SEED))
+    damaged("Ed25519 alone", of_ed25519())
+    match quic_tls13_server_new(config([of_ed25519(), QuicTlsIdentity(cert_chain: [of_hex(P256_LEAF)], private_key_der_or_seed: SEED)], [])):
+        case Ok(_): print "taken"
+        case Err(_): print "the second key is checked too"
+    over_udp()
+
+main()

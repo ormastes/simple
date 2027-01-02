@@ -2374,9 +2374,19 @@ static int64_t rt_process_status_kib(const char* key) {
     }
     if (strcmp(key, "VmRSS:") != 0) return -1;
 #if defined(__APPLE__)
+    pid_t self_pid = getpid();
     struct proc_taskinfo ti;
-    if (proc_pidinfo(getpid(), PROC_PIDTASKINFO, 0, &ti, (int)sizeof(ti)) != (int)sizeof(ti)) return -1;
-    return (int64_t)(ti.pti_resident_size / 1024);
+    memset(&ti, 0, sizeof(ti));
+    int ti_ok = proc_pidinfo(self_pid, PROC_PIDTASKINFO, 0, &ti, (int)sizeof(ti)) == (int)sizeof(ti);
+    struct rusage_info_v2 ri;
+    memset(&ri, 0, sizeof(ri));
+    int ri_ok = proc_pid_rusage(self_pid, RUSAGE_INFO_V2, (rusage_info_t*)&ri) == 0;
+    if (!ti_ok && !ri_ok) return -1;
+    uint64_t mem_bytes = ti_ok ? (uint64_t)ti.pti_resident_size : 0;
+    if (ri_ok && (uint64_t)ri.ri_phys_footprint > mem_bytes) {
+        mem_bytes = (uint64_t)ri.ri_phys_footprint;
+    }
+    return (int64_t)(mem_bytes / 1024);
 #else
     struct kinfo_proc kp;
     size_t len = sizeof(kp);

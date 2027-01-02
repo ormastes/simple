@@ -169,16 +169,21 @@ describe "WebAssembly to JIR producer":
         # @req REQ-SSPEC-LIB
         step("20000 instructions")
         expect(refusal([body([I32], [I32], [], joined([[0x20, 0], repeated([0x41, 3, 0x73], 20000)]))], -1, [])).to_equal("wasm-jir-code-too-large")
-        step("900 stores, more than the instruction cap once lowered")
-        expect(refusal([body([I32], [], [], repeated([0x20, 0, 0x20, 0, 0x36, 0, 0], 900))], 1, [])).to_equal("wasm-jir-too-many-instructions")
-        step("three functions of 400 stores: the exports that do not fit stay out")
-        val stores = body([I32], [], [], repeated([0x20, 0, 0x20, 0, 0x36, 0, 0], 400))
+        step("a store is six slots of code: 170 stay below the cap of 1024, 171 do not")
+        expect(refusal([body([I32], [], [], repeated([0x20, 0, 0x20, 0, 0x36, 0, 0], 170))], 1, [])).to_equal("")
+        expect(refusal([body([I32], [], [], repeated([0x20, 0, 0x20, 0, 0x36, 0, 0], 171))], 1, [])).to_equal("wasm-jir-code-too-large")
+        step("110 branches that move 60 operands each, more than the instruction cap once lowered")
+        val sixty = repeated([I32], 60)
+        val moves = body([I32], [], [], joined([[0x02, 1, 0x41, 7], repeated([0x41, 1], 60), repeated([0x20, 0, 0x0D, 0], 110), [0x0F, 0x0B], repeated([0x1A], 60)]))
+        expect(refusal([moves, body([], sixty, [], repeated([0x41, 1], 60))], -1, [])).to_equal("wasm-jir-too-many-instructions")
+        step("three functions of 170 stores: the exports that do not fit stay out")
+        val stores = body([I32], [], [], repeated([0x20, 0, 0x20, 0, 0x36, 0, 0], 170))
         val shared = wasm_jir_lower(module_of([stores, stores, stores], 1, []), 0, 1)
         expect(shared.error).to_equal("")
         expect(shared.entries.len()).to_equal(1)
         expect(shared.refusals).to_equal(["", "wasm-jir-code-budget", "wasm-jir-code-budget"])
-        step("600 conditionals")
-        expect(refusal([body([I32], [], [], repeated([0x20, 0, 0x04, 0x40, 0x0B], 600))], -1, [])).to_equal("wasm-jir-too-many-blocks")
+        step("254 conditionals")
+        expect(refusal([body([I32], [], [], repeated([0x20, 0, 0x04, 0x40, 0x0B], 254))], -1, [])).to_equal("wasm-jir-too-many-blocks")
         step("2000 nested blocks cost nothing")
         expect(refusal([body([I32], [I32], [], joined([repeated([0x02, 0x40], 2000), repeated([0x0B], 2000), [0x20, 0]]))], -1, [])).to_equal("")
         step("operands: 250 deep, then past the frame cap")
@@ -188,6 +193,43 @@ describe "WebAssembly to JIR producer":
         expect(refusal([body([I32], [], [], joined([[0x20, 0, 0x0E], leb(300), repeated([0], 301)]))], -1, [])).to_equal("wasm-jir-br-table-too-large")
         step("memory")
         expect(wasm_jir_lower(module_of([body([], [], [], [])], 257, []), 0, 257).error).to_equal("wasm-jir-memory-too-large")
+
+    it "reads no more code than it is allowed and reports the work, refused or not":
+        # @req REQ-SSPEC-LIB
+        # 20 and 21 slots with the final return; the first one calls the second
+        val first = body([I32], [I32], [], joined([[0x20, 0, 0x10, 1], repeated([0x41, 3, 0x73], 5)]))
+        val second = body([I32], [I32], [], joined([[0x20, 0], repeated([0x41, 3, 0x73], 6)]))
+        val m = module_of([first, second, second], -1, [])
+        val sizes = [m.funcs[0].code.len(), m.funcs[1].code.len()]
+        expect(sizes).to_equal([20, 21])
+        step("all three")
+        val all = wasm_jir_lower(m, 0, 0)
+        expect(all.refusals).to_equal(["", "", ""])
+        expect(all.spent > 62).to_equal(true)
+        step("the hot function and its callee come before the other export")
+        val two = wasm_jir_lower(m, 0, 0, 41)
+        expect(two.error).to_equal("")
+        expect(two.refusals).to_equal(["", "", "wasm-jir-code-budget"])
+        step("without room for the callee nothing is lowered, and the reading is charged")
+        val one = wasm_jir_lower(m, 0, 0, 30)
+        expect(one.error).to_equal("wasm-jir-callee(wasm-jir-code-budget)")
+        expect(one.spent >= 20).to_equal(true)
+        expect(one.spent < two.spent).to_equal(true)
+
+    it "keeps out an export whose globals do not fit, and no other":
+        # @req REQ-SSPEC-LIB
+        fn reads(from_index: i64, count: i64) -> Body:
+            var code: [i64] = []
+            for index in from_index..from_index + count:
+                code.push(0x23)
+                code.push(index)
+                code.push(0x1A)
+            body([], [], [], code)
+        val program = wasm_jir_lower(module_of([reads(0, 10), reads(10, 10), reads(5, 10)], -1, repeated([I32], 20)), 0, 0)
+        expect(program.error).to_equal("")
+        expect(program.refusals).to_equal(["", "wasm-jir-too-many-globals", ""])
+        expect(program.used_globals.len()).to_equal(15)
+        expect(refusal([reads(0, 17)], -1, repeated([I32], 17))).to_equal("wasm-jir-too-many-globals")
 
     it "leaves a refused function to the interpreter":
         # @req REQ-SSPEC-LIB

@@ -1,0 +1,366 @@
+"""Sends the incident records of the local spool to a central incident server.
+
+The reporting program only writes to its spool (SpoolIncidentSinkV1) and never
+waits for the network. This separate pass does the sending:
+
+- Every spool record gets one small outbox entry per server. The entry holds the
+  state of the delivery; the record itself is read from the spool when it is sent.
+- The server takes a record twice without harm. So a pass may die at any point, or
+  run beside another one: what is not marked as acknowledged is sent again.
+- A server that is down, full or answers nonsense is tried again after a growing
+  delay of at most five minutes, without an end. Until then no pass calls it.
+- A record the server will never take stays in the outbox as refused.
+- An acknowledged entry is removed once its spool record is gone. Before that it
+  is what keeps the record from being sent again.
+- The entries another server acknowledged are removed, oldest first, when the
+  outbox has no room for new ones. Entries it has not acknowledged are kept.
+
+A record is masked again before it leaves the host.
+"""
+
+use app.incident_report.options.{incident_token_error_v1}
+use app.incident_report.record_mask.{incident_masked_record_v1}
+use app.incident_report.server.{
+    INCIDENT_INGEST_TOKEN_ENV, INCIDENT_MAX_BATCH_BYTES_V1, INCIDENT_MAX_BATCH_RECORDS_V1
+}
+use std.array.{array_sort_by}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.incident.model_v1.{OccurrenceIdV1}
+use std.common.incident.outbox_v1.{
+    IdempotencyKeyV1, OutboxAttemptCountV1, OutboxEntryIdV1, OutboxEntryV1, OutboxMaxRetriesV1,
+    OutboxStatusV1, OutboxTimestampUsV1, default_outbox_backoff_policy_v1, outbox_new_pending_v1
+}
+use std.common.incident.sdn_codec_v1.{incident_encode_sdn_v1}
+use std.common.json.serializer.{json_escape_string}
+use std.common.json.parser.{JsonParseLimits}
+use std.common.json.value.{json_parse_value_strict_bounded, json_value_as_array, json_value_field, json_value_text_or}
+use std.common.redaction.secret_mask_v1.{secret_mask_text_v1}
+use std.common.types.{Count}
+use std.nogc_async_mut.net_service.capped_post.{CAPPED_POST_NO_ANSWER_V1, capped_post_json_v1}
+use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{BoundedHttpTargetV1, bounded_http_target_v1}
+use std.nogc_sync_mut.incident.occurrence_store_v1.{OccurrenceReadOneStatusV1, OccurrenceStoreV1}
+use std.nogc_sync_mut.incident.outbox_store_v1.{OUTBOX_DEFAULT_MAX_ENTRIES, OutboxEnqueueOutcomeV1, OutboxStoreV1}
+
+const _TARGET: text = "incident-server:"
+const _PATH: text = "/incident/v1/occurrences"
+# An outage must not use up the retries of a record.
+const _RETRIES: i64 = 1000000000
+# The outbox is locked while a pass adds entries, so their number is bounded.
+const _MAX_NEW: i64 = 128
+const _BATCH_START: text = "\{\"records\":["
+const _BATCH_END: text = "]\}"
+# Starts the reason of a failure that is not about one record.
+const _SERVER: text = "server "
+const _REFUSED_CODES: [text] = ["record_too_large", "record_malformed", "record_contains_secret", "occurrence_conflict",
+    "occurrence_id_invalid"]
+
+pub struct IncidentSendConfigV1:
+    spool_dir: text
+    outbox_dir: text
+    # https://HOST[:PORT], or http://127.0.0.1[:PORT].
+    server_url: text
+    token: text
+
+@allow(primitive_api)  # reason: raw wire value; HttpStatus has no "no response" or unlisted code
+pub struct IncidentAnswerV1:
+    # HTTP status, or -1 when no response arrived.
+    status: i64
+    body: text
+    # Why there is no response, worded to follow "the server ".
+    failure: text
+
+pub trait IncidentExchangeV1:
+    me post(body: text) -> IncidentAnswerV1
+
+pub class HttpIncidentExchangeV1:
+    config: IncidentSendConfigV1
+
+impl IncidentExchangeV1 for HttpIncidentExchangeV1:
+    me post(body: text) -> IncidentAnswerV1:
+        val answer = match incident_server_target_v1(self.config.server_url):
+            case Ok(target): capped_post_json_v1(target, self.config.token, body)
+            case Err(_): Err(CAPPED_POST_NO_ANSWER_V1)
+        match answer:
+            case Ok(found): IncidentAnswerV1(status: found.status, body: found.body, failure: "")
+            case Err(reason): IncidentAnswerV1(status: -1, body: "", failure: reason)
+
+pub struct IncidentSendReportV1:
+    queued: Count
+    sent: Count
+    # Tried in this pass without success; they are tried again.
+    failed: Count
+    # Not tried: their delay has not passed.
+    waiting: Count
+    # Entries whose spool record is gone or unreadable before it was sent.
+    missing: Count
+    # Spool files whose name cannot be used, for example because it has the shape
+    # of a secret; they are never sent.
+    unlisted: Count
+    removed: Count
+    # Every record that was given up, now or before, as `id: reason`.
+    refused: [text]
+    # Why the pass ended early; empty when it did not.
+    stopped: text
+
+pub fn incident_server_target_v1(server_url: text) -> Result<BoundedHttpTargetV1, text>:
+    """Where `https://HOST[:PORT]` points, or why it is refused. The address is
+    looked up only when a batch is sent."""
+    match bounded_http_target_v1(server_url + _PATH, "127.0.0.1", true):
+        case Ok(target) if target.path == _PATH: Ok(target)
+        case Err("http_insecure_remote_refused"):
+            Err("http:// is refused except to 127.0.0.1: the token and incident text would cross the network in plain text; use https://")
+        case _: Err("the server must be given as https://HOST[:PORT], in lower case and without a path or user name")
+
+pub fn incident_send_config_check_v1(config: IncidentSendConfigV1) -> Result<(), text>:
+    if config.spool_dir == "" or config.outbox_dir == "":
+        return Err("a spool and an outbox directory are required")
+    val _target = incident_server_target_v1(config.server_url)?
+    val problem = incident_token_error_v1(INCIDENT_INGEST_TOKEN_ENV, config.token)
+    if problem != "":
+        return Err(problem)
+    if secret_mask_text_v1(config.server_url) != config.server_url:
+        return Err("the server address has the shape of a secret")
+    Ok(())
+
+fn _plus(count: Count, more: i64) -> Count:
+    Count(value: count.value + more)
+
+# The fewest failures first: a record that always makes the server fail must not
+# keep the others from being sent.
+fn _in_order(entries: [OutboxEntryV1]) -> [OutboxEntryV1]:
+    array_sort_by(entries, \a, b:
+        if a.attempts.value < b.attempts.value: -1
+        elif a.attempts.value > b.attempts.value: 1
+        elif a.created_at_us.value < b.created_at_us.value: -1
+        elif a.created_at_us.value > b.created_at_us.value: 1
+        elif a.occurrence_id.value < b.occurrence_id.value: -1
+        elif a.occurrence_id.value > b.occurrence_id.value: 1
+        else: 0
+    )
+
+# One code per record, or nothing when the answer is not one of this server.
+fn _result_codes(answer: IncidentAnswerV1, count: i64) -> [text]:
+    if answer.status != 200:
+        return []
+    # {"results":["...", ...]}: seven tokens around the codes, and two levels.
+    val limits = JsonParseLimits(max_source_bytes: INCIDENT_MAX_BATCH_BYTES_V1, max_tokens: 2 * INCIDENT_MAX_BATCH_RECORDS_V1 + 6, max_depth: 2)
+    val parsed = match json_parse_value_strict_bounded(answer.body, limits):
+        case Ok(value): value
+        case Err(_): return []
+    val items = match json_value_as_array(json_value_field(parsed, "results")):
+        case Some(found): found
+        case None: return []
+    var codes: [text] = []
+    for item in items:
+        val code = json_value_text_or(item, "")
+        if not (_REFUSED_CODES + ["recorded", "already_recorded", "store_full", "store_unavailable"]).contains(code):
+            return []
+        codes.push(code)
+    if codes.len() == count: codes else: []
+
+# Our own words: text from the answer is never stored or printed.
+fn _batch_reason(status: i64) -> text:
+    if status == 413: "batch_too_large" else: "batch_malformed"
+
+class _SendPassV1:
+    config: IncidentSendConfigV1
+    exchange: IncidentExchangeV1
+    now_us: OutboxTimestampUsV1
+    store: OutboxStoreV1
+    report: IncidentSendReportV1
+
+impl _SendPassV1:
+    # Another pass may have moved the entry on; then its result stands.
+    me _retry(entry: OutboxEntryV1, reason: text):
+        val _moved = self.store.mark_retryable_failure(entry.entry_id, default_outbox_backoff_policy_v1(), reason, self.now_us, Some(entry))
+        self.report.failed = _plus(self.report.failed, 1)
+
+    me _refuse(entry: OutboxEntryV1, reason: text):
+        val _moved = self.store.mark_refused(entry.entry_id, reason, self.now_us, Some(entry))
+        self.report.refused.push("{entry.occurrence_id.value}: {reason}")
+
+    # False when the acknowledgement could not be stored.
+    me _ack(entry: OutboxEntryV1, code: text) -> bool:
+        match self.store.mark_acked(entry.entry_id, code, self.now_us):
+            case Ok(_): self.report.sent = _plus(self.report.sent, 1)
+            case Err(reason):
+                if reason != "outbox entry already acked":
+                    self.report.stopped = "the outbox cannot be written; the records are sent again"
+                    return false
+        true
+
+    # Adds entries for new spool records; answers all entries of this server.
+    me _queue_new(target: text) -> [OutboxEntryV1]:
+        val ids = OccurrenceStoreV1.default_at(self.config.spool_dir).occurrence_ids_readonly()
+        var present: Dict<text, bool> = {}
+        for id in ids:
+            present[id.value] = true
+        var entries: [OutboxEntryV1] = []
+        var known: Dict<text, bool> = {}
+        val stored = self.store.list_entries_readonly(OutboxAttemptCountV1(value: 0))
+        var sent_elsewhere: [OutboxEntryV1] = []
+        for entry in stored.entries:
+            if entry.target != target:
+                if entry.target.starts_with(_TARGET) and entry.status == OutboxStatusV1.Acked:
+                    sent_elsewhere.push(entry)
+                continue
+            if entry.status == OutboxStatusV1.Acked and not present.contains_key(entry.occurrence_id.value):
+                if self.store.remove_acked(entry.entry_id).is_ok():
+                    self.report.removed = _plus(self.report.removed, 1)
+                continue
+            known[entry.occurrence_id.value] = true
+            entries.push(entry)
+        var fresh: [OutboxEntryV1] = []
+        for id in ids:
+            if known.contains_key(id.value):
+                continue
+            if secret_mask_text_v1(id.value) != id.value:
+                self.report.unlisted = _plus(self.report.unlisted, 1)
+                continue
+            if fresh.len() >= _MAX_NEW:
+                break
+            val key = "is-" + sha256_u8_hex((target + "\n" + id.value).bytes())
+            match outbox_new_pending_v1(OutboxEntryIdV1(value: key), IdempotencyKeyV1(value: key), id, target, "",
+                self.now_us, OutboxMaxRetriesV1(value: _RETRIES)):
+                case Ok(entry): fresh.push(entry)
+                case Err(_): self.report.unlisted = _plus(self.report.unlisted, 1)
+        # What another server acknowledged gives way when the outbox is full.
+        var excess = stored.stats.entry_count.value - self.report.removed.value + fresh.len() - OUTBOX_DEFAULT_MAX_ENTRIES.value
+        for entry in _in_order(sent_elsewhere):
+            if excess <= 0:
+                break
+            if self.store.remove_acked(entry.entry_id).is_ok():
+                self.report.removed = _plus(self.report.removed, 1)
+                excess = excess - 1
+        var i = 0
+        for outcome in self.store.enqueue_all(fresh):
+            match outcome:
+                case Ok(OutboxEnqueueOutcomeV1.Queued):
+                    self.report.queued = _plus(self.report.queued, 1)
+                    entries.push(fresh[i])
+                case Ok(OutboxEnqueueOutcomeV1.AlreadyQueued): pass
+                case Err(reason):
+                    # A full or damaged outbox: what is queued is still sent.
+                    self.report.stopped = "not every record could be queued: {reason}"
+            i = i + 1
+        _in_order(entries)
+
+    # The record as a JSON string, or "" when this entry cannot be sent.
+    me _encoded(entry: OutboxEntryV1) -> text:
+        val record = match OccurrenceStoreV1.default_at(self.config.spool_dir).get_occurrence_readonly(entry.occurrence_id):
+            case OccurrenceReadOneStatusV1.Found(found): found
+            case _:
+                self.report.missing = _plus(self.report.missing, 1)
+                return ""
+        val masked = match incident_masked_record_v1(record):
+            case Some(found): found
+            case None:
+                self._refuse(entry, "record_contains_secret")
+                return ""
+        val item = match incident_encode_sdn_v1(masked):
+            case Ok(encoded): "\"" + json_escape_string(encoded) + "\""
+            case Err(_): ""
+        if item == "" or _BATCH_START.byte_len() + item.byte_len() + _BATCH_END.byte_len() > INCIDENT_MAX_BATCH_BYTES_V1:
+            self._refuse(entry, if item == "": "record_malformed" else: "record_too_large")
+            return ""
+        item
+
+    # Sends one batch. False: the server is not usable now, so the pass ends.
+    me _send(batch: [OutboxEntryV1], body: text) -> bool:
+        val answer = self.exchange.post(body)
+        if [301, 302, 303, 307, 308, 401, 403, 404, 405].contains(answer.status):
+            # Waiting does not help; the address or the token is wrong.
+            self.report.stopped = "the server answered HTTP {answer.status}; check --server and the token"
+            return false
+        val code = answer.body.trim()
+        if answer.status == 413 or (answer.status == 400 and code == "batch_malformed"):
+            # A later, smaller batch finds the record that causes this.
+            for entry in batch:
+                if batch.len() == 1:
+                    self._refuse(entry, _batch_reason(answer.status))
+                else:
+                    self._retry(entry, _batch_reason(answer.status))
+            return true
+        val codes = _result_codes(answer, batch.len())
+        if codes.len() == 0:
+            val reason = if answer.status < 0: answer.failure elif answer.status == 200: "gave an unknown answer" else: "answered HTTP {answer.status}"
+            for entry in batch:
+                self._retry(entry, _SERVER + reason)
+            self.report.stopped = "the " + _SERVER + reason
+            return false
+        var is_usable = true
+        var i = 0
+        while i < batch.len():
+            val result = codes[i]
+            if _REFUSED_CODES.contains(result):
+                self._refuse(batch[i], result)
+            elif result == "store_full":
+                self._retry(batch[i], _SERVER + result)
+                self.report.stopped = "the server is full"
+                is_usable = false
+            elif result == "store_unavailable":
+                self._retry(batch[i], result)
+            elif not self._ack(batch[i], result):
+                is_usable = false
+            i = i + 1
+        is_usable
+
+    me _send_due(entries: [OutboxEntryV1]):
+        var due: [OutboxEntryV1] = []
+        var is_held = false
+        for entry in entries:
+            if entry.status == OutboxStatusV1.Exhausted:
+                self.report.refused.push("{entry.occurrence_id.value}: {entry.last_error}")
+            elif entry.status == OutboxStatusV1.Pending:
+                if entry.next_attempt_at_us.value <= self.now_us.value:
+                    due.push(entry)
+                else:
+                    self.report.waiting = _plus(self.report.waiting, 1)
+                    is_held = is_held or entry.last_error.starts_with(_SERVER)
+        if is_held:
+            self.report.waiting = _plus(self.report.waiting, due.len())
+            return
+        var batch: [OutboxEntryV1] = []
+        var items: [text] = []
+        var bytes = 0
+        # How many more records the batch may take.
+        var room = 0
+        var max_bytes = 0
+        for entry in due:
+            val item = self._encoded(entry)
+            if item == "":
+                continue
+            if batch.len() > 0 and (batch[0].attempts.value != entry.attempts.value or room == 0 or bytes + item.byte_len() + 1 > max_bytes):
+                if not self._send(batch, _BATCH_START + items.join(",") + _BATCH_END):
+                    return
+                batch = []
+                items = []
+            if batch.len() == 0:
+                # Halved for every failure, so a batch that is too slow or has a
+                # record that spoils it gets through in parts.
+                val halvings = if entry.attempts.value > 5: 5 else: entry.attempts.value
+                room = INCIDENT_MAX_BATCH_RECORDS_V1 >> halvings
+                max_bytes = INCIDENT_MAX_BATCH_BYTES_V1 >> halvings
+                bytes = _BATCH_START.byte_len() + _BATCH_END.byte_len()
+            batch.push(entry)
+            room = room - 1
+            items.push(item)
+            bytes = bytes + item.byte_len() + 1
+        if batch.len() > 0:
+            val _usable = self._send(batch, _BATCH_START + items.join(",") + _BATCH_END)
+
+pub fn incident_send_pass_v1(
+    config: IncidentSendConfigV1,
+    exchange: IncidentExchangeV1,
+    now_us: OutboxTimestampUsV1
+) -> IncidentSendReportV1:
+    """Queue the new spool records and send what is due, once. The caller
+    schedules the passes."""
+    val none = Count(value: 0)
+    var state = _SendPassV1(config: config, exchange: exchange, now_us: now_us, store: OutboxStoreV1.default_at(config.outbox_dir),
+        report: IncidentSendReportV1(queued: none, sent: none, failed: none, waiting: none, missing: none, unlisted: none,
+            removed: none, refused: [], stopped: ""))
+    match incident_send_config_check_v1(config):
+        case Ok(_): state._send_due(state._queue_new(_TARGET + config.server_url))
+        case Err(reason): state.report.stopped = reason
+    state.report

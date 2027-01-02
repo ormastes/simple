@@ -2134,7 +2134,7 @@ impl MirLowering:
         element (`raw_u64 = true`) holds every integer raw, u64 too; a
         class-erased field (`raw_params = true, raw_u64 = false`) stores u64
         tagged (`rt_value_u64`) and other integers raw; without `raw_params` a
-        bare `T` field is a tagged word in the concrete record as well."""
+        bare `T` or `T?` field is a tagged word in the concrete record as well."""
         val param = self.erased_type_param_name_v1(declared)
         if param != "" and bound.has(param):
             if not raw_params: return false
@@ -2142,6 +2142,11 @@ impl MirLowering:
                 case HirTypeKind.Int(bits, signed):
                     if bits == 64 and not signed and not raw_u64: return false
                     return true
+                case _: ()
+        if not raw_params:
+            match declared.kind:
+                case HirTypeKind.Optional(inner):
+                    if self.erased_type_param_name_v1(inner) != "": return false
                 case _: ()
         self.erased_value_decodes_v1(declared, bound, visiting)
 
@@ -2305,10 +2310,16 @@ impl MirLowering:
     me emit_erased_option_rebuild_v1(word: LocalId, inner: HirType, bound: Dict<text, HirType>, visiting: [text]) -> LocalId:
         """`Some(v)` with a `v` that decodes (a generic-built enum, an array or
         a dict of them, a tuple, a tagged `T`): decode `v` and rebuild the
-        Option (one more rt_enum_new); `None` keeps its word."""
+        Option (one more rt_enum_new / rt_enum_new_raw_f64); `None` keeps its word."""
         if not self.erased_value_decodes_v1(inner, bound, []): return word
         val option_id = self.enum_runtime_id("Option")
         if option_id < 0: return word
+        var is_raw_f64 = false
+        val inner_param = self.erased_type_param_name_v1(inner)
+        if inner_param != "" and bound.has(inner_param):
+            match bound[inner_param].kind:
+                case HirTypeKind.Float(_): is_raw_f64 = true
+                case _: ()
         val is_some_fn = MirOperand(kind: MirOperandKind.Const(
             MirConstValue.Str("rt_is_some"),
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
@@ -2318,7 +2329,7 @@ impl MirLowering:
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
         ), call_origin: MirCallOrigin.Runtime)
         val ctor_fn = MirOperand(kind: MirOperandKind.Const(
-            MirConstValue.Str("rt_enum_new"),
+            MirConstValue.Str(if is_raw_f64: "rt_enum_new_raw_f64" else: "rt_enum_new"),
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType(kind: MirTypeKind.I32), MirType(kind: MirTypeKind.I32), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
         ), call_origin: MirCallOrigin.Runtime)
         var b = self.builder

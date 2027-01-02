@@ -1,0 +1,42 @@
+# @timeout_secs 300
+# The TLS 1.3 handshake of QUIC with a P-256 certificate (RFC 8446 §4.2.3, §4.4.3).
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, process_run_timeout}
+
+describe "the handshake with a P-256 certificate":
+    it "ends, is refused when CertificateVerify is changed, and uses the algorithm that the client offers":
+        val compiler = env_get("SIMPLE_BINARY") ?? "bin/simple"
+        val (out, err, code) = process_run_timeout("env", ["SIMPLE_EXECUTION_MODE=jit", compiler, "run", "test/fixtures/http3/p256_handshake.spl"], 120000)
+        expect((if code != 0: "{code} {out}{err}" else: out.trim()).split("\n")).to_equal([
+            # ServerHello, EncryptedExtensions, Certificate, CertificateVerify, Finished
+            "p-256: 2, 8, 11, 15, 20, client 20, one key",
+            "ed25519: 2, 8, 11, 15, 20, client 20, one key",
+            "a changed signature: CertificateVerify P-256 signature invalid",
+            "another algorithm: CertificateVerify must be a P-256 signature",
+            "no DER: CertificateVerify P-256 signature invalid",
+            "the first of two: 2, 8, 11, 15, 20, client 20, one key",
+            "the signature of the first: CertificateVerify P-256 signature invalid",
+            "the key: true",
+            "a key off the curve: false",
+            "a key that is cut: false",
+            "another root: peer certificate rejected: no trust anchor signed the chain",
+            # ecdsa_secp256r1_sha256 is 1027, ed25519 2055
+            "p-256 offered: the P-256 certificate, algorithm 1027",
+            "ed25519 offered: the Ed25519 certificate, algorithm 2055",
+            "both, p-256 first here: the P-256 certificate, algorithm 1027",
+            "both, ed25519 first here: the Ed25519 certificate, algorithm 2055",
+            "neither: client does not offer the signature algorithm of any certificate, 0 messages",
+            "p-256 only: client does not offer the signature algorithm of any certificate, 0 messages",
+            # CONNECTION_CLOSE with 0x0100 and the alert: 40 handshake_failure, 109 missing_extension
+            "no algorithm in common: 28 65 40 0 0",
+            "no signature_algorithms: 28 65 109 0 0",
+            # One of its bytes is a version, 0 or 1.
+            "PKCS#8: 1 of 201 taken; server private key cannot be read or is not that of the certificate",
+            # The certificate has the public key: the 65 bytes of this one are not read.
+            "SEC1: 209 of 363 taken; server private key cannot be read or is not that of the certificate",
+            "Ed25519: 0 of 144 taken; server private key cannot be read or is not that of the certificate",
+            "Ed25519 alone: 0 of 96 taken; server private key cannot be read or is not that of the certificate",
+            "the second key is checked too",
+            "udp: request 4",
+            "udp: the answer ends with hello: true"])
