@@ -1,0 +1,175 @@
+# @cover src/compiler/70.backend/backend/interpreter_optional.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @cover src/compiler/70.backend/backend/env.spl
+# Bug: stage2_run_memory_grows_with_every_call_2026-12-31
+"""
+The HIR interpreter reads one shared tree by reference without copying HIR
+nodes per call. Evaluating an expression must not write to it: the second
+evaluation, and the same function called again, give the same answer as the
+first. `if val x = xs.pop()` is evaluated through a copy with
+`implicit_option_binding` off, which is where a write could slip in.
+
+Also guards semantics of the three per-call memory benchmark shapes (`add`,
+`mk -> P`, `S.step` + `S.get`), read-only vs container-mutating `fn` methods on
+structs with lists (`frame_write_gen` fast-skip), and untyped `u64` assignment
+value-type tracking (`tgt_has_concrete_decl` fast-skip).
+"""
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.interpreter_optional.{interp_written_exists_check}
+use compiler.common.config.{Logger}
+
+fn st_lower(src: text) -> HirModule:
+    val module = parse_full_frontend(src, "st_main.spl", "st_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("st_main.spl")
+    lowering.lower_module(module)
+
+fn st_run(hir: HirModule) -> text:
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+val BIND_LOOP: text = "fn take(xs: [[i64]]) -> text:\n    var ys = xs\n    var out = \"\"\n    while ys.len() > 0:\n        if val y = ys.pop():\n            out = out + \"{{y.len()}},\"\n        else:\n            out = out + \"none,\"\n    out\nfn main() -> text:\n    take([[1], [], [1, 2]]) + take([[], [3]])"
+val CLOSURES: text = "struct P:\n    a: i64\n    b: i64\nfn mk(a: i64) -> P: P(a: a, b: a + 1)\nfn adder(p: P) -> fn(i64) -> i64: \\x: x + p.a + p.b\nfn main() -> text:\n    var fs: [fn(i64) -> i64] = []\n    for i in 0..3: fs.push(adder(mk(i)))\n    var held = mk(5)\n    val copy = held\n    held.a = 9\n    var t = 0\n    for f in fs: t = t + f(100)\n    \"{{t}} {{copy.a}} {{held.a}}\""
+
+val BENCH_ADD: text = """
+fn add(a: i64, i: i64) -> i64:
+    (a + i) % 1000003
+
+fn main() -> i64:
+    var i: i64 = 0
+    var t: i64 = 0
+    while i < 200:
+        t = add(t, i)
+        i = i + 1
+    t
+"""
+
+val BENCH_MK: text = """
+struct P:
+    a: i64
+    b: i64
+
+fn mk(a: i64, i: i64) -> P:
+    P(a: (a + i) % 1000003, b: i)
+
+fn main() -> i64:
+    var i: i64 = 0
+    var t: i64 = 0
+    while i < 200:
+        t = mk(t, i).a
+        i = i + 1
+    t
+"""
+
+val BENCH_METH: text = """
+struct S:
+    xs: [i64]
+    t: i64
+
+impl S:
+    me step(i: i64):
+        self.t = (self.t + self.xs[i % 16]) % 1000003
+    fn get() -> i64:
+        self.t
+    fn push_mut(v: i64):
+        self.xs.push(v)
+
+fn main() -> text:
+    var xs: [i64] = []
+    var k: i64 = 0
+    while k < 16:
+        xs.push(k)
+        k = k + 1
+    var s = S(xs: xs, t: 0)
+    var i: i64 = 0
+    while i < 40:
+        s.step(i)
+        val _ = s.get()
+        i = i + 1
+    s.push_mut(99)
+    "{s.get()}:{s.xs.len()}"
+"""
+
+val ASSIGN_TYPED_AND_UNTYPED_U64: text = """
+fn hi_u64() -> u64:
+    18446744073709551615u64
+
+fn main() -> text:
+    var typed_i: i64 = 0
+    typed_i = 42
+    var any_u: any = 0
+    any_u = hi_u64()
+    var dyn_u = nil
+    dyn_u = hi_u64()
+    "{typed_i}:{any_u}:{dyn_u}"
+"""
+
+val VAL_STRUCT_MUT_REF_CONTAINER: text = """
+struct Bag:
+    xs: [i64]
+
+fn append_via_mut_ref(b: Bag):
+    val r = &mut b
+    (*r).xs.push(42)
+
+fn main() -> text:
+    var b = Bag(xs: [1, 2])
+    append_via_mut_ref(b)
+    "{b.xs.len()}:{b.xs[2]}"
+"""
+
+describe "HIR interpreter: the program tree is only read":
+    it "a bound optional answers the same in each round and call, empty payloads included":
+        expect(st_run(st_lower(BIND_LOOP))).to_equal("str:2,0,1,1,0,")
+
+    it "one lowered module runs twice with the same answer":
+        val hir = st_lower(BIND_LOOP)
+        val first = st_run(hir)
+        expect(st_run(hir)).to_equal(first)
+
+    it "closures, returned structs and copies keep their own values":
+        expect(st_run(st_lower(CLOSURES))).to_equal("str:309 5 9")
+
+    it "the written form of a check is a new node, the original keeps its flag":
+        val hir = st_lower("fn main() -> i64: 1")
+        var checked = 0
+        for f_ in hir.functions.values():
+            val f: HirFunction = f_
+            val tail = f.body.value
+            val marked = HirExpr(kind: tail.kind, has_type_: tail.has_type_, type_: tail.type_, span: tail.span, implicit_option_binding: true)
+            val written = interp_written_exists_check(marked)
+            expect(written.implicit_option_binding).to_equal(false)
+            expect(marked.implicit_option_binding).to_equal(true)
+            checked = checked + 1
+        expect(checked).to_equal(1)
+
+    it "preserves exact answers across repeated runs of add, mk, and struct method benchmarks":
+        val hir_add = st_lower(BENCH_ADD)
+        expect(st_run(hir_add)).to_equal("int:19900")
+        expect(st_run(hir_add)).to_equal("int:19900")
+
+        val hir_mk = st_lower(BENCH_MK)
+        expect(st_run(hir_mk)).to_equal("int:19900")
+        expect(st_run(hir_mk)).to_equal("int:19900")
+
+        val hir_meth = st_lower(BENCH_METH)
+        # 40 rounds over 0..15: 2 full cycles (2 * 120 = 240) + 0..7 (28) = 268; push_mut adds 1 -> len 17
+        expect(st_run(hir_meth)).to_equal("str:268:17")
+        expect(st_run(hir_meth)).to_equal("str:268:17")
+
+    it "preserves concrete typed assignments and untyped u64 format tracking":
+        expect(st_run(st_lower(ASSIGN_TYPED_AND_UNTYPED_U64))).to_equal("str:42:18446744073709551615:18446744073709551615")
+
+    it "carries back container-field mutations written through &mut on a val struct param":
+        expect(st_run(st_lower(VAL_STRUCT_MUT_REF_CONTAINER))).to_equal("str:3:42")
