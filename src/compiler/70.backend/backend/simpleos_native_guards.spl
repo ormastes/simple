@@ -103,7 +103,7 @@ pub fn simpleos_check_no_forbidden_allocators(user_objects: [text], real_objects
         closure.push(obj)
     flight_allocator_scan_for_profile(profile, no_stub_fallback, object_undefined_symbol_names(closure))
 
-pub fn simpleos_check_no_fabricated_rt_stubs(entry_key: text, user_objects: [text], real_objects: [text]) -> Result<bool, text>:
+pub fn simpleos_check_no_fabricated_rt_stubs(entry_key: text, user_objects: [text], real_objects: [text], linked: text = "") -> Result<bool, text>:
     """Task #97 guard, ported from the Rust seed
     (linker/native_binary/stubs.rs:474-505), which the pure-Simple SimpleOS
     link path never had -- which is why this class shipped silently.
@@ -125,6 +125,11 @@ pub fn simpleos_check_no_fabricated_rt_stubs(entry_key: text, user_objects: [tex
     SIMPLE_ALLOW_UNRESOLVED_RT=1); the in-tree escape hatch is
     simpleos_rt_symbol_is_optional_backend, which is greppable and reviewable,
     whereas an env var set once by a lane script is invisible silence again.
+
+    `linked` is the kernel linked from these objects with `--gc-sections`. Only
+    names it still holds are judged: an object also refers to functions from
+    code that nothing calls, and a stub for those is not in the kernel. Without
+    it, or when it has no symbol table, every reference counts.
 
     `real_objects` must NOT include the auto-stub object -- being satisfied
     only by that object is precisely the condition being detected.
@@ -165,6 +170,12 @@ pub fn simpleos_check_no_fabricated_rt_stubs(entry_key: text, user_objects: [tex
         for name in _extract_defined_strong_names_v1(obj):
             real[name] = true
 
+    val linked_names = if linked == "": [] else: simpleos_defined_symbols_any_binding([linked])
+    var kept: {text: bool} = {}
+    for name in linked_names:
+        kept[name] = true
+    val judge_all = linked_names.len() == 0
+
     val referenced_names = simpleos_undefined_rt_symbols(user_objects)
     var referenced: {text: bool} = {}
     for name in referenced_names:
@@ -176,7 +187,7 @@ pub fn simpleos_check_no_fabricated_rt_stubs(entry_key: text, user_objects: [tex
     for name in referenced_names:
         if simpleos_rt_symbol_is_optional_backend(name):
             continue
-        if real.has(name) or counted.has(name):
+        if real.has(name) or counted.has(name) or not (judge_all or kept.has(name)):
             continue
         counted[name] = true
         fabricated.push(name)
@@ -191,7 +202,7 @@ pub fn simpleos_check_no_fabricated_rt_stubs(entry_key: text, user_objects: [tex
     for name in trivial_names:
         if simpleos_rt_symbol_is_optional_backend(name):
             continue
-        if counted.has(name) or not referenced.has(name):
+        if counted.has(name) or not referenced.has(name) or not (judge_all or kept.has(name)):
             continue
         counted[name] = true
         fabricated.push(name)
@@ -228,7 +239,7 @@ pub fn simpleos_check_no_fabricated_rt_stubs(entry_key: text, user_objects: [tex
         for name in simple_referenced:
             if simple_defined.has(name) or simple_baseline.has(name):
                 continue
-            if simple_counted.has(name):
+            if simple_counted.has(name) or not (judge_all or kept.has(name)):
                 continue
             simple_counted[name] = true
             simple_novel.push(name)
