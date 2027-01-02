@@ -1,0 +1,52 @@
+# Native check: a cache staged while a transient scope is open must survive the
+# scope's end once it is promoted, even when the released memory is reused.
+# Interpreted runs cannot show the fault; build this with `native-build`.
+use compiler.hir.hir_lowering.phase_memo_ownership.{
+    HirPhaseMemoRoot, hir_phase_memo_stage_surface_cache, hir_phase_memo_promote_global_caches
+}
+
+extern fn rt_transient_array_scope_begin() -> bool
+extern fn rt_transient_array_scope_pause() -> bool
+extern fn rt_transient_array_scope_end() -> bool
+extern fn rt_transient_array_scope_identity_v1() -> i64
+
+var _buckets: [i64] = []
+var _next: [i64] = []
+
+fn filled(count: i64, base: i64) -> [i64]:
+    var values: [i64] = []
+    var index = 0
+    while index < count:
+        values = values.push(base + index)
+        index = index + 1
+    values
+
+# Same shape as the compiler's caches: stage the arrays, then keep them.
+fn build_cache():
+    var buckets = filled(128, 1000)
+    var next = filled(40, 5000)
+    hir_phase_memo_stage_surface_cache(
+        rt_transient_array_scope_identity_v1(), [HirPhaseMemoRoot.Ints(buckets), HirPhaseMemoRoot.Ints(next)])
+    _buckets = buckets
+    _next = next
+
+fn main() -> i64:
+    if not rt_transient_array_scope_begin(): return 1
+    build_cache()
+    if not rt_transient_array_scope_pause(): return 2
+    if not hir_phase_memo_promote_global_caches(): return 3
+    if not rt_transient_array_scope_end(): return 4
+    var churn: [[i64]] = []
+    var round = 0
+    while round < 200:
+        churn.push(filled(if round % 2 == 0: 128 else: 40, -900000))
+        round = round + 1
+    if _buckets.len() != 128 or _next.len() != 40: return 5
+    var index = 0
+    while index < 128:
+        if _buckets[index] != 1000 + index: return 6
+        if index < 40 and _next[index] != 5000 + index: return 7
+        index = index + 1
+    if churn.len() != 200: return 8
+    print "staged cache survived its scope"
+    0
