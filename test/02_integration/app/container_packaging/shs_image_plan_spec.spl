@@ -1,0 +1,56 @@
+"""
+## SHS image plan
+
+`examples/10_tooling/container_image/build.shs` runs through the hosted Simple shell and
+must print the same plan as the packer called directly on `image.sdn`. The golden digest
+pins that plan for every client host. Nothing is built or sent here.
+"""
+# @cover src/app/container_packaging/image_plan.spl 60%
+use std.spec.*
+use app.container_packaging.image_plan.{image_plan_pack_v1}
+use app.io.cli_ops.{cli_current_exe_path}
+use std.common.contracts.container.image_build_plan_v1.{image_build_plan_encode_v1}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_write, package_chmod, secure_temp_dir_raw}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.sffi.env.{env_cwd_raw}
+use std.sosix.environment.{sosix_env_set, sosix_env_remove}
+
+val GOLDEN = "627651ee89105d2d1d2e549e74a1b88b50a0efa02d03bf1468f2a65a5299bc77"
+val EXAMPLE = "examples/10_tooling/container_image"
+
+# One executable named by SIMPLE_BIN. An interpreted CLI has no backend composition and refuses
+# every command, so this runs the source file that `simple container image-plan` runs.
+fn _simple_bin(dir: text) -> text:
+    val path = env_cwd_raw() + "/" + dir + "/simple"
+    expect(file_write(path, "#!/bin/sh\n[ \"$1 $2\" = 'container image-plan' ] || exit 64\nshift 2\nexec '" +
+        cli_current_exe_path() + "' run '" + env_cwd_raw() + "/src/app/container_packaging/image_plan.spl' \"$@\"\n")).to_equal(true)
+    package_chmod(path, 448)
+    path
+
+fn _run_shs(simple_bin: text) -> (text, text, i64):
+    expect(sosix_env_set("SIMPLE_BIN", simple_bin)).to_equal(true)
+    val result = process_run_bounded(cli_current_exe_path(), ["run", "src/app/shs/main.spl", EXAMPLE + "/build.shs"], 600000, 1048576)
+    sosix_env_remove("SIMPLE_BIN")
+    result
+
+describe "SHS image plan":
+    it "gives the golden digest for the direct recipe":
+        val source = image_build_plan_encode_v1(image_plan_pack_v1(EXAMPLE + "/image.sdn").unwrap().plan).unwrap()
+        expect(sha256_text(source)).to_equal(GOLDEN)
+
+    it "prints the same plan and digest through the hosted shell":
+        dir_create_all("build/test-artifacts")
+        val dir = secure_temp_dir_raw("build/test-artifacts", "shs-image-plan-")
+        val source = image_build_plan_encode_v1(image_plan_pack_v1(EXAMPLE + "/image.sdn").unwrap().plan).unwrap()
+        val (out, err, code) = _run_shs(_simple_bin(dir))
+        expect(dir_remove_all(dir)).to_equal(true)
+        if code != 0: print "{out}\n{err}"
+        expect(code).to_equal(0)
+        expect(out).to_contain(source + "image-plan sha256:" + GOLDEN + "\n")
+
+    it "returns the failure of a step as the script's exit code":
+        val (out, _err, code) = _run_shs("false")
+        expect(code).to_equal(1)
+        expect(out.contains("image-plan sha256:")).to_equal(false)
