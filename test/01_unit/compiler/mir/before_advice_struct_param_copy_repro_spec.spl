@@ -1,0 +1,113 @@
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_structs_v1.spl
+# @cover src/compiler/50.mir/mir_aop_injection.spl
+"""
+# Reproducer: `before` advice on a function must run after its by-value struct parameter is copied
+
+Row: `before_advice_runs_before_struct_param_copy_2026-12-31`.
+
+Pre-fix, `reads(shared)` printed `105` instead of `5`:
+1. `site_j_keeps_struct_entry_copy_v1` elided the entry copy for read-only leaf
+   functions even when `self.advice_follows` was true.
+2. `inject_before_advice` prepended the advice call to index 0 of `entry_block`,
+   ahead of the struct parameter copy prologue, so even non-leaf functions with
+   an entry copy observed mutations made by `before` advice.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set}
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use compiler.common.driver_compile_options.{driver_core_compile_options_default}
+use compiler.common.driver_core_modes.{CompileMode}
+use compiler.driver.driver.{CompilerDriver, compiler_driver_create}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.mir.mir_data.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use test.helpers.native_program_run.{native_ir_output}
+
+val LEAF_BEFORE_REPRO = """
+struct Item:
+    num: i64
+struct Names:
+    values: [Item]
+
+var shared: Names = Names(values: [])
+
+fn change_shared():
+    shared.values[0].num = shared.values[0].num + 100
+
+fn reads(names: Names) -> i64: names.values[0].num
+
+on pc{ execution(* reads(..)) } use change_shared before priority 10
+
+fn main() -> i64:
+    shared = Names(values: [Item(num: 5)])
+    print "{reads(shared)} then {shared.values[0].num}"
+    0
+"""
+
+val NON_LEAF_BEFORE_REPRO = """
+struct Item:
+    num: i64
+struct Names:
+    values: [Item]
+
+var shared: Names = Names(values: [])
+
+fn change_shared():
+    shared.values[0].num = shared.values[0].num + 100
+
+fn reads_copied(names: Names) -> i64:
+    var stack: [Item] = []
+    stack.push(names.values[0])
+    stack[0].num
+
+on pc{ execution(* reads_copied(..)) } use change_shared before priority 10
+
+fn main() -> i64:
+    shared = Names(values: [Item(num: 5)])
+    print "{reads_copied(shared)} then {shared.values[0].num}"
+    0
+"""
+
+fn driver_ir(source: text, name: text) -> text:
+    val path = "build/test/{name}.spl"
+    if not file_write(path, source): return "cannot write {path}"
+    val mcdc = env_get("SIMPLE_MCDC_MODE") ?? ""
+    env_set("SIMPLE_MCDC_MODE", "off")
+    var opts = driver_core_compile_options_default()
+    opts.mode = CompileMode.Aot
+    opts.backend = "llvm"
+    opts.input_files = [path]
+    var driver = compiler_driver_create(opts)
+    val (_, _loaded) = driver.load_sources_impl()
+    val (_, _parsed) = driver.parse_all_impl()
+    val (_, _checked) = driver.lower_and_check_impl()
+    val _mir = driver.lower_to_mir_for_explicit_target(driver_mir_target_context(opts))
+    driver.weave_aop_for_explicit_compilation()
+    env_set("SIMPLE_MCDC_MODE", mcdc)
+    if driver.ctx.error_count() > 0: return "driver: " + driver.ctx.error_message_at(0)
+    if driver.ctx.mir_modules.len() != 1: return "modules: {driver.ctx.mir_modules.len()}"
+    for key in driver.ctx.mir_modules.keys():
+        val module: MirModule = driver.ctx.mir_modules[key]
+        var llvm = MirToLlvm.create(key, CodegenTarget.Host, None)
+        val ir = llvm.translate_module(module)
+        if llvm.codegen_errors.len() > 0: return "llvm: " + llvm.codegen_errors[0]
+        val at = ir.index_of(".main(") ?? -1
+        if at < 0: return ir
+        var start = at
+        while ir.substring(start - 1, start) != "@": start = start - 1
+        return ir.replace("@" + ir.substring(start, at) + ".main(", "@__simple_main(")
+    ""
+
+describe "before_advice_runs_before_struct_param_copy_2026-12-31 reproducer":
+    it "snapshots a read-only leaf struct parameter before execution-before advice runs":
+        step("Compile and execute the exact bug reproducer through the real driver with weaving")
+        expect(native_ir_output([driver_ir(LEAF_BEFORE_REPRO, "before_advice_leaf_repro")], "before_advice_leaf_repro")).to_equal(
+            "5 then 105\n")
+
+    it "snapshots a non-leaf copied struct parameter before execution-before advice runs":
+        step("Compile and execute a non-leaf function with an entry copy and execution-before advice")
+        expect(native_ir_output([driver_ir(NON_LEAF_BEFORE_REPRO, "before_advice_nonleaf_repro")], "before_advice_nonleaf_repro")).to_equal(
+            "5 then 105\n")
