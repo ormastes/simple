@@ -2410,3 +2410,12 @@ generic call with one of each (a wrong f64) and refused `push` on a copy. It can
 `returned_struct_free_v1.spl`) decides whether the entry copy of its lists and dictionaries is made. Pushed call results,
 recursion and method calls still copy: `struct_param_still_copied_in_common_readers_2026-12-31`. A program with advice
 always copies (`advice_follows`), because advice is woven in after lowering.
+
+## When `val m = xs[i]` needs no copy (2027-01-02)
+
+Since #22920 `val m = xs[i]` and `d[k]` copy the record, so that the container can refill and free its records in place.
+`rsf_reads_end_before_writes_v1` (`_MirLowering/struct_refill_v2.spl`) skips the copy when every mention of `m` reads a
+number and all of them run before anything that may write or release a record. What the last read is followed by does not
+matter, so no callee has to be judged. It passes only the node kinds it names. Two traps: a call may sit under a field
+(`h.give().g`) or be a field name without parentheses, and a call evaluates its arguments in an order of its own.
+Spec: `val_record_read_before_write_spec`.

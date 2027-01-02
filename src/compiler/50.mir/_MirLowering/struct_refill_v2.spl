@@ -3034,6 +3034,127 @@ impl MirLowering:
             return self.rsf_elem_struct_only_scalar_or_text_v1(sname) or self.rsf_struct_deep_refill_ok_v2(sname, 0, [])
         false
 
+    me rsf_plain_number_v1(fn_: HirFunction, ix: RsfBodyIndexV1, expr: HirExpr, sid: i64) -> bool:
+        """`expr` is arithmetic on literals, number variables and fields of `sid`: it runs no user code."""
+        match expr.kind:
+            case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) | HirExprKind.BoolLit(_): true
+            case HirExprKind.Field(base, _, _):
+                val root = rsf_field_chain_root_v1(base)
+                # Not a plain chain of fields: a call may be under it.
+                if root < 0:
+                    return false
+                if root == sid:
+                    return true
+                if val known = self.rsf_place_expr_type_v1(fn_, expr):
+                    return rsf_type_is_primitive_scalar_v1(known)
+                # `val k = xs[j]` has no type either.
+                val at = ix.let_pos.get(root) ?? -1
+                if at < 0:
+                    return false
+                match ix.nodes[at]:
+                    case HirNode.Stmt(bound):
+                        val source = rsf_let_init_v1(bound.kind, expr)
+                        var layout = self.rsf_expr_value_struct_layout_v3(fn_, source)
+                        if layout == "":
+                            layout = self.rsf_infer_container_index_layout_v4(fn_, source)
+                        layout != "" and self.rsf_field_chain_ends_scalar_v1(expr, layout)
+                    case _: false
+            case HirExprKind.Binary(_, left, right):
+                self.rsf_plain_number_v1(fn_, ix, left, sid) and self.rsf_plain_number_v1(fn_, ix, right, sid)
+            case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                if val known = self.rsf_place_expr_type_v1(fn_, expr):
+                    return rsf_type_is_primitive_scalar_v1(known)
+                # `var s = 0` has no type yet.
+                val at = ix.let_pos.get(symbol.id) ?? -1
+                if at < 0:
+                    return false
+                match ix.nodes[at]:
+                    case HirNode.Stmt(bound):
+                        match rsf_let_init_v1(bound.kind, expr).kind:
+                            case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) | HirExprKind.BoolLit(_): true
+                            case _: false
+                    case _: false
+            case _: false
+
+    me rsf_reads_end_before_writes_v1(fn_: HirFunction, blk: HirBlock, stmt_index: i64, sid: i64, layout: text, ix: RsfBodyIndexV1) -> bool:
+        """`val m = xs[i]` needs no copy of the record: every mention of `m` reads a number or bool field of it, and
+        nothing that runs between the `Let` and the last of them can write or release a record. What follows the last
+        read (`m.f + h.bump()`) may do both. Only node kinds named here pass; a loop around a read never does."""
+        val let_at = ix.let_pos.get(sid) ?? -1
+        if let_at < 0 or rsf_ix_count_mentions_v1(ix, 0, ix.kind.len(), sid) != 1 + rsf_ix_tail_mentions_v1(ix, blk, stmt_index, sid):
+            return false
+        val start = ix.end[let_at]
+        val n = ix.kind.len()
+        var last: i64 = -1
+        var i = start
+        while i < n:
+            if ix.kind[i] == RSF_IX_FIELD_V1 and ix.sym[i] == sid:
+                match ix.nodes[i]:
+                    case HirNode.Expr(read):
+                        if not self.rsf_field_chain_ends_scalar_v1(read, layout):
+                            return false
+                    case _: return false
+                last = i
+                i = ix.end[i]
+            elif ix.kind[i] == RSF_IX_VAR_V1 and ix.sym[i] == sid:
+                return false
+            else:
+                i = i + 1
+        if last < 0:
+            return false
+        # A call evaluates its other arguments in an order of its own, so all of them must be harmless.
+        var stop = last
+        i = start
+        while i < stop:
+            if ix.kind[i] == RSF_IX_FIELD_V1 and ix.sym[i] == sid:
+                i = ix.end[i]
+                continue
+            val around = i < last and ix.end[i] > last
+            var skip = false
+            match ix.nodes[i]:
+                case HirNode.Type_(_): skip = true
+                case HirNode.Pattern(_): return false
+                case HirNode.Stmt(stmt):
+                    match stmt.kind:
+                        case HirStmtKind.Let(_, _, _) | HirStmtKind.Expr(_): ()
+                        case HirStmtKind.Assign(target, _, _):
+                            # The value may run before the target.
+                            if not around or rsf_mentioned_v1(HirNode.Expr(target), sid):
+                                return false
+                        case _: return false
+                case HirNode.Expr(expr):
+                    match expr.kind:
+                        case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _): ()
+                        case HirExprKind.Field(_, _, _):
+                            # Without a known field type this may be a call without parentheses.
+                            if not around and self.rsf_place_expr_type_v1(fn_, expr).is_none() and not self.rsf_plain_number_v1(fn_, ix, expr, sid):
+                                return false
+                        case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) | HirExprKind.BoolLit(_): ()
+                        case HirExprKind.Binary(_, _, _):
+                            if not around:
+                                if not self.rsf_plain_number_v1(fn_, ix, expr, sid):
+                                    return false
+                                skip = true
+                        case HirExprKind.Index(base, _):
+                            var plain_list = false
+                            if val held = self.rsf_place_expr_type_v1(fn_, base):
+                                match held.kind:
+                                    case HirTypeKind.Array(_, _): plain_list = true
+                                    case _: ()
+                            if not plain_list:
+                                return false
+                            if around and ix.end[i] > stop: stop = ix.end[i]
+                        case HirExprKind.Call(_, _, _) | HirExprKind.MethodCall(_, _, _, _) | HirExprKind.StringLit(_, _):
+                            if not around and ix.end[i] != i + 1:
+                                return false
+                            if ix.end[i] > stop: stop = ix.end[i]
+                        case HirExprKind.If(_, _, _) | HirExprKind.IfChain(_, _) | HirExprKind.Return(_):
+                            if not around:
+                                return false
+                        case _: return false
+            i = if skip: ix.end[i] else: i + 1
+        true
+
     fn rsf_expr_may_produce_container_struct_v4(expr: HirExpr) -> bool:
         match expr.kind:
             case HirExprKind.Index(_, _): true
