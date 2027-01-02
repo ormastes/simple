@@ -79,6 +79,15 @@ var _rsf_owned_struct_array_fields_v1: Dict<text, text> = {}
 # A scan replaced one of the two results since the last promotion.
 var _rsf_scan_results_dirty_v1: bool = false
 
+# Per-function pair-list tracking for copied value-struct slots and loop-copy inner-free plans
+# (native_pair_struct_copies_memory_grows_2026-12-31). Reset per lowered function and saved/restored
+# across nested helper lowerings: the next function reads the tables of the last one, also after a
+# scope end, so rsf_scan_results_promote_v1 keeps them.
+var _rsf_pair_copied_slots_v1: Dict<i64, [text]> = {}
+var _rsf_loop_pair_inners_v1: Dict<i64, [i64]> = {}
+# The two tables were replaced since the last promotion.
+var _rsf_pair_tracking_dirty_v1: bool = false
+
 # Other modules change these variables through a function: the seed's native build
 # makes a local of a `_` variable that is imported with `.*` and assigned.
 pub fn rsf_owned_struct_array_fields_reset_v1():
@@ -94,6 +103,10 @@ pub fn rsf_rc3_last_let_copied_set_v1(copied: bool):
 pub fn rsf_scan_results_promote_v1() -> bool:
     """Call in each paused transient scope: later functions and modules read both scan results.
     A promotion walks every entry, so it runs only after a scan."""
+    if _rsf_pair_tracking_dirty_v1:
+        if not promote_and_release_transient_owner_roots([_rsf_pair_copied_slots_v1]) or not promote_and_release_transient_owner_roots([_rsf_loop_pair_inners_v1]):
+            return false
+        _rsf_pair_tracking_dirty_v1 = false
     if not _rsf_scan_results_dirty_v1:
         return true
     val kept = promote_and_release_transient_owner_roots([_rsf_fresh_scalar_prim_array_returns_v1]) and
@@ -101,6 +114,39 @@ pub fn rsf_scan_results_promote_v1() -> bool:
     if kept:
         _rsf_scan_results_dirty_v1 = false
     kept
+
+impl MirLowering:
+    me rsf_reset_pair_slot_tracking_v1():
+        _rsf_pair_copied_slots_v1 = {}
+        _rsf_loop_pair_inners_v1 = {}
+        _rsf_pair_tracking_dirty_v1 = true
+
+    fn rsf_snapshot_pair_copied_slots_v1() -> Dict<i64, [text]>:
+        _rsf_pair_copied_slots_v1
+
+    me rsf_restore_pair_copied_slots_v1(saved: Dict<i64, [text]>):
+        _rsf_pair_copied_slots_v1 = saved
+
+    fn rsf_snapshot_loop_pair_inners_v1() -> Dict<i64, [i64]>:
+        _rsf_loop_pair_inners_v1
+
+    me rsf_restore_loop_pair_inners_v1(saved: Dict<i64, [i64]>):
+        _rsf_loop_pair_inners_v1 = saved
+
+    me rsf_set_pair_copied_slots_v1(pairs_local_id: i64, slots: [text]):
+        _rsf_pair_copied_slots_v1[pairs_local_id] = slots
+
+    fn rsf_get_pair_copied_slots_v1(pairs_local_id: i64) -> [text]:
+        _rsf_pair_copied_slots_v1.get(pairs_local_id) ?? []
+
+    me rsf_set_loop_pair_inner_v1(pairs_local_id: i64, inner: [i64]):
+        if inner.len() > 0:
+            _rsf_loop_pair_inners_v1[pairs_local_id] = inner
+        elif _rsf_loop_pair_inners_v1.has(pairs_local_id):
+            _rsf_loop_pair_inners_v1[pairs_local_id] = []
+
+    fn rsf_get_loop_pair_inner_v1(pairs_local_id: i64) -> [i64]:
+        _rsf_loop_pair_inners_v1.get(pairs_local_id) ?? []
 
 fn rsf_array_literal_dup_place_v1(elements: [HirExpr], index: i64) -> bool:
     """Element `index` is a pure place that ANOTHER element of the same literal repeats (`[x, x]`,
