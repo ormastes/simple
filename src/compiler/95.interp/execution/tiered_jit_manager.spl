@@ -203,9 +203,10 @@ class TieredJitManager:
     profiles: Dict<text, FunctionProfile>
     compile_failed: Dict<text, text>
     native_ready: Dict<text, bool>
-    profile_keys: Dict<text, ProfileKey>
     profile_slots: Dict<text, i64>
     hotspot_service: HotspotService
+    named_unit: FunctionUnit
+    sourceless_unit: FunctionUnit
     cache_witnesses: Dict<text, JitCacheWitnessV1>
     persistent_failures: Dict<text, text>
     persistent_failure_providers: Dict<text, text>
@@ -233,9 +234,10 @@ class TieredJitManager:
             profiles: {},
             compile_failed: {},
             native_ready: {},
-            profile_keys: {},
             profile_slots: {},
             hotspot_service: jit_hotspot_shared_service_create(config),
+            named_unit: jit_hotspot_named_unit(true),
+            sourceless_unit: jit_hotspot_named_unit(false),
             cache_witnesses: {},
             persistent_failures: {},
             persistent_failure_providers: {},
@@ -515,21 +517,17 @@ class TieredJitManager:
             self.jit_creations = self.jit_creations + 1
         self.jit_handle
 
-    # Name-level APIs reach counters through `profile_keys`/`profile_slots` only.
-    # The unit's module id is its source's content identity, so a changed
-    # function gets a new key and starts at zero. Baseline code makes no
-    # assumption that can break, so the unit needs no recovery mechanism.
-    # Returns the counter slot, -1 when the service is full.
+    # Name-level APIs reach counters through `profile_slots` only; the slot holds
+    # the key. The key's module id is the source's content identity, so a changed
+    # function gets a new key. Baseline code makes no assumption that can break,
+    # so the unit needs no recovery mechanism. -1 when the service is full.
     me _register_profile(name: text, source: text, specialized_source: text, var_facts: JitVarOptimizationFacts) -> i64:
-        val p = FunctionProfile(name: name, call_count: 0, tier: JitTier.Interpreted, compile_time_ms: 0.0, source: source, typed_mir: false, hotspot_specialized_source: specialized_source, hotspot_semantic_proof: false, var_facts: var_facts)
         val was_empty = self.hotspot_service.calls_by_slot.len() == 0
-        val unit = jit_hotspot_profile_to_unit(p, self.hotspot_service.keys.len())
-        val key = jit_hotspot_profile_key(unit, self.hotspot_service.current_epoch)
-        self.hotspot_service.register_unit(unit, key, RecoveryCapability.NoRecovery, [])
+        val unit = if source == "": self.sourceless_unit else: self.named_unit
+        val key = jit_hotspot_profile_key(source, self.hotspot_service.keys.len(), self.hotspot_service.current_epoch)
         val slot = self.hotspot_service.observe_unit(unit, key, RecoveryCapability.NoRecovery)
         self._note_first_slot(was_empty)
-        self.profiles[name] = p
-        self.profile_keys[name] = key
+        self.profiles[name] = FunctionProfile(name: name, call_count: 0, tier: JitTier.Interpreted, compile_time_ms: 0.0, source: source, typed_mir: false, hotspot_specialized_source: specialized_source, hotspot_semantic_proof: false, var_facts: var_facts)
         self.profile_slots[name] = slot
         slot
 
@@ -541,15 +539,32 @@ class TieredJitManager:
 
     # Registration records observations and source, not completed analyses.
     # A changed source replaces the function: its native code is invalidated and
-    # the new body has its own key, counters and compile attempt.
+    # the new body has its own key, counters and compile attempt, in the same slot.
+    # The records are changed in place: the seed keeps every struct it copies.
     me register_function(name: text, source: text):
+        if not self.profiles.has(name):
+            self._register_profile(name, source, "", jit_var_optimization_facts_none())
+            return
+        val registered = self.profiles[name].source
+        if registered == source:
+            return
         val slot = self.profile_slots[name] ?? -1
         if slot >= 0:
-            if self.hotspot_service.keys[slot].module_id == jit_hotspot_module_id(source):
+            val module_id = jit_hotspot_module_id(source)
+            # A failed compile released the source; its key still identifies it.
+            if registered == "" and self.hotspot_service.keys[slot].module_id == module_id:
                 return
-            self.invalidate_function(name, "source-changed")
+            _tj_clear_mru()
+            if self.native_ready.has(name):
+                self.invalidate_function(name, "source-changed")
             self.compile_failed.remove(name)
-        self._register_profile(name, source, "", jit_var_optimization_facts_none())
+            self.hotspot_service.replace_module(slot, module_id)
+            if registered == "" or source == "":
+                self.hotspot_service.units[slot] = if source == "": self.sourceless_unit else: self.named_unit
+        self.profiles[name].source = source
+        self.profiles[name].hotspot_specialized_source = ""
+        self.profiles[name].var_facts = jit_var_optimization_facts_none()
+        self.profiles[name].compile_time_ms = 0.0
 
     # The registrations below carry advisory analyses. Their Boolean claims are
     # hints only, and they never replace a source that is already registered.
@@ -575,6 +590,8 @@ class TieredJitManager:
     # never takes over the counters of a function registered by name.
     me register_exec_unit(unit: FunctionUnit, key: ProfileKey, recovery: RecoveryCapability, bound: [HostOperation]) -> text:
         val was_empty = self.hotspot_service.calls_by_slot.len() == 0
+        # Registering a known key again invalidates it, also for a cached name.
+        _tj_clear_mru()
         val adm = self.hotspot_service.register_unit(unit, key, recovery, bound)
         self._note_first_slot(was_empty)
         adm
@@ -608,8 +625,9 @@ class TieredJitManager:
         self.hotspot_service.get_tier(key)
 
     fn get_unit_eligibility(name: text) -> TierEligibility:
-        if self.profile_keys.has(name):
-            return self.hotspot_service.eligibility_for_key(self.profile_keys[name])
+        val slot = self.profile_slots[name] ?? -1
+        if slot >= 0:
+            return self.hotspot_service.eligibility_for_key(self.hotspot_service.keys[slot])
         TierEligibility(max_tier: ExecTier.Interpreter, reason: "unit-not-registered")
 
     me invalidate_key(key: ProfileKey, reason: text):
@@ -618,8 +636,9 @@ class TieredJitManager:
 
     me invalidate_function(name: text, reason: text):
         _tj_clear_mru()
-        if self.profile_keys.has(name):
-            self.hotspot_service.invalidate(self.profile_keys[name], reason)
+        val slot = self.profile_slots[name] ?? -1
+        if slot >= 0:
+            self.hotspot_service.invalidate(self.hotspot_service.keys[slot], reason)
         if self.cache_witnesses.has(name) or self.native_ready.has(name):
             self.generation_ledger = jit_ledger_retire_v1(self.generation_ledger)
         self.cache_witnesses.remove(name)
@@ -652,15 +671,18 @@ class TieredJitManager:
             None
 
     me _promote_slot(name: text, slot: i64, new_count: i64) -> JitTier:
+        # What the service refuses now it may allow later, so a refusal is not
+        # cached; the configuration is asked first, without the full plan.
+        if not self.hotspot_service.config_admits_jit(new_count):
+            return JitTier.Interpreted
         var p = self.profiles[name]
-        val key = self.profile_keys[name]
+        val key = self.hotspot_service.keys[slot]
         # The service decides: eligibility, cached failure, budget, heat. No cost
         # is known before the first compile, so the estimate and table are empty.
         val no_estimate = CompileCostEstimate(compile_ns_est: 0, guard_ns_est: 0, profile_ns_est: 0, code_bytes_est: 0, transient_bytes_est: 0, has_background_slot: false)
         val plan = self.hotspot_service.plan_promotion(key, no_estimate, BenefitTable.empty(), 0)
-        if p.source != "" and not plan.should_compile and not self.compile_failed.has(name):
-            self.compile_failed[name] = "E-JIT-PLAN-REFUSED: " + plan.reason
-            self.compile_failures = self.compile_failures + 1
+        if p.source != "" and not plan.should_compile:
+            return JitTier.Interpreted
         # Hotness requests baseline compilation of the original source.
         # The provider validates it; no observation or legacy proof flag
         # can select a rewritten source before compiler-owned admission.
@@ -832,6 +854,9 @@ class TieredJitManager:
             self.compile_failed[name] = handle_err
             self.compile_failures = self.compile_failures + 1
             return 0.0
+        # A handle keeps every symbol it ever defined, so one that was there
+        # before proves nothing about this source.
+        val stale_symbol = _tiered_jit_has_function_raw(handle, name)
         val t0 = _tiered_jit_time_now_micros_raw()
         var err = _tiered_jit_compile_source_raw(handle, source)
         val t1 = _tiered_jit_time_now_micros_raw()
@@ -846,7 +871,7 @@ class TieredJitManager:
             self.compile_failures = self.compile_failures + 1
             if self.config.debug_mode:
                 print("  [JIT] compile error: " + err)
-        elif not _tiered_jit_has_function_raw(handle, name):
+        elif stale_symbol or not _tiered_jit_has_function_raw(handle, name):
             val missing_err = "E-JIT-MISSING-SYMBOL: compiled source did not export '" + name + "'"
             self.compile_failed[name] = missing_err
             self.compile_failures = self.compile_failures + 1
@@ -1024,7 +1049,6 @@ class TieredJitManager:
         self.profiles = {}
         self.compile_failed = {}
         self.native_ready = {}
-        self.profile_keys = {}
         self.profile_slots = {}
         self.cache_witnesses = {}
         self.persistent_failures = {}

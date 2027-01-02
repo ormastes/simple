@@ -716,21 +716,29 @@ Unit coverage lives in the existing `jit_jir_tests.rs` module
 ### 2027-01-02 — TODO 661: one counter per `ProfileKey`, no `safe_deopt`
 
 `TieredJitManager` (`compiler/95.interp/execution`) keeps no count and no tier of
-its own. Both live in `HotspotService` slots; a name is only an entry in
-`profile_keys`/`profile_slots`.
+its own. Both live in `HotspotService` slots; `profile_slots` maps a name to its
+slot, and the slot holds the key.
 
 - **Identity.** The module id of a function registered by name is the digest of
   its source. `register_function` with a changed source invalidates the native
-  code, clears the cached failure and starts a new key at zero; the same source
-  again changes nothing. The advisory `register_function_with_*` forms still
+  code, clears the cached failure and starts a new key at zero in the same slot
+  (`replace_module`), so changing a source over and over takes no more slots. The
+  same source again changes nothing and is compared before it is hashed. The advisory `register_function_with_*` forms still
   never replace a registered source. An exec unit is reached by its key only;
   its `debug_name` no longer redirects a name.
+- **Proof of native code** belongs to one compile. A JIT handle keeps every symbol
+  it ever defined, so a symbol that was there before the compile proves nothing:
+  the result is `E-JIT-MISSING-SYMBOL`, also when another function's source
+  defined the name. Registering a known key again closes its native entry.
 - **Functions without source** get a slot through `observe_unit`: they are
   counted, and eligibility (`unit-ir-not-validated`) keeps them interpreted. The
   service holds 16384 units (was 1024), because the name-keyed counters that
   took the overflow are gone. Past that a function stays interpreted, uncounted.
+- **Storage.** All named functions share two units (with and without source), and
+  a key whose `function_index` is its slot is found by that index, without a tag.
 - **Planning.** `plan_promotion` decides before anything is compiled. A refusal
-  is cached as `E-JIT-PLAN-REFUSED: <reason>`. Publication is
+  (JIT disabled, threshold, budget) is not cached: the next call asks again. Only
+  a compile that failed is. Publication is
   `HotspotService.publish`; the name-level tier is read back from it, so
   invalidating a key also closes the native entry by name.
 - **`safe_deopt`** is removed: the profile field, the plan fact and reason, the
@@ -755,4 +763,11 @@ a function that was native and then changed, or was invalidated, fails its next
 compile and stays interpreted. That is safe, not fast; the entry cell of item 662
 is the fix. Name-level APIs cannot tell two modules apart; callers that have
 both use the key-level ones. Item 666 still owns the library manager's per-name
-list.
+list. NFR-OPJH-003 still asks for a `safe_deopt` fact, which nothing produces or
+reads. Proposed text, for the owner to decide: "Runtime hotspot planning shall
+require explicit analysis facts such as `typed_mir`; no provider may specialize
+from hot-count data alone. A unit with dependencies shall reach a native tier
+only if its `RecoveryCapability` gives it a way back."
+
+**Evidence.** All tests and figures come from the Rust bootstrap seed. No
+self-hosted binary has run this change.

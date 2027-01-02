@@ -346,12 +346,12 @@ pub class HotspotService:
         )
 
     fn _find_slot(key: ProfileKey) -> i64:
-        val tag = _hotspot_key_tag(key)
-        if self.slot_by_key_tag.has(tag):
-            val idx = self.slot_by_key_tag[tag]
-            if idx >= 0 and idx < self.keys.len() and profile_key_equal(self.keys[idx], key):
-                return idx
-        -1
+        val own = key.function_index as i64
+        if own < self.keys.len() and profile_key_equal(self.keys[own], key):
+            return own
+        if self.slot_by_key_tag.len() == 0:
+            return -1
+        self.slot_by_key_tag[_hotspot_key_tag(key)] ?? -1
 
     fn _find_failure(key: ProfileKey) -> i64:
         for index in 0..self.failures.len():
@@ -361,15 +361,17 @@ pub class HotspotService:
 
     # Counter slot of `key`, adding one that only counts when there is none:
     # a unit admission refused stays interpreted, because eligibility refuses it
-    # too. -1 when the service is full.
+    # too. -1 when the service is full. A key whose `function_index` is its slot
+    # is found by that index and needs no tag.
     me observe_unit(unit: FunctionUnit, key: ProfileKey, recovery: RecoveryCapability) -> i64:
-        val tag = _hotspot_key_tag(key)
-        val existing = self.slot_by_key_tag[tag] ?? -1
+        val existing = self._find_slot(key)
         if existing >= 0:
             return existing
         val slot = self.keys.len()
         if slot >= _HOTSPOT_MAX_UNITS:
             return -1
+        if unit.ir.validated:
+            self.e0_unit_count = self.e0_unit_count + 1
         self.units.push(unit)
         self.recoveries.push(recovery)
         self.keys.push(key)
@@ -377,8 +379,27 @@ pub class HotspotService:
         self.backedges_by_slot.push(0)
         self.native_entries_by_slot.push(0)
         self.tiers.push(SharedExecTier.Interpreted)
-        self.slot_by_key_tag[tag] = slot
+        if key.function_index as i64 != slot:
+            self.slot_by_key_tag[_hotspot_key_tag(key)] = slot
         slot
+
+    # The function in `slot` now has other content: its key gets the new module
+    # identity in the same slot, and nothing recorded for the old key remains.
+    # The caller invalidates published code first.
+    me replace_module(slot: i64, module_id: u64):
+        val tagged = self.keys[slot].function_index as i64 != slot
+        if tagged:
+            self.slot_by_key_tag.remove(_hotspot_key_tag(self.keys[slot]))
+        val failure = self._find_failure(self.keys[slot])
+        if failure >= 0:
+            self.failures.remove(failure)
+        self.keys[slot].module_id = module_id
+        if tagged:
+            self.slot_by_key_tag[_hotspot_key_tag(self.keys[slot])] = slot
+        self.calls_by_slot[slot] = 0
+        self.backedges_by_slot[slot] = 0
+        self.native_entries_by_slot[slot] = 0
+        self.tiers[slot] = SharedExecTier.Interpreted
 
     # Register an execution unit + bind-time host imports + recovery mechanism.
     # Eligibility is computed strictly via `function_unit_eligibility(unit, recovery)`
@@ -398,8 +419,6 @@ pub class HotspotService:
             self.units[slot] = unit
             self.recoveries[slot] = recovery
             self.tiers[slot] = SharedExecTier.Interpreted
-            return ""
-        self.e0_unit_count = self.e0_unit_count + 1
         ""
 
     fn slot_of(key: ProfileKey) -> i64:
@@ -566,6 +585,13 @@ pub class HotspotService:
             reason: stay_reason,
             total_hotness: hotness
         )
+
+    # False when the configuration alone refuses a compile at this hotness:
+    # cheap enough to ask on every call of a function that stays refused.
+    fn config_admits_jit(hotness: i64) -> bool:
+        if not self.config.allow_jit or hotness < self.config.jit_threshold:
+            return false
+        self.config.compile_budget.compile_ns > 0 and self.config.compile_budget.code_bytes > 0 and self.config.compile_budget.transient_bytes > 0
 
     # Pure planning policy enforcing eligibility, failure suppression, independent CompileBudget,
     # and BenefitTable (empty table falls back to config.jit_threshold).

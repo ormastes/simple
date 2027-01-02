@@ -110,11 +110,74 @@ fn quiet_manager(threshold: i64) -> InterpTieredJitManager:
 fn body_adding(step_size: i64) -> text:
     "fn same_name(x: i64) -> i64:\n    x + {step_size}\n"
 
+fn named_key(mgr: InterpTieredJitManager, name: text) -> ProfileKey:
+    mgr.hotspot_service.keys[mgr.profile_slots[name]]
+
+fn heated(mgr: InterpTieredJitManager, name: text) -> InterpTieredJitManager:
+    var heating = mgr
+    for _ in 0..6:
+        heating.record_call(name)
+    heating
+
+describe "a native proof belongs to one compile":
+    it "refuses a changed source that exports no such function, whatever the old one left behind":
+        for changed in [
+            "class Holder:\n    v: i64\nimpl Holder:\n    fn same_name(x: i64) -> i64:\n        x + 2\n",
+            "extern fn same_name(x: i64) -> i64\n",
+            "# same_name was removed\n"
+        ]:
+            var mgr = quiet_manager(3)
+            mgr.register_function("same_name", body_adding(1))
+            mgr = heated(mgr, "same_name")
+            expect(mgr.call_i64("same_name", 10)).to_equal(11)
+            mgr.register_function("same_name", changed)
+            mgr = heated(mgr, "same_name")
+            expect(mgr.is_native("same_name")).to_equal(false)
+            expect(mgr.has_compile_failed("same_name")).to_equal(true)
+            val witness = mgr.build_cache_witness("same_name", changed, JitTier.Fast)
+            expect(mgr.call_i64_checked_witness("same_name", 10, witness).is_err()).to_equal(true)
+            mgr.cleanup()
+
+    it "refuses a function whose name only another function's source defined":
+        var mgr = quiet_manager(3)
+        mgr.register_function("outer", "fn same_name(x: i64) -> i64:\n    x + 1\n\nfn outer(x: i64) -> i64:\n    same_name(x)\n")
+        mgr = heated(mgr, "outer")
+        expect(mgr.call_i64("outer", 10)).to_equal(11)
+        mgr.register_function("same_name", "# nothing here\n")
+        mgr = heated(mgr, "same_name")
+        expect(mgr.compile_failure_error("same_name")).to_contain("E-JIT-MISSING-SYMBOL")
+        expect(mgr.is_native("same_name")).to_equal(false)
+        mgr.cleanup()
+
+    it "stops running the old code when its key is registered again as an exec unit":
+        var mgr = quiet_manager(3)
+        mgr.register_function("same_name", body_adding(1))
+        mgr = heated(mgr, "same_name")
+        expect(mgr.is_native("same_name")).to_equal(true)
+        val key = named_key(mgr, "same_name")
+        expect(mgr.register_exec_unit(sample_js_unit(80u64, []), key, RecoveryCapability.NoRecovery, [])).to_equal("")
+        expect(mgr.is_native("same_name")).to_equal(false)
+        expect(mgr.call_i64_checked("same_name", 10).is_err()).to_equal(true)
+        mgr.cleanup()
+
 describe "ProfileKey is the only identity of a counter":
+    it "keeps one slot for a name however often its source changes":
+        var mgr = quiet_manager(100)
+        mgr.register_function("other", body_adding(9))
+        mgr.record_call("other")
+        for turn in 0..50:
+            mgr.register_function("same_name", body_adding(turn % 2))
+            expect(mgr.get_call_count("same_name")).to_equal(0)
+            mgr.record_call("same_name")
+            expect(mgr.get_call_count("same_name")).to_equal(1)
+        expect(mgr.hotspot_service.keys.len()).to_equal(2)
+        expect(mgr.get_call_count("other")).to_equal(1)
+        mgr.cleanup()
+
     it "starts a changed function at zero under a new key and never enters its old code":
         var mgr = quiet_manager(3)
         mgr.register_function("same_name", body_adding(1))
-        val old_key = mgr.profile_keys["same_name"]
+        val old_key = named_key(mgr, "same_name")
         for _ in 0..5:
             mgr.record_call("same_name")
         expect(mgr.call_i64("same_name", 41)).to_equal(42)
@@ -130,8 +193,8 @@ describe "ProfileKey is the only identity of a counter":
         expect(mgr.call_i64_checked("same_name", 41).is_err()).to_equal(true)
         mgr.record_call("same_name")
         expect(mgr.get_call_count("same_name")).to_equal(1)
-        expect(mgr.hotspot_service.get_calls(old_key)).to_equal(5)
-        expect(mgr.hotspot_service.get_calls(mgr.profile_keys["same_name"])).to_equal(1)
+        expect(mgr.hotspot_service.slot_of(old_key)).to_equal(-1)
+        expect(mgr.hotspot_service.get_calls(named_key(mgr, "same_name"))).to_equal(1)
 
         # Hot again: the old body is never what a caller reaches.
         for _ in 0..5:
@@ -181,26 +244,37 @@ describe "ProfileKey is the only identity of a counter":
         mgr.cleanup()
 
 describe "promotion is planned by the shared service":
-    it "compiles nothing the service refuses, asks once and says why":
-        var mgr = quiet_manager(2)
-        mgr.hotspot_service.config.allow_jit = false
-        mgr.register_function("same_name", body_adding(1))
-        for _ in 0..6:
-            expect(mgr.record_call("same_name")).to_equal(JitTier.Interpreted)
-        expect(mgr.jit_created()).to_equal(false)
-        expect(mgr.compile_failure_count()).to_equal(1)
-        expect(mgr.compile_failure_error("same_name")).to_equal("E-JIT-PLAN-REFUSED: jit-disabled")
-        mgr.cleanup()
+    it "compiles nothing while the service refuses and tries again when it no longer does":
+        for refusal in ["jit-disabled", "threshold", "budget"]:
+            var mgr = quiet_manager(2)
+            val allowed = mgr.hotspot_service.config.compile_budget
+            if refusal == "jit-disabled":
+                mgr.hotspot_service.config.allow_jit = false
+            elif refusal == "threshold":
+                mgr.hotspot_service.config.jit_threshold = 1000
+            else:
+                mgr.hotspot_service.config.compile_budget = CompileBudget(compile_ns: 0, code_bytes: 0, transient_bytes: 0)
+            mgr.register_function("same_name", body_adding(1))
+            mgr = heated(mgr, "same_name")
+            expect(mgr.get_tier("same_name")).to_equal(JitTier.Interpreted)
+            expect(mgr.jit_created()).to_equal(false)
+            expect(mgr.compile_failure_count()).to_equal(0)
+            mgr.hotspot_service.config.allow_jit = true
+            mgr.hotspot_service.config.jit_threshold = 2
+            mgr.hotspot_service.config.compile_budget = allowed
+            expect(mgr.record_call("same_name")).to_equal(JitTier.Fast)
+            expect(mgr.call_i64("same_name", 41)).to_equal(42)
+            mgr.cleanup()
 
-    it "refuses a unit that would need a deopt exit by its recovery capability":
+    it "gives a named function no deopt exit, so one with a dependency would be refused":
         var mgr = quiet_manager(2)
-        val unit = sample_js_unit(79u64, [7u64])
-        val key = profile_key_for_unit(unit, 1u64, 1u32, 1u64, ProfileInstrumentation.Counter, 1u32, 1u64)
-        expect(mgr.register_exec_unit(unit, key, RecoveryCapability.NoRecovery, [])).to_equal("")
-        for _ in 0..4:
-            val decision = mgr.record_key_call(key)
-            expect(decision.should_compile).to_equal(false)
-        expect(mgr.record_key_call(key).reason).to_equal("dependency-needs-recovery")
+        mgr.register_function("same_name", body_adding(1))
+        val slot = mgr.profile_slots["same_name"]
+        expect(mgr.get_unit_eligibility("same_name").reason).to_equal("no-optimizing-compiler")
+        var unit = mgr.hotspot_service.units[slot]
+        unit.dependencies = [7u64]
+        val refused = jit_hotspot_unit_eligibility(unit, mgr.hotspot_service.recoveries[slot])
+        expect(refused.reason).to_equal("dependency-needs-recovery")
         mgr.cleanup()
 
     it "invalidating the key also closes the native entry by name":
@@ -209,7 +283,7 @@ describe "promotion is planned by the shared service":
         for _ in 0..3:
             mgr.record_call("same_name")
         expect(mgr.is_native("same_name")).to_equal(true)
-        mgr.invalidate_key(mgr.profile_keys["same_name"], "dependency broken")
+        mgr.invalidate_key(named_key(mgr, "same_name"), "dependency broken")
         expect(mgr.get_tier("same_name")).to_equal(JitTier.Interpreted)
         expect(mgr.is_native("same_name")).to_equal(false)
         mgr.cleanup()
