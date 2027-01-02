@@ -3647,8 +3647,10 @@ mod tests {
 
         #[cfg(not(target_os = "macos"))]
         assert_eq!(rt_sysctlbyname_i32(RuntimeValue::NIL), 0);
-        #[cfg(not(all(target_arch = "riscv64", target_feature = "v")))]
-        assert_eq!(rt_riscv_read_vlenb(), 0);
+        assert_eq!(
+            rt_riscv_read_vlenb() > 0,
+            rt_riscv_has_v_ext() || cfg!(all(target_arch = "riscv64", target_feature = "v"))
+        );
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         assert_eq!(rt_sve_read_vl_bytes(), 0);
         #[cfg(not(all(target_os = "linux", target_arch = "riscv64")))]
