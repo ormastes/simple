@@ -104,7 +104,10 @@ use compiler.common.driver_core_types.{SourceFile}
 use compiler.driver.driver_native_prelower_cache.{driver_native_prelower_record_v1,
     driver_native_prelower_mir_fingerprint_v1}
 use compiler.common.driver_core_modes.{driver_mir_eviction_enabled, driver_output_format_both, driver_output_format_native}
-use compiler.driver.driver_build.smf_staged_parts_v1.{smf_effective_output_is_both_v1}
+use compiler.driver.driver_build.smf_staged_parts_v1.{
+    smf_effective_output_is_both_v1,
+    SmfNativeObjectReuseContextV1,
+    smf_native_object_reuse_eligible_v1}
 use compiler.driver.driver_compiler_type.{CompilerDriver}
 use compiler.driver.driver_aot_pipeline.*  # CompilerDriver.go_to_end_finish_v1 lives in this impl block
 use compiler.driver.driver_phase_gates.{bootstrap_entry_module_name, driver_source_matches_entry}
@@ -3153,6 +3156,24 @@ impl CompilerDriver:
         # save below and hands the accumulators back.
         val staged_active = self.native_staged_codegen.active
         val staged_flushing = staged_active and self.native_staged_codegen.flushing
+        val smf_native_reuse_eligible = smf_native_object_reuse_eligible_v1(
+            SmfNativeObjectReuseContextV1(
+                output_format: ctx.options.output_format,
+                emit_smf_env: env_get_nullable("SIMPLE_NATIVE_EMIT_SMF") ?? "",
+                effective_backend: effective_backend,
+                ctx_native_target: ctx.native_target,
+                opt_native_target: ctx.options.native_target,
+                native_target_env: env_get_nullable("SIMPLE_NATIVE_BUILD_TARGET") ?? "",
+                native_cpu: native_cpu,
+                lto_mode: ctx.options.lto_mode,
+                lto_env: env_get_nullable("SIMPLE_NATIVE_BUILD_LTO") ?? "",
+                backend_plugin_path: ctx.options.backend_plugin_path,
+                bootstrap_empty_native_obj: env_get_nullable("SIMPLE_BOOTSTRAP_EMPTY_NATIVE_OBJ") ?? "",
+                reuse_knob: env_get_nullable("SIMPLE_SMF_REUSE_NATIVE_OBJECT") ?? ""
+            ))
+        if not staged_active:
+            self.native_staged_codegen.smf_reusable_native_objects = {}
+            self.native_staged_codegen.smf_reused_native_object_names = []
         val staged_prior_modules = if staged_active:
             self.native_staged_codegen.modules_flushed
         else:
@@ -3232,6 +3253,8 @@ impl CompilerDriver:
                 build_module_objects[name] = prelower_object
                 if staged_active:
                     self.native_staged_codegen.module_objects[name] = prelower_object
+                if smf_native_reuse_eligible:
+                    self.native_staged_codegen.smf_reusable_native_objects[name] = prelower_object
                 continue
             # ParserImport/export facades contribute symbols through their imported
             # implementation modules and have no object code of their own.
@@ -3402,6 +3425,8 @@ impl CompilerDriver:
                             build_module_objects[name] = scoped_outputs[0]
                             if staged_active:
                                 self.native_staged_codegen.module_objects[name] = scoped_outputs[0]
+                            if smf_native_reuse_eligible and scoped_outputs.len() == 1:
+                                self.native_staged_codegen.smf_reusable_native_objects[name] = scoped_outputs[0]
                         if collection_receipt_requested:
                             collection_bindings = collection_bindings.push(cached_collection_binding)
                         if native_group.? and scoped_outputs.len() == 1:
@@ -3751,6 +3776,8 @@ impl CompilerDriver:
                     build_module_objects[name] = obj_path
                     if staged_active:
                         self.native_staged_codegen.module_objects[name] = obj_path
+                    if smf_native_reuse_eligible:
+                        self.native_staged_codegen.smf_reusable_native_objects[name] = obj_path
                     if collection_receipt_requested:
                         val binding = match collection_native_bind_capsule_v1(capsule):
                             case Ok(value): value
