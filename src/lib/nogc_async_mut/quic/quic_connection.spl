@@ -153,6 +153,8 @@ class _QuicLiveSess:
     # Buffers that were read to the end and are held only here, each once, until
     # quic_release_bytes gives them back.
     spent: [[u8]]
+    # Records of packets that have an ACK, for the next ones.
+    spare: [_QuicSent]
     crypto: QuicCryptoState
     tls: QuicTls13Machine?
     streams: Dict<i64, QuicStream>
@@ -334,7 +336,7 @@ fn _qfac_session(cfg: QuicTls13Config, remote_cid: [u8], crypto: QuicCryptoState
     _QuicLiveSess(
         local_cid: cfg.local_cid, first_cid: [], remote_cid: remote_cid, token: [], has_token: false, remote_cid_known: false, is_server: cfg.is_server, established: false,
         closed: false, handshake_done_sent: false, max_idle_ms: cfg.max_idle_timeout_ms,
-        idle_deadline_ms: 0, spent: [], crypto: crypto, tls: tls, streams: {}, outgoing: [], pending_events: [],
+        idle_deadline_ms: 0, spent: [], spare: [], crypto: crypto, tls: tls, streams: {}, outgoing: [], pending_events: [],
         initial: _qfac_space(QuicEncryptionLevel.Initial),
         handshake: _qfac_space(QuicEncryptionLevel.Handshake),
         app: _qfac_space(QuicEncryptionLevel.Application),
@@ -553,7 +555,14 @@ fn _qfac_payload(mut s: _QuicLiveSess, space: _QuicSpace) -> ([u8], i64):
     space.ack_due = false
     if _qfac_is_app(space.level): _qfac_skip(s)
     if frames.len() > 0:
-        space.sent.push(_QuicSent(number: _qfac_next_number(s, space.level), time_ms: s.now_ms, size: most, frames: frames))
+        if s.spare.len() == 0: s.spare.push(_QuicSent(number: 0, time_ms: 0, size: 0, frames: []))
+        val packet = s.spare[s.spare.len() - 1]
+        s.spare.pop()
+        packet.number = _qfac_next_number(s, space.level)
+        packet.time_ms = s.now_ms
+        packet.size = most
+        for one in frames: quic_hand_over(packet.frames, one)
+        space.sent.push(packet)
         space.last_sent_ms = s.now_ms
         s.in_flight = s.in_flight + most
         if s.probes > 0:
@@ -657,6 +666,7 @@ fn _qfac_acked(mut s: _QuicLiveSess, space: _QuicSpace, ranges: [(i64, i64)]):
             kept = kept + 1
             continue
         _qfac_spend(s, one.frames)
+        s.spare.push(one)
         newest = one.number
         newest_ms = one.time_ms
         s.in_flight = s.in_flight - one.size

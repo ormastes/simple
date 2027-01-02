@@ -122,9 +122,9 @@ most public authorities use.
 
 A compiled program gives back what a client made the server allocate, except small
 objects: up to 28 KB for a connection with one request, 4 KB for each further small
-request, 0.1 to 0.5 MB for each MB of uploads and 0.9 MB for each MB of answers (measured
-with the Rust seed on x86_64). A server that runs for months still has to be restarted
-now and then. The body in an `H3DataEvent` belongs to the application. The server keeps
+request, 0.1 to 0.5 MB for each MB of uploads and 0.1 MB for each MB of answers, and up to
+170 MB a day without any client (measured with the Rust seed on x86_64). So restart a
+server now and then. The body in an `H3DataEvent` belongs to the application. The server keeps
 nothing of it, so give it back with `heap_release_sole_u8_array`
 (`std.nogc_sync_mut.sffi.host_heap`) after the last use, when no other value holds it;
 otherwise each upload stays in memory.
