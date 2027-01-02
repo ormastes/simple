@@ -106,6 +106,12 @@ fn poke_any(h):
 fn mk() -> H:
     H(rs: [R(n: 1, i: In(v: 1)), R(n: 2, i: In(v: 2)), R(n: 3, i: In(v: 3))], r: R(n: 4, i: In(v: 4)), n: 0, names: [], f: \x: x)
 
+var shared: [i64] = [1]
+
+fn poke_shared(x: i64) -> i64:
+    shared[0] = 9
+    x
+
 fn cheap_search(xs: [R], h: H, k: i64) -> i64:
     for x in xs:
         if x.n == k:
@@ -242,6 +248,20 @@ fn copy_let(h: H) -> i64:
     h.poke_deep(2)
     m.n
 
+fn copy_map_writer(ns: [i64]) -> i64:
+    val y = ns.map(poke_shared)
+    ns[0] * 10 + y[0]
+
+fn copy_map_value(ns: [i64], g: fn(i64) -> i64) -> i64:
+    val y = ns.map(g)
+    ns[0] * 10 + y[0]
+
+fn mapped() -> i64:
+    if copy_map_writer(shared) != 11: return 1
+    shared = [1]
+    if copy_map_value(shared, poke_shared) != 11: return 2
+    0
+
 fn main() -> i64:
     if cheap_search(mk().rs, mk(), 2) != 1: return 1
     if cheap_field_list(mk()) != 6: return 2
@@ -298,6 +318,9 @@ const COPYING_LOOPS: &[&str] = &[
     "copy_handed_out",
 ];
 
+/// The list parameter may be the global that the mapped function writes.
+const COPYING_PARAMETERS: &[&str] = &["copy_map_writer", "copy_map_value"];
+
 fn lower_hir(source: &str) -> hir::HirModule {
     let ast = Parser::new(source).parse().expect("parse");
     let mut lowerer = hir::Lowerer::new();
@@ -344,6 +367,9 @@ fn a_call_that_may_write_an_element_keeps_the_copy() {
     for name in COPYING_LOOPS {
         assert!(copies(&m, name).0 > 0, "{name} must copy the list at loop entry");
     }
+    for name in COPYING_PARAMETERS {
+        assert!(copies(&m, name).0 > 0, "{name} must copy its list parameter");
+    }
     assert!(copies(&m, "copy_let").1 > 0, "copy_let must copy the element");
 }
 
@@ -361,4 +387,7 @@ fn values_match_the_interpreter() {
     jit.compile_module(&m).expect("compile MIR");
     let got = unsafe { jit.call_i64_void("main").expect("run JIT main") };
     assert_eq!(got, 0, "JIT failed at case {got}");
+    // `evaluate_module` alone lets these two share the global; `simple run` gives 11 like the JIT.
+    let mapped = unsafe { jit.call_i64_void("mapped").expect("run JIT mapped") };
+    assert_eq!(mapped, 0, "JIT failed at mapped case {mapped}");
 }

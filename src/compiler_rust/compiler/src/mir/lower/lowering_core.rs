@@ -12472,7 +12472,12 @@ impl<'a> MirLowerer<'a> {
                         return self.callee_may_mutate_in_place(method, target, visited, memo, depth);
                     }
                     // Builtin method: check if it takes a closure / runs hidden user code (e.g. `.map(cb)`).
-                    return args.iter().any(|a| !self.holds_only_plain_data(a.ty) && !self.is_struct_value(a.ty));
+                    // A named function that stores into nothing (`ns.map(inc)`) is no such code.
+                    return args.iter().any(|a| {
+                        !self.holds_only_plain_data(a.ty)
+                            && !self.is_struct_value(a.ty)
+                            && !self.function_value_writes_nothing(a)
+                    });
                 }
                 let Some(type_name) = registry.get_type_name(receiver.ty) else {
                     return true;
