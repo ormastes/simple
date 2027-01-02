@@ -1,0 +1,570 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/app/cli/native_cache_session_prune_v1.spl 90%
+"""
+# Native-build session cache and stale queue/peak_kib pruning (Wave Opt-3 S1b)
+
+Verifies safe, bounded post-build pruning of:
+  - Superseded `s<32-hex>/` session object directories under `<cache_dir>`,
+  - Stale completed `mir-queue-*` and `queue-*` directories under `<cache_dir>/hir/`,
+  - Stale superseded `*.peak_kib` files under `<cache_dir>/hir/`.
+
+Covers:
+  - `SIMPLE_SESSION_CACHE_KEEP` (default 2, 0 disables fail-closed, negative/invalid -> 2),
+  - `SIMPLE_SESSION_CACHE_MIN_AGE_S` (default 3600, negative/invalid -> 3600),
+  - `SIMPLE_SHARD_LEDGER_KEEP` composition in queue pruning,
+  - `NATIVE_BUILD_LINK_NEUTRAL_FIELDS_V1` & `worker_hir_environment_key_admitted_v1` admission,
+  - `build_cache.sdn` output reference protection and fail-closed on dangling symlink,
+    empty file, truncated/unbalanced outer envelope, and malformed `outputs:`,
+  - Active `.native-build-leases` self-lease vs peer-lease deferral,
+  - Strict canonical subtree containment for `hir_dirs` (never pruning external HIR dirs),
+  - Live-PID defense-in-depth for `mir-queue-<pid>-*` / `queue-<pid>-*`,
+  - Fail-closed `mir-run-latest` (symlink/empty/invalid) & leaf-name matching across
+    relative/aliased paths,
+  - Active producer `active_peak_key` preservation for monotonic `.peak_kib` records,
+  - Strict symlink-safety (`dir_is_real_no_follow` / `file_is_regular_no_follow`).
+"""
+
+# @tag:unit
+# @tag:cli
+# @tag:cache
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{
+    cwd, host_os, dir_create_all, dir_exists, dir_remove_all, file_exists,
+    file_write, env_get_nullable, env_set, env_remove_process, process_run,
+    getpid, time_now_unix_micros
+}
+use app.cli.native_cache_session_prune_v1.{
+    SESSION_CACHE_KEEP_DEFAULT_V1,
+    SESSION_CACHE_MIN_AGE_S_DEFAULT_V1,
+    native_cache_session_keep_v1,
+    native_cache_session_min_age_s_v1,
+    native_cache_is_session_dir_name_v1,
+    native_cache_build_cache_referenced_sessions_v1,
+    native_cache_prune_session_dirs_v1,
+    native_cache_prune_stale_queues_v1,
+    native_cache_prune_stale_peak_kib_v1,
+    native_cache_post_build_prune_v1
+}
+use app.cli.worker_hir_profile_v1.{worker_hir_environment_key_admitted_v1}
+use compiler.driver.driver_build.native_cache_lease.{
+    native_cache_lease_begin,
+    native_cache_lease_end
+}
+use compiler.driver.cache.native_build_environment_identity.{
+    NATIVE_BUILD_LINK_NEUTRAL_FIELDS_V1,
+    native_build_unlisted_environment_field_v1
+}
+
+val S_ACTIVE = "saaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+val S_RECENT = "sbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+val S_OLD_1  = "scccccccccccccccccccccccccccccccc"
+val S_OLD_2  = "sdddddddddddddddddddddddddddddddd"
+val S_REF    = "seeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+
+fn _restore_env(name: text, saved: text?):
+    if saved.is_some():
+        val _s = env_set(name, saved!)
+    else:
+        val _r = env_remove_process(name)
+
+fn _make_root(tag: text) -> text:
+    val d = "{cwd()}/build/test_tmp/session_prune_{tag}_{getpid()}_{time_now_unix_micros()}"
+    val _rm = dir_remove_all(d)
+    val _ok = dir_create_all(d)
+    d
+
+fn _create_aged_dir(path: text, touch_stamp: text) -> bool:
+    if not dir_create_all(path):
+        return false
+    val marker = "{path}/artifact.o"
+    if not file_write(marker, "obj\n"):
+        return false
+    val (_o1, _e1, c1) = process_run("touch", ["-t", touch_stamp, marker])
+    if c1 != 0:
+        return false
+    val (_o2, _e2, c2) = process_run("touch", ["-t", touch_stamp, path])
+    c2 == 0
+
+fn _create_aged_file(path: text, body: text, touch_stamp: text) -> bool:
+    if not file_write(path, body):
+        return false
+    val (_o, _e, c) = process_run("touch", ["-t", touch_stamp, path])
+    c == 0
+
+describe "native_cache_session_prune_v1 retention env, link-neutral, and HIR profile admission":
+    it "parses SIMPLE_SESSION_CACHE_KEEP and SIMPLE_SESSION_CACHE_MIN_AGE_S fail-closed":
+        val saved_keep = env_get_nullable("SIMPLE_SESSION_CACHE_KEEP")
+        val saved_age = env_get_nullable("SIMPLE_SESSION_CACHE_MIN_AGE_S")
+
+        val _u1 = env_remove_process("SIMPLE_SESSION_CACHE_KEEP")
+        val _u2 = env_remove_process("SIMPLE_SESSION_CACHE_MIN_AGE_S")
+        val def_keep = native_cache_session_keep_v1()
+        val def_age = native_cache_session_min_age_s_v1()
+
+        val _s1 = env_set("SIMPLE_SESSION_CACHE_KEEP", "0")
+        val _s2 = env_set("SIMPLE_SESSION_CACHE_MIN_AGE_S", "0")
+        val zero_keep = native_cache_session_keep_v1()
+        val zero_age = native_cache_session_min_age_s_v1()
+
+        val _s3 = env_set("SIMPLE_SESSION_CACHE_KEEP", "5")
+        val _s4 = env_set("SIMPLE_SESSION_CACHE_MIN_AGE_S", "900")
+        val explicit_keep = native_cache_session_keep_v1()
+        val explicit_age = native_cache_session_min_age_s_v1()
+
+        val _s5 = env_set("SIMPLE_SESSION_CACHE_KEEP", "-3")
+        val _s6 = env_set("SIMPLE_SESSION_CACHE_MIN_AGE_S", "-10")
+        val neg_keep = native_cache_session_keep_v1()
+        val neg_age = native_cache_session_min_age_s_v1()
+
+        val _s7 = env_set("SIMPLE_SESSION_CACHE_KEEP", "not-a-number")
+        val _s8 = env_set("SIMPLE_SESSION_CACHE_MIN_AGE_S", "bogus")
+        val bad_keep = native_cache_session_keep_v1()
+        val bad_age = native_cache_session_min_age_s_v1()
+
+        _restore_env("SIMPLE_SESSION_CACHE_KEEP", saved_keep)
+        _restore_env("SIMPLE_SESSION_CACHE_MIN_AGE_S", saved_age)
+
+        expect(def_keep).to_equal(SESSION_CACHE_KEEP_DEFAULT_V1)
+        expect(def_age).to_equal(SESSION_CACHE_MIN_AGE_S_DEFAULT_V1)
+        expect(zero_keep).to_equal(0)
+        expect(zero_age).to_equal(0)
+        expect(explicit_keep).to_equal(5)
+        expect(explicit_age).to_equal(900)
+        expect(neg_keep).to_equal(2)
+        expect(neg_age).to_equal(3600)
+        expect(bad_keep).to_equal(2)
+        expect(bad_age).to_equal(3600)
+
+    it "registers SIMPLE_SESSION_CACHE_KEEP and SIMPLE_SESSION_CACHE_MIN_AGE_S as link-neutral and HIR-worker admitted":
+        expect(NATIVE_BUILD_LINK_NEUTRAL_FIELDS_V1.contains("SIMPLE_SESSION_CACHE_KEEP")).to_equal(true)
+        expect(NATIVE_BUILD_LINK_NEUTRAL_FIELDS_V1.contains("SIMPLE_SESSION_CACHE_MIN_AGE_S")).to_equal(true)
+        expect(native_build_unlisted_environment_field_v1("SIMPLE_SESSION_CACHE_KEEP")).to_equal(false)
+        expect(native_build_unlisted_environment_field_v1("SIMPLE_SESSION_CACHE_MIN_AGE_S")).to_equal(false)
+        expect(worker_hir_environment_key_admitted_v1("SIMPLE_SESSION_CACHE_KEEP")).to_equal(true)
+        expect(worker_hir_environment_key_admitted_v1("SIMPLE_SESSION_CACHE_MIN_AGE_S")).to_equal(true)
+
+    it "matches only strict s + 32 lowercase hex session directory names":
+        expect(native_cache_is_session_dir_name_v1(S_ACTIVE)).to_equal(true)
+        expect(native_cache_is_session_dir_name_v1("s0123456789abcdef0123456789abcdef")).to_equal(true)
+        expect(native_cache_is_session_dir_name_v1("s0123456789ABCDEF0123456789abcdef")).to_equal(false)
+        expect(native_cache_is_session_dir_name_v1("s0123456789abcdef0123456789abcdeg")).to_equal(false)
+        expect(native_cache_is_session_dir_name_v1("s012345")).to_equal(false)
+        expect(native_cache_is_session_dir_name_v1("hir")).to_equal(false)
+        expect(native_cache_is_session_dir_name_v1("unit-resume-v1")).to_equal(false)
+
+describe "native_cache_session_prune_v1 portable safety invariants":
+    it "disables pruning when KEEP=0, prunes under sole self-lease, and defers while a peer lease is held":
+        val base = _make_root("disable_and_lease")
+        val cache = "{base}/cache"
+        val ok_dirs = dir_create_all("{cache}/{S_ACTIVE}") and
+            dir_create_all("{cache}/{S_OLD_1}") and
+            dir_create_all("{cache}/{S_OLD_2}") and
+            file_write("{cache}/{S_OLD_1}/a.o", "obj1") and
+            file_write("{cache}/{S_OLD_2}/b.o", "obj2")
+
+        val saved_keep = env_get_nullable("SIMPLE_SESSION_CACHE_KEEP")
+        val saved_age = env_get_nullable("SIMPLE_SESSION_CACHE_MIN_AGE_S")
+        val _s1 = env_set("SIMPLE_SESSION_CACHE_KEEP", "0")
+        val _s2 = env_set("SIMPLE_SESSION_CACHE_MIN_AGE_S", "0")
+
+        val own_lease = native_cache_lease_begin(cache).unwrap()
+        val removed_disabled = native_cache_post_build_prune_v1(cache, S_ACTIVE, own_lease.directory, [], "")
+        val old1_after_zero = dir_exists("{cache}/{S_OLD_1}")
+        val old2_after_zero = dir_exists("{cache}/{S_OLD_2}")
+
+        # Re-enable pruning while BOTH own_lease and peer_lease are held -> must defer (0 removed).
+        val _s3 = env_set("SIMPLE_SESSION_CACHE_KEEP", "1")
+        val peer_lease = native_cache_lease_begin(cache).unwrap()
+        val removed_with_peer = native_cache_post_build_prune_v1(cache, S_ACTIVE, own_lease.directory, [], "")
+        val old1_with_peer = dir_exists("{cache}/{S_OLD_1}")
+        val old2_with_peer = dir_exists("{cache}/{S_OLD_2}")
+
+        # End peer_lease while own_lease is still held (pre-release coordinator path) -> MUST prune!
+        native_cache_lease_end(peer_lease)
+        val removed_sole_self = native_cache_post_build_prune_v1(cache, S_ACTIVE, own_lease.directory, [], "")
+        val active_after = dir_exists("{cache}/{S_ACTIVE}")
+        val old1_after = dir_exists("{cache}/{S_OLD_1}")
+        val old2_after = dir_exists("{cache}/{S_OLD_2}")
+
+        native_cache_lease_end(own_lease)
+        _restore_env("SIMPLE_SESSION_CACHE_KEEP", saved_keep)
+        _restore_env("SIMPLE_SESSION_CACHE_MIN_AGE_S", saved_age)
+        val _cleanup = dir_remove_all(base)
+
+        expect(ok_dirs).to_equal(true)
+        expect(removed_disabled).to_equal(0)
+        expect(old1_after_zero).to_equal(true)
+        expect(old2_after_zero).to_equal(true)
+        expect(removed_with_peer).to_equal(0)
+        expect(old1_with_peer).to_equal(true)
+        expect(old2_with_peer).to_equal(true)
+        expect(removed_sole_self).to_equal(2)
+        expect(active_after).to_equal(true)
+        expect(old1_after).to_equal(false)
+        expect(old2_after).to_equal(false)
+
+    it "protects build_cache.sdn referenced sessions and fails closed on empty, truncated, or malformed manifests":
+        val base = _make_root("build_cache_ref")
+        val cache = "{base}/cache"
+        val ok_dirs = dir_create_all("{cache}/{S_ACTIVE}") and
+            dir_create_all("{cache}/{S_REF}") and
+            dir_create_all("{cache}/{S_OLD_1}") and
+            dir_create_all("{cache}/non_session_dir")
+        val lb = "{"
+        val rb = "}"
+        val manifest_body = "version: 1\nentries: [\n" +
+            "  " + lb + " source: \"src/a.spl\", fingerprint: " + lb + " hash: \"h1\", size: 1, modified_time: 1 " + rb + ", dependencies: [], outputs: [\"{cache}/{S_REF}/aot-a.o\"], deps_iface: \"\", interface_digest: \"\", module_witness: \"\", macro_input_root: \"\" " + rb + "\n" +
+            "]\n"
+        val ok_manifest = file_write("{cache}/build_cache.sdn", manifest_body)
+
+        val refs_res = native_cache_build_cache_referenced_sessions_v1(cache)
+        val refs_ok = refs_res.is_ok()
+        val refs = if refs_ok: refs_res.unwrap() else: []
+        val removed = native_cache_prune_session_dirs_v1(cache, S_ACTIVE, "", 1, 0)
+        val active_kept = dir_exists("{cache}/{S_ACTIVE}")
+        val ref_kept = dir_exists("{cache}/{S_REF}")
+        val old1_gone = not dir_exists("{cache}/{S_OLD_1}")
+        val non_session_kept = dir_exists("{cache}/non_session_dir")
+
+        # Fail-closed matrix: malformed outputs, empty file, mid-file truncated manifest, trailing garbage.
+        val ok_extra = dir_create_all("{cache}/{S_OLD_2}")
+        val bad_outputs = "version: 2\nentries: [\n  " + lb + " source: \"src/b.spl\", outputs: [\"{cache}/{S_OLD_2}/aot-b.o\" " + rb + "\n]\n"
+        val ok_bad1 = file_write("{cache}/build_cache.sdn", bad_outputs)
+        val err_bad_outputs = native_cache_build_cache_referenced_sessions_v1(cache).is_err()
+        val rm_bad1 = native_cache_prune_session_dirs_v1(cache, S_ACTIVE, "", 1, 0)
+
+        val ok_bad2 = file_write("{cache}/build_cache.sdn", "")
+        val err_empty = native_cache_build_cache_referenced_sessions_v1(cache).is_err()
+        val rm_bad2 = native_cache_prune_session_dirs_v1(cache, S_ACTIVE, "", 1, 0)
+
+        val truncated_body = "version: 3\nentries: [\n  " + lb + " source: \"src/c.spl\", outputs: [\"{cache}/{S_REF}/aot-c.o\"] " + rb + "\n  " + lb + " source: \"src/d.spl\""
+        val ok_bad3 = file_write("{cache}/build_cache.sdn", truncated_body)
+        val err_trunc = native_cache_build_cache_referenced_sessions_v1(cache).is_err()
+        val rm_bad3 = native_cache_prune_session_dirs_v1(cache, S_ACTIVE, "", 1, 0)
+
+        val ok_bad4 = file_write("{cache}/build_cache.sdn", "version: 4\nentries: []\ngarbage\n")
+        val err_trailing = native_cache_build_cache_referenced_sessions_v1(cache).is_err()
+        val rm_bad4 = native_cache_prune_session_dirs_v1(cache, S_ACTIVE, "", 1, 0)
+
+        val old2_protected = dir_exists("{cache}/{S_OLD_2}")
+        val _cleanup = dir_remove_all(base)
+
+        expect(ok_dirs).to_equal(true)
+        expect(ok_manifest).to_equal(true)
+        expect(refs_ok).to_equal(true)
+        expect(refs.contains(S_REF)).to_equal(true)
+        expect(removed).to_equal(1)
+        expect(active_kept).to_equal(true)
+        expect(ref_kept).to_equal(true)
+        expect(old1_gone).to_equal(true)
+        expect(non_session_kept).to_equal(true)
+        expect(ok_extra).to_equal(true)
+        expect(ok_bad1).to_equal(true)
+        expect(err_bad_outputs).to_equal(true)
+        expect(rm_bad1).to_equal(0)
+        expect(ok_bad2).to_equal(true)
+        expect(err_empty).to_equal(true)
+        expect(rm_bad2).to_equal(0)
+        expect(ok_bad3).to_equal(true)
+        expect(err_trunc).to_equal(true)
+        expect(rm_bad3).to_equal(0)
+        expect(ok_bad4).to_equal(true)
+        expect(err_trailing).to_equal(true)
+        expect(rm_bad4).to_equal(0)
+        expect(old2_protected).to_equal(true)
+
+    it "never prunes external hir_dirs outside cache_dir and protects live-PID queues and active_peak_key":
+        val base = _make_root("containment_pid_peak")
+        val cache = "{base}/cache"
+        val in_hir = "{cache}/hir"
+        val ext_hir = "{base}/external_hir_recovery"
+        val ok_dirs = dir_create_all(in_hir) and dir_create_all(ext_hir)
+
+        val ext_q = "{ext_hir}/mir-queue-99999901-0"
+        val in_dead_q = "{in_hir}/mir-queue-99999902-0"
+        val in_live_q = "{in_hir}/mir-queue-{getpid()}-0"
+        val ok_q = dir_create_all(ext_q) and dir_create_all(in_dead_q) and dir_create_all(in_live_q)
+
+        val active_key = "1111222233334444"
+        val pk_active = "{in_hir}/file-worker.{active_key}.peak_kib"
+        val pk_stale1 = "{in_hir}/file-worker.aaaa000000000001.peak_kib"
+        val pk_stale2 = "{in_hir}/file-worker.aaaa000000000002.peak_kib"
+        val ok_pk = file_write(pk_active, "5000\n") and
+            file_write(pk_stale1, "4000\n") and
+            file_write(pk_stale2, "3000\n")
+
+        val saved_keep = env_get_nullable("SIMPLE_SESSION_CACHE_KEEP")
+        val saved_age = env_get_nullable("SIMPLE_SESSION_CACHE_MIN_AGE_S")
+        val saved_ledger_keep = env_get_nullable("SIMPLE_SHARD_LEDGER_KEEP")
+        val _s1 = env_set("SIMPLE_SESSION_CACHE_KEEP", "1")
+        val _s2 = env_set("SIMPLE_SESSION_CACHE_MIN_AGE_S", "0")
+        val _u3 = env_remove_process("SIMPLE_SHARD_LEDGER_KEEP")
+
+        val removed = native_cache_post_build_prune_v1(
+            cache, "", "", [ext_hir, in_hir], "", active_key)
+
+        val ext_q_kept = dir_exists(ext_q)
+        val in_live_q_kept = dir_exists(in_live_q)
+        val in_dead_q_gone = not dir_exists(in_dead_q)
+        val pk_active_kept = file_exists(pk_active)
+        val pk_stale1_gone = not file_exists(pk_stale1)
+        val pk_stale2_gone = not file_exists(pk_stale2)
+
+        _restore_env("SIMPLE_SESSION_CACHE_KEEP", saved_keep)
+        _restore_env("SIMPLE_SESSION_CACHE_MIN_AGE_S", saved_age)
+        _restore_env("SIMPLE_SHARD_LEDGER_KEEP", saved_ledger_keep)
+        val _cleanup = dir_remove_all(base)
+
+        expect(ok_dirs).to_equal(true)
+        expect(ok_q).to_equal(true)
+        expect(ok_pk).to_equal(true)
+        expect(removed).to_equal(3)
+        expect(ext_q_kept).to_equal(true)
+        expect(in_live_q_kept).to_equal(true)
+        expect(in_dead_q_gone).to_equal(true)
+        expect(pk_active_kept).to_equal(true)
+        expect(pk_stale1_gone).to_equal(true)
+        expect(pk_stale2_gone).to_equal(true)
+
+    if host_os() != "windows":
+        it "keeps active + SIMPLE_SESSION_CACHE_KEEP newest sessions and prunes older aged unreferenced sessions":
+            val base = _make_root("keep_newest_aged")
+            val cache = "{base}/cache"
+            val ok_c = dir_create_all(cache)
+            val ok_old2 = _create_aged_dir("{cache}/{S_OLD_2}", "200001010001")
+            val ok_old1 = _create_aged_dir("{cache}/{S_OLD_1}", "200001010002")
+            val ok_recent = _create_aged_dir("{cache}/{S_RECENT}", "200001010003")
+            val ok_active = dir_create_all("{cache}/{S_ACTIVE}") and file_write("{cache}/{S_ACTIVE}/cur.o", "cur")
+
+            val saved_keep = env_get_nullable("SIMPLE_SESSION_CACHE_KEEP")
+            val saved_age = env_get_nullable("SIMPLE_SESSION_CACHE_MIN_AGE_S")
+            val _u1 = env_remove_process("SIMPLE_SESSION_CACHE_KEEP")
+            val _u2 = env_remove_process("SIMPLE_SESSION_CACHE_MIN_AGE_S")
+
+            # Default KEEP=2, MIN_AGE_S=3600: keeps S_ACTIVE + S_RECENT, removes S_OLD_1 + S_OLD_2.
+            val removed = native_cache_post_build_prune_v1(cache, S_ACTIVE, "", [], "")
+            val active_exists = dir_exists("{cache}/{S_ACTIVE}")
+            val recent_exists = dir_exists("{cache}/{S_RECENT}")
+            val old1_exists = dir_exists("{cache}/{S_OLD_1}")
+            val old2_exists = dir_exists("{cache}/{S_OLD_2}")
+
+            _restore_env("SIMPLE_SESSION_CACHE_KEEP", saved_keep)
+            _restore_env("SIMPLE_SESSION_CACHE_MIN_AGE_S", saved_age)
+            val _cleanup = dir_remove_all(base)
+
+            expect(ok_c).to_equal(true)
+            expect(ok_old2).to_equal(true)
+            expect(ok_old1).to_equal(true)
+            expect(ok_recent).to_equal(true)
+            expect(ok_active).to_equal(true)
+            expect(removed).to_equal(2)
+            expect(active_exists).to_equal(true)
+            expect(recent_exists).to_equal(true)
+            expect(old1_exists).to_equal(false)
+            expect(old2_exists).to_equal(false)
+
+        it "never deletes young sessions under default 3600s min_age_s while pruning aged ones":
+            val base = _make_root("age_guard")
+            val cache = "{base}/cache"
+            val ok_c = dir_create_all(cache)
+            val ok_old = _create_aged_dir("{cache}/{S_OLD_1}", "200001010001")
+            val ok_young = dir_create_all("{cache}/{S_OLD_2}") and file_write("{cache}/{S_OLD_2}/y.o", "y")
+            val ok_active = dir_create_all("{cache}/{S_ACTIVE}") and file_write("{cache}/{S_ACTIVE}/a.o", "a")
+
+            val removed = native_cache_prune_session_dirs_v1(cache, S_ACTIVE, "", 1, 3600)
+            val active_exists = dir_exists("{cache}/{S_ACTIVE}")
+            val young_exists = dir_exists("{cache}/{S_OLD_2}")
+            val old_exists = dir_exists("{cache}/{S_OLD_1}")
+
+            val _cleanup = dir_remove_all(base)
+
+            expect(ok_c).to_equal(true)
+            expect(ok_old).to_equal(true)
+            expect(ok_young).to_equal(true)
+            expect(ok_active).to_equal(true)
+            expect(removed).to_equal(1)
+            expect(active_exists).to_equal(true)
+            expect(young_exists).to_equal(true)
+            expect(old_exists).to_equal(false)
+
+        it "never follows or deletes symlinks and fails closed on dangling build_cache.sdn or symlinked mir-run-latest":
+            val base = _make_root("symlink_safety")
+            val cache = "{base}/cache"
+            val hir = "{cache}/hir"
+            val ext_session = "{base}/ext_session_target"
+            val ext_queue = "{base}/ext_queue_target"
+            val ext_peak = "{base}/ext_peak_target.peak_kib"
+            val ext_manifest = "{base}/ext_manifest.sdn"
+            val ext_latest = "{base}/ext_latest.txt"
+            val ok_dirs = dir_create_all(cache) and dir_create_all(hir) and
+                dir_create_all(ext_session) and dir_create_all(ext_queue) and
+                dir_create_all("{cache}/{S_ACTIVE}") and
+                file_write("{ext_session}/precious.o", "keep-session\n") and
+                file_write("{ext_queue}/precious.txt", "keep-queue\n") and
+                file_write(ext_peak, "12345\n") and
+                file_write(ext_manifest, "version: 1\nentries: []\n") and
+                file_write(ext_latest, "mir-queue-99999911-0\n")
+
+            val sym_session = "{cache}/{S_OLD_1}"
+            val sym_queue = "{hir}/mir-queue-99999910-0"
+            val sym_peak = "{hir}/file-worker.0000000000000001.peak_kib"
+            val real_peak_new = "{hir}/file-worker.0000000000000002.peak_kib"
+            val ok_real_peak = file_write(real_peak_new, "22222\n")
+
+            val (_o1, _e1, c1) = process_run("ln", ["-s", ext_session, sym_session])
+            val (_o2, _e2, c2) = process_run("ln", ["-s", ext_queue, sym_queue])
+            val (_o3, _e3, c3) = process_run("ln", ["-s", ext_peak, sym_peak])
+
+            val rm_sessions = native_cache_prune_session_dirs_v1(cache, S_ACTIVE, "", 1, 0)
+            val rm_queues = native_cache_prune_stale_queues_v1(hir, "", 0)
+            val rm_peaks = native_cache_prune_stale_peak_kib_v1(hir, 1, 0)
+
+            val ext_session_ok = file_exists("{ext_session}/precious.o") and dir_exists(sym_session)
+            val ext_queue_ok = file_exists("{ext_queue}/precious.txt") and dir_exists(sym_queue)
+            val ext_peak_ok = file_exists(ext_peak) and file_exists(sym_peak)
+
+            # Symlinked build_cache.sdn fails closed and protects real aged sessions.
+            val ok_real_old = _create_aged_dir("{cache}/{S_OLD_2}", "200001010001")
+            val (_o4, _e4, c4) = process_run("ln", ["-s", ext_manifest, "{cache}/build_cache.sdn"])
+            val rm_with_sym_manifest = native_cache_prune_session_dirs_v1(cache, S_ACTIVE, "", 1, 0)
+            val real_old_kept_sym = dir_exists("{cache}/{S_OLD_2}")
+
+            # Dangling symlink build_cache.sdn ALSO fails closed!
+            val (_o5, _e5, c5) = process_run("rm", ["-f", "{cache}/build_cache.sdn"])
+            val (_o6, _e6, c6) = process_run("ln", ["-s", "{base}/does_not_exist.sdn", "{cache}/build_cache.sdn"])
+            val dangling_err = native_cache_build_cache_referenced_sessions_v1(cache).is_err()
+            val rm_with_dangling = native_cache_prune_session_dirs_v1(cache, S_ACTIVE, "", 1, 0)
+            val real_old_kept_dangling = dir_exists("{cache}/{S_OLD_2}")
+
+            # Symlinked mir-run-latest fails closed and protects real aged mir-queue-* dirs.
+            val real_mq = "{hir}/mir-queue-99999912-0"
+            val ok_real_mq = _create_aged_dir(real_mq, "200001010001")
+            val (_o7, _e7, c7) = process_run("ln", ["-s", ext_latest, "{hir}/mir-run-latest"])
+            val rm_with_sym_latest = native_cache_prune_stale_queues_v1(hir, "", 0)
+            val real_mq_kept = dir_exists(real_mq)
+
+            val _cleanup = dir_remove_all(base)
+
+            expect(ok_dirs).to_equal(true)
+            expect(ok_real_peak).to_equal(true)
+            expect(c1).to_equal(0)
+            expect(c2).to_equal(0)
+            expect(c3).to_equal(0)
+            expect(c4).to_equal(0)
+            expect(c5).to_equal(0)
+            expect(c6).to_equal(0)
+            expect(c7).to_equal(0)
+            expect(rm_sessions).to_equal(0)
+            expect(rm_queues).to_equal(0)
+            expect(rm_peaks).to_equal(0)
+            expect(ext_session_ok).to_equal(true)
+            expect(ext_queue_ok).to_equal(true)
+            expect(ext_peak_ok).to_equal(true)
+            expect(ok_real_old).to_equal(true)
+            expect(rm_with_sym_manifest).to_equal(0)
+            expect(real_old_kept_sym).to_equal(true)
+            expect(dangling_err).to_equal(true)
+            expect(rm_with_dangling).to_equal(0)
+            expect(real_old_kept_dangling).to_equal(true)
+            expect(ok_real_mq).to_equal(true)
+            expect(rm_with_sym_latest).to_equal(0)
+            expect(real_mq_kept).to_equal(true)
+
+        it "prunes stale aged mir-queue-*, queue-*, and .peak_kib while preserving active, aliased mir-run-latest, ledger keep, resume, and young":
+            val base = _make_root("queues_and_peaks")
+            val cache = "{base}/cache"
+            val hir = "{cache}/hir"
+            val ok_h = dir_create_all(hir)
+
+            val mq_stale = "{hir}/mir-queue-99999921-0"
+            val mq_newer = "{hir}/mir-queue-99999922-0"
+            val q_stale = "{hir}/queue-99999923-0"
+            val mq_active = "{hir}/mir-queue-99999924-0"
+            val mq_latest = "{hir}/mir-queue-99999925-0"
+            val mq_young = "{hir}/mir-queue-99999926-0"
+            val resume_dir = "{hir}/unit-resume-v1"
+
+            val ok_m1 = _create_aged_dir(mq_stale, "200001010001")
+            val ok_m2 = _create_aged_dir(mq_newer, "200001010002")
+            val ok_q1 = _create_aged_dir(q_stale, "200001010001")
+            val ok_ma = _create_aged_dir(mq_active, "200001010001")
+            val ok_ml = _create_aged_dir(mq_latest, "200001010001")
+            val ok_my = dir_create_all(mq_young) and file_write("{mq_young}/live.txt", "live\n")
+            val ok_res = _create_aged_dir(resume_dir, "200001010001")
+            # Write an aliased/relative path to mir-run-latest to verify leaf-name matching.
+            val ok_ptr = file_write("{hir}/mir-run-latest", "/aliased/prefix/mir-queue-99999925-0/\n")
+
+            val pk_old = "{hir}/file-worker.0000000000000001.peak_kib"
+            val pk_mid = "{hir}/file-worker.0000000000000002.peak_kib"
+            val pk_new = "{hir}/file-worker.0000000000000003.peak_kib"
+            val ok_p1 = _create_aged_file(pk_old, "1000\n", "200001010001")
+            val ok_p2 = _create_aged_file(pk_mid, "2000\n", "200001010002")
+            val ok_p3 = file_write(pk_new, "3000\n")
+
+            val saved_keep_ledgers = env_get_nullable("SIMPLE_KEEP_SHARD_LEDGERS")
+            val saved_ledger_keep = env_get_nullable("SIMPLE_SHARD_LEDGER_KEEP")
+
+            # 1) SIMPLE_KEEP_SHARD_LEDGERS=1 blocks all queue pruning.
+            val _s_hold = env_set("SIMPLE_KEEP_SHARD_LEDGERS", "1")
+            val _u_lk = env_remove_process("SIMPLE_SHARD_LEDGER_KEEP")
+            val rm_held = native_cache_prune_stale_queues_v1(hir, mq_active, 3600)
+            val stale_held = dir_exists(mq_stale)
+
+            # 2) Explicit SIMPLE_SHARD_LEDGER_KEEP=4 keeps active+latest+young+mq_newer, deletes only mq_stale.
+            val _u_hold = env_remove_process("SIMPLE_KEEP_SHARD_LEDGERS")
+            val _s_lk = env_set("SIMPLE_SHARD_LEDGER_KEEP", "4")
+            val rm_with_keep4 = native_cache_prune_stale_queues_v1(hir, mq_active, 3600)
+            val mq_stale_gone_k4 = not dir_exists(mq_stale)
+            val mq_newer_kept_k4 = dir_exists(mq_newer)
+            val q_stale_kept_k4 = dir_exists(q_stale)
+
+            # 3) Unset SIMPLE_SHARD_LEDGER_KEEP prunes remaining aged completed queues (mq_newer, q_stale).
+            val _u_lk2 = env_remove_process("SIMPLE_SHARD_LEDGER_KEEP")
+            val rm_rest = native_cache_prune_stale_queues_v1(hir, mq_active, 3600)
+            val rm_peaks = native_cache_prune_stale_peak_kib_v1(hir, 2, 3600, "0000000000000001")
+
+            val mq_newer_gone = not dir_exists(mq_newer)
+            val q_stale_gone = not dir_exists(q_stale)
+            val mq_active_kept = dir_exists(mq_active)
+            val mq_latest_kept = dir_exists(mq_latest)
+            val mq_young_kept = dir_exists(mq_young)
+            val resume_kept = dir_exists(resume_dir)
+            # pk_old matches active_peak_key so pk_old is preserved and pk_mid is evicted instead!
+            val pk_old_kept = file_exists(pk_old)
+            val pk_mid_gone = not file_exists(pk_mid)
+            val pk_new_kept = file_exists(pk_new)
+
+            _restore_env("SIMPLE_KEEP_SHARD_LEDGERS", saved_keep_ledgers)
+            _restore_env("SIMPLE_SHARD_LEDGER_KEEP", saved_ledger_keep)
+            val _cleanup = dir_remove_all(base)
+
+            expect(ok_h).to_equal(true)
+            expect(ok_m1).to_equal(true)
+            expect(ok_m2).to_equal(true)
+            expect(ok_q1).to_equal(true)
+            expect(ok_ma).to_equal(true)
+            expect(ok_ml).to_equal(true)
+            expect(ok_my).to_equal(true)
+            expect(ok_res).to_equal(true)
+            expect(ok_ptr).to_equal(true)
+            expect(ok_p1).to_equal(true)
+            expect(ok_p2).to_equal(true)
+            expect(ok_p3).to_equal(true)
+            expect(rm_held).to_equal(0)
+            expect(stale_held).to_equal(true)
+            expect(rm_with_keep4).to_equal(1)
+            expect(mq_stale_gone_k4).to_equal(true)
+            expect(mq_newer_kept_k4).to_equal(true)
+            expect(q_stale_kept_k4).to_equal(true)
+            expect(rm_rest).to_equal(2)
+            expect(rm_peaks).to_equal(1)
+            expect(mq_newer_gone).to_equal(true)
+            expect(q_stale_gone).to_equal(true)
+            expect(mq_active_kept).to_equal(true)
+            expect(mq_latest_kept).to_equal(true)
+            expect(mq_young_kept).to_equal(true)
+            expect(resume_kept).to_equal(true)
+            expect(pk_old_kept).to_equal(true)
+            expect(pk_mid_gone).to_equal(true)
+            expect(pk_new_kept).to_equal(true)

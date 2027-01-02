@@ -1,0 +1,665 @@
+# Safe, bounded post-build pruning for native-build cache directories (Wave Opt-3 S1b).
+#
+# Cleans up three classes of accumulated cache artifacts after a clean build:
+#   1. Superseded `s<32-lowercase-hex>/` session object directories under `<cache_dir>`.
+#   2. Stale completed `mir-queue-*` and `queue-*` directories under `<cache_dir>/hir/`
+#      (or lane-scoped HIR ledger directories strictly inside `<cache_dir>`).
+#   3. Stale superseded `*.peak_kib` producer high-water files under HIR ledger dirs.
+#
+# Retention controls (registered in NATIVE_BUILD_LINK_NEUTRAL_FIELDS_V1 and
+# admitted in worker_hir_base_environment_keys_v1):
+#   - `SIMPLE_SESSION_CACHE_KEEP` (default `2`):
+#       * unset / empty / non-numeric / negative -> `2` (fail-closed default)
+#       * `0` -> disables pruning (`0` deletions, fail-closed)
+#       * `>= 1` -> keeps at least `keep` newest session directories (active
+#         session + `build_cache.sdn`-referenced sessions are always protected)
+#   - `SIMPLE_SESSION_CACHE_MIN_AGE_S` (default `3600`):
+#       * unset / empty / non-numeric / negative -> `3600` (fail-closed default)
+#       * `>= 0` -> minimum age in seconds before an unreferenced session, queue,
+#         or `.peak_kib` artifact is eligible for deletion (`0` disables age guard)
+#   - `SIMPLE_SHARD_LEDGER_KEEP` (optional positive integer):
+#       * when explicitly set > 0, preserves that many newest dirs per queue prefix
+#         (`mir-queue-*` / `queue-*`) so S1a and S1b compose cleanly.
+#
+# Safety invariants (fail-closed):
+#   - Never follows or deletes symlinks (`dir_is_real_no_follow` /
+#     `file_is_regular_no_follow` checked before inspection and before deletion).
+#   - Defers all pruning while another build holds a `.native-build-leases` lock
+#     (or if the lease registry is unreadable/symlinked).
+#   - Never prunes `hir_dirs` outside the canonical `cache_dir` governed by the lease.
+#   - Never deletes any `s<32-hex>/` directory referenced by `build_cache.sdn`
+#     `outputs: [...]`, and aborts session pruning if `build_cache.sdn` is a
+#     symlink (including dangling symlinks), unreadable, empty, truncated, or
+#     malformed in its outer or `outputs:` structure.
+#   - Never deletes `active_session`, `active_queue`, live-PID queue dirs,
+#     `mir-run-latest` target (failing closed on unreadable/symlinked/invalid
+#     `mir-run-latest` for all `mir-queue-*`), `unit-resume-v1`, active
+#     producer's `<label>.<active_peak_key>.peak_kib`, or queues when
+#     `SIMPLE_KEEP_SHARD_LEDGERS=1`.
+#   - Never fails the enclosing `native-build` on IO errors.
+
+use app.io.env_ops.{env_get}
+use std.io_runtime.{
+    dir_exists, dir_list_or_empty, file_delete, file_exists, file_read_nullable,
+    host_os, process_is_running
+}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove, dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{file_modified_time, file_is_regular_no_follow}
+use std.nogc_sync_mut.io.time_ops.{time_now_seconds}
+use std.nogc_sync_mut.io.disk_bound.{disk_bound_keyed_hex_name_v1}
+use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
+use compiler.driver.driver_build.native_cache_lease.{native_cache_other_lease_active_v1}
+
+pub val SESSION_CACHE_KEEP_DEFAULT_V1: i64 = 2
+pub val SESSION_CACHE_MIN_AGE_S_DEFAULT_V1: i64 = 3600
+
+# reason: retention count knob parsed from SIMPLE_SESSION_CACHE_KEEP (0 disables pruning)
+@allow(primitive_api)
+pub fn native_cache_session_keep_v1() -> i64:
+    val raw = (env_get("SIMPLE_SESSION_CACHE_KEEP") ?? "").trim()
+    if raw == "":
+        return SESSION_CACHE_KEEP_DEFAULT_V1
+    val parsed = raw.to_int() ?? -1
+    if parsed < 0:
+        return SESSION_CACHE_KEEP_DEFAULT_V1
+    parsed
+
+# reason: retention age threshold in seconds parsed from SIMPLE_SESSION_CACHE_MIN_AGE_S
+@allow(primitive_api)
+pub fn native_cache_session_min_age_s_v1() -> i64:
+    val raw = (env_get("SIMPLE_SESSION_CACHE_MIN_AGE_S") ?? "").trim()
+    if raw == "":
+        return SESSION_CACHE_MIN_AGE_S_DEFAULT_V1
+    val parsed = raw.to_int() ?? -1
+    if parsed < 0:
+        return SESSION_CACHE_MIN_AGE_S_DEFAULT_V1
+    parsed
+
+fn _prune_explicit_shard_ledger_keep_v1() -> i64:
+    val raw = (env_get("SIMPLE_SHARD_LEDGER_KEEP") ?? "").trim()
+    if raw == "":
+        return 0
+    val parsed = raw.to_int() ?? 0
+    if parsed > 0: parsed else: 0
+
+# Strictly match `s` + 32 lowercase ASCII hex digits (33 bytes total).
+# reason: session directory wire-name predicate matching disk_bound_keyed_hex_name_v1
+@allow(primitive_api)
+pub fn native_cache_is_session_dir_name_v1(name: text) -> bool:
+    disk_bound_keyed_hex_name_v1(name, "s", 33)
+
+fn _prune_norm_dir_v1(value: text) -> text:
+    if value == "" or value.contains("\u{0}") or value.contains("\r") or value.contains("\n"):
+        return ""
+    var trimmed = if host_os() == "windows": value.replace("\\", "/") else: value
+    while trimmed.byte_len() > 1 and trimmed.ends_with("/"):
+        if trimmed.byte_len() == 3 and trimmed.byte_at(1) == 58:
+            break
+        trimmed = trimmed.substring(0, trimmed.byte_len() - 1)
+    trimmed
+
+fn _prune_join_child_v1(norm_root: text, child: text) -> text:
+    if norm_root == "/":
+        return "/{child}"
+    if norm_root.ends_with("/"):
+        return "{norm_root}{child}"
+    "{norm_root}/{child}"
+
+fn _prune_basename_v1(path: text) -> text:
+    val norm = _prune_norm_dir_v1(path)
+    if norm == "":
+        return ""
+    val slash = norm.last_index_of("/")
+    if slash < 0:
+        return norm
+    norm.substring(slash + 1)
+
+fn _prune_pad13_v1(stamp: text) -> text:
+    val pad_len = if stamp.byte_len() < 13: 13 - stamp.byte_len() else: 0
+    "0000000000000".substring(0, pad_len) + stamp
+
+fn _prune_dir_contains_entry_v1(norm_dir: text, target_name: text) -> bool:
+    for entry in dir_list_or_empty(norm_dir):
+        if entry == target_name or _prune_basename_v1(entry) == target_name:
+            return true
+    false
+
+fn _prune_path_within_root_v1(candidate_dir: text, root_dir: text) -> bool:
+    val canon_root_opt = file_canonicalize(root_dir)
+    if canon_root_opt.is_none():
+        return false
+    val canon_cand_opt = file_canonicalize(candidate_dir)
+    if canon_cand_opt.is_none():
+        return false
+    val canon_root = _prune_norm_dir_v1(canon_root_opt!)
+    val canon_cand = _prune_norm_dir_v1(canon_cand_opt!)
+    if canon_root == "" or canon_cand == "":
+        return false
+    if canon_cand == canon_root:
+        return true
+    val prefix = if canon_root.ends_with("/"): canon_root else: "{canon_root}/"
+    canon_cand.starts_with(prefix)
+
+fn _prune_dir_last_used_v1(child: text) -> i64:
+    var used = file_modified_time(child)
+    for sub in dir_list_or_empty(child):
+        if sub == "" or sub == "." or sub == ".." or sub.contains("/") or sub.contains("\\"):
+            continue
+        val sub_time = file_modified_time("{child}/{sub}")
+        if sub_time > used:
+            used = sub_time
+    used
+
+fn _prune_queue_owner_pid_v1(entry: text) -> i64:
+    var tail = ""
+    if entry.starts_with("mir-queue-") and entry.byte_len() > 10:
+        tail = entry.substring(10)
+    elif entry.starts_with("queue-") and entry.byte_len() > 6:
+        tail = entry.substring(6)
+    else:
+        return 0
+    val dash = tail.index_of("-")
+    val pid_part = if dash > 0: tail.substring(0, dash) else: tail
+    val n = pid_part.byte_len()
+    if n <= 0:
+        return 0
+    var idx: i64 = 0
+    while idx < n:
+        val b = pid_part.byte_at(idx)
+        if b < 48 or b > 57:
+            return 0
+        idx = idx + 1
+    val parsed = pid_part.to_int() ?? 0
+    if parsed > 0: parsed else: 0
+
+# Resolve `mir-run-latest` target by leaf name (`mir-queue-*`).
+# Returns Ok("") when absent, Ok(leaf) when valid, or Err(reason) when
+# `mir-run-latest` exists as a symlink/dangling symlink/dir/unreadable/empty/invalid
+# file so callers fail closed and skip all `mir-queue-*` deletions in that root.
+fn _prune_protected_mir_latest_v1(norm_root: text) -> Result<text, text>:
+    if norm_root == "":
+        return Ok("")
+    val latest_path = _prune_join_child_v1(norm_root, "mir-run-latest")
+    val listed = _prune_dir_contains_entry_v1(norm_root, "mir-run-latest")
+    if not listed and not file_exists(latest_path) and not dir_exists(latest_path):
+        return Ok("")
+    if dir_exists(latest_path) or not file_is_regular_no_follow(latest_path):
+        return Err("mir-run-latest is not a regular non-symlink file")
+    val content_opt = file_read_nullable(latest_path)
+    if content_opt.is_none():
+        return Err("mir-run-latest is unreadable")
+    val raw_target = (content_opt!).trim()
+    if raw_target == "" or raw_target.contains("\u{0}") or raw_target.contains("\r") or raw_target.contains("\n"):
+        return Err("mir-run-latest is empty or invalid")
+    val norm_target = raw_target.replace("\\", "/")
+    var trimmed = norm_target
+    while trimmed.byte_len() > 1 and trimmed.ends_with("/"):
+        trimmed = trimmed.substring(0, trimmed.byte_len() - 1)
+    val slash = trimmed.last_index_of("/")
+    val leaf = if slash < 0: trimmed else: trimmed.substring(slash + 1)
+    if leaf == "" or leaf == "." or leaf == ".." or not leaf.starts_with("mir-queue-") or leaf.byte_len() <= 10:
+        return Err("mir-run-latest target is not a mir-queue-* directory")
+    Ok(leaf)
+
+fn _prune_is_ws_byte_v1(b: i64) -> bool:
+    b == 32 or b == 9 or b == 10 or b == 13
+
+# Validate outer `build_cache.sdn` envelope:
+#   version: <digits>
+#   entries: [ ...balanced {} / [] outside quotes... ] <ws-only>
+# Returns Ok(entries_inner_text) or Err(reason).
+fn _prune_validate_build_cache_envelope_v1(content: text) -> Result<text, text>:
+    val n = content.byte_len()
+    var i: i64 = 0
+    while i < n and _prune_is_ws_byte_v1(content.byte_at(i)):
+        i = i + 1
+    if i >= n:
+        return Err("build_cache.sdn is empty")
+    if i + 8 > n or content.substring(i, i + 8) != "version:":
+        return Err("build_cache.sdn missing version header")
+    i = i + 8
+    while i < n and (content.byte_at(i) == 32 or content.byte_at(i) == 9):
+        i = i + 1
+    var digits: i64 = 0
+    while i < n:
+        val b = content.byte_at(i)
+        if b < 48 or b > 57:
+            break
+        digits = digits + 1
+        i = i + 1
+    if digits <= 0:
+        return Err("build_cache.sdn invalid version number")
+    while i < n and (content.byte_at(i) == 32 or content.byte_at(i) == 9):
+        i = i + 1
+    if i >= n or (content.byte_at(i) != 10 and content.byte_at(i) != 13):
+        return Err("build_cache.sdn malformed version line")
+    while i < n and _prune_is_ws_byte_v1(content.byte_at(i)):
+        i = i + 1
+    if i + 8 > n or content.substring(i, i + 8) != "entries:":
+        return Err("build_cache.sdn missing entries header")
+    i = i + 8
+    while i < n and _prune_is_ws_byte_v1(content.byte_at(i)):
+        i = i + 1
+    if i >= n or content.byte_at(i) != 91:
+        return Err("build_cache.sdn entries must start with '['")
+    val inner_start = i + 1
+    var bracket_depth: i64 = 1
+    var brace_depth: i64 = 0
+    var in_quote = false
+    var escaped = false
+    var close_at: i64 = -1
+    i = inner_start
+    while i < n:
+        val b = content.byte_at(i)
+        if in_quote:
+            if escaped:
+                escaped = false
+            elif b == 92:
+                escaped = true
+            elif b == 34:
+                in_quote = false
+        else:
+            if b == 34:
+                in_quote = true
+            elif b == 91:
+                bracket_depth = bracket_depth + 1
+            elif b == 93:
+                bracket_depth = bracket_depth - 1
+                if bracket_depth < 0:
+                    return Err("build_cache.sdn unbalanced ']'")
+                if bracket_depth == 0:
+                    if brace_depth != 0:
+                        return Err("build_cache.sdn unbalanced braces in entries")
+                    close_at = i
+                    break
+            elif b == 123:
+                brace_depth = brace_depth + 1
+            elif b == 125:
+                brace_depth = brace_depth - 1
+                if brace_depth < 0:
+                    return Err("build_cache.sdn unbalanced '}'")
+        i = i + 1
+    if close_at < 0 or in_quote or bracket_depth != 0 or brace_depth != 0:
+        return Err("build_cache.sdn truncated or unbalanced entries")
+    var tail_i = close_at + 1
+    while tail_i < n:
+        if not _prune_is_ws_byte_v1(content.byte_at(tail_i)):
+            return Err("build_cache.sdn unexpected trailing content")
+        tail_i = tail_i + 1
+    Ok(content.substring(inner_start, close_at))
+
+# Find next `outputs:` key outside string literals starting at `start_idx`.
+fn _prune_find_outputs_key_v1(body: text, start_idx: i64) -> i64:
+    val n = body.byte_len()
+    var i = start_idx
+    var in_quote = false
+    var escaped = false
+    while i < n:
+        val b = body.byte_at(i)
+        if in_quote:
+            if escaped:
+                escaped = false
+            elif b == 92:
+                escaped = true
+            elif b == 34:
+                in_quote = false
+        else:
+            if b == 34:
+                in_quote = true
+            elif b == 111 and i + 8 <= n and body.substring(i, i + 8) == "outputs:":
+                val prev_ok = if i == 0: true else:
+                    val pb = body.byte_at(i - 1)
+                    _prune_is_ws_byte_v1(pb) or pb == 44 or pb == 123
+                if prev_ok:
+                    return i
+        i = i + 1
+    -1
+
+# Extract every unique `s<32-hex>` session directory referenced in
+# `<cache_dir>/build_cache.sdn` `outputs: [...]`. Fails closed (`Err`) if
+# `build_cache.sdn` exists as a symlink (including dangling symlinks), is
+# unreadable, empty, truncated, or has malformed outer/`outputs:` syntax.
+pub fn native_cache_build_cache_referenced_sessions_v1(cache_dir: text) -> Result<[text], text>:
+    val norm_dir = _prune_norm_dir_v1(cache_dir)
+    if norm_dir == "":
+        return Err("invalid cache_dir")
+    val manifest_path = _prune_join_child_v1(norm_dir, "build_cache.sdn")
+    val listed = _prune_dir_contains_entry_v1(norm_dir, "build_cache.sdn")
+    if not listed and not file_exists(manifest_path) and not dir_exists(manifest_path):
+        return Ok([])
+    if not file_is_regular_no_follow(manifest_path):
+        return Err("build_cache.sdn is not a regular non-symlink file")
+    val content_opt = file_read_nullable(manifest_path)
+    if content_opt.is_none():
+        return Err("build_cache.sdn is unreadable")
+    val entries_body = match _prune_validate_build_cache_envelope_v1(content_opt!):
+        case Ok(inner): inner
+        case Err(reason): return Err(reason)
+    var seen: Dict<text, bool> = {}
+    var out: [text] = []
+    val body_len = entries_body.byte_len()
+    var cursor: i64 = 0
+    while cursor < body_len:
+        val marker_at = _prune_find_outputs_key_v1(entries_body, cursor)
+        if marker_at < 0:
+            break
+        var ws = marker_at + 8
+        while ws < body_len and _prune_is_ws_byte_v1(entries_body.byte_at(ws)):
+            ws = ws + 1
+        if ws >= body_len or entries_body.byte_at(ws) != 91:
+            return Err("build_cache.sdn malformed outputs array")
+        var idx = ws + 1
+        var in_quote = false
+        var escaped = false
+        var close_at: i64 = -1
+        var cur_start: i64 = -1
+        while idx < body_len:
+            val b = entries_body.byte_at(idx)
+            if in_quote:
+                if escaped:
+                    escaped = false
+                elif b == 92:
+                    escaped = true
+                elif b == 34:
+                    val raw_item = entries_body.substring(cur_start, idx)
+                    val unescaped = raw_item.replace("\\\\", "/").replace("\\\"", "\"").replace("\\", "/")
+                    for seg in unescaped.split("/"):
+                        if native_cache_is_session_dir_name_v1(seg) and not seen.contains_key(seg):
+                            seen[seg] = true
+                            out.push(seg)
+                    in_quote = false
+                    cur_start = -1
+            else:
+                if b == 34:
+                    in_quote = true
+                    cur_start = idx + 1
+                elif b == 93:
+                    close_at = idx
+                    break
+                elif b != 44 and not _prune_is_ws_byte_v1(b):
+                    return Err("build_cache.sdn malformed outputs token")
+            idx = idx + 1
+        if close_at < 0 or in_quote:
+            return Err("build_cache.sdn unterminated outputs array")
+        cursor = close_at + 1
+    Ok(out)
+
+# Prune superseded unreferenced `s<32-hex>/` session directories under
+# `cache_dir`, keeping at least `keep` newest real session dirs plus the
+# `active_session` dir and every session dir referenced in `build_cache.sdn`.
+# Returns the count of removed session directories.
+# reason: retention count, age threshold, and removed count match disk_bound_keep_newest_dirs
+@allow(primitive_api)
+pub fn native_cache_prune_session_dirs_v1(
+    cache_dir: text,
+    active_session: text,
+    own_lease_dir: text,
+    keep: i64,
+    min_age_s: i64
+) -> i64:
+    val norm_dir = _prune_norm_dir_v1(cache_dir)
+    if keep <= 0 or min_age_s < 0 or norm_dir == "" or not dir_is_real_no_follow(norm_dir):
+        return 0
+    if native_cache_other_lease_active_v1(norm_dir, own_lease_dir):
+        return 0
+    val referenced_res = native_cache_build_cache_referenced_sessions_v1(norm_dir)
+    val referenced = match referenced_res:
+        case Ok(list): list
+        case Err(_): return 0
+    var protected: Dict<text, bool> = {}
+    val active_name = _prune_basename_v1(active_session)
+    if active_name != "" and native_cache_is_session_dir_name_v1(active_name):
+        protected[active_name] = true
+    for ref_name in referenced:
+        protected[ref_name] = true
+    val young_after = time_now_seconds() - min_age_s
+    var rows: [text] = []
+    var protected_present: i64 = 0
+    for entry in dir_list_or_empty(norm_dir):
+        if entry == "" or entry == "." or entry == ".." or entry.contains("/") or entry.contains("\\"):
+            continue
+        if not native_cache_is_session_dir_name_v1(entry):
+            continue
+        val child = _prune_join_child_v1(norm_dir, entry)
+        if not dir_is_real_no_follow(child):
+            continue
+        if protected.contains_key(entry):
+            protected_present = protected_present + 1
+            continue
+        val used = _prune_dir_last_used_v1(child)
+        val stamp = if used <= 0: "9999999999999" else: "{used}"
+        rows.push(_prune_pad13_v1(stamp) + "|" + entry)
+    val keep_other = if keep > protected_present: keep - protected_present else: 0
+    val ordered = rows.sort()
+    var excess = ordered.len() - keep_other
+    var removed: i64 = 0
+    var index: i64 = 0
+    while excess > 0 and index < ordered.len():
+        val parts = ordered[index].split("|")
+        index = index + 1
+        excess = excess - 1
+        if parts.len() < 2:
+            continue
+        val used = parts[0].to_int() ?? 0
+        if min_age_s > 0 and (used <= 0 or used > young_after):
+            continue
+        val dir_name: text = parts[1:].join("|")
+        val victim = _prune_join_child_v1(norm_dir, dir_name)
+        if dir_is_real_no_follow(victim) and dir_remove(victim, true):
+            removed = removed + 1
+    removed
+
+fn _prune_queue_family_rows_v1(
+    norm_hir: text,
+    rows: [text],
+    protected_count: i64,
+    explicit_keep: i64,
+    min_age_s: i64,
+    young_after: i64
+) -> i64:
+    val keep_other = if explicit_keep > protected_count: explicit_keep - protected_count else: 0
+    val ordered = rows.sort()
+    var excess = if explicit_keep > 0: ordered.len() - keep_other else: ordered.len()
+    var removed: i64 = 0
+    var index: i64 = 0
+    while excess > 0 and index < ordered.len():
+        val parts = ordered[index].split("|")
+        index = index + 1
+        excess = excess - 1
+        if parts.len() < 2:
+            continue
+        val used = parts[0].to_int() ?? 0
+        if min_age_s > 0 and (used <= 0 or used > young_after):
+            continue
+        val dir_name: text = parts[1:].join("|")
+        val victim = _prune_join_child_v1(norm_hir, dir_name)
+        if dir_is_real_no_follow(victim) and dir_remove(victim, true):
+            removed = removed + 1
+    removed
+
+# Prune stale completed `mir-queue-*` and `queue-*` directories under `hir_dir`
+# older than `min_age_s`, while preserving `active_queue`, live-PID queue dirs,
+# `mir-run-latest` target (failing closed on unreadable/symlinked/invalid
+# `mir-run-latest`), `unit-resume-v1`, symlink entries, `SIMPLE_SHARD_LEDGER_KEEP`
+# (when explicitly set > 0), and anything when `SIMPLE_KEEP_SHARD_LEDGERS=1`.
+# reason: age threshold in seconds and removed count match shard ledger retention APIs
+@allow(primitive_api)
+pub fn native_cache_prune_stale_queues_v1(
+    hir_dir: text,
+    active_queue: text,
+    min_age_s: i64
+) -> i64:
+    if (env_get("SIMPLE_KEEP_SHARD_LEDGERS") ?? "") == "1":
+        return 0
+    val norm_hir = _prune_norm_dir_v1(hir_dir)
+    if min_age_s < 0 or norm_hir == "" or not dir_is_real_no_follow(norm_hir):
+        return 0
+    val active_name = _prune_basename_v1(active_queue)
+    var mir_prune_allowed = true
+    var protected_latest = ""
+    match _prune_protected_mir_latest_v1(norm_hir):
+        case Ok(leaf):
+            protected_latest = leaf
+        case Err(_):
+            mir_prune_allowed = false
+    val explicit_keep = _prune_explicit_shard_ledger_keep_v1()
+    val young_after = time_now_seconds() - min_age_s
+    var mir_rows: [text] = []
+    var mir_protected: i64 = 0
+    var hir_rows: [text] = []
+    var hir_protected: i64 = 0
+    for entry in dir_list_or_empty(norm_hir):
+        if entry == "" or entry == "." or entry == ".." or entry.contains("/") or entry.contains("\\"):
+            continue
+        val is_mir = entry.starts_with("mir-queue-") and entry.byte_len() > 10
+        val is_hir = entry.starts_with("queue-") and entry.byte_len() > 6
+        if not is_mir and not is_hir:
+            continue
+        if is_mir and not mir_prune_allowed:
+            continue
+        val child = _prune_join_child_v1(norm_hir, entry)
+        if not dir_is_real_no_follow(child):
+            continue
+        val is_active = active_name != "" and entry == active_name
+        val is_latest = is_mir and protected_latest != "" and entry == protected_latest
+        val owner_pid = _prune_queue_owner_pid_v1(entry)
+        val is_live_pid = owner_pid > 1 and process_is_running(owner_pid)
+        if is_active or is_latest or is_live_pid:
+            if is_mir:
+                mir_protected = mir_protected + 1
+            else:
+                hir_protected = hir_protected + 1
+            continue
+        val used = _prune_dir_last_used_v1(child)
+        val stamp = if used <= 0: "9999999999999" else: "{used}"
+        val row = _prune_pad13_v1(stamp) + "|" + entry
+        if is_mir:
+            mir_rows.push(row)
+        else:
+            hir_rows.push(row)
+    var removed: i64 = 0
+    if mir_prune_allowed:
+        removed = removed + _prune_queue_family_rows_v1(
+            norm_hir, mir_rows, mir_protected, explicit_keep, min_age_s, young_after)
+    removed = removed + _prune_queue_family_rows_v1(
+        norm_hir, hir_rows, hir_protected, explicit_keep, min_age_s, young_after)
+    removed
+
+# Prune superseded `*.peak_kib` high-water files under `hir_dir`, keeping the
+# newest `keep_per_label` regular files per role prefix (e.g. `file-worker.`,
+# `hir-shard.`, `mir-shard.`), always protecting `<label>.<active_peak_key>.peak_kib`,
+# and never deleting symlinks or young files.
+# reason: per-label keep count, age threshold, and removed count match retention APIs
+@allow(primitive_api)
+pub fn native_cache_prune_stale_peak_kib_v1(
+    hir_dir: text,
+    keep_per_label: i64,
+    min_age_s: i64,
+    active_peak_key: text = ""
+) -> i64:
+    val norm_hir = _prune_norm_dir_v1(hir_dir)
+    if keep_per_label <= 0 or min_age_s < 0 or norm_hir == "" or not dir_is_real_no_follow(norm_hir):
+        return 0
+    val young_after = time_now_seconds() - min_age_s
+    var groups: Dict<text, [text]> = {}
+    var protected_counts: Dict<text, i64> = {}
+    for entry in dir_list_or_empty(norm_hir):
+        if entry == "" or entry == "." or entry == ".." or entry.contains("/") or entry.contains("\\"):
+            continue
+        if not entry.ends_with(".peak_kib") or entry.byte_len() <= 9:
+            continue
+        val child = _prune_join_child_v1(norm_hir, entry)
+        if not file_is_regular_no_follow(child):
+            continue
+        val stem = entry.substring(0, entry.byte_len() - 9)
+        val dot_at = stem.index_of(".")
+        val label = if dot_at > 0: stem.substring(0, dot_at) else: "_default"
+        val key_part = if dot_at > 0 and dot_at + 1 < stem.byte_len(): stem.substring(dot_at + 1) else: ""
+        if active_peak_key != "" and key_part == active_peak_key:
+            val prev = if protected_counts.contains_key(label): protected_counts[label] else: 0
+            protected_counts[label] = prev + 1
+            continue
+        val mtime = file_modified_time(child)
+        val stamp = if mtime <= 0: "9999999999999" else: "{mtime}"
+        val row = _prune_pad13_v1(stamp) + "|" + entry
+        if groups.contains_key(label):
+            var list = groups[label]
+            list.push(row)
+            groups[label] = list
+        else:
+            groups[label] = [row]
+    var removed: i64 = 0
+    for label in groups.keys():
+        val prot = if protected_counts.contains_key(label): protected_counts[label] else: 0
+        val keep_other = if keep_per_label > prot: keep_per_label - prot else: 0
+        val ordered = groups[label].sort()
+        var excess = ordered.len() - keep_other
+        var index: i64 = 0
+        while excess > 0 and index < ordered.len():
+            val parts = ordered[index].split("|")
+            index = index + 1
+            excess = excess - 1
+            if parts.len() < 2:
+                continue
+            val mtime = parts[0].to_int() ?? 0
+            if min_age_s > 0 and (mtime <= 0 or mtime > young_after):
+                continue
+            val file_name: text = parts[1:].join("|")
+            val victim = _prune_join_child_v1(norm_hir, file_name)
+            if file_is_regular_no_follow(victim) and file_delete(victim):
+                removed = removed + 1
+    removed
+
+# Coordinator post-build cleanup entrypoint: prunes superseded `s<32-hex>/`
+# session dirs under `cache_dir` and stale `mir-queue-*` / `queue-*` /
+# `*.peak_kib` artifacts under each deduplicated HIR ledger directory strictly
+# contained within canonical `cache_dir` (never pruning external HIR roots
+# outside `cache_dir`'s lease boundary).
+# Controlled by `SIMPLE_SESSION_CACHE_KEEP` (default 2, 0 disables) and
+# `SIMPLE_SESSION_CACHE_MIN_AGE_S` (default 3600). Never fails the build.
+# reason: returns total removed cache artifact count
+@allow(primitive_api)
+pub fn native_cache_post_build_prune_v1(
+    cache_dir: text,
+    active_session: text,
+    own_lease_dir: text,
+    hir_dirs: [text],
+    active_queue: text,
+    active_peak_key: text = ""
+) -> i64:
+    val keep = native_cache_session_keep_v1()
+    if keep <= 0:
+        return 0
+    val min_age_s = native_cache_session_min_age_s_v1()
+    val norm_cache = _prune_norm_dir_v1(cache_dir)
+    if norm_cache == "" or not dir_is_real_no_follow(norm_cache):
+        return 0
+    if native_cache_other_lease_active_v1(norm_cache, own_lease_dir):
+        return 0
+    var removed: i64 = native_cache_prune_session_dirs_v1(
+        norm_cache, active_session, own_lease_dir, keep, min_age_s)
+    var seen_hir: Dict<text, bool> = {}
+    for raw_hir in hir_dirs:
+        val norm_hir = _prune_norm_dir_v1(raw_hir)
+        if norm_hir == "" or not dir_is_real_no_follow(norm_hir):
+            continue
+        if not _prune_path_within_root_v1(norm_hir, norm_cache):
+            continue
+        val canon_hir = match file_canonicalize(norm_hir):
+            case Some(p): _prune_norm_dir_v1(p)
+            case None: continue
+        if canon_hir == "" or seen_hir.contains_key(canon_hir):
+            continue
+        seen_hir[canon_hir] = true
+        removed = removed + native_cache_prune_stale_queues_v1(norm_hir, active_queue, min_age_s)
+        removed = removed + native_cache_prune_stale_peak_kib_v1(norm_hir, keep, min_age_s, active_peak_key)
+    removed
+
+export SESSION_CACHE_KEEP_DEFAULT_V1, SESSION_CACHE_MIN_AGE_S_DEFAULT_V1
+export native_cache_session_keep_v1, native_cache_session_min_age_s_v1
+export native_cache_is_session_dir_name_v1
+export native_cache_build_cache_referenced_sessions_v1
+export native_cache_prune_session_dirs_v1
+export native_cache_prune_stale_queues_v1
+export native_cache_prune_stale_peak_kib_v1
+export native_cache_post_build_prune_v1
