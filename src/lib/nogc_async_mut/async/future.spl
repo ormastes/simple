@@ -9,6 +9,130 @@ use std.sffi.wall_clock.{current_time_ms}
 fn _future_time_now_ms() -> i64:
     current_time_ms()
 
+fn _future_gen_noop() -> any:
+    Poll.Pending
+
+class _FutureThenCell:
+    stage: i64
+    src_state: [u8]
+    next_state: [u8]
+    next_fut: any
+
+class _FutureGenCell:
+    active: bool
+    done: bool
+    epoch: i64
+    result: any
+    step: fn() -> any
+    drop_src_state: [u8]
+    drop_then_cell: _FutureThenCell?
+
+var _future_gen_inited: bool = false
+var _future_gen_cells: [_FutureGenCell] = []
+var _future_gen_free_ids: [i64] = []
+var _future_gen_next_epoch: i64 = 1
+
+fn _future_gen_ensure_init():
+    if not _future_gen_inited:
+        _future_gen_cells = []
+        _future_gen_free_ids = []
+        _future_gen_next_epoch = 1
+        _future_gen_inited = true
+
+fn _future_gen_read_i64(bytes: [u8], offset: i64) -> i64:
+    var out: i64 = 0
+    var shift: i64 = 0
+    var i = 0
+    while i < 8:
+        val b: i64 = bytes[offset + i] as i64
+        out = out + ((b & 255) << shift)
+        shift = shift + 8
+        i = i + 1
+    out
+
+fn _future_gen_encode_token(id: i64, epoch: i64) -> [u8]:
+    # 8-byte magic ("SGENFUT\x01") + 8-byte slot id + 8-byte epoch = 24 bytes.
+    var out: [u8] = [83 as u8, 71 as u8, 69 as u8, 78 as u8, 70 as u8, 85 as u8, 84 as u8, 1 as u8]
+    var v = id
+    var i = 0
+    while i < 8:
+        out.push((v & 255) as u8)
+        v = v >> 8
+        i = i + 1
+    var e = epoch
+    var j = 0
+    while j < 8:
+        out.push((e & 255) as u8)
+        e = e >> 8
+        j = j + 1
+    out
+
+fn _future_gen_has_magic(bytes: [u8]) -> bool:
+    if bytes.len() != 24:
+        return false
+    (bytes[0] as i64) == 83 and
+    (bytes[1] as i64) == 71 and
+    (bytes[2] as i64) == 69 and
+    (bytes[3] as i64) == 78 and
+    (bytes[4] as i64) == 70 and
+    (bytes[5] as i64) == 85 and
+    (bytes[6] as i64) == 84 and
+    (bytes[7] as i64) == 1
+
+fn _future_gen_lookup_cell(bytes: [u8]) -> _FutureGenCell?:
+    if not _future_gen_inited or not _future_gen_has_magic(bytes):
+        return None
+    val id = _future_gen_read_i64(bytes, 8)
+    val epoch = _future_gen_read_i64(bytes, 16)
+    if id < 0 or id >= _future_gen_cells.len():
+        return None
+    val cell = _future_gen_cells[id]
+    if not cell.active or cell.epoch != epoch:
+        return None
+    Some(cell)
+
+fn _future_gen_set_drop_src(bytes: [u8], src_state: [u8]):
+    if val cell = _future_gen_lookup_cell(bytes):
+        cell.drop_src_state = src_state
+
+fn _future_gen_set_drop_then(bytes: [u8], chain: _FutureThenCell):
+    if val cell = _future_gen_lookup_cell(bytes):
+        cell.drop_then_cell = Some(chain)
+
+fn _future_gen_release_token(bytes: [u8]):
+    if not _future_gen_inited or not _future_gen_has_magic(bytes):
+        return
+    val id = _future_gen_read_i64(bytes, 8)
+    val epoch = _future_gen_read_i64(bytes, 16)
+    if id < 0 or id >= _future_gen_cells.len():
+        return
+    val cell = _future_gen_cells[id]
+    if not cell.active or cell.epoch != epoch:
+        return
+    val saved_src = cell.drop_src_state
+    val saved_then = cell.drop_then_cell
+    cell.active = false
+    cell.done = false
+    cell.result = Poll.Pending
+    cell.step = _future_gen_noop
+    cell.drop_src_state = []
+    cell.drop_then_cell = None
+    _future_gen_free_ids.push(id)
+    if saved_src.len() == 24:
+        _future_gen_release_token(saved_src)
+    if val chain = saved_then:
+        if chain.stage == 0 and chain.src_state.len() == 24:
+            val st = chain.src_state
+            chain.src_state = []
+            chain.stage = 2
+            _future_gen_release_token(st)
+        elif chain.stage == 1 and chain.next_state.len() == 24:
+            val nt = chain.next_state
+            chain.next_state = []
+            chain.next_fut = Poll.Pending
+            chain.stage = 2
+            _future_gen_release_token(nt)
+
 class Future<T>:
     """Represents an asynchronous computation.
 
@@ -24,7 +148,7 @@ class Future<T>:
             case Poll.Pending:
                 print "Not ready yet"
     """
-    state: [u8]  # Legacy opaque-state token retained for compatibility.
+    state: [u8]  # Empty for ready/pending futures; 24-byte magic-tagged generator token otherwise.
     poll_result: Poll<T>
 
     static fn from_value(value: T) -> Future<T>:
@@ -46,6 +170,45 @@ class Future<T>:
         """
         Future(state: [], poll_result: Poll.Pending)
 
+    static fn from_generator(step: fn() -> Poll<T>) -> Future<T>:
+        """Create a future driven by a generator step closure.
+
+        Each call to poll() invokes step() until it returns Poll.Ready(value).
+        Once ready, the generator closure is cleared to release captured state,
+        and subsequent poll() calls return the cached ready value.
+        """
+        _future_gen_ensure_init()
+        val epoch = _future_gen_next_epoch
+        _future_gen_next_epoch = _future_gen_next_epoch + 1
+        var id: i64 = 0
+        if _future_gen_free_ids.len() > 0:
+            val last_idx = _future_gen_free_ids.len() - 1
+            id = _future_gen_free_ids[last_idx]
+            _future_gen_free_ids = _future_gen_free_ids[0..last_idx]
+            val recycled = _future_gen_cells[id]
+            recycled.active = true
+            recycled.done = false
+            recycled.epoch = epoch
+            recycled.result = Poll.Pending
+            recycled.step = step
+            recycled.drop_src_state = []
+            recycled.drop_then_cell = None
+        else:
+            id = _future_gen_cells.len()
+            _future_gen_cells.push(_FutureGenCell(
+                active: true,
+                done: false,
+                epoch: epoch,
+                result: Poll.Pending,
+                step: step,
+                drop_src_state: [],
+                drop_then_cell: None
+            ))
+        Future(
+            state: _future_gen_encode_token(id, epoch),
+            poll_result: Poll.Pending
+        )
+
     fn poll() -> Poll<T>:
         """Poll future to check if ready.
 
@@ -54,6 +217,22 @@ class Future<T>:
 
         Non-blocking operation.
         """
+        if val cell = _future_gen_lookup_cell(self.state):
+            if cell.done:
+                val cached: Poll<T> = cell.result
+                return cached
+            val step_fn: fn() -> any = cell.step
+            val p: Poll<T> = step_fn()
+            match p:
+                case Poll.Ready(_):
+                    cell.done = true
+                    cell.result = p
+                    cell.step = _future_gen_noop
+                    cell.drop_src_state = []
+                    cell.drop_then_cell = None
+                case Poll.Pending:
+                    ()
+            return p
         self.poll_result
 
     fn is_ready() -> bool:
@@ -62,6 +241,8 @@ class Future<T>:
         Returns:
             true if ready, false otherwise
         """
+        if val cell = _future_gen_lookup_cell(self.state):
+            return cell.done
         poll_is_ready(self.poll_result)
 
     me complete(value: T) -> bool:
@@ -70,6 +251,15 @@ class Future<T>:
         Returns false if the future was already ready. A pending consumer must
         poll again to observe the value; this legacy future has no waker.
         """
+        if val cell = _future_gen_lookup_cell(self.state):
+            if cell.done:
+                return false
+            cell.done = true
+            cell.result = Poll.Ready(value)
+            cell.step = _future_gen_noop
+            cell.drop_src_state = []
+            cell.drop_then_cell = None
+            return true
         val current: Poll<T> = self.poll_result
         match current:
             case Poll.Ready(_): false
@@ -86,6 +276,20 @@ class Future<T>:
         Returns:
             New future with transformed value
         """
+        if _future_gen_has_magic(self.state):
+            val src: Future<T> = self
+            val out_fut = Future.from_generator(\:
+                val sp: Poll<T> = src.poll()
+                match sp:
+                    case Poll.Ready(value):
+                        var src_drop: Future<T> = src
+                        src_drop.drop()
+                        Poll.Ready(f(value))
+                    case Poll.Pending:
+                        Poll.Pending
+            )
+            _future_gen_set_drop_src(out_fut.state, src.state)
+            return out_fut
         val current: Poll<T> = self.poll_result
         match current:
             case Poll.Ready(value):
@@ -102,6 +306,48 @@ class Future<T>:
         Returns:
             Chained future
         """
+        if _future_gen_has_magic(self.state):
+            val src: Future<T> = self
+            val chain = _FutureThenCell(stage: 0, src_state: src.state, next_state: [], next_fut: Future.pending<U>())
+            val out_fut = Future.from_generator(\:
+                if chain.stage == 0:
+                    val sp: Poll<T> = src.poll()
+                    match sp:
+                        case Poll.Ready(value):
+                            var src_drop: Future<T> = src
+                            src_drop.drop()
+                            chain.src_state = []
+                            var next: Future<U> = f(value)
+                            chain.next_fut = next
+                            chain.next_state = next.state
+                            chain.stage = 1
+                            val res: Poll<U> = next.poll()
+                            match res:
+                                case Poll.Ready(_):
+                                    next.drop()
+                                    chain.next_state = []
+                                    chain.next_fut = Future.pending<U>()
+                                    chain.stage = 2
+                                case Poll.Pending:
+                                    ()
+                            res
+                        case Poll.Pending:
+                            Poll.Pending
+                else:
+                    var next: Future<U> = chain.next_fut
+                    val res: Poll<U> = next.poll()
+                    match res:
+                        case Poll.Ready(_):
+                            next.drop()
+                            chain.next_state = []
+                            chain.next_fut = Future.pending<U>()
+                            chain.stage = 2
+                        case Poll.Pending:
+                            ()
+                    res
+            )
+            _future_gen_set_drop_then(out_fut.state, chain)
+            return out_fut
         val current: Poll<T> = self.poll_result
         match current:
             case Poll.Ready(value):
@@ -143,5 +389,7 @@ class Future<T>:
         )
 
     me drop():
-        """Drop future."""
-        pass
+        """Drop future and recycle any generator slot."""
+        if _future_gen_has_magic(self.state):
+            _future_gen_release_token(self.state)
+            self.state = []

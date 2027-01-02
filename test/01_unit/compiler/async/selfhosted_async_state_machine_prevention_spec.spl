@@ -1,0 +1,473 @@
+# @cover src/compiler/10.frontend/desugar/poll_generator.spl
+# @cover src/compiler/10.frontend/desugar/state_enum.spl
+# @cover src/compiler/10.frontend/desugar/suspension_analysis.spl
+# @cover src/compiler/10.frontend/desugar/desugar_async.spl
+# @cover src/lib/nogc_async_mut/async/future.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: Async state machine parameters, locals, 3 awaits, unit, nesting, and hoisting
+
+Prevention spec for `selfhosted_async_state_machine_incomplete_2026-12-24`:
+- Captures parameters, immutable `val`, and mutated `var` locals across 1, 2,
+  and 3 sequential `await`s in both live HIR interpreter and hardened native LLVM.
+- Supports void/unit `async fn`, nested `async fn` calls, sub-expression `await`
+  hoisting (`await d1(x) + 1`), assignment targets (`r = await ...`), early
+  `return`, and user variables named `value` or `future`.
+- Preserves middle-segment statement placement in generated `poll_*` AST.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.env.variables.{env_set}
+use std.io_runtime.{env_get_nullable}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.*
+use compiler.frontend.parser_types_expr.*
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use test.fixtures.compiler.array_accessor_absent.native_program.{aa_build_runtime, aa_run}
+
+val PREV_STD_PRELUDE = """
+enum Poll<T>:
+    Ready(T)
+    Pending
+
+fn poll_is_ready<T>(poll: Poll<T>) -> bool:
+    match poll:
+        case Poll.Ready(_): true
+        case Poll.Pending: false
+
+fn poll_unwrap<T>(poll: Poll<T>) -> T:
+    match poll:
+        case Poll.Ready(value): value
+        case Poll.Pending: panic("Poll is pending")
+
+impl Poll<T>:
+    fn is_ready() -> bool:
+        poll_is_ready(self)
+    fn is_pending() -> bool:
+        not poll_is_ready(self)
+    fn unwrap_ready() -> T:
+        poll_unwrap(self)
+
+fn _future_gen_noop() -> any:
+    Poll.Pending
+
+class _FutureThenCell:
+    stage: i64
+    src_state: [u8]
+    next_state: [u8]
+    next_fut: any
+
+class _FutureGenCell:
+    active: bool
+    done: bool
+    epoch: i64
+    result: any
+    step: fn() -> any
+    drop_src_state: [u8]
+    drop_then_cell: _FutureThenCell?
+
+var _future_gen_inited: bool = false
+var _future_gen_cells: [_FutureGenCell] = []
+var _future_gen_free_ids: [i64] = []
+var _future_gen_next_epoch: i64 = 1
+
+fn _future_gen_ensure_init():
+    if not _future_gen_inited:
+        _future_gen_cells = []
+        _future_gen_free_ids = []
+        _future_gen_next_epoch = 1
+        _future_gen_inited = true
+
+fn _future_gen_read_i64(bytes: [u8], offset: i64) -> i64:
+    var out: i64 = 0
+    var shift: i64 = 0
+    var i = 0
+    while i < 8:
+        val b: i64 = bytes[offset + i] as i64
+        out = out + ((b & 255) << shift)
+        shift = shift + 8
+        i = i + 1
+    out
+
+fn _future_gen_encode_token(id: i64, epoch: i64) -> [u8]:
+    var out: [u8] = [83 as u8, 71 as u8, 69 as u8, 78 as u8, 70 as u8, 85 as u8, 84 as u8, 1 as u8]
+    var v = id
+    var i = 0
+    while i < 8:
+        out.push((v & 255) as u8)
+        v = v >> 8
+        i = i + 1
+    var e = epoch
+    var j = 0
+    while j < 8:
+        out.push((e & 255) as u8)
+        e = e >> 8
+        j = j + 1
+    out
+
+fn _future_gen_has_magic(bytes: [u8]) -> bool:
+    if bytes.len() != 24:
+        return false
+    (bytes[0] as i64) == 83 and
+    (bytes[1] as i64) == 71 and
+    (bytes[2] as i64) == 69 and
+    (bytes[3] as i64) == 78 and
+    (bytes[4] as i64) == 70 and
+    (bytes[5] as i64) == 85 and
+    (bytes[6] as i64) == 84 and
+    (bytes[7] as i64) == 1
+
+fn _future_gen_lookup_cell(bytes: [u8]) -> _FutureGenCell?:
+    if not _future_gen_inited or not _future_gen_has_magic(bytes):
+        return None
+    val id = _future_gen_read_i64(bytes, 8)
+    val epoch = _future_gen_read_i64(bytes, 16)
+    if id < 0 or id >= _future_gen_cells.len():
+        return None
+    val cell = _future_gen_cells[id]
+    if not cell.active or cell.epoch != epoch:
+        return None
+    Some(cell)
+
+fn _future_gen_set_drop_src(bytes: [u8], src_state: [u8]):
+    if val cell = _future_gen_lookup_cell(bytes):
+        cell.drop_src_state = src_state
+
+fn _future_gen_set_drop_then(bytes: [u8], chain: _FutureThenCell):
+    if val cell = _future_gen_lookup_cell(bytes):
+        cell.drop_then_cell = Some(chain)
+
+fn _future_gen_release_token(bytes: [u8]):
+    if not _future_gen_inited or not _future_gen_has_magic(bytes):
+        return
+    val id = _future_gen_read_i64(bytes, 8)
+    val epoch = _future_gen_read_i64(bytes, 16)
+    if id < 0 or id >= _future_gen_cells.len():
+        return
+    val cell = _future_gen_cells[id]
+    if not cell.active or cell.epoch != epoch:
+        return
+    val saved_src = cell.drop_src_state
+    val saved_then = cell.drop_then_cell
+    cell.active = false
+    cell.done = false
+    cell.result = Poll.Pending
+    cell.step = _future_gen_noop
+    cell.drop_src_state = []
+    cell.drop_then_cell = None
+    _future_gen_free_ids.push(id)
+    if saved_src.len() == 24:
+        _future_gen_release_token(saved_src)
+    if val chain = saved_then:
+        if chain.stage == 0 and chain.src_state.len() == 24:
+            val st = chain.src_state
+            chain.src_state = []
+            chain.stage = 2
+            _future_gen_release_token(st)
+        elif chain.stage == 1 and chain.next_state.len() == 24:
+            val nt = chain.next_state
+            chain.next_state = []
+            chain.next_fut = Poll.Pending
+            chain.stage = 2
+            _future_gen_release_token(nt)
+
+class Future<T>:
+    state: [u8]
+    poll_result: Poll<T>
+
+    static fn from_value(value: T) -> Future<T>:
+        Future(state: [], poll_result: Poll.Ready(value))
+
+    static fn pending() -> Future<T>:
+        Future(state: [], poll_result: Poll.Pending)
+
+    static fn from_generator(step: fn() -> Poll<T>) -> Future<T>:
+        _future_gen_ensure_init()
+        val epoch = _future_gen_next_epoch
+        _future_gen_next_epoch = _future_gen_next_epoch + 1
+        var id: i64 = 0
+        if _future_gen_free_ids.len() > 0:
+            val last_idx = _future_gen_free_ids.len() - 1
+            id = _future_gen_free_ids[last_idx]
+            _future_gen_free_ids = _future_gen_free_ids[0..last_idx]
+            val recycled = _future_gen_cells[id]
+            recycled.active = true
+            recycled.done = false
+            recycled.epoch = epoch
+            recycled.result = Poll.Pending
+            recycled.step = step
+            recycled.drop_src_state = []
+            recycled.drop_then_cell = None
+        else:
+            id = _future_gen_cells.len()
+            _future_gen_cells.push(_FutureGenCell(
+                active: true,
+                done: false,
+                epoch: epoch,
+                result: Poll.Pending,
+                step: step,
+                drop_src_state: [],
+                drop_then_cell: None
+            ))
+        Future(state: _future_gen_encode_token(id, epoch), poll_result: Poll.Pending)
+
+    fn poll() -> Poll<T>:
+        if val cell = _future_gen_lookup_cell(self.state):
+            if cell.done:
+                val cached: Poll<T> = cell.result
+                return cached
+            val step_fn: fn() -> any = cell.step
+            val p: Poll<T> = step_fn()
+            match p:
+                case Poll.Ready(_):
+                    cell.done = true
+                    cell.result = p
+                    cell.step = _future_gen_noop
+                    cell.drop_src_state = []
+                    cell.drop_then_cell = None
+                case Poll.Pending:
+                    ()
+            return p
+        self.poll_result
+
+    fn is_ready() -> bool:
+        if val cell = _future_gen_lookup_cell(self.state):
+            return cell.done
+        poll_is_ready(self.poll_result)
+
+    fn map<U>(f: fn(T) -> U) -> Future<U>:
+        if _future_gen_has_magic(self.state):
+            val src: Future<T> = self
+            val out_fut = Future.from_generator(\:
+                val sp: Poll<T> = src.poll()
+                match sp:
+                    case Poll.Ready(value):
+                        var src_drop: Future<T> = src
+                        src_drop.drop()
+                        Poll.Ready(f(value))
+                    case Poll.Pending:
+                        Poll.Pending
+            )
+            _future_gen_set_drop_src(out_fut.state, src.state)
+            return out_fut
+        val current: Poll<T> = self.poll_result
+        match current:
+            case Poll.Ready(value):
+                Future.from_value(f(value))
+            case Poll.Pending:
+                Future.pending<U>()
+
+    fn then<U>(f: fn(T) -> Future<U>) -> Future<U>:
+        if _future_gen_has_magic(self.state):
+            val src: Future<T> = self
+            val chain = _FutureThenCell(stage: 0, src_state: src.state, next_state: [], next_fut: Future.pending<U>())
+            val out_fut = Future.from_generator(\:
+                if chain.stage == 0:
+                    val sp: Poll<T> = src.poll()
+                    match sp:
+                        case Poll.Ready(value):
+                            var src_drop: Future<T> = src
+                            src_drop.drop()
+                            chain.src_state = []
+                            var next: Future<U> = f(value)
+                            chain.next_fut = next
+                            chain.next_state = next.state
+                            chain.stage = 1
+                            val res: Poll<U> = next.poll()
+                            match res:
+                                case Poll.Ready(_):
+                                    next.drop()
+                                    chain.next_state = []
+                                    chain.next_fut = Future.pending<U>()
+                                    chain.stage = 2
+                                case Poll.Pending:
+                                    ()
+                            res
+                        case Poll.Pending:
+                            Poll.Pending
+                else:
+                    var next: Future<U> = chain.next_fut
+                    val res: Poll<U> = next.poll()
+                    match res:
+                        case Poll.Ready(_):
+                            next.drop()
+                            chain.next_state = []
+                            chain.next_fut = Future.pending<U>()
+                            chain.stage = 2
+                        case Poll.Pending:
+                            ()
+                    res
+            )
+            _future_gen_set_drop_then(out_fut.state, chain)
+            return out_fut
+        val current: Poll<T> = self.poll_result
+        match current:
+            case Poll.Ready(value):
+                f(value)
+            case Poll.Pending:
+                Future.pending<U>()
+
+    me drop():
+        if _future_gen_has_magic(self.state):
+            _future_gen_release_token(self.state)
+            self.state = []
+"""
+
+fn prev_interp(body_src: text) -> text:
+    val full = PREV_STD_PRELUDE + "\n" + body_src + "\nfn main() -> text:\n    run_all()\n"
+    val ast = parse_full_frontend(full, "async_prev.spl", "async_prev", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hl = HirLowering.with_filename("async_prev.spl")
+    val hir = hl.lower_module(ast)
+    if hl.errors.len() > 0:
+        return "hir: " + hl.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(BackendResult.Value(Value.Int(n))): "int:{n}"
+        case Ok(_): "other"
+        case Err(e): "interp: " + e.message
+
+fn prev_native(body_src: text) -> text:
+    val full = PREV_STD_PRELUDE + "\n" + body_src + "\nfn main() -> i64:\n    print run_all()\n    0\n"
+    val prev_harden = env_get_nullable("SIMPLE_MEM_HARDEN") ?? ""
+    val prev_perturb = env_get_nullable("MALLOC_PERTURB_") ?? ""
+    env_set("SIMPLE_MEM_HARDEN", "1")
+    env_set("MALLOC_PERTURB_", "165")
+    val out = aa_run(full)
+    env_set("SIMPLE_MEM_HARDEN", prev_harden)
+    env_set("MALLOC_PERTURB_", prev_perturb)
+    out.trim()
+
+fn prev_calls(b: Block) -> text:
+    var out: [text] = []
+    for s in b.stmts:
+        match s.kind:
+            case Expr(e): out.push(prev_call_name(e))
+            case Val(_, _, e): out.push(prev_call_name(e))
+            case _: ()
+    out.filter(\name: name != "").join(" ")
+
+fn prev_call_name(e: Expr) -> text:
+    match e.kind:
+        case Await(_): "await"
+        case Call(callee, _):
+            match callee.kind:
+                case Ident(name): name
+                case _: ""
+        case MatchCase(_, arms):
+            var out: [text] = []
+            for a in arms: out.push("(" + prev_calls(a.body) + ")")
+            out.join("")
+        case _: ""
+
+val THREE_AWAIT_AND_MUT_VARS = """
+async fn scale(n: i64) -> i64:
+    n * 2
+
+async fn three_step(a: i64, b: i64, c: i64) -> i64:
+    val base = a + 1
+    var acc = 100
+    val x = await scale(base)
+    acc = acc + x + a
+    val mid = b + 2
+    val y = await scale(mid)
+    acc = acc + y
+    val z = await scale(c)
+    acc + z + b + c
+
+fn run_all() -> text:
+    val f = three_step(3, 4, 5)
+    match f.poll():
+        case Poll.Ready(v): "{v}"
+        case Poll.Pending: "pending"
+"""
+
+val NESTED_AND_UNIT_AND_HOIST = """
+var TRACE: [text] = []
+
+async fn leaf(x: i64) -> i64:
+    TRACE.push("leaf:{x}")
+    x + 10
+
+async fn middle(a: i64) -> i64:
+    TRACE.push("mid:start:{a}")
+    val v = await leaf(a)
+    TRACE.push("mid:end:{v}")
+    v * 2
+
+async fn outer(a: i64, b: i64) -> i64:
+    val p = await middle(a)
+    val q = (await leaf(b)) + 1
+    p + q
+
+async fn void_steps(tag: text):
+    TRACE.push("void:before:{tag}")
+    await leaf(1)
+    TRACE.push("void:after:{tag}")
+
+async fn shadowing_names(value: i64, future: i64) -> i64:
+    val first = await leaf(value)
+    val second = await leaf(future)
+    first + second + value + future
+
+async fn assign_and_early_return(a: i64, b: i64) -> i64:
+    if a < 0:
+        return -7
+    var res = 0
+    res = await leaf(a)
+    if b < 0:
+        return res + 1000
+    return await leaf(res + b)
+
+fn run_all() -> text:
+    TRACE = []
+    val r1 = match outer(2, 3).poll():
+        case Poll.Ready(v): v
+        case Poll.Pending: -1
+    val u_ok = match void_steps("ok").poll():
+        case Poll.Ready(_): "U1"
+        case Poll.Pending: "U0"
+    val r2 = match shadowing_names(5, 6).poll():
+        case Poll.Ready(v): v
+        case Poll.Pending: -1
+    val r3 = match assign_and_early_return(-1, 5).poll():
+        case Poll.Ready(v): v
+        case Poll.Pending: -1
+    val r4 = match assign_and_early_return(2, -1).poll():
+        case Poll.Ready(v): v
+        case Poll.Pending: -1
+    val r5 = match assign_and_early_return(2, 3).poll():
+        case Poll.Ready(v): v
+        case Poll.Pending: -1
+    "{r1}|{u_ok}|{r2}|{r3}|{r4}|{r5}|" + TRACE.join(",")
+"""
+
+describe "Prevention: async state machine completeness across HIR interpreter and native LLVM":
+    it "preserves parameters, val locals, and mutated var locals across three sequential awaits":
+        step("base=4->x=8, acc=111, mid=6->y=12, acc=123, z=10, final=123+10+4+5=142")
+        expect(prev_interp(THREE_AWAIT_AND_MUT_VARS)).to_equal("142")
+        val rt_err = aa_build_runtime("async_sm_prev")
+        expect(rt_err).to_equal("")
+        expect(prev_native(THREE_AWAIT_AND_MUT_VARS)).to_equal("142")
+
+    it "handles nested async calls, unit async fn, hoisted sub-expression awaits, early return, and value/future names":
+        step("Verify identical output across HIR interpreter and hardened native LLVM")
+        # outer(2,3): middle(2) -> leaf(2)=12 -> 24; leaf(3)+1 = 14; 24+14 = 38
+        # shadowing_names(5,6): 15 + 16 + 5 + 6 = 42
+        # assign_and_early_return(-1,5)=-7; (2,-1)=1012; (2,3)=leaf(15)=25
+        val expected = "38|U1|42|-7|1012|25|mid:start:2,leaf:2,mid:end:12,leaf:3,void:before:ok,leaf:1,void:after:ok,leaf:5,leaf:6,leaf:2,leaf:2,leaf:15"
+        expect(prev_interp(NESTED_AND_UNIT_AND_HOIST)).to_equal(expected)
+        expect(prev_native(NESTED_AND_UNIT_AND_HOIST)).to_equal(expected)
+
+    it "places statements between two awaits inside the middle resume arm":
+        step("Verify middle statements are emitted in State1 Ready arm before the second await")
+        val src = "async fn steps() -> i64:\n    first()\n    val a = await one()\n    between_one()\n    between_two()\n    val b = await two()\n    third()\n"
+        val module = parse_full_frontend(src, "between.spl", "between", Logger(level: 0))
+        expect(prev_calls(module.functions["poll_steps"].body)).to_equal("(first one)((between_one between_two two)())((third)())")

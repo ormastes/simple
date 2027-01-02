@@ -3,23 +3,11 @@
 # Generates the state enum type for an async function's state machine.
 # Each suspension point gets its own state variant that stores the
 # live variables at that point.
-#
-# Example:
-#   async fn fetch() -> text:
-#       val a = 1
-#       val b = await get_data()  # SP0
-#       val c = await process(b)  # SP1
-#       a + b + c
-#
-#   Generates:
-#   enum FetchState:
-#       State0                              # Initial state
-#       State1(a: i64, fut: Future<Data>)  # After first await
-#       State2(a: i64, b: Data, fut: Future<Result>)  # After second await
 
 use compiler.frontend.parser_types.*
+use compiler.frontend.parser_types_expr.{expr_kind, stmt_kind}
 use compiler.common.dependency.visibility.{Visibility}
-use compiler.frontend.desugar.suspension_analysis.{SuspensionPoint, SuspensionAnalysis}
+use compiler.frontend.desugar.suspension_analysis.{SuspensionPoint, SuspensionAnalysis, stmt_direct_await}
 use compiler.common.diagnostics.span.{Span}
 
 # ================================================================
@@ -27,72 +15,527 @@ use compiler.common.diagnostics.span.{Span}
 # ================================================================
 
 struct StateEnum:
-    """Generated state enum for an async function's state machine.
-
-    Contains:
-    - name: ParserEnum type name (e.g., "FetchState")
-    - variants: List of state variants (State0, State1, ...)
-    - doc_comment: Generated documentation
-    """
+    """Generated state enum for an async function's state machine."""
     name: text
     variants: [StateVariant]
     doc_comment: text
 
 struct StateVariant:
-    """Single variant in a state enum.
-
-    Each variant represents a point in the async function's execution:
-    - State0: Initial state (no fields)
-    - State1..N: After each await (with live variables + future)
-    - StateTerminal: Final state (if needed)
-
-    Fields:
-    - name: Variant name (State0, State1, etc.)
-    - fields: Fields stored in this variant
-    - suspension_point_id: Which suspension point this state follows (nil for State0)
-    - doc_comment: Documentation for this state
-    """
+    """Single variant in a state enum."""
     name: text
     fields: [ParserField]
-    # `i64?`: State0 carries nil here (see `new_variant` below) and
-    # frame_analysis tests it with `!= nil` -- a non-optional scalar slot
-    # cannot hold a nil natively (native_scalar_nil_compare_payload_bits).
+    # `i64?`: State0 carries None here and frame_analysis tests it with
+    # `!= nil` -- a non-optional scalar slot cannot hold absence natively.
     has_suspension_point_id: bool
     suspension_point_id: i64?
     doc_comment: text
+
+pub struct AsyncTypeEnv:
+    """Module-local type lookup table used to give state enum fields concrete
+    AST types whenever module declarations determine them."""
+    fn_returns: Dict<text, Type>
+    generic_fn_defs: Dict<text, ParserFunction>
+    method_returns: Dict<text, Type>
+    field_types: Dict<text, Type>
+    nominal_types: Dict<text, bool>
+    caller_tp_names: Dict<text, bool>
+
+# ================================================================
+# Module Type Environment & Local Type Inference
+# ================================================================
+
+pub fn empty_async_type_env() -> AsyncTypeEnv:
+    AsyncTypeEnv(
+        fn_returns: {},
+        generic_fn_defs: {},
+        method_returns: {},
+        field_types: {},
+        nominal_types: {},
+        caller_tp_names: {}
+    )
+
+fn with_caller_type_params(env: AsyncTypeEnv, type_params: [ParserTypeParam]) -> AsyncTypeEnv:
+    var tps: Dict<text, bool> = {}
+    for tp in type_params:
+        tps[tp.name] = true
+    AsyncTypeEnv(
+        fn_returns: env.fn_returns,
+        generic_fn_defs: env.generic_fn_defs,
+        method_returns: env.method_returns,
+        field_types: env.field_types,
+        nominal_types: env.nominal_types,
+        caller_tp_names: tps
+    )
+
+fn unit_ast_type(span: Span) -> Type:
+    Type(kind: TypeKind.Tuple([]), span: span)
+
+fn effective_fn_return_type_raw(func: ParserFunction) -> Type?:
+    if func.is_async:
+        val inner = if func.has_return_type: func.return_type else: unit_ast_type(func.span)
+        return Some(Type(kind: TypeKind.Named("Future", [inner]), span: func.span))
+    if func.has_return_type:
+        return Some(func.return_type)
+    None
+
+fn effective_fn_return_type(func: ParserFunction) -> Type?:
+    if func.type_params.len() > 0:
+        return None
+    effective_fn_return_type_raw(func)
+
+pub fn build_async_type_env(module: ParserModule) -> AsyncTypeEnv:
+    """Collect module-local function, method, and field types. Generic
+    functions are stored separately for argument-unified substitution so
+    unsubstituted type parameters never leak into non-generic state enums."""
+    var fn_returns: Dict<text, Type> = {}
+    var generic_fn_defs: Dict<text, ParserFunction> = {}
+    var method_returns: Dict<text, Type> = {}
+    var field_types: Dict<text, Type> = {}
+    var nominal_types: Dict<text, bool> = {}
+
+    for fname in module.function_order:
+        val func: ParserFunction = module.functions[fname]
+        if func.type_params.len() == 0:
+            if val ret = effective_fn_return_type(func):
+                fn_returns[fname] = ret
+        else:
+            generic_fn_defs[fname] = func
+
+    for cname in module.classes.keys():
+        val cls: ParserClass = module.classes[cname]
+        if cls.type_params.len() == 0:
+            nominal_types[cname] = true
+            for field in cls.fields:
+                field_types["{cname}.{field.name}"] = field.type_
+            for mname in cls.methods.keys():
+                val mfn: ParserFunction = cls.methods[mname]
+                if mfn.type_params.len() == 0:
+                    if val ret = effective_fn_return_type(mfn):
+                        method_returns["{cname}.{mname}"] = ret
+
+    for sname in module.structs.keys():
+        val st: ParserStruct = module.structs[sname]
+        if st.type_params.len() == 0:
+            nominal_types[sname] = true
+            for field in st.fields:
+                field_types["{sname}.{field.name}"] = field.type_
+
+    for ename in module.enums.keys():
+        val en: ParserEnum = module.enums[ename]
+        if en.type_params.len() == 0:
+            nominal_types[ename] = true
+
+    for imp in module.impls:
+        if imp.type_params.len() > 0:
+            continue
+        val owner_name = match imp.type_.kind:
+            case TypeKind.Named(n, args):
+                if args.len() == 0: n else: ""
+            case _: ""
+        if owner_name != "" and nominal_types.contains(owner_name):
+            for mname in imp.methods.keys():
+                val mfn: ParserFunction = imp.methods[mname]
+                if mfn.type_params.len() == 0:
+                    if val ret = effective_fn_return_type(mfn):
+                        method_returns["{owner_name}.{mname}"] = ret
+
+    AsyncTypeEnv(
+        fn_returns: fn_returns,
+        generic_fn_defs: generic_fn_defs,
+        method_returns: method_returns,
+        field_types: field_types,
+        nominal_types: nominal_types,
+        caller_tp_names: {}
+    )
+
+fn unify_generic_type_pattern(
+    pattern_ty: Type,
+    actual_ty: Type,
+    tp_set: Dict<text, bool>,
+    subst: Dict<text, Type>
+) -> Dict<text, Type>:
+    var out = subst
+    match pattern_ty.kind:
+        case TypeKind.Named(pname, pargs):
+            if pargs.len() == 0 and tp_set.contains(pname):
+                if not out.contains(pname):
+                    out[pname] = actual_ty
+                return out
+            match actual_ty.kind:
+                case TypeKind.Named(aname, aargs):
+                    if aname == pname and pargs.len() == aargs.len():
+                        var i = 0
+                        while i < pargs.len():
+                            out = unify_generic_type_pattern(pargs[i], aargs[i], tp_set, out)
+                            i = i + 1
+                case _: ()
+        case TypeKind.Tuple(pele):
+            match actual_ty.kind:
+                case TypeKind.Tuple(aele):
+                    if pele.len() == aele.len():
+                        var i = 0
+                        while i < pele.len():
+                            out = unify_generic_type_pattern(pele[i], aele[i], tp_set, out)
+                            i = i + 1
+                case _: ()
+        case TypeKind.Array(pe, _):
+            match actual_ty.kind:
+                case TypeKind.Array(ae, _):
+                    out = unify_generic_type_pattern(pe, ae, tp_set, out)
+                case _: ()
+        case TypeKind.Optional(pi):
+            match actual_ty.kind:
+                case TypeKind.Optional(ai):
+                    out = unify_generic_type_pattern(pi, ai, tp_set, out)
+                case _: ()
+        case _: ()
+    out
+
+fn substitute_ast_type(ty: Type, subst: Dict<text, Type>) -> Type:
+    match ty.kind:
+        case TypeKind.Named(name, args):
+            if args.len() == 0 and subst.contains(name):
+                return subst[name]
+            var nargs: [Type] = []
+            for a in args:
+                nargs.push(substitute_ast_type(a, subst))
+            Type(kind: TypeKind.Named(name, nargs), span: ty.span)
+        case TypeKind.Tuple(elems):
+            var ne: [Type] = []
+            for e in elems:
+                ne.push(substitute_ast_type(e, subst))
+            Type(kind: TypeKind.Tuple(ne), span: ty.span)
+        case TypeKind.Array(elem, sz):
+            Type(kind: TypeKind.Array(substitute_ast_type(elem, subst), sz), span: ty.span)
+        case TypeKind.Optional(inner):
+            Type(kind: TypeKind.Optional(substitute_ast_type(inner, subst)), span: ty.span)
+        case _:
+            ty
+
+fn type_mentions_unbound_param(ty: Type, unbound: Dict<text, bool>) -> bool:
+    match ty.kind:
+        case TypeKind.Named(name, args):
+            if args.len() == 0 and unbound.contains(name):
+                return true
+            for a in args:
+                if type_mentions_unbound_param(a, unbound):
+                    return true
+            false
+        case TypeKind.Tuple(elems):
+            for e in elems:
+                if type_mentions_unbound_param(e, unbound):
+                    return true
+            false
+        case TypeKind.Array(elem, _):
+            type_mentions_unbound_param(elem, unbound)
+        case TypeKind.Optional(inner):
+            type_mentions_unbound_param(inner, unbound)
+        case _:
+            false
+
+fn infer_generic_call_return_type(
+    gfn: ParserFunction,
+    args: [CallArg],
+    var_types: Dict<text, Type>,
+    env: AsyncTypeEnv
+) -> Type?:
+    val raw_ret_opt = effective_fn_return_type_raw(gfn)
+    if val raw_ret = raw_ret_opt:
+        var tp_set: Dict<text, bool> = {}
+        for tp in gfn.type_params:
+            tp_set[tp.name] = true
+        var subst: Dict<text, Type> = {}
+        var i = 0
+        while i < gfn.params.len() and i < args.len():
+            val p = gfn.params[i]
+            if p.has_type_:
+                if val aty = infer_expr_ast_type(args[i].value, var_types, env):
+                    subst = unify_generic_type_pattern(p.type_, aty, tp_set, subst)
+            i = i + 1
+        var unbound: Dict<text, bool> = {}
+        for tp in gfn.type_params:
+            if not subst.contains(tp.name):
+                unbound[tp.name] = true
+        val substituted = substitute_ast_type(raw_ret, subst)
+        # In Simple's erased-generics MIR, a generic function returning `Future<T>`
+        # produces an erased `Future<T>` at call sites, not a specialized
+        # `Future<i64>`. Only keep the substituted `Future<...>` type when its
+        # inner type is itself a type parameter in the caller's scope; for
+        # concrete call sites (e.g. `make_gen_fut<i64>(...)`), return None so
+        # the state enum uses the erased `Future<any>` fallback that matches MIR.
+        if not type_mentions_unbound_param(substituted, unbound) and type_is_concrete_ast(substituted):
+            if val inner = unwrap_future_inner_type(substituted):
+                match inner.kind:
+                    case TypeKind.Named(iname, iargs):
+                        if iargs.len() == 0 and env.caller_tp_names.contains(iname):
+                            return Some(substituted)
+                    case _: ()
+                return None
+            return Some(substituted)
+    None
+
+pub fn unwrap_future_inner_type(ty: Type) -> Type?:
+    match ty.kind:
+        case TypeKind.Named(name, args):
+            if name == "Future" and args.len() == 1:
+                return Some(args[0])
+        case _: ()
+    None
+
+fn type_is_concrete_ast(ty: Type) -> bool:
+    match ty.kind:
+        case TypeKind.Infer | TypeKind.Error: false
+        case TypeKind.Named(name, args):
+            if name == "any" or name == "Any":
+                return false
+            for a in args:
+                if not type_is_concrete_ast(a):
+                    return false
+            true
+        case TypeKind.Tuple(elems):
+            for e in elems:
+                if not type_is_concrete_ast(e):
+                    return false
+            true
+        case TypeKind.Array(elem, _):
+            type_is_concrete_ast(elem)
+        case TypeKind.Optional(inner):
+            type_is_concrete_ast(inner)
+        case _: true
+
+pub fn infer_expr_ast_type(expr: Expr, var_types: Dict<text, Type>, env: AsyncTypeEnv) -> Type?:
+    match expr_kind(expr):
+        case ExprKind.IntLit(_):
+            Some(Type(kind: TypeKind.Named("i64", []), span: expr.span))
+        case ExprKind.FloatLit(_) | ExprKind.FloatLexeme(_):
+            Some(Type(kind: TypeKind.Named("f64", []), span: expr.span))
+        case ExprKind.BoolLit(_):
+            Some(Type(kind: TypeKind.Named("bool", []), span: expr.span))
+        case ExprKind.StringLit(_, _):
+            Some(Type(kind: TypeKind.Named("text", []), span: expr.span))
+        case ExprKind.TupleLit(elems):
+            if elems.len() == 0:
+                return Some(unit_ast_type(expr.span))
+            var elem_types: [Type] = []
+            for e in elems:
+                if val et = infer_expr_ast_type(e, var_types, env):
+                    elem_types.push(et)
+                else:
+                    return None
+            Some(Type(kind: TypeKind.Tuple(elem_types), span: expr.span))
+        case ExprKind.ArrayLit(elems):
+            if elems.len() > 0:
+                if val et = infer_expr_ast_type(elems[0], var_types, env):
+                    return Some(Type(kind: TypeKind.Array(et, None), span: expr.span))
+            None
+        case ExprKind.Ident(name):
+            if var_types.contains(name):
+                val vt = var_types[name]
+                if type_is_concrete_ast(vt):
+                    return Some(vt)
+            None
+        case ExprKind.Cast(_, ty):
+            if type_is_concrete_ast(ty): Some(ty) else: None
+        case ExprKind.Await(fut):
+            if val fut_ty = infer_expr_ast_type(fut, var_types, env):
+                return unwrap_future_inner_type(fut_ty)
+            None
+        case ExprKind.Unary(op, inner):
+            match op:
+                case UnaryOp.Not:
+                    Some(Type(kind: TypeKind.Named("bool", []), span: expr.span))
+                case _:
+                    infer_expr_ast_type(inner, var_types, env)
+        case ExprKind.Binary(op, left, right):
+            match op:
+                case BinOp.Eq | BinOp.NotEq | BinOp.Lt | BinOp.LtEq | BinOp.Gt | BinOp.GtEq | BinOp.And | BinOp.Or | BinOp.In | BinOp.NotIn | BinOp.Is | BinOp.IsNot:
+                    return Some(Type(kind: TypeKind.Named("bool", []), span: expr.span))
+                case _: ()
+            if val lt = infer_expr_ast_type(left, var_types, env):
+                return Some(lt)
+            infer_expr_ast_type(right, var_types, env)
+        case ExprKind.StructLit(struct_name, _):
+            if env.nominal_types.contains(struct_name):
+                return Some(Type(kind: TypeKind.Named(struct_name, []), span: expr.span))
+            None
+        case ExprKind.Call(callee, args):
+            match expr_kind(callee):
+                case ExprKind.Ident(fn_name):
+                    if env.fn_returns.contains(fn_name):
+                        return Some(env.fn_returns[fn_name])
+                    if env.generic_fn_defs.contains(fn_name):
+                        return infer_generic_call_return_type(env.generic_fn_defs[fn_name], args, var_types, env)
+                    if env.nominal_types.contains(fn_name):
+                        return Some(Type(kind: TypeKind.Named(fn_name, []), span: expr.span))
+                case _: ()
+            None
+        case ExprKind.MethodCall(recv, method_name, args):
+            match expr_kind(recv):
+                case ExprKind.Ident(owner_name):
+                    if owner_name == "Future" and method_name == "from_value" and args.len() == 1:
+                        if val inner = infer_expr_ast_type(args[0].value, var_types, env):
+                            return Some(Type(kind: TypeKind.Named("Future", [inner]), span: expr.span))
+                    val key = "{owner_name}.{method_name}"
+                    if env.method_returns.contains(key):
+                        return Some(env.method_returns[key])
+                case _: ()
+            if val recv_ty = infer_expr_ast_type(recv, var_types, env):
+                match recv_ty.kind:
+                    case TypeKind.Named(owner_name, _):
+                        val key = "{owner_name}.{method_name}"
+                        if env.method_returns.contains(key):
+                            return Some(env.method_returns[key])
+                    case _: ()
+            None
+        case ExprKind.Field(recv, field_name):
+            if val recv_ty = infer_expr_ast_type(recv, var_types, env):
+                match recv_ty.kind:
+                    case TypeKind.Named(owner_name, _):
+                        val key = "{owner_name}.{field_name}"
+                        if env.field_types.contains(key):
+                            return Some(env.field_types[key])
+                    case _: ()
+            None
+        case ExprKind.If(_, then_b, _):
+            if then_b.stmts.len() > 0:
+                val last_s = then_b.stmts[then_b.stmts.len() - 1]
+                match stmt_kind(last_s):
+                    case StmtKind.Expr(e): return infer_expr_ast_type(e, var_types, env)
+                    case _: ()
+            None
+        case _:
+            None
+
+fn snapshot_var_types(var_types: Dict<text, Type>, names: [text]) -> Dict<text, Type>:
+    var snap: Dict<text, Type> = {}
+    for n in names:
+        if var_types.contains(n):
+            snap[n] = var_types[n]
+    snap
+
+pub fn infer_async_state_types(
+    func: ParserFunction,
+    norm_body: Block,
+    analysis: SuspensionAnalysis,
+    env: AsyncTypeEnv
+) -> ([Dict<text, Type>], [Type?]):
+    """Infer concrete AST types for parameters, local variables (snapshotted
+    per suspension point to preserve variable shadowing with different types),
+    and awaited future payload elements across a normalized async body."""
+    val scoped_env = with_caller_type_params(env, func.type_params)
+    var var_types: Dict<text, Type> = {}
+    for param in func.params:
+        if param.has_type_ and type_is_concrete_ast(param.type_):
+            var_types[param.name] = param.type_
+        else:
+            var_types[param.name] = make_any_type(param.span)
+
+    var sp_var_snapshots: [Dict<text, Type>] = []
+    var sp_elem_types: [Type?] = []
+    var sp_idx: i64 = 0
+    val total = norm_body.stmts.len()
+    var idx: i64 = 0
+    while idx < total:
+        val stmt = norm_body.stmts[idx]
+        if val fut = stmt_direct_await(stmt):
+            # Snapshot live variable types AT this suspension point BEFORE
+            # any binding introduced by this statement or later shadowing.
+            val live_names = if sp_idx < analysis.suspension_points.len():
+                analysis.suspension_points[sp_idx].live_variables
+            else:
+                []
+            sp_var_snapshots.push(snapshot_var_types(var_types, live_names))
+            sp_idx = sp_idx + 1
+
+            var elem_opt: Type? = None
+            # 1. Explicit annotation on `val x: T = await fut` / `var x: T = await fut`
+            match stmt_kind(stmt):
+                case StmtKind.Val(_, ty_opt, _):
+                    if val t = ty_opt:
+                        if type_is_concrete_ast(t):
+                            elem_opt = Some(t)
+                case StmtKind.Var(_, ty_opt, _):
+                    if val t = ty_opt:
+                        if type_is_concrete_ast(t):
+                            elem_opt = Some(t)
+                case StmtKind.Assign(target, _, _):
+                    if val t = infer_expr_ast_type(target, var_types, scoped_env):
+                        if type_is_concrete_ast(t):
+                            elem_opt = Some(t)
+                case _: ()
+            # 2. Infer from the awaited future expression itself
+            if elem_opt == None:
+                if val fut_ty = infer_expr_ast_type(fut, var_types, scoped_env):
+                    if val inner = unwrap_future_inner_type(fut_ty):
+                        if type_is_concrete_ast(inner):
+                            elem_opt = Some(inner)
+            # 3. If this await is the function's return value, use func.return_type
+            if elem_opt == None:
+                val is_return_await = match stmt_kind(stmt):
+                    case StmtKind.Return(_): true
+                    case StmtKind.Expr(_): idx == total - 1
+                    case _: false
+                if is_return_await and func.has_return_type and type_is_concrete_ast(func.return_type):
+                    elem_opt = Some(func.return_type)
+            sp_elem_types.push(elem_opt)
+
+            # Update var_types for any binding introduced by this await statement
+            # (overwrite stale pre-shadow type with `any` if unknown!).
+            match stmt_kind(stmt):
+                case StmtKind.Val(name, _, _):
+                    if val t = elem_opt:
+                        var_types[name] = t
+                    else:
+                        var_types[name] = make_any_type(stmt.span)
+                case StmtKind.Var(name, _, _):
+                    if val t = elem_opt:
+                        var_types[name] = t
+                    else:
+                        var_types[name] = make_any_type(stmt.span)
+                case _: ()
+        else:
+            match stmt_kind(stmt):
+                case StmtKind.Val(name, ty_opt, value):
+                    var resolved = false
+                    if val t = ty_opt:
+                        if type_is_concrete_ast(t):
+                            var_types[name] = t
+                            resolved = true
+                    if not resolved:
+                        if val inferred = infer_expr_ast_type(value, var_types, scoped_env):
+                            if type_is_concrete_ast(inferred):
+                                var_types[name] = inferred
+                                resolved = true
+                    if not resolved:
+                        var_types[name] = make_any_type(stmt.span)
+                case StmtKind.Var(name, ty_opt, val_opt):
+                    var resolved = false
+                    if val t = ty_opt:
+                        if type_is_concrete_ast(t):
+                            var_types[name] = t
+                            resolved = true
+                    if not resolved:
+                        if val value = val_opt:
+                            if val inferred = infer_expr_ast_type(value, var_types, scoped_env):
+                                if type_is_concrete_ast(inferred):
+                                    var_types[name] = inferred
+                                    resolved = true
+                    if not resolved:
+                        var_types[name] = make_any_type(stmt.span)
+                case _: ()
+        idx = idx + 1
+
+    (sp_var_snapshots, sp_elem_types)
 
 # ================================================================
 # State ParserEnum Generation
 # ================================================================
 
 fn generate_state_enum(func_name: text, analysis: SuspensionAnalysis) -> StateEnum:
-    """Generate state enum for an async function.
-
-    Creates enum with:
-    - State0 (initial, no fields)
-    - State1..N (one per suspension point, with live variables + future)
-
-    Args:
-        func_name: Name of async function (used for enum name)
-        analysis: Suspension point analysis result
-
-    Returns:
-        Generated StateEnum
-
-    Example:
-        func_name = "fetch"
-        analysis = SuspensionAnalysis(suspension_points: [sp0, sp1], ...)
-
-        Returns: StateEnum(
-            name: "FetchState",
-            variants: [State0, State1, State2]
-        )
-    """
+    """Generate state enum for an async function (compatibility entrypoint)."""
     val enum_name = "{func_name}State"
+    var variants: [StateVariant] = []
 
-    var variants = []
-
-    # State0: Initial state (no fields)
     variants = variants.push(StateVariant(
         name: "State0",
         fields: [],
@@ -101,12 +544,10 @@ fn generate_state_enum(func_name: text, analysis: SuspensionAnalysis) -> StateEn
         doc_comment: "Initial state (before first await)"
     ))
 
-    # State1..N: One state per suspension point
     for sp in analysis.suspension_points:
         val state_name = "State{sp.id + 1}"
         val fields = generate_state_fields(sp)
         val doc = generate_state_doc(sp)
-
         variants = variants.push(StateVariant(
             name: state_name,
             fields: fields,
@@ -116,61 +557,73 @@ fn generate_state_enum(func_name: text, analysis: SuspensionAnalysis) -> StateEn
         ))
 
     val doc = generate_enum_doc(func_name, analysis)
+    StateEnum(name: enum_name, variants: variants, doc_comment: doc)
 
-    StateEnum(
-        name: enum_name,
-        variants: variants,
-        doc_comment: doc
-    )
+pub fn generate_state_enum_for_func(
+    func: ParserFunction,
+    analysis: SuspensionAnalysis,
+    sp_var_snapshots: [Dict<text, Type>],
+    sp_elem_types: [Type?]
+) -> StateEnum:
+    """Generate typed state enum for an async function, including parameter
+    fields on State0 and per-suspension-point snapshotted live-variable +
+    future fields on State1..N."""
+    val enum_name = "{func.name}State"
+    var variants: [StateVariant] = []
 
-fn generate_state_fields(sp: SuspensionPoint) -> [ParserField]:
-    """Generate fields for a state variant.
+    # State0: Initial state carries function parameters (empty Unit variant if 0 params)
+    var state0_fields: [ParserField] = []
+    for param in func.params:
+        val ptype = if param.has_type_ and type_is_concrete_ast(param.type_):
+            param.type_
+        else:
+            make_any_type(param.span)
+        state0_fields.push(make_state_field(param.name, ptype, param.span))
 
-    Each state needs to store:
-    1. Live variables from before the suspension point
-    2. The future being awaited (to poll it when resuming)
+    variants = variants.push(StateVariant(
+        name: "State0",
+        fields: state0_fields,
+        has_suspension_point_id: false,
+        suspension_point_id: None,
+        doc_comment: "Initial state (before first await)"
+    ))
 
-    Args:
-        sp: Suspension point
+    # State1..N: One state per suspension point
+    var sp_idx: i64 = 0
+    for sp in analysis.suspension_points:
+        val state_name = "State{sp.id + 1}"
+        val snap: Dict<text, Type> = if sp_idx < sp_var_snapshots.len(): sp_var_snapshots[sp_idx] else: {}
+        val elem_opt: Type? = if sp_idx < sp_elem_types.len(): sp_elem_types[sp_idx] else: None
+        val fields = generate_typed_state_fields(sp, snap, elem_opt)
+        val doc = generate_state_doc(sp)
+        variants = variants.push(StateVariant(
+            name: state_name,
+            fields: fields,
+            has_suspension_point_id: true,
+            suspension_point_id: Some(sp.id),
+            doc_comment: doc
+        ))
+        sp_idx = sp_idx + 1
 
-    Returns:
-        List of fields for the state variant
+    val doc = generate_enum_doc(func.name, analysis)
+    StateEnum(name: enum_name, variants: variants, doc_comment: doc)
 
-    Example:
-        sp has live_variables: ["a", "b"]
-        Returns: [
-            ParserField(name: "a", type: <inferred>),
-            ParserField(name: "b", type: <inferred>),
-            ParserField(name: "future", type: Future<T>)
-        ]
-    """
-    var fields = []
+pub fn state_variant_future_field_name(variant: StateVariant) -> text:
+    """Return the field name holding the awaited future in a resume state variant."""
+    if variant.fields.len() == 0:
+        return "future"
+    variant.fields[variant.fields.len() - 1].name
 
-    val no_default = Expr(kind: ExprKind.NilLit, span: sp.span)
+fn choose_future_field_name(live_vars: [text]) -> text:
+    if live_vars.contains("future"):
+        return "__async_future"
+    "future"
 
-    # Add fields for live variables
-    for var_name in sp.live_variables:
-        # For now, use generic Type - type inference will fill in actual types
-        val field = ParserField(
-            name: var_name,
-            type_: make_inferred_type(sp.span),
-            has_default: false,
-            default: no_default,
-            visibility: Visibility.Private,
-            is_public: false,
-            is_volatile: false,
-            has_bits: false,
-            bits: 0,
-            has_fixed_address: false,
-            fixed_address: 0,
-            span: sp.span
-        )
-        fields = fields.push(field)
-
-    # Add field for the future being awaited
-    val future_field = ParserField(
-        name: "future",
-        type_: make_future_type(sp.span),
+fn make_state_field(name: text, ty: Type, span: Span) -> ParserField:
+    val no_default = Expr(kind: ExprKind.NilLit, span: span)
+    ParserField(
+        name: name,
+        type_: ty,
         has_default: false,
         default: no_default,
         visibility: Visibility.Private,
@@ -180,91 +633,88 @@ fn generate_state_fields(sp: SuspensionPoint) -> [ParserField]:
         bits: 0,
         has_fixed_address: false,
         fixed_address: 0,
-        span: sp.span
+        span: span
     )
-    fields = fields.push(future_field)
 
+fn generate_state_fields(sp: SuspensionPoint) -> [ParserField]:
+    var fields: [ParserField] = []
+    for var_name in sp.live_variables:
+        fields = fields.push(make_state_field(var_name, make_any_type(sp.span), sp.span))
+    val fut_name = choose_future_field_name(sp.live_variables)
+    fields = fields.push(make_state_field(fut_name, make_any_type(sp.span), sp.span))
+    fields
+
+fn generate_typed_state_fields(
+    sp: SuspensionPoint,
+    var_types: Dict<text, Type>,
+    elem_opt: Type?
+) -> [ParserField]:
+    var fields: [ParserField] = []
+    for var_name in sp.live_variables:
+        val field_ty = if var_types.contains(var_name): var_types[var_name] else: make_any_type(sp.span)
+        fields = fields.push(make_state_field(var_name, field_ty, sp.span))
+    val fut_name = choose_future_field_name(sp.live_variables)
+    val fut_ty = if val elem_ty = elem_opt:
+        Type(kind: TypeKind.Named("Future", [elem_ty]), span: sp.span)
+    else:
+        make_any_type(sp.span)
+    fields = fields.push(make_state_field(fut_name, fut_ty, sp.span))
     fields
 
 fn generate_state_doc(sp: SuspensionPoint) -> text:
-    """Generate documentation for a state variant.
-
-    Args:
-        sp: Suspension point
-
-    Returns:
-        Documentation string
-
-    Example:
-        "State after await #0 (live variables: a, b)"
-    """
     val live_vars = sp.live_variables.join(", ")
     "State after await #{sp.id} (live variables: {live_vars})"
 
 fn generate_enum_doc(func_name: text, analysis: SuspensionAnalysis) -> text:
-    """Generate documentation for the state enum.
-
-    Args:
-        func_name: ParserFunction name
-        analysis: Suspension analysis
-
-    Returns:
-        Documentation string
-    """
     val num_states = analysis.total_states
     val num_awaits = analysis.suspension_points.len()
-
     "State machine for async function '{func_name}'. Contains {num_states} states for {num_awaits} suspension points."
 
 # ================================================================
 # AST Generation Helpers
 # ================================================================
 
+pub fn make_any_type(span: Span) -> Type:
+    """Create `any` type placeholder for fields whose concrete type is unknown."""
+    Type(
+        kind: TypeKind.Named("any", []),
+        span: span
+    )
+
+pub fn type_param_args(type_params: [ParserTypeParam], span: Span) -> [Type]:
+    var args: [Type] = []
+    for tp in type_params:
+        args.push(Type(kind: TypeKind.Named(tp.name, []), span: span))
+    args
+
 fn make_inferred_type(span: Span) -> Type:
-    """Create a type that will be inferred by type checker.
-
-    Args:
-        span: Source location
-
-    Returns:
-        Inferred type placeholder
-    """
     Type(
         kind: TypeKind.Infer,
         span: span
     )
 
 fn make_future_type(span: Span) -> Type:
-    """Create Future<T> type with inferred T.
-
-    Args:
-        span: Source location
-
-    Returns:
-        Future<Inferred> type
-    """
     Type(
         kind: TypeKind.Named(
             "Future",
-            [make_inferred_type(span)]
+            [make_any_type(span)]
         ),
         span: span
     )
 
 # ================================================================
-# State ParserEnum Conversion to AST
+# State ParserEnum & StateBox ParserClass Conversion to AST
 # ================================================================
 
 fn state_enum_to_ast(state_enum: StateEnum, span: Span) -> ParserEnum:
-    """Convert StateEnum to AST ParserEnum node.
+    state_enum_to_ast_with_type_params(state_enum, [], span)
 
-    Args:
-        state_enum: Generated state enum
-        span: Source location
-
-    Returns:
-        AST ParserEnum node ready for insertion into module
-    """
+pub fn state_enum_to_ast_with_type_params(
+    state_enum: StateEnum,
+    type_params: [ParserTypeParam],
+    span: Span
+) -> ParserEnum:
+    """Convert StateEnum to AST ParserEnum node, preserving generic type params."""
     var ast_variants: [Variant] = []
 
     for variant in state_enum.variants:
@@ -283,14 +733,80 @@ fn state_enum_to_ast(state_enum: StateEnum, span: Span) -> ParserEnum:
 
     ParserEnum(
         name: state_enum.name,
-        type_params: [],
+        type_params: type_params,
         variants: ast_variants,
         visibility: Visibility.Private,
-        is_public: false,  # State enum is implementation detail
+        is_public: false,
         has_doc_comment: true,
         doc_comment: state_enum.doc_comment,
         span: span,
         attributes: []
+    )
+
+pub fn state_box_class_to_ast(state_enum: StateEnum, box_name: text, span: Span) -> ParserClass:
+    state_box_class_to_ast_with_type_params(state_enum, [], box_name, span)
+
+pub fn state_box_class_to_ast_with_type_params(
+    state_enum: StateEnum,
+    type_params: [ParserTypeParam],
+    box_name: text,
+    span: Span
+) -> ParserClass:
+    """Generate the mutable heap-backed state holder class for a generator future:
+        class __<func>StateBox<T...>:
+            state: <StateEnum><T...>?
+            stage: i64
+
+    Using `<StateEnum>?` lets the driver assign `__box.state = None` immediately
+    upon completion so captured live variables and awaited sub-futures are
+    released without adding a Done arm to poll_<func>.
+    """
+    val no_default = Expr(kind: ExprKind.NilLit, span: span)
+    val state_ty = Type(
+        kind: TypeKind.Optional(
+            Type(kind: TypeKind.Named(state_enum.name, type_param_args(type_params, span)), span: span)
+        ),
+        span: span
+    )
+    val state_field = ParserField(
+        name: "state",
+        type_: state_ty,
+        has_default: false,
+        default: no_default,
+        visibility: Visibility.Public,
+        is_public: true,
+        is_volatile: false,
+        has_bits: false,
+        bits: 0,
+        has_fixed_address: false,
+        fixed_address: 0,
+        span: span
+    )
+    val stage_field = ParserField(
+        name: "stage",
+        type_: Type(kind: TypeKind.Named("i64", []), span: span),
+        has_default: false,
+        default: no_default,
+        visibility: Visibility.Public,
+        is_public: true,
+        is_volatile: false,
+        has_bits: false,
+        bits: 0,
+        has_fixed_address: false,
+        fixed_address: 0,
+        span: span
+    )
+    ParserClass(
+        name: box_name,
+        type_params: type_params,
+        fields: [state_field, stage_field],
+        methods: {},
+        visibility: Visibility.Private,
+        is_public: false,
+        has_doc_comment: false,
+        doc_comment: "",
+        attributes: [],
+        span: span
     )
 
 # ================================================================
@@ -298,20 +814,6 @@ fn state_enum_to_ast(state_enum: StateEnum, span: Span) -> ParserEnum:
 # ================================================================
 
 fn format_state_enum(state_enum: StateEnum) -> text:
-    """Format state enum for debugging.
-
-    Args:
-        state_enum: State enum to format
-
-    Returns:
-        Human-readable string representation
-
-    Example output:
-        enum FetchState:
-            State0  // Initial state
-            State1(a: i64, future: Future<Data>)  // After await #0
-            State2(a: i64, b: Data, future: Future<Result>)  // After await #1
-    """
     var lines: [text] = []
     lines = lines.push("enum {state_enum.name}:")
 
@@ -327,6 +829,52 @@ fn format_state_enum(state_enum: StateEnum) -> text:
 
     lines.join("\n")
 
+fn state_enum_has_any_field(state_enum: StateEnum) -> bool:
+    for v in state_enum.variants:
+        for f in v.fields:
+            if not type_is_concrete_ast(f.type_):
+                return true
+    false
+
+pub fn finalize_state_enum_type_params(
+    state_enum: StateEnum,
+    type_params: [ParserTypeParam]
+) -> (StateEnum, [ParserTypeParam]):
+    """Keep generic type parameters on StateEnum/StateBox when every payload
+    field is resolved; if any variant fell back to `any` (e.g. an opaque
+    imported future), erase the enum's own type parameters to `any` so HIR
+    generic enum pattern substitution never rejects an `any` slot."""
+    if type_params.len() == 0:
+        return (state_enum, [])
+    if not state_enum_has_any_field(state_enum):
+        return (state_enum, type_params)
+    var erase_subst: Dict<text, Type> = {}
+    for tp in type_params:
+        erase_subst[tp.name] = make_any_type(tp.span)
+    var new_variants: [StateVariant] = []
+    for v in state_enum.variants:
+        var new_fields: [ParserField] = []
+        for f in v.fields:
+            val nty = substitute_ast_type(f.type_, erase_subst)
+            new_fields.push(make_state_field(f.name, nty, f.span))
+        new_variants.push(StateVariant(
+            name: v.name,
+            fields: new_fields,
+            has_suspension_point_id: v.has_suspension_point_id,
+            suspension_point_id: v.suspension_point_id,
+            doc_comment: v.doc_comment
+        ))
+    (
+        StateEnum(name: state_enum.name, variants: new_variants, doc_comment: state_enum.doc_comment),
+        []
+    )
+
 # ================================================================
 # Exports
 # ================================================================
+
+export StateEnum, StateVariant, AsyncTypeEnv
+export empty_async_type_env, build_async_type_env, infer_async_state_types, infer_expr_ast_type, unwrap_future_inner_type
+export generate_state_enum_for_func, finalize_state_enum_type_params, state_enum_to_ast_with_type_params
+export state_box_class_to_ast, state_box_class_to_ast_with_type_params
+export state_variant_future_field_name, make_any_type, type_param_args
