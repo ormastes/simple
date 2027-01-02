@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 7 | 7 | 0 | 0 |
+| 9 | 9 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -36,11 +36,12 @@ rear-view mirrors, shop windows or polished walls.
 2. Name its node: `engine.reference.mirrors = [node]`.
 3. Draw with `render_scene(camera)`.
 4. Check that `engine.reference.refused_mirrors` is empty. It lists mirrors that were drawn
-   as ordinary surfaces, because their mesh is not flat or their material not PBR.
+   as ordinary surfaces, because they have no flat mesh with a PBR material.
 
 A mirror shows everything on the side you look at it from, also what the camera itself cannot
 see: behind a wall, outside the view or behind the camera. Picking a mirror's pixel gives the
-mirror, not the object in it.
+mirror, not the object in it. What lies beyond the far distance of the camera, measured along
+the way over the mirror, is missing.
 
 ## Compatibility and limitations
 
@@ -48,7 +49,7 @@ Covers the CPU reference renderer that `Engine3D` uses for PBR materials; the GP
 renderer ignores `mirrors`. Each visible mirror draws the scene once more, and shades only the
 pixels it covers. Unsupported: curved or blurred mirrors (`roughness` changes the highlight of
 lights only), a reflection in a mirror seen in another mirror, light that a mirror throws onto
-other things, and seeing through glass. What a mirror shows goes through the tone curve of PBR
+other things, and seeing through glass. A normal map bends the light of lamps, not the picture. What a mirror shows goes through the tone curve of PBR
 materials, so a Phong or Unlit object looks somewhat different there than directly. Where a
 mirror shows no object, it shows `engine.reference.background`.
 
@@ -190,6 +191,71 @@ scene.engine.destroy()
 
 </details>
 
+#### is not hidden by the wall it is set into
+
+- Put a white wall in the plane of the mirror, and add it first
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 12 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Put a white wall in the plane of the mirror, and add it first")
+var scene = Scene.with_camera(Camera3DData.orthographic(4.0, 1.0, 0.1, 20.0))
+val mirror = scene.add(plate(-1.0, 6.0, 1.0, 4.0), chrome())
+scene.add(plate(-2.0, 7.0, 2.0, 3.0), unlit_material(EngineColor.white()))
+scene.add(plate(-3.0, 3.0, -3.0, 7.0), unlit_material(ORANGE))
+scene.engine.reference.mirrors = [mirror]
+scene.draw()
+for column in 6..10:
+    if scene.owner(column) == mirror.raw:
+        expect_light(scene.light(column), 0.5, 0.25, 0.0)
+expect(scene.owner(5)).to_be_greater_than(-1)
+scene.engine.destroy()
+```
+
+</details>
+
+#### draws two mirrors, textures, ambient light and the background
+
+- Put a second mirror beside the first, and look at a wall that ends halfway
+- Both show the red wall in the ambient light of 0.2, and the background past its end
+- Shade 32 pixels for the mirrors and 28 for the wall in them, no others
+   - Expected: scene.engine.reference.pixels_shaded equals `60`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 18 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Put a second mirror beside the first, and look at a wall that ends halfway")
+var scene = Scene.corner(chrome())
+val second = scene.add(plate(1.0, 4.0, 3.0, 2.0), chrome())
+scene.engine.reference.mirrors.push(second)
+scene.engine.reference.background = LinearRgb(r: 0.0, g: 0.0, b: 0.3)
+scene.engine.reference.ambient = LinearRgb.gray(0.2)
+scene.engine.reference.textures = [CpuTexture(id: 7, width: 1, height: 1, data: [255, 0, 0, 255])]
+var paint = pbr_material(EngineColor.white(), 0.0, 1.0)
+paint.albedo_texture = TextureId(raw: 7)
+scene.add(plate(-3.5, 2.0, -3.5, 5.5), paint)
+scene.draw()
+step("Both show the red wall in the ambient light of 0.2, and the background past its end")
+expect_light(scene.light(3), 0.2, 0.0, 0.0)
+expect_light(scene.light(7), 0.2, 0.0, 0.0)
+expect_light(scene.light(9), 0.0, 0.0, 0.3)
+step("Shade 32 pixels for the mirrors and 28 for the wall in them, no others")
+expect(scene.engine.reference.pixels_shaded).to_equal(60)
+scene.engine.destroy()
+```
+
+</details>
+
 #### reflects a little in glass and tints in gold
 
 - Look at 45 degrees into black glass: 4% straight on, 4.207% at this slant
@@ -256,12 +322,16 @@ scene.engine.destroy()
 
 - Name a folded mesh, a Phong plate and a good mirror
    - Expected: scene.engine.reference.refused_mirrors.map(\n: n.raw) equals `[folded.raw, dull.raw]`
+- Name only the good one: the list is empty again
+   - Expected: scene.engine.reference.refused_mirrors.len() equals `0`
+- Take away every PBR mesh: nothing is left that can be a mirror
+   - Expected: scene.engine.reference.refused_mirrors.map(\n: n.raw) equals `[dull.raw]`
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 10 lines folded for reproduction.
+Runnable source: 20 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -274,6 +344,16 @@ val dull = scene.add(plate(-3.0, 5.0, -2.0, 5.0), phong_material(ORANGE, 16.0))
 scene.engine.reference.mirrors = [folded, dull, scene.engine.reference.mirrors[0]]
 scene.draw()
 expect(scene.engine.reference.refused_mirrors.map(\n: n.raw)).to_equal([folded.raw, dull.raw])
+step("Name only the good one: the list is empty again")
+scene.engine.reference.mirrors = [scene.engine.reference.mirrors[2]]
+scene.draw()
+expect(scene.engine.reference.refused_mirrors.len()).to_equal(0)
+step("Take away every PBR mesh: nothing is left that can be a mirror")
+for node in [folded, scene.engine.reference.mirrors[0]]:
+    scene.engine.components.detach_all(node)
+scene.engine.reference.mirrors = [dull]
+scene.draw()
+expect(scene.engine.reference.refused_mirrors.map(\n: n.raw)).to_equal([dull.raw])
 scene.engine.destroy()
 ```
 
@@ -283,8 +363,8 @@ scene.engine.destroy()
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 7 |
-| Active scenarios | 7 |
+| Total scenarios | 9 |
+| Active scenarios | 9 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

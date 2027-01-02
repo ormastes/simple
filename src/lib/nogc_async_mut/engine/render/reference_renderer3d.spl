@@ -94,6 +94,8 @@ class _RefPlane:
     point: Vec3
     # Unit length
     normal: Vec3
+    # Width of the mirror, which sets what counts as flat
+    size: f64
 
     fn height(p: Vec3) -> f64:
         (p.x - self.point.x) * self.normal.x + (p.y - self.point.y) * self.normal.y + (p.z - self.point.z) * self.normal.z
@@ -175,8 +177,8 @@ class ReferenceRenderer3D:
     background: LinearRgb
     shadow: ShadowMapConfig?
     # Nodes whose mesh is a mirror. Those that cannot be one, because the mesh
-    # is not flat or not PBR, are drawn as ordinary surfaces and listed in
-    # `refused_mirrors` by render_scene.
+    # is not flat or not PBR or there is none, are drawn as ordinary surfaces
+    # and listed in `refused_mirrors` by render_scene.
     mirrors: [NodeId]
     refused_mirrors: [NodeId]
     # Index into `triangles` of the nearest surface of each pixel, or -1. Both
@@ -267,12 +269,15 @@ impl ReferenceRenderer3D:
                     triangles: stats.triangles + item.mesh.indices.len() / 3,
                     vertices: stats.vertices + item.mesh.vertices.len()
                 )
+            var flat: [NodeId] = []
             for slot in 0..instances.len():
                 if _holds_node(self.mirrors, instances[slot].node):
                     if val Some(plane) = _mirror_plane(instances[slot]):
+                        flat.push(instances[slot].node)
                         draws[slot].reflection = self._reflect_scene(slot, plane, instances, lights, view, shadow_map)
-                    else:
-                        self.refused_mirrors.push(instances[slot].node)
+            for node in self.mirrors:
+                if not _holds_node(flat, node):
+                    self.refused_mirrors.push(node)
             self._shade_visible()
         stats
 
@@ -304,21 +309,23 @@ impl ReferenceRenderer3D:
         val side = if val Some(fixed) = view.fixed_to_view: fixed.dot(plane.normal) else: plane.height(view.position)
         if side == 0.0 or side != side:
             return None
+        var covered = false
+        for owner in self.object_slots:
+            if owner == slot:
+                covered = true
+                break
+        if not covered:
+            return None
         var other = ReferenceRenderer3D.create(self.width, self.height)
         other.background = self.background
         other.clear()
-        var covered = 0
         for at in 0..self.object_slots.len():
-            if self.object_slots[at] == slot:
-                covered = covered + 1
-            else:
+            if self.object_slots[at] != slot:
                 # Nearer than anything, so that nothing is drawn here
                 other.depth[at] = -1.0e300
-        if covered == 0:
-            return None
         other.textures = self.textures
         other.ambient = self.ambient
-        val facing = _RefPlane(point: plane.point, normal: if side < 0.0: plane.normal.negate() else: plane.normal)
+        val facing = if side < 0.0: _RefPlane(point: plane.point, normal: plane.normal.negate(), size: plane.size) else: plane
         var others: [_RefInstance] = []
         for at in 0..instances.len():
             if at != slot:
@@ -580,6 +587,10 @@ fn _holds_node(nodes: [NodeId], node: NodeId) -> bool:
             return true
     false
 
+# Share of its width by which a mirror may be uneven. Leaves room for corners in
+# single precision far from the origin of their mesh.
+val _FLAT = 1.0e-5
+
 fn _mirror_plane(item: _RefInstance) -> _RefPlane?:
     """The plane of a flat PBR mesh, None for any other mesh."""
     match item.material.material_type:
@@ -602,10 +613,11 @@ fn _mirror_plane(item: _RefInstance) -> _RefPlane?:
         if n.dot(n) > across.dot(across): across = n
     if not (across.dot(across) > 0.0):
         return None
-    val plane = _RefPlane(point: points[0], normal: across.normalize())
+    val plane = _RefPlane(point: points[0], normal: across.normalize(), size: far.length())
     for p in points:
         val off = plane.height(p)
-        if off * off > far.dot(far) * 1.0e-12:
+        # Written so that a corner that is not a number is refused
+        if not (off * off <= far.dot(far) * _FLAT * _FLAT):
             return None
     Some(plane)
 
@@ -626,7 +638,8 @@ fn _reflected_view(view: _RefView, plane: _RefPlane) -> _RefView:
         view_proj: view.view_proj.mul(reflection),
         position: reflection.transform_point(view.position),
         fixed_to_view: fixed,
-        cut: Some(plane)
+        # A little in front, so that a wall flush with the mirror is not in it
+        cut: Some(_RefPlane(point: plane.point.add(n.scale(2.0 * _FLAT * plane.size)), normal: n, size: plane.size))
     )
 
 fn _ref_vertex(v: Vertex3D, model: Mat4, normals: _NormalMatrix, view_proj: Mat4) -> _RefVertex:
