@@ -65,6 +65,11 @@ fn fake_runner(argv: [text], timeout_ms: i64) -> (text, text, i64):
 fn spec_v1(name: text) -> PodmanSessionSpecV1:
     PodmanSessionSpecV1(name: name, owner: "owner-1", image: "busybox:1.36", command: ["echo", "container-ok"])
 
+# Adjacent escaped braces collapse in Simple string literals. Build the
+# expected delimiters at runtime, independently of the argv builder.
+fn expected_go_field_v1(body: text) -> text:
+    "\u{7b}".repeat(2) + body + "\u{7d}".repeat(2)
+
 describe "Podman session argv":
     it "builds a rootless run with name, recovery labels, keep-id, mounts and workdir":
         var spec = spec_v1("simple-podman-test-a")
@@ -118,7 +123,7 @@ describe "Podman session argv":
     it "renders the Go template with two braces, not the collapsed literal":
         val argv = podman_session_owned_argv_v1("owner-1")
         expect(argv[argv.len() - 1].len()).to_equal(10)
-        expect(argv[argv.len() - 1].starts_with("\u{7b}\u{7b}.Names")).to_equal(true)
+        expect(argv[argv.len() - 1]).to_equal(expected_go_field_v1(".Names"))
         expect(argv[4]).to_equal("label=io.simpleorch.session.owner=owner-1")
 
     it "refuses option-like, separator-bearing and relative operands":
@@ -227,6 +232,52 @@ describe "Podman session cleanup through a scripted engine":
         expect(fake_present.len()).to_equal(1)
 
 describe "Podman session ownership: a name is not ownership":
+    it "preserves a foreign session after a failed foreground run":
+        fake_reset("error", ["cs-s-a1"])
+        fake_instance = "other-process"
+        var spec = spec_v1("cs-s-a1")
+        spec.instance = "this-process"
+        val run = podman_session_run_v1(spec, 1000, fake_runner)
+        expect(run.exit_code).to_equal(3)
+        expect(run.reaped).to_equal(false)
+        expect(run.error).to_start_with("podman-session-foreign-instance:")
+        expect(fake_present).to_equal(["cs-s-a1"])
+        expect(fake_calls.len()).to_equal(2)
+        expect(fake_calls[1]).to_start_with("podman container inspect --format ")
+
+    it "reaps a timed-out tagged foreground run by its inspected ID":
+        fake_reset("timeout", [])
+        fake_instance = "this-process"
+        var spec = spec_v1("cs-s-a1")
+        spec.instance = "this-process"
+        val run = podman_session_run_v1(spec, 1000, fake_runner)
+        expect(run.exit_code).to_equal(-1)
+        expect(run.reaped).to_equal(true)
+        expect(fake_calls[2]).to_equal("podman rm --force --volumes --time 0 --ignore " + FAKE_ID)
+        expect(fake_calls[3]).to_equal("podman container exists " + FAKE_ID)
+        expect(fake_present.len()).to_equal(0)
+
+    it "accepts auto-removal after inspection and confirmed absence":
+        fake_reset("", [])
+        var spec = spec_v1("cs-s-a1")
+        spec.instance = "this-process"
+        val run = podman_session_run_v1(spec, 1000, fake_runner)
+        expect(run.stdout).to_equal("container-ok\n")
+        expect(run.reaped).to_equal(true)
+        expect(fake_calls.len()).to_equal(3)
+        expect(fake_calls[1]).to_start_with("podman container inspect --format ")
+        expect(fake_calls[2]).to_equal("podman container exists cs-s-a1")
+
+    it "reports unreadable ownership and leaves the listed container intact":
+        fake_reset("inspect-fails", ["cs-s-a1"])
+        var spec = spec_v1("cs-s-a1")
+        spec.instance = "this-process"
+        val run = podman_session_run_v1(spec, 1000, fake_runner)
+        expect(run.reaped).to_equal(false)
+        expect(run.error).to_start_with("podman-session-identity-unknown:")
+        expect(fake_calls.len()).to_equal(3)
+        expect(fake_present).to_equal(["cs-s-a1"])
+
     it "refuses to remove a container another process launched under the same name":
         fake_reset("", ["cs-s-a1"])
         fake_instance = "other-process"
@@ -260,5 +311,5 @@ describe "Podman session ownership: a name is not ownership":
 
     it "renders the identity template with two braces around each field":
         val format = podman_session_identity_argv_v1("cs-s-a1")[4]
-        expect(format.starts_with("\u{7b}\u{7b}.Id\u{7d}\u{7d}|\u{7b}\u{7b}index .Config.Labels ")).to_equal(true)
-        expect(format.ends_with("io.simpleorch.session.instance\"\u{7d}\u{7d}")).to_equal(true)
+        val label = expected_go_field_v1("index .Config.Labels \"io.simpleorch.session.instance\"")
+        expect(format).to_equal(expected_go_field_v1(".Id") + "|" + label)
