@@ -49,11 +49,11 @@
 #![allow(primitive_api)]
 
 use std.cli.cli_util.{get_cli_args}
-use std.common.fs.host_path.{host_path_is_absolute}
+use std.common.fs.host_path.{host_path_is_absolute, host_path_native}
 use std.nogc_sync_mut.io_runtime.{env_get_or, process_run_bounded}
 use std.io_runtime.{file_exists, file_read, mkdir_p, write_file}
-use std.nogc_sync_mut.io.file_ops.{file_append, file_atomic_write, file_is_regular_no_follow}
-use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_is_regular_no_follow, file_size_raw}
+use std.nogc_sync_mut.sffi.fs.{file_canonicalize, io_file_close, io_file_open}
 use std.sdn.{SdnValue, parse}
 use std.common.color.convert.{hex_to_int}
 use std.common.math.noise.{perm_new, fbm2}
@@ -82,15 +82,18 @@ val MAX_DIM: i64 = 1024
 fn _write_whole(path: text, content: text) -> bool:
     for stream in ["/dev/std", "/dev/fd/", "/proc/"]:
         if path.starts_with(stream): return write_file(path, content)
-    if file_exists(path):
-        val real = file_canonicalize(path) ?? path
-        # Adding nothing to the file tells whether this user may write it.
-        if not file_is_regular_no_follow(real) or not file_append(real, ""): return write_file(path, content)
+    if file_size_raw(path) >= 0:
+        val real = file_canonicalize(host_path_native(path)) ?? path
+        if not file_is_regular_no_follow(real): return write_file(path, content)
+        # Opening for append without writing checks writability without truncating or holding a cached handle.
+        val fd = io_file_open(host_path_native(real), 3)
+        if fd < 0: return write_file(path, content)
+        if not io_file_close(fd): return false
         return file_atomic_write(path, content)
     val slash = path.rfind("/")
     if slash > 0:
         val _ = mkdir_p(path.substring(0, slash))
-    file_atomic_write(path, content) or write_file(path, content)
+    file_atomic_write(path, content)
 
 fn _hex2(n: i64) -> text:
     val digits = "0123456789ABCDEF"
