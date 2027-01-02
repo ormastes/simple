@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 9 | 9 | 0 | 0 |
+| 10 | 10 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -41,7 +41,7 @@ rear-view mirrors, shop windows or polished walls.
 A mirror shows everything on the side you look at it from, also what the camera itself cannot
 see: behind a wall, outside the view or behind the camera. Picking a mirror's pixel gives the
 mirror, not the object in it. What lies beyond the far distance of the camera, measured along
-the way over the mirror, is missing.
+the way over the mirror, is missing, and so may be anything less than a millimetre in front of it.
 
 ## Compatibility and limitations
 
@@ -219,6 +219,32 @@ scene.engine.destroy()
 
 </details>
 
+#### shows what almost touches a mirror 28 km wide
+
+- Stand a plate 19 cm wide on it, 4 cm in front of the spot that column 7 shows
+   - Expected: scene.owner(7) equals `mirror.raw`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 9 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+var scene = Scene.with_camera(Camera3DData.orthographic(4.0, 1.0, 0.1, 20.0))
+val mirror = scene.add(plate(-10000.0, 10005.0, 10000.0, -9995.0), chrome())
+step("Stand a plate 19 cm wide on it, 4 cm in front of the spot that column 7 shows")
+scene.add(plate(0.2, 4.6, 0.2, 4.79), unlit_material(ORANGE))
+scene.engine.reference.mirrors = [mirror]
+scene.draw()
+expect(scene.owner(7)).to_equal(mirror.raw)
+expect_light(scene.light(7), 0.5, 0.25, 0.0)
+scene.engine.destroy()
+```
+
+</details>
+
 #### draws two mirrors, textures, ambient light and the background
 
 - Put a second mirror beside the first, and look at a wall that ends halfway
@@ -320,7 +346,7 @@ scene.engine.destroy()
 
 #### says which mirrors it cannot draw
 
-- Name a folded mesh, a Phong plate and a good mirror
+- Name a mesh bent by 3 mm, a Phong plate and a good mirror
    - Expected: scene.engine.reference.refused_mirrors.map(\n: n.raw) equals `[folded.raw, dull.raw]`
 - Name only the good one: the list is empty again
    - Expected: scene.engine.reference.refused_mirrors.len() equals `0`
@@ -335,10 +361,10 @@ Runnable source: 20 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-step("Name a folded mesh, a Phong plate and a good mirror")
+step("Name a mesh bent by 3 mm, a Phong plate and a good mirror")
 var scene = Scene.corner(chrome())
 var bent = plate(2.0, 5.0, 3.0, 5.0)
-bent.vertices[2] = Vertex3D.create(Vec3(x: 3.0, y: 1.0, z: 5.2), Vec3(x: 0.0, y: 0.0, z: -1.0), 1.0, 0.0)
+bent.vertices[2] = Vertex3D.create(Vec3(x: 3.0, y: 1.0, z: 5.003), Vec3(x: 0.0, y: 0.0, z: -1.0), 1.0, 0.0)
 val folded = scene.add(bent, chrome())
 val dull = scene.add(plate(-3.0, 5.0, -2.0, 5.0), phong_material(ORANGE, 16.0))
 scene.engine.reference.mirrors = [folded, dull, scene.engine.reference.mirrors[0]]
@@ -363,8 +389,8 @@ scene.engine.destroy()
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 9 |
-| Active scenarios | 9 |
+| Total scenarios | 10 |
+| Active scenarios | 10 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
