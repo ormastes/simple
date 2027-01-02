@@ -3,7 +3,7 @@
 use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{BoundedHttpTargetV1,
     bounded_http_target_validate_v1, bounded_http_bearer_valid_v1}
 use std.nogc_sync_mut.http_client.bounded_response_v1.{BoundedHttpReadV1,
-    BOUNDED_HTTP_BODY_LIMIT_V1, bounded_http_response_length_for_media_v1}
+    BOUNDED_HTTP_BODY_LIMIT_V1, BOUNDED_HTTP_AUTHENTICATION_REFUSED_V1, bounded_http_response_length_for_media_v1}
 use std.nogc_sync_mut.env.platform.{detect_os}
 use std.nogc_sync_mut.io.http_client_core.{win_https_get_bounded_raw_v1}
 use std.nogc_sync_mut.io.tcp.{TcpStream}
@@ -58,6 +58,13 @@ fn bounded_http_exchange_bytes_v1(request: text, max_body: i64, media_type: text
         response.feed(chunk)?
     Err("http_wire_limit")
 
+# A refused credential keeps its own code; every other exchange failure is one code.
+fn bounded_http_post_outcome_v1(outcome: Result<text, text>) -> Result<text, text>:
+    match outcome:
+        case Ok(value): Ok(value)
+        case Err(reason):
+            if reason == BOUNDED_HTTP_AUTHENTICATION_REFUSED_V1: Err(reason) else: Err("http_exchange_failed")
+
 fn _bounded_http_post_with_request_limit_v1(target: BoundedHttpTargetV1, bearer: text,
         body: text, timeout_ms: i64, max_body: i64, max_request_body: i64) -> Result<text, text>:
     bounded_http_target_validate_v1(target)?
@@ -84,9 +91,7 @@ fn _bounded_http_post_with_request_limit_v1(target: BoundedHttpTargetV1, bearer:
             \count, ms: tls_stream_read_bytes_timeout(handle, count, ms))
         val closed = tls_stream_close(handle)
         if closed.is_err(): return Err("http_close_failed")
-        match outcome:
-            case Ok(value): Ok(value)
-            case Err(_): Err("http_exchange_failed")
+        bounded_http_post_outcome_v1(outcome)
     else:
         var stream = match TcpStream.connect_timeout("{target.address}:{target.port}",
                 bounded_http_remaining_v1(deadline)?):
@@ -97,9 +102,7 @@ fn _bounded_http_post_with_request_limit_v1(target: BoundedHttpTargetV1, bearer:
             \count, ms: bounded_tcp_read_v1(stream, count, ms))
         val closed = stream.close()
         if closed.is_err(): return Err("http_close_failed")
-        match outcome:
-            case Ok(value): Ok(value)
-            case Err(_): Err("http_exchange_failed")
+        bounded_http_post_outcome_v1(outcome)
 
 pub fn bounded_http_post_v1(target: BoundedHttpTargetV1, bearer: text,
         body: text, timeout_ms: i64, max_body: i64) -> Result<text, text>:
@@ -170,6 +173,7 @@ fn _bounded_get_bytes(target: BoundedHttpTargetV1, media_type: text, timeout_ms:
 fn _win_bounded_https_response_v1(status: i64, raw_headers: text, body: [u8], media_type: text,
         max_body: i64) -> Result<[u8], text>:
     if status < 0: return Err("http_windows_exchange_failed")
+    if status == 401 or status == 403: return Err(BOUNDED_HTTP_AUTHENTICATION_REFUSED_V1)
     if status != 200: return Err("http_status_refused")
     val declared = bounded_http_response_length_for_media_v1("HTTP/1.1 200 OK\r\n" + raw_headers + "\r\n\r\n", max_body, media_type)?
     if body.len() != declared: return Err("http_body_length_mismatch")

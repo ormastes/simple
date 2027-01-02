@@ -20,7 +20,8 @@ receive or validate the configuration bytes.
 The server reuses the draft service's authenticated bearer-to-grant mapping and
 the grant's repository/principal-scoped object namespace. It recomputes the
 inventory digest, exact row count, canonical path/order/uniqueness and
-file-versus-directory conflicts, then recomputes tree, commit and revision IDs
+file-versus-directory conflicts, refuses two paths that differ only by ASCII
+case (`snapshot_inventory_path_case`), then recomputes tree, commit and revision IDs
 using the existing `compile_snapshot_values_v1` owner. The source closure comes
 from those verified inventory rows, not a caller-supplied completeness flag.
 Only declared compile source files are in scope; this is not filesystem
