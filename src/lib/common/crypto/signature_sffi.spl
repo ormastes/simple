@@ -1,6 +1,8 @@
 # SSH Host Key Signature Verification + Generation SFFI
 # Wraps the rt_{rsa,ed25519,ecdsa_p256}_{verify,sign} runtime externs.
 
+use std.common.string_core.{text_to_bytes}
+
 # ============================================================================
 # Tier 1: Extern Function Declarations (Raw SFFI)
 # ============================================================================
@@ -79,6 +81,13 @@ extern fn rt_ed25519_sign_seed(private_seed: [u8], public_key: [u8], message: [u
 # `_unpack_sign_result` converts it into a typed `(i64, [u8])` pair.
 @unsafe(reason: "checked ECDSA P-256 signing ABI", capabilities: [ffi])
 extern fn rt_ecdsa_p256_sign_checked(pkcs8: [u8], message: [u8]) -> [any]?
+
+# Is a slot of such a descriptor an array?
+@unsafe(reason: "runtime type test of an untyped descriptor slot", capabilities: [ffi])
+extern fn rt_value_is_array(value: any) -> bool
+
+@unsafe(reason: "which runtime made the descriptor", capabilities: [ffi])
+extern fn rt_is_interpreter_runtime() -> bool
 
 # P-384 and P-521 deliberately have no raw SFFI declarations here.  Their
 # canonical implementations are the pure-Simple os.crypto.p384 and
@@ -182,7 +191,11 @@ fn _unpack_sign_result(raw: [any]?) -> (i64, [u8]):
         payload == nil
     if payload_missing:
         return (_SIGN_STATUS_CORRUPT, [])
-    val signature = payload as [u8]
+    # The Rust runtime gives the bytes as a text, which compiled code would read
+    # as an empty array. The interpreter always has an array, and no such test.
+    val is_array = unsafe(capabilities: [ffi]):
+        rt_is_interpreter_runtime() or rt_value_is_array(payload)
+    val signature = if is_array: payload as [u8] else: text_to_bytes(payload as text)
     (0, signature)
 
 fn _checked_sign_result(desc: (i64, [u8]), algorithm: text) -> Result<[u8], text>:

@@ -169,22 +169,37 @@ describe "resource Name.open(...) and wrapper method MIR lowering":
         expect(count_foreign_calls_to(fn_result, "rt_image_width")).to_equal(1)
         expect(count_calls_to(fn_result, "rt_image_close")).to_equal(1)
 
-describe "BorrowChecker enforcement on lowered resource MIR":
-    it "rejects double close() via BorrowChecker":
-        step("Verify: second file.close() triggers BorrowChecker error")
+describe "BorrowChecker and MIR lowering enforcement on lowered resource MIR":
+    it "rejects double close() via MIR lowering (definite) and BorrowChecker (conditional)":
+        step("Verify: straight-line second file.close() triggers MIR fatal error and conditional close triggers BorrowChecker error")
         val (table, file_sym) = declare_named_resource("File", "prefix=rt_io_file;invalid=-1")
         val a_sym = SymbolId(id: 1)
         val close1 = HirStmt(kind: HirStmtKind.Expr(HirExpr(kind: HirExprKind.MethodCall(var_read(a_sym, 10), "close", [], MethodResolution.Unresolved), has_type_: false, type_: i64_type(), span: mk_span(10))), span: mk_span(10))
         val close2 = HirStmt(kind: HirStmtKind.Expr(HirExpr(kind: HirExprKind.MethodCall(var_read(a_sym, 11), "close", [], MethodResolution.Unresolved), has_type_: false, type_: i64_type(), span: mk_span(11))), span: mk_span(11))
         val fn_ = make_fn([resource_param(a_sym, file_sym)], [close1, close2], int_lit(0, 12), 7)
         var lowering = MirLowering.new(table)
-        val fn_result = lowering.lower_function(fn_)
+        val _fn_result = lowering.lower_function(fn_)
+        expect(lowering.errors.len()).to_be_greater_than(0)
+        expect(lowering.errors[0].message).to_contain("after close")
+
+        # Conditional arm close + unconditional close after join: only maybe-closed
+        # at join, so MIR emits both drops and BorrowChecker rejects double close.
+        val cond_sym = SymbolId(id: 30)
+        val cond_param = HirParam(symbol: cond_sym, name: "cond", type_: HirType(kind: HirTypeKind.Bool, span: mk_span(0)), has_default: false, default: nil_expr(), span: mk_span(0), is_mutable: false)
+        val if_close = HirStmt(kind: HirStmtKind.Expr(HirExpr(kind: HirExprKind.If(
+            HirExpr(kind: HirExprKind.Var(cond_sym), has_type_: true, type_: HirType(kind: HirTypeKind.Bool, span: mk_span(10)), span: mk_span(10)),
+            HirBlock(stmts: [close1], has: false, value: nil_expr(), span: mk_span(10)),
+            None
+        ), has_type_: false, type_: i64_type(), span: mk_span(10))), span: mk_span(10))
+        val fn_cond = make_fn([resource_param(a_sym, file_sym), cond_param], [if_close, close2], int_lit(0, 12), 17)
+        var lowering_cond = MirLowering.new(table)
+        val fn_cond_result = lowering_cond.lower_function(fn_cond)
         var checker = BorrowChecker.create()
-        checker.check_function(MirBody.from_function(fn_result))
+        checker.check_function(MirBody.from_function(fn_cond_result))
         expect(checker.errors.len()).to_be_greater_than(0)
 
-    it "rejects use-after-close on wrapper method width() via BorrowChecker":
-        step("Verify: image.width() after image.close() triggers BorrowChecker error")
+    it "rejects use-after-close on wrapper method width() via MIR lowering (definite) and BorrowChecker (conditional)":
+        step("Verify: straight-line image.width() after close triggers MIR fatal error and conditional close triggers BorrowChecker error")
         val (table, img_sym) = declare_named_resource("Image", "prefix=rt_image;invalid=0")
         val a_sym = SymbolId(id: 1)
         val w_sym = SymbolId(id: 2)
@@ -193,9 +208,23 @@ describe "BorrowChecker enforcement on lowered resource MIR":
         val let_w = HirStmt(kind: HirStmtKind.Let(w_sym, nil, width_expr), span: mk_span(11))
         val fn_ = make_fn([resource_param(a_sym, img_sym)], [close1, let_w], int_lit(0, 12), 8)
         var lowering = MirLowering.new(table)
-        val fn_result = lowering.lower_function(fn_)
+        val _fn_result = lowering.lower_function(fn_)
+        expect(lowering.errors.len()).to_be_greater_than(0)
+        expect(lowering.errors[0].message).to_contain("after close")
+
+        # Conditional arm close + post-join width(): BorrowChecker catches use-after-close.
+        val cond_sym = SymbolId(id: 31)
+        val cond_param = HirParam(symbol: cond_sym, name: "cond", type_: HirType(kind: HirTypeKind.Bool, span: mk_span(0)), has_default: false, default: nil_expr(), span: mk_span(0), is_mutable: false)
+        val if_close = HirStmt(kind: HirStmtKind.Expr(HirExpr(kind: HirExprKind.If(
+            HirExpr(kind: HirExprKind.Var(cond_sym), has_type_: true, type_: HirType(kind: HirTypeKind.Bool, span: mk_span(10)), span: mk_span(10)),
+            HirBlock(stmts: [close1], has: false, value: nil_expr(), span: mk_span(10)),
+            None
+        ), has_type_: false, type_: i64_type(), span: mk_span(10))), span: mk_span(10))
+        val fn_cond = make_fn([resource_param(a_sym, img_sym), cond_param], [if_close, let_w], int_lit(0, 12), 18)
+        var lowering_cond = MirLowering.new(table)
+        val fn_cond_result = lowering_cond.lower_function(fn_cond)
         var checker = BorrowChecker.create()
-        checker.check_function(MirBody.from_function(fn_result))
+        checker.check_function(MirBody.from_function(fn_cond_result))
         expect(checker.errors.len()).to_be_greater_than(0)
 
 describe "shared (*R) and atomic (@R) resource RC lowering":

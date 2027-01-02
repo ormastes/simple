@@ -3,38 +3,62 @@
 # 20 seconds. Run by foreign_quic_client_spec.spl.
 
 use std.io.quic.quic_cert_verify.{QuicUnixTime, quic_build_ed25519_cert_fixture}
+use std.io.quic.quic_crypto.{derive_initial_secrets}
+use std.io.quic.quic_packet.{QuicPacketType, protect_quic_long_packet}
+use std.io.quic.quic_udp_socket.{QuicUdpSocket}
+use std.io_runtime.{get_args}
+use std.common.string_core.{text_to_bytes}
 use std.nogc_sync_mut.time_prim.{thread_sleep, time_now_monotonic_ms}
-use nogc_async_mut.quic.quic_connection.{quic_config_server_tls, quic_handle_has_hello}
-use nogc_async_mut.quic.h3_server.{H3ServerEvent, h3_server_new, h3_server_process, h3_server_respond, h3_server_close}
+use nogc_async_mut.quic.quic_connection.{_QSESS, quic_config_server_tls}
+use nogc_async_mut.quic.h3_server.{_H3_LIVE, H3Server, H3ServerEvent, H3ServerState, h3_server_new, h3_server_process, h3_server_respond, h3_server_close}
+use test.fixtures.http3.p256_identity.{P256_LEAF, P256_NUMBER, of_hex, p256_sec1}
 
 fn filled(value: i64) -> [u8]:
     var out: [u8] = []
     for _ in 0..32: out.push(value as u8)
     out
 
+fn is_connected(server: H3Server) -> bool:
+    match server.state:
+        case Connected: true
+        case _: false
+
 fn main():
     val chain = quic_build_ed25519_cert_fixture(filled(17), filled(34), "localhost",
         QuicUnixTime(seconds: 1704067200), QuicUnixTime(seconds: 1893456000))
-    var server = h3_server_new("127.0.0.1", 0, quic_config_server_tls("h3", [chain[0]], filled(34), QuicUnixTime(seconds: 1735689600)))
+    # "p256" and "refused": a certificate with a P-256 key, and its key as SEC1.
+    val is_p256 = get_args().contains("p256") or get_args().contains("refused")
+    val identity = if is_p256: of_hex(P256_LEAF) else: chain[0]
+    val private_key = if is_p256: p256_sec1(P256_NUMBER) else: filled(34)
+    var server = h3_server_new("127.0.0.1", 0, quic_config_server_tls("h3", [identity], private_key, QuicUnixTime(seconds: 1735689600)))
     eprint("port {server.port}")
+    # "crowded": strangers take the places of clients without a proven address.
+    val strangers = QuicUdpSocket.bind("127.0.0.1:0").unwrap()
+    if get_args().contains("crowded"):
+        for i in 0..8:
+            val cid = filled(i).slice(0, 8)
+            strangers.send_to(protect_quic_long_packet(QuicPacketType.Initial, cid, cid, [], 0, [1u8], derive_initial_secrets(cid).0, 1200), "127.0.0.1:{server.port}")
+        server = h3_server_process(server).0
+    var seen: [i64] = []
     var was_connected = false
-    var has_waited = false
     val start = time_now_monotonic_ms()
-    while not (was_connected and server.quic.handle == 0) and time_now_monotonic_ms() - start < 20000:
+    while not (was_connected and not is_connected(server)) and time_now_monotonic_ms() - start < 20000:
         val (next, events) = h3_server_process(server)
         server = next
         # openssl s_client uses one stream, the first that is there. The client has all
         # that it needs now: let its request come before the control stream of the server.
-        if not has_waited and quic_handle_has_hello(server.quic.handle):
-            has_waited = true
-            thread_sleep(2000)
-        was_connected = was_connected or server.quic.established
+        for handle in _H3_LIVE[server.udp_fd].conns.keys():
+            if not seen.contains(handle) and _QSESS[handle].crypto.server_handshake_keys.is_some():
+                seen.push(handle)
+                thread_sleep(2000)
+        was_connected = was_connected or is_connected(server)
         for event in events:
             match event:
                 case Request(request):
+                    if _QSESS[request.connection].has_token: print "with a token"
                     print "request " + request.headers.map(\h: h.0 + "=" + h.1).join(" ")
-                    server = h3_server_respond(server, request.stream_id, 200, [("Content-Type", "text/plain")], "hello").unwrap()
-                case Data(data): print "data {data.data}"
+                    server = h3_server_respond(server, request.connection, request.stream_id, 200, [("Content-Type", "text/plain")], text_to_bytes("hello")).unwrap()
+                case Data(data): print "data {data.data.len()} bytes"
                 case Finished(_): print "finished"
     h3_server_close(server)
 

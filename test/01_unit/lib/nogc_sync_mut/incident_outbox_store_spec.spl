@@ -127,6 +127,66 @@ describe "OutboxStoreV1 read-only absence, redaction, idempotency, quotas and tr
         expect(store.enqueue(_make_entry("outbox_meta2", "gh:org/simple:m2", "occ_m2", "payload_m2")).is_ok()).to_equal(true)
         dir_remove_all(dir)
 
+    it "queues many entries with one result each and stops at the first failure":
+        # @req REPORT-03
+        val dir = _scratch_dir("many")
+        var store = OutboxStoreV1.default_at(dir)
+        val first = _make_entry("obx_a", "key_a", "occ_1", "")
+        expect(store.enqueue_all([]).len()).to_equal(0)
+        expect(store.enqueue_all([_make_entry("../x", "key_x", "occ_1", "")])[0].unwrap_err()).to_equal("invalid outbox entry_id '../x'")
+        val results = store.enqueue_all([first, first, _make_entry("obx_b", "key_b", "occ_1", ""),
+            _make_entry("obx_c", "key_b", "occ_2", ""), _make_entry("obx_d", "key_d", "occ_1", "")])
+        expect(results.len()).to_equal(4)
+        expect(results[0].unwrap() == OutboxEnqueueOutcomeV1.Queued).to_equal(true)
+        expect(results[1].unwrap() == OutboxEnqueueOutcomeV1.AlreadyQueued).to_equal(true)
+        expect(results[2].unwrap() == OutboxEnqueueOutcomeV1.Queued).to_equal(true)
+        expect(results[3].unwrap_err()).to_equal("outbox idempotency_key conflict for 'key_b'")
+        expect(file_exists(dir + "/obx_d.sdn")).to_equal(false)
+        expect(store.store_stats_readonly().entry_count.value).to_equal(2)
+        # The lock was given back.
+        expect(store.enqueue(_make_entry("obx_d", "key_d", "occ_1", "")).is_ok()).to_equal(true)
+        dir_remove_all(dir)
+
+    it "removes old staged files and nothing else":
+        # @req REPORT-03
+        val dir = _scratch_dir("staged")
+        var store = OutboxStoreV1.default_at(dir)
+        expect(store.enqueue(_make_entry("obx_a", "key_a", "occ_1", "")).is_ok()).to_equal(true)
+        val now = time_now_unix_micros()
+        for name in [".tmp_obx_b_1_{now - 7200000000}", ".tmp_obx_c_1_{now}", ".tmp_other"]:
+            file_write(dir + "/" + name, "x")
+        expect(store.enqueue(_make_entry("obx_d", "key_d", "occ_1", "")).is_ok()).to_equal(true)
+        expect(file_exists(dir + "/.tmp_obx_b_1_{now - 7200000000}")).to_equal(false)
+        expect(file_exists(dir + "/.tmp_obx_c_1_{now}")).to_equal(true)
+        expect(file_exists(dir + "/.tmp_other")).to_equal(true)
+        expect(store.store_stats_readonly().entry_count.value).to_equal(2)
+        dir_remove_all(dir)
+
+    it "keeps a refused entry for good and removes only an acknowledged one":
+        # @req REPORT-03
+        val dir = _scratch_dir("final")
+        var store = OutboxStoreV1.default_at(dir)
+        val at = OutboxTimestampUsV1(value: 20000)
+        for eid in ["obx_a", "obx_b"]:
+            expect(store.enqueue(_make_entry(eid, "gh:org/simple:" + eid, "occ_1", "")).is_ok()).to_equal(true)
+        val refused = store.mark_refused(OutboxEntryIdV1(value: "obx_a"), "record_malformed password=hunter2", at).unwrap()
+        expect(refused.status == OutboxStatusV1.Exhausted).to_equal(true)
+        expect(refused.last_error).to_equal("record_malformed password=[REDACTED]")
+        expect(store.mark_refused(OutboxEntryIdV1(value: "obx_a"), "again", at).is_err()).to_equal(true)
+        expect(store.remove_acked(OutboxEntryIdV1(value: "obx_a")).unwrap_err()).to_equal("outbox entry 'obx_a' is not acked")
+        expect(store.remove_acked(OutboxEntryIdV1(value: "obx_b")).unwrap_err()).to_equal("outbox entry 'obx_b' is not acked")
+        val seen = match store.get_entry_readonly(OutboxEntryIdV1(value: "obx_b")):
+            case OutboxReadOneStatusV1.Found(entry): entry
+            case _: _make_entry("none", "none", "none", "")
+        expect(store.mark_acked(OutboxEntryIdV1(value: "obx_b"), "recorded", at).is_ok()).to_equal(true)
+        # A decision from before the acknowledgement does not undo it.
+        expect(store.mark_refused(OutboxEntryIdV1(value: "obx_b"), "late", at, Some(seen)).is_err()).to_equal(true)
+        expect(store.remove_acked(OutboxEntryIdV1(value: "obx_b")).is_ok()).to_equal(true)
+        expect(file_exists(dir + "/obx_b.sdn")).to_equal(false)
+        expect(file_exists(dir + "/obx_a.sdn")).to_equal(true)
+        expect(store.remove_acked(OutboxEntryIdV1(value: "../obx_a")).is_err()).to_equal(true)
+        dir_remove_all(dir)
+
     it "persists mark_uncertain and mark_retryable_failure to exhaustion":
         # @req REPORT-03
         step("Enqueue entry, mark uncertain, retryable failure, and exhaust")

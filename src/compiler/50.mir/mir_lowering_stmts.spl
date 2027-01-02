@@ -1375,7 +1375,10 @@ impl MirLowering:
                                                 self.remember_local_hir_type(init_local.id, declared_type, 0, 0)
                                             else:
                                                 self.adopt_declared_instance_args_v1(init_local, declared_type)
-                                                if enum_payload_nominal_kind(declared_owner, self.symbols) == 3 and not self.exists_collection_locals.contains(init_local.id) and not self.presence_word_locals.contains(init_local.id):
+                                                # A struct (2) too: `var f: S = o` after a guard bound the option
+                                                # itself, and a write to `f` changed the struct inside `o`.
+                                                val declared_nominal = enum_payload_nominal_kind(declared_owner, self.symbols)
+                                                if (declared_nominal == 3 or declared_nominal == 2) and not self.exists_collection_locals.contains(init_local.id) and not self.presence_word_locals.contains(init_local.id):
                                                     init_local = self.option_record_receiver_payload_v1(let_init, init_local)
                                                 if not self.struct_value_syms.contains(init_local.id) and not self.hir_type_mentions_type_param(declared_type, self.symbols):
                                                     var erased_init = false
@@ -1747,7 +1750,7 @@ impl MirLowering:
                         val elide_for_destr_copy = (self.for_destructure_elided_syms.get(symbol_value_id) ?? false) or is_fresh_tuple_struct_slot
                         val alias_reads_existing_record = struct_sym != None and not elide_for_destr_copy and (mir_expr_kind_may_alias_place(let_init.kind) or self.local_is_symbol_bound(init_local))
                         val let_decl_hint: HirType? = if let_type_present: Some(let_type_value) else: None
-                        val allow_var_container_record_copy = self.copies_stored_structs_v1() and (self.symbol_is_reassignable(symbol_value_id) or self.rsf_should_copy_val_container_record_v4(init_local, struct_sym, let_decl_hint)) and not self.optional_record_type_v1(init_local)
+                        val allow_var_container_record_copy = self.copies_stored_structs_v1() and (self.symbol_is_reassignable(symbol_value_id) or (not self.struct_refill_own.contains("{symbol_value_id}#m6_val_borrow") and self.rsf_should_copy_val_container_record_v4(init_local, struct_sym, let_decl_hint))) and not self.optional_record_type_v1(init_local)
                         val struct_copy = if struct_is_place_iso or initializer_is_short:
                             None
                         else:
@@ -1799,10 +1802,10 @@ impl MirLowering:
                             val is_fresh_tuple_slot = self.local_is_runtime_array(init_local) and self.fresh_tuple_destr_slot_let_v1(let_init)
                             val is_push_copy_single = self.push_copy_let_syms.contains(symbol_value_id) and push_chain_depth < 2
                             val listed = if self.symbol_is_reassignable(symbol_value_id): self.list_of_typed_array_v1(let_init.kind, init_local, let_type) else: None
-                            val array_copy = if listed.is_some(): listed else: self.maybe_copy_array_value(init_local, effective_type, is_push_copy_single or (mir_expr_kind_may_alias_place(let_init.kind) and not initializer_is_short and not initializer_moves and not (self.local_is_runtime_array(init_local) and self.array_move_let_skips_copy(symbol_value_id, let_init)) and not self.nested_pattern_slot_let(let_init) and not is_fresh_tuple_slot))
+                            val array_copy = if listed.is_some(): listed else: self.maybe_copy_array_value(init_local, effective_type, is_push_copy_single or (self.expr_may_alias_place_v1(let_init) and not initializer_is_short and not initializer_moves and not (self.local_is_runtime_array(init_local) and self.array_move_let_skips_copy(symbol_value_id, let_init)) and not self.nested_pattern_slot_let(let_init) and not is_fresh_tuple_slot))
                             val dict_src_sym = am_var_symbol(let_init)
                             val dict_let_hint: HirType? = if let_type_present and not mir_let_type_unsettled(let_type_value): Some(let_type_value) else: None
-                            val dict_needs_copy = array_copy == None and self.local_is_runtime_dict(init_local) and not self.option_value_locals.contains(init_local.id) and not self.nil_locals.contains(init_local.id) and (mir_expr_kind_may_alias_place(let_init.kind) or self.local_is_symbol_bound(init_local)) and not initializer_is_short and not initializer_moves and not self.nested_pattern_slot_let(let_init) and (self.symbol_is_reassignable(symbol_value_id) or (dict_src_sym >= 0 and (self.symbol_is_reassignable(dict_src_sym) or self.mut_param_syms.contains(dict_src_sym))) or self.rsf_local_is_value_struct_dict_v4(init_local, effective_type, dict_let_hint))
+                            val dict_needs_copy = array_copy == None and self.local_is_runtime_dict(init_local) and not self.option_value_locals.contains(init_local.id) and not self.nil_locals.contains(init_local.id) and (self.expr_may_alias_place_v1(let_init) or self.local_is_symbol_bound(init_local)) and not initializer_is_short and not initializer_moves and not self.nested_pattern_slot_let(let_init) and (self.symbol_is_reassignable(symbol_value_id) or (dict_src_sym >= 0 and (self.symbol_is_reassignable(dict_src_sym) or self.mut_param_syms.contains(dict_src_sym))) or self.rsf_local_is_value_struct_dict_v4(init_local, effective_type, dict_let_hint))
                             if val array_copy_local = array_copy:
                                 self.last_array_value_copy_local = array_copy_local.id
                                 self.m6_owned_local_array_syms[symbol_value_id] = true
@@ -1823,7 +1826,7 @@ impl MirLowering:
                                 self.m6_owned_local_array_syms[symbol_value_id] = true
                                 self.bind_local(symbol_value_id, dict_copy_local)
                             else:
-                                if (self.local_is_runtime_array(init_local) or self.local_is_runtime_dict(init_local)) and (is_fresh_tuple_slot or (not mir_expr_kind_may_alias_place(let_init.kind) and not self.nested_pattern_slot_let(let_init))):
+                                if (self.local_is_runtime_array(init_local) or self.local_is_runtime_dict(init_local)) and (is_fresh_tuple_slot or (not self.expr_may_alias_place_v1(let_init) and not self.nested_pattern_slot_let(let_init))):
                                     self.m6_owned_local_array_syms[symbol_value_id] = true
                                 var b = self.builder
                                 val local = b.new_local(None, effective_type, LocalKind.Var)
@@ -2255,7 +2258,7 @@ impl MirLowering:
                         # early-Let path above -- kept in sync (this arm is dead
                         # today, see the comment above effective_type).
                         val alias2_reads_existing_record = struct_sym != None and (init_is_place or (has_init and self.local_is_symbol_bound(init_local)))
-                        val allow_var_container_record_copy2 = has_init and self.copies_stored_structs_v1() and (self.symbol_is_reassignable(symbol_id) or self.rsf_should_copy_val_container_record_v4(init_local, struct_sym, type_)) and not self.optional_record_type_v1(init_local)
+                        val allow_var_container_record_copy2 = has_init and self.copies_stored_structs_v1() and (self.symbol_is_reassignable(symbol_id) or (not self.struct_refill_own.contains("{symbol_id}#m6_val_borrow") and self.rsf_should_copy_val_container_record_v4(init_local, struct_sym, type_))) and not self.optional_record_type_v1(init_local)
                         val struct_copy2 = self.maybe_copy_struct_value(init_local, struct_sym, alias2_reads_existing_record, allow_var_container_record_copy2)
                         if val copy_local2 = struct_copy2:
                             self.bind_local(symbol_id, copy_local2)
