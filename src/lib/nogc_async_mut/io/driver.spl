@@ -30,6 +30,7 @@ use std.common.crypto.secure_memory.{secure_zero_u8_slots}
 use std.io.net_backend.{NetBackendCapabilities, net_backend_capabilities}
 use std.nogc_async_mut.io.time_ops.{sleep_ms, time_now_nanos}
 use std.nogc_async_mut.io.wait_rows.{WaitRows}
+use std.nogc_async_mut.service.byte_fifo.{ByteFifo}
 use std.nogc_sync_mut.sffi.host_heap.{is_interpreter_runtime}
 use std.nogc_sync_mut.sffi.tcp.{io_tcp_socket_create, io_tcp_set_nonblocking, io_tcp_close, io_tcp_peer_addr, io_socket_connect_start, io_tcp_connect_start, io_tcp_connect_poll}
 use std.nogc_sync_mut.io.udp.{io_udp_recv_from}
@@ -188,6 +189,10 @@ class IoDriver:
     _bytes_pending_ids: [i64]
     _bytes_pending_data: [[u8]]
     _bytes_pending_secret: [bool]
+    # Sends of submit_send_queue: the queues themselves, by operation number.
+    _queue_send_ids: [i64]
+    _queue_sends: [ByteFifo]
+    _queue_send_from: [i64]
     _recv_byte_ids: [i64]
     _recv_byte_data: [[u8]]
     _utf8_fds: [i64]
@@ -219,6 +224,9 @@ class IoDriver:
             _bytes_pending_ids: [],
             _bytes_pending_data: [],
             _bytes_pending_secret: [],
+            _queue_send_ids: [],
+            _queue_sends: [],
+            _queue_send_from: [],
             _recv_byte_ids: [],
             _recv_byte_data: [],
             _utf8_fds: [],
@@ -718,6 +726,7 @@ class IoDriver:
     # Every ended byte send must come through here: a kept row is scanned by
     # each later send.
     me _drop_send_bytes(op_id: i64):
+        self._drop_queue_send(op_id)
         var i = 0
         while i < self._bytes_pending_ids.len():
             if self._bytes_pending_ids[i] == op_id:
@@ -755,7 +764,47 @@ class IoDriver:
                         val _wiped = secure_zero_u8_slots(piece)
                 return sent
             i = i + 1
-        0
+        self._write_queue_send(fd, op_id, length)
+
+    fn _queue_send_row(op_id: i64) -> i64:
+        var i = 0
+        while i < self._queue_send_ids.len():
+            if self._queue_send_ids[i] == op_id:
+                return i
+            i = i + 1
+        -1
+
+    @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _write_queue_send", capabilities: ["ffi"])
+    me _write_queue_send(fd: i64, op_id: i64, length: i64) -> i64:
+        val at = self._queue_send_row(op_id)
+        if at < 0:
+            return 0
+        var sent: i64 = 0
+        val queue = self._queue_sends[at]
+        # Adding to the queue cannot touch these bytes, only taking them out can.
+        # Then the send fails; it never sends other bytes in their place.
+        if queue.removed != self._queue_send_from[at]:
+            return -1
+        # One copy, cut when the send happens. The queue's owner sends up to the end
+        # of its buffer, so the bytes are in one part; peek joins two.
+        val last = queue.head + length
+        val piece = if last <= queue.capacity(): queue.buf[queue.head:last] else: queue.peek(length)
+        if piece.len() > 0:
+            unsafe(capabilities: [ffi]):
+                sent = rt_io_tcp_write_bytes(fd, piece)
+            piece.fill_span(0, piece.len(), 0u8)
+        sent
+
+    me _drop_queue_send(op_id: i64):
+        val at = self._queue_send_row(op_id)
+        if at >= 0:
+            val last = self._queue_send_ids.len() - 1
+            self._queue_send_ids[at] = self._queue_send_ids[last]
+            self._queue_sends[at] = self._queue_sends[last]
+            self._queue_send_from[at] = self._queue_send_from[last]
+            self._queue_send_ids.pop()
+            self._queue_sends.pop()
+            self._queue_send_from.pop()
 
     me _load_send_bytes(op_id: i64) -> [u8]:
         var i = 0
@@ -845,6 +894,21 @@ class IoDriver:
         val id = self._push_op(_OP_SEND_BYTES, fd, 0, "", 0, offset, length, "", 0)
         self._store_send_bytes(id, data)
         return id
+
+    # Sends the oldest `length` bytes of `queue`, which stay in it until the
+    # completion; taking them out earlier fails the send. Nothing is copied at
+    # submit: the driver holds the queue, not its bytes. A list that is stored
+    # here is a copy, and in a server with memory scopes that copy outlives its
+    # event and is never given back.
+    me submit_send_queue(fd: i64, queue: ByteFifo, length: i64) -> i64:
+        if length < 0 or length > queue.len():
+            return self._push_op(_OP_SEND_BYTES, -1, 0, "", 0, 0, 0, "", 0)
+        self._ev_register_write(fd)
+        val id = self._push_op(_OP_SEND_BYTES, fd, 0, "", 0, 0, length, "", 0)
+        self._queue_send_ids.push(id)
+        self._queue_sends.push(queue)
+        self._queue_send_from.push(queue.removed)
+        id
 
     # Sends data[offset .. offset + length] using a driver-owned copy, and
     # volatile-zeroes that copy on completion, cancel, error, or close without
@@ -1463,6 +1527,9 @@ class IoDriver:
         self._bytes_pending_ids = []
         self._bytes_pending_data = []
         self._bytes_pending_secret = []
+        self._queue_send_ids = []
+        self._queue_sends = []
+        self._queue_send_from = []
         self._recv_byte_ids = []
         self._recv_byte_data = []
         self._utf8_fds = []

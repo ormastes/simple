@@ -8,6 +8,7 @@ Audience: maintainers of std.nogc_async_mut.io.driver and of long-running server
 
 use std.spec.*
 use std.nogc_async_mut.io.driver.{IoDriver}
+use std.nogc_async_mut.service.byte_fifo.{ByteFifo}
 use std.nogc_async_mut.io.tcp_backend.{tcp_backend_bind, tcp_backend_local_addr, tcp_backend_close}
 
 fn poll_result_of(driver: IoDriver) -> i64:
@@ -29,6 +30,56 @@ describe "IoDriver per-operation rows":
             i = i + 1
         expect(driver._bytes_pending_ids.len()).to_equal(0)
         expect(driver._bytes_pending_data.len()).to_equal(0)
+        tcp_backend_close(client)
+        tcp_backend_close(peer)
+        tcp_backend_close(listener)
+        driver.close()
+
+    it "sends from a queue that it only holds, and lets go of it afterwards":
+        # A list stored in the driver is a copy, and native code never gave it
+        # back: 64 KB for every block that a service sent.
+        var driver = IoDriver.new()
+        val listener = tcp_backend_bind("127.0.0.1:0")
+        driver.submit_connect_timeout(tcp_backend_local_addr(listener) ?? "", 1000)
+        val client = poll_result_of(driver)
+        driver.submit_accept(listener)
+        val peer = poll_result_of(driver)
+        val queue = ByteFifo.with_capacity(4)
+        queue.append([9u8, 9u8, 9u8])
+        queue.discard(3)
+        queue.append([1u8, 2u8, 3u8])
+        val op = driver.submit_send_queue(client, queue, 3)
+        expect(driver._bytes_pending_data.len()).to_equal(0)
+        expect(driver._queue_send_ids).to_equal([op])
+        expect(poll_result_of(driver)).to_equal(3)
+        expect(driver._queue_sends.len()).to_equal(0)
+        expect(queue.peek(4)).to_equal([1u8, 2u8, 3u8])
+        driver.submit_recv_raw(peer, 64)
+        expect(poll_result_of(driver)).to_equal(3)
+        expect(driver.poll_recv_bytes(0)).to_equal([1u8, 2u8, 3u8])
+        # The bytes of a send that waits are the ones it was given: what is added
+        # meanwhile does not go with it, and when they are gone the send fails.
+        val kept = ByteFifo.with_capacity(4)
+        kept.append([5u8, 6u8])
+        driver.submit_send_queue(client, kept, 2)
+        kept.append([7u8, 8u8])
+        expect(poll_result_of(driver)).to_equal(2)
+        driver.submit_recv_raw(peer, 64)
+        expect(poll_result_of(driver)).to_equal(2)
+        expect(driver.poll_recv_bytes(0)).to_equal([5u8, 6u8])
+        driver.submit_send_queue(client, kept, 2)
+        kept.discard(2)
+        kept.append([1u8, 1u8])
+        expect(poll_result_of(driver) < 0).to_equal(true)
+        # More than the queue has is a failed send, not a shorter one.
+        driver.submit_send_queue(client, queue, 4)
+        expect(poll_result_of(driver) < 0).to_equal(true)
+        val first = driver.submit_send_queue(client, queue, 1)
+        val second = driver.submit_send_queue(client, queue, 2)
+        expect(driver.cancel(first)).to_equal(true)
+        expect(driver._queue_send_ids).to_equal([second])
+        driver.cancel_fd(client)
+        expect(driver._queue_sends.len()).to_equal(0)
         tcp_backend_close(client)
         tcp_backend_close(peer)
         tcp_backend_close(listener)
