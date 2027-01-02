@@ -75,6 +75,8 @@ val _OP_UDP_BIND: i64 = 14
 val _OP_SEND_BYTES: i64 = 15
 val _OP_UDP_SEND_BYTES: i64 = 16
 val _OP_RECV_RAW: i64 = 17
+# submit_send_queue writes blocks of this size.
+val _SEND_BLOCK_BYTES: i64 = 32768
 
 # One timer wait may use only the remaining caller budget and the next
 # deadline. The helper is private; source-context tests supply exact clocks.
@@ -193,6 +195,9 @@ class IoDriver:
     _queue_send_ids: [i64]
     _queue_sends: [ByteFifo]
     _queue_send_from: [i64]
+    # Zero between two sends; empty until the first one.
+    _send_block: [u8]
+    _send_zeros: [u8]
     _recv_byte_ids: [i64]
     _recv_byte_data: [[u8]]
     _utf8_fds: [i64]
@@ -227,6 +232,8 @@ class IoDriver:
             _queue_send_ids: [],
             _queue_sends: [],
             _queue_send_from: [],
+            _send_block: [],
+            _send_zeros: [],
             _recv_byte_ids: [],
             _recv_byte_data: [],
             _utf8_fds: [],
@@ -785,14 +792,35 @@ class IoDriver:
         # Then the send fails; it never sends other bytes in their place.
         if queue.removed != self._queue_send_from[at]:
             return -1
-        # One copy, cut when the send happens. The queue's owner sends up to the end
-        # of its buffer, so the bytes are in one part; peek joins two.
-        val last = queue.head + length
-        val piece = if last <= queue.capacity(): queue.buf[queue.head:last] else: queue.peek(length)
-        if piece.len() > 0:
+        if queue.head == 0 and length == queue.capacity():
             unsafe(capabilities: [ffi]):
-                sent = rt_io_tcp_write_bytes(fd, piece)
-            piece.fill_span(0, piece.len(), 0u8)
+                sent = rt_io_tcp_write_bytes(fd, queue.buf)
+            return sent
+        # The socket call takes whole lists only. Full blocks go through one list
+        # of the driver, used again for each; what is shorter is cut. Both are
+        # zero again afterwards: no copy of sent bytes stays behind. Copying zeros
+        # costs a twentieth of fill_span, which stores each byte on its own.
+        while self._send_block.len() < _SEND_BLOCK_BYTES:
+            self._send_block.push(0u8)
+            self._send_zeros.push(0u8)
+        while sent < length:
+            val from = (queue.head + sent) % queue.capacity()
+            val run = if length - sent < queue.capacity() - from: length - sent else: queue.capacity() - from
+            val count = if run < _SEND_BLOCK_BYTES: run else: _SEND_BLOCK_BYTES
+            var took: i64 = 0
+            if count == _SEND_BLOCK_BYTES:
+                self._send_block.write_span(queue.buf, 0, from, count)
+                unsafe(capabilities: [ffi]):
+                    took = rt_io_tcp_write_bytes(fd, self._send_block)
+                self._send_block.write_span(self._send_zeros, 0, 0, count)
+            else:
+                var piece = queue.buf[from:from + count]
+                unsafe(capabilities: [ffi]):
+                    took = rt_io_tcp_write_bytes(fd, piece)
+                piece.write_span(self._send_zeros, 0, 0, count)
+            if took != count:
+                return if took > 0: sent + took elif sent > 0: sent else: took
+            sent = sent + count
         sent
 
     me _drop_queue_send(op_id: i64):

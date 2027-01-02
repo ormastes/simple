@@ -85,6 +85,43 @@ describe "IoDriver per-operation rows":
         tcp_backend_close(listener)
         driver.close()
 
+    it "sends a long queue in blocks, in order, and keeps no copy of the bytes":
+        var driver = IoDriver.new()
+        val listener = tcp_backend_bind("127.0.0.1:0")
+        driver.submit_connect_timeout(tcp_backend_local_addr(listener) ?? "", 1000)
+        val client = poll_result_of(driver)
+        driver.submit_accept(listener)
+        val peer = poll_result_of(driver)
+        var pattern: [u8] = []
+        for i in 0..40000:
+            pattern.push((i % 251 + 1).to_u8())
+        val queue = ByteFifo.with_capacity(40000)
+        # Once from the start of the buffer, once as a full block with a rest that
+        # goes over its end, once the whole buffer at once.
+        for (skip, size) in [(0, 39000), (5000, 40000), (0, 40000)]:
+            queue.clear()
+            # `skip` bytes that are gone again move the start of the queue.
+            queue.append(pattern[0:skip])
+            queue.append(pattern[0:size - skip])
+            queue.discard(skip)
+            queue.append(pattern[size - skip:size])
+            expect(queue.head).to_equal(skip)
+            driver.submit_send_queue(client, queue, size)
+            expect(poll_result_of(driver)).to_equal(size)
+            var got: [u8] = []
+            while got.len() < size:
+                driver.submit_recv_raw(peer, 65536)
+                if poll_result_of(driver) <= 0: break
+                got.extend(driver.poll_recv_bytes(0))
+            expect(got == pattern[0:size]).to_equal(true)
+            expect(driver._send_block.len()).to_equal(32768)
+            expect(driver._send_block.filter(\b: b != 0u8).len()).to_equal(0)
+            queue.discard(size)
+        tcp_backend_close(client)
+        tcp_backend_close(peer)
+        tcp_backend_close(listener)
+        driver.close()
+
     it "removes the row of a send that fails":
         var driver = IoDriver.new()
         driver.submit_send_bytes(-1, [1u8])
