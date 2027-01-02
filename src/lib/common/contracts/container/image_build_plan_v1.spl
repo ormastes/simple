@@ -1,0 +1,229 @@
+# Canonical image build plan DATA: what a client asks a builder to put into one image.
+# It carries no script text, host path or host environment, and it cannot express a link,
+# an owner or a build command. Decoding grants nothing: the builder checks the bytes again.
+use std.common.sdn.value.SdnValue
+use std.common.sdn.encode.{sdn_encode_canonical, sdn_canonical_key_order}
+use std.common.sdn.strict_v1.sdn_parse_strict_v1
+use std.common.sdn.strict_types_v1.SdnStrictLimitsV1
+use std.common.build_manager.contracts.{builder_digest_valid_v1, builder_relative_path_valid_v1}
+use std.common.contracts.container.agent_workspace_manifest_v1.agent_workspace_component_v1
+use std.common.crypto.sha256.sha256_text
+
+val IMAGE_PLAN_PLATFORM_V1 = "linux/amd64"
+# The builder installs the Simple runtime named by `runtimeDigest` here, mode 0555.
+val IMAGE_PLAN_RUNTIME_PATH_V1 = "usr/local/bin/simple"
+val IMAGE_PLAN_MAX_FILES_V1 = 256
+# Whole USTAR context: headers, padding and end blocks included.
+val IMAGE_PLAN_MAX_CONTEXT_BYTES_V1 = 8388608
+# One plain USTAR name field, so a path never needs a prefix or an extension record.
+val IMAGE_PLAN_MAX_PATH_BYTES_V1 = 100
+val IMAGE_PLAN_MAX_TEXTS_V1 = 64
+val IMAGE_PLAN_MAX_TEXT_BYTES_V1 = 1024
+
+@allow(primitive_api) # reason: size is a bounded USTAR wire count
+pub struct ImagePlanFileV1:
+    path: text
+    mode: text
+    digest: text
+    size_bytes: i64
+
+@allow(primitive_api) # reason: context length is a bounded USTAR wire count
+pub struct ImageBuildPlanV1:
+    platform: text
+    runtime_digest: text
+    argv: [text]
+    env: Dict<text, text>
+    files: [ImagePlanFileV1]
+    context_digest: text
+    context_bytes: i64
+
+fn image_plan_private_component_v1(component: text) -> bool:
+    val name = component.lower()
+    if [".jj", ".hg", ".svn", ".ssh", ".aws", ".azure", ".gcloud", ".gnupg", ".kube", ".docker", ".netrc",
+            "_netrc", ".npmrc", ".pypirc", ".pgpass", ".env"].contains(name): return true
+    for prefix in [".git", ".env.", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"]:
+        if name.starts_with(prefix): return true
+    for suffix in [".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".ppk", ".kdbx"]:
+        if name.ends_with(suffix): return true
+    val stem = name.split(".")[0]
+    stem == "credentials" or stem == "secrets"
+
+# One rule for image paths and for the client's source names.
+pub fn image_plan_path_check_v1(path: text) -> Result<text, text>:
+    if path.byte_len() > IMAGE_PLAN_MAX_PATH_BYTES_V1 or not builder_relative_path_valid_v1(path):
+        return Err("image-plan-path")
+    for component in path.split("/"):
+        if not agent_workspace_component_v1(component): return Err("image-plan-path")
+        if image_plan_private_component_v1(component): return Err("image-plan-path-private:" + path)
+    Ok(path)
+
+@allow(primitive_api) # reason: exact USTAR wire byte count
+pub fn image_plan_context_bytes_v1(files: [ImagePlanFileV1]) -> i64:
+    var total: i64 = 1024
+    for file in files:
+        total = total + 512 + (file.size_bytes + 511) / 512 * 512
+    total
+
+# `taken` maps a case-folded path to its kind and spelling, for every file and parent directory.
+fn image_plan_claim_path_v1(taken: Dict<text, text>, path: text) -> Result<Dict<text, text>, text>:
+    var next = taken
+    val parts = path.split("/")
+    var prefix = ""
+    for index in 0..parts.len() - 1:
+        prefix = if index == 0: parts[0] else: prefix + "/" + parts[index]
+        val folded = prefix.lower()
+        if next.contains_key(folded) and next[folded] != "dir:" + prefix: return Err("image-plan-path-collision:" + path)
+        next[folded] = "dir:" + prefix
+    val folded = path.lower()
+    if next.contains_key(folded):
+        if next[folded] == "file:" + path: return Err("image-plan-path-duplicate:" + path)
+        return Err("image-plan-path-collision:" + path)
+    next[folded] = "file:" + path
+    Ok(next)
+
+# Checks every path, then collisions with the runtime and each other, then byte order.
+@allow(primitive_api) # reason: Ok carries no value
+pub fn image_plan_paths_check_v1(paths: [text]) -> Result<bool, text>:
+    var taken = image_plan_claim_path_v1({}, IMAGE_PLAN_RUNTIME_PATH_V1)?
+    for path in paths:
+        taken = image_plan_claim_path_v1(taken, image_plan_path_check_v1(path)?)?
+    if sdn_canonical_key_order(paths) != paths: return Err("image-plan-file-order")
+    Ok(true)
+
+fn image_plan_files_check_v1(files: [ImagePlanFileV1]) -> Result<bool, text>:
+    if files.len() < 1 or files.len() > IMAGE_PLAN_MAX_FILES_V1: return Err("image-plan-file-count")
+    image_plan_paths_check_v1(files.map(_1.path))?
+    for file in files:
+        if not ["0444", "0555", "0644", "0755"].contains(file.mode): return Err("image-plan-file-mode:" + file.path)
+        if not builder_digest_valid_v1(file.digest): return Err("image-plan-file-digest:" + file.path)
+        if file.size_bytes < 0 or file.size_bytes > IMAGE_PLAN_MAX_CONTEXT_BYTES_V1:
+            return Err("image-plan-file-size:" + file.path)
+    Ok(true)
+
+fn image_plan_text_valid_v1(value: text) -> bool:
+    if value.byte_len() > IMAGE_PLAN_MAX_TEXT_BYTES_V1: return false
+    for byte in value.bytes():
+        if byte < 32 or byte == 127: return false
+    true
+
+fn image_plan_env_name_valid_v1(name: text) -> bool:
+    if name.byte_len() < 1 or name.byte_len() > 128: return false
+    var first = true
+    for byte in name.bytes():
+        val digit = byte >= 48 and byte <= 57
+        if not ((digit and not first) or (byte >= 65 and byte <= 90) or (byte >= 97 and byte <= 122) or byte == 95): return false
+        first = false
+    true
+
+# The image holds nothing but the runtime and the listed files, so only those can start.
+fn image_plan_argv_check_v1(argv: [text], files: [ImagePlanFileV1]) -> Result<bool, text>:
+    if argv.len() < 1 or argv.len() > IMAGE_PLAN_MAX_TEXTS_V1: return Err("image-plan-argv-count")
+    for argument in argv:
+        if not image_plan_text_valid_v1(argument): return Err("image-plan-argv-text")
+    if argv[0] == "/" + IMAGE_PLAN_RUNTIME_PATH_V1: return Ok(true)
+    for file in files:
+        if argv[0] == "/" + file.path and (file.mode == "0555" or file.mode == "0755"): return Ok(true)
+    Err("image-plan-argv-program")
+
+pub fn image_build_plan_encode_v1(value: ImageBuildPlanV1) -> Result<text, text>:
+    if value.platform != IMAGE_PLAN_PLATFORM_V1: return Err("image-plan-platform")
+    if not builder_digest_valid_v1(value.runtime_digest): return Err("image-plan-runtime-digest")
+    if not builder_digest_valid_v1(value.context_digest): return Err("image-plan-context-digest")
+    image_plan_files_check_v1(value.files)?
+    val expected_bytes = image_plan_context_bytes_v1(value.files)
+    if expected_bytes > IMAGE_PLAN_MAX_CONTEXT_BYTES_V1: return Err("image-plan-context-size")
+    if value.context_bytes != expected_bytes: return Err("image-plan-context-bytes")
+    image_plan_argv_check_v1(value.argv, value.files)?
+    if value.env.len() > IMAGE_PLAN_MAX_TEXTS_V1: return Err("image-plan-env-count")
+    var env: Dict<text, SdnValue> = {}
+    for name in value.env.keys():
+        if not image_plan_env_name_valid_v1(name): return Err("image-plan-env-name")
+        if not image_plan_text_valid_v1(value.env[name]): return Err("image-plan-env-text:" + name)
+        env[name] = SdnValue.String(value.env[name])
+    var argv: [SdnValue] = []
+    for argument in value.argv:
+        argv.push(SdnValue.String(argument))
+    var files: [SdnValue] = []
+    for file in value.files:
+        val entry: Dict<text, SdnValue> = {"path": SdnValue.String(file.path), "mode": SdnValue.String(file.mode),
+            "digest": SdnValue.String(file.digest), "sizeBytes": SdnValue.Int(file.size_bytes)}
+        files.push(SdnValue.Dict(entry))
+    val fields: Dict<text, SdnValue> = {"kind": SdnValue.String("image-build-plan"), "version": SdnValue.Int(1),
+        "platform": SdnValue.String(value.platform), "runtimeDigest": SdnValue.String(value.runtime_digest),
+        "argv": SdnValue.Array(argv), "env": SdnValue.Dict(env), "files": SdnValue.Array(files),
+        "contextDigest": SdnValue.String(value.context_digest), "contextBytes": SdnValue.Int(value.context_bytes)}
+    Ok(sdn_encode_canonical(SdnValue.Dict(fields)) + "\n")
+
+pub fn image_build_plan_digest_v1(value: ImageBuildPlanV1) -> Result<text, text>:
+    Ok(sha256_text(image_build_plan_encode_v1(value)?))
+
+# Strict object reader, also used for the client's recipe.
+@allow(primitive_api) # reason: exact field count of one closed SDN object
+pub fn image_plan_object_v1(source: text, kind: text, field_count: i64) -> Result<Dict<text, SdnValue>, text>:
+    val parsed = match sdn_parse_strict_v1(source, SdnStrictLimitsV1(max_source_bytes: 524288,
+            max_depth: 4, max_nodes: 4096, max_rows: IMAGE_PLAN_MAX_FILES_V1, max_cells: 1024, max_columns: 16)):
+        case Ok(value): value
+        case Err(_): return Err("image-plan-syntax")
+    val fields = match parsed.value:
+        case SdnValue.Dict(value): value
+        case _: return Err("image-plan-object")
+    if fields.len() != field_count or not fields.contains_key("kind") or not fields.contains_key("version"): return Err("image-plan-fields")
+    if fields["kind"] != SdnValue.String(kind) or fields["version"] != SdnValue.Int(1): return Err("image-plan-kind-version")
+    Ok(fields)
+
+pub fn image_plan_text_field_v1(fields: Dict<text, SdnValue>, key: text) -> Result<text, text>:
+    if not fields.contains_key(key): return Err("image-plan-field:" + key)
+    match fields[key]:
+        case SdnValue.String(value): Ok(value)
+        case _: Err("image-plan-text:" + key)
+
+fn image_plan_number_field_v1(fields: Dict<text, SdnValue>, key: text) -> Result<i64, text>:
+    if not fields.contains_key(key): return Err("image-plan-field:" + key)
+    match fields[key]:
+        case SdnValue.Int(value): Ok(value)
+        case _: Err("image-plan-number:" + key)
+
+pub fn image_plan_argv_field_v1(fields: Dict<text, SdnValue>) -> Result<[text], text>:
+    if not fields.contains_key("argv"): return Err("image-plan-field:argv")
+    val items = match fields["argv"]:
+        case SdnValue.Array(value): value
+        case _: return Err("image-plan-argv")
+    var argv: [text] = []
+    for item in items:
+        match item:
+            case SdnValue.String(value): argv.push(value)
+            case _: return Err("image-plan-argv")
+    Ok(argv)
+
+pub fn image_plan_env_field_v1(fields: Dict<text, SdnValue>) -> Result<Dict<text, text>, text>:
+    if not fields.contains_key("env"): return Err("image-plan-field:env")
+    val entries = match fields["env"]:
+        case SdnValue.Dict(value): value
+        case _: return Err("image-plan-env")
+    var env: Dict<text, text> = {}
+    for name in entries.keys():
+        match entries[name]:
+            case SdnValue.String(value): env[name] = value
+            case _: return Err("image-plan-env")
+    Ok(env)
+
+pub fn image_build_plan_decode_v1(source: text) -> Result<ImageBuildPlanV1, text>:
+    val fields = image_plan_object_v1(source, "image-build-plan", 9)?
+    if not fields.contains_key("files"): return Err("image-plan-field:files")
+    val rows = match fields["files"]:
+        case SdnValue.Array(value): value
+        case _: return Err("image-plan-files")
+    var files: [ImagePlanFileV1] = []
+    for row in rows:
+        val entry = match row:
+            case SdnValue.Dict(value): value
+            case _: return Err("image-plan-file-object")
+        if entry.len() != 4 or not entry.contains_key("sizeBytes"): return Err("image-plan-file-fields")
+        files.push(ImagePlanFileV1(path: image_plan_text_field_v1(entry, "path")?, mode: image_plan_text_field_v1(entry, "mode")?,
+            digest: image_plan_text_field_v1(entry, "digest")?, size_bytes: image_plan_number_field_v1(entry, "sizeBytes")?))
+    val value = ImageBuildPlanV1(platform: image_plan_text_field_v1(fields, "platform")?,
+        runtime_digest: image_plan_text_field_v1(fields, "runtimeDigest")?, argv: image_plan_argv_field_v1(fields)?,
+        env: image_plan_env_field_v1(fields)?, files: files, context_digest: image_plan_text_field_v1(fields, "contextDigest")?,
+        context_bytes: image_plan_number_field_v1(fields, "contextBytes")?)
+    if image_build_plan_encode_v1(value)? != source: return Err("image-plan-noncanonical")
+    Ok(value)

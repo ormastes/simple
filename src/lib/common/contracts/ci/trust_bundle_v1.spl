@@ -1,0 +1,122 @@
+"""CiTrustBundleV1: the public keys a verifier accepts for signed CI results.
+
+The bundle is installed configuration. It is not signed, so it must never come
+from the party that supplies the evidence. Each key has one purpose, and no
+public key may appear twice, so a key cannot serve two purposes.
+"""
+
+use std.common.sdn.value.{SdnValue}
+use std.common.contracts.ci.record_v1.*
+use std.common.contracts.ci.result_v1.{CI_PURPOSE_RESULT_CENTRAL_V1}
+
+pub val CI_TRUST_BUNDLE_SCHEMA_V1: text = "simple.ci.trust_bundle.v1"
+pub val CI_PURPOSE_RESULT_LOCAL_1A_V1: text = "ci-result-local-1a"
+val CI_TRUST_MAX_KEYS_V1: i64 = 64
+
+pub enum CiKeyStatusV1:
+    Active
+    Retired
+    Revoked
+
+pub struct CiTrustKeyV1:
+    key_id: text
+    key_generation: CiGenerationV1
+    public_key_hex: text
+    purpose: text
+    status: CiKeyStatusV1
+    signer_host_id: text
+    not_before_ms: CiTimeMsV1
+    not_after_ms: CiTimeMsV1
+
+pub struct CiTrustBundleV1:
+    realm: text
+    generation: CiGenerationV1
+    issued_at_ms: CiTimeMsV1
+    expires_at_ms: CiTimeMsV1
+    keys: [CiTrustKeyV1]
+
+val BUNDLE_FIELDS: [text] = ["schema", "realm", "generation", "issued_at_ms", "expires_at_ms", "keys"]
+val KEY_FIELDS: [text] = ["key_id", "key_generation", "algorithm", "public_key", "purpose", "status",
+    "signer_host_id", "not_before_ms", "not_after_ms"]
+
+fn trust_key_value(key: CiTrustKeyV1) -> SdnValue:
+    val status = match key.status:
+        case CiKeyStatusV1.Active: "active"
+        case CiKeyStatusV1.Retired: "retired"
+        case CiKeyStatusV1.Revoked: "revoked"
+    val fields: Dict<text, SdnValue> = {
+        "key_id": SdnValue.String(key.key_id),
+        "key_generation": SdnValue.Int(key.key_generation.value),
+        "algorithm": SdnValue.String("ed25519"),
+        "public_key": SdnValue.String(key.public_key_hex),
+        "purpose": SdnValue.String(key.purpose),
+        "status": SdnValue.String(status),
+        "signer_host_id": SdnValue.String(key.signer_host_id),
+        "not_before_ms": SdnValue.Int(key.not_before_ms.value),
+        "not_after_ms": SdnValue.Int(key.not_after_ms.value)
+    }
+    SdnValue.Dict(fields)
+
+fn trust_key_from(value: SdnValue) -> Result<CiTrustKeyV1, text>:
+    val f = ci_record_fields_v1(value, KEY_FIELDS)?
+    val _algorithm = ci_field_choice_v1(f, "algorithm", ["ed25519"])?
+    val status = ci_field_choice_v1(f, "status", ["active", "retired", "revoked"])?
+    val not_before = ci_field_time_v1(f, "not_before_ms")?
+    val not_after = ci_field_time_v1(f, "not_after_ms")?
+    if not_after.value <= not_before.value: return Err("CI_FIELD_VALUE: not_after_ms")
+    Ok(CiTrustKeyV1(
+        key_id: ci_field_token_v1(f, "key_id")?,
+        key_generation: ci_field_generation_v1(f, "key_generation")?,
+        public_key_hex: ci_field_hex32_v1(f, "public_key")?,
+        purpose: ci_field_choice_v1(f, "purpose",
+            [CI_PURPOSE_RESULT_CENTRAL_V1, CI_PURPOSE_RESULT_LOCAL_1A_V1])?,
+        status: if status == "active": CiKeyStatusV1.Active
+                elif status == "retired": CiKeyStatusV1.Retired
+                else: CiKeyStatusV1.Revoked,
+        signer_host_id: ci_field_token_v1(f, "signer_host_id")?,
+        not_before_ms: not_before,
+        not_after_ms: not_after
+    ))
+
+pub fn ci_trust_bundle_encode_v1(bundle: CiTrustBundleV1) -> Result<[u8], text>:
+    var keys: [SdnValue] = []
+    for key in bundle.keys: keys.push(trust_key_value(key))
+    val fields: Dict<text, SdnValue> = {
+        "schema": SdnValue.String(CI_TRUST_BUNDLE_SCHEMA_V1),
+        "realm": SdnValue.String(bundle.realm),
+        "generation": SdnValue.Int(bundle.generation.value),
+        "issued_at_ms": SdnValue.Int(bundle.issued_at_ms.value),
+        "expires_at_ms": SdnValue.Int(bundle.expires_at_ms.value),
+        "keys": SdnValue.Array(keys)
+    }
+    val bytes = ci_record_bytes_v1(fields)
+    val _checked = ci_trust_bundle_decode_v1(bytes)?
+    Ok(bytes)
+
+pub fn ci_trust_bundle_decode_v1(bytes: [u8]) -> Result<CiTrustBundleV1, text>:
+    val f = ci_record_decode_v1(bytes, BUNDLE_FIELDS)?
+    val _schema = ci_field_choice_v1(f, "schema", [CI_TRUST_BUNDLE_SCHEMA_V1])?
+    val issued_at = ci_field_time_v1(f, "issued_at_ms")?
+    val expires_at = ci_field_time_v1(f, "expires_at_ms")?
+    if expires_at.value <= issued_at.value: return Err("CI_FIELD_VALUE: expires_at_ms")
+    val items = match f["keys"]:
+        case SdnValue.Array(found): found
+        case _: return Err("CI_FIELD_TYPE: keys")
+    if items.len() == 0 or items.len() > CI_TRUST_MAX_KEYS_V1: return Err("CI_FIELD_VALUE: keys")
+    var keys: [CiTrustKeyV1] = []
+    var ids: [text] = []
+    var public_keys: [text] = []
+    for item in items:
+        val key = trust_key_from(item)?
+        if ids.contains(key.key_id): return Err("CI_TRUST_KEY_ID_DUPLICATE")
+        if public_keys.contains(key.public_key_hex): return Err("CI_TRUST_PUBLIC_KEY_DUPLICATE")
+        ids.push(key.key_id)
+        public_keys.push(key.public_key_hex)
+        keys.push(key)
+    Ok(CiTrustBundleV1(
+        realm: ci_field_token_v1(f, "realm")?,
+        generation: ci_field_generation_v1(f, "generation")?,
+        issued_at_ms: issued_at,
+        expires_at_ms: expires_at,
+        keys: keys
+    ))

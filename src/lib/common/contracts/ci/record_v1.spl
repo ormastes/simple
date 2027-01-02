@@ -1,0 +1,114 @@
+"""Shared rules for signed CI records.
+
+A record is one strict SDN mapping in canonical form: every declared field is
+present, no other field is accepted, and the bytes equal their own canonical
+re-encoding. Errors are stable codes, `CODE` or `CODE: field`.
+"""
+
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.text_bytes.{text_to_utf8_bytes}
+
+val CI_RECORD_MAX_BYTES_V1: i64 = 65536
+# 9999-12-31T23:59:59.999Z
+val CI_TIME_MAX_MS_V1: i64 = 253402300799999
+val CI_COUNTER_MAX_V1: i64 = 9999999999999999
+
+# Milliseconds since the Unix epoch, UTC.
+pub struct CiTimeMsV1:
+    value: i64
+
+# The version of a key or of a trust bundle; the first is 1.
+pub struct CiGenerationV1:
+    value: i64
+
+# The attempt of one job; the first is 1.
+pub struct CiAttemptV1:
+    value: i64
+
+pub fn ci_record_bytes_v1(fields: Dict<text, SdnValue>) -> [u8]:
+    text_to_utf8_bytes(sdn_encode_canonical(SdnValue.Dict(fields)))
+
+pub fn ci_record_fields_v1(value: SdnValue, names: [text]) -> Result<Dict<text, SdnValue>, text>:
+    match value:
+        case SdnValue.Dict(fields):
+            for key in fields.keys():
+                if not names.contains(key): return Err("CI_FIELD_UNKNOWN: " + key)
+            for name in names:
+                if not fields.contains_key(name): return Err("CI_FIELD_MISSING: " + name)
+            Ok(fields)
+        case _: Err("CI_RECORD_NOT_MAPPING")
+
+pub fn ci_record_decode_v1(bytes: [u8], names: [text]) -> Result<Dict<text, SdnValue>, text>:
+    if bytes.len() == 0 or bytes.len() > CI_RECORD_MAX_BYTES_V1:
+        return Err("CI_RECORD_SIZE")
+    val limits = SdnStrictLimitsV1(max_source_bytes: CI_RECORD_MAX_BYTES_V1, max_depth: 16,
+        max_nodes: 4096, max_rows: 0, max_cells: 0, max_columns: 0)
+    val document = match sdn_parse_strict_bytes_v1(bytes, limits):
+        case Ok(parsed): parsed
+        case Err(_): return Err("CI_RECORD_SYNTAX")
+    val fields = ci_record_fields_v1(document.value, names)?
+    val canonical = ci_record_bytes_v1(fields)
+    if canonical.len() != bytes.len(): return Err("CI_RECORD_NONCANONICAL")
+    var i = 0
+    while i < bytes.len():
+        if canonical[i] != bytes[i]: return Err("CI_RECORD_NONCANONICAL")
+        i = i + 1
+    Ok(fields)
+
+pub fn ci_field_text_v1(fields: Dict<text, SdnValue>, name: text) -> Result<text, text>:
+    match fields[name]:
+        case SdnValue.String(item): Ok(item)
+        case _: Err("CI_FIELD_TYPE: " + name)
+
+pub fn ci_field_choice_v1(fields: Dict<text, SdnValue>, name: text, allowed: [text]) -> Result<text, text>:
+    val item = ci_field_text_v1(fields, name)?
+    if not allowed.contains(item): return Err("CI_FIELD_VALUE: " + name)
+    Ok(item)
+
+# One to 128 bytes of [A-Za-z0-9._/-]: names, never paths to open.
+pub fn ci_field_token_v1(fields: Dict<text, SdnValue>, name: text) -> Result<text, text>:
+    val item = ci_field_text_v1(fields, name)?
+    if item.byte_len() == 0 or item.byte_len() > 128: return Err("CI_FIELD_VALUE: " + name)
+    for code in item.bytes():
+        val b = code as i64
+        if not ((b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or
+                b == 45 or b == 46 or b == 47 or b == 95):
+            return Err("CI_FIELD_VALUE: " + name)
+    Ok(item)
+
+fn field_hex(fields: Dict<text, SdnValue>, name: text, digits: i64) -> Result<text, text>:
+    val item = ci_field_text_v1(fields, name)?
+    if item.byte_len() != digits: return Err("CI_FIELD_VALUE: " + name)
+    for code in item.bytes():
+        val b = code as i64
+        if not ((b >= 48 and b <= 57) or (b >= 97 and b <= 102)): return Err("CI_FIELD_VALUE: " + name)
+    Ok(item)
+
+fn field_int(fields: Dict<text, SdnValue>, name: text, low: i64, high: i64) -> Result<i64, text>:
+    match fields[name]:
+        case SdnValue.Int(item):
+            if item < low or item > high: return Err("CI_FIELD_VALUE: " + name)
+            Ok(item)
+        case _: Err("CI_FIELD_TYPE: " + name)
+
+# A SHA-256 value, an Ed25519 public key or a nonce: 32 bytes.
+pub fn ci_field_hex32_v1(fields: Dict<text, SdnValue>, name: text) -> Result<text, text>:
+    field_hex(fields, name, 64)
+
+pub fn ci_field_commit_v1(fields: Dict<text, SdnValue>, name: text) -> Result<text, text>:
+    field_hex(fields, name, 40)
+
+pub fn ci_field_signature_v1(fields: Dict<text, SdnValue>, name: text) -> Result<text, text>:
+    field_hex(fields, name, 128)
+
+pub fn ci_field_time_v1(fields: Dict<text, SdnValue>, name: text) -> Result<CiTimeMsV1, text>:
+    Ok(CiTimeMsV1(value: field_int(fields, name, 1, CI_TIME_MAX_MS_V1)?))
+
+pub fn ci_field_generation_v1(fields: Dict<text, SdnValue>, name: text) -> Result<CiGenerationV1, text>:
+    Ok(CiGenerationV1(value: field_int(fields, name, 1, CI_COUNTER_MAX_V1)?))
+
+pub fn ci_field_attempt_v1(fields: Dict<text, SdnValue>, name: text) -> Result<CiAttemptV1, text>:
+    Ok(CiAttemptV1(value: field_int(fields, name, 1, CI_COUNTER_MAX_V1)?))

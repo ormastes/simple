@@ -189,17 +189,28 @@ pub fn native_staged_codegen_batch_parse_v1(raw: text) -> i64:
 # Scale default staged batch with requested --threads (`SIMPLE_NATIVE_BUILD_THREADS`)
 # when `SIMPLE_NATIVE_STAGED_CODEGEN_BATCH` is unset so multi-core codegen pools
 # stay saturated across full worker waves instead of draining every 8 modules.
+# Inside a `file-worker` unit (`SIMPLE_FILE_WORKER_UNIT=1`, when `raw_batch` is
+# unset), flush after 1 module when threads <= 1, or min(threads, 2) when
+# threads > 1, so a file-worker unit does not hold 8..64 full MirModules +
+# FrozenNativeModuleCapsules simultaneously before flushing and reclaiming them.
 # Under --low-memory (when `raw_batch` is unset), cap live staged MIR modules to
-# 1 (threads <= 1), 2 (threads == 2), or min(threads, 4) (threads > 2) so a
-# low-memory worker does not hold 8..64 full MirModules simultaneously before
-# flushing and reclaiming them. Explicit `SIMPLE_NATIVE_STAGED_CODEGEN_BATCH`
-# overrides stay authoritative.
-# reason: raw env string, requested thread count, and low-memory flag for staged batch sizing
+# 1 (threads <= 1), 2 (threads == 2), or min(threads, 4) (threads > 2). Explicit
+# `SIMPLE_NATIVE_STAGED_CODEGEN_BATCH` overrides always take precedence.
+# reason: raw env string, requested thread count, low-memory flag, and file-worker unit flag for staged batch sizing
 @allow(primitive_api)
-pub fn native_staged_codegen_batch_for_options_v1(raw_batch: text, requested_threads: i64, low_memory: bool) -> i64:
+pub fn native_staged_codegen_batch_for_worker_options_v1(
+    raw_batch: text,
+    requested_threads: i64,
+    low_memory: bool,
+    file_worker_unit: bool
+) -> i64:
     val parsed = native_staged_codegen_batch_parse_v1(raw_batch)
     if raw_batch != "" or parsed <= 0:
         return parsed
+    if file_worker_unit:
+        if requested_threads <= 1:
+            return 1
+        return if requested_threads < 2: requested_threads else: 2
     if low_memory:
         if requested_threads <= 1:
             return 1
@@ -212,6 +223,11 @@ pub fn native_staged_codegen_batch_for_options_v1(raw_batch: text, requested_thr
     if scaled <= NATIVE_STAGED_CODEGEN_DEFAULT_BATCH_V1:
         return NATIVE_STAGED_CODEGEN_DEFAULT_BATCH_V1
     if scaled > 64: 64 else: scaled
+
+# reason: raw env string, requested thread count, and low-memory flag for staged batch sizing
+@allow(primitive_api)
+pub fn native_staged_codegen_batch_for_options_v1(raw_batch: text, requested_threads: i64, low_memory: bool) -> i64:
+    native_staged_codegen_batch_for_worker_options_v1(raw_batch, requested_threads, low_memory, false)
 
 # reason: raw env string and requested thread count for staged batch sizing
 @allow(primitive_api)
@@ -251,7 +267,8 @@ pub fn native_staged_codegen_batch_size_for_mode_v1(low_memory: bool) -> i64:
     val threads = (env_get_nullable("SIMPLE_NATIVE_BUILD_THREADS") ?? "").trim().to_int() ?? 0
     val env_low = low_memory or (env_get_nullable("SIMPLE_BOOTSTRAP_LOW_MEMORY") ?? "").trim() == "1" or (env_get_nullable("SIMPLE_LOW_MEMORY") ?? "").trim() == "1"
     val effective_low_memory = native_staged_codegen_low_memory_for_cap_v1(env_low, _native_staged_enforced_tree_cap_kib_v1())
-    native_staged_codegen_batch_for_options_v1(raw, threads, effective_low_memory)
+    val file_worker_unit = (env_get_nullable("SIMPLE_FILE_WORKER_UNIT") ?? "").trim() == "1"
+    native_staged_codegen_batch_for_worker_options_v1(raw, threads, effective_low_memory, file_worker_unit)
 
 # Batch size for this process: 0 disables staging, -1 is a malformed knob.
 pub fn native_staged_codegen_batch_size_v1() -> i64:

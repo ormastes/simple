@@ -1,0 +1,167 @@
+"""CIResultV1: the one statement the central CI signer signs, pass or fail.
+
+The record binds grant, receipt and settlement by digest; it does not carry
+them. Only a central result has this type: local evidence needs its own record
+type, payload type and key purpose, so no label turns it into a central one.
+"""
+
+use std.common.sdn.value.{SdnValue}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.common.contracts.ci.record_v1.*
+
+pub val CI_RESULT_SCHEMA_V1: text = "simple.ci.result.v1"
+pub val CI_RESULT_PAYLOAD_TYPE_V1: text = "application/vnd.simple.ci.result.v1+sdn"
+pub val CI_SIGNED_RESULT_SCHEMA_V1: text = "simple.ci.signed_result.v1"
+pub val CI_RESULT_MODE_CENTRAL_V1: text = "central"
+pub val CI_PURPOSE_RESULT_CENTRAL_V1: text = "ci-result-central"
+
+pub enum CiOutcomeV1:
+    Pass
+    Fail
+
+pub struct CIResultV1:
+    realm: text
+    project: text
+    job_id: text
+    attempt: CiAttemptV1
+    nonce: text
+    revision: text
+    source_digest: text
+    candidate_digest: text
+    plan_digest: text
+    policy_digest: text
+    grant_digest: text
+    receipt_digest: text
+    settlement_digest: text
+    evidence_digest: text
+    runner_id: text
+    outcome: CiOutcomeV1
+    signer_host_id: text
+    signer_instance_id: text
+    key_id: text
+    key_generation: CiGenerationV1
+    trust_generation: CiGenerationV1
+    audit_id: text
+    signed_at_ms: CiTimeMsV1
+    expires_at_ms: CiTimeMsV1
+
+pub struct CiSignedResultV1:
+    payload: [u8]
+    key_id: text
+    signature_hex: text
+
+val RESULT_FIELDS: [text] = ["schema", "mode", "purpose", "realm", "project", "job_id", "attempt", "nonce",
+    "revision", "source_digest", "candidate_digest", "plan_digest", "policy_digest", "grant_digest",
+    "receipt_digest", "settlement_digest", "evidence_digest", "runner_id", "outcome", "signer_host_id",
+    "signer_instance_id", "key_id", "key_generation", "trust_generation", "audit_id", "signed_at_ms",
+    "expires_at_ms"]
+val SIGNED_RESULT_FIELDS: [text] = ["schema", "payload_type", "payload", "key_id", "signature"]
+
+pub fn ci_result_encode_v1(result: CIResultV1) -> Result<[u8], text>:
+    val outcome = match result.outcome:
+        case CiOutcomeV1.Pass: "pass"
+        case CiOutcomeV1.Fail: "fail"
+    val fields: Dict<text, SdnValue> = {
+        "schema": SdnValue.String(CI_RESULT_SCHEMA_V1),
+        "mode": SdnValue.String(CI_RESULT_MODE_CENTRAL_V1),
+        "purpose": SdnValue.String(CI_PURPOSE_RESULT_CENTRAL_V1),
+        "realm": SdnValue.String(result.realm),
+        "project": SdnValue.String(result.project),
+        "job_id": SdnValue.String(result.job_id),
+        "attempt": SdnValue.Int(result.attempt.value),
+        "nonce": SdnValue.String(result.nonce),
+        "revision": SdnValue.String(result.revision),
+        "source_digest": SdnValue.String(result.source_digest),
+        "candidate_digest": SdnValue.String(result.candidate_digest),
+        "plan_digest": SdnValue.String(result.plan_digest),
+        "policy_digest": SdnValue.String(result.policy_digest),
+        "grant_digest": SdnValue.String(result.grant_digest),
+        "receipt_digest": SdnValue.String(result.receipt_digest),
+        "settlement_digest": SdnValue.String(result.settlement_digest),
+        "evidence_digest": SdnValue.String(result.evidence_digest),
+        "runner_id": SdnValue.String(result.runner_id),
+        "outcome": SdnValue.String(outcome),
+        "signer_host_id": SdnValue.String(result.signer_host_id),
+        "signer_instance_id": SdnValue.String(result.signer_instance_id),
+        "key_id": SdnValue.String(result.key_id),
+        "key_generation": SdnValue.Int(result.key_generation.value),
+        "trust_generation": SdnValue.Int(result.trust_generation.value),
+        "audit_id": SdnValue.String(result.audit_id),
+        "signed_at_ms": SdnValue.Int(result.signed_at_ms.value),
+        "expires_at_ms": SdnValue.Int(result.expires_at_ms.value)
+    }
+    val bytes = ci_record_bytes_v1(fields)
+    # The decoder holds the only copy of the field rules.
+    val _checked = ci_result_decode_v1(bytes)?
+    Ok(bytes)
+
+pub fn ci_result_decode_v1(bytes: [u8]) -> Result<CIResultV1, text>:
+    val f = ci_record_decode_v1(bytes, RESULT_FIELDS)?
+    val _schema = ci_field_choice_v1(f, "schema", [CI_RESULT_SCHEMA_V1])?
+    val _mode = ci_field_choice_v1(f, "mode", [CI_RESULT_MODE_CENTRAL_V1])?
+    val _purpose = ci_field_choice_v1(f, "purpose", [CI_PURPOSE_RESULT_CENTRAL_V1])?
+    val outcome = ci_field_choice_v1(f, "outcome", ["pass", "fail"])?
+    val signed_at = ci_field_time_v1(f, "signed_at_ms")?
+    val expires_at = ci_field_time_v1(f, "expires_at_ms")?
+    if expires_at.value <= signed_at.value: return Err("CI_FIELD_VALUE: expires_at_ms")
+    Ok(CIResultV1(
+        realm: ci_field_token_v1(f, "realm")?,
+        project: ci_field_token_v1(f, "project")?,
+        job_id: ci_field_token_v1(f, "job_id")?,
+        attempt: ci_field_attempt_v1(f, "attempt")?,
+        nonce: ci_field_hex32_v1(f, "nonce")?,
+        revision: ci_field_commit_v1(f, "revision")?,
+        source_digest: ci_field_hex32_v1(f, "source_digest")?,
+        candidate_digest: ci_field_hex32_v1(f, "candidate_digest")?,
+        plan_digest: ci_field_hex32_v1(f, "plan_digest")?,
+        policy_digest: ci_field_hex32_v1(f, "policy_digest")?,
+        grant_digest: ci_field_hex32_v1(f, "grant_digest")?,
+        receipt_digest: ci_field_hex32_v1(f, "receipt_digest")?,
+        settlement_digest: ci_field_hex32_v1(f, "settlement_digest")?,
+        evidence_digest: ci_field_hex32_v1(f, "evidence_digest")?,
+        runner_id: ci_field_token_v1(f, "runner_id")?,
+        outcome: if outcome == "pass": CiOutcomeV1.Pass else: CiOutcomeV1.Fail,
+        signer_host_id: ci_field_token_v1(f, "signer_host_id")?,
+        signer_instance_id: ci_field_token_v1(f, "signer_instance_id")?,
+        key_id: ci_field_token_v1(f, "key_id")?,
+        key_generation: ci_field_generation_v1(f, "key_generation")?,
+        trust_generation: ci_field_generation_v1(f, "trust_generation")?,
+        audit_id: ci_field_token_v1(f, "audit_id")?,
+        signed_at_ms: signed_at,
+        expires_at_ms: expires_at
+    ))
+
+# DSSE pre-authentication encoding: the payload type is part of the signed
+# bytes, so a signature over one record type never verifies for another.
+pub fn ci_signing_bytes_v1(payload_type: text, payload: [u8]) -> [u8]:
+    var out = text_to_utf8_bytes("DSSEv1 " + payload_type.byte_len().to_text() + " " + payload_type +
+        " " + payload.len().to_text() + " ")
+    for b in payload: out.push(b)
+    out
+
+pub fn ci_signed_result_encode_v1(result: CIResultV1, signature_hex: text) -> Result<[u8], text>:
+    val payload = match bytes_to_text_checked(ci_result_encode_v1(result)?):
+        case Ok(decoded): decoded
+        case Err(_): return Err("CI_RECORD_SYNTAX")
+    val fields: Dict<text, SdnValue> = {
+        "schema": SdnValue.String(CI_SIGNED_RESULT_SCHEMA_V1),
+        "payload_type": SdnValue.String(CI_RESULT_PAYLOAD_TYPE_V1),
+        "payload": SdnValue.String(payload),
+        "key_id": SdnValue.String(result.key_id),
+        "signature": SdnValue.String(signature_hex)
+    }
+    val bytes = ci_record_bytes_v1(fields)
+    val _checked = ci_signed_result_decode_v1(bytes)?
+    Ok(bytes)
+
+# Decoding checks form only, never the signature.
+pub fn ci_signed_result_decode_v1(bytes: [u8]) -> Result<CiSignedResultV1, text>:
+    val f = ci_record_decode_v1(bytes, SIGNED_RESULT_FIELDS)?
+    val _schema = ci_field_choice_v1(f, "schema", [CI_SIGNED_RESULT_SCHEMA_V1])?
+    val _type = ci_field_choice_v1(f, "payload_type", [CI_RESULT_PAYLOAD_TYPE_V1])?
+    Ok(CiSignedResultV1(
+        payload: text_to_utf8_bytes(ci_field_text_v1(f, "payload")?),
+        key_id: ci_field_token_v1(f, "key_id")?,
+        signature_hex: ci_field_signature_v1(f, "signature")?
+    ))

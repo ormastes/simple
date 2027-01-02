@@ -1,0 +1,37 @@
+# @cover src/compiler_rust/compiler/src/hir/lower/readonly_params.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_core.rs
+# @req REQ-SSPEC-UNIT
+"""
+Repro and prevention for seed_list_copied_before_transient_scope_2027-01-02: a
+function that opens a transient scope through an imported wrapper copied every
+list it was given, with all that the list holds. The MIR verifier does that once
+per function of a module, so a build needed three times the memory.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run_timeout, dir_create_all, dir_remove_all, getpid}
+
+fn copies_list(disasm: text, fn_sym: text) -> bool:
+    val parts = disasm.split("<{fn_sym}>:")
+    if parts.len() != 2: fail("{fn_sym} is not in the program once")
+    parts[1].split("\n\n")[0].contains("spl_copy_container_ty_")
+
+describe "seed: list parameter of a function that opens a transient scope":
+    it "is not copied, and still is before a call that may change anything":
+        val fixture = "test/fixtures/compiler/scope_begin_reader"
+        val dir = "build/test/seed_scope_begin_reader_{getpid()}"
+        expect(dir_create_all(dir)).to_equal(true)
+        val bin = "{dir}/probe"
+        val (bout, berr, bcode) = process_run_timeout("env", ["SIMPLE_NATIVE_BUILD_RUST=1", simple_binary(),
+            "native-build", "--backend", "cranelift", "--source", fixture, "--entry", "{fixture}/main.spl",
+            "--cache-dir", "{dir}/cache", "-o", bin], 120000)
+        expect(bcode).to_equal(0)
+        val (rout, rerr, rcode) = process_run_timeout(bin, [], 30000)
+        expect(rout.trim()).to_equal("20 8")
+        expect(rcode).to_equal(0)
+        val (disasm, derr, dcode) = process_run_timeout("sh",
+            ["-c", "$(command -v llvm-objdump || command -v objdump) -d {bin}"], 30000)
+        expect(dcode).to_equal(0)
+        expect(copies_list(disasm, "main__read_in_scope")).to_equal(false)
+        expect(copies_list(disasm, "main__read_after_call")).to_equal(true)
+        expect(dir_remove_all(dir)).to_equal(true)

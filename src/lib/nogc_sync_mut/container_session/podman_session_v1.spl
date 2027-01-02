@@ -11,8 +11,9 @@
 # normal exit, but killing the `podman run` client (SIGKILL, closed pty,
 # timeout) leaves the container behind — measured on podman 4.9.3. Therefore:
 #   * every session carries `--name` and two labels;
-#   * `podman_session_reap_v1` force-removes by exact name and then proves
-#     absence with `container exists`;
+#   * tagged foreground sessions check the instance label and reap by ID;
+#     untagged sessions require an exclusive name and reap by that name;
+#   * both require absence confirmed by `container exists`;
 #   * `podman_session_reap_owner_v1` finds every container of one owner by
 #     label, so a new supervisor reaps what a killed one left.
 # All effects go through an injected runner, so specs script podman.
@@ -187,7 +188,7 @@ pub fn podman_session_owned_argv_v1(owner: text) -> [text]:
 
 # Real runner: argv -> (stdout, stderr, exit code). A timed-out client is
 # killed by the process owner; the container it started is NOT, which is why
-# callers reap by name afterwards.
+# callers reconcile the session afterwards.
 pub fn podman_session_host_runner_v1(argv: [text], timeout_ms: i64) -> (text, text, i64):
     if argv.len() == 0: return ("", "podman-session-argv-empty", -1)
     var args: [text] = []
@@ -299,9 +300,8 @@ pub fn podman_session_reap_owner_v1(owner: text,
         val reaped = podman_session_reap_v1(name, runner)?
     Ok(names)
 
-# Foreground, non-tty run bounded by `timeout_ms`. The container is reaped by
-# name after EVERY outcome — normal exit, non-zero exit, spawn failure or
-# timeout — so no path depends on recognising how the client ended.
+# Reconcile every outcome, including failed starts. A tagged run can collide
+# with a live session, so only reap the ID whose instance label matches.
 pub fn podman_session_run_v1(spec: PodmanSessionSpecV1, timeout_ms: i64,
         runner: fn([text], i64) -> (text, text, i64)) -> PodmanSessionRunV1:
     if spec.tty:
@@ -315,7 +315,11 @@ pub fn podman_session_run_v1(spec: PodmanSessionSpecV1, timeout_ms: i64,
         case Err(reason):
             return PodmanSessionRunV1(stdout: "", stderr: "", exit_code: -1, reaped: false, error: reason)
     val result = runner(argv, timeout_ms)
-    match podman_session_reap_v1(spec.name, runner):
+    val cleanup = if spec.instance == "":
+        podman_session_reap_v1(spec.name, runner)
+    else:
+        podman_session_reap_instance_v1(spec.name, spec.instance, runner)
+    match cleanup:
         case Ok(_):
             PodmanSessionRunV1(stdout: result.0, stderr: result.1, exit_code: result.2, reaped: true, error: "")
         case Err(reason):
