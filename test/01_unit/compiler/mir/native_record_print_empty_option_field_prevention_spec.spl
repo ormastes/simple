@@ -1,0 +1,74 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_enum_dict_interp_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_string_interp_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+Prevention spec for `native_record_print_empty_option_field_form_2026-12-31`:
+Covers bare vs `:?` interpolation of plain structs, generic structs, classes,
+nested records, and both absent (`nil`/`None`) and present (`Some(...)`)
+optional fields across `i64?`, `text?`, `f64?`, `bool?`, and nested `Node?`,
+ensuring bare and debug thunks never collide in the same module.
+"""
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "native_record_print_empty_option_field_form_2026-12-31 (prevention)":
+    if host_os() != "linux":
+        skip("distinguishes bare nil from debug Option::None across plain, generic, class, and nested records", "the link line uses Linux linker flags")
+    else:
+        it "distinguishes bare nil from debug Option::None without colliding thunks or regressing Some fields":
+            step("Compile and run native prevention matrix for plain, generic, class, and nested optional record fields")
+            val src = r"""struct Plain:
+    top: i64?
+    n: i64
+
+struct Box<T>:
+    top: T?
+    n: i64
+
+class Node:
+    v: i64
+    next: Node?
+
+fn main():
+    val p_nil = Plain(top: nil, n: 1)
+    val p_some = Plain(top: Some(5), n: 1)
+    val bi_nil: Box<i64> = Box(top: nil, n: 2)
+    val bi_some: Box<i64> = Box(top: Some(9), n: 2)
+    val bt_nil: Box<text> = Box(top: nil, n: 3)
+    val bt_some: Box<text> = Box(top: Some("ok"), n: 3)
+    val bf_nil: Box<f64> = Box(top: nil, n: 4)
+    val bf_some: Box<f64> = Box(top: Some(1.5), n: 4)
+    val bb_nil: Box<bool> = Box(top: nil, n: 5)
+    val bb_some: Box<bool> = Box(top: Some(true), n: 5)
+    val tail = Node(v: 2, next: nil)
+    val head = Node(v: 1, next: Some(tail))
+
+    print "p_bare={p_nil}|{p_some}"
+    print "p_dbg={p_nil:?}|{p_some:?}"
+    print "bi_bare={bi_nil}|{bi_some}"
+    print "bi_dbg={bi_nil:?}|{bi_some:?}"
+    print "bt_bare={bt_nil}|{bt_some}"
+    print "bt_dbg={bt_nil:?}|{bt_some:?}"
+    print "bf_bare={bf_nil}|{bf_some}"
+    print "bf_dbg={bf_nil:?}|{bf_some:?}"
+    print "bb_bare={bb_nil}|{bb_some}"
+    print "bb_dbg={bb_nil:?}|{bb_some:?}"
+    print "node_bare={head}"
+    print "node_dbg={head:?}"
+"""
+            val expected =
+                "p_bare=Plain(top: nil, n: 1)|Plain(top: Option::Some(5), n: 1)\n" +
+                "p_dbg=Plain(top: Option::None, n: 1)|Plain(top: Option::Some(5), n: 1)\n" +
+                "bi_bare=Box(top: nil, n: 2)|Box(top: Option::Some(9), n: 2)\n" +
+                "bi_dbg=Box(top: Option::None, n: 2)|Box(top: Option::Some(9), n: 2)\n" +
+                "bt_bare=Box(top: nil, n: 3)|Box(top: Option::Some(ok), n: 3)\n" +
+                "bt_dbg=Box(top: Option::None, n: 3)|Box(top: Option::Some(ok), n: 3)\n" +
+                "bf_bare=Box(top: nil, n: 4)|Box(top: Option::Some(1.5), n: 4)\n" +
+                "bf_dbg=Box(top: Option::None, n: 4)|Box(top: Option::Some(1.5), n: 4)\n" +
+                "bb_bare=Box(top: nil, n: 5)|Box(top: Option::Some(true), n: 5)\n" +
+                "bb_dbg=Box(top: Option::None, n: 5)|Box(top: Option::Some(true), n: 5)\n" +
+                "node_bare=Node(v: 1, next: Option::Some(Node(v: 2, next: nil)))\n" +
+                "node_dbg=Node(v: 1, next: Option::Some(Node(v: 2, next: Option::None)))\n"
+            expect(native_program_output(src, "native_record_empty_opt_prev")).to_equal(expected)
