@@ -154,29 +154,9 @@ impl<'a> MirLowerer<'a> {
                 .is_some_and(|span| watched.iter().all(|(w, _)| !span.holds.contains(&w.key)))
         };
         // `ns.map(inc)`, with nothing watched in `ns` or in the result.
-        if let HirExprKind::MethodCall { receiver, method, args, .. } = &e.kind {
+        if let HirExprKind::MethodCall { receiver, args, .. } = &e.kind {
             if self.is_builtin_container(receiver.ty) {
-                let mutates_watched_inner = !super::array_move::READ_ONLY_CONTAINER_METHODS.contains(&method.as_str())
-                    && !matches!(
-                        method.as_str(),
-                        "map"
-                            | "filter"
-                            | "flat_map"
-                            | "fold"
-                            | "reduce"
-                            | "any"
-                            | "all"
-                            | "find"
-                            | "zip"
-                            | "enumerate"
-                    )
-                    && self.type_span(receiver.ty).is_none_or(|span| {
-                        watched
-                            .iter()
-                            .any(|(w, inside)| *inside && w.holds.contains(&span.key))
-                    });
-                return !mutates_watched_inner
-                    && holds_none(receiver.ty)
+                return holds_none(receiver.ty)
                     && holds_none(e.ty)
                     && args
                         .iter()
