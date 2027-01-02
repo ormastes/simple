@@ -583,7 +583,7 @@ Evidence comes first and from a separate call. `pure_container_qualify_v1` calls
 `sosix_contain_start_v1` or admission, so nothing is circular) and
 `sosix_contain_memory_cap_evidence_v1`, then hands both to the one pure
 producer of evidence, `pure_container_evidence_from_qualify_v1` (P0). No other
-code sets an evidence field:
+code sets an evidence field, except the isolation axes of §7.1:
 
 | Evidence field | Produced from |
 |---|---|
@@ -599,6 +599,37 @@ The shared `SandboxObservedCapabilityV1.qualification` (§7 table) is
 qualification path. That producer sets `evidence_revision` to `pure:` + sha256 of the qualify `evidence_digest`, `memory_digest` and `roots_digest` joined by newlines,
 or empty when the qualify `reason` is non-empty or its digest is empty, so unmeasured evidence never passes `capability-evidence-missing`. `base_fully_linked` is false in qualify
 output and is set per run by the materializer.
+
+### 7.1 Required isolation axes (report v2)
+
+`PureContainerSpecV1.isolation` names the axes a caller requires: read, network,
+PID, root and capability. The default requires none. `_prepare_v1` refuses a
+required axis before any view, scratch or child exists. The checks run in this
+order, and the first one that applies gives the reason:
+
+| Check | Reason |
+|---|---|
+| identity is not `restricted` | `isolation-requires-restricted` |
+| network axis with `network` other than `none` | `isolation-network-conflict` |
+| host policy forbids user namespaces (every axis except read) | `containment-userns-apparmor-restricted`, `containment-userns-disabled`, `containment-userns-unavailable` |
+| the variant does not claim the axis | `containment-<axis>-unsupported` |
+| claimed but not measured | `<axis>-isolation-required` |
+
+Host policy is only read. Nothing changes it, and no weaker mechanism is
+substituted.
+
+Measurement is a second canary result, separate from the nine:
+`sosix_contain_isolation_qualify_v1` runs the pinned probe once contained and
+once uncontained with the same arguments. An axis is observed only when the
+contained run was denied and the uncontained control succeeded. For network, PID
+and root, a failed operation counts as a denial only from a namespace other than
+the host's, so a filter for one operation never counts as isolation. Hosts other
+than Linux have no isolation canaries yet and observe nothing.
+
+`pure_container_capability_report_v2` reports `Isolated` for claimed and
+measured, `Unknown` for claimed only, and `NotIsolated` otherwise.
+`native-container` needs write confinement and all five axes claimed and
+measured; anything less is `native-sandbox`.
 
 `pure_container_run_v1` never produces evidence for its own admission. With an
 empty `spec.evidence` any constrained requirement fails

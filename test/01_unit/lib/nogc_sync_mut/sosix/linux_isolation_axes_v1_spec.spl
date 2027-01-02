@@ -1,0 +1,57 @@
+# Linux isolation axes: userns host policy refusal and the verdict rules of the
+# five isolation canaries (pure rules, no container is started here).
+use std.spec.{describe, it, expect}
+use std.platform.{is_linux}
+use std.nogc_sync_mut.io_runtime.{file_exists, file_read}
+use std.common.contracts.sosix.containment_v1.{SosixContainQualifyRequestV1, SosixContainMillisV1}
+use std.nogc_sync_mut.sosix.linux.isolation_axes_v1.{sosix_linux_userns_refusal_v1, sosix_linux_namespace_verdict_v1, sosix_linux_capability_verdict_v1, sosix_contain_namespace_refusal_v1, sosix_contain_isolation_qualify_v1}
+
+fn _status(inh: text, prm: text, eff: text, bnd: text, amb: text, nnp: text) -> text:
+    "CapInh {inh}\nCapPrm {prm}\nCapEff {eff}\nCapBnd {bnd}\nCapAmb {amb}\nNoNewPrivs {nnp}\n"
+
+val ZERO = "0000000000000000"
+
+describe "linux user namespace policy":
+    it "refuses a host that restricts unprivileged user namespaces with a typed reason":
+        expect(sosix_linux_userns_refusal_v1("1\n", "1\n", "511827\n")).to_equal("containment-userns-apparmor-restricted")
+        expect(sosix_linux_userns_refusal_v1("0\n", "0\n", "511827\n")).to_equal("containment-userns-disabled")
+        expect(sosix_linux_userns_refusal_v1("0", "1", "0")).to_equal("containment-userns-disabled")
+        expect(sosix_linux_userns_refusal_v1("", "", "")).to_equal("containment-userns-unavailable")
+        expect(sosix_linux_userns_refusal_v1("maybe", "", "511827")).to_equal("containment-userns-apparmor-restricted")
+        expect(sosix_linux_userns_refusal_v1("", "", "many")).to_equal("containment-userns-unavailable")
+    it "admits a host without a restriction, with or without the optional controls":
+        expect(sosix_linux_userns_refusal_v1("0", "1", "511827")).to_equal("")
+        expect(sosix_linux_userns_refusal_v1("", "", "511827")).to_equal("")
+    it "reports this host's own policy":
+        if not is_linux():
+            expect(sosix_contain_namespace_refusal_v1()).to_equal("containment-unimplemented-linux")
+            return
+        val knob = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
+        if file_exists(knob) and file_read(knob).trim() == "1":
+            expect(sosix_contain_namespace_refusal_v1()).to_equal("containment-userns-apparmor-restricted")
+
+describe "linux isolation canary verdicts":
+    it "denies only when the effect failed in a different namespace":
+        expect(sosix_linux_namespace_verdict_v1("deny", "net:[2]", "net:[1]")).to_equal("deny")
+        expect(sosix_linux_namespace_verdict_v1("deny", "net:[1]", "net:[1]")).to_equal("allow")
+        expect(sosix_linux_namespace_verdict_v1("allow", "net:[2]", "net:[1]")).to_equal("allow")
+    it "is not-run when the effect or a namespace id is missing":
+        expect(sosix_linux_namespace_verdict_v1("", "net:[2]", "net:[1]")).to_equal("not-run")
+        expect(sosix_linux_namespace_verdict_v1("deny", "", "net:[1]")).to_equal("not-run")
+        expect(sosix_linux_namespace_verdict_v1("deny", "net:[2]", "")).to_equal("not-run")
+    it "denies capabilities only when every set is empty and none can be gained":
+        expect(sosix_linux_capability_verdict_v1(_status(ZERO, ZERO, ZERO, ZERO, ZERO, "1"))).to_equal("deny")
+        expect(sosix_linux_capability_verdict_v1(_status(ZERO, ZERO, ZERO, "000001ffffffffff", ZERO, "1"))).to_equal("allow")
+        expect(sosix_linux_capability_verdict_v1(_status(ZERO, ZERO, ZERO, ZERO, ZERO, "0"))).to_equal("allow")
+        expect(sosix_linux_capability_verdict_v1(_status(ZERO, ZERO, ZERO, ZERO, "", "1"))).to_equal("not-run")
+        expect(sosix_linux_capability_verdict_v1("")).to_equal("not-run")
+
+describe "linux isolation qualify refusals":
+    it "refuses an invalid request without running a canary":
+        val request = SosixContainQualifyRequestV1(probe_program: "", probe_digest: "", probe_script: "",
+            work_dir: "", scope: "s", wall: SosixContainMillisV1(1000))
+        val result = sosix_contain_isolation_qualify_v1(request)
+        val want = if is_linux(): "containment-request-invalid" else: "containment-qualify-unimplemented-linux"
+        expect(result.reason).to_equal(want)
+        expect(result.canaries.len()).to_equal(0)
+        expect(result.evidence_digest).to_equal("")

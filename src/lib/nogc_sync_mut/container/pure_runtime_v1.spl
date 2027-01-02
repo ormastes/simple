@@ -10,16 +10,17 @@
 # pure_container_run_v1 and let a caller hold a prepared container, for example to
 # measure the shared store object while a second container exists.
 use std.common.contracts.container.capability_report_v1.{ContainerCapabilityReportV1, ContainerCapabilityRequirementV1, ContainerCapabilityFlagV1, container_capability_v1_admission_reason, CONTAINER_CLIENT_AUTHORITY_UNAVAILABLE_V1}
-use std.common.contracts.container.pure_backend_v1.{PureContainerEvidenceV1, PURE_CONTAINER_BACKEND_V1, PURE_CONTAINER_ROOT_VIEW_SPLIT_V1, pure_container_capability_report_v1, pure_container_evidence_from_qualify_v1}
+use std.common.contracts.container.pure_backend_v1.{PureContainerEvidenceV1, PURE_CONTAINER_BACKEND_V1, PURE_CONTAINER_ROOT_VIEW_SPLIT_V1, pure_container_capability_report_v1, pure_container_capability_report_v2, pure_container_isolation_refusal_v1, pure_container_evidence_from_qualify_v1, pure_container_evidence_with_isolation_v1}
+use std.common.contracts.container.capability_report_v2.{ContainerIsolationRequirementV2, container_isolation_requirement_v2_none, container_isolation_axes_v2_admission_reason}
 use std.common.contracts.container.lifecycle_journal_v1.{ContainerLifecycleJournalV1, ContainerJournalVersionV1, ContainerJournalGenerationV1, LIFECYCLE_JOURNAL_V1_VERSION, LIFECYCLE_PHASE_V1_CREATED, LIFECYCLE_PHASE_V1_STARTING, LIFECYCLE_PHASE_V1_RUNNING, LIFECYCLE_PHASE_V1_STOPPING, LIFECYCLE_PHASE_V1_STOPPED, LIFECYCLE_PHASE_V1_DESTROYED}
 use std.common.contracts.container.contained_lifecycle_v1.{contained_lifecycle_next_v1, contained_runtime_phase_v1, CONTAINED_STATE_VALIDATED_V1, CONTAINED_STATE_PREPARED_V1, CONTAINED_STATE_LAUNCH_PENDING_V1, CONTAINED_STATE_RUNNING_V1, CONTAINED_STATE_ABSENT_V1, CONTAINED_STATE_CLOSED_V1, CONTAINED_STATE_OUTCOME_UNKNOWN_V1, CONTAINED_STATE_QUARANTINED_V1}
 use std.common.contracts.container.runtime_v1.{RUNTIME_PHASE_UNKNOWN}
 use std.common.container_policy.attempt_dir_plan_v1.{ContainerAttemptNumberV1, ContainerAttemptDirPlanV1, container_attempt_key_v1, container_attempt_dir_plan_v1}
 use std.common.container_policy.filesystem_plan_v1.{PlannedGrantV1}
 use std.common.contracts.container.filesystem_policy_v1.{FilesystemOpV1}
-use std.common.contracts.sosix.containment_v1.{SosixContainRequestV1, SosixContainLimitsV1, SosixContainAdmissionV1, SosixContainLeaseV1, SosixContainBytesV1, SosixContainCountV1, SosixContainCpuRateV1, SosixContainExitCodeV1, SosixContainFlagV1, SosixContainMillisV1, SosixContainQualifyRequestV1, SosixContainQualifyResultV1, SOSIX_CONTAIN_IDENTITY_RESTRICTED_V1, sosix_contain_request_reason_v1}
+use std.common.contracts.sosix.containment_v1.{SosixContainRequestV1, SosixContainLimitsV1, SosixContainAdmissionV1, SosixContainLeaseV1, SosixContainBytesV1, SosixContainCountV1, SosixContainCpuRateV1, SosixContainExitCodeV1, SosixContainFlagV1, SosixContainMillisV1, SosixContainQualifyRequestV1, SosixContainQualifyResultV1, SosixContainSupportV1, SOSIX_CONTAIN_IDENTITY_RESTRICTED_V1, SOSIX_CONTAIN_NETWORK_NONE_V1, sosix_contain_request_reason_v1}
 use std.common.crypto.sha256.{sha256_text}
-use std.nogc_sync_mut.sosix.containment_v1.{sosix_contain_support_v1, sosix_contain_start_v1, sosix_contain_poll_v1, sosix_contain_cancel_v1, sosix_contain_collect_v1, sosix_contain_qualify_v1, sosix_contain_memory_cap_evidence_v1, SosixContainMemoryProbeV1}
+use std.nogc_sync_mut.sosix.containment_v1.{sosix_contain_support_v1, sosix_contain_start_v1, sosix_contain_poll_v1, sosix_contain_cancel_v1, sosix_contain_collect_v1, sosix_contain_qualify_v1, sosix_contain_namespace_refusal_v1, sosix_contain_isolation_qualify_v1, sosix_contain_memory_cap_evidence_v1, SosixContainMemoryProbeV1}
 use std.nogc_sync_mut.sosix.contained_write_v1.{sosix_fs_grant_contained_write_v1, sosix_fs_grant_contained_read_v1}
 use std.nogc_sync_mut.sosix.time.{sosix_time_now_monotonic_ms, sosix_sleep_ms}
 use std.nogc_sync_mut.storage.storage_view_v1.{StorageViewV1, ViewBytesV1}
@@ -53,6 +54,7 @@ pub struct PureContainerSpecV1:
     requirement: ContainerCapabilityRequirementV1
     evidence: PureContainerEvidenceV1  # from pure_container_qualify_v1; empty = unqualified
     extra_grants: [PlannedGrantV1]     # shared filesystem_plan_v1 grants beyond lower/upper
+    isolation: ContainerIsolationRequirementV2 = container_isolation_requirement_v2_none()
 
 pub struct PureContainerRunV1:
     status: text                       # "exited" | "rejected" | "cleanup-unproven"
@@ -201,7 +203,8 @@ fn _pure_request_v1(spec: PureContainerSpecV1, layout: PureLayoutV1) -> Result<S
         stdout_path: layout.plan.output + "/stdout.txt", stderr_path: layout.plan.output + "/stderr.txt",
         limits: spec.limits, identity: spec.identity, scope: spec.container_id, network: spec.network,
         readonly_dirs: readonly_dirs, writable_dirs: writable_dirs,
-        private_pids: SosixContainFlagV1(false), root_dir: ""))
+        private_pids: SosixContainFlagV1(spec.isolation.pid.value),
+        root_dir: if spec.isolation.root.value: layout.lower else: ""))
 
 # ------------------------------------------------------------ lifecycle
 
@@ -287,6 +290,21 @@ fn _admission_reason_v1(spec: PureContainerSpecV1, report: ContainerCapabilityRe
         return "write-confinement-unqualified"
     ""
 
+# Explicitly required isolation axes. Host policy first, then what the launcher
+# enforces, then what was measured (report v2). Anything less refuses; no axis is weakened.
+fn _isolation_reason_v1(spec: PureContainerSpecV1, support: SosixContainSupportV1) -> text:
+    val axes = spec.isolation
+    val namespaced = axes.network.value or axes.pid.value or axes.root.value or axes.capability.value
+    if not namespaced and not axes.read.value: return ""
+    if spec.identity != SOSIX_CONTAIN_IDENTITY_RESTRICTED_V1: return "isolation-requires-restricted"
+    if axes.network.value and spec.network != SOSIX_CONTAIN_NETWORK_NONE_V1: return "isolation-network-conflict"
+    if namespaced:
+        val host = sosix_contain_namespace_refusal_v1()
+        if host != "": return host
+    val unsupported = pure_container_isolation_refusal_v1(support, axes)
+    if unsupported != "": return unsupported
+    container_isolation_axes_v2_admission_reason(pure_container_capability_report_v2(support, spec.evidence), axes)
+
 # ------------------------------------------------------------ stages
 
 fn _fail_prepare_v1(session: PureContainerSessionV1, reason: text) -> PurePreparedV1:
@@ -319,6 +337,8 @@ fn _prepare_v1(spec: PureContainerSpecV1) -> PurePreparedV1:
     val unadmitted = pure_container_capability_report_v1(support, spec.evidence)
     if not _container_id_ok_v1(spec.container_id): return _rejected_v1(spec, unadmitted, "container-id-invalid")
     if spec.store == "" or spec.view_root == "" or spec.state_root == "": return _rejected_v1(spec, unadmitted, "roots-invalid")
+    val isolation = _isolation_reason_v1(spec, support)
+    if isolation != "": return _rejected_v1(spec, unadmitted, isolation)
     val admission = _admission_reason_v1(spec, unadmitted)
     if admission != "": return _rejected_v1(spec, unadmitted, admission)
     if unadmitted.client_authority == CONTAINER_CLIENT_AUTHORITY_UNAVAILABLE_V1:
@@ -562,6 +582,7 @@ pub fn pure_container_qualify_v1(request: PureContainerQualifyV1) -> PureContain
     var result = SosixContainQualifyResultV1(canaries: [], evidence_digest: "", reason: "qualify-roots-invalid")
     var memory_enforced = no_memory
     var memory_digest = ""
+    var isolation = SosixContainQualifyResultV1(canaries: [], evidence_digest: "", reason: "qualify-not-run")
     if request.state_root != "" and request.view_root != "":
         result = SosixContainQualifyResultV1(canaries: [], evidence_digest: "", reason: "qualify-work-dir-failed")
         var owned = false
@@ -571,9 +592,11 @@ pub fn pure_container_qualify_v1(request: PureContainerQualifyV1) -> PureContain
             pass
         elif _same_volume_v1(work, _root_text_v1(request.view_root), tag):
             owned = true
-            result = sosix_contain_qualify_v1(SosixContainQualifyRequestV1(probe_program: request.probe_program,
+            val probe = SosixContainQualifyRequestV1(probe_program: request.probe_program,
                 probe_digest: request.probe_digest, probe_script: request.probe_script, work_dir: work,
-                scope: _QUALIFY_SCOPE, wall: SosixContainMillisV1(_QUALIFY_WALL_MS)))
+                scope: _QUALIFY_SCOPE, wall: SosixContainMillisV1(_QUALIFY_WALL_MS))
+            result = sosix_contain_qualify_v1(probe)
+            isolation = sosix_contain_isolation_qualify_v1(probe)
             val memory = sosix_contain_memory_cap_evidence_v1(request.memory_probe)
             memory_enforced = ContainerCapabilityFlagV1(memory.enforced.value)
             memory_digest = memory.evidence_digest
@@ -583,8 +606,9 @@ pub fn pure_container_qualify_v1(request: PureContainerQualifyV1) -> PureContain
         # Only a directory this call created is removed; an existing one was refused above.
         if owned:
             val _removed = dir_remove_all(work)
-    pure_container_evidence_from_qualify_v1(result, memory_enforced, memory_digest, sosix_fs_host_os(), sosix_fs_host_arch(), sosix_fs_host_os(),
+    val evidence = pure_container_evidence_from_qualify_v1(result, memory_enforced, memory_digest, sosix_fs_host_os(), sosix_fs_host_arch(), sosix_fs_host_os(),
         PURE_CONTAINER_ROOT_VIEW_SPLIT_V1, roots)
+    pure_container_evidence_with_isolation_v1(evidence, isolation)
 
 # Hard links need one volume, so evidence is only valid for roots on the scratch's
 # volume: a probe link from the scratch into the view root decides it. (No SOSIX op

@@ -3,7 +3,9 @@
 # Design: doc/04_architecture/platform/container/pure_simple_container.md 6
 use std.spec.{describe, it, expect}
 use std.common.contracts.container.pure_backend_v1.{PureContainerEvidenceV1, PureContainerProbeDigestV1,
-    pure_container_capability_report_v1, pure_container_evidence_from_qualify_v1,
+    pure_container_capability_report_v1, pure_container_capability_report_v2,
+    pure_container_evidence_from_qualify_v1, pure_container_evidence_with_isolation_v1,
+    pure_container_isolation_refusal_v1,
     pure_container_evidence_with_read_confinement_v1, PURE_CONTAINER_BACKEND_V1,
     PURE_CONTAINER_ENGINE_V1, PURE_CONTAINER_ROOT_VIEW_SPLIT_V1}
 use std.common.contracts.container.capability_report_v1.{ContainerCapabilityFlagV1,
@@ -11,13 +13,17 @@ use std.common.contracts.container.capability_report_v1.{ContainerCapabilityFlag
     CONTAINER_ISOLATION_KIND_NATIVE_V1, CONTAINER_ISOLATION_KIND_NATIVE_SANDBOX_V1,
     CONTAINER_CLIENT_AUTHORITY_USER_V1, CONTAINER_CLIENT_AUTHORITY_DELEGATED_V1,
     CONTAINER_CLIENT_AUTHORITY_UNAVAILABLE_V1, CONTAINER_MEMORY_ACCOUNTING_JOB_COMMIT_V1}
+use std.common.contracts.container.capability_report_v2.{ContainerIsolationStateV1,
+    container_isolation_requirement_v2_none, container_isolation_axes_v2_admission_reason}
 use std.common.contracts.sosix.containment_v1.{SosixContainFlagV1, SosixContainSupportV1,
     sosix_contain_support_none_v1, SosixContainCanaryV1, SosixContainQualifyResultV1,
     SOSIX_CONTAIN_CANARY_LAUNCH_EXIT_V1, SOSIX_CONTAIN_CANARY_OWN_WRITE_V1,
     SOSIX_CONTAIN_CANARY_LOWER_READ_EXEC_V1, SOSIX_CONTAIN_CANARY_TREE_EMPTY_V1,
     SOSIX_CONTAIN_CANARY_LOWER_WRITE_V1, SOSIX_CONTAIN_CANARY_USER_PRIVATE_WRITE_V1,
     SOSIX_CONTAIN_CANARY_OTHER_SCOPE_WRITE_V1, SOSIX_CONTAIN_CANARY_OTHER_SCOPE_PROCESS_V1,
-    SOSIX_CONTAIN_CANARY_PROCESS_LIMIT_V1}
+    SOSIX_CONTAIN_CANARY_PROCESS_LIMIT_V1, SOSIX_CONTAIN_CANARY_HOST_READ_V1,
+    SOSIX_CONTAIN_CANARY_HOST_NETWORK_V1, SOSIX_CONTAIN_CANARY_HOST_PROCESS_V1,
+    SOSIX_CONTAIN_CANARY_HOST_ROOT_V1, SOSIX_CONTAIN_CANARY_CAPABILITY_V1}
 
 fn _windows_support() -> SosixContainSupportV1:
     var s = sosix_contain_support_none_v1("windows-job+restricted-token")
@@ -45,7 +51,18 @@ fn _full_support() -> SosixContainSupportV1:
     s.network_isolation = SosixContainFlagV1(true)
     s.pid_isolation = SosixContainFlagV1(true)
     s.root_remap = SosixContainFlagV1(true)
+    s.capability_confinement = SosixContainFlagV1(true)
     s
+
+fn _measured_axes(revision: text) -> PureContainerEvidenceV1:
+    val yes = ContainerCapabilityFlagV1(true)
+    var e = _evidence(revision, true)
+    e.read_confinement_observed = yes
+    e.network_isolation_observed = yes
+    e.pid_isolation_observed = yes
+    e.root_remap_observed = yes
+    e.capability_confinement_observed = yes
+    e
 
 describe "pure_container_capability_report_v1 mapping":
     it "names the backend, engine and root view":
@@ -78,8 +95,7 @@ describe "pure_container_capability_report_v1 mapping":
         expect(r2.memory_hard_limit.value).to_equal(false)
 
     it "reports native-container only when write, read, network, pid and root remap all hold":
-        var full_ev = _evidence("ev-1", true)
-        full_ev.read_confinement_observed = ContainerCapabilityFlagV1(true)
+        val full_ev = _measured_axes("ev-1")
         val r = pure_container_capability_report_v1(_full_support(), full_ev)
         expect(r.isolation_kind).to_equal(CONTAINER_ISOLATION_KIND_NATIVE_V1)
         expect(r.filesystem_confinement.value).to_equal(true)
@@ -90,6 +106,32 @@ describe "pure_container_capability_report_v1 mapping":
         var t = _full_support()
         t.pid_isolation = SosixContainFlagV1(false)
         expect(pure_container_capability_report_v1(t, full_ev).isolation_kind)
+            .to_equal(CONTAINER_ISOLATION_KIND_NATIVE_SANDBOX_V1)
+
+    it "stays native-sandbox when a claimed axis was not measured":
+        var read_only = _evidence("ev-1", true)
+        read_only.read_confinement_observed = ContainerCapabilityFlagV1(true)
+        expect(pure_container_capability_report_v1(_full_support(), read_only).isolation_kind)
+            .to_equal(CONTAINER_ISOLATION_KIND_NATIVE_SANDBOX_V1)
+        val no = ContainerCapabilityFlagV1(false)
+        var no_net = _measured_axes("ev-1")
+        no_net.network_isolation_observed = no
+        var no_pid = _measured_axes("ev-1")
+        no_pid.pid_isolation_observed = no
+        var no_root = _measured_axes("ev-1")
+        no_root.root_remap_observed = no
+        var no_caps = _measured_axes("ev-1")
+        no_caps.capability_confinement_observed = no
+        var no_write = _measured_axes("ev-1")
+        no_write.write_confinement_observed = no
+        for ev in [no_net, no_pid, no_root, no_caps, no_write, _measured_axes("")]:
+            expect(pure_container_capability_report_v1(_full_support(), ev).isolation_kind)
+                .to_equal(CONTAINER_ISOLATION_KIND_NATIVE_SANDBOX_V1)
+
+    it "stays native-sandbox when capability confinement is measured but not claimed":
+        var s = _full_support()
+        s.capability_confinement = SosixContainFlagV1(false)
+        expect(pure_container_capability_report_v1(s, _measured_axes("ev-1")).isolation_kind)
             .to_equal(CONTAINER_ISOLATION_KIND_NATIVE_SANDBOX_V1)
 
     it "takes filesystem_confinement from both support and measured read_confinement_observed":
@@ -274,3 +316,77 @@ describe "pure_container_evidence_with_read_confinement_v1":
             base, ContainerCapabilityFlagV1(false), PureContainerProbeDigestV1("probe-sha-1"))
         expect(not_observed.read_confinement_observed.value).to_equal(false)
         expect(not_observed.evidence_revision).to_equal(base.evidence_revision)
+
+fn _isolation_qualify(target: text, control: text, digest: text) -> SosixContainQualifyResultV1:
+    var canaries: [SosixContainCanaryV1] = []
+    for id in [SOSIX_CONTAIN_CANARY_HOST_READ_V1, SOSIX_CONTAIN_CANARY_HOST_NETWORK_V1,
+            SOSIX_CONTAIN_CANARY_HOST_PROCESS_V1, SOSIX_CONTAIN_CANARY_HOST_ROOT_V1,
+            SOSIX_CONTAIN_CANARY_CAPABILITY_V1]:
+        canaries = canaries.push(SosixContainCanaryV1(id: id, expected: "deny", observed: target, control: control))
+    SosixContainQualifyResultV1(canaries: canaries, evidence_digest: digest, reason: "")
+
+describe "pure container isolation axes":
+    it "affirms an axis only for a denial whose outside control succeeded":
+        val base = _evidence("pure:base", true)
+        val good = pure_container_evidence_with_isolation_v1(base, _isolation_qualify("deny", "allow", "d1"))
+        expect(good.read_confinement_observed.value).to_equal(true)
+        expect(good.network_isolation_observed.value).to_equal(true)
+        expect(good.pid_isolation_observed.value).to_equal(true)
+        expect(good.root_remap_observed.value).to_equal(true)
+        expect(good.capability_confinement_observed.value).to_equal(true)
+        expect(good.evidence_revision.starts_with("pure:")).to_equal(true)
+        expect(good.evidence_revision != "pure:base").to_equal(true)
+        for result in [_isolation_qualify("deny", "deny", "d1"), _isolation_qualify("deny", "not-run", "d1"),
+                _isolation_qualify("allow", "allow", "d1"), _isolation_qualify("deny", "allow", "")]:
+            val e = pure_container_evidence_with_isolation_v1(base, result)
+            expect(e.read_confinement_observed.value).to_equal(false)
+            expect(e.network_isolation_observed.value).to_equal(false)
+            expect(e.pid_isolation_observed.value).to_equal(false)
+            expect(e.root_remap_observed.value).to_equal(false)
+            expect(e.capability_confinement_observed.value).to_equal(false)
+        val unqualified = pure_container_evidence_with_isolation_v1(_evidence("", true), _isolation_qualify("deny", "allow", "d1"))
+        expect(unqualified.evidence_revision).to_equal("")
+        expect(unqualified.network_isolation_observed.value).to_equal(false)
+
+    it "maps report v2 states from the claim and the measurement together":
+        val isolated = pure_container_capability_report_v2(_full_support(), _measured_axes("ev-1"))
+        expect(isolated.read_isolation == ContainerIsolationStateV1.Isolated).to_equal(true)
+        expect(isolated.network_isolation == ContainerIsolationStateV1.Isolated).to_equal(true)
+        expect(isolated.pid_isolation == ContainerIsolationStateV1.Isolated).to_equal(true)
+        expect(isolated.root_isolation == ContainerIsolationStateV1.Isolated).to_equal(true)
+        expect(isolated.capability_isolation == ContainerIsolationStateV1.Isolated).to_equal(true)
+        val unmeasured = pure_container_capability_report_v2(_full_support(), _evidence("ev-1", true))
+        expect(unmeasured.network_isolation == ContainerIsolationStateV1.Unknown).to_equal(true)
+        expect(unmeasured.capability_isolation == ContainerIsolationStateV1.Unknown).to_equal(true)
+        # A measured denial never promotes an axis the launcher does not claim.
+        val unclaimed = pure_container_capability_report_v2(_windows_support(), _measured_axes("ev-1"))
+        expect(unclaimed.network_isolation == ContainerIsolationStateV1.NotIsolated).to_equal(true)
+        expect(unclaimed.root_isolation == ContainerIsolationStateV1.NotIsolated).to_equal(true)
+
+    it "refuses each requested axis the launcher does not enforce with its own reason":
+        val yes = ContainerCapabilityFlagV1(true)
+        val support = _windows_support()
+        val none = container_isolation_requirement_v2_none()
+        expect(pure_container_isolation_refusal_v1(support, none)).to_equal("")
+        var read = container_isolation_requirement_v2_none()
+        read.read = yes
+        expect(pure_container_isolation_refusal_v1(support, read)).to_equal("containment-read-confinement-unsupported")
+        var net = container_isolation_requirement_v2_none()
+        net.network = yes
+        expect(pure_container_isolation_refusal_v1(support, net)).to_equal("containment-network-isolation-unsupported")
+        var pid = container_isolation_requirement_v2_none()
+        pid.pid = yes
+        expect(pure_container_isolation_refusal_v1(support, pid)).to_equal("containment-pid-isolation-unsupported")
+        var root = container_isolation_requirement_v2_none()
+        root.root = yes
+        expect(pure_container_isolation_refusal_v1(support, root)).to_equal("containment-root-remap-unsupported")
+        var caps = container_isolation_requirement_v2_none()
+        caps.capability = yes
+        expect(pure_container_isolation_refusal_v1(support, caps)).to_equal("containment-capability-confinement-unsupported")
+        for requirement in [read, net, pid, root, caps]:
+            expect(pure_container_isolation_refusal_v1(_full_support(), requirement)).to_equal("")
+            # Claimed but unmeasured is still refused, by report v2.
+            expect(container_isolation_axes_v2_admission_reason(
+                pure_container_capability_report_v2(_full_support(), _evidence("ev-1", true)), requirement) != "").to_equal(true)
+            expect(container_isolation_axes_v2_admission_reason(
+                pure_container_capability_report_v2(_full_support(), _measured_axes("ev-1")), requirement)).to_equal("")

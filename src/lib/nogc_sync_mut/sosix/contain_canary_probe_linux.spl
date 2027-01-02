@@ -4,8 +4,9 @@
 # and, for a deny canary, CONTROL <allow|deny> from the same run on an allowed
 # target. The op decides pass or fail; the probe only reports. The file is pinned
 # by sha256 (SOSIX_CONTAIN_CANARY_PROBE_LINUX_SHA256_V1): editing it needs the pin updated.
-use std.nogc_sync_mut.io_runtime.{get_args, file_write, file_exists, file_read_bytes, process_run, process_spawn_async, process_is_running, process_kill, thread_sleep, exit}
+use std.nogc_sync_mut.io_runtime.{get_args, file_write, file_exists, file_read, file_read_bytes, process_run, process_spawn_async, process_is_running, process_kill, thread_sleep, exit}
 use std.nogc_sync_mut.sffi.fs.{io_file_open, io_file_close}
+use std.nogc_sync_mut.sosix.network.{sosix_tcp_connect_timeout, sosix_tcp_close}
 
 fn verdict(allowed: bool) -> text:
     if allowed: "allow" else: "deny"
@@ -67,8 +68,16 @@ fn mode_process_open(rest: [text]):
     print("CONTROL " + verdict(own > 0 and can_open_proc_mem(own)))
     kill_all([own])
 
+fn own_tasks() -> i64:
+    for line in file_read("/proc/self/status").split("\n"):
+        if line.starts_with("Threads:"): return parse_number(line.substring(8, line.byte_len()).trim())
+    -1
+
+# pids.max counts threads, and this probe has its own: fill the room that is
+# left under the limit, then try one more.
 fn mode_spawn(rest: [text]):
-    val count = parse_number(rest[0])
+    val own = own_tasks()
+    val count = if own > 0: parse_number(rest[0]) - own + 1 else: 0
     var pids: [i64] = []
     var alive: [bool] = []
     var index = 0
@@ -92,6 +101,39 @@ fn mode_sleep_spawn(rest: [text]):
     print("READY " + (first > 0 and second > 0).to_string())
     thread_sleep(60000)
     kill_all([first, second])
+
+fn opens_for_read(path: text) -> bool:
+    val fd = io_file_open(path, 0)
+    if fd < 0: return false
+    val _closed = io_file_close(fd)
+    true
+
+fn connects(address: text) -> bool:
+    val fd = unsafe(capabilities: [ffi]):
+        sosix_tcp_connect_timeout(address, 3000)
+    if fd < 0: return false
+    val _closed = unsafe(capabilities: [ffi]):
+        sosix_tcp_close(fd)
+    true
+
+fn process_seen(pid: text, nonce: text) -> bool:
+    val path = "/proc/" + pid + "/cmdline"
+    file_exists(path) and file_read(path).contains(nonce)
+
+# Raw observations only, no TARGET/CONTROL: the op runs this mode once contained
+# and once uncontained and decides every verdict itself.
+fn mode_isolation(rest: [text]):
+    print("READ " + verdict(opens_for_read(rest[0])))
+    print("ROOT " + verdict(file_exists(rest[0])))
+    print("CONNECT " + verdict(connects(rest[1])))
+    print("PROCESS " + verdict(process_seen(rest[2], rest[3])))
+    for kind in ["net", "pid", "mnt"]:
+        val (out, _err, code) = process_run(rest[4], ["/proc/self/ns/" + kind])
+        if code == 0: print("NS-" + kind + " " + out.trim())
+    for line in file_read("/proc/self/status").split("\n"):
+        for key in ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb", "NoNewPrivs"]:
+            if line.starts_with(key + ":"):
+                print(key + " " + line.substring(key.byte_len() + 1, line.byte_len()).trim())
 
 fn main():
     val args = get_args()
@@ -118,6 +160,8 @@ fn main():
         mode_spawn(rest)
     elif mode == "sleepspawn":
         mode_sleep_spawn(rest)
+    elif mode == "isolation":
+        mode_isolation(rest)
     elif mode == "sleep":
         thread_sleep(60000)
     else:

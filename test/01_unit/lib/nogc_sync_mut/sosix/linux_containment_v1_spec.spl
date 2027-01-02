@@ -5,10 +5,10 @@ use std.nogc_sync_mut.env.platform.{get_temp_dir}
 use std.common.contracts.sosix.containment_v1.{SosixContainRequestV1, SosixContainLimitsV1, SosixContainBytesV1, SosixContainCountV1, SosixContainCpuRateV1, SosixContainMillisV1, SosixContainFlagV1, SosixContainAdmissionV1, SosixContainLeaseV1, SosixContainSlotV1, SosixContainQualifyRequestV1}
 use std.nogc_sync_mut.sosix.containment_types_v1.{SosixContainMemoryProbeV1}
 use std.nogc_sync_mut.sosix.app_container_types_v1.{SosixAppSandboxRequestV1}
-use std.nogc_sync_mut.sosix.linux.containment_v1.{SOSIX_CONTAIN_CANARY_PROBE_LINUX_SHA256_V1, sosix_contain_support_v1, sosix_contain_start_v1, sosix_contain_poll_v1, sosix_contain_cancel_v1, sosix_contain_collect_v1, sosix_contain_qualify_v1, sosix_contain_memory_cap_evidence_v1}
+use std.nogc_sync_mut.sosix.linux.containment_v1.{SOSIX_CONTAIN_CANARY_PROBE_LINUX_SHA256_V1, _cgroup_is_capped, sosix_contain_support_v1, sosix_contain_start_v1, sosix_contain_poll_v1, sosix_contain_cancel_v1, sosix_contain_collect_v1, sosix_contain_qualify_v1, sosix_contain_memory_cap_evidence_v1}
 use std.nogc_sync_mut.sosix.linux.contained_write_v1.{sosix_fs_grant_contained_write_v1, sosix_fs_grant_contained_read_v1}
 use std.nogc_sync_mut.sosix.linux.app_container_v1.{sosix_app_sandbox_identity_v1, sosix_app_sandbox_run_v1}
-use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all, is_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_create, dir_create_all, dir_remove, dir_remove_all, is_dir}
 use std.nogc_sync_mut.io.file_ops.{file_hash_sha256, package_chmod, file_write}
 use std.nogc_sync_mut.io.process_ops.{process_run}
 use std.nogc_sync_mut.io_runtime.{cwd, file_exists, file_read, getpid, time_now_monotonic_ms, thread_sleep}
@@ -77,6 +77,32 @@ describe "linux sosix containment support and refusals":
         val req = _basic_req("/bin/true", ZERO_DIGEST, [], "/tmp", "/tmp/o", "/tmp/e", "inherit", "", "none", [])
         val want = if is_linux(): "containment-network-isolation-unsupported" else: "containment-unimplemented-linux"
         expect(_reason_of(sosix_contain_start_v1(req))).to_equal(want)
+
+    it "uses the parent group's limit controllers, but never to leave a capped group":
+        val root = _fresh_root("cgcap")
+        expect(file_write(root + "/memory.max", "max\n")).to_equal(true)
+        expect(file_write(root + "/cpu.max", "max 100000\n")).to_equal(true)
+        expect(_cgroup_is_capped(root)).to_equal(false)
+        expect(file_write(root + "/memory.max", "8589934592\n")).to_equal(true)
+        expect(_cgroup_is_capped(root)).to_equal(true)
+        expect(file_write(root + "/memory.max", "max\n")).to_equal(true)
+        expect(file_write(root + "/cpu.max", "50000 100000\n")).to_equal(true)
+        expect(_cgroup_is_capped(root)).to_equal(true)
+        val _rm = dir_remove_all(root)
+        if not is_linux(): return
+        var own = ""
+        for line in file_read("/proc/self/cgroup").split("\n"):
+            if line.starts_with("0::/"): own = "/sys/fs/cgroup" + line.substring(3, line.byte_len())
+        if own == "" or own == "/sys/fs/cgroup/": return
+        val parent = own.substring(0, own.last_index_of("/"))
+        val offered = parent + "/cgroup.subtree_control"
+        # An offered controller is usable only where this user may create a group.
+        if parent == "/sys/fs/cgroup" or not file_exists(offered): return
+        val trial = parent + "/simple-spec-" + getpid().to_string()
+        if not dir_create(trial, false): return
+        expect(dir_remove(trial, false)).to_equal(true)
+        if file_read(offered).contains("pids") and not _cgroup_is_capped(own):
+            expect(sosix_contain_support_v1().process_limit.value).to_equal(true)
 
     it "errors on invalid lease operations":
         val lease = SosixContainLeaseV1(slot: SosixContainSlotV1(0))
