@@ -245,6 +245,22 @@ project state.
 
 Template: `.spipe/spipe/doc/00_llm_process/template/feature_skill.md`
 
+## Elastic parts (`elastic3d.spl`)
+
+- Finite elements on a grid of equal box cells, small strains, one Poisson's ratio, a
+  modulus per cell (0 is a hole). Deflection, stress and lowest natural frequency.
+- The cells have Wilson's bending modes. Without them a beam one cell high is several times
+  too stiff. Keep `elastic_cell` exact for constant stress: the rod and shear cases check it.
+- Solved directly (`factor`, `find_line`) up to `MAX_BAND_WORK`, by conjugate gradients
+  above it. Gradients alone called a hinged, swinging block solved and refused sheet metal.
+  The number of negative pivots shows whether a lower frequency exists; inverse iteration
+  alone found a wrong mode.
+- `is_sound` refuses parts where rounding decides (swinging, very long or thin), by scattered
+  forces and not by the answer: a moved support hides it there.
+  A limit on single pivots was not enough: steel with a rubber end still swung.
+- Gel and rubber under large strain need another material law; this solver does not do them.
+- Manual and cases: `test/03_system/engine/physics_3d/elastic3d_manual_spec.spl`.
+
 ## Liquid (`liquid3d.spl`)
 
 - Particles (weakly compressible SPH), flat or 3D. Walls are particles of a wall body, which
