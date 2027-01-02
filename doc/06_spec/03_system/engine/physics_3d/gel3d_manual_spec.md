@@ -40,7 +40,7 @@ soft moves. Each page is a case with a known answer.
    For gel and rubber take a bulk modulus of 20 to 100 times the shear modulus; the true value
    is higher, but makes the steps shorter and hardly changes the result when sides are free.
 3. Hold or move sides: `hold_side(side, axis, speed)`, and let go with `release_side`.
-4. Set `gravity`, and `has_floor`, `floor` and `friction` for a floor at a height y.
+4. Set `gravity`, and `has_floor`, `floor` and `friction` for a floor at a height y that does not move.
 5. `advance(seconds)`, then read `place`, `side_force`, `floor_force`, `stored`, `kinetic()`.
    Forces are means over the last `advance`.
 
@@ -67,7 +67,9 @@ Glued parts need several cells across; halve the cells and compare. A pad of 8 x
 
 `advance` answers false and leaves places and speeds as they were when a cell would be turned inside out, a
 number is not usable, or too many steps would be needed. Take smaller cells or a slower press
-then. A block that trembles after a fast press needs some viscosity. The floor takes up the
+then. A block that trembles after a fast press needs some viscosity. So does
+one that hits something about as fast as sound in it, root(bulk / density), which is 10 m/s for
+100 kPa: without viscosity that takes very many steps or is refused. The floor takes up the
 speed of the corners that hit it, so a block also loses height in a bounce without viscosity,
 less with smaller cells. A floor does not stop a side whose height is held, and lifts a
 block that starts below it at no more than 0.1 m/s.
@@ -501,12 +503,17 @@ expect(near(gel.stored + gel.kinetic(), start, 0.05)).to_equal(true)
    - Expected: near(gel.place[3 * gel.corner(0, 1, 0) + 1], 0.00333, 0.05) is true
 - Pressure acts on surfaces three times as large, so its steps are three times shorter
    - Expected: rest.find_forces() is true
+- Shut in and pressed to 0.3 a soft gel gets stiffer, and a viscous one more viscous
+   - Expected: cell.find_forces() is true
+   - Expected: cell.find_forces() is true
+- Once it is calm the steps get longer again
+   - Expected: rest.advance(4.0 * rest.safe_step()) is true
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 11 lines folded for reproduction.
+Runnable source: 23 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -521,6 +528,18 @@ step("Pressure acts on surfaces three times as large, so its steps are three tim
 val rest = gel_block3d(1, 2, 1, 0.01, 0.01, 0.01, 1000.0, 5000.0, 100000.0, 0.0).unwrap()
 expect(rest.find_forces()).to_equal(true)
 expect(gel.safe_step()).to_be_less_than(0.4 * rest.safe_step())
+step("Shut in and pressed to 0.3 a soft gel gets stiffer, and a viscous one more viscous")
+for viscosity in [0.0, 1000.0]:
+    val cell = gel_block3d(1, 1, 1, 0.01, 0.01, 0.01, 1000.0, 5000.0, 5000.0, viscosity).unwrap()
+    expect(cell.find_forces()).to_equal(true)
+    val before = cell.safe_step()
+    for c in 0..8: cell.place[3 * c + 1] = 0.3 * cell.place[3 * c + 1]
+    expect(cell.find_forces()).to_equal(true)
+    expect(cell.safe_step()).to_be_less_than(0.25 * before)
+step("Once it is calm the steps get longer again")
+rest.pace = 0.01 * rest.safe_step()
+expect(rest.advance(4.0 * rest.safe_step())).to_equal(true)
+expect(rest.steps).to_be_less_than(150)
 ```
 
 </details>

@@ -17,6 +17,8 @@ val GEL_Z_HIGH: i64 = 5
 val MAX_GEL_CELLS: i64 = 200000
 # Fastest that the floor lifts a corner that starts below it, in m/s
 val LIFT: f64 = 0.1
+# Steps that the gel must take at one pace before it may take longer ones
+val CALM_STEPS: i64 = 100
 # Most steps of one `advance`
 val MAX_GEL_STEPS: f64 = 1.0e7
 
@@ -94,6 +96,7 @@ class Gel3D:
     # Step in use. It stays the same while it is safe and not four times too short: steps that
     # follow every wobble of the gel feed it energy.
     pace: f64
+    calm: i64
     # Work arrays: slopes of the cell shapes, forces, and of one cell its places, speeds and
     # stretches
     slope: [f64]
@@ -123,7 +126,7 @@ fn gel_block3d(nx: i64, ny: i64, nz: i64, hx: f64, hy: f64, hz: f64, density: f6
         gravity: [0.0, 0.0, 0.0], place: float_array(), speed: float_array(), mass: float_array(), held: [],
         load: float_array(), push: float_array(), floor_push: float_array(), has_floor: false, floor: 0.0, friction: 0.0,
         stored: 0.0, steps: 0, slope: float_array(), force: float_array(), near: float_array(), near_speed: float_array(),
-        bend: float_array(), size: float_array(), lines: 3.0, surfaces: 3.0, smallest: 1.0, pace: 0.0, old_place: float_array(), old_speed: float_array()
+        bend: float_array(), size: float_array(), lines: 3.0, surfaces: 3.0, smallest: 1.0, pace: 0.0, calm: 0, old_place: float_array(), old_speed: float_array()
     )
     for k in 0..nz + 1:
         for j in 0..ny + 1:
@@ -368,8 +371,8 @@ impl Gel3D:
         for _n in 0..8:
             line = self.lines - 2.0 * self.smallest / math_sqrt(line)
             surface = self.surfaces - 2.0 * self.smallest * self.smallest / math_sqrt(surface)
-        # Upper bound of how stiff the gel is against a change of the slopes, term by term of
-        # the second derivative of its energy
+        # How stiff the gel is at most against a change of the slopes: the terms of the second
+        # derivative of its energy, without the small one of the pressure
         val small = self.smallest
         val round = self.shear * math_pow(small, -2.0 / 3.0)
         val stiff = self.bulk * surface + round * (
@@ -396,20 +399,24 @@ impl Gel3D:
     # no forces reported, when a number is not usable, a cell would be turned inside out, or
     # it would take more than 1e7 steps.
     me advance(duration: f64) -> bool:
+        self.steps = 0
+        for d in 0..self.push.len():
+            self.push[d] = 0.0
+            self.floor_push[d] = 0.0
         if not (duration > 0.0) or duration - duration != 0.0 or not self.is_usable(): return false
         for d in 0..self.push.len():
             self.old_place[d] = self.place[d]
             self.old_speed[d] = self.speed[d]
-            self.push[d] = 0.0
-            self.floor_push[d] = 0.0
-        self.steps = 0
         var left = duration
         # The speeds get half a push before and half after every move.
         var half = 0.0
         var good = self.find_forces()
         while good and left > 0.0:
             val safe = self.safe_step()
-            if self.pace > safe or self.pace <= 0.0 or (self.steps == 0 and 4.0 * self.pace < safe): self.pace = 0.8 * safe
+            self.calm = self.calm + 1
+            if self.pace > safe or self.pace <= 0.0 or (self.calm > CALM_STEPS and 4.0 * self.pace < safe):
+                self.pace = 0.8 * safe
+                self.calm = 0
             val count = left / self.pace
             if not (count < MAX_GEL_STEPS - self.steps.to_f64()): good = false
             else:
