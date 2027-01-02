@@ -1,0 +1,130 @@
+# Explicit FTPS of the FTP client against a server with a TLS engine in the same
+# process: which commands go out in clear, which inside TLS, and that every
+# refusal ends the connection. Native only, the interpreter has no TLS:
+#   simple native-build --release --source src/lib --source test/03_system/ftp_client \
+#       --entry-closure --entry test/03_system/ftp_client/ftps_negotiate_main.spl -o ftps_negotiate
+# Run it in the root of the checkout. Exit 0 = all passed.
+# @req: REQ-SIMPLEOS-ADV-FTP
+use std.common.text_bytes.{bytes_to_text, text_to_bytes}
+use std.nogc_async_mut.ftp.client.{FtpClient}
+use std.nogc_async_mut.ftp.client_channel.{ftp_is_done}
+use std.nogc_async_mut.io.driver.{TcpPeerProbe, probe_tcp_peer}
+use std.nogc_async_mut.io.time_ops.{sleep_ms}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.nogc_sync_mut.tls_engine.engine.{TlsEngine, TlsEngineConfig, TlsRead}
+
+fn has_input(stream: TcpStream) -> bool:
+    match probe_tcp_peer(stream.fd):
+        case TcpPeerProbe.Alive: false
+        case _: true
+
+val CERT: text = "test/fixtures/crypto/x25519mlkem768/localhost_ed25519_cert.pem"
+val DIR: text = "build/ftps_negotiate"
+
+struct Negotiated:
+    result: text                              # "done", "error", or "stuck"
+    clear: [text]                             # commands the server read before TLS
+    hidden: [text]                            # commands it read out of TLS
+    open: bool
+    tls: bool
+    protected: bool
+
+fn lines_of(bytes: [u8]) -> [text]:
+    bytes_to_text(bytes).split("\r\n").filter(\line: line != "")
+
+# A server in the same thread, with a TLS engine of its own. It is asked in turn
+# with the client, so both only ever do what is due.
+fn negotiate(name: text, auth: text, pbsz: text, prot: text, protect: bool) -> Negotiated:
+    val made = process_run("/bin/sh", ["-c", "umask 077; mkdir -p {DIR} && cat test/fixtures/crypto/x25519mlkem768/localhost_ed25519_key.pem > {DIR}/key.pem"])
+    if made.2 != 0: panic("no test key")
+    val config = TlsEngineConfig.server(CERT, "{DIR}/key.pem", ["ftp"]).unwrap()
+    val engine = TlsEngine.new(config).unwrap()
+    config.release()
+    val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    val client = FtpClient.unconnected(listener.local_addr().unwrap(), 3000)
+    client.begin_connect().unwrap()
+    var peer: [TcpStream] = []
+    var clear: [text] = []
+    var hidden: [text] = []
+    var secure = false
+    var started = false
+    var result = "stuck"
+    var turns = 0
+    while turns < 2000 and result == "stuck":
+        turns = turns + 1
+        match client.poll():
+            case Err(_): result = "error"
+            case Ok(turn):
+                if ftp_is_done(turn):
+                    if started:
+                        result = "done"
+                    else:
+                        started = true
+                        client.begin_start_tls(CERT, name, protect).unwrap()
+        if peer.len() == 0:
+            match listener.accept_timeout(1):
+                case Ok(stream):
+                    stream.write_all(text_to_bytes("220 ready\r\n"))
+                    peer = [stream]
+                case Err(_): pass_do_nothing
+        elif has_input(peer[0]):
+            val part = match peer[0].read(16384):
+                case Ok(data): data
+                case Err(_): []
+            if secure:
+                val fed = engine.feed(part)
+                match engine.read_plain(4096):
+                    case Ok(TlsRead.Bytes(data)):
+                        for line in lines_of(data):
+                            hidden.push(line)
+                            val said = engine.write_plain(text_to_bytes((if line == "PBSZ 0": pbsz else: prot) + "\r\n"))
+                    case _: pass_do_nothing
+                val wire = engine.take_cipher_out()
+                if wire.len() > 0:
+                    peer[0].write_all(wire)
+            elif part.len() > 0:
+                for line in lines_of(part):
+                    clear.push(line)
+                    peer[0].write_all(text_to_bytes(auth + "\r\n"))
+                secure = auth.starts_with("234")
+        else:
+            sleep_ms(1)
+    val run = Negotiated(result: result, clear: clear, hidden: hidden, open: client.is_connected(), tls: client.is_tls(), protected: client.data_is_protected())
+    client.close()
+    engine.release()
+    for stream in peer:
+        stream.close()
+    listener.close()
+    run
+
+var checked: i64 = 0
+var failed: i64 = 0
+
+fn item(name: text, run: Negotiated, want: text):
+    val got = "{run.result}; clear {run.clear.join("|")}; tls {run.hidden.join("|")}; open {run.open}, tls {run.tls}, protected {run.protected}"
+    checked = checked + 1
+    if got == want:
+        print "ok   {name}"
+    else:
+        failed = failed + 1
+        print "FAIL {name}: {got}, not {want}"
+
+fn main() -> i64:
+    val yes = "234 go ahead"
+    val ok = "200 ok"
+    item("AUTH TLS in clear, PBSZ 0 and PROT P inside TLS", negotiate("localhost", yes, ok, ok, true),
+        "done; clear AUTH TLS; tls PBSZ 0|PROT P; open true, tls true, protected true")
+    item("without protected data no PROT P, and the client says so", negotiate("localhost", yes, ok, ok, false),
+        "done; clear AUTH TLS; tls PBSZ 0; open true, tls true, protected false")
+    val ended = "open false, tls false, protected false"
+    item("AUTH TLS refused with 502", negotiate("localhost", "502 no", ok, ok, true), "error; clear AUTH TLS; tls ; {ended}")
+    item("only 234 starts TLS", negotiate("localhost", "334 more", ok, ok, true), "error; clear AUTH TLS; tls ; {ended}")
+    item("PBSZ refused", negotiate("localhost", yes, "500 no", ok, true), "error; clear AUTH TLS; tls PBSZ 0; {ended}")
+    item("PROT P refused", negotiate("localhost", yes, ok, "534 no", true), "error; clear AUTH TLS; tls PBSZ 0|PROT P; {ended}")
+    item("certificate of another name", negotiate("other.example", yes, ok, ok, true), "error; clear AUTH TLS; tls ; {ended}")
+    if failed > 0:
+        print "FAIL — {checked} item(s) checked, {failed} failed"
+        return 1
+    print "PASS — {checked} item(s) checked"
+    0
