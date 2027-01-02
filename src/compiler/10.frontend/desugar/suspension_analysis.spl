@@ -41,10 +41,6 @@ struct SuspensionPoint:
     and return control to the runtime. The state machine must be able to
     resume from this point with all live variables intact.
 
-    Example:
-        val data = await fetch()
-                   ^^^^^^^^^^^^^ suspension point
-
     Fields:
         id: Sequential ID (0, 1, 2, ...) for this suspension point
         await_expr: The await expression itself
@@ -68,517 +64,1250 @@ struct SuspensionAnalysis:
 
     Fields:
         suspension_points: Ordered list of suspension points
-        total_states: Number of states needed (num suspension points + 2)
-                     State0 = initial, State1..N = after each await,
-                     StateN+1 = terminal (if needed)
+        total_states: Number of states needed (num suspension points + 1)
+                     State0 = initial, State1..N = after each await
     """
     suspension_points: [SuspensionPoint]
     total_states: i64
 
 # ================================================================
-# Analysis Entry Point
+# Await Normalization (Hoist Unconditional Sub-Expression Awaits)
+# ================================================================
+
+fn expr_is_pure_literal(expr: Expr) -> bool:
+    match expr_kind(expr):
+        case ExprKind.IntLit(_) | ExprKind.FloatLit(_) | ExprKind.FloatLexeme(_) | ExprKind.BoolLit(_) | ExprKind.NilLit:
+            true
+        case ExprKind.StringLit(_, interps_opt):
+            interps_opt == None
+        case _:
+            false
+
+fn expr_is_bare_ident(expr: Expr) -> bool:
+    match expr_kind(expr):
+        case ExprKind.Ident(_): true
+        case _: false
+
+fn expr_has_hoistable_await(expr: Expr) -> bool:
+    """True if expr contains an await in an unconditionally-evaluated position
+    that can be hoisted to a top-level suspension point without violating
+    short-circuit or branch semantics."""
+    match expr_kind(expr):
+        case ExprKind.Await(_):
+            true
+        case ExprKind.Lambda(_, _):
+            false
+        case ExprKind.Binary(op, left, right):
+            if op == BinOp.And or op == BinOp.Or:
+                return expr_has_hoistable_await(left)
+            expr_has_hoistable_await(left) or expr_has_hoistable_await(right)
+        case ExprKind.NullCoalesce(left, _):
+            expr_has_hoistable_await(left)
+        case ExprKind.If(cond, _, _):
+            expr_has_hoistable_await(cond)
+        case ExprKind.IfChain(arms, _):
+            if arms.len() > 0:
+                return expr_has_hoistable_await(arms[0].cond)
+            false
+        case ExprKind.MatchCase(scrutinee, _):
+            expr_has_hoistable_await(scrutinee)
+        case ExprKind.Unary(_, operand):
+            expr_has_hoistable_await(operand)
+        case ExprKind.Call(callee, args):
+            if expr_has_hoistable_await(callee):
+                return true
+            for arg in args:
+                if expr_has_hoistable_await(arg.value):
+                    return true
+            false
+        case ExprKind.MethodCall(recv, _, args):
+            if expr_has_hoistable_await(recv):
+                return true
+            for arg in args:
+                if expr_has_hoistable_await(arg.value):
+                    return true
+            false
+        case ExprKind.Field(obj, _):
+            expr_has_hoistable_await(obj)
+        case ExprKind.OptionalChain(obj, _):
+            expr_has_hoistable_await(obj)
+        case ExprKind.Index(arr, idx):
+            expr_has_hoistable_await(arr) or expr_has_hoistable_await(idx)
+        case ExprKind.ExistsCheck(inner):
+            expr_has_hoistable_await(inner)
+        case ExprKind.ForceUnwrap(inner):
+            expr_has_hoistable_await(inner)
+        case ExprKind.Cast(inner, _):
+            expr_has_hoistable_await(inner)
+        case ExprKind.Try(inner):
+            expr_has_hoistable_await(inner)
+        case ExprKind.New(_, inner):
+            expr_has_hoistable_await(inner)
+        case ExprKind.Return(val_opt):
+            if val v = val_opt:
+                return expr_has_hoistable_await(v)
+            false
+        case ExprKind.TupleLit(elems):
+            for e in elems:
+                if expr_has_hoistable_await(e):
+                    return true
+            false
+        case ExprKind.ArrayLit(elems):
+            for e in elems:
+                if expr_has_hoistable_await(e):
+                    return true
+            false
+        case ExprKind.ArrayRepeat(v, c):
+            expr_has_hoistable_await(v) or expr_has_hoistable_await(c)
+        case ExprKind.SetLit(elems):
+            for e in elems:
+                if expr_has_hoistable_await(e):
+                    return true
+            false
+        case ExprKind.DictLit(pairs):
+            for (k, v) in pairs:
+                if expr_has_hoistable_await(k) or expr_has_hoistable_await(v):
+                    return true
+            false
+        case ExprKind.StructLit(_, fields):
+            for (_, v) in fields:
+                if expr_has_hoistable_await(v):
+                    return true
+            false
+        case ExprKind.StringLit(_, interps_opt):
+            if val interps = interps_opt:
+                for interp in interps:
+                    if expr_has_hoistable_await(interp.expr):
+                        return true
+            false
+        case _:
+            false
+
+class AwaitHoister:
+    next_tmp: i64
+    next_eval: i64
+    hoisted: [Stmt]
+
+    me hoist_eval_before_await(expr: Expr) -> Expr:
+        """Evaluate an earlier operand into a temporary before a later await so
+        left-to-right side-effect evaluation order is strictly preserved."""
+        val h = self.hoist_expr(expr)
+        if expr_is_pure_literal(h):
+            return h
+        val eval_name = "__await_eval_{self.next_eval}"
+        self.next_eval = self.next_eval + 1
+        self.hoisted.push(Stmt(
+            kind: StmtKind.Val(eval_name, None, h),
+            span: expr.span
+        ))
+        Expr(kind: ExprKind.Ident(eval_name), span: expr.span)
+
+    me hoist_expr(expr: Expr) -> Expr:
+        if not expr_has_hoistable_await(expr):
+            return expr
+        match expr_kind(expr):
+            case ExprKind.Await(inner):
+                val hoisted_inner = self.hoist_expr(inner)
+                val tmp_name = "__await_tmp_{self.next_tmp}"
+                self.next_tmp = self.next_tmp + 1
+                val await_node = Expr(kind: ExprKind.Await(hoisted_inner), span: expr.span)
+                self.hoisted.push(Stmt(
+                    kind: StmtKind.Val(tmp_name, None, await_node),
+                    span: expr.span
+                ))
+                Expr(kind: ExprKind.Ident(tmp_name), span: expr.span)
+
+            case ExprKind.Binary(op, left, right):
+                # Short-circuit operators: NEVER hoist awaits out of RHS.
+                if op == BinOp.And or op == BinOp.Or:
+                    val nl = self.hoist_expr(left)
+                    return Expr(kind: ExprKind.Binary(op, nl, right), span: expr.span)
+                if expr_has_hoistable_await(right):
+                    val nl = self.hoist_eval_before_await(left)
+                    val nr = self.hoist_expr(right)
+                    return Expr(kind: ExprKind.Binary(op, nl, nr), span: expr.span)
+                val nl = self.hoist_expr(left)
+                Expr(kind: ExprKind.Binary(op, nl, right), span: expr.span)
+
+            case ExprKind.NullCoalesce(left, right):
+                # Short-circuit `??`: NEVER hoist awaits out of RHS.
+                val nl = self.hoist_expr(left)
+                Expr(kind: ExprKind.NullCoalesce(nl, right), span: expr.span)
+
+            case ExprKind.If(cond, then_b, else_opt):
+                # Hoist unconditional condition; never hoist conditional branches.
+                val nc = self.hoist_expr(cond)
+                Expr(kind: ExprKind.If(nc, then_b, else_opt), span: expr.span)
+
+            case ExprKind.IfChain(arms, else_opt):
+                if arms.len() == 0:
+                    return expr
+                # Only the first `if` condition evaluates unconditionally.
+                val first = arms[0]
+                val nc = self.hoist_expr(first.cond)
+                var narms: [IfArm] = [IfArm(cond: nc, then_: first.then_, span: first.span)]
+                var i: i64 = 1
+                while i < arms.len():
+                    narms.push(arms[i])
+                    i = i + 1
+                Expr(kind: ExprKind.IfChain(narms, else_opt), span: expr.span)
+
+            case ExprKind.MatchCase(scrutinee, arms):
+                # Scrutinee evaluates unconditionally; never hoist arm bodies/guards.
+                val ns = self.hoist_expr(scrutinee)
+                Expr(kind: ExprKind.MatchCase(ns, arms), span: expr.span)
+
+            case ExprKind.Unary(op, operand):
+                val no = self.hoist_expr(operand)
+                Expr(kind: ExprKind.Unary(op, no), span: expr.span)
+
+            case ExprKind.Call(callee, args):
+                var last_arg_await: i64 = -1
+                var ai: i64 = 0
+                while ai < args.len():
+                    if expr_has_hoistable_await(args[ai].value):
+                        last_arg_await = ai
+                    ai = ai + 1
+                val nc = if last_arg_await >= 0 and not expr_is_bare_ident(callee):
+                    self.hoist_eval_before_await(callee)
+                else:
+                    self.hoist_expr(callee)
+                var nargs: [CallArg] = []
+                ai = 0
+                while ai < args.len():
+                    val arg = args[ai]
+                    val nv = if ai < last_arg_await:
+                        self.hoist_eval_before_await(arg.value)
+                    elif ai == last_arg_await:
+                        self.hoist_expr(arg.value)
+                    else:
+                        arg.value
+                    nargs.push(CallArg(has_name: arg.has_name, name: arg.name, value: nv, span: arg.span))
+                    ai = ai + 1
+                Expr(kind: ExprKind.Call(nc, nargs), span: expr.span)
+
+            case ExprKind.MethodCall(recv, method, args):
+                var last_arg_await: i64 = -1
+                var ai: i64 = 0
+                while ai < args.len():
+                    if expr_has_hoistable_await(args[ai].value):
+                        last_arg_await = ai
+                    ai = ai + 1
+                val nr = if last_arg_await >= 0 and not expr_is_bare_ident(recv):
+                    self.hoist_eval_before_await(recv)
+                else:
+                    self.hoist_expr(recv)
+                var nargs: [CallArg] = []
+                ai = 0
+                while ai < args.len():
+                    val arg = args[ai]
+                    val nv = if ai < last_arg_await:
+                        self.hoist_eval_before_await(arg.value)
+                    elif ai == last_arg_await:
+                        self.hoist_expr(arg.value)
+                    else:
+                        arg.value
+                    nargs.push(CallArg(has_name: arg.has_name, name: arg.name, value: nv, span: arg.span))
+                    ai = ai + 1
+                Expr(kind: ExprKind.MethodCall(nr, method, nargs), span: expr.span)
+
+            case ExprKind.Field(obj, field):
+                Expr(kind: ExprKind.Field(self.hoist_expr(obj), field), span: expr.span)
+
+            case ExprKind.Index(arr, idx):
+                if expr_has_hoistable_await(idx):
+                    val na = self.hoist_eval_before_await(arr)
+                    val ni = self.hoist_expr(idx)
+                    return Expr(kind: ExprKind.Index(na, ni), span: expr.span)
+                val na = self.hoist_expr(arr)
+                Expr(kind: ExprKind.Index(na, idx), span: expr.span)
+
+            case ExprKind.OptionalChain(obj, field):
+                Expr(kind: ExprKind.OptionalChain(self.hoist_expr(obj), field), span: expr.span)
+
+            case ExprKind.ExistsCheck(inner):
+                Expr(kind: ExprKind.ExistsCheck(self.hoist_expr(inner)), span: expr.span)
+
+            case ExprKind.ForceUnwrap(inner):
+                Expr(kind: ExprKind.ForceUnwrap(self.hoist_expr(inner)), span: expr.span)
+
+            case ExprKind.Cast(inner, ty):
+                Expr(kind: ExprKind.Cast(self.hoist_expr(inner), ty), span: expr.span)
+
+            case ExprKind.Try(inner):
+                Expr(kind: ExprKind.Try(self.hoist_expr(inner)), span: expr.span)
+
+            case ExprKind.New(kind_code, inner):
+                Expr(kind: ExprKind.New(kind_code, self.hoist_expr(inner)), span: expr.span)
+
+            case ExprKind.TupleLit(elems):
+                var last_pos: i64 = -1
+                var i: i64 = 0
+                while i < elems.len():
+                    if expr_has_hoistable_await(elems[i]):
+                        last_pos = i
+                    i = i + 1
+                var nelems: [Expr] = []
+                i = 0
+                while i < elems.len():
+                    val nv = if i < last_pos: self.hoist_eval_before_await(elems[i]) elif i == last_pos: self.hoist_expr(elems[i]) else: elems[i]
+                    nelems.push(nv)
+                    i = i + 1
+                Expr(kind: ExprKind.TupleLit(nelems), span: expr.span)
+
+            case ExprKind.ArrayLit(elems):
+                var last_pos: i64 = -1
+                var i: i64 = 0
+                while i < elems.len():
+                    if expr_has_hoistable_await(elems[i]):
+                        last_pos = i
+                    i = i + 1
+                var nelems: [Expr] = []
+                i = 0
+                while i < elems.len():
+                    val nv = if i < last_pos: self.hoist_eval_before_await(elems[i]) elif i == last_pos: self.hoist_expr(elems[i]) else: elems[i]
+                    nelems.push(nv)
+                    i = i + 1
+                Expr(kind: ExprKind.ArrayLit(nelems), span: expr.span)
+
+            case ExprKind.ArrayRepeat(val_e, cnt_e):
+                if expr_has_hoistable_await(cnt_e):
+                    val nv = self.hoist_eval_before_await(val_e)
+                    val nc = self.hoist_expr(cnt_e)
+                    return Expr(kind: ExprKind.ArrayRepeat(nv, nc), span: expr.span)
+                Expr(kind: ExprKind.ArrayRepeat(self.hoist_expr(val_e), cnt_e), span: expr.span)
+
+            case ExprKind.SetLit(elems):
+                var last_pos: i64 = -1
+                var i: i64 = 0
+                while i < elems.len():
+                    if expr_has_hoistable_await(elems[i]):
+                        last_pos = i
+                    i = i + 1
+                var nelems: [Expr] = []
+                i = 0
+                while i < elems.len():
+                    val nv = if i < last_pos: self.hoist_eval_before_await(elems[i]) elif i == last_pos: self.hoist_expr(elems[i]) else: elems[i]
+                    nelems.push(nv)
+                    i = i + 1
+                Expr(kind: ExprKind.SetLit(nelems), span: expr.span)
+
+            case ExprKind.DictLit(pairs):
+                var last_pos: i64 = -1
+                var i: i64 = 0
+                while i < pairs.len():
+                    val (k, v) = pairs[i]
+                    if expr_has_hoistable_await(k):
+                        last_pos = i * 2
+                    if expr_has_hoistable_await(v):
+                        last_pos = i * 2 + 1
+                    i = i + 1
+                var npairs: [(Expr, Expr)] = []
+                i = 0
+                while i < pairs.len():
+                    val (k, v) = pairs[i]
+                    val kp = i * 2
+                    val vp = i * 2 + 1
+                    val nk = if kp < last_pos: self.hoist_eval_before_await(k) elif kp == last_pos: self.hoist_expr(k) else: k
+                    val nv = if vp < last_pos: self.hoist_eval_before_await(v) elif vp == last_pos: self.hoist_expr(v) else: v
+                    npairs.push((nk, nv))
+                    i = i + 1
+                Expr(kind: ExprKind.DictLit(npairs), span: expr.span)
+
+            case ExprKind.StructLit(name, fields):
+                var last_pos: i64 = -1
+                var i: i64 = 0
+                while i < fields.len():
+                    val (_, fexpr) = fields[i]
+                    if expr_has_hoistable_await(fexpr):
+                        last_pos = i
+                    i = i + 1
+                var nfields: [(text, Expr)] = []
+                i = 0
+                while i < fields.len():
+                    val (fname, fexpr) = fields[i]
+                    val nf = if i < last_pos: self.hoist_eval_before_await(fexpr) elif i == last_pos: self.hoist_expr(fexpr) else: fexpr
+                    nfields.push((fname, nf))
+                    i = i + 1
+                Expr(kind: ExprKind.StructLit(name, nfields), span: expr.span)
+
+            case ExprKind.StringLit(raw, interps_opt):
+                if val interps = interps_opt:
+                    var last_pos: i64 = -1
+                    var i: i64 = 0
+                    while i < interps.len():
+                        if expr_has_hoistable_await(interps[i].expr):
+                            last_pos = i
+                        i = i + 1
+                    var ninterps: [Interpolation] = []
+                    i = 0
+                    while i < interps.len():
+                        val interp = interps[i]
+                        val ne = if i < last_pos: self.hoist_eval_before_await(interp.expr) elif i == last_pos: self.hoist_expr(interp.expr) else: interp.expr
+                        ninterps.push(Interpolation(
+                            expr: ne,
+                            has_format: interp.has_format,
+                            format: interp.format,
+                            span: interp.span
+                        ))
+                        i = i + 1
+                    Expr(kind: ExprKind.StringLit(raw, Some(ninterps)), span: expr.span)
+                else:
+                    expr
+
+            case ExprKind.Return(val_opt):
+                if val inner = val_opt:
+                    Expr(kind: ExprKind.Return(Some(self.hoist_expr(inner))), span: expr.span)
+                else:
+                    expr
+
+            case _:
+                expr
+
+    me hoist_assign_target_before_await(target: Expr) -> Expr:
+        match expr_kind(target):
+            case ExprKind.Index(arr, idx):
+                val na = if expr_is_bare_ident(arr): arr else: self.hoist_eval_before_await(arr)
+                val ni = self.hoist_eval_before_await(idx)
+                Expr(kind: ExprKind.Index(na, ni), span: target.span)
+            case ExprKind.Field(obj, fname):
+                val no = if expr_is_bare_ident(obj): obj else: self.hoist_eval_before_await(obj)
+                Expr(kind: ExprKind.Field(no, fname), span: target.span)
+            case _:
+                self.hoist_expr(target)
+
+    me hoist_stmt(stmt: Stmt) -> [Stmt]:
+        self.hoisted = []
+        match stmt_kind(stmt):
+            case StmtKind.Expr(expr):
+                if not expr_has_hoistable_await(expr):
+                    return [stmt]
+                match expr_kind(expr):
+                    case ExprKind.Await(fut):
+                        val hfut = self.hoist_expr(fut)
+                        var out = self.hoisted
+                        out.push(Stmt(kind: StmtKind.Expr(Expr(kind: ExprKind.Await(hfut), span: expr.span)), span: stmt.span))
+                        return out
+                    case _:
+                        val hexpr = self.hoist_expr(expr)
+                        var out = self.hoisted
+                        out.push(Stmt(kind: StmtKind.Expr(hexpr), span: stmt.span))
+                        return out
+
+            case StmtKind.Val(name, ty_opt, value):
+                if not expr_has_hoistable_await(value):
+                    return [stmt]
+                match expr_kind(value):
+                    case ExprKind.Await(fut):
+                        val hfut = self.hoist_expr(fut)
+                        var out = self.hoisted
+                        out.push(Stmt(kind: StmtKind.Val(name, ty_opt, Expr(kind: ExprKind.Await(hfut), span: value.span)), span: stmt.span))
+                        return out
+                    case _:
+                        val hval = self.hoist_expr(value)
+                        var out = self.hoisted
+                        out.push(Stmt(kind: StmtKind.Val(name, ty_opt, hval), span: stmt.span))
+                        return out
+
+            case StmtKind.Var(name, ty_opt, val_opt):
+                if val value = val_opt:
+                    if not expr_has_hoistable_await(value):
+                        return [stmt]
+                    match expr_kind(value):
+                        case ExprKind.Await(fut):
+                            val hfut = self.hoist_expr(fut)
+                            var out = self.hoisted
+                            out.push(Stmt(kind: StmtKind.Var(name, ty_opt, Some(Expr(kind: ExprKind.Await(hfut), span: value.span))), span: stmt.span))
+                            return out
+                        case _:
+                            val hval = self.hoist_expr(value)
+                            var out = self.hoisted
+                            out.push(Stmt(kind: StmtKind.Var(name, ty_opt, Some(hval)), span: stmt.span))
+                            return out
+                [stmt]
+
+            case StmtKind.Assign(target, op, value):
+                val val_has = expr_has_hoistable_await(value)
+                val tgt_has = expr_has_hoistable_await(target)
+                if not val_has and not tgt_has:
+                    return [stmt]
+                val htarget = if val_has:
+                    self.hoist_assign_target_before_await(target)
+                else:
+                    self.hoist_expr(target)
+                match expr_kind(value):
+                    case ExprKind.Await(fut):
+                        val hfut = self.hoist_expr(fut)
+                        var out = self.hoisted
+                        out.push(Stmt(kind: StmtKind.Assign(htarget, op, Expr(kind: ExprKind.Await(hfut), span: value.span)), span: stmt.span))
+                        return out
+                    case _:
+                        val hval = self.hoist_expr(value)
+                        var out = self.hoisted
+                        out.push(Stmt(kind: StmtKind.Assign(htarget, op, hval), span: stmt.span))
+                        return out
+
+            case StmtKind.Return(val_opt):
+                if val value = val_opt:
+                    if not expr_has_hoistable_await(value):
+                        return [stmt]
+                    match expr_kind(value):
+                        case ExprKind.Await(fut):
+                            val hfut = self.hoist_expr(fut)
+                            var out = self.hoisted
+                            out.push(Stmt(kind: StmtKind.Return(Some(Expr(kind: ExprKind.Await(hfut), span: value.span))), span: stmt.span))
+                            return out
+                        case _:
+                            val hval = self.hoist_expr(value)
+                            var out = self.hoisted
+                            out.push(Stmt(kind: StmtKind.Return(Some(hval)), span: stmt.span))
+                            return out
+                [stmt]
+
+            case StmtKind.For(var_name, iter, body):
+                if not expr_has_hoistable_await(iter):
+                    return [stmt]
+                val hiter = self.hoist_expr(iter)
+                var out = self.hoisted
+                out.push(Stmt(kind: StmtKind.For(var_name, hiter, body), span: stmt.span))
+                out
+
+            case _:
+                [stmt]
+
+pub fn normalize_async_body(body: Block) -> Block:
+    """Hoist unconditional sub-expression awaits into preceding val bindings so
+    every hoistable suspension point is a clean top-level statement, preserving
+    left-to-right side-effect order and short-circuit/branch semantics."""
+    var hoister = AwaitHoister(next_tmp: 0, next_eval: 0, hoisted: [])
+    var out_stmts: [Stmt] = []
+    for stmt in body.stmts:
+        val expanded = hoister.hoist_stmt(stmt)
+        for s in expanded:
+            out_stmts.push(s)
+    Block(stmts: out_stmts, span: body.span)
+
+pub fn stmt_direct_await(stmt: Stmt) -> Expr?:
+    """If stmt is a direct top-level await statement, return Some(awaited_future)."""
+    match stmt_kind(stmt):
+        case StmtKind.Expr(expr):
+            match expr_kind(expr):
+                case ExprKind.Await(fut): return Some(fut)
+                case _: ()
+        case StmtKind.Val(_, _, value):
+            match expr_kind(value):
+                case ExprKind.Await(fut): return Some(fut)
+                case _: ()
+        case StmtKind.Var(_, _, val_opt):
+            if val value = val_opt:
+                match expr_kind(value):
+                    case ExprKind.Await(fut): return Some(fut)
+                    case _: ()
+        case StmtKind.Assign(_, _, value):
+            match expr_kind(value):
+                case ExprKind.Await(fut): return Some(fut)
+                case _: ()
+        case StmtKind.Return(val_opt):
+            if val value = val_opt:
+                match expr_kind(value):
+                    case ExprKind.Await(fut): return Some(fut)
+                    case _: ()
+        case _: ()
+    None
+
+fn stmt_direct_await_expr(stmt: Stmt) -> Expr?:
+    """If stmt is a direct top-level await statement, return Some(await_expr)."""
+    match stmt_kind(stmt):
+        case StmtKind.Expr(expr):
+            match expr_kind(expr):
+                case ExprKind.Await(_): return Some(expr)
+                case _: ()
+        case StmtKind.Val(_, _, value):
+            match expr_kind(value):
+                case ExprKind.Await(_): return Some(value)
+                case _: ()
+        case StmtKind.Var(_, _, val_opt):
+            if val value = val_opt:
+                match expr_kind(value):
+                    case ExprKind.Await(_): return Some(value)
+                    case _: ()
+        case StmtKind.Assign(_, _, value):
+            match expr_kind(value):
+                case ExprKind.Await(_): return Some(value)
+                case _: ()
+        case StmtKind.Return(val_opt):
+            if val value = val_opt:
+                match expr_kind(value):
+                    case ExprKind.Await(_): return Some(value)
+                    case _: ()
+        case _: ()
+    None
+
+# ================================================================
+# Analysis Entry Points
 # ================================================================
 
 fn analyze_suspensions(func: ParserFunction) -> SuspensionAnalysis:
-    """Analyze async function to find all suspension points.
-
-    Walks the function body AST to find all `await` expressions, assigns
-    them sequential IDs, and computes live variables at each point.
-
-    Args:
-        func: Async function to analyze
-
-    Returns:
-        SuspensionAnalysis with all suspension points identified
-
-    Example:
-        async fn example():
-            val a = 1
-            val b = await fetch1()  # SP0
-            val c = await fetch2()  # SP1
-            return a + b + c
-
-        # Returns: SuspensionAnalysis(
-        #   suspension_points: [
-        #     SuspensionPoint(id: 0, live: ["a"], ...),
-        #     SuspensionPoint(id: 1, live: ["a", "b"], ...)
-        #   ],
-        #   total_states: 3  # State0, State1, State2
-        # )
-    """
+    """Analyze async function to find all suspension points and live variables."""
     if not func.is_async:
-        # Not an async function, no suspension points
+        return SuspensionAnalysis(
+            suspension_points: [],
+            total_states: 0
+        )
+    val norm_body = normalize_async_body(func.body)
+    analyze_suspensions_normalized(func, norm_body)
+
+pub fn analyze_suspensions_normalized(func: ParserFunction, norm_body: Block) -> SuspensionAnalysis:
+    """Analyze a normalized async function body for suspension points and liveness."""
+    if not func.is_async:
         return SuspensionAnalysis(
             suspension_points: [],
             total_states: 0
         )
 
-    var visitor = SuspensionVisitor(
-        next_id: 0,
-        suspension_points: [],
-        current_depth: 0,
-        declared_variables: []
-    )
+    var scope_vars: [text] = []
+    for param in func.params:
+        if not scope_vars.contains(param.name):
+            scope_vars.push(param.name)
 
-    visitor.visit_block(func.body)
+    var points: [SuspensionPoint] = []
+    var next_id: i64 = 0
+    val total_stmts = norm_body.stmts.len()
+    var idx: i64 = 0
+    while idx < total_stmts:
+        val stmt = norm_body.stmts[idx]
+        if val fut = stmt_direct_await(stmt):
+            val await_expr = stmt_direct_await_expr(stmt) ?? Expr(kind: ExprKind.Await(fut), span: stmt.span)
+            var live_vars: [text] = []
+            for var_name in scope_vars:
+                if is_var_live_across(var_name, norm_body.stmts, idx):
+                    live_vars.push(var_name)
+            points.push(SuspensionPoint(
+                id: next_id,
+                await_expr: await_expr,
+                awaited_future: fut,
+                context_depth: 0,
+                live_variables: live_vars,
+                span: stmt.span
+            ))
+            next_id = next_id + 1
+
+        # Add variables introduced by this statement AFTER checking its await,
+        # because `val x = await f()` defines `x` only when resuming.
+        match stmt_kind(stmt):
+            case StmtKind.Val(name, _, _):
+                if not scope_vars.contains(name):
+                    scope_vars.push(name)
+            case StmtKind.Var(name, _, _):
+                if not scope_vars.contains(name):
+                    scope_vars.push(name)
+            case _: ()
+        idx = idx + 1
 
     SuspensionAnalysis(
-        suspension_points: visitor.suspension_points,
-        total_states: visitor.suspension_points.len() + 1  # +1 for State0
+        suspension_points: points,
+        total_states: points.len() + 1
     )
 
-# ================================================================
-# AST Visitor for Finding Suspension Points
-# ================================================================
-
-class SuspensionVisitor:
-    """Visitor that walks AST to find await expressions.
-
-    Tracks:
-    - All await expressions (suspension points)
-    - Control flow depth (for nested blocks)
-    - Declared variables (for live variable analysis)
-
-    Methods walk the AST recursively, building up the list of suspension
-    points with their context.
-    """
-    next_id: i64
-    suspension_points: [SuspensionPoint]
-    current_depth: i64
-    declared_variables: [text]
-
-    me visit_block(block: Block):
-        """Visit all statements in a block."""
-        for stmt in block.stmts:
-            self.visit_stmt(stmt)
-
-    me visit_stmt(stmt: Stmt):
-        """Visit a single statement."""
-        match stmt_kind(stmt):
-            case StmtKind.Expr(expr):
-                self.visit_expr(expr)
-
-            case StmtKind.Val(name, type_, value):
-                # Track variable declaration
-                self.declared_variables = self.declared_variables.push(name)
-                self.visit_expr(value)
-
-            case StmtKind.Var(name, type_, value):
-                # Track mutable variable declaration
-                self.declared_variables = self.declared_variables.push(name)
-                if val expr_val = value:
-                    self.visit_expr(expr_val)
-
-            case StmtKind.Assign(target, op, value):
-                self.visit_expr(target)
-                self.visit_expr(value)
-
-            case StmtKind.While(condition, body):
-                self.visit_expr(condition)
-
-                self.current_depth = self.current_depth + 1
-                self.visit_block(body)
-                self.current_depth = self.current_depth - 1
-
-            case StmtKind.For(var_name, iterable, body):
-                # Track loop variable
-                self.declared_variables = self.declared_variables.push(var_name)
-                self.visit_expr(iterable)
-
-                self.current_depth = self.current_depth + 1
-                self.visit_block(body)
-                self.current_depth = self.current_depth - 1
-
-            case StmtKind.Return(value):
-                if val expr_val = value:
-                    self.visit_expr(expr_val)
-
-            case StmtKind.Break(_):
-                ()
-
-            case StmtKind.Continue(_):
-                ()
-
-            case _:
-                # Other statement types don't typically contain expressions
-                ()
-
-    me visit_expr(expr: Expr):
-        """Visit an expression, checking for await."""
-        match expr_kind(expr):
-            case ExprKind.Await(awaited):
-                # Found a suspension point!
-                self.add_suspension_point(expr, awaited)
-                # Also visit the awaited expression
-                self.visit_expr(awaited)
-
-            case ExprKind.Block(block):
-                self.current_depth = self.current_depth + 1
-                self.visit_block(block)
-                self.current_depth = self.current_depth - 1
-
-            case ExprKind.If(condition, then_block, else_block):
-                self.visit_expr(condition)
-                self.visit_block(then_block)
-                val else_opt: Block? = else_block
-                if val tail = else_opt:
-                    self.visit_block(tail)
-
-            case ExprKind.IfChain(arms, else_block):
-                for arm in arms:
-                    self.visit_expr(arm.cond)
-                    self.visit_block(arm.then_)
-                val else_opt: Block? = else_block
-                if val tail = else_opt:
-                    self.visit_block(tail)
-
-            case ExprKind.Call(func, args):
-                self.visit_expr(func)
-                for arg in args:
-                    self.visit_expr(arg.value)
-
-            case ExprKind.Binary(op, left, right):
-                self.visit_expr(left)
-                self.visit_expr(right)
-
-            case ExprKind.Unary(op, operand):
-                self.visit_expr(operand)
-
-            case ExprKind.New(_, constructed):
-                self.visit_expr(constructed)
-
-            case ExprKind.Field(object_, field):
-                self.visit_expr(object_)
-
-            case ExprKind.Index(array, index):
-                self.visit_expr(array)
-                self.visit_expr(index)
-
-            case ExprKind.MatchCase(scrutinee, arms):
-                self.visit_expr(scrutinee)
-                var arm_idx = 0
-                while arm_idx < arms.len():
-                    val arm: MatchArm = arms[arm_idx]
-                    if arm.has_guard:
-                        self.visit_expr(arm.guard)
-                    self.current_depth = self.current_depth + 1
-                    self.visit_block(arm.body)
-                    self.current_depth = self.current_depth - 1
-                    arm_idx = arm_idx + 1
-
-            # Literals and simple expressions don't need recursion
-            case ExprKind.Ident(_):
-                ()
-
-            case ExprKind.IntLit(_):
-                ()
-
-            case ExprKind.FloatLit(_):
-                ()
-
-            case ExprKind.FloatLexeme(_):
-                ()
-
-            case ExprKind.StringLit(_, _):
-                ()
-
-            case ExprKind.BoolLit(_):
-                ()
-
-            case _:
-                # Other expression types don't contain await
-                ()
-
-    me add_suspension_point(await_expr: Expr, awaited_future: Expr):
-        """Add a new suspension point to the list.
-
-        Assigns a sequential ID and computes live variables at this point.
-        """
-        val live_vars = self.compute_live_variables(await_expr)
-
-        val sp = SuspensionPoint(
-            id: self.next_id,
-            await_expr: await_expr,
-            awaited_future: awaited_future,
-            context_depth: self.current_depth,
-            live_variables: live_vars,
-            span: Span(start: 0, end: 0, line: 0, col: 0, file: "", length: 0)
-        )
-
-        self.suspension_points = self.suspension_points.push(sp)
-        self.next_id = self.next_id + 1
-
-    fn compute_live_variables(after_point: Expr) -> [text]:
-        """Compute which variables are live at current suspension point.
-
-        Checks each declared variable against the await expression to see
-        if it is referenced, indicating it must be preserved across the
-        suspension point.
-
-        Args:
-            after_point: The await expression at the suspension point
-
-        Returns:
-            List of variable names that are live
-        """
-        # Basic liveness analysis (Phase 1B[6] - TODO #81)
-        # A variable is live at a suspension point if it's:
-        # 1. Used after the suspension point, OR
-        # 2. Used in any subsequent suspension points
-
-        var live_vars = []
-
-        # Scan expressions after this suspension point
-        for var_name in self.declared_variables:
-            if self.is_used_after_suspension(var_name, after_point):
-                live_vars = live_vars.push(var_name)
-
-        live_vars
-
-    fn is_used_after_suspension(var_name: text, after_expr: Expr) -> bool:
-        """Check if variable is used after given expression.
-
-        Walks the expression AST looking for any identifier reference
-        that matches var_name.
-        """
-        self.expr_contains_ident(after_expr, var_name)
-
-    fn expr_contains_ident(expr: Expr, name: text) -> bool:
-        """Recursively check if expression tree references a given identifier."""
-        match expr_kind(expr):
-            case ExprKind.Ident(ident_name):
-                return ident_name == name
-
-            case ExprKind.Call(func, args):
-                if self.expr_contains_ident(func, name):
-                    return true
-                for arg in args:
-                    if self.expr_contains_ident(arg.value, name):
-                        return true
-                return false
-
-            case ExprKind.Binary(op, left, right):
-                return self.expr_contains_ident(left, name) or self.expr_contains_ident(right, name)
-
-            case ExprKind.Unary(op, operand):
-                return self.expr_contains_ident(operand, name)
-
-            case ExprKind.New(_, constructed):
-                return self.expr_contains_ident(constructed, name)
-
-            case ExprKind.Field(object_, field):
-                return self.expr_contains_ident(object_, name)
-
-            case ExprKind.Index(array, index):
-                return self.expr_contains_ident(array, name) or self.expr_contains_ident(index, name)
-
-            case ExprKind.Await(awaited):
-                return self.expr_contains_ident(awaited, name)
-
-            case ExprKind.If(condition, then_block, else_block):
-                if self.expr_contains_ident(condition, name):
-                    return true
-                if self.block_contains_ident(then_block, name):
-                    return true
-                val else_opt: Block? = else_block
-                if val tail = else_opt:
-                    if self.block_contains_ident(tail, name):
-                        return true
-                return false
-
-            case ExprKind.IfChain(arms, else_block):
-                for arm in arms:
-                    if self.expr_contains_ident(arm.cond, name):
-                        return true
-                    if self.block_contains_ident(arm.then_, name):
-                        return true
-                val else_opt: Block? = else_block
-                if val tail = else_opt:
-                    if self.block_contains_ident(tail, name):
-                        return true
-                return false
-
-            case ExprKind.Block(block):
-                return self.block_contains_ident(block, name)
-
-            case ExprKind.MatchCase(scrutinee, arms):
-                if self.expr_contains_ident(scrutinee, name):
-                    return true
-                var arm_idx = 0
-                while arm_idx < arms.len():
-                    val arm: MatchArm = arms[arm_idx]
-                    if arm.has_guard:
-                        if self.expr_contains_ident(arm.guard, name):
-                            return true
-                    if self.block_contains_ident(arm.body, name):
-                        return true
-                    arm_idx = arm_idx + 1
-                return false
-
-            case _:
-                return false
-
-    fn block_contains_ident(block: Block, name: text) -> bool:
-        """Check if any statement in a block references a given identifier."""
-        for stmt in block.stmts:
-            if self.stmt_contains_ident(stmt, name):
+fn is_var_live_across(var_name: text, stmts: [Stmt], sp_stmt_idx: i64) -> bool:
+    """True if var_name is referenced after suspension point at sp_stmt_idx
+    before any shadowing `val`/`var` declaration of the same name."""
+    val sp_stmt = stmts[sp_stmt_idx]
+    match stmt_kind(sp_stmt):
+        case StmtKind.Assign(target, _, _):
+            if expr_contains_ident_free(target, var_name):
                 return true
-        false
-
-    fn stmt_contains_ident(stmt: Stmt, name: text) -> bool:
-        """Check if a statement references a given identifier."""
-        match stmt_kind(stmt):
-            case StmtKind.Expr(expr):
-                return self.expr_contains_ident(expr, name)
-
-            case StmtKind.Val(vname, type_, value):
-                return self.expr_contains_ident(value, name)
-
-            case StmtKind.Var(vname, type_, value):
-                if val expr_val = value:
-                    return self.expr_contains_ident(expr_val, name)
+        case StmtKind.Val(name, _, _):
+            # `val x = await f()` shadows any prior `x` immediately upon resume!
+            if name == var_name:
                 return false
-
-            case StmtKind.Assign(target, op, value):
-                return self.expr_contains_ident(target, name) or self.expr_contains_ident(value, name)
-
-            case StmtKind.While(condition, body):
-                return self.expr_contains_ident(condition, name) or self.block_contains_ident(body, name)
-
-            case StmtKind.For(var_name, iterable, body):
-                return self.expr_contains_ident(iterable, name) or self.block_contains_ident(body, name)
-
-            case StmtKind.Return(value):
-                if val expr_val = value:
-                    return self.expr_contains_ident(expr_val, name)
+        case StmtKind.Var(name, _, _):
+            if name == var_name:
                 return false
-
+        case _: ()
+    var i = sp_stmt_idx + 1
+    while i < stmts.len():
+        val s = stmts[i]
+        match stmt_kind(s):
+            case StmtKind.Val(name, _, rhs):
+                if name == var_name:
+                    return expr_contains_ident_free(rhs, var_name)
+                if expr_contains_ident_free(rhs, var_name):
+                    return true
+            case StmtKind.Var(name, _, rhs_opt):
+                if name == var_name:
+                    if val rhs = rhs_opt:
+                        return expr_contains_ident_free(rhs, var_name)
+                    return false
+                if val rhs = rhs_opt:
+                    if expr_contains_ident_free(rhs, var_name):
+                        return true
             case _:
-                return false
-
-    fn expr_to_string(expr: Expr) -> text:
-        """Convert expression to a readable string representation."""
-        match expr_kind(expr):
-            case ExprKind.Ident(name):
-                return name
-
-            case ExprKind.IntLit(value):
-                return "{value}"
-
-            case ExprKind.FloatLit(value):
-                return "{value}"
-
-            case ExprKind.FloatLexeme(value):
-                return "{value}"
-
-            case ExprKind.StringLit(value, _):
-                return "\"{value}\""
-
-            case ExprKind.BoolLit(value):
-                if value:
-                    return "true"
-                return "false"
-
-            case ExprKind.Await(awaited):
-                return "await " + self.expr_to_string(awaited)
-
-            case ExprKind.Call(func, args):
-                var result = self.expr_to_string(func) + "("
-                var i = 0
-                for arg in args:
-                    if i > 0:
-                        result = result + ", "
-                    result = result + self.expr_to_string(arg.value)
-                    i = i + 1
-                return result + ")"
-
-            case ExprKind.Binary(op, left, right):
-                return self.expr_to_string(left) + " op " + self.expr_to_string(right)
-
-            case ExprKind.Unary(op, operand):
-                return "op " + self.expr_to_string(operand)
-
-            case ExprKind.Field(object_, field):
-                return self.expr_to_string(object_) + ".field"
-
-            case ExprKind.Index(array, index):
-                return self.expr_to_string(array) + "[" + self.expr_to_string(index) + "]"
-
-            case _:
-                return "<expr>"
+                if stmt_contains_ident_free(s, var_name):
+                    return true
+        i = i + 1
+    false
 
 # ================================================================
-# Utility Functions
+# Mutable Variable Collection
+# ================================================================
+
+pub fn collect_mutated_var_names(func: ParserFunction, norm_body: Block) -> [text]:
+    """Return names of all variables/params declared mutable or assigned in body."""
+    var mutated: [text] = []
+    for param in func.params:
+        if param.is_mutable and not mutated.contains(param.name):
+            mutated.push(param.name)
+    collect_mutated_in_block(norm_body, mutated)
+    mutated
+
+pub fn arm_mutates_incoming_var_list(var_names: [text], stmts: [Stmt]) -> [text]:
+    """Subset of var_names that are actually assigned in stmts BEFORE any
+    shadowing `val`/`var` declaration of the same name in stmts."""
+    var out: [text] = []
+    for name in var_names:
+        if stmts_assign_before_shadow(name, stmts):
+            out.push(name)
+    out
+
+fn stmts_assign_before_shadow(var_name: text, stmts: [Stmt]) -> bool:
+    for s in stmts:
+        match stmt_kind(s):
+            case StmtKind.Val(name, _, rhs):
+                if expr_assigns_var(rhs, var_name):
+                    return true
+                if name == var_name:
+                    return false
+            case StmtKind.Var(name, _, rhs_opt):
+                if val rhs = rhs_opt:
+                    if expr_assigns_var(rhs, var_name):
+                        return true
+                if name == var_name:
+                    return false
+            case _:
+                if stmt_assigns_var(s, var_name):
+                    return true
+    false
+
+pub fn expr_root_ident(expr: Expr) -> text:
+    match expr_kind(expr):
+        case ExprKind.Ident(name): name
+        case ExprKind.Field(obj, _): expr_root_ident(obj)
+        case ExprKind.Index(arr, _): expr_root_ident(arr)
+        case _: ""
+
+fn stmt_assigns_var(stmt: Stmt, var_name: text) -> bool:
+    match stmt_kind(stmt):
+        case StmtKind.Assign(target, _, value):
+            if expr_root_ident(target) == var_name:
+                return true
+            expr_assigns_var(target, var_name) or expr_assigns_var(value, var_name)
+        case StmtKind.Expr(e):
+            expr_assigns_var(e, var_name)
+        case StmtKind.Val(_, _, v):
+            expr_assigns_var(v, var_name)
+        case StmtKind.Var(_, _, v_opt):
+            if val v = v_opt: return expr_assigns_var(v, var_name)
+            false
+        case StmtKind.While(cond, body):
+            expr_assigns_var(cond, var_name) or stmts_assign_before_shadow(var_name, body.stmts)
+        case StmtKind.For(loop_v, iter, body):
+            if expr_assigns_var(iter, var_name):
+                return true
+            if loop_v == var_name:
+                return false
+            stmts_assign_before_shadow(var_name, body.stmts)
+        case StmtKind.Loop(body):
+            stmts_assign_before_shadow(var_name, body.stmts)
+        case StmtKind.Return(v_opt):
+            if val v = v_opt: return expr_assigns_var(v, var_name)
+            false
+        case _:
+            false
+
+fn expr_assigns_var(expr: Expr, var_name: text) -> bool:
+    match expr_kind(expr):
+        case ExprKind.Assign(target, _, value):
+            if expr_root_ident(target) == var_name:
+                return true
+            expr_assigns_var(target, var_name) or expr_assigns_var(value, var_name)
+        case ExprKind.MethodCall(recv, _, args):
+            if expr_root_ident(recv) == var_name:
+                return true
+            if expr_assigns_var(recv, var_name):
+                return true
+            for arg in args:
+                if expr_assigns_var(arg.value, var_name):
+                    return true
+            false
+        case ExprKind.Call(callee, args):
+            if expr_assigns_var(callee, var_name):
+                return true
+            for arg in args:
+                if expr_assigns_var(arg.value, var_name):
+                    return true
+            false
+        case ExprKind.Binary(_, left, right):
+            expr_assigns_var(left, var_name) or expr_assigns_var(right, var_name)
+        case ExprKind.Unary(_, operand):
+            expr_assigns_var(operand, var_name)
+        case ExprKind.Block(b):
+            stmts_assign_before_shadow(var_name, b.stmts)
+        case ExprKind.If(cond, then_b, else_opt):
+            if expr_assigns_var(cond, var_name) or stmts_assign_before_shadow(var_name, then_b.stmts):
+                return true
+            if val eb = else_opt:
+                return stmts_assign_before_shadow(var_name, eb.stmts)
+            false
+        case ExprKind.IfChain(arms, else_opt):
+            for arm in arms:
+                if expr_assigns_var(arm.cond, var_name) or stmts_assign_before_shadow(var_name, arm.then_.stmts):
+                    return true
+            if val eb = else_opt:
+                return stmts_assign_before_shadow(var_name, eb.stmts)
+            false
+        case ExprKind.MatchCase(scrutinee, arms):
+            if expr_assigns_var(scrutinee, var_name):
+                return true
+            for arm in arms:
+                if arm.has_guard and expr_assigns_var(arm.guard, var_name):
+                    return true
+                if stmts_assign_before_shadow(var_name, arm.body.stmts):
+                    return true
+            false
+        case _:
+            false
+
+fn collect_mutated_in_block(block: Block, mutated: [text]):
+    for stmt in block.stmts:
+        collect_mutated_in_stmt(stmt, mutated)
+
+fn collect_mutated_in_stmt(stmt: Stmt, mutated: [text]):
+    match stmt_kind(stmt):
+        case StmtKind.Var(name, _, val_opt):
+            if not mutated.contains(name):
+                mutated.push(name)
+            if val v = val_opt:
+                collect_mutated_in_expr(v, mutated)
+        case StmtKind.Assign(target, _, value):
+            match expr_kind(target):
+                case ExprKind.Ident(name):
+                    if not mutated.contains(name):
+                        mutated.push(name)
+                case _: ()
+            collect_mutated_in_expr(target, mutated)
+            collect_mutated_in_expr(value, mutated)
+        case StmtKind.Expr(expr):
+            collect_mutated_in_expr(expr, mutated)
+        case StmtKind.Val(_, _, value):
+            collect_mutated_in_expr(value, mutated)
+        case StmtKind.While(cond, body):
+            collect_mutated_in_expr(cond, mutated)
+            collect_mutated_in_block(body, mutated)
+        case StmtKind.For(_, iter, body):
+            collect_mutated_in_expr(iter, mutated)
+            collect_mutated_in_block(body, mutated)
+        case StmtKind.Loop(body):
+            collect_mutated_in_block(body, mutated)
+        case StmtKind.Return(val_opt):
+            if val v = val_opt:
+                collect_mutated_in_expr(v, mutated)
+        case _: ()
+
+fn collect_mutated_in_expr(expr: Expr, mutated: [text]):
+    match expr_kind(expr):
+        case ExprKind.Assign(target, _, value):
+            match expr_kind(target):
+                case ExprKind.Ident(name):
+                    if not mutated.contains(name):
+                        mutated.push(name)
+                case _: ()
+            collect_mutated_in_expr(target, mutated)
+            collect_mutated_in_expr(value, mutated)
+        case ExprKind.Block(b):
+            collect_mutated_in_block(b, mutated)
+        case ExprKind.If(cond, then_b, else_opt):
+            collect_mutated_in_expr(cond, mutated)
+            collect_mutated_in_block(then_b, mutated)
+            if val eb = else_opt:
+                collect_mutated_in_block(eb, mutated)
+        case ExprKind.IfChain(arms, else_opt):
+            for arm in arms:
+                collect_mutated_in_expr(arm.cond, mutated)
+                collect_mutated_in_block(arm.then_, mutated)
+            if val eb = else_opt:
+                collect_mutated_in_block(eb, mutated)
+        case ExprKind.MatchCase(scrutinee, arms):
+            collect_mutated_in_expr(scrutinee, mutated)
+            for arm in arms:
+                if arm.has_guard:
+                    collect_mutated_in_expr(arm.guard, mutated)
+                collect_mutated_in_block(arm.body, mutated)
+        case _: ()
+
+# ================================================================
+# Identifier Reference Scanning (Liveness)
+# ================================================================
+
+fn block_contains_ident_free(block: Block, name: text) -> bool:
+    for stmt in block.stmts:
+        if stmt_contains_ident_free(stmt, name):
+            return true
+    false
+
+fn stmt_contains_ident_free(stmt: Stmt, name: text) -> bool:
+    match stmt_kind(stmt):
+        case StmtKind.Expr(expr):
+            expr_contains_ident_free(expr, name)
+        case StmtKind.Val(_, _, value):
+            expr_contains_ident_free(value, name)
+        case StmtKind.Var(_, _, val_opt):
+            if val expr_val = val_opt:
+                return expr_contains_ident_free(expr_val, name)
+            false
+        case StmtKind.Assign(target, _, value):
+            expr_contains_ident_free(target, name) or expr_contains_ident_free(value, name)
+        case StmtKind.While(condition, body):
+            expr_contains_ident_free(condition, name) or block_contains_ident_free(body, name)
+        case StmtKind.For(_, iterable, body):
+            expr_contains_ident_free(iterable, name) or block_contains_ident_free(body, name)
+        case StmtKind.Loop(body):
+            block_contains_ident_free(body, name)
+        case StmtKind.Return(val_opt):
+            if val expr_val = val_opt:
+                return expr_contains_ident_free(expr_val, name)
+            false
+        case StmtKind.Yield(val_opt):
+            if val expr_val = val_opt:
+                return expr_contains_ident_free(expr_val, name)
+            false
+        case _:
+            false
+
+fn expr_contains_ident_free(expr: Expr, name: text) -> bool:
+    match expr_kind(expr):
+        case ExprKind.Ident(ident_name):
+            ident_name == name
+
+        case ExprKind.StringLit(_, interps_opt):
+            if val interps = interps_opt:
+                for interp in interps:
+                    if expr_contains_ident_free(interp.expr, name):
+                        return true
+            false
+
+        case ExprKind.Call(callee, args):
+            if expr_contains_ident_free(callee, name):
+                return true
+            for arg in args:
+                if expr_contains_ident_free(arg.value, name):
+                    return true
+            false
+
+        case ExprKind.MethodCall(recv, _, args):
+            if expr_contains_ident_free(recv, name):
+                return true
+            for arg in args:
+                if expr_contains_ident_free(arg.value, name):
+                    return true
+            false
+
+        case ExprKind.Binary(_, left, right):
+            expr_contains_ident_free(left, name) or expr_contains_ident_free(right, name)
+
+        case ExprKind.Unary(_, operand):
+            expr_contains_ident_free(operand, name)
+
+        case ExprKind.Assign(target, _, value):
+            expr_contains_ident_free(target, name) or expr_contains_ident_free(value, name)
+
+        case ExprKind.New(_, constructed):
+            expr_contains_ident_free(constructed, name)
+
+        case ExprKind.Field(object_, _):
+            expr_contains_ident_free(object_, name)
+
+        case ExprKind.OptionalChain(object_, _):
+            expr_contains_ident_free(object_, name)
+
+        case ExprKind.NullCoalesce(left, right):
+            expr_contains_ident_free(left, name) or expr_contains_ident_free(right, name)
+
+        case ExprKind.ExistsCheck(inner):
+            expr_contains_ident_free(inner, name)
+
+        case ExprKind.ForceUnwrap(inner):
+            expr_contains_ident_free(inner, name)
+
+        case ExprKind.Cast(inner, _):
+            expr_contains_ident_free(inner, name)
+
+        case ExprKind.Try(inner):
+            expr_contains_ident_free(inner, name)
+
+        case ExprKind.Index(array, index):
+            expr_contains_ident_free(array, name) or expr_contains_ident_free(index, name)
+
+        case ExprKind.Await(awaited):
+            expr_contains_ident_free(awaited, name)
+
+        case ExprKind.Spawn(spawned):
+            expr_contains_ident_free(spawned, name)
+
+        case ExprKind.Return(val_opt):
+            if val v = val_opt:
+                return expr_contains_ident_free(v, name)
+            false
+
+        case ExprKind.Yield(val_opt):
+            if val v = val_opt:
+                return expr_contains_ident_free(v, name)
+            false
+
+        case ExprKind.TupleLit(elems):
+            for e in elems:
+                if expr_contains_ident_free(e, name):
+                    return true
+            false
+
+        case ExprKind.ArrayLit(elems):
+            for e in elems:
+                if expr_contains_ident_free(e, name):
+                    return true
+            false
+
+        case ExprKind.ArrayRepeat(v, c):
+            expr_contains_ident_free(v, name) or expr_contains_ident_free(c, name)
+
+        case ExprKind.SetLit(elems):
+            for e in elems:
+                if expr_contains_ident_free(e, name):
+                    return true
+            false
+
+        case ExprKind.DictLit(pairs):
+            for (k, v) in pairs:
+                if expr_contains_ident_free(k, name) or expr_contains_ident_free(v, name):
+                    return true
+            false
+
+        case ExprKind.StructLit(_, fields):
+            for (_, v) in fields:
+                if expr_contains_ident_free(v, name):
+                    return true
+            false
+
+        case ExprKind.Range(start_opt, end_opt, _, step_opt):
+            if val s = start_opt:
+                if expr_contains_ident_free(s, name):
+                    return true
+            if val e = end_opt:
+                if expr_contains_ident_free(e, name):
+                    return true
+            if val st = step_opt:
+                if expr_contains_ident_free(st, name):
+                    return true
+            false
+
+        case ExprKind.If(condition, then_block, else_block):
+            if expr_contains_ident_free(condition, name):
+                return true
+            if block_contains_ident_free(then_block, name):
+                return true
+            val else_opt: Block? = else_block
+            if val tail = else_opt:
+                if block_contains_ident_free(tail, name):
+                    return true
+            false
+
+        case ExprKind.IfChain(arms, else_block):
+            for arm in arms:
+                if expr_contains_ident_free(arm.cond, name):
+                    return true
+                if block_contains_ident_free(arm.then_, name):
+                    return true
+            val else_opt: Block? = else_block
+            if val tail = else_opt:
+                if block_contains_ident_free(tail, name):
+                    return true
+            false
+
+        case ExprKind.Block(block):
+            block_contains_ident_free(block, name)
+
+        case ExprKind.Lambda(params, body):
+            for lp in params:
+                if lp.name == name:
+                    return false
+            expr_contains_ident_free(body, name)
+
+        case ExprKind.MatchCase(scrutinee, arms):
+            if expr_contains_ident_free(scrutinee, name):
+                return true
+            var arm_idx = 0
+            while arm_idx < arms.len():
+                val arm: MatchArm = arms[arm_idx]
+                if arm.has_guard:
+                    if expr_contains_ident_free(arm.guard, name):
+                        return true
+                if block_contains_ident_free(arm.body, name):
+                    return true
+                arm_idx = arm_idx + 1
+            false
+
+        case _:
+            false
+
+# ================================================================
+# Await Detection Utilities
 # ================================================================
 
 fn has_await_expressions(block: Block) -> bool:
-    """Quick check if block contains any await expressions.
+    """Check if block contains any await expressions (recursively, excluding nested lambdas)."""
+    for stmt in block.stmts:
+        if stmt_has_await(stmt):
+            return true
+    false
 
-    Args:
-        block: Block to check
+fn stmt_has_await(stmt: Stmt) -> bool:
+    match stmt_kind(stmt):
+        case StmtKind.Expr(expr):
+            expr_has_await(expr)
+        case StmtKind.Val(_, _, value):
+            expr_has_await(value)
+        case StmtKind.Var(_, _, val_opt):
+            if val expr_val = val_opt:
+                return expr_has_await(expr_val)
+            false
+        case StmtKind.Assign(target, _, value):
+            expr_has_await(target) or expr_has_await(value)
+        case StmtKind.Return(val_opt):
+            if val expr_val = val_opt:
+                return expr_has_await(expr_val)
+            false
+        case StmtKind.While(cond, body):
+            expr_has_await(cond) or has_await_expressions(body)
+        case StmtKind.For(_, iter, body):
+            expr_has_await(iter) or has_await_expressions(body)
+        case StmtKind.Loop(body):
+            has_await_expressions(body)
+        case _:
+            false
 
-    Returns:
-        true if block contains any await, false otherwise
-    """
-    var checker = AwaitChecker(has_await: false)
-    checker.check_block(block)
-    checker.has_await
-
-class AwaitChecker:
-    """Simple visitor that just checks for presence of await."""
-    has_await: bool
-
-    me check_block(block: Block):
-        """Check block for await expressions."""
-        if self.has_await:
-            return  # Already found one, stop searching
-
-        for stmt in block.stmts:
-            self.check_stmt(stmt)
-            if self.has_await:
-                return
-
-    me check_stmt(stmt: Stmt):
-        """Check statement for await expressions."""
-        match stmt_kind(stmt):
-            case StmtKind.Expr(expr):
-                self.check_expr(expr)
-            case StmtKind.Val(_, _, value):
-                self.check_expr(value)
-            case StmtKind.Var(_, _, value):
-                if val expr_val = value:
-                    self.check_expr(expr_val)
-            case _:
-                ()
-
-    me check_expr(expr: Expr):
-        """Check expression for await."""
-        match expr_kind(expr):
-            case ExprKind.Await(_):
-                self.has_await = true
-            case _:
-                ()  # Don't recurse, just looking for top-level awaits
+fn expr_has_await(expr: Expr) -> bool:
+    match expr_kind(expr):
+        case ExprKind.Await(_):
+            true
+        case ExprKind.Lambda(_, _):
+            false
+        case ExprKind.Call(callee, args):
+            if expr_has_await(callee):
+                return true
+            for arg in args:
+                if expr_has_await(arg.value):
+                    return true
+            false
+        case ExprKind.MethodCall(recv, _, args):
+            if expr_has_await(recv):
+                return true
+            for arg in args:
+                if expr_has_await(arg.value):
+                    return true
+            false
+        case ExprKind.Binary(_, left, right):
+            expr_has_await(left) or expr_has_await(right)
+        case ExprKind.Unary(_, operand):
+            expr_has_await(operand)
+        case ExprKind.Assign(target, _, value):
+            expr_has_await(target) or expr_has_await(value)
+        case ExprKind.Field(obj, _):
+            expr_has_await(obj)
+        case ExprKind.OptionalChain(obj, _):
+            expr_has_await(obj)
+        case ExprKind.Index(arr, idx):
+            expr_has_await(arr) or expr_has_await(idx)
+        case ExprKind.NullCoalesce(left, right):
+            expr_has_await(left) or expr_has_await(right)
+        case ExprKind.ExistsCheck(inner):
+            expr_has_await(inner)
+        case ExprKind.ForceUnwrap(inner):
+            expr_has_await(inner)
+        case ExprKind.Cast(inner, _):
+            expr_has_await(inner)
+        case ExprKind.Try(inner):
+            expr_has_await(inner)
+        case ExprKind.New(_, inner):
+            expr_has_await(inner)
+        case ExprKind.Return(val_opt):
+            if val v = val_opt:
+                return expr_has_await(v)
+            false
+        case ExprKind.TupleLit(elems):
+            for e in elems:
+                if expr_has_await(e):
+                    return true
+            false
+        case ExprKind.ArrayLit(elems):
+            for e in elems:
+                if expr_has_await(e):
+                    return true
+            false
+        case ExprKind.ArrayRepeat(v, c):
+            expr_has_await(v) or expr_has_await(c)
+        case ExprKind.SetLit(elems):
+            for e in elems:
+                if expr_has_await(e):
+                    return true
+            false
+        case ExprKind.DictLit(pairs):
+            for (k, v) in pairs:
+                if expr_has_await(k) or expr_has_await(v):
+                    return true
+            false
+        case ExprKind.StructLit(_, fields):
+            for (_, v) in fields:
+                if expr_has_await(v):
+                    return true
+            false
+        case ExprKind.StringLit(_, interps_opt):
+            if val interps = interps_opt:
+                for interp in interps:
+                    if expr_has_await(interp.expr):
+                        return true
+            false
+        case ExprKind.Block(block):
+            has_await_expressions(block)
+        case ExprKind.If(cond, then_b, else_opt):
+            if expr_has_await(cond) or has_await_expressions(then_b):
+                return true
+            if val eb = else_opt:
+                return has_await_expressions(eb)
+            false
+        case ExprKind.IfChain(arms, else_opt):
+            for arm in arms:
+                if expr_has_await(arm.cond) or has_await_expressions(arm.then_):
+                    return true
+            if val eb = else_opt:
+                return has_await_expressions(eb)
+            false
+        case ExprKind.MatchCase(scrutinee, arms):
+            if expr_has_await(scrutinee):
+                return true
+            for arm in arms:
+                if arm.has_guard and expr_has_await(arm.guard):
+                    return true
+                if has_await_expressions(arm.body):
+                    return true
+            false
+        case _:
+            false
 
 # ================================================================
 # Debugging Helpers
 # ================================================================
 
 fn format_suspension_analysis(analysis: SuspensionAnalysis) -> text:
-    """Format suspension analysis for debugging.
-
-    Args:
-        analysis: Analysis to format
-
-    Returns:
-        Human-readable string representation
-
-    Example output:
-        Suspension Analysis:
-          Total states: 3
-          Suspension points: 2
-            SP0: await fetch1() [live: a]
-            SP1: await fetch2() [live: a, b]
-    """
+    """Format suspension analysis for debugging."""
     var lines: [text] = []
     lines = lines.push("Suspension Analysis:")
     lines = lines.push("  Total states: {analysis.total_states}")
@@ -597,3 +1326,5 @@ fn format_suspension_analysis(analysis: SuspensionAnalysis) -> text:
 export SuspensionPoint, SuspensionAnalysis
 export VariableDecl
 export TYPETAG_UNKNOWN, TYPETAG_BOOL, TYPETAG_I64, TYPETAG_F64, TYPETAG_TEXT
+export normalize_async_body, analyze_suspensions_normalized, collect_mutated_var_names
+export arm_mutates_incoming_var_list, stmt_direct_await, expr_root_ident

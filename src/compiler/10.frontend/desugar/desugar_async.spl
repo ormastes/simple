@@ -15,15 +15,31 @@ use compiler.frontend.block_types.{span_new}
 use compiler.common.dependency.visibility.{Visibility}
 use compiler.frontend.desugar.suspension_analysis.{
     analyze_suspensions,
+    analyze_suspensions_normalized,
+    normalize_async_body,
     has_await_expressions
 }
 use compiler.frontend.desugar.state_enum.{
+    StateEnum,
+    AsyncTypeEnv,
+    empty_async_type_env,
+    build_async_type_env,
+    infer_async_state_types,
     generate_state_enum,
-    state_enum_to_ast
+    generate_state_enum_for_func,
+    finalize_state_enum_type_params,
+    state_enum_to_ast,
+    state_enum_to_ast_with_type_params,
+    state_box_class_to_ast_with_type_params,
+    type_param_args
 }
 use compiler.frontend.desugar.poll_generator.{
     generate_poll_function,
-    poll_function_to_ast
+    generate_poll_function_for_func,
+    poll_function_to_ast,
+    poll_function_to_ast_with_type_params,
+    make_qualified_state_constructor,
+    lower_residual_awaits_block
 }
 
 # ================================================================
@@ -34,35 +50,25 @@ fn desugar_async_function(func: ParserFunction) -> (ParserFunction, [ParserEnum]
     desugar_async_function_with_body_name(func, "__async_ready_body_{func.name}")
 
 fn desugar_async_function_with_body_name(func: ParserFunction, body_name: text) -> (ParserFunction, [ParserEnum], [ParserFunction]):
+    val _res = desugar_async_function_with_env(func, body_name, "__{func.name}StateBox", empty_async_type_env())
+    (_res[0], _res[1], _res[3])
+
+fn desugar_async_function_with_env(
+    func: ParserFunction,
+    body_name: text,
+    box_name: text,
+    type_env: AsyncTypeEnv
+) -> (ParserFunction, [ParserEnum], [ParserClass], [ParserFunction]):
     """Transform async fn to fn returning Future<T> with state machine.
 
     Generates:
     1. Transformed function returning Future<T>
     2. State enum for the state machine
-    3. Poll function that drives the state machine
-
-    Input:
-        async fn fetch(url: text) -> text:
-            val response = await http_get(url)
-            await response_text(response)
-
-    Output:
-        fn fetch(url: text) -> Future<text>:
-            future_from_generator(\state, waker: poll_fetch(state, waker))
-
-        enum FetchState:
-            State0
-            State1(url: text, future: Future<Response>)
-            State2(url: text, response: Response, future: Future<text>)
-
-        fn poll_fetch(state: FetchState, waker: Waker) -> (FetchState, Poll<text>):
-            match state:
-                case State0: ...
-                case State1(...): ...
-                case State2(...): ...
+    3. State box class holding mutable state across polls
+    4. Poll function that drives the state machine
     """
     if not func.is_async:
-        return (func, [], [])
+        return (func, [], [], [])
 
     # Wrap return type in Future<T>
     val source_return = if func.has_return_type:
@@ -75,10 +81,11 @@ fn desugar_async_function_with_body_name(func: ParserFunction, body_name: text) 
     )
 
     # Transform body using state machine generation
-    val _destruct_0 = desugar_async_body_with_name(func.body, func, body_name)
+    val _destruct_0 = desugar_async_body_with_env(func.body, func, body_name, box_name, source_return, type_env)
     val desugared_body = _destruct_0[0]
     val generated_enums = _destruct_0[1]
-    val generated_functions = _destruct_0[2]
+    val generated_classes = _destruct_0[2]
+    val generated_functions = _destruct_0[3]
 
     val transformed_func = ParserFunction(
         name: func.name,
@@ -104,57 +111,78 @@ fn desugar_async_function_with_body_name(func: ParserFunction, body_name: text) 
         span: func.span
     )
 
-    (transformed_func, generated_enums, generated_functions)
+    (transformed_func, generated_enums, generated_classes, generated_functions)
 
 fn desugar_async_body(body: Block, func: ParserFunction) -> (Block, [ParserEnum], [ParserFunction]):
     desugar_async_body_with_name(body, func, "__async_ready_body_{func.name}")
 
 fn desugar_async_body_with_name(body: Block, func: ParserFunction, body_name: text) -> (Block, [ParserEnum], [ParserFunction]):
-    """Transform async function body using state machine generation.
+    val source_return = if func.has_return_type: func.return_type else: unit_type()
+    val _res = desugar_async_body_with_env(body, func, body_name, "__{func.name}StateBox", source_return, empty_async_type_env())
+    (_res[0], _res[1], _res[3])
 
-    Analyzes the function for suspension points (await expressions) and
-    generates a state machine if any are found. Otherwise, uses simple
-    Future.from_value wrapper around a separate synchronous body function.
-
-    Args:
-        body: ParserFunction body to transform
-        func: Complete function definition (for name, etc.)
-
-    Returns:
-        Tuple of:
-        - Transformed body (Future.from_generator call)
-        - Generated enums (state enum)
-        - Generated functions (poll function)
-    """
-    # Analyze for suspension points
-    val analysis = analyze_suspensions(func)
+fn desugar_async_body_with_env(
+    body: Block,
+    func: ParserFunction,
+    body_name: text,
+    box_name: text,
+    source_return: Type,
+    type_env: AsyncTypeEnv
+) -> (Block, [ParserEnum], [ParserClass], [ParserFunction]):
+    """Transform async function body using state machine generation."""
+    val norm_body = normalize_async_body(body)
+    val analysis = analyze_suspensions_normalized(func, norm_body)
 
     if analysis.suspension_points.len() == 0:
-        # No suspension: use the selected Future owner's real value constructor.
+        # No top-level suspension points. Lower any residual branch/loop/
+        # short-circuit awaits inline so no raw ExprKind.Await escapes.
+        val ready_body = if has_await_expressions(norm_body):
+            lower_residual_awaits_block(norm_body, type_env)
+        else:
+            body
         # A bare AST Call cannot forward body-only generic type arguments.
         # Keep generic bodies in their existing scope until that transport is
         # implemented; explicit returns in this legacy path remain unsupported.
         if func.type_params.len() > 0:
-            val body_value = Expr(kind: ExprKind.Block(body), span: body.span)
-            return (make_async_ready_value_body(body, body_value), [], [])
-        val helper = make_async_ready_body_function(func, body_name)
-        val simple_body = desugar_async_body_simple(body, func.params, body_name)
-        return (simple_body, [], [helper])
+            val body_value = Expr(kind: ExprKind.Block(ready_body), span: ready_body.span)
+            return (make_async_ready_value_body(ready_body, body_value), [], [], [])
+        val helper = make_async_ready_body_function_with_body(func, ready_body, body_name)
+        val simple_body = desugar_async_body_simple(ready_body, func.params, body_name)
+        return (simple_body, [], [], [helper])
 
-    # Generate state machine components
-    val state_enum = generate_state_enum(func.name, analysis)
-    val poll_func = generate_poll_function(func.name, body, analysis, state_enum)
+    # Generate state machine components with per-suspension-point inferred types
+    val _type_info = infer_async_state_types(func, norm_body, analysis, type_env)
+    val sp_var_snapshots = _type_info[0]
+    val sp_elem_types = _type_info[1]
+    val raw_state_enum = generate_state_enum_for_func(func, analysis, sp_var_snapshots, sp_elem_types)
+    val _finalized = finalize_state_enum_type_params(raw_state_enum, func.type_params)
+    val state_enum = _finalized[0]
+    val enum_type_params = _finalized[1]
+    val poll_func = generate_poll_function_for_func(
+        func,
+        enum_type_params,
+        norm_body,
+        source_return,
+        analysis,
+        state_enum,
+        sp_elem_types,
+        type_env
+    )
 
-    # Convert to AST nodes
-    val enum_ast = state_enum_to_ast(state_enum, func.span)
-    val poll_fn_ast = poll_function_to_ast(poll_func, func.span)
+    # Convert to AST nodes (preserving generic type parameters when resolved)
+    val enum_ast = state_enum_to_ast_with_type_params(state_enum, enum_type_params, func.span)
+    val box_ast = state_box_class_to_ast_with_type_params(state_enum, enum_type_params, box_name, func.span)
+    val poll_fn_ast = poll_function_to_ast_with_type_params(poll_func, func.type_params, func.span)
 
-    # Create body that calls Future.from_generator with poll function
-    val generator_body = make_generator_call(func.name, func.span)
+    # Create body that allocates the state box and calls Future.from_generator
+    val generator_body = make_state_box_generator_call(func, enum_type_params, state_enum, box_name, source_return, func.span)
 
-    (generator_body, [enum_ast], [poll_fn_ast])
+    (generator_body, [enum_ast], [box_ast], [poll_fn_ast])
 
 fn make_async_ready_body_function(func: ParserFunction, body_name: text) -> ParserFunction:
+    make_async_ready_body_function_with_body(func, func.body, body_name)
+
+fn make_async_ready_body_function_with_body(func: ParserFunction, raw_body: Block, body_name: text) -> ParserFunction:
     # A real function gives both HIR inference and MIR explicit returns their
     # own T-valued return scope. MIR currently inlines IIFEs into the caller.
     ParserFunction(
@@ -163,7 +191,7 @@ fn make_async_ready_body_function(func: ParserFunction, body_name: text) -> Pars
         params: func.params,
         has_return_type: func.has_return_type,
         return_type: func.return_type,
-        body: desugar_block(func.body),
+        body: desugar_block(raw_body),
         visibility: Visibility.Private,
         is_async: false,
         is_static: false,
@@ -214,12 +242,224 @@ fn make_async_ready_value_body(body: Block, body_value: Expr) -> Block:
         span: body.span
     )
 
-fn make_generator_call(func_name: text, span: Span) -> Block:
-    """Create Future.from_generator call to poll function.
+fn make_state_box_generator_call(
+    func: ParserFunction,
+    enum_type_params: [ParserTypeParam],
+    state_enum: StateEnum,
+    box_name: text,
+    source_return: Type,
+    span: Span
+) -> Block:
+    """Create Future.from_generator body backed by the generated state box class.
 
-    Generates:
-        future_from_generator(\state, waker: poll_<func_name>(state, waker))
+    Advances through consecutive ready transitions within one poll() call and
+    stops as soon as an awaited future yields Poll.Pending (same stage) or the
+    state machine completes with Poll.Ready(v).
     """
+    val poll_name = "poll_{func.name}"
+    val poll_ret_ty = Type(kind: TypeKind.Named("Poll", [source_return]), span: span)
+    val state_enum_ty = Type(
+        kind: TypeKind.Named(state_enum.name, type_param_args(enum_type_params, span)),
+        span: span
+    )
+    val pending_expr = Expr(
+        kind: ExprKind.Field(Expr(kind: ExprKind.Ident("Poll"), span: span), "Pending"),
+        span: span
+    )
+
+    # Initial Some(State0(...)) carrying all function parameters
+    var state0_pairs: [(text, text)] = []
+    for param in func.params:
+        state0_pairs.push((param.name, param.name))
+    val init_state_expr = make_qualified_state_constructor(state_enum.name, "State0", state0_pairs)
+    val some_init_state = Expr(
+        kind: ExprKind.Call(
+            Expr(kind: ExprKind.Ident("Some"), span: span),
+            [CallArg(has_name: false, name: "", value: init_state_expr, span: span)]
+        ),
+        span: span
+    )
+
+    val box_init = Expr(
+        kind: ExprKind.Call(
+            Expr(kind: ExprKind.Ident(box_name), span: span),
+            [
+                CallArg(has_name: true, name: "state", value: some_init_state, span: span),
+                CallArg(has_name: true, name: "stage", value: Expr(kind: ExprKind.IntLit(0), span: span), span: span)
+            ]
+        ),
+        span: span
+    )
+    val box_binding = Stmt(kind: StmtKind.Val("__box", None, box_init), span: span)
+
+    # Build stage classifier arms: case Enum.StateK(_,...): K
+    var stage_arms: [MatchArm] = []
+    var v_idx: i64 = 0
+    for variant in state_enum.variants:
+        val pat = if variant.fields.len() == 0:
+            Pattern(kind: PatternKind.Enum(state_enum.name, variant.name, None), span: span)
+        else:
+            var wilds: [Pattern] = []
+            for _ in variant.fields:
+                wilds.push(Pattern(kind: PatternKind.Wildcard, span: span))
+            Pattern(kind: PatternKind.Enum(state_enum.name, variant.name, Some(EnumPatternPayload.Tuple(wilds))), span: span)
+        stage_arms.push(MatchArm(
+            pattern: pat,
+            has_guard: false,
+            guard: Expr(kind: ExprKind.NilLit, span: span),
+            body: Block(stmts: [Stmt(kind: StmtKind.Expr(Expr(kind: ExprKind.IntLit(v_idx), span: span)), span: span)], span: span),
+            span: span
+        ))
+        v_idx = v_idx + 1
+
+    val box_state_field = Expr(kind: ExprKind.Field(Expr(kind: ExprKind.Ident("__box"), span: span), "state"), span: span)
+    val box_stage_field = Expr(kind: ExprKind.Field(Expr(kind: ExprKind.Ident("__box"), span: span), "stage"), span: span)
+    val next_state_ident = Expr(kind: ExprKind.Ident("__next_state"), span: span)
+
+    val stage_match = Expr(kind: ExprKind.MatchCase(next_state_ident, stage_arms), span: span)
+
+    # case Poll.Ready(__v): __box.state = None; __box.stage = -1; __out = Poll.Ready(__v); __running = false
+    val ready_pat = Pattern(
+        kind: PatternKind.Enum("Poll", "Ready", Some(EnumPatternPayload.Tuple([
+            Pattern(kind: PatternKind.Binding("__v", false), span: span)
+        ]))),
+        span: span
+    )
+    val ready_val_expr = Expr(
+        kind: ExprKind.MethodCall(
+            Expr(kind: ExprKind.Ident("Poll"), span: span),
+            "Ready",
+            [CallArg(has_name: false, name: "", value: Expr(kind: ExprKind.Ident("__v"), span: span), span: span)]
+        ),
+        span: span
+    )
+    val ready_arm = MatchArm(
+        pattern: ready_pat,
+        has_guard: false,
+        guard: Expr(kind: ExprKind.NilLit, span: span),
+        body: Block(stmts: [
+            Stmt(kind: StmtKind.Assign(box_state_field, None, Expr(kind: ExprKind.Ident("None"), span: span)), span: span),
+            Stmt(kind: StmtKind.Assign(box_stage_field, None, Expr(kind: ExprKind.IntLit(-1), span: span)), span: span),
+            Stmt(kind: StmtKind.Assign(Expr(kind: ExprKind.Ident("__out"), span: span), None, ready_val_expr), span: span),
+            Stmt(kind: StmtKind.Assign(Expr(kind: ExprKind.Ident("__running"), span: span), None, Expr(kind: ExprKind.BoolLit(false), span: span)), span: span)
+        ], span: span),
+        span: span
+    )
+
+    # case Poll.Pending: save Some(__next_state) and check stage progress
+    val pending_pat = Pattern(kind: PatternKind.Enum("Poll", "Pending", None), span: span)
+    val some_next_state = Expr(
+        kind: ExprKind.Call(
+            Expr(kind: ExprKind.Ident("Some"), span: span),
+            [CallArg(has_name: false, name: "", value: next_state_ident, span: span)]
+        ),
+        span: span
+    )
+    val stop_if_stalled = Expr(
+        kind: ExprKind.If(
+            Expr(
+                kind: ExprKind.Binary(
+                    BinOp.Eq,
+                    Expr(kind: ExprKind.Ident("__next_stage"), span: span),
+                    Expr(kind: ExprKind.Ident("__prev_stage"), span: span)
+                ),
+                span: span
+            ),
+            Block(stmts: [
+                Stmt(kind: StmtKind.Assign(Expr(kind: ExprKind.Ident("__out"), span: span), None, pending_expr), span: span),
+                Stmt(kind: StmtKind.Assign(Expr(kind: ExprKind.Ident("__running"), span: span), None, Expr(kind: ExprKind.BoolLit(false), span: span)), span: span)
+            ], span: span),
+            None
+        ),
+        span: span
+    )
+    val pending_arm = MatchArm(
+        pattern: pending_pat,
+        has_guard: false,
+        guard: Expr(kind: ExprKind.NilLit, span: span),
+        body: Block(stmts: [
+            Stmt(kind: StmtKind.Assign(box_state_field, None, some_next_state), span: span),
+            Stmt(kind: StmtKind.Val("__next_stage", None, stage_match), span: span),
+            Stmt(kind: StmtKind.Assign(box_stage_field, None, Expr(kind: ExprKind.Ident("__next_stage"), span: span)), span: span),
+            Stmt(kind: StmtKind.Expr(stop_if_stalled), span: span)
+        ], span: span),
+        span: span
+    )
+
+    # While loop body: match __box.state: case Some(__cur_state): ... case None: stop
+    val poll_call = Expr(
+        kind: ExprKind.Call(
+            Expr(kind: ExprKind.Ident(poll_name), span: span),
+            [
+                CallArg(has_name: false, name: "", value: Expr(kind: ExprKind.Ident("__cur_state"), span: span), span: span),
+                CallArg(has_name: false, name: "", value: Expr(kind: ExprKind.IntLit(0), span: span), span: span)
+            ]
+        ),
+        span: span
+    )
+    val some_state_arm = MatchArm(
+        pattern: Pattern(
+            kind: PatternKind.Enum("", "Some", Some(EnumPatternPayload.Tuple([
+                Pattern(kind: PatternKind.Binding("__cur_state", false), span: span)
+            ]))),
+            span: span
+        ),
+        has_guard: false,
+        guard: Expr(kind: ExprKind.NilLit, span: span),
+        body: Block(stmts: [
+            Stmt(kind: StmtKind.Val("__prev_stage", None, box_stage_field), span: span),
+            Stmt(kind: StmtKind.Val("__step", None, poll_call), span: span),
+            Stmt(kind: StmtKind.Val("__next_state", Some(state_enum_ty), Expr(kind: ExprKind.Index(Expr(kind: ExprKind.Ident("__step"), span: span), Expr(kind: ExprKind.IntLit(0), span: span)), span: span)), span: span),
+            Stmt(kind: StmtKind.Val("__res", Some(poll_ret_ty), Expr(kind: ExprKind.Index(Expr(kind: ExprKind.Ident("__step"), span: span), Expr(kind: ExprKind.IntLit(1), span: span)), span: span)), span: span),
+            Stmt(kind: StmtKind.Expr(Expr(kind: ExprKind.MatchCase(Expr(kind: ExprKind.Ident("__res"), span: span), [ready_arm, pending_arm]), span: span)), span: span)
+        ], span: span),
+        span: span
+    )
+    val none_state_arm = MatchArm(
+        pattern: Pattern(kind: PatternKind.Enum("", "None", None), span: span),
+        has_guard: false,
+        guard: Expr(kind: ExprKind.NilLit, span: span),
+        body: Block(stmts: [
+            Stmt(kind: StmtKind.Assign(Expr(kind: ExprKind.Ident("__out"), span: span), None, pending_expr), span: span),
+            Stmt(kind: StmtKind.Assign(Expr(kind: ExprKind.Ident("__running"), span: span), None, Expr(kind: ExprKind.BoolLit(false), span: span)), span: span)
+        ], span: span),
+        span: span
+    )
+    val while_body = Block(stmts: [
+        Stmt(kind: StmtKind.Expr(Expr(kind: ExprKind.MatchCase(box_state_field, [some_state_arm, none_state_arm]), span: span)), span: span)
+    ], span: span)
+
+    val lambda_block = Block(stmts: [
+        Stmt(kind: StmtKind.Var("__running", None, Some(Expr(kind: ExprKind.BoolLit(true), span: span))), span: span),
+        Stmt(kind: StmtKind.Var("__out", Some(poll_ret_ty), Some(pending_expr)), span: span),
+        Stmt(kind: StmtKind.While(Expr(kind: ExprKind.Ident("__running"), span: span), while_body), span: span),
+        Stmt(kind: StmtKind.Expr(Expr(kind: ExprKind.Ident("__out"), span: span)), span: span)
+    ], span: span)
+
+    val lambda = Expr(
+        kind: ExprKind.Lambda([], Expr(kind: ExprKind.Block(lambda_block), span: span)),
+        span: span
+    )
+
+    val generator_call = Expr(
+        kind: ExprKind.MethodCall(
+            Expr(kind: ExprKind.Ident("Future"), span: span),
+            "from_generator",
+            [CallArg(has_name: false, name: "", value: lambda, span: span)]
+        ),
+        span: span
+    )
+
+    Block(
+        stmts: [
+            box_binding,
+            Stmt(kind: StmtKind.Expr(generator_call), span: span)
+        ],
+        span: span
+    )
+
+fn make_generator_call(func_name: text, span: Span) -> Block:
+    """Create Future.from_generator call (compatibility helper)."""
     val poll_name = "poll_{func_name}"
 
     val lambda_body = Expr(
@@ -248,11 +488,9 @@ fn make_generator_call(func_name: text, span: Span) -> Block:
     )
 
     val generator_call = Expr(
-        kind: ExprKind.Call(
-            Expr(kind: ExprKind.Field(
-                Expr(kind: ExprKind.Ident("Future"), span: span),
-                "from_generator"
-            ), span: span),
+        kind: ExprKind.MethodCall(
+            Expr(kind: ExprKind.Ident("Future"), span: span),
+            "from_generator",
             [CallArg(has_name: false, name: "", value: lambda, span: span)]
         ),
         span: span
@@ -379,6 +617,15 @@ fn allocate_async_ready_body_name(module: ParserModule, helpers: Dict<text, Pars
         name = "{stem}_{suffix}"
     name
 
+fn allocate_async_state_box_name(module: ParserModule, helpers: Dict<text, ParserFunction>, classes: Dict<text, ParserClass>, func: ParserFunction) -> text:
+    val stem = "__{func.name}StateBox"
+    var name = stem
+    var suffix = 0
+    while async_ready_body_name_taken(module, helpers, name) or classes.contains(name) or async_ready_body_name_shadowed(func, name):
+        suffix = suffix + 1
+        name = "{stem}_{suffix}"
+    name
+
 fn desugar_module(module: ParserModule) -> ParserModule:
     """Desugar entire module.
 
@@ -386,34 +633,59 @@ fn desugar_module(module: ParserModule) -> ParserModule:
     - Transform all await expressions
     - Transform all spawn expressions
     - Transform all actor definitions to classes
-    - Add generated enums and functions to module
+    - Add generated enums, state box classes, and functions to module
     """
-    # Desugar functions and collect generated code
+    # Desugar functions and collect generated code (lazy copy-elision for enums/classes)
     var desugared_functions: Dict<text, ParserFunction> = {}
     var desugared_function_headers: Dict<text, ParserFunctionHeader> = {}
     var desugared_function_order: [text] = []
-    var generated_enums: Dict<text, ParserEnum> = module.enums  # Start with existing enums
+    var enums_dirty = false
+    var generated_enums: Dict<text, ParserEnum> = {}
+    var classes_dirty = false
+    var classes_with_actors: Dict<text, ParserClass> = {}
     var generated_helper_functions: Dict<text, ParserFunction> = {}
     var generated_helper_names: [text] = []
 
     val function_names = module.function_order
+    var has_any_async = false
+    for fname in function_names:
+        val f_check: ParserFunction = module.functions[fname]
+        if f_check.is_async:
+            has_any_async = true
+            break
+    val type_env = if has_any_async: build_async_type_env(module) else: empty_async_type_env()
+
     var function_index = 0
     while function_index < function_names.len():
         val name = function_names[function_index]
         val func: ParserFunction = module.functions[name]
         val body_name = if func.is_async and func.type_params.len() == 0: allocate_async_ready_body_name(module, generated_helper_functions, func) else: ""
-        val _destruct_2 = desugar_async_function_with_body_name(func, body_name)
+        val box_name = if func.is_async: allocate_async_state_box_name(module, generated_helper_functions, classes_with_actors, func) else: ""
+        val _destruct_2 = desugar_async_function_with_env(func, body_name, box_name, type_env)
         val desugared = _destruct_2[0]
         val gen_enums = _destruct_2[1]
-        val gen_funcs = _destruct_2[2]
+        val gen_classes = _destruct_2[2]
+        val gen_funcs = _destruct_2[3]
         val with_await = desugar_function_body(desugared)
         desugared_functions[name] = with_await
         desugared_function_headers[name] = parser_function_header(with_await)
         desugared_function_order.push(name)
 
-        # Add generated enums to module
-        for enum_ in gen_enums:
-            generated_enums[enum_.name] = enum_
+        # Add generated enums to module (copying module.enums only if needed)
+        if gen_enums.len() > 0:
+            if not enums_dirty:
+                generated_enums = module.enums
+                enums_dirty = true
+            for enum_ in gen_enums:
+                generated_enums[enum_.name] = enum_
+
+        # Add generated state box classes to module (copying module.classes only if needed)
+        if gen_classes.len() > 0:
+            if not classes_dirty:
+                classes_with_actors = module.classes
+                classes_dirty = true
+            for cls_ in gen_classes:
+                classes_with_actors[cls_.name] = cls_
 
         # Add generated poll functions to module
         for gen_func in gen_funcs:
@@ -432,16 +704,19 @@ fn desugar_module(module: ParserModule) -> ParserModule:
         desugared_function_order.push(name)
         helper_index = helper_index + 1
 
-    # Desugar actors to classes
-    var classes_with_actors = module.classes
+    # Desugar actors to classes (copying module.classes only if actors exist)
     val actor_names = module.actor_order
-    var actor_index = 0
-    while actor_index < actor_names.len():
-        val name = actor_names[actor_index]
-        val act_def: ActorDef = module.actors[name]
-        val as_class = desugar_actor(act_def)
-        classes_with_actors[name] = as_class
-        actor_index = actor_index + 1
+    if actor_names.len() > 0:
+        if not classes_dirty:
+            classes_with_actors = module.classes
+            classes_dirty = true
+        var actor_index = 0
+        while actor_index < actor_names.len():
+            val name = actor_names[actor_index]
+            val act_def: ActorDef = module.actors[name]
+            val as_class = desugar_actor(act_def)
+            classes_with_actors[name] = as_class
+            actor_index = actor_index + 1
 
     ParserModule(
         name: module.name,
@@ -451,11 +726,11 @@ fn desugar_module(module: ParserModule) -> ParserModule:
         functions: desugared_functions,
         function_headers: desugared_function_headers,
         function_order: desugared_function_order,
-        classes: classes_with_actors,
+        classes: if classes_dirty: classes_with_actors else: module.classes,
         actors: {},  # All actors converted to classes
         actor_order: [],
         structs: module.structs,
-        enums: generated_enums,  # Includes generated state enums
+        enums: if enums_dirty: generated_enums else: module.enums,  # Includes generated state enums
         bitfields: module.bitfields,
         traits: module.traits,
         impls: module.impls,

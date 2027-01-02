@@ -1,0 +1,140 @@
+# @cover src/app/lsp/nogc_sync_mut/handlers/tree_walk.spl
+# @cover src/app/lsp/nogc_sync_mut/server.spl
+# @cover src/app/lsp/gc_async_mut/server.spl
+# @cover src/app/lsp/nogc_async_mut/server.spl
+# @cover src/app/lsp/nogc_sync_mut/handlers/references.spl
+# @cover src/app/lsp/nogc_sync_mut/handlers/completion.spl
+# @cover src/app/lsp/nogc_sync_mut/handlers/verification.spl
+# @cover src/app/lsp/nogc_sync_mut/handlers/diagnostics.spl
+# @cover src/app/lsp/nogc_sync_mut/handlers/definition.spl
+# @cover src/app/lsp/nogc_sync_mut/handlers/hover.spl
+# @cover src/app/lsp/nogc_sync_mut/handlers/semantic_tokens.spl
+# @req REQ-SSPEC-UNIT
+"""
+# LSP tree handlers use declared syntax-tree types and are reachable via LspServer
+
+Reproducer and prevention for
+`lsp_tree_handlers_unreached_undeclared_types_2026-12-23`.
+Callers import canonical `Tree`, `Node`, `NodeId`, `Span`, `Query`, `QueryCursor`
+from `app.lsp.nogc_sync_mut.handlers.tree_walk` without declaring local shims,
+and reach every tree handler through `LspServer` across `nogc_sync_mut`,
+`gc_async_mut`, and `nogc_async_mut`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use app.lsp.nogc_sync_mut.handlers.tree_walk.{Tree, Node, NodeId, Span, Query, QueryCursor, tree_node_ids}
+use app.lsp.nogc_sync_mut.server.{LspServer}
+use app.lsp.gc_async_mut.server.{LspServer as GcLspServer}
+use app.lsp.nogc_async_mut.server.{LspServer as NogcAsyncLspServer}
+use app.lsp.nogc_sync_mut.handlers.verification.{
+    VerifiedSymbol,
+    VerificationStatus,
+    VerificationDiagnostic,
+    VerificationSeverity
+}
+
+fn _mk_node_range(id: NodeId, start_line: i64, start_col: i64, end_line: i64, end_col: i64, kind: text, name: text, children: [NodeId], fields: Dict<text, NodeId>) -> Node:
+    Node(
+        id: id,
+        kind: kind,
+        text: name,
+        span: Span(
+            start_line: start_line,
+            start_column: start_col,
+            end_line: end_line,
+            end_column: end_col
+        ),
+        children: children,
+        fields: fields,
+        has_error: false
+    )
+
+fn _mk_node(id: NodeId, line: i64, start_col: i64, end_col: i64, kind: text, name: text, children: [NodeId], fields: Dict<text, NodeId>) -> Node:
+    _mk_node_range(id, line, start_col, line, end_col, kind, name, children, fields)
+
+fn _sample_tree() -> Tree:
+    var arena: Dict<NodeId, Node> = {}
+    arena[0] = _mk_node_range(0, 0, 0, 3, 20, "module", "", [1, 5, 8], {})
+    arena[1] = _mk_node_range(1, 0, 0, 1, 15, "function_def", "area", [2, 3, 10], {"name": 2})
+    arena[2] = _mk_node(2, 0, 3, 7, "identifier", "area", [], {})
+    arena[3] = _mk_node(3, 1, 4, 15, "call", "", [4, 7], {"function": 4})
+    arena[4] = _mk_node(4, 1, 4, 9, "identifier", "print", [], {})
+    arena[5] = _mk_node(5, 2, 0, 12, "let_stmt", "", [6], {"pattern": 6})
+    arena[6] = _mk_node(6, 2, 4, 8, "identifier", "side", [], {})
+    arena[7] = _mk_node(7, 1, 10, 14, "identifier", "side", [], {})
+    arena[8] = _mk_node(8, 3, 0, 5, "ERROR", "???", [], {})
+    arena[10] = _mk_node(10, 0, 0, 7, "decorator", "@verify", [], {})
+    Tree(arena: arena, root_node: 0)
+
+val _SAMPLE_SOURCE: text = "fn area():\n    print(side)\nval side = 1\n???"
+
+describe "LSP tree handlers canonical types and server wiring":
+    it "walks canonical Tree/Node/Span types without local struct shims":
+        step("Construct canonical Tree from tree_walk and walk ids")
+        val tree = _sample_tree()
+        val ids = tree_node_ids(tree)
+        expect(ids.len()).to_equal(10)
+        expect(ids[0]).to_equal(0)
+
+    it "dispatches references, completion, definition, hover, diagnostics, verification, and semantic tokens through nogc_sync_mut LspServer":
+        step("Create nogc_sync_mut LspServer and invoke all tree handlers")
+        val srv = LspServer.create()
+        val tree = _sample_tree()
+
+        val refs_res = srv.tree_references(tree, _SAMPLE_SOURCE, 1, 11, true)
+        expect(refs_res.is_ok()).to_equal(true)
+        val refs = refs_res.unwrap().unwrap()
+        expect(refs.len()).to_equal(2)
+
+        val comp_res = srv.tree_completion(tree, _SAMPLE_SOURCE, 1, 14)
+        expect(comp_res.is_ok()).to_equal(true)
+        val comp_items = comp_res.unwrap().unwrap()
+        expect(comp_items.len() > 0).to_equal(true)
+
+        val def_res = srv.tree_definition(tree, _SAMPLE_SOURCE, 1, 11)
+        expect(def_res.is_ok()).to_equal(true)
+        expect(def_res.unwrap().?).to_equal(true)
+
+        val hover_res = srv.tree_hover(tree, _SAMPLE_SOURCE, 2, 5)
+        expect(hover_res.is_ok()).to_equal(true)
+        expect(hover_res.unwrap().?).to_equal(true)
+
+        val diags = srv.tree_diagnostics(tree)
+        expect(diags.len()).to_equal(1)
+
+        val ver_res = srv.tree_verification_diagnostics(tree, "file:///sample.spl")
+        expect(ver_res.is_ok()).to_equal(true)
+        val ver_diags = ver_res.unwrap()
+        expect(ver_diags.len()).to_equal(1)
+
+        val tok_res = srv.tree_semantic_tokens(tree, _SAMPLE_SOURCE)
+        expect(tok_res.is_ok()).to_equal(true)
+        expect(Query.new("simple", "").is_err()).to_equal(true)
+
+    it "dispatches tree handlers through gc_async_mut and nogc_async_mut LspServer":
+        step("Create gc_async_mut and nogc_async_mut servers and dispatch tree handlers")
+        val gc_srv = GcLspServer.create()
+        val nogc_srv = NogcAsyncLspServer.create()
+        val tree = _sample_tree()
+
+        expect(gc_srv.tree_references(tree, _SAMPLE_SOURCE, 1, 11, true).unwrap().unwrap().len()).to_equal(2)
+        expect(nogc_srv.tree_references(tree, _SAMPLE_SOURCE, 1, 11, true).unwrap().unwrap().len()).to_equal(2)
+        expect(gc_srv.tree_diagnostics(tree).len()).to_equal(1)
+        expect(nogc_srv.tree_diagnostics(tree).len()).to_equal(1)
+        expect(gc_srv.tree_verification_diagnostics(tree, "file:///sample.spl").unwrap().len()).to_equal(1)
+        expect(nogc_srv.tree_verification_diagnostics(tree, "file:///sample.spl").unwrap().len()).to_equal(1)
+
+    it "supports pure-Simple VerifiedSymbol and VerificationDiagnostic builders":
+        step("Chain with_status, with_lean_file, add_theorem, with_item, with_context")
+        val sp = Span(start_line: 1, start_column: 0, end_line: 1, end_column: 5)
+        var sym = VerifiedSymbol.new("area", "function", sp)
+            .with_status(VerificationStatus.Verified)
+            .with_lean_file("out/area.lean")
+        sym.add_theorem("area_nonneg", false)
+        expect(sym.status == VerificationStatus.Verified).to_equal(true)
+        expect(sym.unproven_count).to_equal(1)
+        val diag = VerificationDiagnostic.new("V-EFFECT-001", "IO op", sp, VerificationSeverity.Error)
+            .with_item("area")
+            .with_context("print")
+        val lsp_diag = diag.to_lsp_diagnostic()
+        expect(lsp_diag["code"]).to_equal("V-EFFECT-001")
