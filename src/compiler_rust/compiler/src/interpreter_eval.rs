@@ -534,7 +534,7 @@ pub(crate) fn call_value_with_args(
                 enums,
                 impl_methods,
             )?;
-            super::interpreter_helpers::eval_lambda_body(body, &mut local_env, functions, classes, enums, impl_methods)
+            super::interpreter_helpers::eval_lambda_body(body, params.return_type(), &mut local_env, functions, classes, enums, impl_methods)
         }
         Value::Function { def, captured_env, .. } => {
             // An owned fn is written in its owner module; an owner-less one

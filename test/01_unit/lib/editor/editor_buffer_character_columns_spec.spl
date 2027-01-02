@@ -1,0 +1,95 @@
+"""
+## Purpose
+The cursor column of `EditorBuffer` counts characters. The text below it must be
+cut at characters as well: cutting at bytes puts typed text inside a non-ASCII
+character and damages the document (record
+editor_buffer_cuts_lines_at_bytes_with_character_columns_2026-12-31).
+"""
+use std.spec.*
+use std.editor.buffer.buffer.{EditorBuffer}
+use std.editor.buffer.piece_table.{PieceTable}
+use std.io_runtime.{file_delete, file_write}
+use std.editor.unified.unified_backend.{UnifiedEditorBackend}
+use std.editor.view.md_editing.{md_vim_next_link, md_vim_open_link_under_cursor}
+
+fn buffer_at(content: text, row: i64, col: i64) -> EditorBuffer:
+    var b = EditorBuffer.new()
+    b.replace_content(content)
+    b.move_cursor(row, col)
+    b
+
+describe "editor buffer with non-ASCII text":
+
+    it "keeps characters whole when they are typed one after the other":
+        var b = EditorBuffer.new()
+        for ch in ["가", "나", "é", "日", "x"]:
+            b.insert_at_cursor(ch)
+        expect(b.to_text()).to_equal("가나é日x")
+        expect(b.cursor_col).to_equal(5)
+
+    it "removes one whole character with Backspace and with Delete":
+        var b = buffer_at("a가나", 0, 3)
+        b.delete_before_cursor()
+        expect(b.to_text()).to_equal("a가")
+        expect(b.cursor_col).to_equal(2)
+        var d = buffer_at("가나b", 0, 0)
+        d.delete_at_cursor()
+        expect(d.to_text()).to_equal("나b")
+
+    it "counts a four-byte character as one column":
+        var b = buffer_at("a😀나", 0, 2)
+        b.insert_at_cursor("x")
+        expect(b.to_text()).to_equal("a😀x나")
+        b.move_cursor(0, 2)
+        b.delete_before_cursor()
+        expect(b.to_text()).to_equal("ax나")
+
+    it "pastes and breaks a line between two characters":
+        var b = buffer_at("ä\n가나다", 1, 1)
+        b.insert_at_cursor("é日")
+        expect(b.to_text()).to_equal("ä\n가é日나다")
+        b.insert_at_cursor("\n")
+        expect(b.to_text()).to_equal("ä\n가é日\n나다")
+        expect(b.cursor_row).to_equal(2)
+        expect(b.cursor_col).to_equal(0)
+
+    it "restores the text and the column with undo":
+        var b = buffer_at("가나", 0, 1)
+        b.push_undo_snapshot()
+        b.insert_at_cursor("日")
+        b.undo()
+        expect(b.to_text()).to_equal("가나")
+        expect(b.cursor_col).to_equal(1)
+
+    it "replaces the selected characters":
+        var b = buffer_at("가나다라", 0, 0)
+        b.set_selection_range(0, 1, 0, 3)
+        b.insert_at_cursor("x")
+        expect(b.to_text()).to_equal("가x라")
+        expect(b.cursor_col).to_equal(2)
+
+    it "ignores columns outside the line":
+        var t = PieceTable.new("가나")
+        t.delete(0, 2, 1)
+        t.delete(0, 0 - 1, 1)
+        expect(t.to_text()).to_equal("가나")
+        t.delete(0, 1, 99)
+        t.insert(0, 99, "é")
+        expect(t.to_text()).to_equal("가é")
+
+    it "deletes and restores a character range in the unified backend":
+        var backend = UnifiedEditorBackend.new()
+        val path = "editor_buffer_character_columns_spec.txt"
+        file_write(path, "가나다")
+        backend.open_file(path)
+        backend.delete_range(0, 1, 1)
+        expect(backend.active_content()).to_equal("가다")
+        backend.undo()
+        expect(backend.active_content()).to_equal("가나다")
+        file_delete(path)
+
+    it "finds a markdown link behind non-ASCII text at its character column":
+        val line = "가나 [[메모]] é [글](쪽.md)"
+        expect(md_vim_next_link(line, 0, 0).col).to_equal(3)
+        expect(md_vim_open_link_under_cursor(line, 0, 4)).to_equal("메모")
+        expect(md_vim_open_link_under_cursor(line, 0, 13)).to_equal("쪽.md")

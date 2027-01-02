@@ -76,26 +76,28 @@ A check that does not grow with the list needs one of these, none of them small:
 | A check at each read of an element | the decode of an element sits in 11 source files today; a test in every loop over an `[i64]`, also where no `list` is near |
 | One check for a `list` variable that does not change between the calls | needs to know every use of the variable; does nothing for a field or a result |
 
-Spec: `test/01_unit/compiler/mir/list_behind_any_own_copy_native_spec.spl`.
+Spec: `test/01_unit/compiler/mir/list_behind_any_own_copy_native_spec.spl`, `test/01_unit/compiler/mir/list_behind_any_dict_and_elem_store_native_spec.spl`.
+
+## 4. Follow-ups repaired (2027-01-02)
+
+- Nested `Any` index stores (`r[0][0] = 50` and 3-level `r[0][0][0] = 50` after `var r = v[0]`, plus `d["a"] = 50` on a dict behind `Any`) now lower through `lower_unknown_index_get_v1` and `rt_index_set` instead of raw GEP/load or `rt_array_set` (`assignments_v1.spl`), fixing the live regression on `C.deep` in `list_behind_any_own_copy_native_spec.spl`.
+- A dict out of a `list` (`var d = v[0]`, `var d = v.get(0)`, `var w = v`, and nested lists/dicts inside it) is now copied via `rt_dict_copy` in `own_list_behind_any_v1` / `own_inner_lists_v1` / `own_inner_dict_values_v1`.
+- Element stores (`rows.push(v)`, `rows[0] = v`) and field stores (`c.x = v`) now run `check_list_for_slot_v1` and `check_list_at_integer_list_v1`.
+- A list of texts out of `any` entering an `[i64]` place (`val xs: [i64] = v` and tuple member `val p: ([i64], i64) = v`) is now checked at run time (`local_list_may_hold_other_kinds_v1`, `tuple_member_of_any_v1`).
+- `var r = v.get(0) ?? []` on typed `v: [[i64]]` and `var r = [1, 2]; r = t.get(0) ?? []; r` now copy via symbol-aware `expr_may_alias_place_v1`.
 
 ## Open
 
-- A dict out of a `list` is not copied (read in the source, not run).
-- An element store is not checked: `rows.push(v)` or `rows[0] = v` with `rows: [[i64]]` and a `list` of texts.
 - Places of other types, such as `[text]` and `[f64]`, give a warning only where nothing shows the kind.
 - No warning yet: `Ok(..)`, `Some(..)`, a part of a tuple or an enum, a field `[T]?`, an element of a list or dict literal,
-  `d.push(..)`, `d[0] = ..`, `c.x = ..`, an arm of `if`, the right side of `??`, and a list read out of a list.
+  an arm of `if`, the right side of `??`, and a list read out of a list.
 - Before the warning can be an error: `src/os/crypto/pbkdf2.spl` 83 and 96, `src/os/tls13/hkdf.spl` 136 and 137, and
   `src/os/crypto/rsa_pss.spl` 210 pass a `list` with the right elements. `src/os` belongs to `ormastes/simple-os`.
 - The copies are never freed, as for the typed form (see Cost). A repair of when lists are freed is prepared elsewhere.
-- A list of texts that comes out of an `any` is not checked at an `[i64]` place: `val xs: [i64] = v` with `v: any` holding `["hi"]`
-  (also as a part of a tuple) prints a number near 200 trillion. The interpreter does too. No memory fault under ASan.
 - A `val` read from a parameter changes when the caller passes the owner beside it: `fn f(xs: list, h: H)` with
   `val v = xs[0]`, then `h.set(60)`, called as `f(h.rows, h)`. A wrong value, not a memory fault (14 programs under ASan).
   - `rows: list` with inner lists, `set` does `self.rows[0][0] = n`: `v` is `[60]` instead of `[5]`. The interpreter gives 60 too.
   - `rows: [R]` with a struct `R`, `set` does `self.rows[0].x = n`: `v.x` is 60 in native code, 5 in the interpreter.
   - Right: `[[i64]]` and `[[text]]`, and every form where `set` replaces the whole element.
-- `var r = v.get(0) ?? []` shares the list with a typed `v: [[i64]]` too (50 on release). Not a fault of `list`.
-- `var r = [1, 2]`, then `r = t.get(0) ?? []`, then `r` returns the list of `t` itself (77 instead of 20 after a write, on release too).
 - Freestanding targets keep the old behaviour: their runtime has no `rt_value_is_array`.
 - Not run: a Stage 2 build with the repaired compiler, riscv64, Cranelift.

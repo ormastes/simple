@@ -459,7 +459,7 @@ fn target_writes_aliased_field_owner(
 }
 
 /// Builtin container methods that only read their receiver.
-const READ_ONLY_CONTAINER_METHODS: &[&str] = &[
+pub(super) const READ_ONLY_CONTAINER_METHODS: &[&str] = &[
     "len",
     "size",
     "is_empty",
@@ -640,7 +640,7 @@ pub(super) fn stmts_may_write_struct_via_alias(
     iterable: &HirExpr,
     element_ty: TypeId,
     pattern_local: Option<usize>,
-    ro: ReadsParamOnly<'_>,
+    ro: CallFacts<'_>,
     reaches: &dyn Fn(TypeId, TypeId) -> bool,
     is_builtin_container: &dyn Fn(TypeId) -> bool,
     global_reaches: Option<&dyn Fn(TypeId) -> bool>,
@@ -816,7 +816,7 @@ fn stmts_write_elem_through_shareable(
     iterable: &HirExpr,
     element_ty: TypeId,
     pattern_local: Option<usize>,
-    ro: ReadsParamOnly<'_>,
+    ro: CallFacts<'_>,
     reaches: &dyn Fn(TypeId, TypeId) -> bool,
     is_builtin_container: &dyn Fn(TypeId) -> bool,
     is_shareable: &dyn Fn(TypeId) -> bool,
@@ -872,12 +872,30 @@ fn expr_writes_elem_through_shareable(
     iterable: &HirExpr,
     element_ty: TypeId,
     pattern_local: Option<usize>,
-    ro: ReadsParamOnly<'_>,
+    ro: CallFacts<'_>,
     reaches: &dyn Fn(TypeId, TypeId) -> bool,
     is_builtin_container: &dyn Fn(TypeId) -> bool,
     is_shareable: &dyn Fn(TypeId) -> bool,
     global_hits: bool,
 ) -> bool {
+    if ro.is_harmless(e) {
+        let mut children = Vec::new();
+        expr_children(e, &mut children);
+        return children.into_iter().any(|c| {
+            expr_writes_elem_through_shareable(
+                c,
+                root_body,
+                iterable,
+                element_ty,
+                pattern_local,
+                ro,
+                reaches,
+                is_builtin_container,
+                is_shareable,
+                global_hits,
+            )
+        });
+    }
     match &e.kind {
         HirExprKind::MethodCall {
             receiver, method, args, ..
@@ -943,7 +961,7 @@ fn expr_writes_elem_through_shareable(
                                     pattern_local.is_some_and(|p| matches!(a.kind, HirExprKind::Local(l) if l == p));
                                 !is_loop_var
                                     && !is_primitive(a.ty)
-                                    && !ro(callee, pos, args.len())
+                                    && !(ro.reads_param_only)(callee, pos, args.len())
                                     && types_may_alias_struct(a.ty, element_ty, reaches)
                             }))
                     {
@@ -1009,7 +1027,7 @@ fn expr_may_write_struct_via_alias(
     iterable: &HirExpr,
     element_ty: TypeId,
     pattern_local: Option<usize>,
-    ro: ReadsParamOnly<'_>,
+    ro: CallFacts<'_>,
     reaches: &dyn Fn(TypeId, TypeId) -> bool,
     is_builtin_container: &dyn Fn(TypeId) -> bool,
     global_reaches: Option<&dyn Fn(TypeId) -> bool>,
@@ -1017,6 +1035,25 @@ fn expr_may_write_struct_via_alias(
     global_hits: bool,
     iterable_is_fresh_unshared: bool,
 ) -> bool {
+    if ro.is_harmless(e) {
+        let mut children = Vec::new();
+        expr_children(e, &mut children);
+        return children.into_iter().any(|c| {
+            expr_may_write_struct_via_alias(
+                c,
+                iterable,
+                element_ty,
+                pattern_local,
+                ro,
+                reaches,
+                is_builtin_container,
+                global_reaches,
+                is_shareable,
+                global_hits,
+                iterable_is_fresh_unshared,
+            )
+        });
+    }
     match &e.kind {
         HirExprKind::MethodCall {
             receiver, method, args, ..
@@ -1084,7 +1121,7 @@ fn expr_may_write_struct_via_alias(
                             pattern_local.is_some_and(|p| matches!(a.kind, HirExprKind::Local(l) if l == p));
                         !is_loop_var
                             && !is_primitive(a.ty)
-                            && !ro(callee, pos, args.len())
+                            && !(ro.reads_param_only)(callee, pos, args.len())
                             && types_may_alias_struct(a.ty, element_ty, reaches)
                     }))
             {
@@ -1163,9 +1200,29 @@ fn expr_mentions_place(e: &HirExpr, place: &HirExpr, root: Option<usize>) -> boo
 /// keep it.
 const READ_ONLY_ARRAY_METHODS: &[&str] = &["len", "size", "is_empty", "contains", "first", "last", "index_of", "get"];
 
-/// `(callee, position, argument count)`: the callee only reads the array it
-/// is given at that position (`BorrowSummary::reads_param_only`).
-pub(super) type ReadsParamOnly<'a> = &'a dyn Fn(&str, usize, usize) -> bool;
+/// What the change scans may assume about a call.
+#[derive(Clone, Copy)]
+pub(super) struct CallFacts<'a> {
+    /// `(callee, position, argument count)`: the callee only reads the array it
+    /// is given at that position (`BorrowSummary::reads_param_only`).
+    pub(super) reads_param_only: &'a dyn Fn(&str, usize, usize) -> bool,
+    /// This `Call` or `MethodCall` writes nothing the scan looks for and does
+    /// not hand it out either (`MirLowerer::call_leaves_alone`).
+    pub(super) harmless: &'a dyn Fn(&HirExpr) -> bool,
+}
+
+impl<'a> CallFacts<'a> {
+    pub(super) fn reads_only(reads_param_only: &'a dyn Fn(&str, usize, usize) -> bool) -> Self {
+        CallFacts {
+            reads_param_only,
+            harmless: &|_| false,
+        }
+    }
+
+    fn is_harmless(&self, e: &HirExpr) -> bool {
+        matches!(e.kind, HirExprKind::Call { .. } | HirExprKind::MethodCall { .. }) && (self.harmless)(e)
+    }
+}
 
 /// True when evaluating `e` may change the array held in `place` or hand it
 /// to code that may. A read leaves it alone: `place[i]` as a value, a
@@ -1179,13 +1236,31 @@ fn expr_may_change_place(
     e: &HirExpr,
     place: &HirExpr,
     root: Option<usize>,
-    ro: ReadsParamOnly<'_>,
+    ro: CallFacts<'_>,
     root_captured: bool,
     reaches: Option<&dyn Fn(TypeId, TypeId) -> bool>,
     is_builtin_container: Option<&dyn Fn(TypeId) -> bool>,
     global_reaches: Option<&dyn Fn(TypeId) -> bool>,
     is_shareable: Option<&dyn Fn(TypeId) -> bool>,
 ) -> bool {
+    if ro.is_harmless(e) {
+        let mut children = Vec::new();
+        expr_children(e, &mut children);
+        return children.into_iter().any(|c| {
+            !same_place(c, place)
+                && expr_may_change_place(
+                    c,
+                    place,
+                    root,
+                    ro,
+                    root_captured,
+                    reaches,
+                    is_builtin_container,
+                    global_reaches,
+                    is_shareable,
+                )
+        });
+    }
     if same_place(e, place) {
         return true;
     }
@@ -1333,7 +1408,7 @@ fn expr_may_change_place(
             let reader_shortcut = |pos: usize| {
                 matches!(place.kind, HirExprKind::Local(_))
                     && args.iter().enumerate().all(|(j, other)| j == pos || is_primitive(other.ty))
-                    && ro(callee, pos, args.len())
+                    && (ro.reads_param_only)(callee, pos, args.len())
             };
             args.iter().enumerate().any(|(pos, a)| {
                 if same_place(a, place) {
@@ -1393,7 +1468,7 @@ fn expr_may_change_place(
 /// `place` (a local, a global or a field path on one), or hand it to code
 /// that may: nested statement lists, block expressions and lambda bodies
 /// included. False when `place` is not a place.
-pub(super) fn stmts_may_change_place(stmts: &[HirStmt], place: &HirExpr, ro: ReadsParamOnly<'_>) -> bool {
+pub(super) fn stmts_may_change_place(stmts: &[HirStmt], place: &HirExpr, ro: CallFacts<'_>) -> bool {
     stmts_may_change_place_with_reaches(stmts, place, ro, false, None, None, None, None)
 }
 
@@ -1402,7 +1477,7 @@ pub(super) fn stmts_may_change_place(stmts: &[HirStmt], place: &HirExpr, ro: Rea
 pub(super) fn stmts_may_change_place_with_captures(
     stmts: &[HirStmt],
     place: &HirExpr,
-    ro: ReadsParamOnly<'_>,
+    ro: CallFacts<'_>,
     root_captured: bool,
 ) -> bool {
     stmts_may_change_place_with_reaches(stmts, place, ro, root_captured, None, None, None, None)
@@ -1416,7 +1491,7 @@ pub(super) fn stmts_may_change_place_with_captures(
 pub(super) fn stmts_may_change_place_with_reaches(
     stmts: &[HirStmt],
     place: &HirExpr,
-    ro: ReadsParamOnly<'_>,
+    ro: CallFacts<'_>,
     root_captured: bool,
     reaches: Option<&dyn Fn(TypeId, TypeId) -> bool>,
     is_builtin_container: Option<&dyn Fn(TypeId) -> bool>,
@@ -1563,7 +1638,7 @@ pub(super) fn compute_read_only_params(
                         .get(name)
                         .is_some_and(|m| m.len() == nargs && m.get(p).copied().unwrap_or(false))
                 };
-                if stmts_may_change_place(&func.body, &place, &ro) {
+                if stmts_may_change_place(&func.body, &place, CallFacts::reads_only(&ro)) {
                     *mark = false;
                 }
             }
@@ -9687,7 +9762,8 @@ impl ReleaseScan<'_, '_> {
             return;
         };
         let borrow = self.a.borrow;
-        let ro: ReadsParamOnly<'_> = &|callee, pos, nargs| borrow.is_some_and(|b| b.reads_param_only(callee, pos, nargs));
+        let reads = |callee: &str, pos: usize, nargs: usize| borrow.is_some_and(|b| b.reads_param_only(callee, pos, nargs));
+        let ro = CallFacts::reads_only(&reads);
         let bound = HirExpr {
             kind: HirExprKind::Local(*local_index),
             ty: value.ty,

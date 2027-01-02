@@ -27,7 +27,7 @@ pub(crate) use objects::{
     spawn_actor_with_expr,
 };
 
-pub(crate) use lambda_body::{bind_lambda_params, eval_lambda_body};
+pub(crate) use lambda_body::{bind_lambda_params, convert_lambda_return_value, eval_lambda_body};
 
 pub(crate) use args::{
     counted_from_end, counted_store_index, eval_arg, eval_arg_int, eval_arg_usize, index_out_of_bounds, write_index,

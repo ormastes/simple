@@ -1260,7 +1260,7 @@ impl Lowerer {
     /// True when some value path of `expr` yields a written `nil` / `None`,
     /// ignoring `x.?` existence tests when flowing into a `bool` return slot
     /// and synthetic `Result.ok`/`Result.err` payload projections.
-    fn expr_has_nil_return_path(expr: &HirExpr, bool_slot: bool) -> bool {
+    pub(in crate::hir::lower) fn expr_has_nil_return_path(expr: &HirExpr, bool_slot: bool) -> bool {
         if (bool_slot && super::super::expr::control::hir_is_existence_test(expr))
             || Self::is_synthetic_result_projection(expr)
         {
@@ -1348,7 +1348,7 @@ impl Lowerer {
         }
     }
 
-    fn is_float_or_optional_float(&self, expected: TypeId) -> bool {
+    pub(in crate::hir::lower) fn is_float_or_optional_float(&self, expected: TypeId) -> bool {
         matches!(expected, TypeId::F32 | TypeId::F64)
             || matches!(self.optional_declared_payload(expected), Some(TypeId::F32 | TypeId::F64))
     }
@@ -1540,7 +1540,7 @@ impl Lowerer {
         }
     }
 
-    fn validate_bool_return_expr(&self, expr: &HirExpr, ctx: &FunctionContext) -> LowerResult<()> {
+    pub(in crate::hir::lower) fn validate_bool_return_expr(&self, expr: &HirExpr, ctx: &FunctionContext) -> LowerResult<()> {
         if super::super::expr::control::hir_expr_definitely_returns(expr)
             || super::super::expr::control::hir_is_existence_test(expr)
             || Self::is_synthetic_result_projection(expr)
@@ -1688,7 +1688,7 @@ impl Lowerer {
         }
     }
 
-    fn validate_optional_return_payload(
+    pub(in crate::hir::lower) fn validate_optional_return_payload(
         &self,
         expected: TypeId,
         expected_payload: TypeId,

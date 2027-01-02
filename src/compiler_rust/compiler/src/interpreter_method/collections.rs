@@ -1060,6 +1060,7 @@ pub fn handle_array_methods(
                     )?;
                     let pred = crate::interpreter::interpreter_helpers::eval_lambda_body(
                         &body,
+                        params.return_type(),
                         &mut local_env,
                         functions,
                         classes,
@@ -1098,6 +1099,7 @@ pub fn handle_array_methods(
                         )?;
                         let pred = crate::interpreter::interpreter_helpers::eval_lambda_body(
                             &body,
+                            params.return_type(),
                             &mut local_env,
                             functions,
                             classes,
@@ -1186,6 +1188,7 @@ pub fn handle_array_methods(
                         )?;
                         let pred = crate::interpreter::interpreter_helpers::eval_lambda_body(
                             &body,
+                            params.return_type(),
                             &mut local_env,
                             functions,
                             classes,
@@ -1255,6 +1258,7 @@ pub fn handle_array_methods(
                     )?;
                     let pred = crate::interpreter::interpreter_helpers::eval_lambda_body(
                         &body,
+                        params.return_type(),
                         &mut local_env,
                         functions,
                         classes,
@@ -1292,6 +1296,7 @@ pub fn handle_array_methods(
                     )?;
                     let key = crate::interpreter::interpreter_helpers::eval_lambda_body(
                         &body,
+                        params.return_type(),
                         &mut local_env,
                         functions,
                         classes,
@@ -1563,6 +1568,7 @@ pub fn handle_tuple_methods(
                     )?;
                     let mapped = crate::interpreter::interpreter_helpers::eval_lambda_body(
                         &body,
+                        params.return_type(),
                         &mut local_env,
                         functions,
                         classes,

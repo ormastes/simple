@@ -28,7 +28,8 @@ use std.nogc_async_mut.engine.physics.joints3d.{JointSet3D, JOINT_BALL, JOINT_HI
 use std.nogc_async_mut.engine.physics.events3d.{ContactEvent3D, ContactPairTracker3D}
 use std.nogc_async_mut.engine.physics.narrowphase.collision3d.{rotation_matrix_3d}
 use std.nogc_async_mut.engine.physics.narrowphase.manifold3d.{BoxManifold3D, TouchPoint3D}
-use std.nogc_async_mut.engine.physics.solver.contact_solver3d.{ContactSolver3D}
+use std.nogc_async_mut.engine.physics.graph.sleep3d.{SleepIslands3D}
+use std.nogc_async_mut.engine.physics.solver.contact_solver3d.{ContactSolver3D, SPRING_REACH}
 use std.nogc_async_mut.engine.physics.data.float_array.{float_array}
 use std.nogc_async_mut.engine.physics.broadphase.sweep3d.{SweepBroadphase3D}
 use std.nogc_async_mut.engine.physics.narrowphase.capsule3d.{collide_capsule_obb_3d}
@@ -99,6 +100,10 @@ class PhysicsWorld3D:
     max_new_bodies: i64
     last_breaks: [ClusterBreak3D]
     joints: JointSet3D
+    sleep: SleepIslands3D
+    # Bodies of all touching pairs, for the events while some bodies sleep
+    touching_a: [i64]
+    touching_b: [i64]
 
 impl PhysicsWorld3D:
     static fn create(config: PhysicsConfig3D) -> PhysicsWorld3D:
@@ -126,7 +131,10 @@ impl PhysicsWorld3D:
             used_piece_nodes: 0,
             max_new_bodies: 0,
             last_breaks: [],
-            joints: JointSet3D.create()
+            joints: JointSet3D.create(),
+            sleep: SleepIslands3D.create(),
+            touching_a: [],
+            touching_b: []
         )
 
     me add_dynamic_body(node_id: NodeId, x: f64, y: f64, z: f64, mass: f64) -> i64:
@@ -160,6 +168,7 @@ impl PhysicsWorld3D:
             offset_x: ox, offset_y: oy, offset_z: oz
         ))
         self.collider_impulse.push(0.0)
+        self.sleep.touch_body(self.body_of(node_id))
         self.collider_count = self.collider_count + 1
         self.collider_count - 1
 
@@ -190,6 +199,7 @@ impl PhysicsWorld3D:
                     offset_z: old.offset_z
                 )
                 self.bodies.set_box_inertia(old.body_index, hx, hy, hz)
+                self.sleep.touch_body(old.body_index)
                 return true
             i = i + 1
         false
@@ -253,30 +263,66 @@ impl PhysicsWorld3D:
         if self.config.sub_steps <= 0 or dt != dt or dt - dt != 0.0 or dt <= 0.0:
             return
         val sub_dt = dt / self.config.sub_steps.to_f64()
+        self.sleep.begin(self.bodies, self.constraints, self.joints, self.config)
         var c = 0
         while c < self.collider_count:
             self.collider_impulse[c] = 0.0
             c = c + 1
         var sub = 0
+        if self.sleep.still:
+            self.constraints.start_update()
+            sub = self.config.sub_steps
         while sub < self.config.sub_steps:
             val jointed = self.joints.active_count > 0
             if jointed: self.joints.begin_move(self.bodies, sub_dt)
-            self.bodies.integrate(sub_dt, self.config.gravity.x, self.config.gravity.y, self.config.gravity.z)
             if jointed:
+                self.bodies.integrate(sub_dt, self.config.gravity.x, self.config.gravity.y, self.config.gravity.z)
                 for _i in 0..self.config.velocity_iterations: self.joints.solve_motion(self.bodies, sub_dt)
-            self.detect_contacts()
-            if jointed: self.solve_with_joints(sub_dt)
-            else: self.solve_contacts()
+                self.detect_awake()
+                self.solve_with_joints(sub_dt)
+            else:
+                # Bodies move only after the contacts have stopped them.
+                self.detect_awake()
+                self.solve_contacts(sub_dt)
             self.collect_impulses()
             sub = sub + 1
         # Contact events are frame-level (once per fixed step), not
         # per-substep — substepping is an internal solver detail.
-        val step_events = self.pair_tracker.diff(self.constraints.body_a, self.constraints.body_b, self.constraints.count)
+        val step_events = self.touch_events()
         var ei = 0
         while ei < step_events.len():
             self.last_events.push(step_events[ei])
             ei = ei + 1
+        if self.config.sleep_enabled:
+            self.sleep.finish(self.bodies, self.constraints, self.joints, self.config, dt)
         self.break_clusters()
+
+    # Bodies that sleep still touch.
+    me touch_events() -> [ContactEvent3D]:
+        val found = self.constraints.count
+        if self.sleep.pair_count == 0: return self.pair_tracker.diff(self.constraints.body_a, self.constraints.body_b, found)
+        val n = found + self.sleep.pair_count
+        while self.touching_a.len() < n:
+            self.touching_a.push(0)
+            self.touching_b.push(0)
+        for i in 0..found:
+            self.touching_a[i] = self.constraints.body_a[i]
+            self.touching_b[i] = self.constraints.body_b[i]
+        for i in 0..self.sleep.pair_count:
+            self.touching_a[found + i] = self.sleep.pair_a[i]
+            self.touching_b[found + i] = self.sleep.pair_b[i]
+        self.pair_tracker.diff(self.touching_a, self.touching_b, n)
+
+    # Bodies that were asleep and are touched wake up, and then their own contacts count.
+    me detect_awake():
+        self.detect_contacts()
+        while self.sleep.wake_touched(self.bodies, self.constraints): self.detect_contacts()
+
+    # Whether a body is asleep: it has been at rest on something static for
+    # `sleep_time_required` seconds, and nothing has disturbed it since. Only with
+    # `sleep_enabled`.
+    me is_sleeping(node_id: NodeId) -> bool:
+        self.bodies.asleep[self.body_of(node_id)]
 
     # Buffered Begin/Stay/End contact events produced by the most recent
     # step() call. Never dispatched as callbacks during the solve.
@@ -389,6 +435,7 @@ impl PhysicsWorld3D:
     # Gives a body the mass, inertia and motion of a piece and moves the colliders
     # of its chunks to it.
     me place_piece(body: i64, part: ClusterBody3D, piece: ClusterPiece):
+        self.sleep.touch_body(body)
         val m = piece.motion
         val node_id = self.bodies.node_ids[body]
         self.bodies.inv_mass[body] = 1.0 / piece.mass
@@ -467,7 +514,9 @@ impl PhysicsWorld3D:
         self.broadphase.candidate_count
 
     fn is_movable(c: Collider3D) -> bool:
-        self.bodies.inv_mass[c.body_index] != 0.0
+        val b = c.body_index
+        if self.sleep.any_moved and self.sleep.moved[b]: return true
+        self.bodies.inv_mass[b] != 0.0 and not self.bodies.asleep[b]
 
     # Puts a box of the manifold where a collider is; for other shapes only the centre
     # counts.
@@ -508,6 +557,8 @@ impl PhysicsWorld3D:
     me add_contact(i: i64, j: i64):
         val ca = self.colliders[i]
         val cb = self.colliders[j]
+        # A static body that was moved is paired with other static ones too.
+        if self.bodies.inv_mass[ca.body_index] == 0.0 and self.bodies.inv_mass[cb.body_index] == 0.0: return
         if ca.body_index == cb.body_index or self.joints.joins(ca.body_index, cb.body_index):
             return
         self.place_collider(ca, true)
@@ -555,13 +606,24 @@ impl PhysicsWorld3D:
         self.touch.feature_a = found.feature_id_a
         true
 
-    me solve_contacts():
-        if self.constraints.count == 0:
-            return
+    me solve_contacts(dt: f64):
+        val soft = self.config.baumgarte_factor > 0.0
+        # Too deep for the springs, such as a platform that the program moves into a body.
+        if soft: self.solve_position_inline_3d(self.config.position_iterations, self.config.baumgarte_factor, self.config.slop + SPRING_REACH)
+        # Before gravity: a bounce gives back the speed that the bodies came with.
         self.record_bounce()
+        self.bodies.integrate_velocities(dt, self.config.gravity.x, self.config.gravity.y, self.config.gravity.z)
+        if self.constraints.count == 0:
+            self.bodies.integrate_places(dt)
+            return
         self.apply_warm_start()
+        if soft:
+            self.solver.solve_soft(self.bodies, self.constraints, self.config.velocity_iterations, dt, self.config.slop)
+        else:
+            # Overlapping bodies stay where they are.
+            self.solve_velocity_inline_3d(self.config.velocity_iterations)
+        self.bodies.integrate_places(dt)
         self.solve_velocity_inline_3d(self.config.velocity_iterations)
-        self.solve_position_inline_3d(self.config.position_iterations, self.config.baumgarte_factor, self.config.slop)
 
     # Joints and contacts take turns, so that each sees what the other changed.
     me solve_with_joints(dt: f64):
