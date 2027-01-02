@@ -3,7 +3,9 @@ use std.spec
 use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{bounded_http_target_v1,
     bounded_http_ipv4_v1, bounded_http_bearer_valid_v1}
 use std.nogc_sync_mut.http_client.bounded_transport_v1.{bounded_http_post_v1,
-    bounded_http_post_with_request_limit_v1, bounded_hls_get_bytes}
+    bounded_http_post_with_request_limit_v1, bounded_hls_get_bytes, bounded_http_exchange_v1,
+    bounded_http_post_outcome_v1, _win_bounded_https_response_v1}
+use std.io_runtime.{time_now_monotonic_ms}
 use std.nogc_sync_mut.http_client.bounded_response_v1.{BoundedHttpReadV1,
     bounded_http_response_length_v1, BOUNDED_HTTP_HEADER_LIMIT_V1}
 use std.common.base_encoding.utilities.{text_to_bytes_linear}
@@ -91,3 +93,35 @@ describe "bounded HLS GET policy":
         val raw = bounded_http_target_v1("http://127.0.0.1:1/media/master.m3u8", "", true).unwrap()
         expect(raw.tls).to_equal(false)
         expect(bounded_hls_get_bytes(raw, "application/vnd.apple.mpegurl", 500, 65536).unwrap_err()).to_equal("http_connect_failed")
+
+class OneAnswer:
+    """A peer that sends its answer once and then closes."""
+    wire: [u8]
+
+    me next() -> [u8]:
+        val answer = self.wire
+        self.wire = []
+        answer
+
+fn post_answered_with(status: text) -> Result<text, text>:
+    """The POST result for a peer that answers with this status line and a secret body."""
+    val peer = OneAnswer(wire: text_to_bytes_linear(bounded_fixture_head("6").replace("200 OK", status) + "secret"))
+    bounded_http_post_outcome_v1(bounded_http_exchange_v1("POST", 16, time_now_monotonic_ms() + 5000,
+        \data, ms: Ok(data.byte_len()), \count, ms: Ok(peer.next())))
+
+describe "bounded HTTP authentication refusal":
+    it "gives 401 and 403 one code that carries nothing from the answer":
+        expect(post_answered_with("200 OK").unwrap()).to_equal("secret")
+        expect(post_answered_with("401 token-abc is wrong").unwrap_err()).to_equal("http_authentication_refused")
+        expect(post_answered_with("403 Forbidden").unwrap_err()).to_equal("http_authentication_refused")
+
+    it "keeps every other refused status apart from authentication":
+        for status in ["400 Bad Request", "404 Not Found", "407 Proxy", "4010 X", "500 Error", "302 Found"]:
+            expect(post_answered_with(status).unwrap_err()).to_equal("http_exchange_failed")
+        val header = bounded_fixture_head("2").replace("200 OK", "404 Not Found")
+        expect(bounded_http_response_length_v1(header, 2).unwrap_err()).to_equal("http_status_refused")
+
+    it "reports the same code from the Windows HTTPS provider":
+        for status in [401, 403]:
+            expect(_win_bounded_https_response_v1(status, "", [], "application/sdn", 2).unwrap_err()).to_equal("http_authentication_refused")
+        expect(_win_bounded_https_response_v1(500, "", [], "application/sdn", 2).unwrap_err()).to_equal("http_status_refused")

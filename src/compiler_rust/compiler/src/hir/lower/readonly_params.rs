@@ -346,7 +346,10 @@ impl FileReadonlyIndex {
     pub(crate) fn function_readonly_params(&self, f: &FunctionDef) -> Vec<bool> {
         let n = f.params.len();
         if n == 0 {
-            return Vec::new();
+            // No parameter to describe. The one `true` says that a call changes
+            // no value of the program; without it the caller is taken to change
+            // anything, and copies its own array parameters first.
+            return if self.is_scope_begin_fn(f) { vec![true] } else { Vec::new() };
         }
         if n == 1 && self.is_sole_release_fn(f) {
             return vec![true];
@@ -412,8 +415,63 @@ impl FileReadonlyIndex {
     /// Fails closed on mutations, extra params, non-void returns, glob imports,
     /// or shadowed local/imported release names.
     fn is_sole_release_fn(&self, f: &FunctionDef) -> bool {
+        if f.params.len() != 1 || !self.is_plain_runtime_wrapper(f) {
+            return false;
+        }
+        let ret_is_unit = match &f.return_type {
+            None => true,
+            Some(Type::Tuple(v)) => v.is_empty(),
+            Some(Type::Simple(s)) => matches!(s.as_str(), "void" | "nil"),
+            _ => false,
+        };
+        if !ret_is_unit {
+            return false;
+        }
+        let p = &f.params[0];
+        if p.mutability.is_mutable() || p.name == "self" || p.variadic || p.inject {
+            return false;
+        }
+        let Some(ty) = p.ty.clone() else {
+            return false;
+        };
+        if !matches!(ty, Type::Array { .. }) {
+            return false;
+        }
+        let mut env = Env {
+            types: HashMap::new(),
+            tainted: HashSet::new(),
+        };
+        env.tainted.insert(p.name.clone());
+        env.types.insert(p.name.clone(), Some(ty));
+        let mut saw_release = false;
+        self.check_sole_release_stmts(&f.body.statements, &p.name, &env, &mut saw_release) && saw_release
+    }
+
+    /// Wrapper whose whole body opens a transient heap scope: that starts the
+    /// tracking of later allocations and changes no existing value.
+    fn is_scope_begin_fn(&self, f: &FunctionDef) -> bool {
+        const BEGIN: &str = "rt_transient_array_scope_begin";
+        if !f.params.is_empty()
+            || !f.generic_params.is_empty()
+            || self.local_fns.contains(BEGIN)
+            || self.imported_names.contains(BEGIN)
+            || self.local_type_names.contains(BEGIN)
+            || !self.is_plain_runtime_wrapper(f)
+        {
+            return false;
+        }
+        let mut body = f.body.statements.as_slice();
+        while let [Node::Expression(Expr::UnsafeBlock(inner, _))] = body {
+            body = inner.as_slice();
+        }
+        matches!(body, [Node::Expression(Expr::Call { callee, args })]
+            if args.is_empty() && matches!(callee.as_ref(), Expr::Identifier(name) if name == BEGIN))
+    }
+
+    /// One plain free function without a contract, an ABI override or an
+    /// annotation that could add code around its body.
+    fn is_plain_runtime_wrapper(&self, f: &FunctionDef) -> bool {
         if self.has_glob_import
-            || f.params.len() != 1
             || f.is_abstract
             || f.is_generator
             || f.is_me_method
@@ -447,33 +505,7 @@ impl FileReadonlyIndex {
         {
             return false;
         }
-        let ret_is_unit = match &f.return_type {
-            None => true,
-            Some(Type::Tuple(v)) => v.is_empty(),
-            Some(Type::Simple(s)) => matches!(s.as_str(), "void" | "nil"),
-            _ => false,
-        };
-        if !ret_is_unit {
-            return false;
-        }
-        let p = &f.params[0];
-        if p.mutability.is_mutable() || p.name == "self" || p.variadic || p.inject {
-            return false;
-        }
-        let Some(ty) = p.ty.clone() else {
-            return false;
-        };
-        if !matches!(ty, Type::Array { .. }) {
-            return false;
-        }
-        let mut env = Env {
-            types: HashMap::new(),
-            tainted: HashSet::new(),
-        };
-        env.tainted.insert(p.name.clone());
-        env.types.insert(p.name.clone(), Some(ty));
-        let mut saw_release = false;
-        self.check_sole_release_stmts(&f.body.statements, &p.name, &env, &mut saw_release) && saw_release
+        true
     }
 
     fn check_sole_release_stmts(
@@ -1063,6 +1095,30 @@ pub struct B:
 pub fn stmt_count(b: B) -> i64: b.stmts.len()
 "#;
         assert_eq!(analyze(method_conflict, "stmt_count"), vec![false]);
+    }
+
+    #[test]
+    fn only_a_wrapper_that_opens_a_transient_scope_changes_nothing() {
+        let lib = r#"
+extern fn rt_transient_array_scope_begin() -> bool
+extern fn rt_transient_array_scope_end() -> bool
+var opened = 0
+pub fn begin_v1() -> bool:
+    unsafe(capabilities: [ffi]):
+        rt_transient_array_scope_begin()
+pub fn end_v1() -> bool: rt_transient_array_scope_end()
+pub fn begin_and_count() -> bool:
+    opened = opened + 1
+    rt_transient_array_scope_begin()
+pub fn reset():
+    opened = 0
+"#;
+        assert_eq!(analyze(lib, "begin_v1"), vec![true]);
+        for other in ["end_v1", "begin_and_count", "reset"] {
+            assert!(analyze(lib, other).is_empty(), "{other}");
+        }
+        let shadowed = "fn rt_transient_array_scope_begin() -> bool: true\npub fn begin_v1() -> bool: rt_transient_array_scope_begin()\n";
+        assert!(analyze(shadowed, "begin_v1").is_empty());
     }
 
     #[test]
