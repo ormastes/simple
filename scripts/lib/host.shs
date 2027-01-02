@@ -619,6 +619,36 @@ host_mem_free() {
   return 1
 }
 
+# MiB held by the macOS memory compressor; 0 and status 1 where vm_stat is absent.
+host_mem_compressed() {
+  [ "$#" -eq 0 ] || { printf '%s\n' 'host.shs: usage: host_mem_compressed' >&2; return 2; }
+  command -v vm_stat >/dev/null 2>&1 || { printf '%s\n' 0; return 1; }
+  vm_stat 2>/dev/null | awk '
+    /page size of [0-9]+ bytes/ {
+      for (i = 1; i <= NF; i++) if ($i == "of") { ps = $(i+1) + 0; break }
+    }
+    /Pages occupied by compressor:/ { gsub(/\./, "", $NF); comp = $NF + 0 }
+    END {
+      if (ps <= 0) ps = 16384
+      printf "%d\n", int((comp * ps) / 1048576)
+    }'
+}
+
+# MiB of swap in use on macOS; 0 and status 1 where vm.swapusage is absent.
+host_swap_used() {
+  [ "$#" -eq 0 ] || { printf '%s\n' 'host.shs: usage: host_swap_used' >&2; return 2; }
+  _host_su_raw=$(sysctl -n vm.swapusage 2>/dev/null) || _host_su_raw=""
+  [ -n "${_host_su_raw}" ] || { printf '%s\n' 0; return 1; }
+  printf '%s\n' "${_host_su_raw}" | awk '
+    {
+      for (i = 1; i <= NF; i++) if ($i == "used" && $(i+1) == "=") {
+        v = $(i+2) + 0
+        if ($(i+2) ~ /G$/) v = v * 1024
+      }
+      printf "%d\n", int(v)
+    }'
+}
+
 _host_stat_field() {
   _host_sf_mode=$1
   _host_sf_file=$2

@@ -1,0 +1,101 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/struct_refill_v2.spl
+"""
+# A record read from a local container as the function's tail value
+
+The caller's copy of a tail value is made after the scope released its
+containers, so a list or dict whose element is the tail value must not be
+released with its elements.
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.{describe, it, expect}
+use test.helpers.native_program_run.{native_program_output}
+
+val TAIL_RECORD_PROGRAM = r"""struct T:
+    a: i64
+    t: text
+struct P:
+    x: i64
+    y: i64
+fn mt(k: i64) -> T: T(a: k, t: "t{k}")
+fn pad(k: i64) -> i64:
+    var ts: [T] = []
+    for i in 0..8:
+        ts.push(T(a: 700 + i + k, t: "pad{i}"))
+    var ps: [P] = []
+    for i in 0..8:
+        ps.push(P(x: 600 + i, y: k))
+    ts[1].a + ps[1].x
+fn t1(k: i64) -> T:
+    val e = mt(k)
+    var xs = [e]
+    xs[0]
+fn t2(k: i64) -> T:
+    var xs: [T] = []
+    xs.push(mt(k))
+    xs.push(mt(k + 1))
+    xs[1]
+fn t3(k: i64) -> T:
+    var xs: [T] = [mt(k), mt(k + 1)]
+    return xs[1]
+fn t4(k: i64) -> T:
+    var d: Dict<text, T> = {}
+    d["x"] = mt(k)
+    d["x"]
+fn t5(k: i64) -> T:
+    var d: Dict<text, T> = {}
+    d["x"] = mt(k)
+    return d["x"]
+fn t6(k: i64, f: bool) -> T:
+    var xs: [T] = [mt(k), mt(k + 1)]
+    if f: xs[0] else: xs[1]
+fn t7(k: i64, f: bool) -> T:
+    var xs: [T] = [mt(k), mt(k + 1)]
+    if f:
+        return xs[0]
+    xs[1] = mt(k + 2)
+    xs[1]
+fn t8(k: i64) -> P:
+    var ps: [P] = [P(x: k, y: 1), P(x: k + 1, y: 2)]
+    ps[1]
+fn t9(k: i64) -> P:
+    var ps: [P] = [P(x: k, y: 1), P(x: k + 1, y: 2)]
+    return ps[1]
+fn u1(k: i64) -> [T]:
+    var xs: [T] = [mt(k), mt(k + 1)]
+    [xs[1], xs[0]]
+fn u2(k: i64) -> T:
+    var xs: [T] = [mt(k), mt(k + 1)]
+    var out = mt(0)
+    out = xs[1]
+    out
+fn main() -> i64:
+    for k in 1..4:
+        val a = t1(k)
+        val b = t2(k)
+        val c = t3(k)
+        val d = t4(k)
+        val e = t5(k)
+        val f = t6(k, k == 2)
+        val g = t7(k, k == 2)
+        val h = t8(k)
+        val i = t9(k)
+        val m = u1(k)
+        val n = u2(k)
+        val z = pad(k)
+        print "{a.a} {a.t} {b.a} {b.t} {c.a} {c.t} {d.a} {d.t} {e.a} {e.t}"
+        print "{f.a} {f.t} {g.a} {g.t} {h.x} {h.y} {i.x} {i.y} {m[0].t} {m[1].t} {n.t} {z}"
+    0
+"""
+
+describe "A record read from a local container as the tail value":
+    it "keeps its fields after the container is gone":
+        val out = native_program_output(TAIL_RECORD_PROGRAM, "returned_container_tail_record")
+        expect(out).to_contain("1 t1 2 t2 2 t2 1 t1 1 t1\n")
+        expect(out).to_contain("2 t2 3 t3 2 2 2 2 t2 t1 t2 1303\n")
+        expect(out).to_contain("2 t2 3 t3 3 t3 2 t2 2 t2\n")
+        expect(out).to_contain("2 t2 2 t2 3 2 3 2 t3 t2 t3 1304\n")
+        expect(out).to_contain("3 t3 4 t4 4 t4 3 t3 3 t3\n")
+        expect(out).to_contain("4 t4 5 t5 4 2 4 2 t4 t3 t4 1305\n")
