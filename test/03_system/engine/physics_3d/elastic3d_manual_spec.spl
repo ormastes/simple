@@ -19,8 +19,8 @@ answer, so it also shows how far the result can be trusted.
    `load[3 * corner + axis]` takes a force at one corner. Loads add up.
 5. Call `settle()`, then read `shift[3 * corner(i, j, k) + axis]`, `side_force`, `stress`
    and `mises`.
-6. `lowest_frequency(density)` gives the lowest natural frequency. It needs no loads and
-   replaces `shift` by the shape of the vibration.
+6. `lowest_frequency(density)` gives the lowest natural frequency, for which loads do not
+   matter, and puts the shape of the vibration in `shape`.
 
 Everything is in SI units. Axes are 0, 1 and 2. Repeat with half the cell size; if the
 result still moves, refine further.
@@ -36,8 +36,12 @@ sharp corner is higher.
 ## Verification guidance and troubleshooting
 
 `settle` answers false and changes nothing when a number is not usable, a load sits on a
-hole, or nothing holds the part against its loads. Hold all three directions.
-`lowest_frequency` answers None when the part is free to move away.
+hole, or the part or a piece of it is free to move or turn. Hold it in all three directions
+and against turning. `lowest_frequency` answers None for the same reasons. `hold`,
+`hold_side` and `push_side` answer false for a corner, side or axis that does not exist.
+
+Blocks up to about 20 x 10 x 10 or 40 x 40 x 2 cells are solved directly. Bigger ones are solved step by
+step: slow or refused when they are thin or slender, and without `lowest_frequency`.
 """
 # @manual_section: elastic-3d
 
@@ -90,7 +94,7 @@ describe "Elastic parts":
                     expect(near(beam_ratio(a, b), 1.0, 0.02)).to_equal(true)
 
     it "shears a block in every plane":
-        val planes = [[0, 1, 3], [0, 2, 4], [2, 1, 5]]
+        val planes = [[0, 1, 3], [1, 0, 3], [0, 2, 4], [2, 0, 4], [1, 2, 5], [2, 1, 5]]
         for plane in planes:
             val along = plane[0]
             val up = plane[1]
@@ -159,8 +163,69 @@ describe "Elastic parts":
         expect(near(beam.lowest_frequency(7800.0) ?? 0.0, 81.8, 0.02)).to_equal(true)
         step("Its end moves most, its foot not at all")
         val tip = 3 * beam.corner(8, 1, 1)
-        expect(math_abs(beam.shift[tip + 1]) + math_abs(beam.shift[tip + 2])).to_be_greater_than(0.9)
-        expect(beam.shift[3 * beam.corner(0, 1, 1) + 1]).to_equal(0.0)
+        expect(math_abs(beam.shape[tip + 1]) + math_abs(beam.shape[tip + 2])).to_be_greater_than(0.9)
+        expect(beam.shape[3 * beam.corner(0, 1, 1) + 1]).to_equal(0.0)
+
+    it "finds the lowest frequency also when others are close to it":
+        step("The same beam, 1 mm higher than wide: still 81.8 Hz, sideways")
+        val beam = elastic_grid3d(8, 1, 1, 0.125, 0.101, 0.1, 2.0e11, 0.0).unwrap()
+        for axis in 0..3: beam.hold_side(ELASTIC_X_LOW, axis, 0.0)
+        expect(near(beam.lowest_frequency(7800.0) ?? 0.0, 81.8, 0.02)).to_equal(true)
+        val tip = 3 * beam.corner(8, 1, 1)
+        expect(math_abs(beam.shape[tip + 2])).to_be_greater_than(0.99)
+        expect(math_abs(beam.shape[tip + 1])).to_be_less_than(0.01)
+        step("A plate on six pins sways unevenly, at 232 Hz and not at 375")
+        for count in [5, 7]:
+            val plate = elastic_grid3d(count, 8, 2, 0.7 / count.to_f64(), 0.25, 0.05, 2.0e11, 0.0).unwrap()
+            for i in 0..count + 1:
+                for j in [0, 4, 8]: plate.hold(plate.corner(i, j, 1), 2, 0.0)
+                plate.hold(plate.corner(i, 4, 1), 0, 0.0)
+                plate.hold(plate.corner(i, 4, 1), 1, 0.0)
+            expect(near(plate.lowest_frequency(7800.0) ?? 0.0, 232.34, 0.001)).to_equal(true)
+        step("It leaves the distances alone at which the part is held")
+        beam.hold(beam.corner(8, 0, 0), 1, 0.001)
+        expect(beam.lowest_frequency(7800.0).is_some()).to_equal(true)
+        expect(beam.settle()).to_equal(true)
+        expect(beam.shift[3 * beam.corner(8, 0, 0) + 1]).to_equal(0.001)
+
+    it "bends thin sheets and long rods":
+        step("A strip of steel sheet, 1 mm thick, 0.6 m long and 0.2 m wide, 0.01 N at its end: 0.216 mm")
+        val sheet = elastic_grid3d(6, 1, 2, 0.1, 0.001, 0.1, 2.0e11, 0.0).unwrap()
+        for axis in 0..3: sheet.hold_side(ELASTIC_X_LOW, axis, 0.0)
+        sheet.push_side(ELASTIC_X_HIGH, 1, -0.01)
+        expect(sheet.settle()).to_equal(true)
+        expect(near(sheet.shift[3 * sheet.corner(6, 1, 1) + 1], -2.16e-4, 0.02)).to_equal(true)
+        step("A rod of 50 m and 0.1 m square, 1 N at its end: 25 mm")
+        val rod = elastic_grid3d(50, 1, 1, 1.0, 0.1, 0.1, 2.0e11, 0.0).unwrap()
+        for axis in 0..3: rod.hold_side(ELASTIC_X_LOW, axis, 0.0)
+        rod.push_side(ELASTIC_X_HIGH, 2, 1.0)
+        expect(rod.settle()).to_equal(true)
+        expect(near(rod.shift[3 * rod.corner(50, 1, 1) + 2], 0.025, 0.001)).to_equal(true)
+
+    it "notices a part that is free to swing":
+        step("A block held along one edge only, as by a hinge, under its own weight")
+        for edges in 1..3:
+            val door = elastic_grid3d(1, 1, 1, 0.1, 0.07, 0.05, 2.0e11, 0.3).unwrap()
+            for k in 0..2:
+                for axis in 0..3: door.hold(door.corner(0, 0, k), axis, 0.0)
+            if edges == 2: door.hold(door.corner(1, 0, 0), 1, 0.0)
+            door.add_weight(7800.0, 0.0, -9.81, 0.0)
+            step("With {edges - 1} more points held it must be {edges == 2} that it stays")
+            expect(door.settle()).to_equal(edges == 2)
+            expect(door.lowest_frequency(7800.0).is_some()).to_equal(edges == 2)
+
+    it "solves step by step as it does directly":
+        val beam = elastic_grid3d(4, 2, 2, 0.25, 0.1, 0.1, 2.0e11, 0.3).unwrap()
+        for axis in 0..3: beam.hold_side(ELASTIC_X_LOW, axis, 0.0)
+        beam.push_side(ELASTIC_X_HIGH, 1, 1000.0)
+        expect(beam.settle()).to_equal(true)
+        val tip = 3 * beam.corner(4, 1, 1) + 1
+        val direct = beam.shift[tip]
+        for d in 0..beam.shift.len(): beam.shift[d] = 0.0
+        expect(beam.find_rest()).to_be_greater_than(0.0)
+        expect(beam.solve()).to_equal(true)
+        expect(beam.iterations).to_be_greater_than(10)
+        expect(near(beam.shift[tip], direct, 1.0e-7)).to_equal(true)
 
     it "leaves holes empty and refuses what it cannot solve":
         expect(elastic_grid3d(0, 1, 1, 1.0, 1.0, 1.0, 1.0, 0.0).is_none()).to_equal(true)
@@ -173,6 +238,10 @@ describe "Elastic parts":
         expect(block.settle()).to_equal(false)
         expect(block.lowest_frequency(1000.0).is_none()).to_equal(true)
         expect(block.shift[0]).to_equal(0.0)
+        step("Corners, sides and axes that do not exist")
+        expect(block.hold(12, 0, 0.0) or block.hold(-1, 0, 0.0) or block.hold(0, 3, 0.0)).to_equal(false)
+        expect(block.hold_side(6, 0, 0.0) or block.push_side(-1, 0, 1.0) or block.push_side(1, 3, 1.0)).to_equal(false)
+        expect(block.stress(2, 0, 0).len()).to_equal(0)
         step("Half of it is a hole: a load there has nowhere to go")
         for axis in 0..3: block.hold_side(ELASTIC_X_LOW, axis, 0.0)
         block.young[1] = 0.0

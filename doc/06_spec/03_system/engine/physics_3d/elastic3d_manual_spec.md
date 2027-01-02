@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 8 | 8 | 0 | 0 |
+| 12 | 12 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -43,8 +43,8 @@ answer, so it also shows how far the result can be trusted.
    `load[3 * corner + axis]` takes a force at one corner. Loads add up.
 5. Call `settle()`, then read `shift[3 * corner(i, j, k) + axis]`, `side_force`, `stress`
    and `mises`.
-6. `lowest_frequency(density)` gives the lowest natural frequency. It needs no loads and
-   replaces `shift` by the shape of the vibration.
+6. `lowest_frequency(density)` gives the lowest natural frequency, for which loads do not
+   matter, and puts the shape of the vibration in `shape`.
 
 Everything is in SI units. Axes are 0, 1 and 2. Repeat with half the cell size; if the
 result still moves, refine further.
@@ -60,8 +60,12 @@ sharp corner is higher.
 ## Verification guidance and troubleshooting
 
 `settle` answers false and changes nothing when a number is not usable, a load sits on a
-hole, or nothing holds the part against its loads. Hold all three directions.
-`lowest_frequency` answers None when the part is free to move away.
+hole, or the part or a piece of it is free to move or turn. Hold it in all three directions
+and against turning. `lowest_frequency` answers None for the same reasons. `hold`,
+`hold_side` and `push_side` answer false for a corner, side or axis that does not exist.
+
+Blocks up to about 20 x 10 x 10 or 40 x 40 x 2 cells are solved directly. Bigger ones are solved step by
+step: slow or refused when they are thin or slender, and without `lowest_frequency`.
 
 ## Scenarios
 
@@ -148,7 +152,7 @@ Runnable source: 16 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val planes = [[0, 1, 3], [0, 2, 4], [2, 1, 5]]
+val planes = [[0, 1, 3], [1, 0, 3], [0, 2, 4], [2, 0, 4], [1, 2, 5], [2, 1, 5]]
 for plane in planes:
     val along = plane[0]
     val up = plane[1]
@@ -273,7 +277,7 @@ expect(forces[1]).to_be_less_than(121.0)
 - A steel beam of 1 m x 0.1 m x 0.1 m held at one end: 81.8 Hz by beam theory
    - Expected: near(beam.lowest_frequency(7800.0) ?? 0.0, 81.8, 0.02) is true
 - Its end moves most, its foot not at all
-   - Expected: beam.shift[3 * beam.corner(0, 1, 1) + 1] equals `0.0`
+   - Expected: beam.shape[3 * beam.corner(0, 1, 1) + 1] equals `0.0`
 
 
 <details>
@@ -289,8 +293,137 @@ for axis in 0..3: beam.hold_side(ELASTIC_X_LOW, axis, 0.0)
 expect(near(beam.lowest_frequency(7800.0) ?? 0.0, 81.8, 0.02)).to_equal(true)
 step("Its end moves most, its foot not at all")
 val tip = 3 * beam.corner(8, 1, 1)
-expect(math_abs(beam.shift[tip + 1]) + math_abs(beam.shift[tip + 2])).to_be_greater_than(0.9)
-expect(beam.shift[3 * beam.corner(0, 1, 1) + 1]).to_equal(0.0)
+expect(math_abs(beam.shape[tip + 1]) + math_abs(beam.shape[tip + 2])).to_be_greater_than(0.9)
+expect(beam.shape[3 * beam.corner(0, 1, 1) + 1]).to_equal(0.0)
+```
+
+</details>
+
+#### finds the lowest frequency also when others are close to it
+
+- The same beam, 1 mm higher than wide: still 81.8 Hz, sideways
+   - Expected: near(beam.lowest_frequency(7800.0) ?? 0.0, 81.8, 0.02) is true
+- A plate on six pins sways unevenly, at 232 Hz and not at 375
+   - Expected: near(plate.lowest_frequency(7800.0) ?? 0.0, 232.34, 0.001) is true
+- It leaves the distances alone at which the part is held
+   - Expected: beam.lowest_frequency(7800.0).is_some() is true
+   - Expected: beam.settle() is true
+   - Expected: beam.shift[3 * beam.corner(8, 0, 0) + 1] equals `0.001`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 20 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("The same beam, 1 mm higher than wide: still 81.8 Hz, sideways")
+val beam = elastic_grid3d(8, 1, 1, 0.125, 0.101, 0.1, 2.0e11, 0.0).unwrap()
+for axis in 0..3: beam.hold_side(ELASTIC_X_LOW, axis, 0.0)
+expect(near(beam.lowest_frequency(7800.0) ?? 0.0, 81.8, 0.02)).to_equal(true)
+val tip = 3 * beam.corner(8, 1, 1)
+expect(math_abs(beam.shape[tip + 2])).to_be_greater_than(0.99)
+expect(math_abs(beam.shape[tip + 1])).to_be_less_than(0.01)
+step("A plate on six pins sways unevenly, at 232 Hz and not at 375")
+for count in [5, 7]:
+    val plate = elastic_grid3d(count, 8, 2, 0.7 / count.to_f64(), 0.25, 0.05, 2.0e11, 0.0).unwrap()
+    for i in 0..count + 1:
+        for j in [0, 4, 8]: plate.hold(plate.corner(i, j, 1), 2, 0.0)
+        plate.hold(plate.corner(i, 4, 1), 0, 0.0)
+        plate.hold(plate.corner(i, 4, 1), 1, 0.0)
+    expect(near(plate.lowest_frequency(7800.0) ?? 0.0, 232.34, 0.001)).to_equal(true)
+step("It leaves the distances alone at which the part is held")
+beam.hold(beam.corner(8, 0, 0), 1, 0.001)
+expect(beam.lowest_frequency(7800.0).is_some()).to_equal(true)
+expect(beam.settle()).to_equal(true)
+expect(beam.shift[3 * beam.corner(8, 0, 0) + 1]).to_equal(0.001)
+```
+
+</details>
+
+#### bends thin sheets and long rods
+
+- A strip of steel sheet, 1 mm thick, 0.6 m long and 0.2 m wide, 0.01 N at its end: 0.216 mm
+   - Expected: sheet.settle() is true
+   - Expected: near(sheet.shift[3 * sheet.corner(6, 1, 1) + 1], -2.16e-4, 0.02) is true
+- A rod of 50 m and 0.1 m square, 1 N at its end: 25 mm
+   - Expected: rod.settle() is true
+   - Expected: near(rod.shift[3 * rod.corner(50, 1, 1) + 2], 0.025, 0.001) is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 12 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("A strip of steel sheet, 1 mm thick, 0.6 m long and 0.2 m wide, 0.01 N at its end: 0.216 mm")
+val sheet = elastic_grid3d(6, 1, 2, 0.1, 0.001, 0.1, 2.0e11, 0.0).unwrap()
+for axis in 0..3: sheet.hold_side(ELASTIC_X_LOW, axis, 0.0)
+sheet.push_side(ELASTIC_X_HIGH, 1, -0.01)
+expect(sheet.settle()).to_equal(true)
+expect(near(sheet.shift[3 * sheet.corner(6, 1, 1) + 1], -2.16e-4, 0.02)).to_equal(true)
+step("A rod of 50 m and 0.1 m square, 1 N at its end: 25 mm")
+val rod = elastic_grid3d(50, 1, 1, 1.0, 0.1, 0.1, 2.0e11, 0.0).unwrap()
+for axis in 0..3: rod.hold_side(ELASTIC_X_LOW, axis, 0.0)
+rod.push_side(ELASTIC_X_HIGH, 2, 1.0)
+expect(rod.settle()).to_equal(true)
+expect(near(rod.shift[3 * rod.corner(50, 1, 1) + 2], 0.025, 0.001)).to_equal(true)
+```
+
+</details>
+
+#### notices a part that is free to swing
+
+- A block held along one edge only, as by a hinge, under its own weight
+- With {edges - 1} more points held it must be {edges == 2} that it stays
+   - Expected: door.settle() equals `edges == 2`
+   - Expected: door.lowest_frequency(7800.0).is_some() equals `edges == 2`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 10 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("A block held along one edge only, as by a hinge, under its own weight")
+for edges in 1..3:
+    val door = elastic_grid3d(1, 1, 1, 0.1, 0.07, 0.05, 2.0e11, 0.3).unwrap()
+    for k in 0..2:
+        for axis in 0..3: door.hold(door.corner(0, 0, k), axis, 0.0)
+    if edges == 2: door.hold(door.corner(1, 0, 0), 1, 0.0)
+    door.add_weight(7800.0, 0.0, -9.81, 0.0)
+    step("With {edges - 1} more points held it must be {edges == 2} that it stays")
+    expect(door.settle()).to_equal(edges == 2)
+    expect(door.lowest_frequency(7800.0).is_some()).to_equal(edges == 2)
+```
+
+</details>
+
+#### solves step by step as it does directly
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 11 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val beam = elastic_grid3d(4, 2, 2, 0.25, 0.1, 0.1, 2.0e11, 0.3).unwrap()
+for axis in 0..3: beam.hold_side(ELASTIC_X_LOW, axis, 0.0)
+beam.push_side(ELASTIC_X_HIGH, 1, 1000.0)
+expect(beam.settle()).to_equal(true)
+val tip = 3 * beam.corner(4, 1, 1) + 1
+val direct = beam.shift[tip]
+for d in 0..beam.shift.len(): beam.shift[d] = 0.0
+expect(beam.find_rest()).to_be_greater_than(0.0)
+expect(beam.solve()).to_equal(true)
+expect(beam.iterations).to_be_greater_than(10)
+expect(near(beam.shift[tip], direct, 1.0e-7)).to_equal(true)
 ```
 
 </details>
@@ -301,6 +434,10 @@ expect(beam.shift[3 * beam.corner(0, 1, 1) + 1]).to_equal(0.0)
    - Expected: block.settle() is false
    - Expected: block.lowest_frequency(1000.0).is_none() is true
    - Expected: block.shift[0] equals `0.0`
+- Corners, sides and axes that do not exist
+   - Expected: block.hold(12, 0, 0.0) or block.hold(-1, 0, 0.0) or block.hold(0, 3, 0.0) is false
+   - Expected: block.hold_side(6, 0, 0.0) or block.push_side(-1, 0, 1.0) or block.push_side(1, 3, 1.0) is false
+   - Expected: block.stress(2, 0, 0).len() equals `0`
 - Half of it is a hole: a load there has nowhere to go
    - Expected: block.settle() is false
 - Without that load the other half carries its own weight
@@ -315,7 +452,7 @@ expect(beam.shift[3 * beam.corner(0, 1, 1) + 1]).to_equal(0.0)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 24 lines folded for reproduction.
+Runnable source: 28 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -329,6 +466,10 @@ block.push_side(ELASTIC_X_HIGH, 0, 10.0)
 expect(block.settle()).to_equal(false)
 expect(block.lowest_frequency(1000.0).is_none()).to_equal(true)
 expect(block.shift[0]).to_equal(0.0)
+step("Corners, sides and axes that do not exist")
+expect(block.hold(12, 0, 0.0) or block.hold(-1, 0, 0.0) or block.hold(0, 3, 0.0)).to_equal(false)
+expect(block.hold_side(6, 0, 0.0) or block.push_side(-1, 0, 1.0) or block.push_side(1, 3, 1.0)).to_equal(false)
+expect(block.stress(2, 0, 0).len()).to_equal(0)
 step("Half of it is a hole: a load there has nowhere to go")
 for axis in 0..3: block.hold_side(ELASTIC_X_LOW, axis, 0.0)
 block.young[1] = 0.0
@@ -351,8 +492,8 @@ expect(block.settle()).to_equal(false)
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 8 |
-| Active scenarios | 8 |
+| Total scenarios | 12 |
+| Active scenarios | 12 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

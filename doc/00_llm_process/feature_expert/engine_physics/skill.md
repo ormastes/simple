@@ -218,5 +218,9 @@ Template: `.spipe/spipe/doc/00_llm_process/template/feature_skill.md`
   modulus per cell (0 is a hole). Deflection, stress and lowest natural frequency.
 - The cells have Wilson's bending modes. Without them a beam one cell high is several times
   too stiff. Keep `elastic_cell` exact for constant stress: the rod and shear cases check it.
+- Solved directly (`factor`, `find_line`) up to `MAX_BAND_WORK`, by conjugate gradients
+  above it. Gradients alone called a hinged, swinging block solved and refused sheet metal.
+  The number of negative pivots proves that no lower frequency exists; inverse iteration
+  alone found a wrong mode.
 - Gel and rubber under large strain need another material law; this solver does not do them.
 - Manual and cases: `test/03_system/engine/physics_3d/elastic3d_manual_spec.spl`.
