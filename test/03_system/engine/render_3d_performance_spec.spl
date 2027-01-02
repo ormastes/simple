@@ -15,7 +15,8 @@ This manual is for people who draw 3D scenes with the engine and want them fast.
 1. Put a camera, a light and meshes into a node store and a component registry.
 2. Draw with ForwardRenderer3D for Phong and unlit materials, or with
    ReferenceRenderer3D for physically based ones.
-3. Read `vertices_shaded` and `pixels_tested`, or `pixels_shaded`, after a frame.
+3. Read `vertices_shaded` and `pixels_tested`, or `meshes_drawn` and `pixels_shaded`, after
+   a frame.
 4. Time a native build with test/05_perf/graphics_3d/bench_forward_reference_3d.spl.
 
 ## Compatibility and limitations
@@ -32,6 +33,7 @@ Timings from an interpreted run say nothing about a compiled program.
 |---|---|---|
 | `vertices_shaded` near three times the triangle count | Triangles do not share vertices | Index the mesh so that neighbours use the same vertex |
 | `pixels_tested` far above the size of the image | Forward meshes cover each other | Use ReferenceRenderer3D, which shades only what is visible, or leave hidden meshes out |
+| `meshes_drawn` near the number of all meshes | One mesh holds much that is out of view | Split large meshes; a mesh is skipped only when all of it is outside the view |
 | `pixels_shaded` is 0 | Nothing is in front of the camera | The camera looks along +Z; check positions and the near plane |
 | An empty image | The scene was drawn without its camera node | Pass the node that carries the Camera component |
 """
@@ -44,7 +46,7 @@ Timings from an interpreted run say nothing about a compiled program.
 use std.spec.{describe, it, expect, step}
 use std.common.engine.color.{EngineColor}
 use std.common.engine.ids.{NodeId}
-use std.common.engine.math3d.{Transform3D, Vec3}
+use std.common.engine.math3d.{Quaternion, Transform3D, Vec3}
 use std.common.engine.units.{Angle}
 use std.nogc_async_mut.engine.component.camera3d.{Camera3DData}
 use std.nogc_async_mut.engine.component.mesh.{MeshData, Vertex3D, compute_aabb, create_cube, create_sphere, directional_light}
@@ -276,6 +278,51 @@ describe "3D rendering performance":
         expect(one.pixels_shaded).to_equal(SIZE * SIZE)
         expect(seven.pixels_shaded).to_equal(one.pixels_shaded)
         expect(count_differences(image_of(one), image_of(seven))).to_equal(NO_PIXELS)
+
+    it "goes through the meshes in view only, and draws the same picture":
+        # @req REQ-RENDER3D-PERF-007
+        step("Put one ball in front of the camera and draw it with physically based lighting")
+        var scene = scene_with_camera_and_sun()
+        val ball = create_sphere(1.0, 16, 8)
+        put_mesh(scene, ball, pbr_material(EngineColor.red(), 0.0, 0.5), Vec3(x: 0.0, y: 0.0, z: 5.0))
+        val alone = draw_reference(scene)
+        step("Add one ball behind the camera, one beyond its range and one on each of the four sides")
+        for at in [Vec3(x: 0.0, y: 0.0, z: -5.0), Vec3(x: 0.0, y: 0.0, z: 150.0), Vec3(x: 9.0, y: 0.0, z: 5.0),
+                   Vec3(x: -9.0, y: 0.0, z: 5.0), Vec3(x: 0.0, y: 9.0, z: 5.0), Vec3(x: 0.0, y: -9.0, z: 5.0)]:
+            put_mesh(scene, ball, pbr_material(EngineColor.red(), 0.0, 0.5), at)
+        val crowd = draw_reference(scene)
+        # @capture(exec)
+        step("Read meshes_drawn: one of seven, and not a pixel differs")
+        print "meshes={crowd.objects.len()} meshes_drawn={crowd.meshes_drawn}"
+        expect(crowd.meshes_drawn).to_equal(ONE_MESH)
+        expect(crowd.pixels_shaded).to_be_greater_than(NO_PIXELS)
+        expect(count_differences(image_of(alone), image_of(crowd))).to_equal(NO_PIXELS)
+        step("Add a ball at the edge, and one whose stored bounding box is out of date: both are drawn")
+        put_mesh(scene, ball, pbr_material(EngineColor.red(), 0.0, 0.5), Vec3(x: 3.0, y: 0.0, z: 5.0))
+        val stale = MeshData(vertices: ball.vertices, indices: ball.indices, aabb_min: Vec3(x: 90.0, y: 0.0, z: 0.0), aabb_max: Vec3(x: 91.0, y: 1.0, z: 1.0))
+        put_mesh(scene, stale, pbr_material(EngineColor.white(), 0.0, 0.5), Vec3(x: 0.0, y: 0.0, z: 3.0))
+        val more = draw_reference(scene)
+        expect(more.meshes_drawn).to_equal(3)
+        expect(more.pixels_shaded).to_be_greater_than(crowd.pixels_shaded)
+
+    it "never skips a flat mesh that lies exactly on the edge of the range":
+        # @req REQ-RENDER3D-PERF-007
+        step("Turn the camera in 60 steps, each time with a card exactly at its far plane, 100 units away")
+        var drawn = 0
+        for k in 0..60:
+            var scene = scene_with_camera_and_sun()
+            val turn = Quaternion.from_axis_angle(Vec3(x: 0.3, y: 1.0, z: 0.1).normalized(), Angle(radians: 0.1 * k.to_f64()))
+            scene.nodes.set_rotation(scene.camera, turn)
+            val node = scene.nodes.create_node("card")
+            scene.nodes.set_rotation(node, turn)
+            scene.nodes.set_position(node, turn.rotate_vector(Vec3(x: 0.0, y: 0.0, z: 100.0)))
+            val card = flat_triangle(Vec3(x: -1.0, y: -1.0, z: 0.0), Vec3(x: 1.0, y: -1.0, z: 0.0), Vec3(x: 0.0, y: 1.0, z: 0.0))
+            scene.components.attach(node, Component3D.Mesh(mesh: card, material: pbr_material(EngineColor.red(), 0.0, 0.5)))
+            var renderer = ReferenceRenderer3D.create(4, 4)
+            renderer.render_scene(scene.nodes, scene.components, scene.camera)
+            drawn = drawn + renderer.meshes_drawn
+        step("Rounding puts it a hair inside or outside. It counts as in view every time")
+        expect(drawn).to_equal(60)
 
     it "ignores invalid and invisible triangles without spending pixels":
         # @req REQ-RENDER3D-PERF-006
