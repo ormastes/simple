@@ -18,6 +18,7 @@ worker orchestration, and the `ormastes/simply` release-tag CI status receiver.
   - `src/lib/common/contracts/ci/record_v1.spl` — one strict canonical SDN mapping per record: exact fields, no unknown field, bytes equal their re-encoding, 64 KiB limit.
   - `src/lib/common/contracts/ci/result_v1.spl` — `CIResultV1` (pass or fail, mode `central` only), its signed envelope, and the DSSE pre-authentication bytes that are signed.
   - `src/lib/common/contracts/ci/trust_bundle_v1.spl` — `CiTrustBundleV1`: installed public keys with one purpose each, status, generation and validity.
+  - `src/lib/common/ci/verify_v1.spl` — pure offline verifier `ci_verify_result_v1`. It refuses a bundle that is not authentic for the expected project, job, attempt, nonce and revision; reports a revoked, retired, expired or stale one as `Ineligible`; and keeps an authentic fail a fail. The caller supplies the time, the installed trust bundle and the expectation. Its specs carry `# @jit_spec_entry`: the full field and signature-byte matrix takes seconds under JIT and minutes interpreted.
   - `test/fixtures/ci/signed_result_fixture_v1.spl` — golden bytes made outside Simple with the published RFC 8032 keys. Test only.
 - **4-set Cache Gateway (PR #22861, `c30f4eb5c35c`):**
   - `src/app/cache_gateway/{gateway,sets,publish,request,main}.spl` — retained sets `main_1`/`main_2`/`release_1`/`release_2`, atomic swap, rollback, active-reader lease protection, fail-closed GC, branch TTL pruning, Mode A publish.
