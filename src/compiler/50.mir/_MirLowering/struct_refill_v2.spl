@@ -37,6 +37,7 @@ use compiler.mir._MirLowering.returned_struct_owner_token_v1.*
 use compiler.mir._MirLowering.function_lowering.*
 use compiler.mir._MirLowering.native_trait_registration.*
 use compiler.mir._MirLoweringStmts.value_copy_resources_v1.*
+use compiler.mir._MirLoweringExpr.expr_casts_and_units_v1.*
 use compiler.mir._MirLoweringExpr.expr_equality_and_boxing_v1.*
 use compiler.mir._MirLoweringExpr.expr_runtime_decode_v1.*
 use compiler.mir._MirLoweringExpr.expr_field_provenance_v1.*
@@ -315,13 +316,14 @@ impl MirLowering:
                     case _: false
             case _: false
 
-    me rsf_ix_index_use_safe_v4(ix: RsfBodyIndexV1, parents: [i64], idx_node: i64, elem_layout: text) -> (bool, bool):
+    me rsf_ix_index_use_safe_v4(fn_: HirFunction, ix: RsfBodyIndexV1, parents: [i64], idx_node: i64, elem_layout: text) -> (bool, bool):
         """Return `(safe, used_s4)` for an `Index(container, k)` node at `idx_node`:
         - `(true, false)` when Step-3 non-borrowing (`c[k] = ...` or `c[k].f...` scalar leaf).
         - `(true, true)` under AOT M6 value ownership when `elem_layout` is a non-recursive
           refillable value struct and `idx_node`'s immediate parent copies or owns the element
-          (`val`/`var` Let binding via `rsf_should_copy_val_container_record_v4`, plain Assign RHS,
-          `ArrayLit`, `DictLit`, `push`/`insert` value arg, or `Return`/tail)."""
+          (`val`/`var` non-trait Let binding via `rsf_should_copy_val_container_record_v4`, plain
+          Assign RHS, `ArrayLit`, `DictLit`, `push`/`insert` value arg, or concrete-struct `Return`,
+          excluding implicit block/function tails)."""
         if self.rsf_ix_index_use_no_borrow_v3(ix, parents, idx_node, elem_layout):
             return (true, false)
         if not self.m6_value_ownership_enabled_v1() or self.m6_in_pointer_identity_context_v1():
@@ -340,6 +342,8 @@ impl MirLowering:
                 match gst.kind:
                     case HirStmtKind.Let(_, ltype_opt, _):
                         if val lt = ltype_opt:
+                            if self.native_trait_value_type(lt):
+                                return (false, false)
                             match lt.kind:
                                 case HirTypeKind.Optional(_) | HirTypeKind.Result(_, _) | HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
                                     return (false, false)
@@ -350,8 +354,16 @@ impl MirLowering:
                     case _: (false, false)
             case HirNode.Expr(gex):
                 match gex.kind:
-                    case HirExprKind.ArrayLit(_, _) | HirExprKind.Return(_):
+                    case HirExprKind.ArrayLit(_, _):
                         (true, true)
+                    case HirExprKind.Return(_):
+                        if rsf_ix_has_lambda_v1(ix):
+                            return (false, false)
+                        val ret_layout = self.rsf_value_struct_layout_key_v1(fn_.return_type)
+                        if ret_layout == "" or self.class_type_names.contains(ret_layout) or self.mir_layout_or_runtime_key_is_enum(ret_layout) or self.layout_is_unit_v1(ret_layout):
+                            return (false, false)
+                        val ret_matches = ret_layout == elem_layout or self.declared_struct_layout_key(ret_layout) == self.declared_struct_layout_key(elem_layout)
+                        (ret_matches, ret_matches)
                     case HirExprKind.DictLit(dentries, _, _):
                         var is_val = false
                         for dp in dentries:
@@ -386,7 +398,7 @@ impl MirLowering:
             ai = ai + 1
         matched == 1
 
-    me rsf_deep_refill_uses_safe_v4(ix: RsfBodyIndexV1, sid: i64, layout: text) -> (bool, bool):
+    me rsf_deep_refill_uses_safe_v4(fn_: HirFunction, ix: RsfBodyIndexV1, sid: i64, layout: text) -> (bool, bool):
         """Step Four extension of `rsf_deep_refill_uses_safe_v2`: returns `(safe, used_s4)`.
         Admits copy-on-read whole-element indexing (`val b = q.items[0]`, `val b = qd.m[k]`)
         and verified non-mutating/non-escaping call borrows (`peek_list(q.items)`,
@@ -464,7 +476,7 @@ impl MirLowering:
                                     match pexpr.kind:
                                         case HirExprKind.Index(ibase, _):
                                             if rsf_same_place_v1(ibase, chain) and i == first_expr:
-                                                val ichk = self.rsf_ix_index_use_safe_v4(ix, parents, p, elem_l)
+                                                val ichk = self.rsf_ix_index_use_safe_v4(fn_, ix, parents, p, elem_l)
                                                 if ichk.0:
                                                     slist_use_ok = true
                                                     if ichk.1:
@@ -496,7 +508,7 @@ impl MirLowering:
                                                 if dinfo.1 == "":
                                                     dict_use_ok = true
                                                 else:
-                                                    val dchk = self.rsf_ix_index_use_safe_v4(ix, parents, p, dinfo.1)
+                                                    val dchk = self.rsf_ix_index_use_safe_v4(fn_, ix, parents, p, dinfo.1)
                                                     if dchk.0:
                                                         dict_use_ok = true
                                                         if dchk.1:
@@ -753,7 +765,7 @@ impl MirLowering:
             if self.rsf_elem_struct_only_scalar_or_text_v1(layout):
                 slots.push(":" + layout)
             elif self.rsf_struct_deep_refill_ok_v2(layout, 0, []):
-                val deep_chk = self.rsf_deep_refill_uses_safe_v4(ix, sid, layout)
+                val deep_chk = self.rsf_deep_refill_uses_safe_v4(fn_, ix, sid, layout)
                 if deep_chk.0:
                     slots.push(if deep_chk.1: ":" + layout + "#deep4" else: ":" + layout + "#deep")
         val field_stores = if made_here and whole_stores == 0: stored.keys() else: []
@@ -2712,7 +2724,7 @@ impl MirLowering:
                             match pexpr.kind:
                                 case HirExprKind.Index(ibase, _):
                                     if rsf_bare_symbol_v1(ibase) == sid and i == first_expr and not rsf_ix_mentioned_v1(ix, ix.end[i], ix.end[p], sid):
-                                        val ichk = self.rsf_ix_index_use_safe_v4(ix, parents, p, val_layout)
+                                        val ichk = self.rsf_ix_index_use_safe_v4(fn_, ix, parents, p, val_layout)
                                         if ichk.0:
                                             safe_uses = safe_uses + 1
                                             if ichk.1:
@@ -3024,6 +3036,8 @@ impl MirLowering:
         if not self.is_runtime_value_local(init_local.id):
             return false
         if val lt = let_type_opt:
+            if self.native_trait_value_type(lt):
+                return false
             match lt.kind:
                 case HirTypeKind.Optional(_) | HirTypeKind.Result(_, _) | HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
                     return false
@@ -3072,7 +3086,7 @@ impl MirLowering:
             case _: ()
         ""
 
-    me rsf_ix_struct_array_step4_uses_v4(ix: RsfBodyIndexV1, sid: i64, elem_layout: text) -> (i64, i64):
+    me rsf_ix_struct_array_step4_uses_v4(fn_: HirFunction, ix: RsfBodyIndexV1, sid: i64, elem_layout: text) -> (i64, i64):
         """Count `(whole_elem_reads, borrowing_call_args)` on `[Struct]` local `sid` under M6."""
         if not self.m6_value_ownership_enabled_v1() or elem_layout == "" or rsf_buffer_only_layout_v1(elem_layout) or elem_layout == RSF_TRAIT_LAYOUT_V1:
             return (0, 0)
@@ -3092,7 +3106,7 @@ impl MirLowering:
                         match iexpr.kind:
                             case HirExprKind.Index(ibase, iidx):
                                 if rsf_bare_symbol_v1(ibase) == sid and not rsf_is_range_expr_v1(iidx) and rsf_count_symbol_mentions_expr_v1(iidx, sid) == 0:
-                                    val ichk = self.rsf_ix_index_use_safe_v4(ix, parents, i, elem_layout)
+                                    val ichk = self.rsf_ix_index_use_safe_v4(fn_, ix, parents, i, elem_layout)
                                     if ichk.0 and ichk.1:
                                         elem_reads = elem_reads + 1
                             case _: ()

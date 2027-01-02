@@ -1,0 +1,84 @@
+# Reproducer spec for TODO #923:
+# 1. Surface declaration intent projection for `@sffi(...) resource Name`
+#    (previously failed Phase 2 surface build with
+#    "source declaration typed target name mismatches its original node").
+# 2. `MirBuilder.resource_closed_in_block_v1` across `CallTerminator` call edges
+#    (previously bailed unconditionally on any `CallTerminator`).
+# 3. `MirBuilder.resource_closed_in_block_v1` across loop backedges
+#    (previously bailed unconditionally whenever `block.id.id >= target`).
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.declaration_intent_v1.{parser_declaration_intent_index_v1}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir_data.*
+
+fn _repro_builder(name: text) -> MirBuilder:
+    var b = MirBuilder.new()
+    b.begin_function(
+        SymbolId(id: 923),
+        name,
+        MirSignature(params: [], return_type: MirType.unit(), is_variadic: false),
+        Span.empty()
+    )
+    b
+
+fn _dummy_call_fn() -> MirOperand:
+    MirOperand(
+        kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_noop"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
+        ),
+        call_origin: MirCallOrigin.Foreign
+    )
+
+describe "TODO #923 reproducer: resource surface intent, call edges, and loops":
+    it "projects @sffi resource and pub resource declaration intents without target name mismatch":
+        val src = "@sffi(prefix: \"rt_io_file\", invalid: -1)\n" +
+            "resource File\n" +
+            "@sffi(prefix: \"rt_atomic_int\", sharing: wrapper)\n" +
+            "pub resource AtomicCounter\n"
+        val parsed = parse_full_frontend(src, "testdata/repro_923_surface.spl", "repro_923_surface", Logger(level: 0))
+        val indexed = parser_declaration_intent_index_v1(parsed.source_declaration_intents_v1)
+        expect(indexed.is_ok()).to_equal(true)
+        val mods = indexed.unwrap()
+        expect(mods["struct:File"]).to_equal("omitted")
+        expect(mods["struct:AtomicCounter"]).to_equal("public")
+
+    it "preserves proven resource closure across a CallTerminator whose result targets another local":
+        var b = _repro_builder("call_edge_preserve")
+        val owner = b.emit_const_int(1)
+        val other = b.emit_const_int(2)
+        val cont = b.new_block(Some("cont"))
+        b.emit_drop(owner)
+        b.set_terminator(MirTerminator.CallTerminator(
+            Some(other),
+            _dummy_call_fn(),
+            [],
+            cont,
+            None,
+            None,
+            None
+        ))
+        b.switch_to_block(cont)
+        expect(b.resource_closed_in_block_v1(owner)).to_equal(true)
+
+    it "preserves proven resource closure across a loop backedge when the loop does not replace it":
+        var b = _repro_builder("loop_pre_close")
+        val owner = b.emit_const_int(1)
+        val cond = b.emit_const_int(1)
+        val header = b.new_block(Some("header"))
+        val body = b.new_block(Some("body"))
+        val exit_bb = b.new_block(Some("exit"))
+        b.emit_drop(owner)
+        b.terminate_goto(header)
+        b.switch_to_block(header)
+        b.terminate_if(MirOperand(kind: MirOperandKind.Copy(cond)), body, exit_bb)
+        b.switch_to_block(body)
+        b.terminate_goto(header)
+        b.switch_to_block(body)
+        expect(b.resource_closed_in_block_v1(owner)).to_equal(true)
+        b.switch_to_block(exit_bb)
+        expect(b.resource_closed_in_block_v1(owner)).to_equal(true)
