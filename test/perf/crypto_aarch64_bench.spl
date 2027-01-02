@@ -6,6 +6,7 @@
 #   - sha256_bytes (1 KiB, 16 KiB)
 #   - sha512_bytes (1 KiB, 16 KiB)
 #   - aes256_gcm_encrypt (1 KiB, 16 KiB)
+#   - chacha20_poly1305_encrypt (1 KiB, 16 KiB)
 
 extern fn rt_time_monotonic_ns() -> i64
 
@@ -13,7 +14,9 @@ use std.common.hash.xxh3.{xxh3_128_hex}
 use std.common.crypto.blake3.{blake3_hash}
 use std.common.crypto.sha256.{sha256_bytes}
 use std.common.crypto.sha512.{sha512_bytes}
-use std.common.crypto.aes_gcm.{aes256_gcm_encrypt}
+use std.common.crypto.aes_gcm.{aes256_gcm_encrypt, aes256_gcm_decrypt, AesGcmResult}
+use std.common.crypto.chacha20_poly1305.{chacha20_poly1305_encrypt, chacha20_poly1305_decrypt, Chacha20Poly1305Result}
+use std.common.crypto.constant_time.{constant_time_compare_bytes}
 
 fn _make_buf(n: i64) -> [u8]:
     var out: [u8] = []
@@ -88,16 +91,39 @@ fn _bench_sha512(buf: [u8], iters: i64) -> i64:
         print "impossible"
     t1 - t0
 
-fn _bench_aes256_gcm(buf: [u8], iters: i64) -> i64:
+fn _aead_encrypt(chacha: bool, key: [u8], nonce: [u8], buf: [u8], aad: [u8]) -> [u8]:
+    if chacha:
+        return chacha20_poly1305_encrypt(key, nonce, buf, aad)
+    aes256_gcm_encrypt(key, nonce, buf, aad)
+
+fn _bench_aead(buf: [u8], iters: i64, chacha: bool) -> i64:
     val key = _key32()
     val nonce = _nonce12()
     val aad = _aad16()
-    val warm = aes256_gcm_encrypt(key, nonce, buf, aad)
+    val warm = _aead_encrypt(chacha, key, nonce, buf, aad)
+    val expected_len = buf.len() + 16
+    if warm.len() != expected_len:
+        panic("AEAD warmup returned an invalid sealed length")
+    val ciphertext = warm.slice(0, buf.len() as i64)
+    val tag = warm.slice(buf.len() as i64, expected_len as i64)
+    var opened: [u8] = []
+    if chacha:
+        match chacha20_poly1305_decrypt(key, nonce, ciphertext, aad, tag):
+            case Chacha20Poly1305Result.Ok(data): opened = data
+            case Chacha20Poly1305Result.Err(reason): panic(reason)
+    else:
+        match aes256_gcm_decrypt(key, nonce, ciphertext, aad, tag):
+            case AesGcmResult.Ok(data): opened = data
+            case AesGcmResult.Err(reason): panic(reason)
+    if not constant_time_compare_bytes(opened, buf):
+        panic("AEAD warmup failed plaintext verification")
     var sink: i64 = warm[0] as i64
     val t0 = rt_time_monotonic_ns()
     var i: i64 = 0
     while i < iters:
-        val ct = aes256_gcm_encrypt(key, nonce, buf, aad)
+        val ct = _aead_encrypt(chacha, key, nonce, buf, aad)
+        if ct.len() != expected_len:
+            panic("AEAD encryption returned an invalid sealed length")
         sink = sink + (ct[0] as i64)
         i = i + 1
     val t1 = rt_time_monotonic_ns()
@@ -125,5 +151,7 @@ fn main():
     _report_row("sha256", 16384, 50, _bench_sha256(b16k, 50))
     _report_row("sha512", 1024, 200, _bench_sha512(b1k, 200))
     _report_row("sha512", 16384, 50, _bench_sha512(b16k, 50))
-    _report_row("aes-256-gcm", 1024, 50, _bench_aes256_gcm(b1k, 50))
-    _report_row("aes-256-gcm", 16384, 10, _bench_aes256_gcm(b16k, 10))
+    _report_row("aes-256-gcm", 1024, 50, _bench_aead(b1k, 50, false))
+    _report_row("chacha20-poly1305", 1024, 50, _bench_aead(b1k, 50, true))
+    _report_row("aes-256-gcm", 16384, 10, _bench_aead(b16k, 10, false))
+    _report_row("chacha20-poly1305", 16384, 10, _bench_aead(b16k, 10, true))
