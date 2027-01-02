@@ -30496,10 +30496,16 @@ int32_t rt_sysctlbyname_i32(int64_t name) {
 #endif
 }
 
+/* Bytes of one vector register, 0 without the V extension. On Linux the kernel
+ * says whether it is there, so a build without V (rv64gc) measures it too. */
 int32_t rt_riscv_read_vlenb(void) {
-#if defined(__riscv) && defined(__riscv_vector)
+#if defined(__riscv) && (defined(__riscv_vector) || defined(__linux__))
+#if !defined(__riscv_vector)
+    if (!rt_riscv_has_v_ext()) return 0;
+#endif
     uintptr_t value = 0;
-    __asm__ volatile("csrr %0, vlenb" : "=r"(value));
+    /* 0xc22 is vlenb; the assembler knows the name only when V is enabled. */
+    __asm__ volatile("csrr %0, 0xc22" : "=r"(value));
     return value <= INT32_MAX ? (int32_t)value : 0;
 #else
     return 0;

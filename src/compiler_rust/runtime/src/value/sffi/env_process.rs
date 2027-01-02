@@ -2498,17 +2498,22 @@ pub extern "C" fn rt_sysctlbyname_i32(name: RuntimeValue) -> i32 {
     }
 }
 
-/// Read the RISC-V vector-register byte width when compiled for V support.
+/// Bytes of one RISC-V vector register, 0 without the V extension. On Linux the
+/// kernel says whether it is there, so a build without V measures it too.
 #[no_mangle]
 pub extern "C" fn rt_riscv_read_vlenb() -> i32 {
-    #[cfg(all(target_arch = "riscv64", target_feature = "v"))]
+    #[cfg(all(target_arch = "riscv64", any(target_feature = "v", target_os = "linux")))]
     {
+        if !cfg!(target_feature = "v") && !rt_riscv_has_v_ext() {
+            return 0;
+        }
         let value: usize;
-        // SAFETY: this block is compiled only for targets with the V extension.
-        unsafe { core::arch::asm!("csrr {value}, vlenb", value = out(reg) value) };
+        // SAFETY: V is there, by the target or by AT_HWCAP. 0xc22 is vlenb; the
+        // assembler knows the name only when V is enabled.
+        unsafe { core::arch::asm!("csrr {value}, 0xc22", value = out(reg) value) };
         i32::try_from(value).unwrap_or(0)
     }
-    #[cfg(not(all(target_arch = "riscv64", target_feature = "v")))]
+    #[cfg(not(all(target_arch = "riscv64", any(target_feature = "v", target_os = "linux"))))]
     {
         0
     }
