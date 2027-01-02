@@ -21,11 +21,11 @@ use compiler.mir_opt.pattern.rule_engine.{get_eligible_rules_for_function}
 use std.common.crypto.sha256.{sha256_text}
 use std.common.exec_contract.host_operation.{HostOperation}
 use std.common.exec_contract.function_unit.{
-    ExecLanguage, FunctionUnit, RecoveryCapability, TierEligibility, function_unit_eligibility
+    ExecTier, FunctionUnit, RecoveryCapability, TierEligibility
 }
 use std.common.exec_contract.profile_key.{ProfileKey}
 use std.common.exec_contract.hotspot_service.{
-    SharedExecTier, SharedHotspotDecision, HotspotService
+    SharedExecTier, SharedHotspotDecision, HotspotService, BenefitTable, CompileCostEstimate
 }
 
 # Native JIT externs — bridge to Rust LocalExecutionManager (Cranelift)
@@ -93,7 +93,6 @@ fn _tiered_jit_time_now_micros_raw() -> i64:
 # flat `hotspot_service` SoA arrays with 100% per-instance isolation.
 
 var _tj_active_nonempty: i64 = 0
-var _tj_any_exec_unit_registered: bool = false
 var _tj_any_backedge: bool = false
 
 var _tj_mru_name: text = ""
@@ -203,12 +202,11 @@ class TieredJitManager:
     config: TieredJitConfig
     profiles: Dict<text, FunctionProfile>
     compile_failed: Dict<text, text>
-    hot_call_counts: Dict<text, i64>
     native_ready: Dict<text, bool>
-    fn_tiers: Dict<text, JitTier>
-    profile_keys: Dict<text, ProfileKey>
     profile_slots: Dict<text, i64>
     hotspot_service: HotspotService
+    named_unit: FunctionUnit
+    sourceless_unit: FunctionUnit
     cache_witnesses: Dict<text, JitCacheWitnessV1>
     persistent_failures: Dict<text, text>
     persistent_failure_providers: Dict<text, text>
@@ -235,12 +233,11 @@ class TieredJitManager:
             config: config,
             profiles: {},
             compile_failed: {},
-            hot_call_counts: {},
             native_ready: {},
-            fn_tiers: {},
-            profile_keys: {},
             profile_slots: {},
             hotspot_service: jit_hotspot_shared_service_create(config),
+            named_unit: jit_hotspot_named_unit(true),
+            sourceless_unit: jit_hotspot_named_unit(false),
             cache_witnesses: {},
             persistent_failures: {},
             persistent_failure_providers: {},
@@ -520,74 +517,83 @@ class TieredJitManager:
             self.jit_creations = self.jit_creations + 1
         self.jit_handle
 
-    me _register_in_hotspot_service(p: FunctionProfile):
-        if not self.profile_keys.has(p.name):
-            val idx = self.hotspot_service.keys.len()
-            val was_empty = self.hotspot_service.calls_by_slot.len() == 0
-            val unit = jit_hotspot_profile_to_unit(p, idx)
-            val key = jit_hotspot_profile_key(p, idx, ExecLanguage.Simple, self.hotspot_service.current_epoch)
-            val adm = self.hotspot_service.register_unit(unit, key, RecoveryCapability.LocalSlowPath, [])
-            if adm == "":
-                if was_empty and self.hotspot_service.calls_by_slot.len() > 0:
-                    _tj_active_nonempty = _tj_active_nonempty + 1
-                    if _tj_active_nonempty > 1:
-                        _tj_clear_mru()
-                self.profile_keys[p.name] = key
-                self.profile_slots[p.name] = self.hotspot_service.slot_of(key)
+    # Name-level APIs reach counters through `profile_slots` only; the slot holds
+    # the key. The key's module id is the source's content identity, so a changed
+    # function gets a new key. Baseline code makes no assumption that can break,
+    # so the unit needs no recovery mechanism. -1 when the service is full.
+    me _register_profile(name: text, source: text, specialized_source: text, var_facts: JitVarOptimizationFacts) -> i64:
+        val was_empty = self.hotspot_service.calls_by_slot.len() == 0
+        val unit = if source == "": self.sourceless_unit else: self.named_unit
+        val key = jit_hotspot_profile_key(source, self.hotspot_service.keys.len(), self.hotspot_service.current_epoch)
+        val slot = self.hotspot_service.observe_unit(unit, key, RecoveryCapability.NoRecovery)
+        self._note_first_slot(was_empty)
+        self.profiles[name] = FunctionProfile(name: name, call_count: 0, tier: JitTier.Interpreted, compile_time_ms: 0.0, source: source, typed_mir: false, hotspot_specialized_source: specialized_source, hotspot_semantic_proof: false, var_facts: var_facts)
+        self.profile_slots[name] = slot
+        slot
+
+    fn _note_first_slot(was_empty: bool):
+        if was_empty and self.hotspot_service.calls_by_slot.len() > 0:
+            _tj_active_nonempty = _tj_active_nonempty + 1
+            if _tj_active_nonempty > 1:
+                _tj_clear_mru()
 
     # Registration records observations and source, not completed analyses.
-    # Preserve legacy signatures while treating their Boolean claims as hints.
+    # A changed source replaces the function: its native code is invalidated and
+    # the new body has its own key, counters and compile attempt, in the same slot.
+    # The records are changed in place: the seed keeps every struct it copies.
     me register_function(name: text, source: text):
         if not self.profiles.has(name):
-            var p = FunctionProfile(name: name, call_count: 0, tier: JitTier.Interpreted, compile_time_ms: 0.0, source: source, typed_mir: false, safe_deopt: false, hotspot_specialized_source: "", hotspot_semantic_proof: false, var_facts: jit_var_optimization_facts_none())
-            self.profiles[name] = p
-            self.hot_call_counts[name] = 0
-            self.fn_tiers[name] = JitTier.Interpreted
-            self._register_in_hotspot_service(p)
+            self._register_profile(name, source, "", jit_var_optimization_facts_none())
+            return
+        val registered = self.profiles[name].source
+        if registered == source:
+            return
+        val slot = self.profile_slots[name] ?? -1
+        if slot >= 0:
+            val module_id = jit_hotspot_module_id(source)
+            # A failed compile released the source; its key still identifies it.
+            if registered == "" and self.hotspot_service.keys[slot].module_id == module_id:
+                return
+            _tj_clear_mru()
+            if self.native_ready.has(name):
+                self.invalidate_function(name, "source-changed")
+            self.compile_failed.remove(name)
+            self.hotspot_service.replace_module(slot, module_id)
+            if registered == "" or source == "":
+                self.hotspot_service.units[slot] = if source == "": self.sourceless_unit else: self.named_unit
+        self.profiles[name].source = source
+        self.profiles[name].hotspot_specialized_source = ""
+        self.profiles[name].var_facts = jit_var_optimization_facts_none()
+        self.profiles[name].compile_time_ms = 0.0
 
-    me register_function_with_hotspot_facts(name: text, source: text, typed_mir: bool, safe_deopt: bool):
+    # The registrations below carry advisory analyses. Their Boolean claims are
+    # hints only, and they never replace a source that is already registered.
+    me register_function_with_hotspot_facts(name: text, source: text, typed_mir: bool):
         if not self.profiles.has(name):
-            var p = FunctionProfile(name: name, call_count: 0, tier: JitTier.Interpreted, compile_time_ms: 0.0, source: source, typed_mir: false, safe_deopt: false, hotspot_specialized_source: "", hotspot_semantic_proof: false, var_facts: jit_var_optimization_facts_none())
-            self.profiles[name] = p
-            self.hot_call_counts[name] = 0
-            self.fn_tiers[name] = JitTier.Interpreted
-            self._register_in_hotspot_service(p)
+            self._register_profile(name, source, "", jit_var_optimization_facts_none())
 
-    me register_function_with_var_hotspot_facts(name: text, source: text, typed_mir: bool, safe_deopt: bool, var_facts: JitVarOptimizationFacts):
+    me register_function_with_var_hotspot_facts(name: text, source: text, typed_mir: bool, var_facts: JitVarOptimizationFacts):
         if not self.profiles.has(name):
-            var p = FunctionProfile(name: name, call_count: 0, tier: JitTier.Interpreted, compile_time_ms: 0.0, source: source, typed_mir: false, safe_deopt: false, hotspot_specialized_source: "", hotspot_semantic_proof: false, var_facts: var_facts)
-            self.profiles[name] = p
-            self.hot_call_counts[name] = 0
-            self.fn_tiers[name] = JitTier.Interpreted
-            self._register_in_hotspot_service(p)
+            self._register_profile(name, source, "", var_facts)
 
     me register_function_with_hotspot_specialization(
         name: text,
         source: text,
         typed_mir: bool,
-        safe_deopt: bool,
         specialized_source: text,
         semantic_proof: bool
     ):
         if not self.profiles.has(name):
-            var p = FunctionProfile(name: name, call_count: 0, tier: JitTier.Interpreted, compile_time_ms: 0.0, source: source, typed_mir: false, safe_deopt: false, hotspot_specialized_source: specialized_source, hotspot_semantic_proof: false, var_facts: jit_var_optimization_facts_none())
-            self.profiles[name] = p
-            self.hot_call_counts[name] = 0
-            self.fn_tiers[name] = JitTier.Interpreted
-            self._register_in_hotspot_service(p)
+            self._register_profile(name, source, specialized_source, jit_var_optimization_facts_none())
 
+    # An exec unit is reached by its key. `debug_name` is diagnostic only, so it
+    # never takes over the counters of a function registered by name.
     me register_exec_unit(unit: FunctionUnit, key: ProfileKey, recovery: RecoveryCapability, bound: [HostOperation]) -> text:
         val was_empty = self.hotspot_service.calls_by_slot.len() == 0
+        # Registering a known key again invalidates it, also for a cached name.
+        _tj_clear_mru()
         val adm = self.hotspot_service.register_unit(unit, key, recovery, bound)
-        if adm == "":
-            _tj_any_exec_unit_registered = true
-            if was_empty and self.hotspot_service.calls_by_slot.len() > 0:
-                _tj_active_nonempty = _tj_active_nonempty + 1
-                if _tj_active_nonempty > 1:
-                    _tj_clear_mru()
-            if unit.debug_name != "":
-                self.profile_keys[unit.debug_name] = key
-                self.profile_slots[unit.debug_name] = self.hotspot_service.slot_of(key)
+        self._note_first_slot(was_empty)
         adm
 
     me record_key_call(key: ProfileKey) -> SharedHotspotDecision:
@@ -601,16 +607,13 @@ class TieredJitManager:
 
     me record_backedge(name: text, count: i64) -> SharedHotspotDecision:
         _tj_any_backedge = true
-        val slot = self.profile_slots[name] ?? -1
-        if slot >= 0:
-            val decision = self.hotspot_service.record_backedge_slot(slot, count)
-            self.hot_call_counts[name] = decision.total_hotness
-            if _tj_active_nonempty == 1 and name == _tj_mru_name and _tj_mru_slot == slot:
-                _tj_mru_count = decision.total_hotness
-            return decision
-        val fallback_p = FunctionProfile(name: name, call_count: 0, tier: JitTier.Interpreted, compile_time_ms: 0.0, source: "", typed_mir: false, safe_deopt: false, hotspot_specialized_source: "", hotspot_semantic_proof: false, var_facts: jit_var_optimization_facts_none())
-        val key = jit_hotspot_profile_key(fallback_p, 0, ExecLanguage.Simple, self.hotspot_service.current_epoch)
-        self.hotspot_service.record_backedge(key, count)
+        var slot = self.profile_slots[name] ?? -1
+        if slot < 0 and not self.profiles.has(name):
+            slot = self._register_profile(name, "", "", jit_var_optimization_facts_none())
+        val decision = self.hotspot_service.record_backedge_slot(slot, count)
+        if _tj_active_nonempty == 1 and name == _tj_mru_name and _tj_mru_slot == slot:
+            _tj_mru_count = decision.total_hotness
+        decision
 
     fn get_shared_tier(name: text) -> SharedExecTier:
         val slot = self.profile_slots[name] ?? -1
@@ -621,12 +624,10 @@ class TieredJitManager:
     fn get_shared_tier_for_key(key: ProfileKey) -> SharedExecTier:
         self.hotspot_service.get_tier(key)
 
-    fn get_unit_eligibility(name: text, recovery: RecoveryCapability) -> TierEligibility:
-        if self.profile_keys.has(name):
-            return self.hotspot_service.eligibility_for_key(self.profile_keys[name])
-        if self.profiles.has(name):
-            val unit = jit_hotspot_profile_to_unit(self.profiles[name], 0)
-            return function_unit_eligibility(unit, recovery)
+    fn get_unit_eligibility(name: text) -> TierEligibility:
+        val slot = self.profile_slots[name] ?? -1
+        if slot >= 0:
+            return self.hotspot_service.eligibility_for_key(self.hotspot_service.keys[slot])
         TierEligibility(max_tier: ExecTier.Interpreter, reason: "unit-not-registered")
 
     me invalidate_key(key: ProfileKey, reason: text):
@@ -635,21 +636,20 @@ class TieredJitManager:
 
     me invalidate_function(name: text, reason: text):
         _tj_clear_mru()
-        if self.profile_keys.has(name):
-            self.hotspot_service.invalidate(self.profile_keys[name], reason)
+        val slot = self.profile_slots[name] ?? -1
+        if slot >= 0:
+            self.hotspot_service.invalidate(self.hotspot_service.keys[slot], reason)
         if self.cache_witnesses.has(name) or self.native_ready.has(name):
             self.generation_ledger = jit_ledger_retire_v1(self.generation_ledger)
         self.cache_witnesses.remove(name)
         self.native_ready.remove(name)
-        self.fn_tiers[name] = JitTier.Interpreted
 
+    # Stored profiles hold no count and no tier; both are read from the service.
     fn _synced_profile(name: text) -> FunctionProfile:
-        val p = self.profiles[name]
-        val count = self.get_call_count(name)
-        val tier = self.get_tier(name)
-        if count == p.call_count and tier == p.tier:
-            return p
-        FunctionProfile(name: p.name, call_count: count, tier: tier, compile_time_ms: p.compile_time_ms, source: p.source, typed_mir: p.typed_mir, safe_deopt: p.safe_deopt, hotspot_specialized_source: p.hotspot_specialized_source, hotspot_semantic_proof: p.hotspot_semantic_proof, var_facts: p.var_facts)
+        var p = self.profiles[name]
+        p.call_count = self.get_call_count(name)
+        p.tier = self.get_tier(name)
+        p
 
     fn get_call_count(name: text) -> i64:
         if name == _tj_mru_name and _tj_mru_slot >= 0:
@@ -659,11 +659,10 @@ class TieredJitManager:
                 return _tj_mru_count
         val slot = self.profile_slots[name] ?? -1
         if slot >= 0:
-            if not _tj_any_exec_unit_registered or self.profiles.has(name):
-                if _tj_any_backedge:
-                    return self.hotspot_service.calls_by_slot[slot] + self.hotspot_service.backedges_by_slot[slot]
-                return self.hotspot_service.calls_by_slot[slot]
-        self.hot_call_counts[name] ?? 0
+            if _tj_any_backedge:
+                return self.hotspot_service.calls_by_slot[slot] + self.hotspot_service.backedges_by_slot[slot]
+            return self.hotspot_service.calls_by_slot[slot]
+        0
 
     fn get_profile(name: text) -> FunctionProfile?:
         if self.profiles.has(name):
@@ -672,32 +671,38 @@ class TieredJitManager:
             None
 
     me _promote_slot(name: text, slot: i64, new_count: i64) -> JitTier:
-        self.hot_call_counts[name] = new_count
+        # What the service refuses now it may allow later, so a refusal is not
+        # cached; the configuration is asked first, without the full plan.
+        if not self.hotspot_service.config_admits_jit(new_count):
+            return JitTier.Interpreted
         var p = self.profiles[name]
-        var new_tier = JitTier.Interpreted
+        val key = self.hotspot_service.keys[slot]
+        # The service decides: eligibility, cached failure, budget, heat. No cost
+        # is known before the first compile, so the estimate and table are empty.
+        val no_estimate = CompileCostEstimate(compile_ns_est: 0, guard_ns_est: 0, profile_ns_est: 0, code_bytes_est: 0, transient_bytes_est: 0, has_background_slot: false)
+        val plan = self.hotspot_service.plan_promotion(key, no_estimate, BenefitTable.empty(), 0)
+        if p.source != "" and not plan.should_compile:
+            return JitTier.Interpreted
         # Hotness requests baseline compilation of the original source.
         # The provider validates it; no observation or legacy proof flag
         # can select a rewritten source before compiler-owned admission.
-        val compile_ms = self._compile_function(name, tiered_jit_baseline_compile_source(p))
+        p.compile_time_ms = self._compile_function(name, tiered_jit_baseline_compile_source(p))
         val has_failed = self.compile_failed.has(name)
-        val promoted_native = self.jit_handle > 0 and self.native_ready.has(p.name)
-        if not has_failed and promoted_native:
-            new_tier = JitTier.Fast
-            self.tier1_compilations = self.tier1_compilations + 1
-            if slot >= 0 and self.profile_keys.has(name):
-                self.hotspot_service.publish(self.profile_keys[name], 1, slot)
-        elif has_failed and self.profile_keys.has(name):
-            self.hotspot_service.record_failure(self.profile_keys[name], self.compile_failed[name])
         # Honest Tier-2 accounting: no Tier-2 compiler runs in TieredJitManager,
         # so JitTier.Fast remains Fast and tier2_compilations stays 0.
-        # Clear specialized source on Fast promotion or failure; clear raw source
-        # only on compile_failed so Tier-2 hotspot optimization planning can still
-        # inspect profile.source after Tier-1 promotion.
-        val kept_source = if has_failed: "" else: p.source
-        val kept_specialized_source = if new_tier == JitTier.Fast or has_failed: "" else: p.hotspot_specialized_source
-        self.fn_tiers[name] = new_tier
-        self.profiles[name] = FunctionProfile(name: name, call_count: new_count, tier: new_tier, compile_time_ms: compile_ms, source: kept_source, typed_mir: p.typed_mir, safe_deopt: p.safe_deopt, hotspot_specialized_source: kept_specialized_source, hotspot_semantic_proof: p.hotspot_semantic_proof, var_facts: p.var_facts)
-        if _tj_active_nonempty == 1 and slot >= 0:
+        # Keep raw source after Fast promotion so optimization planning can still
+        # inspect it; a failure releases it.
+        var new_tier = JitTier.Fast
+        if has_failed:
+            new_tier = JitTier.Interpreted
+            self.hotspot_service.record_failure(key, self.compile_failed[name])
+            p.source = ""
+        else:
+            self.tier1_compilations = self.tier1_compilations + 1
+            self.hotspot_service.publish(key, 1, slot)
+        p.hotspot_specialized_source = ""
+        self.profiles[name] = p
+        if _tj_active_nonempty == 1:
             _tj_mru_name = name
             _tj_mru_slot = slot
             _tj_mru_calls = self.hotspot_service.calls_by_slot[slot]
@@ -740,117 +745,94 @@ class TieredJitManager:
                     return JitTier.Interpreted
                 return self._promote_slot(name, _tj_mru_slot, _tj_mru_count)
 
-        # 2. Single-probe SoA fast path for registered functions with validated units
-        val slot = self.profile_slots[name] ?? -1
-        if slot >= 0:
-            if not _tj_any_exec_unit_registered or self.profiles.has(name):
-                val next_calls = self.hotspot_service.calls_by_slot[slot] + 1
-                self.hotspot_service.calls_by_slot[slot] = next_calls
-                val new_count = if _tj_any_backedge:
-                    next_calls + self.hotspot_service.backedges_by_slot[slot]
-                else:
-                    next_calls
-                # Ultra-fast cold path when JIT engine hasn't been created and past bytecode threshold
-                if self.jit_handle == 0 and new_count < self.config.tier1_threshold and new_count > 8:
-                    if _tj_active_nonempty == 1:
-                        _tj_mru_name = name
-                        _tj_mru_slot = slot
-                        _tj_mru_calls = next_calls
-                        _tj_mru_count = new_count
-                        if _tj_mru_is_fast or _tj_mru_failed or not _tj_mru_shared_bc_done:
-                            _tj_mru_tier = JitTier.Interpreted
-                            _tj_mru_is_fast = false
-                            _tj_mru_failed = false
-                            _tj_mru_shared_bc_done = true
-                    return JitTier.Interpreted
-                val stier = self.hotspot_service.tiers[slot]
-                if stier == SharedExecTier.SandboxedJit:
-                    if _tj_active_nonempty == 1:
-                        _tj_mru_name = name
-                        _tj_mru_slot = slot
-                        _tj_mru_calls = next_calls
-                        _tj_mru_count = new_count
-                        _tj_mru_tier = JitTier.Fast
-                        _tj_mru_is_fast = true
-                        _tj_mru_failed = false
-                        _tj_mru_shared_bc_done = true
-                    return JitTier.Fast
-                if stier == SharedExecTier.OptimizingJit:
-                    if _tj_active_nonempty == 1:
-                        _tj_mru_name = name
-                        _tj_mru_slot = slot
-                        _tj_mru_calls = next_calls
-                        _tj_mru_count = new_count
-                        _tj_mru_tier = JitTier.Optimized
-                        _tj_mru_is_fast = true
-                        _tj_mru_failed = false
-                        _tj_mru_shared_bc_done = true
-                    return JitTier.Optimized
-                if new_count < self.config.tier1_threshold:
-                    var bc_done = (stier == SharedExecTier.Bytecode)
-                    if not bc_done and new_count >= self.hotspot_service.config.bytecode_threshold:
-                        if self.hotspot_service.config.allow_bytecode:
-                            self.hotspot_service.tiers[slot] = SharedExecTier.Bytecode
-                        bc_done = true
-                    if _tj_active_nonempty == 1:
-                        _tj_mru_name = name
-                        _tj_mru_slot = slot
-                        _tj_mru_calls = next_calls
-                        _tj_mru_count = new_count
-                        _tj_mru_tier = JitTier.Interpreted
-                        _tj_mru_is_fast = false
-                        _tj_mru_failed = false
-                        _tj_mru_shared_bc_done = bc_done
-                    return JitTier.Interpreted
-                if self.compile_failed.has(name):
-                    var bc_done = (stier == SharedExecTier.Bytecode)
-                    val no_cd = (self.hotspot_service.config.failure_cooldown == 0)
-                    if not no_cd:
-                        self.hotspot_service.calls_by_slot[slot] = next_calls - 1
-                        self.hotspot_service.record_call_slot(slot)
-                        bc_done = (self.hotspot_service.tiers[slot] == SharedExecTier.Bytecode)
-                    elif not bc_done and new_count >= self.hotspot_service.config.bytecode_threshold:
-                        if self.hotspot_service.config.allow_bytecode:
-                            self.hotspot_service.tiers[slot] = SharedExecTier.Bytecode
-                        bc_done = true
-                    if _tj_active_nonempty == 1:
-                        _tj_mru_name = name
-                        _tj_mru_slot = slot
-                        _tj_mru_calls = next_calls
-                        _tj_mru_count = new_count
-                        _tj_mru_tier = JitTier.Interpreted
-                        _tj_mru_is_fast = false
-                        _tj_mru_failed = true
-                        _tj_mru_shared_bc_done = bc_done
-                        _tj_mru_no_cooldown = no_cd
-                    return JitTier.Interpreted
-                return self._promote_slot(name, slot, new_count)
-
-        # 3. Fallback path for sourceless, unregistered, or externally-registered exec units
-        val prev_count = self.hot_call_counts[name] ?? -1
-        if prev_count >= 0:
-            val new_count = prev_count + 1
-            self.hot_call_counts[name] = new_count
-            if slot >= 0:
-                self.hotspot_service.record_call_slot(slot)
-            val cur_tier = self.fn_tiers[name] ?? JitTier.Interpreted
-            if cur_tier != JitTier.Interpreted:
-                return cur_tier
-            if new_count < self.config.tier1_threshold:
+        # 2. Single-probe SoA path. A name seen for the first time gets a slot too.
+        var slot = self.profile_slots[name] ?? -1
+        if slot < 0:
+            if not self.profiles.has(name):
+                slot = self._register_profile(name, "", "", jit_var_optimization_facts_none())
+            if slot < 0:
                 return JitTier.Interpreted
-            if self.compile_failed.has(name):
-                return JitTier.Interpreted
-            return self._promote_slot(name, slot, new_count)
+        val next_calls = self.hotspot_service.calls_by_slot[slot] + 1
+        self.hotspot_service.calls_by_slot[slot] = next_calls
+        val new_count = if _tj_any_backedge:
+            next_calls + self.hotspot_service.backedges_by_slot[slot]
         else:
-            var p = FunctionProfile(name: name, call_count: 1, tier: JitTier.Interpreted, compile_time_ms: 0.0, source: "", typed_mir: false, safe_deopt: false, hotspot_specialized_source: "", hotspot_semantic_proof: false, var_facts: jit_var_optimization_facts_none())
-            self.profiles[name] = p
-            self.hot_call_counts[name] = 1
-            self.fn_tiers[name] = JitTier.Interpreted
-            self._register_in_hotspot_service(p)
-            val new_slot = self.profile_slots[name] ?? -1
-            if new_slot >= 0:
-                self.hotspot_service.record_call_slot(new_slot)
-            JitTier.Interpreted
+            next_calls
+        # Ultra-fast cold path when JIT engine hasn't been created and past bytecode threshold
+        if self.jit_handle == 0 and new_count < self.config.tier1_threshold and new_count > 8:
+            if _tj_active_nonempty == 1:
+                _tj_mru_name = name
+                _tj_mru_slot = slot
+                _tj_mru_calls = next_calls
+                _tj_mru_count = new_count
+                if _tj_mru_is_fast or _tj_mru_failed or not _tj_mru_shared_bc_done:
+                    _tj_mru_tier = JitTier.Interpreted
+                    _tj_mru_is_fast = false
+                    _tj_mru_failed = false
+                    _tj_mru_shared_bc_done = true
+            return JitTier.Interpreted
+        val stier = self.hotspot_service.tiers[slot]
+        if stier == SharedExecTier.SandboxedJit:
+            if _tj_active_nonempty == 1:
+                _tj_mru_name = name
+                _tj_mru_slot = slot
+                _tj_mru_calls = next_calls
+                _tj_mru_count = new_count
+                _tj_mru_tier = JitTier.Fast
+                _tj_mru_is_fast = true
+                _tj_mru_failed = false
+                _tj_mru_shared_bc_done = true
+            return JitTier.Fast
+        if stier == SharedExecTier.OptimizingJit:
+            if _tj_active_nonempty == 1:
+                _tj_mru_name = name
+                _tj_mru_slot = slot
+                _tj_mru_calls = next_calls
+                _tj_mru_count = new_count
+                _tj_mru_tier = JitTier.Optimized
+                _tj_mru_is_fast = true
+                _tj_mru_failed = false
+                _tj_mru_shared_bc_done = true
+            return JitTier.Optimized
+        if new_count < self.config.tier1_threshold:
+            var bc_done = (stier == SharedExecTier.Bytecode)
+            if not bc_done and new_count >= self.hotspot_service.config.bytecode_threshold:
+                if self.hotspot_service.config.allow_bytecode:
+                    self.hotspot_service.tiers[slot] = SharedExecTier.Bytecode
+                bc_done = true
+            if _tj_active_nonempty == 1:
+                _tj_mru_name = name
+                _tj_mru_slot = slot
+                _tj_mru_calls = next_calls
+                _tj_mru_count = new_count
+                _tj_mru_tier = JitTier.Interpreted
+                _tj_mru_is_fast = false
+                _tj_mru_failed = false
+                _tj_mru_shared_bc_done = bc_done
+            return JitTier.Interpreted
+        if self.compile_failed.has(name):
+            var bc_done = (stier == SharedExecTier.Bytecode)
+            val no_cd = (self.hotspot_service.config.failure_cooldown == 0)
+            if not no_cd:
+                self.hotspot_service.calls_by_slot[slot] = next_calls - 1
+                self.hotspot_service.record_call_slot(slot)
+                bc_done = (self.hotspot_service.tiers[slot] == SharedExecTier.Bytecode)
+            elif not bc_done and new_count >= self.hotspot_service.config.bytecode_threshold:
+                if self.hotspot_service.config.allow_bytecode:
+                    self.hotspot_service.tiers[slot] = SharedExecTier.Bytecode
+                bc_done = true
+            if _tj_active_nonempty == 1:
+                _tj_mru_name = name
+                _tj_mru_slot = slot
+                _tj_mru_calls = next_calls
+                _tj_mru_count = new_count
+                _tj_mru_tier = JitTier.Interpreted
+                _tj_mru_is_fast = false
+                _tj_mru_failed = true
+                _tj_mru_shared_bc_done = bc_done
+                _tj_mru_no_cooldown = no_cd
+            return JitTier.Interpreted
+        return self._promote_slot(name, slot, new_count)
 
     me _compile_function(name: text, source: text) -> f64:
         if self.compile_failed.has(name):
@@ -872,6 +854,9 @@ class TieredJitManager:
             self.compile_failed[name] = handle_err
             self.compile_failures = self.compile_failures + 1
             return 0.0
+        # A handle keeps every symbol it ever defined, so one that was there
+        # before proves nothing about this source.
+        val stale_symbol = _tiered_jit_has_function_raw(handle, name)
         val t0 = _tiered_jit_time_now_micros_raw()
         var err = _tiered_jit_compile_source_raw(handle, source)
         val t1 = _tiered_jit_time_now_micros_raw()
@@ -886,7 +871,7 @@ class TieredJitManager:
             self.compile_failures = self.compile_failures + 1
             if self.config.debug_mode:
                 print("  [JIT] compile error: " + err)
-        elif not _tiered_jit_has_function_raw(handle, name):
+        elif stale_symbol or not _tiered_jit_has_function_raw(handle, name):
             val missing_err = "E-JIT-MISSING-SYMBOL: compiled source did not export '" + name + "'"
             self.compile_failed[name] = missing_err
             self.compile_failures = self.compile_failures + 1
@@ -941,26 +926,25 @@ class TieredJitManager:
             return false
         if _tj_mru_is_fast and name == _tj_mru_name:
             return true
-        self.native_ready.has(name)
+        self.native_ready.has(name) and self.is_compiled(name)
 
     fn get_tier(name: text) -> JitTier:
         if _tj_mru_is_fast and name == _tj_mru_name and self.jit_handle > 0:
             return _tj_mru_tier
-        self.fn_tiers[name] ?? JitTier.Interpreted
+        jit_tier_from_shared(self.get_shared_tier(name))
 
     fn is_compiled(name: text) -> bool:
         if _tj_mru_is_fast and name == _tj_mru_name and self.jit_handle > 0:
             return true
-        val tier = self.fn_tiers[name] ?? JitTier.Interpreted
-        tier != JitTier.Interpreted
+        self.get_tier(name) != JitTier.Interpreted
 
-    fn get_hotspot_plan(name: text, typed_mir: bool, safe_deopt: bool) -> JitHotspotPlan:
+    fn get_hotspot_plan(name: text, typed_mir: bool) -> JitHotspotPlan:
         if self.profiles.has(name):
             val profile = self._synced_profile(name)
-            jit_hotspot_plan_from_profile_var_facts(profile, self.config, profile.typed_mir and typed_mir, profile.safe_deopt and safe_deopt)
+            jit_hotspot_plan_from_profile_var_facts(profile, self.config, profile.typed_mir and typed_mir)
         else:
-            val profile = FunctionProfile(name: name, call_count: 0, tier: JitTier.Interpreted, compile_time_ms: 0.0, source: "", typed_mir: false, safe_deopt: false, hotspot_specialized_source: "", hotspot_semantic_proof: false, var_facts: jit_var_optimization_facts_none())
-            jit_hotspot_plan_from_profile_var_facts(profile, self.config, false, false)
+            val profile = FunctionProfile(name: name, call_count: 0, tier: JitTier.Interpreted, compile_time_ms: 0.0, source: "", typed_mir: false, hotspot_specialized_source: "", hotspot_semantic_proof: false, var_facts: jit_var_optimization_facts_none())
+            jit_hotspot_plan_from_profile_var_facts(profile, self.config, false)
 
     fn get_hotspot_rebuild_choice(
         name: text,
@@ -970,7 +954,7 @@ class TieredJitManager:
     ) -> JitHotspotRebuildChoice:
         if self.profiles.has(name):
             val profile = self._synced_profile(name)
-            if not profile.typed_mir or not profile.safe_deopt:
+            if not profile.typed_mir:
                 return JitHotspotRebuildChoice(
                     function_name: name, selected_backend: "", eligible: false,
                     reason: "missing compiler analysis handle", cost_class: "none",
@@ -990,7 +974,7 @@ class TieredJitManager:
     ) -> JitHotspotOptimizationPlan:
         if self.profiles.has(name):
             val profile = self._synced_profile(name)
-            if not profile.typed_mir or not profile.safe_deopt:
+            if not profile.typed_mir:
                 return JitHotspotOptimizationPlan(
                     function_name: name, backend: "", eligible: false,
                     reason: "missing compiler analysis handle", cost_class: "none",
@@ -1009,11 +993,10 @@ class TieredJitManager:
     fn get_hotspot_plan_with_rules(
         name: text,
         typed_mir: bool,
-        safe_deopt: bool,
         facts: [text],
         proofs: [text]
     ) -> JitHotspotPlan:
-        val plan = self.get_hotspot_plan(name, typed_mir, safe_deopt)
+        val plan = self.get_hotspot_plan(name, typed_mir)
         val extended_facts = get_eligible_rules_for_function(name, clib_parity_rule_table(), facts, proofs)
         val extra_count = extended_facts.len()
         if extra_count > 0:
@@ -1059,17 +1042,13 @@ class TieredJitManager:
                 _tj_active_nonempty = _tj_active_nonempty - 1
             if _tj_active_nonempty == 0:
                 _tj_any_backedge = false
-                _tj_any_exec_unit_registered = false
         _tj_clear_mru()
         if self.jit_handle > 0:
             _tiered_jit_cleanup_raw(self.jit_handle)
         self.jit_handle = 0
         self.profiles = {}
         self.compile_failed = {}
-        self.hot_call_counts = {}
         self.native_ready = {}
-        self.fn_tiers = {}
-        self.profile_keys = {}
         self.profile_slots = {}
         self.cache_witnesses = {}
         self.persistent_failures = {}

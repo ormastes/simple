@@ -78,7 +78,12 @@ use compiler.driver.driver_unit_tldr_imports_v1.{UnitTldrPlanV1, unit_tldr_plan_
 use compiler.driver.driver_tldr_import_route_v1.{TldrFrozenRoutePlanV1, tldr_route_frozen_inputs_v1}
 use compiler.driver.driver_tldr_frozen_surface_route_v1.{tldr_frozen_surface_lane_error_v1}
 use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_closure_incomplete_publish_v1,
-    native_file_worker_unit_active_v1, native_file_worker_batch_v1, NATIVE_FILE_WORKER_ONLY_PATHS_ENV_V1}
+    native_file_worker_unit_active_v1, native_file_worker_batch_v1, NATIVE_FILE_WORKER_ONLY_PATHS_ENV_V1,
+    NATIVE_FILE_UNIT_TLDR_ROOT_ENV_V1, native_file_unit_tldr_root_v1}
+use compiler.hir.hir_lowering.module_surface_rsf_harmless_v1.{module_surface_apply_rsf_encoded_v1}
+use compiler.driver.cache.module_rsf_summary_cache_v1.{
+    module_rsf_cache_publish_from_surface_v1,
+    module_rsf_cache_ensure_encoded_v1}
 use compiler.frontend.frontend_shared_parse_cas_v1.{frontend_shared_parse_promote_transient_owner_v1}
 use compiler.driver.driver_build.incremental.{native_build_cache_scope_key, native_build_frontend_identity, native_build_frontend_portable_source_digest_v1}
 use compiler.driver.cache.phase_compatibility_admission.{
@@ -675,14 +680,9 @@ impl CompilerDriver:
             val projected = directory_macro_capture_no_reads_v2(macro_draft.unwrap(), category_projection.unwrap())
             if projected.is_ok(): macro_projection = Some(projected.unwrap())
         val declaration_only = driver_native_parser_can_persist_objectless(module_owner)
-        val hir_shard_rsf_env = driver_parse_env_get_v1("SIMPLE_HIR_SHARD") ?? ""
-        val hir_skel_rsf_env = driver_parse_env_get_v1("SIMPLE_HIR_WORKER_SKELETON") ?? ""
-        val hir_skel_rsf_active = hir_shard_rsf_env != "" and hir_skel_rsf_env != "0" and not native_file_worker_unit_active_v1()
         val surface_bodies_blanked = not is_manifest_source and (
             frozen_parse_text.is_some() or
-            worker_mode == 1 or
             worker_mode == 2 or
-            hir_skel_rsf_active or
             surface_text != source_content)
         val encoded_source_index = if surface_bodies_blanked:
             if source_index >= 0: 0 - source_index - 2 else: -2
@@ -706,7 +706,22 @@ impl CompilerDriver:
             if not (error_ok and ended):
                 return Err("transient parser scope surface error ownership failed for {source_path}")
             return Err(surface_result.unwrap_err())
-        val surface = surface_result.unwrap()
+        var surface = surface_result.unwrap()
+        val rsf_root_base = native_file_unit_tldr_root_v1(
+            driver_parse_env_get_v1("SIMPLE_FRONTEND_CACHE_DIR") ?? "",
+            driver_parse_env_get_v1(NATIVE_FILE_UNIT_TLDR_ROOT_ENV_V1) ?? "")
+        val rsf_tldr_root = if rsf_root_base != "": tldr_dir_v1(rsf_root_base) else: ""
+        if not surface_bodies_blanked and worker_mode != 2:
+            val _pub_rsf = module_rsf_cache_publish_from_surface_v1(rsf_tldr_root, source_content, surface)
+        elif surface_bodies_blanked and worker_mode == 1 and frozen_parse_text.is_none():
+            # Worker closure module parsed via body-blanked skeleton (e.g. cold
+            # cache or SIMPLE_FRONTEND_CACHE=0): overlay AST-derived RSF
+            # harmlessness summaries from `<tldr_root>/.rsf/` (or compute once
+            # from full source on miss) so unit-scoped MIR lowering still sees
+            # digest-covered RSF summaries without inspecting foreign HIR bodies.
+            val rsf_encoded = module_rsf_cache_ensure_encoded_v1(
+                rsf_tldr_root, source_path, source_module_name, source_content)
+            surface = module_surface_apply_rsf_encoded_v1(surface, rsf_encoded)
         log_module_surface_stage(source_path, "surface-done")
         # Only the surface outlives this file. Drop the declaration frames and
         # the flat declaration pools' contents while the scope still owns

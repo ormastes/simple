@@ -24,7 +24,7 @@ use compiler.backend.runtime_xray_context_policy_v1.{runtime_xray_context_valida
 use common.types.{Enabled}
 use compiler.backend.runtime_tagged_callback_owner_v1.{runtime_tagged_callback_owner_v1}
 use compiler.backend.runtime_c_compile_pool_v1.{runtime_c_compile_workers_v1, runtime_c_compile_parallel_batch_v1, runtime_c_cache_publish_object_v1}
-use compiler.backend.runtime_object_cache_posix.{runtime_posix_cache_fingerprint_command_v1}
+use compiler.backend.runtime_object_cache_posix.{runtime_posix_cache_fingerprint_scoped_v1}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.common.crypto.sha256.{sha256_text}
 use compiler.backend.runtime_c_source_manifest_v1.{
@@ -1206,7 +1206,7 @@ pub fn _runtime_dir_not_found_message() -> text:
 # Runtime Object Cache
 # ============================================================================
 
-fn _runtime_object_cache_dir(rt_dir: text, cc: text, opt_level: i64, include_dynload: bool, include_stage4_legacy_compat: bool, target: text, ext: text, abi_policy: text, sources: [text], runtime_profile: text, legacy_owner: bool, runtime_owner: text, alloc_observer: bool = false, vector_pin: text = "", xray_thread_context_v1: bool = false, rt_c_profile: text = "rt_full") -> text:
+fn _runtime_object_cache_dir(rt_dir: text, cc: text, opt_level: i64, include_dynload: bool, include_stage4_legacy_compat: bool, target: text, ext: text, abi_policy: text, sources: [text], runtime_profile: text, legacy_owner: bool, runtime_owner: text, alloc_observer: bool = false, vector_pin: text = "", xray_thread_context_v1: bool = false, rt_c_profile: text = "rt_full", use_vendored_liburing: bool = false) -> text:
     """Directory holding prebuilt C-runtime objects for this exact input set.
 
     The C runtime was recompiled from source on EVERY native build: 27
@@ -1241,12 +1241,12 @@ fn _runtime_object_cache_dir(rt_dir: text, cc: text, opt_level: i64, include_dyn
     val timestamp_owner = runtime_profile == "core-c-bootstrap" or alloc_observer or include_stage4_legacy_compat
     val base_flag_sig = "v8;alloc_observer_v1={alloc_observer};profile={runtime_profile};sources={source_sig};timestamp_owner={timestamp_owner};legacy_owner={legacy_owner};cc={cc};opt={opt_level};dyn={include_dynload};legacy={include_stage4_legacy_compat};target={target};ext={ext};rt_dir={cache_rt_dir};riscv_vec={riscv_vec};host_arch={host_arch()};abi_policy={abi_policy};runtime_owner={runtime_owner};{runtime_vector_provider_pin_cache_sig_v1(vector_pin)}"
     val flag_sig = base_flag_sig + ";rt_split={rt_c_profile}" + runtime_xray_context_cache_suffix_v1(Enabled(value: xray_thread_context_v1))
-    val cmd = runtime_posix_cache_fingerprint_command_v1(cache_rt_dir, cc, flag_sig, host_os())
-    val (out, err, code) = backend_shell_tuple(cmd)
-    if code != 0:
-        return ""
-    val key = out.trim()
-    if key.len() < 16:
+    var extra_include_dirs: [text] = []
+    if use_vendored_liburing:
+        extra_include_dirs.push("{cache_rt_dir}/vendor/liburing/include")
+    val key = runtime_posix_cache_fingerprint_scoped_v1(
+        cache_rt_dir, cc, flag_sig, host_os(), runtime_profile, sources, extra_include_dirs)
+    if key.byte_len() < 16:
         return ""
     val root = env_get_nullable("SIMPLE_RT_OBJ_CACHE_DIR") ?? ""
     val base = if root != "": root else: "{_get_temp_dir()}/simple-rt-objcache"
@@ -2090,7 +2090,7 @@ pub fn compile_runtime_objects(verbose: bool, opt_level: i64, include_dynload: b
             native_array_owner = true
     val cache_dir = _runtime_object_cache_dir(
         rt_dir, cc, opt_level, include_dynload,
-        include_stage4_legacy_compat, target, ext, abi_policy, sources, runtime_profile, legacy_owner, runtime_owner, alloc_observer, vector_pin, xray_thread_context_v1, effective_rt_split_profile)
+        include_stage4_legacy_compat, target, ext, abi_policy, sources, runtime_profile, legacy_owner, runtime_owner, alloc_observer, vector_pin, xray_thread_context_v1, effective_rt_split_profile, use_vendored_liburing)
     val can_use_archive = (host_os() == "linux" and cache_dir != "" and
         not include_stage4_legacy_compat and not xray_thread_context_v1 and
         not alloc_observer and (target == "" or target == "host") and

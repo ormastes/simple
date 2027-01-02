@@ -914,6 +914,53 @@ impl MirLowering:
         val link = self.m6_expr_direct_or_method_link_v1(expr)
         link != "" and fresh_map.has(link)
 
+    fn m6_is_list_method_call_v1(expr: HirExpr) -> bool:
+        """`expr` calls a method whose every result is a list of numbers that the caller alone holds."""
+        match expr.kind:
+            case HirExprKind.MethodCall(_, _, _, resolution):
+                match resolution:
+                    case StaticMethod(_, method_id) | InstanceMethod(_, method_id):
+                        self.m6_fresh_prim_array_returns.has(self.rsf_method_link_norm_v1(method_id))
+                    case _: false
+            case _: false
+
+    fn m6_local_is_list_call_v1(local: LocalId) -> bool:
+        """The code just emitted for `local` is a call of such a method, whatever the source looked like."""
+        val insts = self.builder.instructions
+        var k = insts.len() - 1
+        while k >= 0 and k >= insts.len() - 96:
+            match insts[k].kind:
+                case MirInstKind.Call(Some(dest), callee, _):
+                    if dest.id == local.id:
+                        return match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(name), _): self.m6_fresh_prim_array_returns.has(name.replace("::", "."))
+                            case _: false
+                case _: ()
+            k = k - 1
+        false
+
+    me m6_return_copies_list_leaf_v1(fn_def: HirFunction, leaf: HirExpr) -> bool:
+        """`leaf`, a result of `fn_def`, is the place of a list of numbers (`self.xs`, `self.rows[i]`, a local), and
+        `m6_materialize_returned_array_v1` hands out a copy of it. The caller is then the only holder. False where that
+        function copies nothing: a module or function without heap use, a parameter (it may be lent), and a place whose
+        type is not plainly a list (isolated, `any`, unknown). Such a result stays allocated."""
+        val attr = fn_def.func_attr
+        if attr.is_no_alloc or attr.is_boot or self.m6_module_or_target_is_noalloc_v1():
+            return false
+        match leaf.kind:
+            case HirExprKind.Field(_, _, _) | HirExprKind.Index(_, _): ()
+            case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                for p in fn_def.params:
+                    if p.symbol.id == sym.id:
+                        return false
+            case _:
+                return false
+        if val place_t = self.rsf_place_expr_type_v1(fn_def, leaf):
+            return match place_t.kind:
+                case HirTypeKind.Array(elem_t, _): rsf_type_is_primitive_scalar_v1(elem_t) or elem_t.kind == HirTypeKind.Char
+                case _: false
+        false
+
     fn m6_def_returns_fresh_record_v1(fn_def: HirFunction, target_sym: i64, fresh_map: Dict<text, bool>) -> bool:
         val body_ix = rsf_body_index_new_v1()
         self.m6_def_returns_fresh_record_ix_v1(fn_def, body_ix, target_sym, fresh_map)
@@ -2364,6 +2411,8 @@ impl MirLowering:
                 var all_arr_ok = true
                 var any_heap_text_el = false
                 for leaf in leaves:
+                    if arr_kind == 1 and self.m6_return_copies_list_leaf_v1(fn_def, leaf):
+                        continue
                     var eff = leaf
                     val bsid = rsf_bare_symbol_v1(leaf)
                     if bsid >= 0:
@@ -2668,6 +2717,8 @@ impl MirLowering:
                     var ok_a = true
                     var any_ht = false
                     for leaf in leaves:
+                        if ak == 1 and not xmod.nogc_strict and self.m6_return_copies_list_leaf_v1(fn_def, leaf):
+                            continue
                         var eff = leaf
                         val bsid = rsf_bare_symbol_v1(leaf)
                         if bsid >= 0:

@@ -1,0 +1,111 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/70.backend/backend/_MirToLlvm/asm_constraints_helpers.spl
+# @cover src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl
+"""
+Prevention spec for native_i64_array_field_read_is_not_inlined_2027_01_02:
+Pins every safety guard of `@simple.dense.array_get`,
+`@simple.dense.value_as_int_wide`, and `@simple.dense.i64_at`:
+- Heap-tag + low-address guard, array kind == 2, packed-flag exclusion,
+  negative-index wrapping, non-negative length & bounds checks, non-null data ptr.
+- Heap-tag guard in `value_as_int_wide` so wide/boxed/heterogeneous heap values
+  always fall back to `cold @rt_value_as_int_wide`.
+- Freestanding / baremetal / debug-info / runtime-provider modules never emit
+  or collide with the dense helpers.
+"""
+use std.spec.{describe, it, expect}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir.*
+use compiler.backend.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.llvm_ir_builder.{llvm_ir_builder_build}
+
+fn hosted_decls(target: CodegenTarget) -> text:
+    var t = MirToLlvm.create("i64_dense_prev", target, None)
+    t.emit_runtime_declarations()
+    llvm_ir_builder_build(t.builder)
+
+fn extract_helper(ir: text, name: text) -> text:
+    var lines: [text] = []
+    var inside = false
+    for line in ir.split("\n"):
+        if line.starts_with("define ") and line.contains("@" + name + "("):
+            inside = true
+        if inside:
+            lines.push(line)
+            if line == "}":
+                inside = false
+    lines.join("\n")
+
+describe "native [i64] dense array read safety guards (prevention)":
+    it "emits full tag, kind, flag, negative-index, bounds, and null-data guards in simple.dense.array_get":
+        val ir = hosted_decls(CodegenTarget.X86_64)
+        val body = extract_helper(ir, "simple.dense.array_get")
+        expect(body.len() > 0).to_equal(true)
+        expect(body).to_contain("%tag = and i64 %raw, 7")
+        expect(body).to_contain("%istag = icmp eq i64 %tag, 1")
+        expect(body).to_contain("%big = icmp uge i64 %raw, 4096")
+        expect(body).to_contain("%isarr = icmp eq i8 %kind, 2")
+        # Excludes RT_CORE_ARRAY_FLAG_BYTES (0x08) and RT_CORE_ARRAY_FLAG_F64_PACKED (0x80) = 0x88 (-120)
+        expect(body).to_contain("%fl_spec = and i8 %fl, -120")
+        expect(body).to_contain("%is_slots = icmp eq i8 %fl_spec, 0")
+        expect(body).to_contain("%len_pos = icmp sge i64 %len, 0")
+        expect(body).to_contain("%neg = icmp slt i64 %idx, 0")
+        expect(body).to_contain("%nidx0 = add i64 %len, %idx")
+        expect(body).to_contain("%inb0 = icmp ult i64 %nidx, %len")
+        expect(body).to_contain("%dp_ok = icmp ne ptr %dp, null")
+        expect(body).to_contain("%slot = load i64, ptr %ep, align 8")
+        expect(body).to_contain("call i64 @rt_array_get(ptr %arr, i64 %idx) cold")
+
+    it "falls back to cold rt_value_as_int_wide for every heap-tagged value":
+        val ir = hosted_decls(CodegenTarget.AArch64)
+        val body = extract_helper(ir, "simple.dense.value_as_int_wide")
+        expect(body.len() > 0).to_equal(true)
+        expect(body).to_contain("%tag = and i64 %val, 7")
+        expect(body).to_contain("%is_heap = icmp eq i64 %tag, 1")
+        expect(body).to_contain("br i1 %is_heap, label %slow, label %fast")
+        expect(body).to_contain("%res = ashr i64 %val, 3")
+        expect(body).to_contain("%fb = call i64 @rt_value_as_int_wide(i64 %val) cold")
+
+    it "guards packed-vs-tagged layout and non-int tags in simple.dense.i64_at":
+        val ir = hosted_decls(CodegenTarget.X86_64)
+        val body = extract_helper(ir, "simple.dense.i64_at")
+        expect(body.len() > 0).to_equal(true)
+        expect(body).to_contain("%fl_mask = and i8 %fl, -104")
+        expect(body).to_contain("%is_tagged = icmp eq i8 %fl_mask, 0")
+        expect(body).to_contain("%is_packed = icmp eq i8 %fl_mask, 16")
+        expect(body).to_contain("%stag = and i64 %slot, 7")
+        expect(body).to_contain("%is_int = icmp eq i64 %stag, 0")
+        expect(body).to_contain("%val = ashr i64 %slot, 3")
+        expect(body).to_contain("%fb = call i64 @rt_typed_words_i64_at(ptr %arr, i64 %idx) cold")
+
+    it "omits dense i64 helpers on baremetal targets and when runtime provider owns rt_array_get":
+        var bm = MirToLlvm.create_baremetal("i64_dense_bm", CodegenTarget.Riscv64, None)
+        bm.emit_runtime_declarations()
+        val bm_ir = llvm_ir_builder_build(bm.builder)
+        expect(bm_ir.contains("simple.dense.array_get")).to_equal(false)
+        expect(bm_ir.contains("simple.dense.value_as_int_wide")).to_equal(false)
+        expect(bm_ir.contains("simple.dense.i64_at")).to_equal(false)
+
+        var prov = MirToLlvm.create("i64_dense_prov", CodegenTarget.X86_64, None)
+        var owned: Dict<text, bool> = {}
+        owned["rt_array_get"] = true
+        owned["rt_value_as_int_wide"] = true
+        owned["rt_typed_words_i64_at"] = true
+        prov.emit_runtime_declarations(owned)
+        val prov_ir = llvm_ir_builder_build(prov.builder)
+        expect(prov_ir.contains("simple.dense.array_get")).to_equal(false)
+        expect(prov_ir.contains("simple.dense.value_as_int_wide")).to_equal(false)
+        expect(prov_ir.contains("simple.dense.i64_at")).to_equal(false)
+        expect(prov.defined_func_names.has("simple.dense.array_get")).to_equal(false)
+        expect(prov.defined_func_names.has("simple.dense.value_as_int_wide")).to_equal(false)
+        expect(prov.defined_func_names.has("simple.dense.i64_at")).to_equal(false)
+
+    it "omits dense i64 helpers when debug info is enabled":
+        var dbg = MirToLlvm.create("i64_dense_dbg", CodegenTarget.X86_64, None)
+        dbg.debug_info = true
+        dbg.emit_runtime_declarations()
+        val dbg_ir = llvm_ir_builder_build(dbg.builder)
+        expect(dbg_ir.contains("simple.dense.array_get")).to_equal(false)
+        expect(dbg_ir.contains("simple.dense.value_as_int_wide")).to_equal(false)
+        expect(dbg_ir.contains("simple.dense.i64_at")).to_equal(false)

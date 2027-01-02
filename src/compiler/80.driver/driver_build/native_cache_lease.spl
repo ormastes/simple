@@ -1,6 +1,7 @@
 # Cache build leases. The directory lock serializes lease registration with
 # deletion; the individual lock stays held for the build's lifetime.
 use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
 use std.nogc_sync_mut.io.file_ops.{file_lock, file_unlock, secure_temp_dir}
 use std.io_runtime.{dir_create, dir_exists, dir_list_optional, dir_remove, env_get_opt}
 use std.nogc_sync_mut.path.{basename, dirname}
@@ -100,6 +101,8 @@ fn native_cache_other_build_active(base: text, own_directory: text) -> bool:
         val name = basename(row.replace("\\", "/"))
         if name != own_name and name.starts_with("build-"):
             val directory = base + "/" + name
+            if not dir_is_real_no_follow(directory):
+                return true
             # In-process leases share the host PID (interpreter file_lock is re-entrant),
             # so consult the live in-process registry before probing owner.lock.
             if _active_native_lease_dirs.contains_key(_lease_dir_key(directory)):
@@ -111,6 +114,28 @@ fn native_cache_other_build_active(base: text, own_directory: text) -> bool:
                 return true
             val _removed = dir_remove(directory, true)
     false
+
+# Return true when another build holds a lease on `cache_root`'s lease registry
+# (or when the registry cannot be safely inspected — fail-closed).
+# reason: cache root and optional own lease path in, boolean busy-lease guard out
+@allow(primitive_api)
+pub fn native_cache_other_lease_active_v1(cache_root: text, own_directory: text) -> bool:
+    if cache_root == "" or not dir_exists(cache_root):
+        return false
+    val resolved = match file_canonicalize(cache_root):
+        case Some(path): path
+        case None: return true
+    val base = lease_base(resolved)
+    if not dir_exists(base):
+        return false
+    if not dir_is_real_no_follow(base):
+        return true
+    val gate = file_lock(lease_gate(base), 0)
+    if gate < 0:
+        return true
+    val active = native_cache_other_build_active(base, own_directory)
+    val _released = file_unlock(gate)
+    active
 
 # reason: native cache retention count and age use the disk-bound API's scalar contract
 @allow(primitive_api)

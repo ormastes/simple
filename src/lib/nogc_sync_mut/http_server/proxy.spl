@@ -1,10 +1,11 @@
 # codex-impl
 # Worker-level reverse proxy helpers for the lightweight sync HTTP server.
 
-use std.common.net.http_core.{decimal_length, header_field_line_decision, header_field_name_is_token}
+use std.common.net.http_core.{decimal_length, header_value_trim, header_field_line_decision, header_field_name_is_token}
 use std.nogc_sync_mut.io.tcp.{TcpStream}
 use std.nogc_sync_mut.http_server.types.{HttpRequest, HttpMethod, HttpStatus, http_method_to_text}
 use std.nogc_sync_mut.http_server.router.{request_path_refusal}
+use std.nogc_sync_mut.http_server.parser.{request_line_without_terminator}
 
 class ReverseProxyRoute:
     prefix: text
@@ -124,7 +125,7 @@ fn _proxy_connection_tokens(headers: [(text, text)]) -> [text]:
     for h in headers:
         if h.0.to_lower() == "connection":
             for raw in h.1.split(","):
-                val tok = raw.trim().to_lower()
+                val tok = header_value_trim(raw).to_lower()
                 if tok != "":
                     tokens.push(tok)
     tokens
@@ -197,28 +198,27 @@ fn reverse_proxy_target_path(req: HttpRequest) -> text:
     "{req.path}?{req.query}"
 
 fn reverse_proxy_status_line_valid(line: text) -> bool:
-    val trimmed = line.trim()
-    for raw_b in trimmed.bytes():
+    for raw_b in line.bytes():
         val b = raw_b as i64
         if b < 32 or b == 127:
             return false
-    if not trimmed.starts_with("HTTP/1."):
+    if not line.starts_with("HTTP/1."):
         return false
-    val n = trimmed.byte_len()
+    val n = line.byte_len()
     if n < 12:
         return false
-    val minor = trimmed.byte_at(7) as i64
+    val minor = line.byte_at(7) as i64
     if minor != 48 and minor != 49:
         return false
-    if (trimmed.byte_at(8) as i64) != 32:
+    if (line.byte_at(8) as i64) != 32:
         return false
-    val first = trimmed.byte_at(9) as i64
-    val second = trimmed.byte_at(10) as i64
-    val third = trimmed.byte_at(11) as i64
+    val first = line.byte_at(9) as i64
+    val second = line.byte_at(10) as i64
+    val third = line.byte_at(11) as i64
     val first_ok = first >= 49 and first <= 53
     val second_ok = second >= 48 and second <= 57
     val third_ok = third >= 48 and third <= 57
-    val boundary_ok = n == 12 or (trimmed.byte_at(12) as i64) == 32
+    val boundary_ok = n == 12 or (line.byte_at(12) as i64) == 32
     first_ok and second_ok and third_ok and boundary_ok
 
 fn reverse_proxy_serialize_request_headers(req: HttpRequest, route: ReverseProxyRoute) -> text:
@@ -276,18 +276,6 @@ fn reverse_proxy_request_body_stream_chunk_count(req: HttpRequest, route: Revers
         offset = offset + chunk_size
     count
 
-fn reverse_proxy_header_name(line: text) -> text:
-    val colon = line.index_of(":")
-    if colon <= 0:
-        return ""
-    line.slice(0, colon).trim()
-
-fn reverse_proxy_header_value(line: text) -> text:
-    val colon = line.index_of(":")
-    if colon <= 0:
-        return ""
-    line.slice(colon + 1, line.byte_len()).trim()
-
 fn reverse_proxy_response_header_valid(line: text) -> bool:
     header_field_line_decision(line).0 == ""
 
@@ -309,15 +297,13 @@ fn reverse_proxy_write_response_headers(client: TcpStream, upstream: TcpStream, 
     match upstream.read_line():
         Err(_):
             return HttpStatus.BadGateway
-        Ok(status_line):
-            val trimmed_status = status_line.trim()
-            if trimmed_status == "":
+        Ok(raw_status):
+            val status_line = request_line_without_terminator(raw_status)
+            if status_line.byte_len() > route.max_response_header_line:
                 return HttpStatus.BadGateway
-            if trimmed_status.byte_len() > route.max_response_header_line:
+            if not reverse_proxy_status_line_valid(status_line):
                 return HttpStatus.BadGateway
-            if not reverse_proxy_status_line_valid(trimmed_status):
-                return HttpStatus.BadGateway
-            head_parts.push("{trimmed_status}\r\n")
+            head_parts.push("{status_line}\r\n")
 
     var parsed_headers: [(text, text)] = []
     var header_count: i64 = 0
@@ -326,14 +312,16 @@ fn reverse_proxy_write_response_headers(client: TcpStream, upstream: TcpStream, 
         match upstream.read_line():
             Err(_):
                 return HttpStatus.BadGateway
-            Ok(header_line):
-                val trimmed = header_line.trim()
-                if trimmed == "":
+            Ok(raw_line):
+                # Only an empty line ends the header. A line of blanks is a
+                # malformed field: the rest of the header is not the body.
+                val header_line = request_line_without_terminator(raw_line)
+                if header_line == "":
                     break
                 header_count = header_count + 1
-                if not reverse_proxy_response_header_allowed(trimmed, route, header_count):
+                if not reverse_proxy_response_header_allowed(header_line, route, header_count):
                     return HttpStatus.BadGateway
-                val field = header_field_line_decision(trimmed)
+                val field = header_field_line_decision(header_line)
                 if field.0 != "":
                     return HttpStatus.BadGateway
                 val name = field.1

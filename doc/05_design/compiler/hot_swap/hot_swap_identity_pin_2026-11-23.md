@@ -31,7 +31,7 @@ admission: one authority, no second checker. Results:
 | admit result | cold load | hot swap |
 |---|---|---|
 | `Ok(true)` | load | proceed to commit |
-| `Err(SMF-E-UNIT-*)` (iface/ABI/triple/policy/capability) | refuse | refuse, generation unchanged |
+| `Err(SMF-E-UNIT-*)` (iface/ABI/triple/policy/capability) | refuse the artifact, print why, interpret the source | refuse, generation unchanged |
 | `Ok(false)` (legacy image, no identity record) | cache miss -> full interpret | **refuse** `SMF-E-UNIT-IDENTITY-MISSING` — a swap has no fallback |
 
 ## State migration

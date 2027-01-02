@@ -1,0 +1,70 @@
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_loop_copy_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_arrays_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/builtin_method_extras.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/control_flow_loops_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: text-field pair loops, block-local/field-backed pair lists, nested structs, and dict loops stay flat
+
+Prevention spec for `native_pair_struct_copies_memory_grows_2026-12-31`:
+Covers every leak shape reported in the bug record across 1,000,000 rounds under `ulimit -v 200000`:
+- Form 0: `for (x, y) in xs.zip(ys)` reading `y.t.len()` (previously 189 MB)
+- Form 1: `for p in xs.enumerate()` reading `p.1.t.len()` (previously 189 MB)
+- Form 2: `val ps = xs.enumerate()` named inside a loop/block (previously 1544 MB)
+- Form 3: `val ps = bag.items.enumerate()` from a list behind a field (previously grew)
+- Form 4: `for (k, v) in d` over a dict with two keys (previously 240 MB)
+- Form 5: `for (i, y) in ys.enumerate()` with nested value struct `In` and list mutation (verifies inner free + isolation)
+"""
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os, cwd_process, process_run_timeout}
+use test.helpers.native_program_run.{native_program_build, native_program_run_case}
+
+val PREV_SRC = "extern fn native_program_case() -> i64\n" +
+    "struct In:\n    z: i64\n" +
+    "struct S:\n    a: i64\n    n: In\n    t: text\n" +
+    "class Bag:\n    items: [S]\n" +
+    "fn form_zip_text(xs: [S], ys: [S]) -> i64:\n    var s = 0\n    for (x, y) in xs.zip(ys):\n        s = s + x.a + y.t.len()\n    s\n" +
+    "fn form_enum_text(xs: [S]) -> i64:\n    var s = 0\n    for p in xs.enumerate():\n        s = s + p.0 + p.1.t.len()\n    s\n" +
+    "fn form_inner_block(xs: [S]) -> i64:\n    var s = 0\n    for k in 0..2:\n        val ps = xs.enumerate()\n        for p in ps:\n            s = s + k + p.0 + p.1.a\n    s\n" +
+    "fn form_field_list(b: Bag) -> i64:\n    val ps = b.items.enumerate()\n    var s = 0\n    for p in ps:\n        s = s + p.0 + p.1.a\n    s\n" +
+    "fn form_dict_loop(d: Dict<text, i64>) -> i64:\n    var s = 0\n    for (k, v) in d:\n        s = s + k.len() + v\n    s\n" +
+    "fn form_nested_mut() -> i64:\n    var ys = [S(a: 1, n: In(z: 10), t: \"a\"), S(a: 2, n: In(z: 20), t: \"bb\")]\n    var s = 0\n    for (i, y) in ys.enumerate():\n        ys[1].a = 99\n        ys[1].n.z = 999\n        s = s + i + y.a + y.n.z + y.t.len()\n    s\n" +
+    "fn main() -> i64:\n" +
+    "    val xs = [S(a: 1, n: In(z: 10), t: \"aa\"), S(a: 3, n: In(z: 30), t: \"bbb\")]\n" +
+    "    val ys = [S(a: 5, n: In(z: 50), t: \"cccc\"), S(a: 7, n: In(z: 70), t: \"ddddd\")]\n" +
+    "    val b = Bag(items: xs)\n" +
+    "    val d = {\"aa\": 10, \"bbb\": 20}\n" +
+    "    val c = native_program_case()\n" +
+    "    val rounds = if c >= 100: 1000000 else: 3\n" +
+    "    var sum = 0\n" +
+    "    for n in 0..rounds:\n" +
+    "        sum = sum + (match c % 100:\n" +
+    "            case 0: form_zip_text(xs, ys)\n" +
+    "            case 1: form_enum_text(xs)\n" +
+    "            case 2: form_inner_block(xs)\n" +
+    "            case 3: form_field_list(b)\n" +
+    "            case 4: form_dict_loop(d)\n" +
+    "            case 5: form_nested_mut()\n" +
+    "            case _: 0)\n" +
+    "    print \"\{sum}\"\n" +
+    "    0\n"
+
+describe "Prevention: pair struct copies and dict loop pairs stay flat across 1M rounds":
+    if host_os() != "linux":
+        skip("native LLVM 1M-round ulimit matrix", "the link line uses Linux linker flags")
+    else:
+        it "passes all 6 forms with exact values on 3 rounds and stays under 200 MB on 1,000,000 rounds":
+            step("Build combined 6-form native binary")
+            val name = "native_pair_struct_copies_prev"
+            expect(native_program_build(PREV_SRC, name)).to_equal("")
+            val three = ["39", "18", "36", "15", "105", "111"]
+            val million = ["13000000", "6000000", "12000000", "5000000", "35000000", "37000000"]
+            val program = cwd_process() + "/build/test/native_program_run/{name}/main.exe"
+            var wrong: [text] = []
+            for form in 0..three.len():
+                val few = native_program_run_case(name, form).trim()
+                if few != three[form]: wrong.push("form {form} (3 rounds): got {few}, want {three[form]}")
+                val (out, err, rc) = process_run_timeout("sh", ["-c", "ulimit -v 200000; exec \"$0\" \"$1\"", program, (100 + form).to_text()], 60000)
+                if rc != 0 or out.trim() != million[form]: wrong.push("form {form} (1M rounds): exit {rc} got {out.trim()}, want {million[form]}")
+            expect(wrong.join("; ")).to_equal("")

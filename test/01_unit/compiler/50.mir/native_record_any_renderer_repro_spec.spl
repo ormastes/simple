@@ -1,0 +1,89 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_enum_dict_interp_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/tuple_dict_key_v1.spl
+# @cover src/runtime/runtime_native.c
+# @cover src/runtime/runtime_memory.c
+# @req REQ-SSPEC-UNIT
+"""
+# Reproducer: record passed to `any` parameter or stored in global `[any]` prints fields natively
+
+Exact reproducer for `native_record_in_any_parameter_or_global_list_prints_address_2027-01-02`:
+- Passing a struct `R(id: 1, w: 10)` to `fn show(x: any) -> text: "{x}"` must print
+  `R(id: 1, w: 10)` natively (never a raw heap address like `24456675047508`).
+- Pushing `r` into a module-level `var held: [any] = []` and printing `"{h}"` in a
+  `for h in held:` loop must print `R(id: 1, w: 10)` natively.
+"""
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use test.helpers.native_program_run.{native_program_output}
+
+struct AnyRegShape:
+    callees: [text]
+    helpers: [text]
+    errors: i64
+
+fn any_reg_shape(src: text) -> AnyRegShape:
+    val file = "testdata/native_record_any_renderer_repro_spec.spl"
+    val parsed = parse_full_frontend(src, file, "native_record_any_renderer_repro_spec", Logger(level: 0))
+    var hl = HirLowering.with_filename(file)
+    val hir = hl.lower_module(parsed)
+    var ml = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = ml.lower_module(hir)
+    var callees: [text] = []
+    var helpers: [text] = []
+    for function in mir.functions.values():
+        if function.name.starts_with("__record_to_text_"):
+            helpers.push(function.name)
+        for block in function.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.Call(_, callee, _):
+                        match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                callees.push(name)
+                            case _: ()
+                    case _: ()
+    var real_errors = 0
+    for err in ml.errors:
+        if not err.message.contains("(warning under profile"):
+            real_errors = real_errors + 1
+    AnyRegShape(callees: callees, helpers: helpers, errors: real_errors)
+
+fn count_name(xs: [text], want: text) -> i64:
+    var n = 0
+    for x in xs:
+        if x == want:
+            n = n + 1
+    n
+
+fn has_prefix(xs: [text], prefix: text) -> bool:
+    for x in xs:
+        if x.starts_with(prefix):
+            return true
+    false
+
+val REPRO_SRC = "struct R:\n    id: i64\n    w: i64\n\nfn show(x: any) -> text:\n    \"\{x}\"\n\nvar held: [any] = []\n\nfn main() -> i64:\n    val r = R(id: 1, w: 10)\n    print \"param \{show(r)}\"\n    held.push(r)\n    for h in held:\n        print \"global \{h}\"\n    0\n"
+
+describe "Reproducer: record crossing into any parameter or global [any] list":
+    it "emits rt_struct_register_any_renderer and __record_to_text_R_ thunk in MIR":
+        step("Lower exact bug reproducer to MIR")
+        val s = any_reg_shape(REPRO_SRC)
+        expect(s.errors).to_equal(0)
+        expect(has_prefix(s.helpers, "__record_to_text_R_")).to_equal(true)
+        expect(count_name(s.callees, "rt_struct_register_any_renderer") >= 2).to_equal(true)
+
+    if host_os() != "linux":
+        skip("native LLVM output", "the link line uses Linux linker flags")
+    else:
+        it "prints R(id: 1, w: 10) natively for both any parameter and global [any] list":
+            step("Compile to LLVM IR, link with C runtime, and execute natively")
+            val want = "param R(id: 1, w: 10)\nglobal R(id: 1, w: 10)\n"
+            expect(native_program_output(REPRO_SRC, "native_record_any_repro")).to_equal(want)

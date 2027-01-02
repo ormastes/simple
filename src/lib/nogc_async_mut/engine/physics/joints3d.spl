@@ -36,6 +36,23 @@ val LEAD: f64 = 0.2
 val FAR: f64 = 1000000000000000000.0
 # Square of a gap (m, rad) or speed that is as good as zero
 val CLOSED: f64 = 0.000000000000000000000001
+# Thresholded in-step implicit geometric stiffness stabilization.
+# A joint force F at lever r induces rotational stiffness F * r; explicit RATTLE
+# loses stability once F * r * dt^2 approaches the body's inertia I. Adding excess
+# geometric stiffness above GEOM_THRESH * I inside the substep stabilizes light-to-turn
+# bodies on long levers while leaving well-resolved bodies completely untouched.
+val GEOM_ALPHA: f64 = 2.0
+val GEOM_THRESH: f64 = 0.5
+
+fn _geom_scale_axis(inv_i: f64, kg: f64) -> f64:
+    if inv_i <= 0.0 or kg <= 0.0:
+        return inv_i
+    val i0 = 1.0 / inv_i
+    val excess = kg - GEOM_THRESH * i0
+    if excess > 0.0:
+        1.0 / (i0 + excess)
+    else:
+        inv_i
 
 class SolverJoint3D:
     kind: i64
@@ -206,6 +223,9 @@ class JointBody3D:
     # Loads rotation matrix R and world-space inverse inertia R * D * transpose(R)
     # without allocating any arrays. Matches rotation_matrix_3d and BodyMotion3D.read_mass.
     me load(bodies: SolverBodyStore3D, idx: i64):
+        self.load_with_kg(bodies, idx, 0.0)
+
+    me load_with_kg(bodies: SolverBodyStore3D, idx: i64, kg: f64):
         self.inv_mass = bodies.inv_mass[idx]
         val w = bodies.rot_w[idx]
         val x = bodies.rot_x[idx]
@@ -231,13 +251,34 @@ class JointBody3D:
         self.r6 = r6
         self.r7 = r7
         self.r8 = r8
-        val dx = bodies.inv_inertia_x[idx]
-        val dy = bodies.inv_inertia_y[idx]
-        val dz = bodies.inv_inertia_z[idx]
-        val dxy = bodies.inv_inertia_xy[idx]
-        val dxz = bodies.inv_inertia_xz[idx]
-        val dyz = bodies.inv_inertia_yz[idx]
+        var dx = bodies.inv_inertia_x[idx]
+        var dy = bodies.inv_inertia_y[idx]
+        var dz = bodies.inv_inertia_z[idx]
+        var dxy = bodies.inv_inertia_xy[idx]
+        var dxz = bodies.inv_inertia_xz[idx]
+        var dyz = bodies.inv_inertia_yz[idx]
         val coupled = dxy != 0.0 or dxz != 0.0 or dyz != 0.0
+        if kg > 0.0:
+            if not coupled:
+                dx = _geom_scale_axis(dx, kg)
+                dy = _geom_scale_axis(dy, kg)
+                dz = _geom_scale_axis(dz, kg)
+            else:
+                var w_max = dx
+                if dy > w_max: w_max = dy
+                if dz > w_max: w_max = dz
+                w_max = w_max + math_abs(dxy) + math_abs(dxz) + math_abs(dyz)
+                if w_max > 0.0:
+                    val i_min = 1.0 / w_max
+                    val excess = kg - GEOM_THRESH * i_min
+                    if excess > 0.0:
+                        val beta = i_min / (i_min + excess)
+                        dx = dx * beta
+                        dy = dy * beta
+                        dz = dz * beta
+                        dxy = dxy * beta
+                        dxz = dxz * beta
+                        dyz = dyz * beta
         if (x == 0.0 and y == 0.0 and z == 0.0) or (not coupled and dx == dy and dy == dz):
             self.ixx = dx
             self.iyy = dy
@@ -285,6 +326,9 @@ class JointScratch3D:
     ox: f64
     oy: f64
     oz: f64
+    # Active geometric stiffness for the loaded pair
+    kg_a: f64
+    kg_b: f64
 
     static fn create() -> JointScratch3D:
         JointScratch3D(
@@ -293,12 +337,24 @@ class JointScratch3D:
             rb_x: 0.0, rb_y: 0.0, rb_z: 0.0,
             gx: 0.0, gy: 0.0, gz: 0.0,
             rx: 0.0, ry: 0.0, rz: 0.0,
-            ox: 0.0, oy: 0.0, oz: 0.0
+            ox: 0.0, oy: 0.0, oz: 0.0,
+            kg_a: 0.0, kg_b: 0.0
         )
 
     me load_pair(bodies: SolverBodyStore3D, j: SolverJoint3D):
+        self.kg_a = 0.0
+        self.kg_b = 0.0
         self.ba.load(bodies, j.body_a)
         self.bb.load(bodies, j.body_b)
+
+    me load_pair_kg(bodies: SolverBodyStore3D, j: SolverJoint3D, body_kg: [f64]):
+        val n = body_kg.len()
+        val ka = if j.body_a >= 0 and j.body_a < n: body_kg[j.body_a] else: 0.0
+        val kb = if j.body_b >= 0 and j.body_b < n: body_kg[j.body_b] else: 0.0
+        self.kg_a = ka
+        self.kg_b = kb
+        self.ba.load_with_kg(bodies, j.body_a, ka)
+        self.bb.load_with_kg(bodies, j.body_b, kb)
 
     me read_levers(bodies: SolverBodyStore3D, j: SolverJoint3D, st: JointState3D):
         val ba = self.ba
@@ -739,8 +795,8 @@ fn push_joint_s(mut bodies: SolverBodyStore3D, s: JointScratch3D, j: SolverJoint
     push_joint_body_s(bodies, s.ba, j.body_a, 0.0 - ix, 0.0 - iy, 0.0 - iz, ta_x, ta_y, ta_z, place)
     push_joint_body_s(bodies, s.bb, j.body_b, ix, iy, iz, tb_x, tb_y, tb_z, place)
     if place:
-        s.ba.load(bodies, j.body_a)
-        s.bb.load(bodies, j.body_b)
+        s.ba.load_with_kg(bodies, j.body_a, s.kg_a)
+        s.bb.load_with_kg(bodies, j.body_b, s.kg_b)
 
 # The part of solve_motion that a motor or stop holds. Left to solve_position, it would
 # take spin from bodies that turn.
@@ -781,10 +837,11 @@ class JointSet3D:
     last_dt: f64
     states: [JointState3D]
     scratch: JointScratch3D
+    body_kg: [f64]
 
 impl JointSet3D:
     static fn create() -> JointSet3D:
-        JointSet3D(joints: [], active_count: 0, last_dt: 0.0, states: [], scratch: JointScratch3D.create())
+        JointSet3D(joints: [], active_count: 0, last_dt: 0.0, states: [], scratch: JointScratch3D.create(), body_kg: float_array())
 
     # `anchor` and the unit `axis` are in world axes. Handles are never reused.
     me add(bodies: SolverBodyStore3D, kind: i64, a: i64, b: i64, anchor: [f64], axis: [f64]) -> i64:
@@ -895,6 +952,9 @@ impl JointSet3D:
             ht_x: 0.0, ht_y: 0.0, ht_z: 0.0
         ))
         self.active_count = self.active_count + 1
+        val max_b = if a > b: a else: b
+        while self.body_kg.len() <= max_b:
+            self.body_kg.push(0.0)
         self.joints.len() - 1
 
     fn is_active(handle: i64) -> bool:
@@ -944,6 +1004,65 @@ impl JointSet3D:
             if j.active and ((j.body_a == a and j.body_b == b) or (j.body_a == b and j.body_b == a)): return true
             i = i + 1
         false
+
+    # Recomputes per-body geometric stiffness GEOM_ALPHA * dt * sum(max(0, r . p))
+    # from radial tension in current in-step joint impulses without allocating any arrays.
+    # Only radial pull (r . p > 0) induces pendulum restoring stiffness; perpendicular
+    # motor/contact forces (r . p <= 0) contribute zero geometric stiffness.
+    me refresh_geom_stiffness(bodies: SolverBodyStore3D, dt: f64, use_current_hp: bool):
+        val kg_len = self.body_kg.len()
+        var b: i64 = 0
+        while b < kg_len:
+            self.body_kg[b] = 0.0
+            b = b + 1
+        if dt <= 0.0:
+            return
+        val s = self.scratch
+        val n = self.joints.len()
+        var i: i64 = 0
+        while i < n:
+            val j = self.joints[i]
+            if not j.active:
+                i = i + 1
+                continue
+            val st = self.states[i]
+            var ra_x = st.ora_x
+            var ra_y = st.ora_y
+            var ra_z = st.ora_z
+            var rb_x = st.orb_x
+            var rb_y = st.orb_y
+            var rb_z = st.orb_z
+            if use_current_hp:
+                s.load_pair(bodies, j)
+                s.read_levers(bodies, j, st)
+                ra_x = s.ra_x
+                ra_y = s.ra_y
+                ra_z = s.ra_z
+                rb_x = s.rb_x
+                rb_y = s.rb_y
+                rb_z = s.rb_z
+            var ta = 0.0 - (ra_x * st.mp_x + ra_y * st.mp_y + ra_z * st.mp_z)
+            var tb = rb_x * st.mp_x + rb_y * st.mp_y + rb_z * st.mp_z
+            if ta < 0.0: ta = 0.0
+            if tb < 0.0: tb = 0.0
+            if use_current_hp:
+                val ta_h = 0.0 - (ra_x * st.hp_x + ra_y * st.hp_y + ra_z * st.hp_z)
+                val tb_h = rb_x * st.hp_x + rb_y * st.hp_y + rb_z * st.hp_z
+                if ta_h > ta: ta = ta_h
+                if tb_h > tb: tb = tb_h
+                val sx = st.mp_x + st.hp_x
+                val sy = st.mp_y + st.hp_y
+                val sz = st.mp_z + st.hp_z
+                val ta_s = 0.0 - (ra_x * sx + ra_y * sy + ra_z * sz)
+                val tb_s = rb_x * sx + rb_y * sy + rb_z * sz
+                if ta_s > ta: ta = ta_s
+                if tb_s > tb: tb = tb_s
+            val k = GEOM_ALPHA * dt
+            if ta > 0.0 and ta - ta == 0.0 and j.body_a >= 0 and j.body_a < kg_len:
+                self.body_kg[j.body_a] = self.body_kg[j.body_a] + k * ta
+            if tb > 0.0 and tb - tb == 0.0 and j.body_b >= 0 and j.body_b < kg_len:
+                self.body_kg[j.body_b] = self.body_kg[j.body_b] + k * tb
+            i = i + 1
 
     # Call before the bodies move.
     me begin_move(mut bodies: SolverBodyStore3D, dt: f64):
@@ -1044,6 +1163,34 @@ impl JointSet3D:
                 j.goal = clamp(j.goal + j.speed * dt, next - LEAD, next + LEAD)
             j.move_stop = if has_stops(j): j.move_stop * ratio * ratio else: 0.0
             j.move_drive = if j.keeps_up: j.move_drive * ratio * ratio else: 0.0
+            i = i + 1
+        self.refresh_geom_stiffness(bodies, dt, false)
+        val kg_len = self.body_kg.len()
+        var b: i64 = 0
+        while b < kg_len and b < bodies.body_count:
+            val kg = self.body_kg[b]
+            if kg > 0.0 and bodies.is_dynamic(b):
+                var w_max = bodies.inv_inertia_x[b]
+                if bodies.inv_inertia_y[b] > w_max: w_max = bodies.inv_inertia_y[b]
+                if bodies.inv_inertia_z[b] > w_max: w_max = bodies.inv_inertia_z[b]
+                w_max = w_max + math_abs(bodies.inv_inertia_xy[b]) + math_abs(bodies.inv_inertia_xz[b]) + math_abs(bodies.inv_inertia_yz[b])
+                if w_max > 0.0:
+                    val i_min = 1.0 / w_max
+                    val excess = kg - GEOM_THRESH * i_min
+                    if excess > 0.0:
+                        val damp = i_min / (i_min + excess)
+                        bodies.ang_vel_x[b] = bodies.ang_vel_x[b] * damp
+                        bodies.ang_vel_y[b] = bodies.ang_vel_y[b] * damp
+                        bodies.ang_vel_z[b] = bodies.ang_vel_z[b] * damp
+            b = b + 1
+        i = 0
+        while i < n:
+            val j = self.joints[i]
+            if not j.active:
+                i = i + 1
+                continue
+            val st = self.states[i]
+            s.load_pair_kg(bodies, j, self.body_kg)
             val held = (j.move_stop + j.move_drive) / dt
             push_joint_s(bodies, s, j, st.mp_x, st.mp_y, st.mp_z, st.ora_x, st.ora_y, st.ora_z, st.orb_x, st.orb_y, st.orb_z, st.mt_x, st.mt_y, st.mt_z, false)
             if held != 0.0:
@@ -1054,6 +1201,7 @@ impl JointSet3D:
     # gap from before, as when a body was put elsewhere, is left to solve_position.
     me solve_motion(mut bodies: SolverBodyStore3D, dt: f64):
         val inv_dt = 1.0 / dt
+        self.refresh_geom_stiffness(bodies, dt, false)
         val s = self.scratch
         val n = self.joints.len()
         var i: i64 = 0
@@ -1063,7 +1211,7 @@ impl JointSet3D:
                 i = i + 1
                 continue
             val st = self.states[i]
-            s.load_pair(bodies, j)
+            s.load_pair_kg(bodies, j, self.body_kg)
             if j.kind != JOINT_BALL:
                 s.compute_turn(j, st)
                 val tx = s.gx - st.ot_x
@@ -1144,14 +1292,6 @@ impl JointSet3D:
                 continue
             val st = self.states[i]
             s.load_pair(bodies, j)
-            s.read_levers(bodies, j, st)
-            val ra_x = s.ra_x
-            val ra_y = s.ra_y
-            val ra_z = s.ra_z
-            val rb_x = s.rb_x
-            val rb_y = s.rb_y
-            val rb_z = s.rb_z
-            val rate = if is_driven(j): rate_now_s(bodies, s, j, st) else: 0.0
             val bc = if j.carrier == j.body_a: s.ba else: s.bb
             val hpx = st.hp_x
             val hpy = st.hp_y
@@ -1165,6 +1305,24 @@ impl JointSet3D:
             st.ht_x = bc.r0 * htx + bc.r1 * hty + bc.r2 * htz
             st.ht_y = bc.r3 * htx + bc.r4 * hty + bc.r5 * htz
             st.ht_z = bc.r6 * htx + bc.r7 * hty + bc.r8 * htz
+            i = i + 1
+        self.refresh_geom_stiffness(bodies, dt, true)
+        i = 0
+        while i < n:
+            val j = self.joints[i]
+            if not j.active:
+                i = i + 1
+                continue
+            val st = self.states[i]
+            s.load_pair_kg(bodies, j, self.body_kg)
+            s.read_levers(bodies, j, st)
+            val ra_x = s.ra_x
+            val ra_y = s.ra_y
+            val ra_z = s.ra_z
+            val rb_x = s.rb_x
+            val rb_y = s.rb_y
+            val rb_z = s.rb_z
+            val rate = if is_driven(j): rate_now_s(bodies, s, j, st) else: 0.0
             push_joint_s(bodies, s, j, st.hp_x, st.hp_y, st.hp_z, ra_x, ra_y, ra_z, rb_x, rb_y, rb_z, st.ht_x, st.ht_y, st.ht_z, false)
             if not is_driven(j):
                 i = i + 1
@@ -1212,6 +1370,7 @@ impl JointSet3D:
             i = i + 1
 
     me solve_velocity(mut bodies: SolverBodyStore3D, dt: f64):
+        self.refresh_geom_stiffness(bodies, dt, true)
         val s = self.scratch
         val n = self.joints.len()
         var i: i64 = 0
@@ -1221,7 +1380,7 @@ impl JointSet3D:
                 i = i + 1
                 continue
             val st = self.states[i]
-            s.load_pair(bodies, j)
+            s.load_pair_kg(bodies, j, self.body_kg)
             s.read_levers(bodies, j, st)
             val ra_x = s.ra_x
             val ra_y = s.ra_y
@@ -1290,6 +1449,7 @@ impl JointSet3D:
 
     # Call when the velocities are solved, before solve_position turns the bodies.
     me end_velocity(bodies: SolverBodyStore3D):
+        self.refresh_geom_stiffness(bodies, self.last_dt, true)
         val s = self.scratch
         val n = self.joints.len()
         var i: i64 = 0
@@ -1343,7 +1503,7 @@ impl JointSet3D:
                 i = i + 1
                 continue
             val st = self.states[i]
-            s.load_pair(bodies, j)
+            s.load_pair_kg(bodies, j, self.body_kg)
             if is_driven(j) and j.response > 0.0 and (j.keeps_up or has_stops(j)):
                 s.read_levers(bodies, j, st)
                 s.compute_gap(bodies, j, st, s.ra_x, s.ra_y, s.ra_z, s.rb_x, s.rb_y, s.rb_z)
