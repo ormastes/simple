@@ -125,6 +125,7 @@ typedef struct RtStructTypeDesc {
     uint64_t type_id;
     size_t bytes;
     uint64_t layout;
+    uint64_t render_id; /* print function of blocks that went into `any`; 0 = none */
 } RtStructTypeDesc;
 
 typedef struct RtStructNominalLayoutEntry {
@@ -143,7 +144,8 @@ typedef struct RtStructNominalLayoutEntry {
 
 static uintptr_t* rt_struct_types = NULL;
 static uint32_t* rt_struct_type_desc_ids = NULL;
-/* Interned descriptors: append-only, one per distinct (type_id, bytes, layout).
+/* Interned descriptors: append-only, one per distinct
+ * (type_id, bytes, layout, render_id).
  * rt_struct_type_desc_index is an open-addressing table of number + 1 with
  * twice as many slots as rt_struct_type_descs. */
 static RtStructTypeDesc* rt_struct_type_descs = NULL;
@@ -282,22 +284,26 @@ static uint64_t rt_struct_nominal_layout_get_locked(uint64_t nominal_id) {
     return 0;
 }
 
-static size_t rt_struct_type_desc_slot(uint64_t type_id, size_t bytes, uint64_t layout) {
+static size_t rt_struct_type_desc_slot(
+    uint64_t type_id, size_t bytes, uint64_t layout, uint64_t render_id) {
     size_t mask = rt_struct_type_desc_cap * 2 - 1;
-    uint64_t hash = (type_id ^ ((uint64_t)bytes << 40) ^ (layout << 7)) * 0x9E3779B97F4A7C15ULL;
+    uint64_t hash = (type_id ^ ((uint64_t)bytes << 40) ^ (layout << 7) ^ render_id) * 0x9E3779B97F4A7C15ULL;
     size_t index = (size_t)(hash >> 32) & mask;
     for (;;) { /* ends: at most half of the slots are used */
         uint32_t entry = rt_struct_type_desc_index[index];
         if (entry == 0) return index;
         const RtStructTypeDesc* desc = &rt_struct_type_descs[entry - 1];
-        if (desc->type_id == type_id && desc->bytes == bytes && desc->layout == layout) return index;
+        if (desc->type_id == type_id && desc->bytes == bytes && desc->layout == layout &&
+            desc->render_id == render_id) {
+            return index;
+        }
         index = (index + 1) & mask;
     }
 }
 
 /* Number of the descriptor, added when new; 0 = out of memory. */
 static int rt_struct_type_desc_intern(
-    uint64_t type_id, size_t bytes, uint64_t layout, uint32_t* id_out) {
+    uint64_t type_id, size_t bytes, uint64_t layout, uint64_t render_id, uint32_t* id_out) {
     if (rt_struct_type_desc_len == rt_struct_type_desc_cap) {
         size_t next_cap = rt_struct_type_desc_cap == 0 ? 128 : rt_struct_type_desc_cap * 2;
         if (next_cap >= UINT32_MAX || next_cap > SIZE_MAX / sizeof(RtStructTypeDesc)) return 0;
@@ -314,13 +320,14 @@ static int rt_struct_type_desc_intern(
         rt_struct_type_desc_index = index;
         rt_struct_type_desc_cap = next_cap;
         for (size_t i = 0; i < rt_struct_type_desc_len; i++) {
-            index[rt_struct_type_desc_slot(descs[i].type_id, descs[i].bytes, descs[i].layout)] =
-                (uint32_t)(i + 1);
+            index[rt_struct_type_desc_slot(descs[i].type_id, descs[i].bytes, descs[i].layout,
+                descs[i].render_id)] = (uint32_t)(i + 1);
         }
     }
-    size_t slot = rt_struct_type_desc_slot(type_id, bytes, layout);
+    size_t slot = rt_struct_type_desc_slot(type_id, bytes, layout, render_id);
     if (rt_struct_type_desc_index[slot] == 0) {
-        rt_struct_type_descs[rt_struct_type_desc_len++] = (RtStructTypeDesc){type_id, bytes, layout};
+        rt_struct_type_descs[rt_struct_type_desc_len++] =
+            (RtStructTypeDesc){type_id, bytes, layout, render_id};
         rt_struct_type_desc_index[slot] = (uint32_t)rt_struct_type_desc_len;
     }
     *id_out = rt_struct_type_desc_index[slot] - 1;
@@ -483,7 +490,7 @@ static int rt_struct_type_register_ptr_full(void* ptr, uint64_t type_id, size_t 
         }
     }
     uint32_t desc_id = 0;
-    ok = ok && rt_struct_type_desc_intern(type_id, bytes, layout, &desc_id) &&
+    ok = ok && rt_struct_type_desc_intern(type_id, bytes, layout, 0, &desc_id) &&
         rt_struct_type_insert_raw((uintptr_t)ptr, desc_id);
     if (ok) {
         rt_struct_type_mark_used();
@@ -547,6 +554,38 @@ static int rt_struct_type_lookup_ptr(void* ptr, uint64_t* type_id_out) {
     if (!ptr || !rt_struct_type_is_used() || !rt_struct_type_lookup_desc(ptr, &desc)) return 0;
     if (type_id_out) *type_id_out = desc.type_id;
     return 1;
+}
+
+/* Record that `ptr` prints with render function `render_id`, next to its type:
+ * a type number is a hash of the bare record name, so instances of one generic
+ * record, or records of one name in two modules, share it. An unregistered
+ * block takes `render_id` as its type number too. Returns the type number. */
+static uint64_t rt_struct_type_note_render(void* ptr, uint64_t render_id) {
+    RtStructTypeDesc desc;
+    if (!rt_struct_type_lookup_desc(ptr, &desc)) {
+        if (!rt_struct_type_register_ptr(ptr, render_id)) return 0;
+    } else if (desc.render_id == render_id) {
+        return RT_BASIC_NOMINAL_ID(desc.type_id);
+    }
+    uint64_t type_id = 0;
+    rt_struct_type_wrlock();
+    size_t index = rt_struct_type_find_locked((uintptr_t)ptr);
+    if (index != SIZE_MAX) {
+        desc = rt_struct_type_descs[rt_struct_type_desc_ids[index]];
+        uint32_t desc_id = 0;
+        if (rt_struct_type_desc_intern(desc.type_id, desc.bytes, desc.layout, render_id, &desc_id)) {
+            rt_struct_type_desc_ids[index] = desc_id;
+        }
+        type_id = desc.type_id;
+    }
+    rt_struct_type_wrunlock();
+    return RT_BASIC_NOMINAL_ID(type_id);
+}
+
+static uint64_t rt_struct_type_render_id(void* ptr) {
+    RtStructTypeDesc desc;
+    if (!ptr || !rt_struct_type_is_used() || !rt_struct_type_lookup_desc(ptr, &desc)) return 0;
+    return desc.render_id;
 }
 
 static int rt_struct_value_lookup_info(void* ptr, size_t* bytes_out, uint64_t* layout_out) {

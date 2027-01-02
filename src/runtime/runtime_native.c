@@ -7495,11 +7495,12 @@ static RtEnumRenderFn rt_enum_renderer_of(int64_t enum_id) {
 
 /* Record/struct/class render functions for values crossing into `any`
  * (parameters, global `[any]`, `Dict<K, any>`). Mirrors `rt_enum_render_slots`:
- * lockless write-once table keyed by 56-bit nominal type id, paired with the
- * active memory owner's `rt_struct_type_table` via `spl_struct_type_ensure_nominal_v1`
- * and `rt_struct_type_id` (so both SIMPLE_RUNTIME_MEMORY_OWNER=1 and standalone
- * builds share one registry, and `rt_free` unregisters freed pointers automatically). */
-#define RT_STRUCT_RENDER_SLOTS 1024
+ * lockless write-once table keyed by render id, which the memory owner's type
+ * table keeps per block (spl_struct_type_note_render_v1), so `rt_free` forgets it
+ * with the block. The type number is a second key for blocks that were not
+ * registered themselves, such as the elements of a typed list; it stops
+ * answering when two different functions claim it. */
+#define RT_STRUCT_RENDER_SLOTS 4096
 typedef int64_t (*RtStructRenderFn)(int64_t, int64_t);
 typedef struct RtStructRenderSlot {
     _Atomic uint64_t key;          /* nominal_id + 1; 0 = empty */
@@ -7508,7 +7509,8 @@ typedef struct RtStructRenderSlot {
 SPL_BSS_SECTION("spl_struct_renderers") static RtStructRenderSlot rt_struct_render_slots[RT_STRUCT_RENDER_SLOTS];
 static _Atomic int rt_struct_renderer_ever_used = 0;
 static _Thread_local int rt_struct_render_depth = 0;
-int64_t spl_struct_type_ensure_nominal_v1(int64_t value, int64_t type_id);
+int64_t spl_struct_type_note_render_v1(int64_t value, int64_t render_id);
+int64_t spl_struct_type_render_id_v1(int64_t value);
 
 static RtStructRenderSlot* rt_struct_render_find(uint64_t key, int claim) {
     uint64_t h = key * 0x9E3779B97F4A7C15ull;
@@ -7535,21 +7537,33 @@ static RtStructRenderFn rt_struct_renderer_of(uint64_t nom_id) {
     return slot ? atomic_load_explicit(&slot->render, memory_order_acquire) : NULL;
 }
 
-void rt_struct_register_any_renderer(int64_t value, int64_t type_id, RtStructRenderFn render) {
-    if (!render || type_id == 0) return;
-    int64_t nom = spl_struct_type_ensure_nominal_v1(value, type_id);
-    if (nom == 0) return;
-    uint64_t key = (uint64_t)nom + 1;
-    RtStructRenderSlot* slot = rt_struct_render_find(key, 0);
-    if (slot && atomic_load_explicit(&slot->render, memory_order_acquire)) {
-        atomic_store_explicit(&rt_struct_renderer_ever_used, 1, memory_order_release);
-        return;
-    }
-    slot = rt_struct_render_find(key, 1);
+/* Stored for a type number that several functions claim: not a text, so the
+ * value prints as if it had no function. */
+static int64_t rt_struct_render_shared(int64_t word, int64_t depth) {
+    (void)word; (void)depth;
+    return rt_core_nil();
+}
+
+static void rt_struct_render_publish(uint64_t id, RtStructRenderFn render, int by_type_number) {
+    RtStructRenderSlot* slot = rt_struct_render_find(id + 1, 1);
     if (!slot) return;
-    RtStructRenderFn expected = NULL;
-    atomic_compare_exchange_strong_explicit(&slot->render, &expected, render,
-        memory_order_release, memory_order_relaxed);
+    RtStructRenderFn current = NULL;
+    if (!atomic_compare_exchange_strong_explicit(&slot->render, &current, render,
+            memory_order_release, memory_order_acquire) &&
+        by_type_number && current != render && current != rt_struct_render_shared) {
+        atomic_store_explicit(&slot->render, rt_struct_render_shared, memory_order_release);
+    }
+}
+
+void rt_struct_register_any_renderer(int64_t value, int64_t type_id, RtStructRenderFn render) {
+    uint64_t render_id = (uint64_t)type_id & 0x00FFFFFFFFFFFFFFULL;
+    if (!render || render_id == 0) return;
+    int64_t type_number = spl_struct_type_note_render_v1(value, (int64_t)render_id);
+    if (type_number < 0) return;
+    rt_struct_render_publish(render_id, render, 0);
+    if (type_number != 0 && (uint64_t)type_number != render_id) {
+        rt_struct_render_publish((uint64_t)type_number, render, 1);
+    }
     atomic_store_explicit(&rt_struct_renderer_ever_used, 1, memory_order_release);
 }
 
@@ -7563,7 +7577,8 @@ static int64_t rt_core_format_struct_any(int64_t value) {
     if ((tag != 0 && tag != RT_VALUE_TAG_HEAP) || ptr < 4096) {
         return rt_core_nil();
     }
-    int64_t nom = rt_struct_type_id((int64_t)(ptr | (uintptr_t)1));
+    int64_t nom = spl_struct_type_render_id_v1((int64_t)ptr);
+    if (nom == 0) nom = rt_struct_type_id((int64_t)(ptr | (uintptr_t)1));
     if (nom == 0) return rt_core_nil();
     RtStructRenderFn rfn = rt_struct_renderer_of((uint64_t)nom);
     if (!rfn) return rt_core_nil();
@@ -12405,24 +12420,21 @@ int64_t rt_struct_type_id(int64_t value) {
     return (int64_t)RT_BASIC_NOMINAL_ID(flags);
 }
 
-/* Nominal id of the record block `value` points to, recording `type_id` when
- * the block has none yet; 0 when `value` cannot be a record. Internal to the
- * runtimes (never emitted by codegen): the C and the Rust
- * `rt_struct_register_any_renderer` both call it. */
-int64_t spl_struct_type_ensure_nominal_v1(int64_t value, int64_t type_id) {
+/* Internal to the runtimes, never called by compiled code: the C and the Rust
+ * `rt_struct_register_any_renderer` both keep the print function of a record
+ * block in this one table.
+ * note: type number of the block (0 = none), or -1 when `value` cannot be a
+ * record. render_id: the id noted for the block, or 0. */
+int64_t spl_struct_type_note_render_v1(int64_t value, int64_t render_id) {
     uintptr_t raw = (uintptr_t)value;
-    uintptr_t tag = raw & (uintptr_t)RT_VALUE_TAG_MASK;
-    uintptr_t ptr = raw & ~(uintptr_t)RT_VALUE_TAG_MASK;
-    if ((tag != 0 && tag != RT_VALUE_TAG_HEAP) || ptr < 4096) return 0;
-    uint64_t nom_id = RT_BASIC_NOMINAL_ID((uint64_t)type_id);
-    if (nom_id == 0) return 0;
-    uint64_t existing_flags = 0;
-    if (rt_struct_type_lookup_ptr((void*)ptr, &existing_flags)) {
-        uint64_t existing_nom = RT_BASIC_NOMINAL_ID(existing_flags);
-        if (existing_nom != 0) return (int64_t)existing_nom;
-    }
-    (void)rt_struct_type_register_ptr((void*)ptr, nom_id);
-    return (int64_t)nom_id;
+    uintptr_t ptr = raw & ~(uintptr_t)7;
+    uint64_t id = RT_BASIC_NOMINAL_ID((uint64_t)render_id);
+    if ((raw & (uintptr_t)7) > 1 || ptr < 4096 || id == 0) return -1;
+    return (int64_t)rt_struct_type_note_render((void*)ptr, id);
+}
+
+int64_t spl_struct_type_render_id_v1(int64_t value) {
+    return (int64_t)rt_struct_type_render_id((void*)((uintptr_t)value & ~(uintptr_t)7));
 }
 
 int8_t rt_struct_receiver_valid(int64_t receiver, int64_t byte_offset, int64_t access_width) {

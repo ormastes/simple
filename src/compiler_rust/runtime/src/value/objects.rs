@@ -811,10 +811,10 @@ pub fn enum_renderer(enum_id: u32) -> Option<EnumRenderFn> {
 /// A record render function: `(record word, render depth) -> tagged text`.
 pub type StructRenderFn = extern "C" fn(i64, i64) -> i64;
 
-const STRUCT_RENDER_SLOTS: usize = 1024;
+const STRUCT_RENDER_SLOTS: usize = 4096;
 
-/// Lockless write-once table of record render functions, keyed by nominal type
-/// id + 1 (twin of `rt_struct_render_slots` in src/runtime/runtime_native.c).
+/// Lockless write-once table of record render functions, keyed by render id + 1,
+/// or by type number + 1 for blocks not registered themselves (twin of `rt_struct_render_slots` in src/runtime/runtime_native.c).
 static STRUCT_RENDER_TABLE: [EnumRenderSlot; STRUCT_RENDER_SLOTS] = {
     #[allow(clippy::declare_interior_mutable_const)]
     const EMPTY: EnumRenderSlot =
@@ -824,12 +824,32 @@ static STRUCT_RENDER_TABLE: [EnumRenderSlot; STRUCT_RENDER_SLOTS] = {
 static STRUCT_RENDERER_EVER_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 unsafe extern "C" {
-    fn spl_struct_type_ensure_nominal_v1(value: i64, type_id: i64) -> i64;
+    fn spl_struct_type_note_render_v1(value: i64, render_id: i64) -> i64;
+    fn spl_struct_type_render_id_v1(value: i64) -> i64;
     fn rt_struct_type_id(value: i64) -> i64;
 }
 
 thread_local! {
     static STRUCT_RENDER_DEPTH: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// Stored for a type number that several functions claim: not a text, so the
+/// value prints as if it had no function.
+extern "C" fn struct_render_shared(_word: i64, _depth: i64) -> i64 {
+    RuntimeValue::NIL.to_raw() as i64
+}
+
+fn publish_struct_renderer(id: u64, render: usize, by_type_number: bool) {
+    use std::sync::atomic::Ordering;
+    let shared = struct_render_shared as *const () as usize;
+    let Some(slot) = render_slot(&STRUCT_RENDER_TABLE, id + 1, true) else {
+        return;
+    };
+    if let Err(current) = slot.render.compare_exchange(0, render, Ordering::Release, Ordering::Acquire) {
+        if by_type_number && current != render && current != shared {
+            slot.render.store(shared, Ordering::Release);
+        }
+    }
 }
 
 /// Register the record `value` points to and the render function of its type
@@ -839,18 +859,20 @@ thread_local! {
 #[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_struct_register_any_renderer(value: i64, type_id: i64, render: i64) {
     use std::sync::atomic::Ordering;
-    if render == 0 || type_id == 0 {
+    let render_id = type_id as u64 & 0x00FF_FFFF_FFFF_FFFF;
+    if render == 0 || render_id == 0 {
         return;
     }
     // SAFETY: the helper only compares the word with its pointer table.
-    let nominal = unsafe { spl_struct_type_ensure_nominal_v1(value, type_id) };
-    if nominal == 0 {
+    let type_number = unsafe { spl_struct_type_note_render_v1(value, render_id as i64) };
+    if type_number < 0 {
         return;
     }
-    if let Some(slot) = render_slot(&STRUCT_RENDER_TABLE, nominal as u64 + 1, true) {
-        let _ = slot.render.compare_exchange(0, render as usize, Ordering::Release, Ordering::Relaxed);
-        STRUCT_RENDERER_EVER_USED.store(true, Ordering::Release);
+    publish_struct_renderer(render_id, render as usize, false);
+    if type_number != 0 && type_number as u64 != render_id {
+        publish_struct_renderer(type_number as u64, render as usize, true);
     }
+    STRUCT_RENDERER_EVER_USED.store(true, Ordering::Release);
 }
 
 /// Text of a record registered by `rt_struct_register_any_renderer`, or `None`
@@ -867,11 +889,15 @@ pub(crate) fn render_registered_struct(v: RuntimeValue) -> Option<String> {
         return None;
     }
     // SAFETY: the lookup only compares the word with its pointer table.
-    let nominal = unsafe { rt_struct_type_id((ptr | 1) as i64) };
-    if nominal == 0 {
+    let mut id = unsafe { spl_struct_type_render_id_v1(ptr as i64) };
+    if id == 0 {
+        // SAFETY: as above.
+        id = unsafe { rt_struct_type_id((ptr | 1) as i64) };
+    }
+    if id == 0 {
         return None;
     }
-    let render = render_slot(&STRUCT_RENDER_TABLE, nominal as u64 + 1, false)?.render.load(Ordering::Acquire);
+    let render = render_slot(&STRUCT_RENDER_TABLE, id as u64 + 1, false)?.render.load(Ordering::Acquire);
     if render == 0 {
         return None;
     }

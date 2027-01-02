@@ -102,7 +102,23 @@ int main(void) {
     rt_struct_register_any_renderer((int64_t)(uintptr_t)bad, 0x888888LL, render_bad_non_text);
     CHECK("non-text renderer does not crash", rt_string_len(rt_value_to_string((int64_t)(uintptr_t)bad)) > 0);
 
-    /* 8. Free unregisters pointer */
+    /* 8. One allocation type number, two render ids (G<text> and G<f64>, or two
+     * modules with a record of one name): each block keeps its own function. */
+    const int64_t shared_flags = (int64_t)0x9100000000000777ULL;
+    int64_t* g1 = (int64_t*)rt_struct_alloc_typed(16, shared_flags);
+    int64_t* g2 = (int64_t*)rt_struct_alloc_typed(16, shared_flags);
+    int64_t* g3 = (int64_t*)rt_struct_alloc_typed(16, shared_flags);
+    g1[0] = 3; g1[1] = 4;
+    rt_struct_register_any_renderer((int64_t)(uintptr_t)g1, 0xA001, render_r);
+    rt_struct_register_any_renderer((int64_t)(uintptr_t)g2, 0xA002, render_wrong);
+    CHECK("first instance keeps its function", text_is(rt_value_to_string((int64_t)(uintptr_t)g1), "R(id: 3, w: 4)"));
+    CHECK("second instance uses its own function", text_is(rt_value_to_string((int64_t)(uintptr_t)g2), "WRONG"));
+    CHECK("a block of a shared type number is never guessed",
+          !text_is(rt_value_to_string((int64_t)(uintptr_t)g3), "WRONG") &&
+          strncmp((const char*)rt_string_data(rt_value_to_string((int64_t)(uintptr_t)g3)), "R(", 2) != 0);
+    CHECK("type number of a typed block stays", rt_struct_type_id((int64_t)((uintptr_t)g2 | 1u)) == 0x777);
+
+    /* 9. Free unregisters pointer */
     rt_free(r);
     CHECK("freed ptr no longer renders as R", !text_is(rt_value_to_string(r_word), "R(id: 1, w: 10)"));
 

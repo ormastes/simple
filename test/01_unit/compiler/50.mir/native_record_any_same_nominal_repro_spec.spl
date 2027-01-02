@@ -1,0 +1,35 @@
+# @cover src/runtime/runtime_native.c
+# @cover src/runtime/struct_type_registry_impl.h
+# @req REQ-SSPEC-UNIT
+"""
+# Reproducer: records of one name but different fields in `any`
+
+The type number of a record block comes from the bare record name. `G<text>`
+and `G<f64>` share it, and so do two modules that each declare a record `P`.
+The print function of the first one was then used for all of them, so a field
+was decoded with the wrong type: `G(v: 1.5)` printed as `G(v: TLF)`.
+Each value must print with the function of its own type.
+"""
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val GENERIC_SRC = "struct G<T>:\n    v: T\n\nfn show(x: any) -> text:\n    \"\{x}\"\n\nvar held: [any] = []\n\nfn main() -> i64:\n    print show(G<text>(v: \"t\"))\n    print show(G<f64>(v: 1.5))\n    print show(G<i64>(v: 5))\n    print show(G<bool>(v: true))\n    held.push(G<i64>(v: 7))\n    held.push(G<text>(v: \"u\"))\n    held.push(G<f64>(v: 2.5))\n    for h in held:\n        print \"\{h}\"\n    0\n"
+
+val OTHER_SRC = "struct P:\n    x: i64\n    y: i64\n\nfn show_other(x: any) -> text:\n    \"\{x}\"\n\npub fn other_text() -> text:\n    show_other(P(x: 1, y: 2))\n"
+
+val MAIN_SRC = "use tmp.same_nominal_other.\{other_text}\n\nstruct P:\n    name: text\n\nfn show(x: any) -> text:\n    \"\{x}\"\n\nfn main() -> i64:\n    print other_text()\n    print show(P(name: \"n\"))\n    print other_text()\n    0\n"
+
+describe "Reproducer: records that share a type number":
+    if host_os() != "linux":
+        skip("native LLVM output", "the link line uses Linux linker flags")
+    else:
+        it "prints every instance of a generic record with its own field type":
+            step("Build, link and run three instances of one generic record")
+            expect(native_program_output(GENERIC_SRC, "native_record_any_generic")).to_equal("G(v: t)\nG(v: 1.5)\nG(v: 5)\nG(v: true)\nG(v: 7)\nG(v: u)\nG(v: 2.5)\n")
+
+        it "prints two records of one name from two modules with their own fields":
+            step("Build, link and run two modules that each declare a record P")
+            expect(native_modules_output(["tmp.same_nominal_other", "tmp.same_nominal_main"], [OTHER_SRC, MAIN_SRC], "native_record_any_same_nominal")).to_equal("P(x: 1, y: 2)\nP(name: n)\nP(x: 1, y: 2)\n")

@@ -1526,6 +1526,7 @@ mod tests {
     extern "C" {
         fn rt_alloc(size: i64) -> *mut u8;
         fn rt_free(ptr: *mut u8);
+        fn rt_struct_alloc_typed(size: i64, type_id: i64) -> *mut u8;
     }
 
     extern "C" fn render_record_for_test(word: i64, _depth: i64) -> i64 {
@@ -1574,6 +1575,24 @@ mod tests {
         assert_eq!(value_to_display_string(RuntimeValue::from_int(1_000_000)), "1000000");
         unsafe { rt_free(block as *mut u8) };
         assert_ne!(value_to_display_string(raw), want);
+
+        // One type number, two render ids: each block keeps its own function,
+        // and a block that was not registered is not guessed.
+        let flags = 0x9100_0000_0000_0777u64 as i64;
+        let blocks = [0, 1, 2].map(|_| unsafe { rt_struct_alloc_typed(16, flags) } as *mut i64);
+        unsafe {
+            *blocks[0] = 3;
+            *blocks[0].add(1) = 4;
+        }
+        rt_struct_register_any_renderer(blocks[0] as i64, 0xA001, render_record_for_test as usize as i64);
+        rt_struct_register_any_renderer(blocks[1] as i64, 0xA002, render_wrong_record_for_test as usize as i64);
+        let shown = blocks.map(|b| value_to_display_string(RuntimeValue::from_raw(b as u64)));
+        assert_eq!(shown[0], "R(id: 3, w: 4)");
+        assert_eq!(shown[1], "WRONG");
+        assert!(!shown[2].starts_with("R(") && shown[2] != "WRONG", "{}", shown[2]);
+        for block in blocks {
+            unsafe { rt_free(block as *mut u8) };
+        }
 
         let cycle = unsafe { rt_alloc(16) };
         rt_struct_register_any_renderer(cycle as i64, 0x77_7777, render_cycle_for_test as usize as i64);

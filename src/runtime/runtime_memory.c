@@ -1019,24 +1019,21 @@ int64_t rt_struct_type_id(int64_t value) {
     return (int64_t)RT_BASIC_NOMINAL_ID(flags);
 }
 
-/* Nominal id of the record block `value` points to, recording `type_id` when
- * the block has none yet; 0 when `value` cannot be a record. Internal to the
- * runtimes (never emitted by codegen): the C and the Rust
- * `rt_struct_register_any_renderer` both call it. */
-int64_t spl_struct_type_ensure_nominal_v1(int64_t value, int64_t type_id) {
+/* Internal to the runtimes, never called by compiled code: the C and the Rust
+ * `rt_struct_register_any_renderer` both keep the print function of a record
+ * block in this one table.
+ * note: type number of the block (0 = none), or -1 when `value` cannot be a
+ * record. render_id: the id noted for the block, or 0. */
+int64_t spl_struct_type_note_render_v1(int64_t value, int64_t render_id) {
     uintptr_t raw = (uintptr_t)value;
-    uintptr_t tag = raw & (uintptr_t)7;
     uintptr_t ptr = raw & ~(uintptr_t)7;
-    if ((tag != 0 && tag != 1) || ptr < 4096) return 0;
-    uint64_t nom_id = RT_BASIC_NOMINAL_ID((uint64_t)type_id);
-    if (nom_id == 0) return 0;
-    uint64_t existing_flags = 0;
-    if (rt_struct_type_lookup_ptr((void*)ptr, &existing_flags)) {
-        uint64_t existing_nom = RT_BASIC_NOMINAL_ID(existing_flags);
-        if (existing_nom != 0) return (int64_t)existing_nom;
-    }
-    (void)rt_struct_type_register_ptr((void*)ptr, nom_id);
-    return (int64_t)nom_id;
+    uint64_t id = RT_BASIC_NOMINAL_ID((uint64_t)render_id);
+    if ((raw & (uintptr_t)7) > 1 || ptr < 4096 || id == 0) return -1;
+    return (int64_t)rt_struct_type_note_render((void*)ptr, id);
+}
+
+int64_t spl_struct_type_render_id_v1(int64_t value) {
+    return (int64_t)rt_struct_type_render_id((void*)((uintptr_t)value & ~(uintptr_t)7));
 }
 
 int8_t rt_struct_receiver_valid(
