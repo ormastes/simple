@@ -21,6 +21,7 @@ use compiler.hir.hir_definitions.*
 use compiler.mir.mir.*
 use compiler.mir.mir_lowering.{MirLowering}
 use compiler.mir._MirLowering.module_lowering.*
+use test.helpers.native_program_run.{native_program_output}
 
 val PREVENTION_PROGRAM = r"""extern fn ext_side_effect() -> i64
 
@@ -141,6 +142,95 @@ fn copy_on_indirect_callback(h: H, cb: fn() -> i64) -> i64:
     m.f
 """
 
+# A field default runs code that is no child node of the constructor expression. Each `ctor_*` reads 1 when `m` is a copy
+# and 99 when it still is the record of the list.
+val CONSTRUCTOR_PROGRAM = r"""struct P:
+    f: i64
+
+class H:
+    xs: [P]
+
+var g: H = H(xs: [P(f: 1)])
+
+fn touch() -> i64:
+    g.xs[0].f = 99
+    5
+
+struct D:
+    a: i64
+    k: i64 = touch()
+
+struct Outer:
+    d: D = D(a: 1)
+
+class C:
+    k: i64 = touch()
+
+struct Plain:
+    a: i64 = -3
+    b: text = "x"
+    c: [i64] = []
+
+fn by_call() -> i64:
+    val d = D(a: 1)
+    d.k
+
+fn by_braces() -> i64:
+    val d = D { a: 1 }
+    d.k
+
+fn by_nested() -> i64:
+    val o = Outer()
+    1
+
+fn by_class() -> i64:
+    val c = C()
+    1
+
+fn by_plain() -> i64:
+    val p = Plain()
+    p.a
+
+fn ctor_direct() -> i64:
+    g.xs[0].f = 1
+    val m = g.xs[0]
+    val d = D(a: 1)
+    m.f
+
+fn ctor_call() -> i64:
+    g.xs[0].f = 1
+    val m = g.xs[0]
+    val x = by_call()
+    m.f
+
+fn ctor_braces() -> i64:
+    g.xs[0].f = 1
+    val m = g.xs[0]
+    val x = by_braces()
+    m.f
+
+fn ctor_nested() -> i64:
+    g.xs[0].f = 1
+    val m = g.xs[0]
+    val x = by_nested()
+    m.f
+
+fn ctor_class() -> i64:
+    g.xs[0].f = 1
+    val m = g.xs[0]
+    val x = by_class()
+    m.f
+
+fn cheap_plain() -> i64:
+    val m = g.xs[0]
+    val x = by_plain()
+    m.f + x
+
+fn main() -> i64:
+    print "ctor {ctor_direct()} {ctor_call()} {ctor_braces()} {ctor_nested()} {ctor_class()}"
+    0
+"""
+
 fn lower_prev(source: text) -> MirModule:
     val ast = parse_full_frontend(source, "rbw_prev.spl", "rbw_prev", Logger(level: 0))
     var hir_lowering = HirLowering.with_filename("rbw_prev.spl")
@@ -178,3 +268,9 @@ describe "val m = xs[i] conservatively keeps copy on aliasing or unknown calls (
         expect(built.len()).to_equal(12)
         for entry in built:
             expect(entry.ends_with("=0")).to_equal(false)
+
+    it "keeps the copy when a constructor runs the default of an omitted field":
+        expect(native_program_output(CONSTRUCTOR_PROGRAM, "val_record_constructor_default")).to_equal("ctor 1 1 1 1 1\n")
+
+    it "copies nothing when every field default is a plain literal":
+        expect(count_records_built(lower_prev(CONSTRUCTOR_PROGRAM), "cheap_").join(" ")).to_equal("cheap_plain=0")
