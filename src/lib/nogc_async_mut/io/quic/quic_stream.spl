@@ -10,8 +10,8 @@
 #   bit 1: 0 = bidirectional,    1 = unidirectional
 #
 # This module provides value types (struct) for stream data and enums
-# for state tracking. QuicStream is a class because it holds mutable
-# send/recv buffers.
+# for state tracking. QuicStream is a class because it holds a mutable
+# send buffer.
 #
 # Reference: RFC 9000 §2, §3, §4.1
 
@@ -159,30 +159,38 @@ pub fn next_server_uni_stream_id(current: i64) -> i64:
 # Every second packet of a window of 256 KiB can be missing.
 val QUIC_MAX_GAPS: i64 = 128
 
-fn _stream_join(mut pieces: [(i64, [u8])], offset: i64, data: [u8]):
+pub fn quic_hand_over(mut to: [[u8]], mut bytes: [u8]):
+    """Add these bytes themselves. A compiled program often makes a copy of a field or an
+    element that is pushed or bound to a name, never of one for a mut parameter."""
+    to.push(bytes)
+
+fn _stream_join(mut pieces: [(i64, [u8])], offset: i64, data: [u8], mut read: [[u8]]):
     """Add a piece at the end; one that follows on the last becomes part of it."""
     val last = pieces.len() - 1
     if last >= 0 and pieces[last].0 + pieces[last].1.len() == offset:
-        pieces[last] = (pieces[last].0, pieces[last].1 + data)
+        val joined = pieces[last].1 + data
+        quic_hand_over(read, pieces[last].1)
+        pieces[last] = (pieces[last].0, joined)
     else:
         pieces.push((offset, data))
 
 class QuicStream:
     """One QUIC stream: state, buffers, flow control.
 
-    Holds send/recv byte buffers and tracks offsets for ordered delivery.
+    Holds the send buffer and tracks offsets for ordered delivery.
     Flow control limit caps how much data the peer may send before
     receiving a MAX_STREAM_DATA frame.
     """
     stream_id: i64
     state: StreamState
-    recv_buffer: [u8]
     send_buffer: [u8]
     recv_offset: i64
     send_offset: i64
     flow_control_limit: i64
     # Data behind a gap: offset and bytes, in order, without overlaps.
     ahead: [(i64, [u8])]
+    # Pieces of it that were read; the owner of the stream empties the list.
+    read: [[u8]]
     # Where the data seen so far ends, and where the stream ends (-1: not known).
     recv_end: i64
     final_size: i64
@@ -199,12 +207,12 @@ class QuicStream:
         return QuicStream(
             stream_id: stream_id,
             state: StreamState.Open,
-            recv_buffer: [],
             send_buffer: [],
             recv_offset: 0,
             send_offset: 0,
             flow_control_limit: flow_limit,
             ahead: [],
+            read: [],
             recv_end: 0,
             final_size: -1,
             send_reset: false,
@@ -237,14 +245,14 @@ class QuicStream:
         self._read(fresh, data, offset)
         while self.ahead.len() > 0 and self.ahead[0].0 <= self.recv_offset:
             self._read(fresh, self.ahead[0].1, self.ahead[0].0)
-            self.ahead = self.ahead.slice(1, self.ahead.len())
+            quic_hand_over(self.read, self.ahead[0].1)
+            self.ahead.remove(0)
         fresh
 
     me _read(mut fresh: [u8], data: [u8], offset: i64):
         var i = self.recv_offset - offset
         while i < data.len():
             fresh.push(data[i])
-            self.recv_buffer.push(data[i])
             self.recv_offset = self.recv_offset + 1
             i = i + 1
 
@@ -256,14 +264,14 @@ class QuicStream:
         for piece in self.ahead:
             val before = piece.0 - start
             if before > 0 and rest.len() > 0:
-                _stream_join(out, start, rest.slice(0, if before < rest.len(): before else: rest.len()))
-            _stream_join(out, piece.0, piece.1)
+                _stream_join(out, start, rest.slice(0, if before < rest.len(): before else: rest.len()), self.read)
+            _stream_join(out, piece.0, piece.1, self.read)
             val covered = piece.0 + piece.1.len() - start
             if covered > 0:
                 start = start + covered
                 rest = if covered < rest.len(): rest.slice(covered, rest.len()) else: []
         if rest.len() > 0:
-            _stream_join(out, start, rest)
+            _stream_join(out, start, rest, self.read)
         self.ahead = out
 
     me receive_fin(final_size: i64) -> bool:
@@ -342,7 +350,3 @@ class QuicStream:
     fn has_pending_send() -> bool:
         """True if send buffer has data waiting."""
         return self.send_buffer.len() > 0
-
-    fn has_pending_recv() -> bool:
-        """True if recv buffer has data available."""
-        return self.recv_buffer.len() > 0
