@@ -93,6 +93,22 @@ static void rt_struct_alloc_read_lock_release(void) {
 #endif
 }
 
+static inline void rt_struct_alloc_set_len_locked(size_t next_len) {
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_store_n(&rt_struct_alloc_len, next_len, __ATOMIC_RELEASE);
+#else
+    rt_struct_alloc_len = next_len;
+#endif
+}
+
+static inline int rt_struct_alloc_is_empty(void) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __atomic_load_n(&rt_struct_alloc_len, __ATOMIC_ACQUIRE) == 0;
+#else
+    return 0;
+#endif
+}
+
 static size_t rt_struct_alloc_hash(uintptr_t ptr) {
     return STRUCT_ALLOC_REGISTRY_HASH(ptr);
 }
@@ -138,7 +154,7 @@ static int rt_struct_alloc_insert_raw(uintptr_t ptr, size_t bytes) {
             size_t target = first_tomb == SIZE_MAX ? index : first_tomb;
             rt_struct_allocs[target] = (RtStructAllocation){ptr, bytes};
             if (first_tomb != SIZE_MAX) rt_struct_alloc_tombs--;
-            rt_struct_alloc_len++;
+            rt_struct_alloc_set_len_locked(rt_struct_alloc_len + 1);
             return 1;
         }
         if (entry == RT_STRUCT_ALLOC_TOMBSTONE) {
@@ -152,7 +168,7 @@ static int rt_struct_alloc_insert_raw(uintptr_t ptr, size_t bytes) {
     if (first_tomb != SIZE_MAX) {
         rt_struct_allocs[first_tomb] = (RtStructAllocation){ptr, bytes};
         rt_struct_alloc_tombs--;
-        rt_struct_alloc_len++;
+        rt_struct_alloc_set_len_locked(rt_struct_alloc_len + 1);
         return 1;
     }
     return 0;
@@ -171,14 +187,17 @@ static int rt_struct_alloc_resize(size_t next_cap) {
     size_t old_cap = rt_struct_alloc_cap;
     size_t old_len = rt_struct_alloc_len;
     size_t old_tombs = rt_struct_alloc_tombs;
-    rt_struct_allocs = fresh;
-    rt_struct_alloc_cap = next_cap;
-    rt_struct_alloc_len = 0;
-    rt_struct_alloc_tombs = 0;
+    size_t mask = next_cap - 1;
     for (size_t i = 0; i < old_cap; i++) {
         uintptr_t ptr = old[i].ptr;
         if (ptr != 0 && ptr != RT_STRUCT_ALLOC_TOMBSTONE) {
-            if (!rt_struct_alloc_insert_raw(ptr, old[i].bytes)) {
+            size_t index = rt_struct_alloc_hash(ptr) & mask;
+            size_t probes = 0;
+            while (probes < next_cap && fresh[index].ptr != 0) {
+                index = (index + 1) & mask;
+                probes++;
+            }
+            if (probes >= next_cap) {
                 free(fresh);
                 rt_struct_allocs = old;
                 rt_struct_alloc_cap = old_cap;
@@ -186,8 +205,12 @@ static int rt_struct_alloc_resize(size_t next_cap) {
                 rt_struct_alloc_tombs = old_tombs;
                 return 0;
             }
+            fresh[index] = (RtStructAllocation){ptr, old[i].bytes};
         }
     }
+    rt_struct_allocs = fresh;
+    rt_struct_alloc_cap = next_cap;
+    rt_struct_alloc_tombs = 0;
     free(old);
     return 1;
 }
@@ -226,7 +249,7 @@ static int rt_struct_alloc_register(void* ptr, size_t bytes) {
 
 /* caller holds the struct registry write lock */
 static void rt_struct_alloc_unregister_locked(void* ptr) {
-    if (!ptr || rt_struct_alloc_cap == 0) return;
+    if (!ptr || rt_struct_alloc_cap == 0 || rt_struct_alloc_len == 0) return;
     size_t mask = rt_struct_alloc_cap - 1;
     size_t index = rt_struct_alloc_hash((uintptr_t)ptr) & mask;
     for (size_t probes = 0; probes < rt_struct_alloc_cap; probes++) {
@@ -235,7 +258,7 @@ static void rt_struct_alloc_unregister_locked(void* ptr) {
         if (entry == (uintptr_t)ptr) {
             rt_struct_allocs[index] =
                 (RtStructAllocation){RT_STRUCT_ALLOC_TOMBSTONE, 0};
-            rt_struct_alloc_len--;
+            rt_struct_alloc_set_len_locked(rt_struct_alloc_len - 1);
             rt_struct_alloc_tombs++;
             break;
         }
@@ -244,14 +267,27 @@ static void rt_struct_alloc_unregister_locked(void* ptr) {
 }
 
 static void rt_struct_alloc_unregister(void* ptr) {
-    if (!ptr) return;
+    if (!ptr || rt_struct_alloc_is_empty()) return;
     rt_struct_alloc_lock_acquire();
-    rt_struct_alloc_unregister_locked(ptr);
+    if (rt_struct_alloc_cap != 0 && rt_struct_alloc_len != 0) {
+        rt_struct_alloc_unregister_locked(ptr);
+    }
+    rt_struct_alloc_lock_release();
+}
+
+static void rt_struct_alloc_unregister_batch(uint8_t** ptrs, size_t count) {
+    if (!ptrs || count == 0 || rt_struct_alloc_is_empty()) return;
+    rt_struct_alloc_lock_acquire();
+    if (rt_struct_alloc_cap != 0 && rt_struct_alloc_len != 0) {
+        for (size_t i = 0; i < count && rt_struct_alloc_len != 0; i++) {
+            rt_struct_alloc_unregister_locked(ptrs[i]);
+        }
+    }
     rt_struct_alloc_lock_release();
 }
 
 static int rt_struct_alloc_lookup_size(void* ptr, size_t* bytes_out) {
-    if (!ptr) return 0;
+    if (!ptr || rt_struct_alloc_is_empty()) return 0;
     int found = 0;
     rt_struct_alloc_read_lock_acquire();
     if (rt_struct_alloc_cap != 0) {

@@ -1205,7 +1205,7 @@ static void rt_free_struct_unregistered(uint8_t* ptr, RtFreeOrigin origin) {
         if (origin == RT_FREE_ANY) proven = rt_transient_raw_elsewhere(ptr, RT_SCOPE_TAKE, NULL);
 #endif
         if (!proven) rt_mem_harden_require_tracked(ptr, "rt_free");
-        rt_persistent_raw_unregister(ptr);
+        if (origin != RT_FREE_BATCH) rt_persistent_raw_unregister(ptr);
         rt_transient_raw_erase(ptr);
         size_t size = __atomic_fetch_or(
             rt_mem_harden_header((uintptr_t)ptr),
@@ -1217,7 +1217,7 @@ static void rt_free_struct_unregistered(uint8_t* ptr, RtFreeOrigin origin) {
         rt_mem_quarantine_push(ptr);
         return;
     }
-    const int registered = rt_persistent_raw_unregister(ptr);
+    const int registered = origin == RT_FREE_BATCH ? 0 : rt_persistent_raw_unregister(ptr);
     const int owned = rt_transient_raw_erase(ptr);
 #if !defined(SIMPLE_RUNTIME_MEMORY_OWNER)
     /* Memory that no scope owns either did not come from rt_alloc: just free. */
@@ -1273,15 +1273,9 @@ void spl_free_batch_v1(uint8_t** ptrs, size_t count) {
 #if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
     if (!rt_transient_raw_owner_thread_allows()) return;
 #endif
-    rt_struct_alloc_lock_acquire();
-    for (size_t i = 0; i < count; i++) rt_struct_alloc_unregister_locked(ptrs[i]);
-    rt_struct_alloc_lock_release();
+    rt_struct_alloc_unregister_batch(ptrs, count);
     rt_struct_type_unregister_batch(ptrs, count);
-    rt_persistent_raw_lock_acquire();
-    if (rt_persistent_raw_cap != 0 && rt_persistent_raw_len != 0) {
-        for (size_t i = 0; i < count; i++) rt_persistent_raw_unregister_locked(ptrs[i]);
-    }
-    rt_persistent_raw_lock_release();
+    rt_persistent_raw_unregister_batch(ptrs, count);
     for (size_t i = 0; i < count; i++) {
         if (ptrs[i]) rt_free_struct_unregistered(ptrs[i], RT_FREE_BATCH);
     }

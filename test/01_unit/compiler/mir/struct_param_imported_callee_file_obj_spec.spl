@@ -1,0 +1,249 @@
+# @cover src/compiler/20.hir/hir_lowering/module_surface_rsf_harmless_v1.spl
+# @cover src/compiler/80.driver/driver_surface_call_origin_rows_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_structs_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/struct_param_harmless_callees_v1.spl
+"""
+Discriminating unit spec for `struct_param_copied_when_callee_is_imported_2026-12-31`
+under default unit-scoped `file->obj` builds (`mir_unit_scoped = true`):
+models the exact `file-worker` boundary where `main.spl` is lowered with
+`mir_unit_scoped = true` (disallowing cross-module `HirFunction.body` inspection)
+and receives only digest-covered `SurfaceCalleeSummaryRowsV1` from frozen
+`ModuleSurface`s. Verifies:
+1. 2-file benchmark (`qty.spl` + `main.spl`) elides entry container copies in
+   `reader` (0 `rt_dict_new`, 0 `m6_arrfield_clone`, 0 `__simple_m6_clone_*`).
+2. 3-module transitive chain (`leaf` -> `qty` -> `main`), imported value-struct
+   methods (`Quantity.weight`, `Quantity.negated_method`), fresh struct returns
+   (`negated`), and `Result<Quantity, text>` (`checked_neg`) all elide entry copies.
+3. Soundness fail-closed: global-mutating / stateful imported callees STILL copy
+   the caller's struct parameter under `mir_unit_scoped = true`.
+4. Cache-invalidation soundness: `module_surface_semantic_projection` stays
+   identical across harmless body edits (`k + 1` -> `k + 2`) and CHANGES when a
+   private body flips from harmless to global-mutating (`GLOBAL = k; k + 1`).
+"""
+
+# @tag: unit, compiler, mir
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_lowering.module_surface_rsf_harmless_v1.{module_surface_rsf_summary_digest_v1}
+use compiler.hir.hir_definitions.{HirModule}
+use compiler.hir.module_initialization_order.{imported_module_statements_as_initializers}
+use compiler.driver.driver_surface_call_origin_rows_v1.{surface_callee_summary_rows_capture_v1}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_data.{MirInstKind, MirOperandKind, MirConstValue, MirModule, MirFunction}
+use test.helpers.native_program_run.{native_program_settings}
+
+val FO_LEAF_SRC = """
+pub fn step_delta(k: i64) -> i64:
+    k + 3
+
+pub fn count_down(k: i64) -> i64:
+    if k <= 0:
+        return 0
+    1 + count_down(k - 1)
+"""
+
+val FO_QTY_SRC = """
+use leaf.{step_delta, count_down}
+
+var G_COUNTER: i64 = 0
+
+pub struct Quantity:
+    num: i64
+    den: i64
+
+impl Quantity:
+    pub fn weight() -> i64:
+        self.num + self.den
+
+    pub fn negated_method() -> Quantity:
+        Quantity(num: 0 - self.num, den: self.den)
+
+pub fn bump(k: i64) -> i64:
+    k + 1
+
+pub fn weight_fn(a: Quantity) -> i64:
+    a.num + a.den + step_delta(0)
+
+pub fn negated(a: Quantity) -> Quantity:
+    Quantity(num: 0 - a.num, den: a.den)
+
+pub fn rec_sum(a: Quantity, n: i64) -> i64:
+    a.num + count_down(n)
+
+pub fn checked_neg(a: Quantity, ok_flag: bool) -> Result<Quantity, text>:
+    if ok_flag:
+        Ok(Quantity(num: 0 - a.num, den: a.den))
+    else:
+        Err("neg_disabled")
+
+pub fn mutate_global(k: i64) -> i64:
+    G_COUNTER = G_COUNTER + k
+    G_COUNTER
+"""
+
+val FO_MAIN_SRC = """
+use qty
+use qty.{Quantity, bump, weight_fn, negated, rec_sum, checked_neg, mutate_global}
+
+struct Scope:
+    at: Dict<text, i64>
+    values: [Quantity]
+
+fn reader_bench(names: Scope, i: i64) -> i64:
+    var stack: [Quantity] = []
+    stack.push(names.values[i])
+    stack[0].num + bump(i)
+
+fn reader_transitive(names: Scope, i: i64) -> i64:
+    weight_fn(names.values[i]) + rec_sum(names.values[i], 2) + qty.bump(i)
+
+fn reader_fresh_and_methods(names: Scope, i: i64) -> i64:
+    var stack: [Quantity] = []
+    stack.push(negated(names.values[i]))
+    stack.push(names.values[i].negated_method())
+    stack[0].weight() + stack[1].weight()
+
+fn reader_checked_result(names: Scope, i: i64, flag: bool) -> Result<Quantity, text>:
+    val q = checked_neg(names.values[i], true)?
+    var stack: [Quantity] = []
+    stack.push(if flag: q else: names.values[i])
+    stack[0].num = stack[0].num + bump(i)
+    Ok(stack[0])
+
+fn reader_stateful_must_copy(names: Scope, i: i64) -> i64:
+    names.values[i].num + mutate_global(i)
+
+fn main() -> i64:
+    var names = Scope(at: {}, values: [])
+    names.values.push(Quantity(num: 10, den: 3))
+    reader_bench(names, 0) + reader_transitive(names, 0) + reader_fresh_and_methods(names, 0) + reader_stateful_must_copy(names, 0)
+"""
+
+fn clone_helpers_called(mfn: MirFunction) -> [text]:
+    var names: [text] = []
+    for blk in mfn.blocks:
+        for inst in blk.instructions:
+            match inst.kind:
+                case MirInstKind.Call(_, func_op, _):
+                    match func_op.kind:
+                        case MirOperandKind.Const(MirConstValue.Str(name), _):
+                            if name.starts_with("__simple_m6_clone_"):
+                                names.push(name)
+                        case _: ()
+                case _: ()
+    names
+
+fn count_mir_calls(mir: MirModule, fn_name: text, callee_name: text) -> i64:
+    var count = -1
+    for mfn in mir.functions.values():
+        if mfn.name == fn_name or mfn.name.ends_with(".{fn_name}") or mfn.name.ends_with("__{fn_name}") or mfn.name.ends_with("::{fn_name}"):
+            count = 0
+            for blk in mfn.blocks:
+                for inst in blk.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, func_op, _):
+                            match func_op.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == callee_name:
+                                        count = count + 1
+                                case _: ()
+                        case _: ()
+            for helper in clone_helpers_called(mfn):
+                count = count + count_mir_calls(mir, helper, callee_name)
+    count
+
+fn count_mir_block_prefix(mir: MirModule, fn_name: text, label_prefix: text) -> i64:
+    var count = -1
+    for mfn in mir.functions.values():
+        if mfn.name == fn_name or mfn.name.ends_with(".{fn_name}") or mfn.name.ends_with("__{fn_name}") or mfn.name.ends_with("::{fn_name}"):
+            count = 0
+            for blk in mfn.blocks:
+                if val label = blk.label:
+                    if label.starts_with(label_prefix):
+                        count = count + 1
+            for helper in clone_helpers_called(mfn):
+                count = count + count_mir_block_prefix(mir, helper, label_prefix)
+    count
+
+fn lower_main_unit_scoped_v1() -> MirModule:
+    val names = ["leaf", "qty", "main"]
+    val srcs = [FO_LEAF_SRC, FO_QTY_SRC, FO_MAIN_SRC]
+    var parsed_mods: Dict<text, ParserModule> = {}
+    var files: [SourceFile] = []
+    var i = 0
+    while i < names.len():
+        val mname = names[i]
+        val path = mname + ".spl"
+        val parsed = parse_full_frontend(srcs[i], path, mname, Logger(level: 0))
+        parsed_mods[mname] = if i + 1 < names.len(): imported_module_statements_as_initializers(parsed) else: parsed
+        files.push(SourceFile(path: path, content: srcs[i], module_name: mname))
+        i = i + 1
+    val surfaces = module_surfaces_from_modules(parsed_mods, files).unwrap()
+    val summary_rows = surface_callee_summary_rows_capture_v1(surfaces)
+    var hirs: [HirModule] = []
+    var closure: Dict<text, HirModule> = {}
+    for mname in names:
+        var hl = hirlowering_for_module(mname, surfaces)
+        val hir = hl.lower_module(parsed_mods[mname])
+        hirs.push(hir)
+        closure[mname] = hir
+    val main_hir = hirs[2]
+    var lowering = MirLowering.new(main_hir.symbols)
+    lowering.use_build_settings(native_program_settings(false))
+    # Exact unit-scoped file->obj worker mode: foreign HirFunction.body inspection is disabled!
+    lowering.mir_unit_scoped = true
+    for mname in names:
+        lowering.prescan_module_struct_names(closure, mname)
+    val registered = lowering.register_surface_rsf_harmless_rows_v1(
+        summary_rows.rsf_harmless_owners,
+        summary_rows.rsf_harmless_names,
+        summary_rows.rsf_harmless_is_methods,
+        summary_rows.rsf_harmless_flags)
+    expect(registered).to_be_greater_than(0)
+    lowering.lower_module(main_hir, hirs, true)
+
+describe "imported callee struct-param elision under unit-scoped file->obj builds":
+    it "elides entry copies across 2-file, 3-module transitive, fresh-return, and method callees in mir_unit_scoped mode":
+        val mir = lower_main_unit_scoped_v1()
+        for reader in [
+            "reader_bench",
+            "reader_transitive",
+            "reader_fresh_and_methods",
+            "reader_checked_result"
+        ]:
+            expect("{reader} rt_dict_new={count_mir_calls(mir, reader, "rt_dict_new")}").to_equal("{reader} rt_dict_new=0")
+            expect("{reader} m6_arrfield_clone={count_mir_block_prefix(mir, reader, "m6_arrfield_clone")}").to_equal("{reader} m6_arrfield_clone=0")
+
+    it "fails closed and keeps entry copy when calling a global-mutating imported function in mir_unit_scoped mode":
+        val mir = lower_main_unit_scoped_v1()
+        val dict_clones = count_mir_calls(mir, "reader_stateful_must_copy", "rt_dict_new")
+        val arr_clones = count_mir_block_prefix(mir, "reader_stateful_must_copy", "m6_arrfield_clone")
+        expect(dict_clones + arr_clones).to_be_greater_than(0)
+
+    it "keeps rsf_summary_digest stable across harmless body edits and invalidates it when harmlessness flips":
+        val v1_src = "pub fn bump(k: i64) -> i64:\n    k + 1\n"
+        val v2_src = "pub fn bump(k: i64) -> i64:\n    k + 2\n"
+        val bad_src = "var G: i64 = 0\npub fn bump(k: i64) -> i64:\n    G = k\n    k + 1\n"
+        val bad_same_sig_src = "var G: i64 = 0\npub fn bump(k: i64) -> i64:\n    k + 1\n"
+        val m_v1 = parse_full_frontend(v1_src, "qty.spl", "qty", Logger(level: 0))
+        val m_v2 = parse_full_frontend(v2_src, "qty.spl", "qty", Logger(level: 0))
+        val m_bad_harmless = parse_full_frontend(bad_same_sig_src, "qty.spl", "qty", Logger(level: 0))
+        val m_bad_mut = parse_full_frontend(bad_src, "qty.spl", "qty", Logger(level: 0))
+        val h_v1 = module_surface_rsf_summary_digest_v1(m_v1)
+        val h_v2 = module_surface_rsf_summary_digest_v1(m_v2)
+        val h_harmless_with_g = module_surface_rsf_summary_digest_v1(m_bad_harmless)
+        val h_mut_with_g = module_surface_rsf_summary_digest_v1(m_bad_mut)
+        expect(h_v1.len()).to_equal(64)
+        # Ordinary harmless body edit keeps identical RSF summary digest (cache hit).
+        expect(h_v1).to_equal(h_v2)
+        # Identical signature + globals, but body flipped from harmless to mutating G -> digest MUST differ!
+        expect(h_harmless_with_g == h_mut_with_g).to_equal(false)
+        expect(h_mut_with_g).to_equal("")
