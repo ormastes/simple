@@ -1002,8 +1002,11 @@ impl MirLowering:
                                 elem_was_any_slot = true
                                 local = self.box_value_for_any_v1(local, elem)
                             else:
-                                local = self.option_payload_for_slot_v1(elem, local, slot_elem_check, true)
-                                local = self.f32_slot_local_v1(local, slot_elem_check)
+                                if slot_elem_check.kind == HirTypeKind.Str and self.local_is_char_v1(local):
+                                    local = self.char_as_text_v1(local)
+                                else:
+                                    local = self.option_payload_for_slot_v1(elem, local, slot_elem_check, true)
+                                    local = self.f32_slot_local_v1(local, slot_elem_check)
                             if self.native_trait_value_type(slot_elem_check) and local.id != before_slot.id and (mir_expr_kind_is_place(elem.kind) or self.rsf_fresh_ctor_layout_key_v1(elem) != "" or self.rsf_object_literal_symbol_v1(elem) >= 0):
                                 trait_elem_owned = true
             elif elements_are_plain and array_accessor_name_v1(elem) != "":
@@ -1295,6 +1298,7 @@ impl MirLowering:
         string variables, int keys) through unchanged.
         """
         var key_is_char_dict = false
+        var key_is_str_dict = false
         var key_is_any_dict = false
         var key_tuple_slot: HirType? = None
         if val dict_expr = receiver:
@@ -1307,6 +1311,7 @@ impl MirLowering:
                 match unwrapped_dict_hir.kind:
                     case HirTypeKind.Dict(dk_hir, _):
                         key_is_char_dict = dk_hir.kind == HirTypeKind.Char
+                        key_is_str_dict = dk_hir.kind == HirTypeKind.Str
                         key_is_any_dict = dk_hir.kind == HirTypeKind.Any or (self.hir_type_is_bare_type_param(dk_hir) and not self.current_fn_is_class_erased_container_method_v1())
                         if self.tuple_needs_slot_types_v1(dk_hir):
                             key_tuple_slot = Some(dk_hir)
@@ -1327,12 +1332,14 @@ impl MirLowering:
             key_local = self.guard_dict_key_present_v1(key_expr, key_local, None)
         if key_is_char_dict and not key_is_char_lit_expr:
             key_local = self.coerce_local_to_char_v1(key_local, key_expr.span)
+        elif key_is_str_dict and self.local_is_char_v1(key_local):
+            key_local = self.char_as_text_v1(key_local)
         if key_is_any_dict:
             key_local = self.box_unit_for_any_v1(key_local)
         self.fresh_tuple_keys = []
         self.box_dict_key_v1(key_local, hir_expr_is_tuple_literal_v1(key_expr))
 
-    me lower_dict_lit(entries: [(HirExpr, HirExpr)], key_context: HirType? = None, value_context: HirType? = None, slot_value: HirType? = None, any_key: bool = false) -> LocalId:
+    me lower_dict_lit(entries: [(HirExpr, HirExpr)], key_context: HirType? = None, value_context: HirType? = None, slot_value: HirType? = None, any_key: bool = false, slot_key: HirType? = None) -> LocalId:
         """Lower a dict literal `{k: v, ...}` to rt_dict_new + rt_dict_set calls.
 
         The result is a tagged i64 dict handle; the local is registered in
@@ -1424,6 +1431,13 @@ impl MirLowering:
                 var key_local_raw: LocalId = LocalId(id: 0)
                 if val expected = key_context:
                     key_local_raw = self.lower_declared_enum_payload_expression(expected, key_expr)
+                elif val sk = slot_key:
+                    if sk.kind == HirTypeKind.Char:
+                        key_local_raw = self.lower_expr_for_char_slot_v1(key_expr)
+                    else:
+                        key_local_raw = self.lower_expr(key_expr)
+                        if sk.kind == HirTypeKind.Str and self.local_is_char_v1(key_local_raw):
+                            key_local_raw = self.char_as_text_v1(key_local_raw)
                 else:
                     key_local_raw = self.lower_expr(key_expr)
                 if self.fatal_errors_since_v1(errors_before):
@@ -1536,9 +1550,12 @@ impl MirLowering:
                             case HirTypeKind.Float(_): true
                             case _: false
                         if self.native_trait_value_type(slot) or slot_is_float or hir_type_is_plain_scalar(slot) or slot.kind == HirTypeKind.Str:
-                            value_local = self.option_payload_for_slot_v1(entry_val_expr, value_local, slot, slot_is_float)
-                            if slot_is_float:
-                                value_local = self.f32_slot_local_v1(value_local, slot)
+                            if slot.kind == HirTypeKind.Str and self.local_is_char_v1(value_local):
+                                value_local = self.char_as_text_v1(value_local)
+                            else:
+                                value_local = self.option_payload_for_slot_v1(entry_val_expr, value_local, slot, slot_is_float)
+                                if slot_is_float:
+                                    value_local = self.f32_slot_local_v1(value_local, slot)
                 elif val j_opt = joined_option:
                     if self.option_none_locals.contains(value_local.id):
                         var b_none_dict = self.builder

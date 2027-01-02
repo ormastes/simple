@@ -9,19 +9,46 @@ use compiler.driver.driver_pipeline_lowering.{
     driver_pipeline_batch_mir_reclaim_active_v1,
     driver_pipeline_batch_mir_reclaim_active_for_mode_v1,
     driver_pipeline_batch_mir_reclaim_memo_reset_v1,
-    driver_pipeline_retract_provider_types_for_mode_v1}
+    driver_pipeline_retract_provider_types_for_mode_v1,
+    driver_pipeline_retract_provider_types_for_worker_mode_v1}
 use compiler.driver.session.build_session.{build_session_inactive}
 
 describe "P3-R1 MIR reclaim and session gating reproducers":
     it "auto-enables batch MIR reclaim for SIMPLE_FILE_WORKER_UNIT=1 when SIMPLE_BATCH_MIR_RECLAIM is unset":
         val saved_reclaim = env_get_opt("SIMPLE_BATCH_MIR_RECLAIM")
         val saved_unit = env_get_opt("SIMPLE_FILE_WORKER_UNIT")
+        val saved_raw_graph = env_get_opt("SIMPLE_RC_RAW_GRAPH")
+        val saved_stage4 = env_get_opt("SIMPLE_BOOTSTRAP_STAGE4")
 
         step("unset SIMPLE_BATCH_MIR_RECLAIM and set SIMPLE_FILE_WORKER_UNIT=1")
         env_unset("SIMPLE_BATCH_MIR_RECLAIM")
+        env_unset("SIMPLE_RC_RAW_GRAPH")
+        env_unset("SIMPLE_BOOTSTRAP_STAGE4")
         env_set("SIMPLE_FILE_WORKER_UNIT", "1")
         driver_pipeline_batch_mir_reclaim_memo_reset_v1()
         expect(driver_pipeline_batch_mir_reclaim_active_v1(false, false)).to_equal(true)
+
+        step("SIMPLE_RC_RAW_GRAPH=1 keeps file-worker unit reclaim enabled, while =0 disables auto reclaim")
+        env_set("SIMPLE_RC_RAW_GRAPH", "1")
+        driver_pipeline_batch_mir_reclaim_memo_reset_v1()
+        expect(driver_pipeline_batch_mir_reclaim_active_v1(false, false)).to_equal(true)
+        env_set("SIMPLE_RC_RAW_GRAPH", "0")
+        driver_pipeline_batch_mir_reclaim_memo_reset_v1()
+        expect(driver_pipeline_batch_mir_reclaim_active_v1(false, false)).to_equal(false)
+        env_unset("SIMPLE_RC_RAW_GRAPH")
+
+        step("SIMPLE_BATCH_MIR_RECLAIM=auto follows the same file-worker and stage4 safety predicates")
+        env_set("SIMPLE_BATCH_MIR_RECLAIM", "auto")
+        driver_pipeline_batch_mir_reclaim_memo_reset_v1()
+        expect(driver_pipeline_batch_mir_reclaim_active_v1(false, false)).to_equal(true)
+        env_unset("SIMPLE_FILE_WORKER_UNIT")
+        driver_pipeline_batch_mir_reclaim_memo_reset_v1()
+        expect(driver_pipeline_batch_mir_reclaim_active_v1(false, false)).to_equal(false)
+        env_set("SIMPLE_BOOTSTRAP_STAGE4", "1")
+        driver_pipeline_batch_mir_reclaim_memo_reset_v1()
+        expect(driver_pipeline_batch_mir_reclaim_active_v1(false, false)).to_equal(true)
+        env_unset("SIMPLE_BOOTSTRAP_STAGE4")
+        env_set("SIMPLE_FILE_WORKER_UNIT", "1")
 
         step("explicit SIMPLE_BATCH_MIR_RECLAIM=0 still disables batch reclaim")
         env_set("SIMPLE_BATCH_MIR_RECLAIM", "0")
@@ -43,12 +70,19 @@ describe "P3-R1 MIR reclaim and session gating reproducers":
         driver_pipeline_batch_mir_reclaim_memo_reset_v1()
         expect(driver_pipeline_batch_mir_reclaim_active_for_mode_v1(false, false, true)).to_equal(false)
 
-        step("--low-memory enables provider type relocation retraction while honoring explicit 0/1 overrides")
+        step("--low-memory and file-worker units enable provider type relocation retraction while honoring explicit 0/1 overrides")
         expect(driver_pipeline_retract_provider_types_for_mode_v1("", true)).to_equal(true)
         expect(driver_pipeline_retract_provider_types_for_mode_v1("", false)).to_equal(false)
         expect(driver_pipeline_retract_provider_types_for_mode_v1("0", true)).to_equal(false)
         expect(driver_pipeline_retract_provider_types_for_mode_v1("1", false)).to_equal(true)
         expect(driver_pipeline_retract_provider_types_for_mode_v1("bogus", true)).to_equal(false)
+        expect(driver_pipeline_retract_provider_types_for_worker_mode_v1("", false, true)).to_equal(true)
+        expect(driver_pipeline_retract_provider_types_for_worker_mode_v1("0", false, true)).to_equal(false)
+        expect(driver_pipeline_retract_provider_types_for_worker_mode_v1("1", false, false)).to_equal(true)
+        env_set("SIMPLE_FILE_WORKER_UNIT", "1")
+        expect(driver_pipeline_retract_provider_types_for_mode_v1("", false)).to_equal(true)
+        expect(driver_pipeline_retract_provider_types_for_mode_v1("0", false)).to_equal(false)
+        expect(driver_pipeline_retract_provider_types_for_mode_v1("bogus", false)).to_equal(false)
 
         driver_pipeline_batch_mir_reclaim_memo_reset_v1()
         if val prev_reclaim = saved_reclaim:
@@ -59,6 +93,14 @@ describe "P3-R1 MIR reclaim and session gating reproducers":
             env_set("SIMPLE_FILE_WORKER_UNIT", prev_unit)
         else:
             env_unset("SIMPLE_FILE_WORKER_UNIT")
+        if val prev_raw_graph = saved_raw_graph:
+            env_set("SIMPLE_RC_RAW_GRAPH", prev_raw_graph)
+        else:
+            env_unset("SIMPLE_RC_RAW_GRAPH")
+        if val prev_stage4 = saved_stage4:
+            env_set("SIMPLE_BOOTSTRAP_STAGE4", prev_stage4)
+        else:
+            env_unset("SIMPLE_BOOTSTRAP_STAGE4")
 
     it "does not open a BuildSession heap unless SIMPLE_BUILD_SESSION_END=1 is also enabled":
         val saved_sess = env_get_opt("SIMPLE_BUILD_SESSION")
@@ -106,6 +148,7 @@ describe "P3-R1 MIR reclaim and session gating reproducers":
         expect(pipe_lower).to_contain("direct_lowering.symbols = SymbolTable.new()")
         expect(pipe_lower).to_contain("lowering.builder = MirBuilder.new()")
         expect(pipe_lower).to_contain("lowering.symbols = SymbolTable.new()")
+        expect(pipe_lower).to_contain("name_direct != self.ctx.bootstrap_entry_mir_name")
 
     it "bounds transient raw table retention and avoids rt_env_owned per rc call in runtime_native.c":
         val rt_c = file_read("src/runtime/runtime_native.c") ?? ""
@@ -113,3 +156,25 @@ describe "P3-R1 MIR reclaim and session gating reproducers":
         expect(rt_c).to_contain("const char* e = getenv(\"SIMPLE_RC_RAW_GRAPH\");")
         expect(rt_c).to_contain("if (freed_nodes >= 256)")
         expect(rt_c).to_contain("(void)malloc_trim(0);")
+        expect(rt_c).to_contain("#include <malloc/malloc.h>")
+        expect(rt_c).to_contain("(void)malloc_zone_pressure_relief(NULL, 0);")
+
+    it "wires UAF-safe HIR body-only RC reclaim and pauses decode string sharing on Phase 4 reloads":
+        val hir_codec = file_read("src/compiler/20.hir/hir_codec.spl") ?? ""
+        expect(hir_codec).to_contain("pub fn hir_decode_share_pause_v1() -> bool:")
+        expect(hir_codec).to_contain("pub fn hir_decode_share_resume_v1(prev: bool):")
+        expect(hir_codec).to_contain("if _hir_decode_share_paused:")
+
+        val reclaim = file_read("src/compiler/80.driver/driver_build/batch_memory_reclaim_v1.spl") ?? ""
+        expect(reclaim).to_contain("pub fn batch_hir_claim_bodies_v1(module: HirModule, enabled: bool) -> bool:")
+        expect(reclaim).to_contain("pub fn batch_hir_reclaim_bodies_v1(module: HirModule, was_claimed: bool) -> bool:")
+        expect(reclaim).to_contain("if not enabled or module.aop_advices.len() > 0:")
+        expect(reclaim).to_contain("if not func.is_const and not func.is_extern:")
+        expect(reclaim).to_contain("if func.body.stmts.len() > 0:")
+        expect(reclaim).to_contain("if func.body.has:")
+
+        val pipe_lower = file_read("src/compiler/80.driver/driver_pipeline_lowering.spl") ?? ""
+        expect(pipe_lower).to_contain("val prev_hir_share_pause = hir_decode_share_pause_v1()")
+        expect(pipe_lower).to_contain("hir_decode_share_resume_v1(prev_hir_share_pause)")
+        expect(pipe_lower).to_contain("batch_hir_claim_bodies_v1(reloaded_hir, batch_mir_reclaim_on)")
+        expect(pipe_lower).to_contain("batch_hir_reclaim_bodies_v1(evicted_hir, true)")

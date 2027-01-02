@@ -204,9 +204,7 @@ impl<'a> MirLowerer<'a> {
         // return/val slot; otherwise a boxed FALSE reads as true under the JIT.
         let then_value = self.unbox_scalar_for_raw_slot(expr_ty, then_branch.ty, then_raw)?;
         let then_value = self.box_scalar_join_arm(expr_ty, then_branch.ty, then_value)?;
-        let then_value = if (copy_mixed_shared_branch && then_shared)
-            || self.pending_struct_array_copies.contains_key(&then_value)
-        {
+        let then_value = if copy_mixed_shared_branch && then_shared {
             self.copy_if_value_type(then_value, expr_ty)?
         } else {
             then_value
@@ -246,9 +244,7 @@ impl<'a> MirLowerer<'a> {
             Some(else_expr) => {
                 let value = self.unbox_scalar_for_raw_slot(expr_ty, else_expr.ty, else_raw)?;
                 let value = self.box_scalar_join_arm(expr_ty, else_expr.ty, value)?;
-                if (copy_mixed_shared_branch && else_shared)
-                    || self.pending_struct_array_copies.contains_key(&value)
-                {
+                if copy_mixed_shared_branch && else_shared {
                     self.copy_if_value_type(value, expr_ty)?
                 } else {
                     value
