@@ -87,5 +87,5 @@ Own process knowledge for the two renderers behind `Engine3D` windows:
 Visibility belongs to the pass. `ReferenceRenderer3D` draws the shadow map from every mesh,
 also from those hidden or outside the view; keep it so when adding culling.
 `test/03_system/engine/rendering_3d/hidden_object_shadows_manual_spec.spl` checks it: the two
-cases outside the view fail as soon as casters are culled with the camera. There are no
-mirrors or reflections, and the GPU forward renderer has no shadows.
+cases outside the view fail as soon as casters are culled with the camera. Neither
+renderer has mirrors, and the GPU forward renderer has no shadows.
