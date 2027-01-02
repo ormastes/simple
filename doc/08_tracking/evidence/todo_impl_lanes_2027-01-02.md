@@ -50,7 +50,9 @@ Linux programs under qemu-riscv64 10.2.1 (user mode, so qemu answers the hwprobe
 
 The run found an error: `rt_riscv_read_vlenb` returned 0 on every CPU with V, because it read the register only in a
 build for V. Both runtimes now read it when Linux reports V. Before the fix 5 of the 6 rows failed.
-Not run: a compiled Simple program, the Rust copy on RISC-V (its instruction was assembled for riscv64gc and decodes to
+The row stays open: `detect_riscv_capabilities` itself has to run, in a compiled Simple program on a RISC-V Linux kernel
+that knows the Zvfbfmin bit (qemu-system will do), with the extensions on and off.
+Not run: that, the Rust copy on RISC-V (its instruction was assembled for riscv64gc and decodes to
 `csrr a0, vlenb`), and a real RISC-V kernel or board.
 
 ## Still open
