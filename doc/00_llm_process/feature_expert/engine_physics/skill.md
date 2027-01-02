@@ -75,6 +75,21 @@ hardening — physics items in the phased plan below.
   `set_hinge_spring`, `set_hinge_limits`, `set_hinge_motor`,
   `hinge_motor_torque`, `hinge_angle`, `remove_joint`; the solver is
   `joints3d.spl`. A joint to the world uses a static body.
+- Joints that share a moving body are one group, solved at once in `linked_rows3d.spl`
+  (LU in the envelope; rows are objects, since arrays of numbers were read 5 times
+  slower). A joint alone keeps the path of its own, as do groups over `MAX_ENTRIES`
+  (a hub with about 30 arms): what this list says of passes, `hold_drive`, `grip` and
+  `closed_rate` holds for those only.
+- In a group the matrix is J(new) W J(old)^T and is made anew in every pass; made once
+  it blows chains up. Motors and stops are its last row. At its limit one becomes
+  `DRIVE_FULL`, a given impulse, and the group is solved again.
+- `soften` gives a body that is light to turn the least inertia for a stable substep
+  (Andrews, Teichmann, Kry 2017) and `end_step` takes it back. Scale the spin with it, or
+  a flywheel loses its own.
+- `end_motion` does a move again that did not close (`move_again`): it costs energy and
+  overruns stops. `MOST_ROUNDS` passes come first, whatever `velocity_iterations` says.
+- A joint in the centre of its bodies has no lever: compare its gap with 1e-12 m too,
+  or it never counts as closed.
 - A slider keeps the centre of `node_b` on a line fixed to `node_a`, without
   turning. `set_slider_spring`, `set_slider_limits`, `set_slider_motor`,
   `slider_motor_force` and `slider_offset` run through the hinge code: offset
@@ -118,10 +133,10 @@ hardening — physics items in the phased plan below.
   through a floor. Give motors a real torque all the same: with 1e9 N m an arm
   that crushes a free box against a wall gets through after 3 to 4 s.
 - A free slider gains 1 % energy in 2 s at 100 rad/s.
-- Balls and welds have no limits. 1000 kg on four 1 kg links stretches the chain by 7 % at
-  the default iterations. `joins` scans all joints for each close pair.
+- Balls and welds have no limits. `joins` scans all joints for each close pair.
 - `physics/simple/joints3d.spl` belongs to the Gen-1 world and is unrelated.
-- Spec: `test/01_unit/lib/engine/physics/physics2/joints3d_spec.spl`.
+- Specs: `test/01_unit/lib/engine/physics/physics2/joints3d_spec.spl`, and the manual
+  `test/03_system/engine/physics_3d/joint_chains3d_manual_spec.spl`.
 
 ## Heat
 
