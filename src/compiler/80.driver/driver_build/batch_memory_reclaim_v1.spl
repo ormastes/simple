@@ -33,6 +33,7 @@
 
 use std.env.{env_get}
 use std.nogc_sync_mut.sffi.rc_graph.{rt_rc_share, rt_rc_retain, rt_rc_release, rt_rc_count, rt_heap_graph_bytes}
+use compiler.hir.hir_definitions.{HirModule, HirFunction}
 use compiler.mir.mir_instruction_graph.{MirModule}
 
 pub const BATCH_MIR_RECLAIM_ENV_V1: text = "SIMPLE_BATCH_MIR_RECLAIM"
@@ -473,6 +474,81 @@ pub fn batch_mir_reclaim_module_v1(module: MirModule, was_claimed: bool) -> bool
     if _batch_mir_release_container_v1(module.attr_sites): released = released + 1
     released == 8
 
+# UAF-safe body-only RC claim for Phase 4 reloaded HirModule instances.
+# NEVER claims module.functions, func.params, func.return_type, func.func_attr,
+# module.symbols, module.structs, or module.classes (module_lowering.spl
+# registers func.params into global bootstrap_fn_param_defaults).
+# Claims ONLY non-empty func.body.stmts and func.body.value.kind (when
+# func.body.has is true) for non-const, non-extern functions when the module
+# declares no AOP advice. Fails closed by rolling back all prior claims made
+# in this call if any claim returns false.
+# reason: explicit enabled boolean guard and fail-closed claim status
+@allow(primitive_api)
+pub fn batch_hir_claim_bodies_v1(module: HirModule, enabled: bool) -> bool:
+    if not enabled or module.aop_advices.len() > 0:
+        return false
+    var eligible: [HirFunction] = []
+    for func in module.functions.values():
+        if not func.is_const and not func.is_extern:
+            eligible.push(func)
+    var claimed_stmts: [bool] = []
+    var claimed_vals: [bool] = []
+    var claimed_any = false
+    var i = 0
+    while i < eligible.len():
+        val func = eligible[i]
+        var did_stmts = false
+        var did_val = false
+        if func.body.stmts.len() > 0:
+            if not _batch_mir_claim_container_v1(func.body.stmts):
+                var rb = 0
+                while rb < claimed_stmts.len():
+                    if claimed_stmts[rb]:
+                        val _rs = _batch_mir_release_container_v1(eligible[rb].body.stmts)
+                    if claimed_vals[rb]:
+                        val _rv = _batch_mir_release_container_v1(eligible[rb].body.value.kind)
+                    rb = rb + 1
+                return false
+            did_stmts = true
+            claimed_any = true
+        if func.body.has:
+            if not _batch_mir_claim_container_v1(func.body.value.kind):
+                if did_stmts:
+                    val _rs_cur = _batch_mir_release_container_v1(func.body.stmts)
+                var rb = 0
+                while rb < claimed_stmts.len():
+                    if claimed_stmts[rb]:
+                        val _rs = _batch_mir_release_container_v1(eligible[rb].body.stmts)
+                    if claimed_vals[rb]:
+                        val _rv = _batch_mir_release_container_v1(eligible[rb].body.value.kind)
+                    rb = rb + 1
+                return false
+            did_val = true
+            claimed_any = true
+        claimed_stmts.push(did_stmts)
+        claimed_vals.push(did_val)
+        i = i + 1
+    claimed_any
+
+# Release ONLY the body containers claimed by batch_hir_claim_bodies_v1.
+# Must run ONLY after save_aop_inputs and ctx.hir_modules.remove(ev_name).
+# reason: explicit was_claimed guard and fail-closed release status
+@allow(primitive_api)
+pub fn batch_hir_reclaim_bodies_v1(module: HirModule, was_claimed: bool) -> bool:
+    if not was_claimed or module.aop_advices.len() > 0:
+        return false
+    var released_any = false
+    for func in module.functions.values():
+        if func.is_const or func.is_extern:
+            continue
+        if func.body.stmts.len() > 0:
+            if _batch_mir_release_container_v1(func.body.stmts):
+                released_any = true
+        if func.body.has:
+            if _batch_mir_release_container_v1(func.body.value.kind):
+                released_any = true
+    released_any
+
 export BATCH_MIR_RECLAIM_ENV_V1, BATCH_MEM_ACCOUNTING_ENV_V1
 export BatchMemoryCountersV1, BatchReclaimPortV1
 export batch_memory_counters_empty_v1, batch_mir_reclaim_enabled_v1, batch_memory_accounting_verbose_v1
@@ -483,3 +559,4 @@ export batch_mir_claim_handle_with_v1, batch_mir_reclaim_handle_with_v1
 export batch_mir_claim_value_v1, batch_mir_reclaim_value_v1
 export batch_mir_value_rc_count_v1, batch_mir_value_graph_bytes_v1
 export batch_mir_module_heap_bytes_v1, batch_mir_claim_module_v1, batch_mir_reclaim_module_v1
+export batch_hir_claim_bodies_v1, batch_hir_reclaim_bodies_v1

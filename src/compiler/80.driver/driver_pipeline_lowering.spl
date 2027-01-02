@@ -16,7 +16,7 @@ use compiler.common.build_phase_accounting.{build_phase_record_failed_module_v1}
 use compiler.common.driver_core_modes.{driver_output_format_is_both}
 use compiler.driver.driver_build.smf_staged_parts_v1.{smf_effective_output_is_both_v1}
 use compiler.hir.hir_types.{SymbolTable}
-use compiler.hir.hir_codec.{hir_module_functions_at_v1, hir_fn_scalars_at_v1}
+use compiler.hir.hir_codec.{hir_module_functions_at_v1, hir_fn_scalars_at_v1, hir_decode_share_pause_v1, hir_decode_share_resume_v1}
 use compiler.driver.driver_types.{CompileContext}
 use compiler.driver.driver_compiler_type.{CompilerDriver}
 use compiler.driver.driver_surface_call_origin_rows_v1.{surface_call_origin_rows_empty_v1, surface_param_rows_empty_v1, surface_callee_summary_rows_empty_v1}
@@ -25,7 +25,8 @@ use compiler.driver.driver_build.native_staged_codegen.{native_staged_codegen_fl
 use compiler.driver.driver_build.batch_memory_reclaim_v1.{batch_mir_reclaim_enabled_v1,
     batch_memory_accounting_verbose_v1, batch_mir_module_heap_bytes_v1,
     batch_mir_estimate_bytes_v1, batch_memory_record_module_live_v1,
-    batch_mir_claim_module_v1, BatchMemoryCountersV1}
+    batch_mir_claim_module_v1, batch_hir_claim_bodies_v1,
+    batch_hir_reclaim_bodies_v1, BatchMemoryCountersV1}
 use compiler.hir.frozen_provider_mmap_v1.{FPT2_VERSION_V1, FPT2_HEADER_BYTES_V1,
     FrozenProviderMmapPortV1, FrozenProviderMappedHandleV1,
     frozen_provider_mmap_parse_fpt2_header_v1, frozen_provider_mmap_detach_v1}
@@ -559,8 +560,9 @@ pub fn driver_pipeline_batch_mir_reclaim_memo_reset_v1():
 
 # Memoized per-lowering-session resolution of SIMPLE_BATCH_MIR_RECLAIM so the
 # per-module claim loop never re-reads the environment. Explicit 0/1 always
-# wins; when unset, forked COW children, active IR-SHM shard workers, per-file
-# units, and --low-memory builds enable batch MIR reclaim automatically.
+# wins; when unset (or "auto"), forked COW children, active IR-SHM shard
+# workers, per-file units (unless SIMPLE_RC_RAW_GRAPH=0), and --low-memory
+# builds enable batch MIR reclaim automatically.
 # reason: driver-internal boolean toggles for batch reclaim, fork-child, and low-memory state
 @allow(primitive_api)
 pub fn driver_pipeline_batch_mir_reclaim_active_for_mode_v1(
@@ -574,9 +576,13 @@ pub fn driver_pipeline_batch_mir_reclaim_active_for_mode_v1(
             _driver_batch_mir_reclaim_memo_v1 = 1
         elif raw == "0":
             _driver_batch_mir_reclaim_memo_v1 = 0
-        elif raw == "":
-            val file_worker_unit = (sosix_env_get_nullable("SIMPLE_FILE_WORKER_UNIT") ?? "") == "1"
-            _driver_batch_mir_reclaim_memo_v1 = if ir_shm_active or fork_child or file_worker_unit or low_memory: 1 else: 0
+        elif raw == "" or raw == "auto":
+            val file_worker_unit = (sosix_env_get_nullable("SIMPLE_FILE_WORKER_UNIT") ?? "").trim() == "1"
+            val raw_graph_raw = (sosix_env_get_nullable("SIMPLE_RC_RAW_GRAPH") ?? "").trim()
+            val file_worker_reclaim_safe = file_worker_unit and raw_graph_raw != "0"
+            val auto_stage4 = raw == "auto" and
+                (sosix_env_get_nullable("SIMPLE_BOOTSTRAP_STAGE4") ?? "").trim() == "1"
+            _driver_batch_mir_reclaim_memo_v1 = if ir_shm_active or fork_child or file_worker_reclaim_safe or low_memory or auto_stage4: 1 else: 0
         else:
             _driver_batch_mir_reclaim_memo_v1 = 0
     _driver_batch_mir_reclaim_memo_v1 == 1
@@ -586,13 +592,17 @@ pub fn driver_pipeline_batch_mir_reclaim_active_for_mode_v1(
 pub fn driver_pipeline_batch_mir_reclaim_active_v1(ir_shm_active: bool, fork_child: bool) -> bool:
     driver_pipeline_batch_mir_reclaim_active_for_mode_v1(ir_shm_active, fork_child, false)
 
-# Resolve post-promotion provider type symbol retraction for MIR lowering.
+# Pure policy helper for post-promotion provider type symbol retraction.
 # Explicit SIMPLE_MIR_RETRACT_PROVIDER_TYPES=1/0 always wins; when unset,
-# --low-memory builds retract relocated provider type copies (~955 KiB/module
-# of persistent HIR retention, byte-identical MIR by construction).
-# reason: driver-internal policy toggle combining env text and low-memory bool
+# --low-memory and file-worker units retract relocated provider type copies
+# (~955 KiB/module of persistent HIR retention, byte-identical MIR by construction).
+# reason: driver-internal policy toggle combining env text, low-memory, and file-worker unit bools
 @allow(primitive_api)
-pub fn driver_pipeline_retract_provider_types_for_mode_v1(raw_env: text, low_memory: bool) -> bool:
+pub fn driver_pipeline_retract_provider_types_for_worker_mode_v1(
+    raw_env: text,
+    low_memory: bool,
+    file_worker_unit: bool
+) -> bool:
     val trimmed = raw_env.trim()
     if trimmed == "1":
         return true
@@ -600,7 +610,17 @@ pub fn driver_pipeline_retract_provider_types_for_mode_v1(raw_env: text, low_mem
         return false
     if trimmed != "":
         return false
-    low_memory
+    low_memory or file_worker_unit
+
+# Resolve post-promotion provider type symbol retraction for MIR lowering.
+# Explicit SIMPLE_MIR_RETRACT_PROVIDER_TYPES=1/0 always wins; when unset,
+# --low-memory builds and file-worker units (SIMPLE_FILE_WORKER_UNIT=1) retract
+# relocated provider type copies.
+# reason: driver-internal policy toggle combining env text and low-memory bool
+@allow(primitive_api)
+pub fn driver_pipeline_retract_provider_types_for_mode_v1(raw_env: text, low_memory: bool) -> bool:
+    val file_worker_unit = (sosix_env_get_nullable("SIMPLE_FILE_WORKER_UNIT") ?? "").trim() == "1"
+    driver_pipeline_retract_provider_types_for_worker_mode_v1(raw_env, low_memory, file_worker_unit)
 
 fn _driver_pipeline_split_slab_path_v1(full_path: text) -> (text, text):
     val norm = full_path.replace("\\", "/")
@@ -745,14 +765,19 @@ fn _driver_pipeline_close_opt_fpt2_port_v1(port_opt: MirFrozenProviderPortV1?):
 fn _driver_pipeline_evict_batch_hir_v1(
     ctx: CompileContext,
     batch_reloaded_names: [text],
-    batch_reloaded_paths: [text]
+    batch_reloaded_paths: [text],
+    batch_reloaded_hir_claimed: [bool]
 ):
     var ev_i = 0
     while ev_i < batch_reloaded_names.len():
         val ev_name = batch_reloaded_names[ev_i]
+        val was_claimed = ev_i < batch_reloaded_hir_claimed.len() and batch_reloaded_hir_claimed[ev_i]
         if ctx.hir_modules.contains_key(ev_name):
+            val evicted_hir: HirModule = ctx.hir_modules[ev_name]
             ctx.save_aop_inputs(ev_name)
             ctx.hir_modules.remove(ev_name)
+            if was_claimed:
+                val _hir_reclaimed = batch_hir_reclaim_bodies_v1(evicted_hir, true)
         if ev_i < batch_reloaded_paths.len():
             val _evicted = mir_shard_hir_residency_mark_evicted_v1(batch_reloaded_paths[ev_i])
         ev_i = ev_i + 1
@@ -2224,6 +2249,7 @@ impl CompilerDriver:
                 ir_shm_active_now, native_mir_fork_is_child_v1(), direct_low_memory)
             var batch_reloaded_paths: [text] = []
             var batch_reloaded_names: [text] = []
+            var batch_reloaded_hir_claimed: [bool] = []
             while direct_pos < mir_source_indices.len():
                 # Schedule position; the entry flag below keys on it, not on
                 # the walk counter.
@@ -2324,10 +2350,12 @@ impl CompilerDriver:
                     # restores its body (never lowered bodiless).
                     if hir_residency_any_armed_v1() and mir_shard_hir_residency_kind_v1(src_direct.path) == "interface":
                         val residency_reload = mir_shard_hir_residency_reload_key_v1(src_direct.path)
+                        val prev_hir_share_pause = hir_decode_share_pause_v1()
                         var residency_full: HirModule? = if residency_reload.len() == 3:
                             hir_cache_reload_body_v1(residency_reload[0], residency_reload[1], src_direct.path, residency_reload[2])
                         else:
                             None
+                        hir_decode_share_resume_v1(prev_hir_share_pause)
                         if residency_full.is_none() and residency_reload.len() == 3 and hir_cache_reload_body_vanished_v1():
                             residency_full = driver_reload_vanished_mir_shard_hir_body_v1(
                                 self, direct_idx, residency_reload[0], residency_reload[2],
@@ -2335,11 +2363,18 @@ impl CompilerDriver:
                             if residency_full.is_some():
                                 print "[mir-shard] hir-residency body vanished module={name_direct} path={src_direct.path}; re-lowered from source"
                         if residency_full.is_some():
-                            self.ctx.hir_modules[source_lookup_name] = residency_full.unwrap()
+                            val reloaded_hir = residency_full.unwrap()
+                            val is_entry_mod = driver_source_matches_entry(self.ctx, src_direct.path, name_direct)
+                            val hir_claimed = if not is_entry_mod:
+                                batch_hir_claim_bodies_v1(reloaded_hir, batch_mir_reclaim_on)
+                            else:
+                                false
+                            self.ctx.hir_modules[source_lookup_name] = reloaded_hir
                             mir_shard_hir_residency_mark_full_v1(src_direct.path)
-                            if not driver_source_matches_entry(self.ctx, src_direct.path, name_direct):
+                            if not is_entry_mod:
                                 batch_reloaded_paths.push(src_direct.path)
                                 batch_reloaded_names.push(source_lookup_name)
+                                batch_reloaded_hir_claimed.push(hir_claimed)
                         else:
                             print "[mir-shard] hir-residency body reload refused module={name_direct} path={src_direct.path}; this module fails closed"
                             self.ctx.hir_modules.remove(source_lookup_name)
@@ -2469,7 +2504,8 @@ impl CompilerDriver:
                         self.ctx.set_bootstrap_entry_mir(name_direct, mir_direct)
                     val reclaim_on = self.native_staged_codegen.active and
                         batch_mir_reclaim_on and
-                        name_direct != "app.cli.bootstrap_main"
+                        name_direct != "app.cli.bootstrap_main" and
+                        (self.ctx.bootstrap_entry_mir_name == "" or name_direct != self.ctx.bootstrap_entry_mir_name)
                     val runtime_bytes = if reclaim_on or batch_memory_accounting_verbose_v1():
                         batch_mir_module_heap_bytes_v1(mir_direct)
                     else:
@@ -2514,9 +2550,10 @@ impl CompilerDriver:
                         _driver_pipeline_close_opt_fpt2_port_v1(mir_fpt2_port_opt)
                         return false
                     if hir_residency_any_armed_v1() and (batch_mir_reclaim_on or native_mir_fork_is_child_v1()) and batch_reloaded_names.len() > 0:
-                        _driver_pipeline_evict_batch_hir_v1(self.ctx, batch_reloaded_names, batch_reloaded_paths)
+                        _driver_pipeline_evict_batch_hir_v1(self.ctx, batch_reloaded_names, batch_reloaded_paths, batch_reloaded_hir_claimed)
                         batch_reloaded_paths = []
                         batch_reloaded_names = []
+                        batch_reloaded_hir_claimed = []
                     staged_pending = 0
                     staged_batch_mir_failed = false
             if library_unit_own_rels.len() > 0:
@@ -2540,9 +2577,10 @@ impl CompilerDriver:
                     _driver_pipeline_close_opt_fpt2_port_v1(mir_fpt2_port_opt)
                     return false
                 if hir_residency_any_armed_v1() and (batch_mir_reclaim_on or native_mir_fork_is_child_v1()) and batch_reloaded_names.len() > 0:
-                    _driver_pipeline_evict_batch_hir_v1(self.ctx, batch_reloaded_names, batch_reloaded_paths)
+                    _driver_pipeline_evict_batch_hir_v1(self.ctx, batch_reloaded_names, batch_reloaded_paths, batch_reloaded_hir_claimed)
                     batch_reloaded_paths = []
                     batch_reloaded_names = []
+                    batch_reloaded_hir_claimed = []
             # go-to-end: the whole schedule was attempted (no early return).
             self.go_to_end.mir_scan_complete = true
             log_phase("aot:mir_diagnostics:errors:start")
