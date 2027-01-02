@@ -1,0 +1,49 @@
+# @tag:unix
+"""
+## Purpose and audience
+The fabricated-stub guard of a SimpleOS kernel link judges the linked kernel: a
+missing runtime function that only dead code calls is no reason to refuse, one
+that the kernel can reach still is. Also: the kernel gets the real AES-GCM.
+Audience: compiler and SimpleOS engineers. Needs `sh`, clang, ld.lld and nm.
+"""
+# @cover src/compiler/70.backend/backend/simpleos_native_guards.spl
+# @cover src/compiler/70.backend/backend/simpleos_native_linkers.spl
+# bug: doc/08_tracking/bug/db/simpleos_fabricated_guard_counts_dead_code_2027-01-02.sdn
+
+use std.spec.*
+use std.nogc_sync_mut.io.process_ops.{shell}
+use compiler.backend.simpleos_native_linkers.{link_simpleos_x86_64_external}
+
+val WORK = "build/fabricated_guard_live_code_spec"
+
+fn link_kernel(name: text, entry_calls: [text], dead_calls: [text]) -> text:
+    # Each function in a section of its own, as the compiler emits them.
+    val live = entry_calls.map(\callee: "    call {callee}\n").join("")
+    val dead = dead_calls.map(\callee: "    call {callee}\n").join("")
+    val body = ".section .text.spl_start,\"ax\",@progbits\n.globl spl_start\n.type spl_start, @function\nspl_start:\n{live}    ret\n" +
+        ".section .text.unused,\"ax\",@progbits\n.globl \"os.probe.unused\"\n.type \"os.probe.unused\", @function\n\"os.probe.unused\":\n{dead}    ret\n"
+    val made = shell("mkdir -p {WORK} && cat > {WORK}/{name}.s << 'ASM'\n{body}ASM\nclang --target=x86_64-unknown-none-elf -c -o {WORK}/{name}.o {WORK}/{name}.s")
+    expect(made.exit_code).to_equal(0)
+    match link_simpleos_x86_64_external(["{WORK}/{name}.o"], "{WORK}/{name}.elf"):
+        case Ok(_): "linked"
+        case Err(message): message
+
+fn kernel_exists(name: text) -> bool:
+    shell("test -e {WORK}/{name}.elf").exit_code == 0
+
+describe "SimpleOS fabricated-stub guard":
+    it "links a kernel whose missing functions are only called by dead code":
+        # Nothing defines the first one; the second has only a stub that answers nil.
+        expect(link_kernel("dead", ["rt_tls13_aes256_gcm_decrypt"], ["rt_file_mode", "rt_actor_recv"])).to_equal("linked")
+        val kept = shell("nm {WORK}/dead.elf | awk '$3 == \"rt_tls13_aes256_gcm_decrypt\" || $NF == \"rt_actor_recv\" || $NF == \"rt_file_mode\" {{ print $3, $2 }}'")
+        expect(kept.stdout.trim()).to_equal("rt_tls13_aes256_gcm_decrypt T")
+
+    it "refuses a kernel that reaches a function nothing defines":
+        expect(link_kernel("missing", ["rt_file_mode"], [])).to_contain("rt_file_mode")
+        expect(kernel_exists("missing")).to_equal(false)
+
+    it "refuses a kernel that reaches a stub that answers nil":
+        val message = link_kernel("stub", ["rt_actor_recv"], [])
+        expect(message).to_contain("newly fabricated")
+        expect(message).to_contain("rt_actor_recv")
+        expect(kernel_exists("stub")).to_equal(false)

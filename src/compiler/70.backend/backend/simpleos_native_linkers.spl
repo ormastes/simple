@@ -193,11 +193,6 @@ fn link_simpleos_arm64(user_objects: [text], output: text, verbose: bool, opt_le
             val detail = rt_err.trim()
             val reason = if detail != "": ": {detail}" elif rt_code < 0: " (no diagnostic; it could not start, or was killed)" else: " (no diagnostic)"
             return Err("SimpleOS AArch64 Limine runtime compile failed ('clang' exit code {rt_code}){reason}")
-        match simpleos_check_no_fabricated_rt_stubs(simpleos_entry_key(output), user_objects, [limine_rt_o]):
-            case Err(e):
-                file_delete(limine_rt_o)
-                return Err(e)
-            case Ok(_): pass
         match simpleos_check_no_forbidden_allocators(user_objects, [limine_rt_o]):
             case Err(e):
                 file_delete(limine_rt_o)
@@ -221,16 +216,17 @@ fn link_simpleos_arm64(user_objects: [text], output: text, verbose: bool, opt_le
                 internal_flags.push(dflag)
             val internal = _simpleos_internal_link(limine_objs, [], output,
                 "simpleos-aarch64", internal_flags, verbose)
-            file_delete(limine_rt_o)
             if internal.is_err():
+                file_delete(limine_rt_o)
                 return Err("SimpleOS AArch64 Limine internal link failed: {internal.unwrap_err()}")
-            return internal
+            return simpleos_judge_linked_kernel(output, user_objects, [limine_rt_o], [limine_rt_o])
         val (_lout, lerr, lcode) = process_run("ld.lld", limine_args)
-        file_delete(limine_rt_o)
         if lcode != 0:
+            file_delete(limine_rt_o)
             val detail = lerr.trim()
             val reason = if detail != "": ": {detail}" elif lcode < 0: " (no diagnostic; it could not start, or was killed)" else: " (no diagnostic)"
             return Err("SimpleOS AArch64 Limine link failed ('ld.lld' exit code {lcode}){reason}")
+        simpleos_judge_linked_kernel(output, user_objects, [limine_rt_o], [limine_rt_o])?
         if verbose:
             print "[llvm-link] SimpleOS AArch64 Limine executable: {output}"
         return Ok(output)
@@ -279,12 +275,8 @@ fn link_simpleos_arm64(user_objects: [text], output: text, verbose: bool, opt_le
     # GAP 3: this path previously never called the guard at all, and it links
     # no auto_stubs.c -- so every fake here is a real body in
     # arm64/boot/baremetal_stubs.c and ONLY the body-level predicate can see
-    # it. arm64/os_entry is the worst entry in the audit.
-    match simpleos_check_no_fabricated_rt_stubs(simpleos_entry_key(output), user_objects, boot_objects):
-        case Err(e):
-            simpleos_delete_objects(boot_objects)
-            return Err(e)
-        case Ok(_): pass
+    # it. arm64/os_entry is the worst entry in the audit. It runs on the linked
+    # kernel, see simpleos_judge_linked_kernel below.
     match simpleos_check_no_forbidden_allocators(user_objects, boot_objects):
         case Err(e):
             simpleos_delete_objects(boot_objects)
@@ -311,16 +303,17 @@ fn link_simpleos_arm64(user_objects: [text], output: text, verbose: bool, opt_le
             internal_flags.push(dflag)
         val internal = _simpleos_internal_link(internal_objects, [], output,
             "simpleos-aarch64", internal_flags, verbose)
-        simpleos_delete_objects(boot_objects)
         if internal.is_err():
+            simpleos_delete_objects(boot_objects)
             return Err("SimpleOS ARM64 internal link failed: {internal.unwrap_err()}")
-        return internal
+        return simpleos_judge_linked_kernel(output, user_objects, boot_objects, boot_objects)
     val (_out, err, code) = process_run("ld.lld", args)
-    simpleos_delete_objects(boot_objects)
     if code != 0:
+        simpleos_delete_objects(boot_objects)
         val detail = err.trim()
         val reason = if detail != "": ": {detail}" elif code < 0: " (no diagnostic; it could not start, or was killed)" else: " (no diagnostic)"
         return Err("SimpleOS ARM64 freestanding link failed ('ld.lld' exit code {code}){reason}")
+    simpleos_judge_linked_kernel(output, user_objects, boot_objects, boot_objects)?
     if verbose:
         print "[llvm-link] SimpleOS ARM64 freestanding executable: {output}"
     Ok(output)
@@ -514,11 +507,22 @@ pub fn link_simpleos_x86_64_user_with_engine_v1(user_objects: [text], output: te
 # The Rust seed links the whole directory.
 val SIMPLEOS_X86_64_BOOT_ASM: [text] = ["crt0.s", "context_switch.s", "enter_user_first.s", "syscall_entry.s", "ap_trampoline.s"]
 val SIMPLEOS_X86_64_BOOT_C: [text] = ["baremetal_stubs.c", "baremetal_boot_stdout.c", "runtime_service_owners.c",
-    "freestanding_value_registry.c", "type_stubs.c", "primitives.c", "rt_extras.c"]
+    "freestanding_value_registry.c", "type_stubs.c", "primitives.c", "rt_extras.c", "tls13_aes256_gcm_helper.c"]
 
 fn simpleos_delete_objects(objects: [text]):
     for obj in objects:
         file_delete(obj)
+
+fn simpleos_judge_linked_kernel(output: text, user_objects: [text], real_objects: [text], boot_objects: [text]) -> Result<text, text>:
+    """Fabrication guard on the kernel itself: what --gc-sections dropped does
+    not count. Deletes `boot_objects`, and a refused kernel as well."""
+    val verdict = simpleos_check_no_fabricated_rt_stubs(simpleos_entry_key(output), user_objects, real_objects, output)
+    simpleos_delete_objects(boot_objects)
+    match verdict:
+        case Err(e):
+            file_delete(output)
+            Err(e)
+        case Ok(_): Ok(output)
 
 fn link_simpleos_x86_64(user_objects: [text], output: text, verbose: bool, opt_level: i64, preferred_init_order: [text] = []) -> Result<text, text>:
     val target = env_get("SIMPLE_NATIVE_BUILD_TARGET") ?? ""
@@ -577,11 +581,6 @@ fn link_simpleos_x86_64(user_objects: [text], output: text, verbose: bool, opt_l
         case Ok(_): pass
     file_delete(init_c)
 
-    match simpleos_check_no_fabricated_rt_stubs(simpleos_entry_key(output), user_objects, real_objects):
-        case Err(e):
-            simpleos_delete_objects(boot_objects)
-            return Err(e)
-        case Ok(_): pass
     match simpleos_check_no_forbidden_allocators(user_objects, real_objects):
         case Err(e):
             simpleos_delete_objects(boot_objects)
@@ -612,14 +611,15 @@ fn link_simpleos_x86_64(user_objects: [text], output: text, verbose: bool, opt_l
         val internal = _simpleos_internal_link(x64_kernel_objs, [], output,
             "simpleos-x86_64",
             internal_flags, verbose)
-        simpleos_delete_objects(boot_objects)
         if internal.is_err():
+            simpleos_delete_objects(boot_objects)
             return Err("SimpleOS x86_64 freestanding internal link failed: {internal.unwrap_err()}")
-        return internal
+        return simpleos_judge_linked_kernel(output, user_objects, real_objects, boot_objects)
     val (_link_out, link_err, link_code) = process_run("ld.lld", args)
-    simpleos_delete_objects(boot_objects)
     if link_code != 0:
+        simpleos_delete_objects(boot_objects)
         return Err("SimpleOS x86_64 freestanding link failed: {link_err}")
+    simpleos_judge_linked_kernel(output, user_objects, real_objects, boot_objects)?
     if verbose:
         print "[llvm-link] SimpleOS x86_64 freestanding executable: {output}"
     Ok(output)
