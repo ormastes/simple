@@ -1,0 +1,96 @@
+# Four scenes of PhysicsWorld3D for comparison with another engine
+#
+# Prints the time for one simulated second on one thread and how far the result is
+# from what it should be. Default settings, except that nothing bounces.
+#   simple compile test/05_perf/physics_3d/bench_world3d_scenes.spl --format=native --release -o bench && ./bench
+
+use std.common.engine.ids.{NodeId, RawHandle}
+use std.nogc_async_mut.engine.physics.config.{default_physics_config_3d}
+use std.nogc_async_mut.engine.physics.world3d.{PhysicsWorld3D}
+use std.nogc_sync_mut.io.time_ops.{time_now_micros}
+
+val TICK: f64 = 0.008333333333333333
+val TICKS_PER_SECOND: i64 = 120
+val LINKS: i64 = 20
+
+fn node(i: i64) -> NodeId: NodeId(raw: RawHandle.new(i, 1))
+
+fn empty_world() -> PhysicsWorld3D:
+    val config = default_physics_config_3d()
+    config.restitution = 0.0
+    PhysicsWorld3D.create(config)
+
+fn world_with_floor() -> PhysicsWorld3D:
+    val world = empty_world()
+    world.add_static_body(node(0), 0.0, -5.0, 0.0)
+    world.add_box_collider(node(0), 200.0, 5.0, 200.0)
+    world
+
+# Separate columns of unit boxes, exactly touching.
+fn columns(side: i64, levels: i64) -> PhysicsWorld3D:
+    val world = world_with_floor()
+    for i in 0..side * side * levels:
+        val x = (i % side).to_f64() * 1.5
+        val z = ((i / side) % side).to_f64() * 1.5
+        world.add_dynamic_body(node(i + 1), x, 0.5 + (i / (side * side)).to_f64(), z, 1.0)
+        world.add_box_collider(node(i + 1), 0.5, 0.5, 0.5)
+    world
+
+# Spheres and boxes that fall on each other in shifted layers.
+fn pile(side: i64) -> PhysicsWorld3D:
+    val world = world_with_floor()
+    for i in 0..side * side * side:
+        val level = i / (side * side)
+        val x = (i % side).to_f64() * 1.1 + (level % 3).to_f64() * 0.21
+        val z = ((i / side) % side).to_f64() * 1.1 + (level % 2).to_f64() * 0.33
+        world.add_dynamic_body(node(i + 1), x, 0.6 + level.to_f64() * 1.1, z, 1.0)
+        if i % 2 == 0: world.add_sphere_collider(node(i + 1), 0.5)
+        else: world.add_box_collider(node(i + 1), 0.45, 0.45, 0.45)
+    world
+
+# A horizontal chain that hangs from the world at the origin and falls.
+fn chain() -> PhysicsWorld3D:
+    val world = empty_world()
+    world.add_static_body(node(0), 0.0, 0.0, 0.0)
+    for i in 0..LINKS:
+        world.add_dynamic_body(node(i + 1), 0.25 + i.to_f64() * 0.5, 0.0, 0.0, 1.0)
+        world.add_box_collider(node(i + 1), 0.2, 0.05, 0.05)
+        world.add_hinge_joint(node(i), node(i + 1), i.to_f64() * 0.5, 0.0, 0.0, 0.0, 0.0, 1.0)
+    world
+
+fn report(name: text, world: PhysicsWorld3D, seconds: i64):
+    var start_y: [f64] = []
+    var start_x: [f64] = []
+    val bodies = world.bodies.body_count
+    for i in 0..bodies:
+        start_x.push(world.bodies.pos_x[i])
+        start_y.push(world.bodies.pos_y[i])
+    var contacts = 0
+    var line = ""
+    for s in 0..seconds:
+        val began = time_now_micros()
+        for _t in 0..TICKS_PER_SECOND:
+            world.fixed_step(TICK)
+            contacts = contacts + world.constraints.count
+        line = line + " {time_now_micros() - began}"
+    var drift = 0.0
+    var sink = 0.0
+    var speed = 0.0
+    for i in 1..bodies:
+        val dx = (world.bodies.pos_x[i] - start_x[i]).abs()
+        val dy = (world.bodies.pos_y[i] - start_y[i]).abs()
+        val v = world.bodies.vel_x[i].abs() + world.bodies.vel_y[i].abs() + world.bodies.vel_z[i].abs()
+        if dx > drift: drift = dx
+        if dy > sink: sink = dy
+        if v > speed: speed = v
+    val last = bodies - 1
+    print "{name} bodies={bodies - 1} contacts={contacts / (seconds * TICKS_PER_SECOND)} dx={drift} dy={sink} speed={speed} last=({world.bodies.pos_x[last]}, {world.bodies.pos_y[last]}) us_per_second={line}"
+
+fn main() -> i64:
+    report("columns_8x8x4", columns(8, 4), 5)
+    report("tower_10", columns(1, 10), 5)
+    report("tower_20", columns(1, 20), 5)
+    report("pile_216", pile(6), 5)
+    report("chain_20", chain(), 1)
+    report("chain_20_2s", chain(), 2)
+    0

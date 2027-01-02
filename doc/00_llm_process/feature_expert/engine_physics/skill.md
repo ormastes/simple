@@ -125,8 +125,14 @@ hardening — physics items in the phased plan below.
 
 ## Performance (3D)
 
-- One substep: `integrate`, `broadphase` (`broadphase/sweep3d.spl`), narrow phase
-  (`narrowphase/manifold3d.spl`), solver (`solver/contact_solver3d.spl`). The stages
+- One substep without joints: `broadphase` (`broadphase/sweep3d.spl`), narrow phase
+  (`narrowphase/manifold3d.spl`), depth beyond slop + `SPRING_REACH` taken back by moving
+  bodies, `prepare` (bounce from the speed before gravity), gravity and forces,
+  `solve_soft` (contacts as springs), bodies move, `solve` (takes out the spring's speed).
+  With an active joint: `integrate` moves first and positions are corrected last.
+  `baumgarte_factor` 0 turns the springs and the correction off. 20 boxes of 1 m stay
+  upright for 40 s, 30 do not; a box carries 100 times its mass, 200 times needs more
+  substeps; stacks in a world with a joint still lean. The stages
   write into arrays and objects that the world keeps; a settled scene reuses them
   (exception: capsule against box still returns tuples per pair). Keep it so: in a native build a returned `[f64]` or tuple costs about
   300 ns and is never freed.

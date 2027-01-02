@@ -20,7 +20,7 @@ How to size a `PhysicsWorld3D` scene for a time budget.
 | Category | Other |
 | Status | Active |
 | Source | `test/03_system/engine/physics_3d/physics3d_performance_manual_spec.spl` |
-| Updated | 2026-12-31 |
+| Updated | 2027-01-01 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -65,7 +65,7 @@ is far above the pairs that touch, look for colliders that are much too large.
 
 #### counts the contact points that a scene has to solve
 
-- Stack 3 x 3 columns of three boxes and step once
+- Stack 3 x 3 columns of three boxes and step until they have settled on each other
 - Read the pairs that were tested and the contact points
    - Expected: world.broadphase_candidate_count() equals `27)  # oracle: one pair below each box`
    - Expected: world.constraints.count equals `108)  # oracle: 27 pairs with 4 points`
@@ -79,9 +79,9 @@ Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 # @req REQ-PHYSICS3D-PERF-001
-step("Stack 3 x 3 columns of three boxes and step once")
+step("Stack 3 x 3 columns of three boxes and step until they have settled on each other")
 val world = columns(3, 3)
-run_ticks(world, 1)
+run_ticks(world, 10)
 step("Read the pairs that were tested and the contact points")
 # oracle: 27 boxes, each on the floor or on another box, with four corners each
 expect(world.broadphase_candidate_count()).to_equal(27)  # oracle: one pair below each box
