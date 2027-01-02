@@ -40,7 +40,20 @@ use compiler.frontend.retained_parse_owners_v1.{frontend_promote_retained_parse_
 use compiler.frontend.flat_ast_bridge.{
     flat_pool_capture_registry_promote_transient_owner_v1,
     flat_pool_capture_release_parse_scratch_v1}
-use compiler.core.parser.{parser_initialization_generation_v1}
+use compiler.core.parser.{
+    parser_initialization_generation_v1,
+    par_had_error_get,
+    par_had_error_clear_v1,
+    par_had_error_mirror_get,
+    par_had_error_mirror_clear}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend_in_borrowed_scope}
+use compiler.hir.hir_lowering.module_surface_declarations.{module_surface_from_module}
+use compiler.hir.hir_lowering.module_surface_rsf_harmless_v1.{module_surface_apply_rsf_encoded_v1}
+use compiler.driver.cache.module_rsf_summary_cache_v1.{
+    module_rsf_cache_lookup_encoded_v1,
+    module_rsf_cache_publish_from_surface_v1}
 use compiler.frontend.core.representation_declarations_v1.{representation_parser_release_frames_v1}
 use compiler.frontend.core._Ast.decl_nodes.{decl_pools_release_parse_scratch_v1}
 use compiler.core.ast.{ast_reset, ast_prepare_persistent_owner_v1}
@@ -471,7 +484,43 @@ fn _unit_tldr_plan_core_v1(unit_id: text, root: text, picked: [text], module_pat
                                 iter_fact_reason = iter_fallback_reason
                                 iter_missing_hirkey = true
                             else:
-                                val (built_opt, build_reject) = module_surface_from_tldr_stub_with_reason_v1(module_id, stub_text)
+                                var built_opt: ModuleSurface? = None
+                                var build_reject = ""
+                                val cached_rsf_opt = module_rsf_cache_lookup_encoded_v1(root, source)
+                                if cached_rsf_opt.is_some() or not source.contains("fn "):
+                                    val (stub_surf_opt, stub_err) = module_surface_from_tldr_stub_with_reason_v1(module_id, stub_text)
+                                    build_reject = stub_err
+                                    if val stub_surf = stub_surf_opt:
+                                        if val enc_rsf = cached_rsf_opt:
+                                            built_opt = Some(module_surface_apply_rsf_encoded_v1(stub_surf, enc_rsf))
+                                        else:
+                                            val _pub_empty = module_rsf_cache_publish_from_surface_v1(root, source, stub_surf)
+                                            built_opt = Some(stub_surf)
+                                else:
+                                    # RSF cache miss on a TLDR-admitted module with functions:
+                                    # parse the verified full source once inside this transient
+                                    # scope to build the ModuleSurface with AST-derived RSF
+                                    # harmlessness summaries, and publish `<tldr_root>/.rsf/`
+                                    # so subsequent units reuse the fast TLDR stub path.
+                                    par_had_error_clear_v1()
+                                    par_had_error_mirror_clear()
+                                    val full_parsed = parse_full_frontend_in_borrowed_scope(source, src_path, module_id, Logger(level: 0))
+                                    val full_failed = full_parsed.name == "" or par_had_error_get() or par_had_error_mirror_get()
+                                    par_had_error_clear_v1()
+                                    par_had_error_mirror_clear()
+                                    if not full_failed:
+                                        val full_built = module_surface_from_module(
+                                            full_parsed,
+                                            SourceFile(path: src_path, module_name: module_id, content: source),
+                                            0)
+                                        if full_built.is_ok():
+                                            val full_surf = full_built.unwrap()
+                                            val _pub_rsf = module_rsf_cache_publish_from_surface_v1(root, source, full_surf)
+                                            built_opt = Some(full_surf)
+                                    if built_opt.is_none():
+                                        val (fb_opt, fb_err) = module_surface_from_tldr_stub_with_reason_v1(module_id, stub_text)
+                                        built_opt = fb_opt
+                                        build_reject = fb_err
                                 if built_opt.is_some():
                                     val summary = built_opt.unwrap()
                                     if required_nominals.len() > 0:

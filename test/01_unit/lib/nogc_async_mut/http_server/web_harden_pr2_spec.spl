@@ -29,6 +29,7 @@ use std.http_server.proxy.{
     async_proxy_tunnel_prepare_upstream_handshake,
     async_proxy_tunnel_upgrade_response_valid,
     async_proxy_validate_response_headers,
+    async_proxy_parse_header_request,
     async_proxy_filter_response_headers,
     async_proxy_serialize_request,
     async_proxy_serialize_request_headers
@@ -163,6 +164,30 @@ describe "web hardening PR 2":
         val filtered = async_proxy_filter_response_headers("HTTP/1.1 200 OK\r\nX-Safe: yes\r\nX-Ctrl: no\x01here\r\nContent-Length: 0")
         expect(filtered.contains("X-Safe: yes")).to_equal(true)
         expect(filtered.contains("X-Ctrl")).to_equal(false)
+
+    it "takes only a space and a tab from around an upstream response field":
+        for line in ["\u{a0}", "\u{3000}", " ", "\t", " X-Two: 2", "\u{a0}X-Two: 2", "X-Two : 2", "X-Two\u{a0}: 2", "Content-Length\u{a0}: 5", "Content-Length: \u{a0}5", "Transfer-Encoding: \u{a0}chunked", "Transfer-Encoding: chunked\u{3000}"]:
+            val head = "HTTP/1.1 200 OK\r\nX-One: 1\r\n{line}\r\nX-Three: 3"
+            expect("{line}: {async_proxy_validate_response_headers(head, 8192, 100).ok}").to_equal("{line}: false")
+        for line in ["X-Two:2", "X-Two: \t2\t ", "X-Two:", "X-Two: \u{a0}2", "Content-Length:\t5 ", "Transfer-Encoding: chunked\t"]:
+            val head = "HTTP/1.1 200 OK\r\nX-One: 1\r\n{line}\r\nX-Three: 3"
+            expect("{line}: {async_proxy_validate_response_headers(head, 8192, 100).ok}").to_equal("{line}: true")
+        for status in ["HTTP/1.1 204\u{a0}", "HTTP/1.1 2040", "\u{a0}HTTP/1.1 200 OK"]:
+            expect("{status}: {async_proxy_validate_response_headers(status, 8192, 100).ok}").to_equal("{status}: false")
+        for status in ["HTTP/1.1 204", "HTTP/1.1 204 ", "HTTP/1.0 200 OK"]:
+            expect("{status}: {async_proxy_validate_response_headers(status, 8192, 100).ok}").to_equal("{status}: true")
+        for name in ["\u{a0}Content-Length", "Content-Length\u{a0}", "Content-Length "]:
+            val request = async_proxy_parse_header_request("POST / HTTP/1.1\r\nHost: a\r\n{name}: 5\r\n\r\nhello", "127.0.0.1")
+            expect("{name}: {request.ok}").to_equal("{name}: false")
+        val kept = async_proxy_filter_response_headers("HTTP/1.1 200 OK\r\nX-Two: \u{a0}2\u{a0}\r\n X-Fold: 1")
+        expect(kept).to_equal("HTTP/1.1 200 OK\r\nX-Two: \u{a0}2\u{a0}\r\nConnection: close\r\n\r\n")
+
+    it "refuses an upgrade answer with Unicode blanks or a folded line":
+        for lines in [["\u{a0}HTTP/1.1 101 X", "Upgrade: websocket", "Connection: Upgrade"], ["HTTP/1.1 101 X", "Upgrade: websocket", "\u{a0}Connection: Upgrade"], ["HTTP/1.1 101 X", "Upgrade: websocket", "Connection: \u{a0}Upgrade"], ["HTTP/1.1 101 X", "Upgrade: websocket", "Connection: Upgrade", " folded"], ["HTTP/1.1 101 X", "Upgrade: websocket", "Connection : Upgrade"], ["HTTP/1.1 101 X", "Upgrade: websocket", "Connection: Upgrade", "no colon"]]:
+            val head = lines.join("\r\n")
+            val raw = head + "\r\n\r\n"
+            val tunnel = async_proxy_tunnel_prepare_upstream_handshake(async_proxy_tunnel_connection(1, 2, "127.0.0.1:9000", "upgrade", "", 0), raw, _text_bytes(raw), 1)
+            expect("{lines}: {async_proxy_tunnel_upgrade_response_valid(head)} {tunnel.upstream_handshake_valid}").to_equal("{lines}: false false")
 
     it "serializes response bytes identically for UTF-8 and handles CI Accept-Encoding":
         val resp = default_response_data(200, "OK", "hello café")

@@ -106,6 +106,15 @@ missing is not green; a merge cancels a waiting run, so the check never happens.
 This replaces the earlier permission to land over pending checks. `pr-fix-land.shs`
 refuses otherwise; the base merge it makes itself is not waited for.
 
+**Enforced by GitHub (owner, 2027-01-02).** The ruleset `owner-required-check-no-bypass`
+(id 31083031) covers `main` and `release/*`, requires `Code Idiom & Structural Ratchet
+Gates` and has no bypass actor: `--admin` still lands a PR that is `BEHIND`, but not one
+whose check is pending, failed or missing. On that day #23025 and #23030 were merged
+before their check ended; both failed, and the second turned every later PR red. It is not
+strict, so it does not bring back the `BEHIND` livelock. Its name must not begin with
+`spipe-vcs-v3-`: `github-policy.shs verify-live` refuses an extra ruleset of that family.
+If the CI itself is broken, only the owner can switch the rule off, in the repository settings.
+
 Rules: never force-land a PR whose checks are **failing** (only behind),
 never ANOTHER session's active draft (newest commit < 20 min, or its body names
 an unmet evidence precondition) — your OWN finished draft: `gh pr ready`, then
