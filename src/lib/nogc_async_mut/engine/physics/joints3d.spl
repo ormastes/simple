@@ -29,7 +29,7 @@ use std.common.math.{math_sqrt, math_abs}
 use std.common.math.special.{atan2_f64}
 use std.nogc_async_mut.engine.physics.data.solver_body3d.{SolverBodyStore3D}
 use std.nogc_async_mut.engine.physics.data.float_array.{float_array}
-use std.nogc_async_mut.engine.physics.linked_rows3d.{LinkedRows3D}
+use std.nogc_async_mut.engine.physics.linked_rows3d.{LinkedRows3D, LinkedRow3D}
 
 val JOINT_BALL = 0
 val JOINT_HINGE = 1
@@ -53,7 +53,7 @@ val DRIVE_MOTOR: i64 = 1
 val DRIVE_LOW: i64 = 2
 val DRIVE_HIGH: i64 = 3
 val DRIVE_ALONE: i64 = 4
-# What read_group fills `rhs` with
+# What read_group fills `open` with
 val READ_MOVE: i64 = 0
 val READ_SPEED: i64 = 1
 val READ_PLACE: i64 = 2
@@ -813,6 +813,18 @@ fn hold_drive_s(mut bodies: SolverBodyStore3D, s: JointScratch3D, j: SolverJoint
     push_joint_s(bodies, s, j, st.gr_x * more, st.gr_y * more, st.gr_z * more, st.ora_x, st.ora_y, st.ora_z, st.orb_x, st.orb_y, st.orb_z, st.ax_x * more, st.ax_y * more, st.ax_z * more, true)
     push_joint_s(bodies, s, j, st.gr_x * more_dt, st.gr_y * more_dt, st.gr_z * more_dt, st.ora_x, st.ora_y, st.ora_z, st.orb_x, st.orb_y, st.orb_z, st.ax_x * more_dt, st.ax_y * more_dt, st.ax_z * more_dt, false)
 
+# The spins that a row gives its bodies for an impulse that turns a about (ax, ay, az) and
+# b about (bx, by, bz)
+fn write_spins(s: JointScratch3D, row: LinkedRow3D, ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64):
+    val ba = s.ba
+    val bb = s.bb
+    row.wax = ba.ixx * ax + ba.ixy * ay + ba.ixz * az
+    row.way = ba.ixy * ax + ba.iyy * ay + ba.iyz * az
+    row.waz = ba.ixz * ax + ba.iyz * ay + ba.izz * az
+    row.wbx = bb.ixx * bx + bb.ixy * by + bb.ixz * bz
+    row.wby = bb.ixy * bx + bb.iyy * by + bb.iyz * bz
+    row.wbz = bb.ixz * bx + bb.iyz * by + bb.izz * bz
+
 class JointSet3D:
     joints: [SolverJoint3D]
     active_count: i64
@@ -1217,15 +1229,15 @@ impl JointSet3D:
             if not self.lost[g]:
                 self.closed[g] = self.read_group(bodies, g, READ_MOVE, SHUT, dt)
                 if not self.closed[g]:
-                    self.rows.factor(bodies, g)
+                    self.rows.factor(g)
                     self.rows.solve(g)
                     # A drive that gives more than it can is left out, and then the rest has to
                     # be solved again. Each time there is one less.
                     while self.drop_drives(g, dt * dt, true):
                         val _ = self.read_group(bodies, g, READ_MOVE, CLOSED, dt)
-                        self.rows.factor(bodies, g)
+                        self.rows.factor(g)
                         self.rows.solve(g)
-                    if self.rows.gather(bodies, g, MOST_TURN):
+                    if self.rows.gather(g, MOST_TURN):
                         self.rows.shift(bodies, g)
                         self.rows.push(bodies, g, inv_dt)
                         self.keep_impulses(g, inv_dt, true)
@@ -1315,7 +1327,7 @@ impl JointSet3D:
         for g in 0..self.rows.group_count():
             self.start_speed_drives(g)
             val _ = self.read_group(bodies, g, READ_SPEED, CLOSED, dt)
-            self.rows.factor(bodies, g)
+            self.rows.factor(g)
 
     me solve_velocity(mut bodies: SolverBodyStore3D, dt: f64):
         val s = self.scratch
@@ -1401,7 +1413,7 @@ impl JointSet3D:
                 st.hp_z = st.hp_z + pz
             i = i + 1
         for g in 0..self.rows.group_count():
-            if self.solve_speeds(bodies, g, dt) and self.rows.gather(bodies, g, FAR):
+            if self.solve_speeds(bodies, g, dt) and self.rows.gather(g, FAR):
                 self.rows.push(bodies, g, 1.0)
                 self.keep_impulses(g, 1.0, false)
                 self.keep_drives(g, 1.0, false)
@@ -1698,14 +1710,14 @@ impl JointSet3D:
         val still = self.read_speeds(bodies, group, dt)
         if self.touch_stops(bodies, group, dt):
             val _ = self.read_group(bodies, group, READ_SPEED, CLOSED, dt)
-            self.rows.factor(bodies, group)
+            self.rows.factor(group)
             val _ = self.read_speeds(bodies, group, dt)
         elif still:
             return false
         self.rows.solve(group)
         while self.drop_drives(group, dt, false):
             val _ = self.read_group(bodies, group, READ_SPEED, CLOSED, dt)
-            self.rows.factor(bodies, group)
+            self.rows.factor(group)
             val _ = self.read_speeds(bodies, group, dt)
             self.rows.solve(group)
         true
@@ -1764,7 +1776,7 @@ impl JointSet3D:
                 elif moving: j.move_stop = j.move_stop + x
                 else: j.stop = j.stop + x
 
-    # Fills the rows of a group with its joints as they stand. `rhs` gets what opened since the
+    # Fills the rows of a group with its joints as they stand. `open` gets what opened since the
     # move began (READ_MOVE, and impulses act as before the move) or the whole gap. True if
     # no joint is open by more than `limit`, the square of a share of its levers. A joint in
     # the middle of its bodies has no levers; 1e-12 m is always allowed.
@@ -1865,7 +1877,7 @@ impl JointSet3D:
             val fz = if moved: st.os0x * st.os1y - st.os0y * st.os1x else: nz
             if j.kind == JOINT_SLIDER: self.write_push(r, st, moved, fx, fy, fz, nx, ny, nz)
             else: self.write_twist(r, fx, fy, fz, nx, ny, nz)
-            self.rows.rhs[r] = open
+            self.rows.rows[r].open = open
         s.gx = gx
         s.gy = gy
         s.gz = gz
@@ -1874,76 +1886,78 @@ impl JointSet3D:
     # A row that pushes along f and measures the gap along n
     me write_push(r: i64, st: JointState3D, moved: bool, fx: f64, fy: f64, fz: f64, nx: f64, ny: f64, nz: f64):
         val s = self.scratch
-        val at = 3 * r
+        val row = self.rows.rows[r]
         val pax = if moved: st.ora_x else: s.ra_x
         val pay = if moved: st.ora_y else: s.ra_y
         val paz = if moved: st.ora_z else: s.ra_z
         val pbx = if moved: st.orb_x else: s.rb_x
         val pby = if moved: st.orb_y else: s.rb_y
         val pbz = if moved: st.orb_z else: s.rb_z
-        self.write_spins(at, pay * fz - paz * fy, paz * fx - pax * fz, pax * fy - pay * fx, pby * fz - pbz * fy, pbz * fx - pbx * fz, pbx * fy - pby * fx)
-        self.rows.twists[r] = false
-        self.rows.f[at] = fx
-        self.rows.f[at + 1] = fy
-        self.rows.f[at + 2] = fz
-        self.rows.n[at] = nx
-        self.rows.n[at + 1] = ny
-        self.rows.n[at + 2] = nz
-        self.rows.ma[at] = s.ra_y * nz - s.ra_z * ny
-        self.rows.ma[at + 1] = s.ra_z * nx - s.ra_x * nz
-        self.rows.ma[at + 2] = s.ra_x * ny - s.ra_y * nx
-        self.rows.mb[at] = s.rb_y * nz - s.rb_z * ny
-        self.rows.mb[at + 1] = s.rb_z * nx - s.rb_x * nz
-        self.rows.mb[at + 2] = s.rb_x * ny - s.rb_y * nx
-        self.rows.rhs[r] = s.gx * nx + s.gy * ny + s.gz * nz
+        write_spins(s, row, pay * fz - paz * fy, paz * fx - pax * fz, pax * fy - pay * fx, pby * fz - pbz * fy, pbz * fx - pbx * fz, pbx * fy - pby * fx)
+        row.inv_a = s.ba.inv_mass
+        row.inv_b = s.bb.inv_mass
+        row.fx = fx
+        row.fy = fy
+        row.fz = fz
+        row.nx = nx
+        row.ny = ny
+        row.nz = nz
+        row.max = s.ra_y * nz - s.ra_z * ny
+        row.may = s.ra_z * nx - s.ra_x * nz
+        row.maz = s.ra_x * ny - s.ra_y * nx
+        row.mbx = s.rb_y * nz - s.rb_z * ny
+        row.mby = s.rb_z * nx - s.rb_x * nz
+        row.mbz = s.rb_x * ny - s.rb_y * nx
+        row.open = s.gx * nx + s.gy * ny + s.gz * nz
 
-    # A row that twists about t and measures the turn about m. `f` holds t.
+    # A row that twists about t and measures the turn about m
     me write_twist(r: i64, tx: f64, ty: f64, tz: f64, mx: f64, my: f64, mz: f64):
         val s = self.scratch
-        val at = 3 * r
-        self.write_spins(at, tx, ty, tz, tx, ty, tz)
-        self.rows.f[at] = tx
-        self.rows.f[at + 1] = ty
-        self.rows.f[at + 2] = tz
-        for k in 0..3:
-            val m = if k == 0: mx elif k == 1: my else: mz
-            self.rows.n[at + k] = 0.0
-            self.rows.ma[at + k] = m
-            self.rows.mb[at + k] = m
-        self.rows.twists[r] = true
-        self.rows.rhs[r] = s.gx * mx + s.gy * my + s.gz * mz
+        val row = self.rows.rows[r]
+        write_spins(s, row, tx, ty, tz, tx, ty, tz)
+        row.inv_a = 0.0
+        row.inv_b = 0.0
+        row.fx = tx
+        row.fy = ty
+        row.fz = tz
+        row.nx = 0.0
+        row.ny = 0.0
+        row.nz = 0.0
+        row.max = mx
+        row.may = my
+        row.maz = mz
+        row.mbx = mx
+        row.mby = my
+        row.mbz = mz
+        row.open = s.gx * mx + s.gy * my + s.gz * mz
 
-    me write_spins(at: i64, ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64):
-        val ba = self.scratch.ba
-        val bb = self.scratch.bb
-        self.rows.wa[at] = ba.ixx * ax + ba.ixy * ay + ba.ixz * az
-        self.rows.wa[at + 1] = ba.ixy * ax + ba.iyy * ay + ba.iyz * az
-        self.rows.wa[at + 2] = ba.ixz * ax + ba.iyz * ay + ba.izz * az
-        self.rows.wb[at] = bb.ixx * bx + bb.ixy * by + bb.ixz * bz
-        self.rows.wb[at + 1] = bb.ixy * bx + bb.iyy * by + bb.iyz * bz
-        self.rows.wb[at + 2] = bb.ixz * bx + bb.iyz * by + bb.izz * bz
-
-    # `rhs` is the speed across each row: of a against b. True if none has any to speak of.
+    # `open` is the speed across each row: of a against b. True if none has any to speak of.
     me read_speeds(bodies: SolverBodyStore3D, group: i64, dt: f64) -> bool:
         var still = true
         for at in self.rows.group_start[group]..self.rows.group_start[group + 1]:
             val i = self.rows.line[at]
-            val a = self.joints[i].body_a
-            val b = self.joints[i].body_b
-            val from = self.rows.first_row[i]
-            val count = rows_of(self.joints[i])
-            for r in from..from + count:
-                val k = 3 * r
-                self.rows.rhs[r] = self.rows.n[k] * (bodies.vel_x[a] - bodies.vel_x[b]) + self.rows.n[k + 1] * (bodies.vel_y[a] - bodies.vel_y[b]) + self.rows.n[k + 2] * (bodies.vel_z[a] - bodies.vel_z[b]) +
-                    self.rows.ma[k] * bodies.ang_vel_x[a] + self.rows.ma[k + 1] * bodies.ang_vel_y[a] + self.rows.ma[k + 2] * bodies.ang_vel_z[a] -
-                    self.rows.mb[k] * bodies.ang_vel_x[b] - self.rows.mb[k + 1] * bodies.ang_vel_y[b] - self.rows.mb[k + 2] * bodies.ang_vel_z[b]
             val j = self.joints[i]
-            val does = self.drive_row[i]
-            if has_drive(j) and does != DRIVE_NONE and does != DRIVE_ALONE:
-                val aim = if does == DRIVE_MOTOR: j.speed elif does == DRIVE_LOW: self.rate_down(j, dt) else: self.rate_up(j, dt)
-                self.rows.rhs[from + 5] = self.rows.rhs[from + 5] + aim
-            for r in from..from + count:
-                if not (math_abs(self.rows.rhs[r]) <= STILL): still = false
+            val a = j.body_a
+            val b = j.body_b
+            val x = bodies.vel_x[a] - bodies.vel_x[b]
+            val y = bodies.vel_y[a] - bodies.vel_y[b]
+            val z = bodies.vel_z[a] - bodies.vel_z[b]
+            val wax = bodies.ang_vel_x[a]
+            val way = bodies.ang_vel_y[a]
+            val waz = bodies.ang_vel_z[a]
+            val wbx = bodies.ang_vel_x[b]
+            val wby = bodies.ang_vel_y[b]
+            val wbz = bodies.ang_vel_z[b]
+            val from = self.rows.first_row[i]
+            for r in from..from + rows_of(j):
+                val row = self.rows.rows[r]
+                row.open = row.nx * x + row.ny * y + row.nz * z + row.max * wax + row.may * way + row.maz * waz - row.mbx * wbx - row.mby * wby - row.mbz * wbz
+                if r == from + 5 and has_drive(j):
+                    val does = self.drive_row[i]
+                    if does == DRIVE_MOTOR: row.open = row.open + j.speed
+                    elif does == DRIVE_LOW: row.open = row.open + self.rate_down(j, dt)
+                    elif does == DRIVE_HIGH: row.open = row.open + self.rate_up(j, dt)
+                if not (math_abs(row.open) <= STILL): still = false
         still
 
     # Adds the impulses just solved to those that carry over, of the move or of the speeds.
@@ -1963,15 +1977,15 @@ impl JointSet3D:
             var tz = 0.0
             for r in from..from + count:
                 val x = self.rows.gain[r] * share
-                val k = 3 * r
+                val row = self.rows.rows[r]
                 if r < from + pushes:
-                    px = px + x * self.rows.f[k]
-                    py = py + x * self.rows.f[k + 1]
-                    pz = pz + x * self.rows.f[k + 2]
+                    px = px + x * row.fx
+                    py = py + x * row.fy
+                    pz = pz + x * row.fz
                 else:
-                    tx = tx + x * self.rows.f[k]
-                    ty = ty + x * self.rows.f[k + 1]
-                    tz = tz + x * self.rows.f[k + 2]
+                    tx = tx + x * row.fx
+                    ty = ty + x * row.fy
+                    tz = tz + x * row.fz
             if moving:
                 st.mp_x = st.mp_x + px
                 st.mp_y = st.mp_y + py
@@ -1990,9 +2004,9 @@ impl JointSet3D:
     # Closes the gaps of a group without touching speeds. True when there was nothing to do.
     me close_group(mut bodies: SolverBodyStore3D, group: i64) -> bool:
         if self.read_group(bodies, group, READ_PLACE, SHUT, self.last_dt): return true
-        self.rows.factor(bodies, group)
+        self.rows.factor(group)
         self.rows.solve(group)
-        if self.rows.gather(bodies, group, MOST_TURN): self.rows.shift(bodies, group)
+        if self.rows.gather(group, MOST_TURN): self.rows.shift(bodies, group)
         false
 
     # Call after the last solve_motion.
@@ -2044,15 +2058,15 @@ impl JointSet3D:
             # Motors that kept up hold their speed here too, within their strength.
             self.drive_row[i] = if j.keeps_up: DRIVE_MOTOR else: DRIVE_NONE
         val _ = self.read_group(bodies, group, READ_SPEED, CLOSED, dt)
-        self.rows.factor(bodies, group)
+        self.rows.factor(group)
         val _ = self.read_speeds(bodies, group, dt)
         self.rows.solve(group)
         while self.drop_drives(group, dt * dt, true):
             val _ = self.read_group(bodies, group, READ_SPEED, CLOSED, dt)
-            self.rows.factor(bodies, group)
+            self.rows.factor(group)
             val _ = self.read_speeds(bodies, group, dt)
             self.rows.solve(group)
-        if self.rows.gather(bodies, group, FAR):
+        if self.rows.gather(group, FAR):
             self.rows.push(bodies, group, 1.0)
             self.keep_impulses(group, 1.0, true)
             self.keep_drives(group, dt, true)

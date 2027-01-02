@@ -18,30 +18,59 @@ val HELD: f64 = 0.000000001
 # such hubs matter.
 val MAX_ENTRIES: i64 = 20000
 
+# One row: an impulse x pushes b by x * f and turns it by x * wb, and a against it. The gap
+# is measured along n with the levers ma and mb. A row that twists about f pushes nothing
+# and has no mass. Fields and not arrays, as a native build reads those many times slower.
+class LinkedRow3D:
+    # Bodies, -1 for one that does not move
+    a: i64
+    b: i64
+    # First column of the envelope, and where column 0 would be stored
+    first: i64
+    at: i64
+    inv_a: f64
+    inv_b: f64
+    fx: f64
+    fy: f64
+    fz: f64
+    wax: f64
+    way: f64
+    waz: f64
+    wbx: f64
+    wby: f64
+    wbz: f64
+    nx: f64
+    ny: f64
+    nz: f64
+    max: f64
+    may: f64
+    maz: f64
+    mbx: f64
+    mby: f64
+    mbz: f64
+    # What is to be brought to zero
+    open: f64
+
+# What an impulse of row c does to the gap of row r
+fn answer(r: LinkedRow3D, c: LinkedRow3D) -> f64:
+    val along = r.nx * c.fx + r.ny * c.fy + r.nz * c.fz
+    var sum = 0.0
+    if r.a >= 0 and r.a == c.a: sum = sum + c.inv_a * along + r.max * c.wax + r.may * c.way + r.maz * c.waz
+    if r.b >= 0 and r.b == c.b: sum = sum + c.inv_b * along + r.mbx * c.wbx + r.mby * c.wby + r.mbz * c.wbz
+    if r.a >= 0 and r.a == c.b: sum = sum - c.inv_b * along - r.max * c.wbx - r.may * c.wby - r.maz * c.wbz
+    if r.b >= 0 and r.b == c.a: sum = sum - c.inv_a * along - r.mbx * c.wax - r.mby * c.way - r.mbz * c.waz
+    sum
+
 class LinkedRows3D:
     # Joints in the order of elimination, and where each group begins in `line`
     line: [i64]
     group_start: [i64]
     # Per joint: its group, or -1 when it is solved on its own
     group_of: [i64]
-    # Per row: bodies (-1 for one that does not move) and its first column in the envelope
-    row_a: [i64]
-    row_b: [i64]
-    row_first: [i64]
-    row_at: [i64]
+    rows: [LinkedRow3D]
     # Per joint: its first row
     first_row: [i64]
-    # Per row: push along f with the spins wa and wb it gives; gap along n with levers
-    # ma and mb. On b with this sign, on a against it. A row that `twists` pushes nowhere;
-    # its f is the axis.
-    twists: [bool]
-    f: [f64]
-    wa: [f64]
-    wb: [f64]
-    n: [f64]
-    ma: [f64]
-    mb: [f64]
-    rhs: [f64]
+    # Per row: the impulse that was found, and the inverse pivot
     gain: [f64]
     low: [f64]
     up: [f64]
@@ -58,9 +87,8 @@ class LinkedRows3D:
 
 impl LinkedRows3D:
     static fn create() -> LinkedRows3D:
-        LinkedRows3D(line: [], group_start: [0], group_of: [], row_a: [], row_b: [], row_first: [], row_at: [], first_row: [], twists: [],
-            f: float_array(), wa: float_array(), wb: float_array(), n: float_array(), ma: float_array(), mb: float_array(),
-            rhs: float_array(), gain: float_array(), low: float_array(), up: float_array(), pivot: float_array(),
+        LinkedRows3D(line: [], group_start: [0], group_of: [], rows: [], first_row: [],
+            gain: float_array(), low: float_array(), up: float_array(), pivot: float_array(),
             change: float_array(), bodies_of: [], bodies_start: [0], at_body: [], next_a: [], next_b: [], place: [])
 
     fn group_count() -> i64: self.group_start.len() - 1
@@ -72,10 +100,7 @@ impl LinkedRows3D:
         self.group_start = [0]
         self.group_of = []
         self.first_row = []
-        self.row_a = []
-        self.row_b = []
-        self.row_first = []
-        self.row_at = []
+        self.rows = []
         self.bodies_of = []
         self.bodies_start = [0]
         self.at_body = []
@@ -107,13 +132,13 @@ impl LinkedRows3D:
                 val far = self.line[self.line.len() - 1]
                 while self.line.len() > from: self.place[self.line.pop() ?? 0] = -1
                 self.spread(a, b, far)
-                val rows_before = self.row_a.len()
+                val rows_before = self.rows.len()
                 val bodies_before = self.bodies_of.len()
                 val entries_before = entries
                 val group = self.group_count()
                 for at in from..self.line.len():
                     val j = self.line[at]
-                    self.first_row[j] = self.row_a.len()
+                    self.first_row[j] = self.rows.len()
                     var first = at
                     for side in 0..2:
                         val body = if side == 0: a[j] else: b[j]
@@ -124,11 +149,12 @@ impl LinkedRows3D:
                             e = if e % 2 == 0: self.next_a[other] else: self.next_b[other]
                     val column = self.first_row[self.line[first]]
                     for _r in 0..rows[j]:
-                        self.row_a.push(if bodies.is_dynamic(a[j]): a[j] else: -1)
-                        self.row_b.push(if bodies.is_dynamic(b[j]): b[j] else: -1)
-                        self.row_first.push(column)
-                        self.row_at.push(entries - column)
-                        entries = entries + self.row_a.len() - 1 - column
+                        self.rows.push(LinkedRow3D(
+                            a: if bodies.is_dynamic(a[j]): a[j] else: -1, b: if bodies.is_dynamic(b[j]): b[j] else: -1,
+                            first: column, at: entries - column, inv_a: 0.0, inv_b: 0.0,
+                            fx: 0.0, fy: 0.0, fz: 0.0, wax: 0.0, way: 0.0, waz: 0.0, wbx: 0.0, wby: 0.0, wbz: 0.0,
+                            nx: 0.0, ny: 0.0, nz: 0.0, max: 0.0, may: 0.0, maz: 0.0, mbx: 0.0, mby: 0.0, mbz: 0.0, open: 0.0))
+                        entries = entries + self.rows.len() - 1 - column
                     self.group_of[j] = group
                     for side in 0..2:
                         val body = if side == 0: a[j] else: b[j]
@@ -140,28 +166,15 @@ impl LinkedRows3D:
                 # One joint alone is solved as well without a matrix.
                 if self.line.len() == from + 1 or entries - entries_before > MAX_ENTRIES:
                     while self.line.len() > from: self.group_of[self.line.pop() ?? 0] = -1
-                    while self.row_a.len() > rows_before:
-                        self.row_a.pop()
-                        self.row_b.pop()
-                        self.row_first.pop()
-                        self.row_at.pop()
+                    while self.rows.len() > rows_before: self.rows.pop()
                     while self.bodies_of.len() > bodies_before: self.bodies_of.pop()
                     entries = entries_before
                 else:
                     self.group_start.push(self.line.len())
                     self.bodies_start.push(self.bodies_of.len())
-        while self.rhs.len() < self.row_a.len():
-            self.rhs.push(0.0)
+        while self.gain.len() < self.rows.len():
             self.gain.push(0.0)
             self.pivot.push(0.0)
-            self.twists.push(false)
-            for _k in 0..3:
-                self.f.push(0.0)
-                self.wa.push(0.0)
-                self.wb.push(0.0)
-                self.n.push(0.0)
-                self.ma.push(0.0)
-                self.mb.push(0.0)
         while self.low.len() < entries:
             self.low.push(0.0)
             self.up.push(0.0)
@@ -187,35 +200,22 @@ impl LinkedRows3D:
     fn rows_from(group: i64) -> i64: self.first_row[self.line[self.group_start[group]]]
 
     fn rows_to(group: i64) -> i64:
-        if group + 1 < self.group_count(): self.rows_from(group + 1) else: self.row_a.len()
+        if group + 1 < self.group_count(): self.rows_from(group + 1) else: self.rows.len()
 
-    fn answer(bodies: SolverBodyStore3D, r: i64, c: i64) -> f64:
-        val i = 3 * r
-        val k = 3 * c
-        val along = if self.twists[c]: 0.0 else: self.n[i] * self.f[k] + self.n[i + 1] * self.f[k + 1] + self.n[i + 2] * self.f[k + 2]
-        var sum = 0.0
-        val ra = self.row_a[r]
-        val rb = self.row_b[r]
-        val ca = self.row_a[c]
-        val cb = self.row_b[c]
-        if ra >= 0 and ra == ca: sum = sum + bodies.inv_mass[ra] * along + self.ma[i] * self.wa[k] + self.ma[i + 1] * self.wa[k + 1] + self.ma[i + 2] * self.wa[k + 2]
-        if rb >= 0 and rb == cb: sum = sum + bodies.inv_mass[rb] * along + self.mb[i] * self.wb[k] + self.mb[i + 1] * self.wb[k + 1] + self.mb[i + 2] * self.wb[k + 2]
-        if ra >= 0 and ra == cb: sum = sum - bodies.inv_mass[ra] * along - self.ma[i] * self.wb[k] - self.ma[i + 1] * self.wb[k + 1] - self.ma[i + 2] * self.wb[k + 2]
-        if rb >= 0 and rb == ca: sum = sum - bodies.inv_mass[rb] * along - self.mb[i] * self.wa[k] - self.mb[i + 1] * self.wa[k + 1] - self.mb[i + 2] * self.wa[k + 2]
-        sum
-
-    # Row r of `low` and column r of `up` are at row_at[r] + k for k from row_first[r] to r - 1.
-    me factor(bodies: SolverBodyStore3D, group: i64):
+    # Row r of `low` and column r of `up` are at rows[r].at + k for k from rows[r].first to r - 1.
+    me factor(group: i64):
         for r in self.rows_from(group)..self.rows_to(group):
-            val first = self.row_first[r]
-            val at = self.row_at[r]
-            val whole = self.answer(bodies, r, r)
+            val row = self.rows[r]
+            val first = row.first
+            val at = row.at
+            val whole = answer(row, row)
             var d = whole
             for c in first..r:
-                val from = if self.row_first[c] > first: self.row_first[c] else: first
-                val ca = self.row_at[c]
-                var l = self.answer(bodies, r, c)
-                var u = self.answer(bodies, c, r)
+                val column = self.rows[c]
+                val from = if column.first > first: column.first else: first
+                val ca = column.at
+                var l = answer(row, column)
+                var u = answer(column, row)
                 for k in from..c:
                     l = l - self.low[at + k] * self.up[ca + k]
                     u = u - self.low[ca + k] * self.up[at + k]
@@ -225,49 +225,50 @@ impl LinkedRows3D:
                 d = d - l * u
             self.pivot[r] = if math_abs(d) > HELD * math_abs(whole): 1.0 / d else: 0.0
 
-    # Impulses `gain` that take `rhs` to zero
+    # Impulses `gain` that bring `open` to zero
     me solve(group: i64):
         val from = self.rows_from(group)
         val to = self.rows_to(group)
         for r in from..to:
-            val at = self.row_at[r]
-            var x = self.rhs[r]
-            for k in self.row_first[r]..r: x = x - self.low[at + k] * self.gain[k]
+            val row = self.rows[r]
+            val at = row.at
+            var x = row.open
+            for k in row.first..r: x = x - self.low[at + k] * self.gain[k]
             self.gain[r] = x
         for back in 0..to - from:
             val r = to - 1 - back
             val x = self.gain[r] * self.pivot[r]
             self.gain[r] = x
-            val at = self.row_at[r]
-            for k in self.row_first[r]..r: self.gain[k] = self.gain[k] - self.up[at + k] * x
+            val row = self.rows[r]
+            val at = row.at
+            for k in row.first..r: self.gain[k] = self.gain[k] - self.up[at + k] * x
 
     # What `gain` does to the bodies, into `change`. False if it turns one by more than
     # `most` or is not a number.
-    me gather(bodies: SolverBodyStore3D, group: i64, most: f64) -> bool:
+    me gather(group: i64, most: f64) -> bool:
         for g in self.bodies_start[group]..self.bodies_start[group + 1]:
             val at = 6 * self.bodies_of[g]
             for k in 0..6: self.change[at + k] = 0.0
         for r in self.rows_from(group)..self.rows_to(group):
             val x = self.gain[r]
-            val i = 3 * r
-            if self.row_a[r] >= 0:
-                val at = 6 * self.row_a[r]
-                val m = if self.twists[r]: 0.0 else: x * bodies.inv_mass[self.row_a[r]]
-                for k in 0..3:
-                    self.change[at + k] = self.change[at + k] - m * self.f[i + k]
-                    self.change[at + 3 + k] = self.change[at + 3 + k] - x * self.wa[i + k]
-            if self.row_b[r] >= 0:
-                val at = 6 * self.row_b[r]
-                val m = if self.twists[r]: 0.0 else: x * bodies.inv_mass[self.row_b[r]]
-                for k in 0..3:
-                    self.change[at + k] = self.change[at + k] + m * self.f[i + k]
-                    self.change[at + 3 + k] = self.change[at + 3 + k] + x * self.wb[i + k]
+            val row = self.rows[r]
+            if row.a >= 0: self.add_change(6 * row.a, 0.0 - x * row.inv_a, row, 0.0 - x * row.wax, 0.0 - x * row.way, 0.0 - x * row.waz)
+            if row.b >= 0: self.add_change(6 * row.b, x * row.inv_b, row, x * row.wbx, x * row.wby, x * row.wbz)
         for g in self.bodies_start[group]..self.bodies_start[group + 1]:
             val at = 6 * self.bodies_of[g]
             val turn = self.change[at + 3] * self.change[at + 3] + self.change[at + 4] * self.change[at + 4] + self.change[at + 5] * self.change[at + 5]
             val all = turn + self.change[at] + self.change[at + 1] + self.change[at + 2]
             if all - all != 0.0 or turn > most * most: return false
         true
+
+    me add_change(at: i64, push: f64, row: LinkedRow3D, x: f64, y: f64, z: f64):
+        if push != 0.0:
+            self.change[at] = self.change[at] + push * row.fx
+            self.change[at + 1] = self.change[at + 1] + push * row.fy
+            self.change[at + 2] = self.change[at + 2] + push * row.fz
+        self.change[at + 3] = self.change[at + 3] + x
+        self.change[at + 4] = self.change[at + 4] + y
+        self.change[at + 5] = self.change[at + 5] + z
 
     # Adds `change` times `share` to the speeds.
     me push(mut bodies: SolverBodyStore3D, group: i64, share: f64):
@@ -306,4 +307,4 @@ impl LinkedRows3D:
             bodies.rot_y[b] = ny / size
             bodies.rot_z[b] = nz / size
 
-export LinkedRows3D
+export LinkedRows3D, LinkedRow3D
