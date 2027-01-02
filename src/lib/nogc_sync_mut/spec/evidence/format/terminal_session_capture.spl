@@ -10,16 +10,19 @@
 # absent before the keys are sent.
 #
 # The terminal echoes the keys as usual, whether the program reads them or not.
-# So before the keys are sent, a copy of the screen gets their echo alone. When
-# that shows the awaited text, the turn is refused: wait for a text that only the
-# program can write. The copy does not know whether the echo is on, so a program
-# that echoes the keys itself is refused as well when the text could be the echo.
+# A turn is refused when the awaited text needs characters that this echo can have
+# drawn: before the keys are sent, the echo alone is tried on a copy of the screen,
+# and when the text is there, the output is drawn again without the echo. The echo
+# is what the output starts with when that equals the keys, else any place in the
+# output that equals them, and one place that the text needs is enough to refuse.
+# A program that echoes the keys itself is treated the same.
 #
-# Proven: after the keys were sent, output of the program (or of a process it
-# started) was needed for the text. Not proven: that it read the keys, since it
-# could have drawn the same without them; compare two sessions with different
-# keys to show that. Output that arrives in the instant between the check and
-# the keys is not in the copy, and neither are changed editing keys (`stty erase`).
+# So wait for a text that only the program can write. Proven: the program (or a
+# process it started) wrote that text after the keys were sent. Not proven: that
+# it read the keys, since it could have written the same without them; compare two
+# sessions with different keys to show that. Changed editing keys (`stty erase`)
+# are not known. Output of the program that arrives in the instant between the
+# last read and the keys, and starts with the same characters, counts as the echo.
 #
 # The program is ended and reaped before the capture returns, in every case. No
 # check can run while it lives.
@@ -42,6 +45,7 @@ use std.common.spec.evidence.format.terminal_grid.{
     TerminalCursor, TerminalRegion, TerminalSnapshot, terminal_snapshot_from_rows, terminal_snapshot_to_evidence
 }
 use std.common.term.grid.{GRID_MAX_COLS, GRID_MAX_ROWS}
+use std.common.term.cell.{glyph_columns}
 use std.common.term.screen.{TerminalScreen}
 use std.common.text_bytes.{text_to_bytes}
 use std.common.types.{Count, DurationMs}
@@ -59,6 +63,9 @@ val QUIET_MS: i32 = 50
 # A read without output that comes back at once: nobody has the terminal open, or
 # a part of a character came. So many in a row, 50 ms apart, mean the first.
 val CLOSED_READS: i64 = 10
+
+# So many places of the echo in the output of a turn are tried one by one.
+val MAX_ECHO_PLACES: i64 = 64
 
 pub struct TerminalTurn:
     # Sent as they are. Empty to only wait; always so in the first turn.
@@ -124,54 +131,97 @@ fn request_problem(request: TerminalSessionRequest) -> text:
         return "the first turn must wait for the program, without keys"
     ""
 
-# What the terminal can show for `keys` after `before`, as input for a screen:
-# while it edits lines, while it does not, and without the ^X form.
+# What the terminal can echo for `keys` after `before`: while it edits lines,
+# while it does not, and without the ^X form.
 fn key_echoes(before: text, keys: text) -> [text]:
     var edited = ""
     # The echo of each character that the line still holds.
-    var line: [text] = []
+    var held: [text] = []
     var left = before.chars().len()
     for code in text_codepoints(before + keys):
         if left == 0:
             edited = ""
         left = left - 1
         if code == 8 or code == 127:                # erases a character
-            if line.len() > 0:
-                edited = edited + erase_form(line.pop())
+            if held.len() > 0:
+                edited = edited + erase_form(held.pop() ?? "")
         elif code == 21:                            # ^U erases the line
-            while line.len() > 0:
-                edited = edited + erase_form(line.pop())
-        elif code == 23:                            # ^W erases a word
+            while held.len() > 0:
+                edited = edited + erase_form(held.pop() ?? "")
+        elif code == 23:                            # ^W erases to the start of a word
             var in_word = false
-            while line.len() > 0 and not (in_word and line[line.len() - 1] == " "):
-                in_word = line[line.len() - 1] != " "
-                edited = edited + erase_form(line.pop())
+            while held.len() > 0 and not (in_word and not in_a_word(held[held.len() - 1])):
+                in_word = in_word or in_a_word(held[held.len() - 1])
+                edited = edited + erase_form(held.pop() ?? "")
         elif code == 10 or code == 13:
             edited = edited + "\r\n"
-            line = []
-        elif code == 4:                             # ^D stays under the cursor
-            edited = edited + "^D\x08\x08"
-        else:
-            line.push(caret_form(code))
+            held = []
+        elif code != 4:                             # ^D shows nothing
+            held.push(caret_form(code))
             edited = edited + caret_form(code)
     [if keys == "": "" else: edited, text_codepoints(keys).map(\code: caret_form(code)).join(""), keys]
+
+fn edits_other_characters(keys: text) -> bool:
+    val codes = text_codepoints(keys)
+    codes.any(\code: code == 8 or code == 21 or code == 23 or code == 127) and codes.any(\code: code == 9 or code > 127)
 
 fn erase_form(echo: text) -> text:
     "\x08 \x08".repeat(echo.len())
 
+# Letters, digits and underscore, as for the terminal.
+fn in_a_word(echo: text) -> bool:
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_".contains(echo)
+
 fn caret_form(code: i64) -> text:
     if code == 127: "^?" elif code < 32 and code != 9 and code != 10: "^" + char_from_codepoint(code + 64) else: char_from_codepoint(code)
 
-# True when the echo of the keys alone brings `wanted` on the screen that `output` made.
-fn echo_shows(request: TerminalSessionRequest, output: [text], echoes: [text], wanted: text) -> bool:
-    for echo in echoes:
-        var copy = TerminalScreen.sized(request.columns.value.to_i64(), request.rows.value.to_i64(), 0)
-        for part in output:
-            copy.feed_text(part)
-        copy.feed_text(echo)
-        if screen_shows(copy, wanted):
+# The echo with its characters stepped over, so that what was there stays.
+fn step_over(echo: text) -> text:
+    var out = ""
+    var in_escape = false
+    for code in text_codepoints(echo):
+        if code == 27:
+            in_escape = true
+        if in_escape or code < 32:
+            out = out + char_from_codepoint(code)
+            in_escape = in_escape and (code == 27 or code == 91 or code < 64)
+        elif glyph_columns(code) > 0:
+            out = out + "\x1b[{glyph_columns(code)}C"
+    out
+
+fn output_shows(request: TerminalSessionRequest, output: [text], wanted: text) -> bool:
+    var copy = TerminalScreen.sized(request.columns.value.to_i64(), request.rows.value.to_i64(), 0)
+    for part in output:
+        copy.feed_text(part)
+    screen_shows(copy, wanted)
+
+# True when `wanted` needs the echo of the keys, or that cannot be excluded.
+# `before` is the output before the keys, `said` the output after them.
+fn needs_echo(request: TerminalSessionRequest, before: [text], said: text, echoes: [text], wanted: text) -> bool:
+    if not output_shows(request, before + [said], wanted):
+        return true
+    val visible = echoes.filter(\echo: echo != "")
+    val leading = visible.filter(\echo: said.starts_with(echo))
+    for echo in leading:
+        if not output_shows(request, before + [step_over(echo), said.substring(echo.byte_len())], wanted):
             return true
+    if leading.len() > 0:
+        return false
+    for echo in visible:
+        val parts = said.split(echo)
+        # Without all of them first: mostly that is enough.
+        if parts.len() > 1 and not output_shows(request, before + [parts.join(step_over(echo))], wanted):
+            if parts.len() > MAX_ECHO_PLACES:
+                return true
+            var place = 1
+            while place < parts.len():
+                if not output_shows(request, before + [parts.slice(0, place).join(echo), step_over(echo), parts.slice(place, parts.len()).join(echo)], wanted):
+                    return true
+                place = place + 1
     false
+
+fn too_much(number: i64, request: TerminalSessionRequest) -> text:
+    "turn {number}: {request.command} wrote more than {TERMINAL_CAPTURE_MAX_OUTPUT_BYTES} bytes of output"
 
 fn run_turns(handle: i32, request: TerminalSessionRequest) -> TerminalSessionResult:
     var screen = TerminalScreen.sized(request.columns.value.to_i64(), request.rows.value.to_i64(), 0)
@@ -179,17 +229,38 @@ fn run_turns(handle: i32, request: TerminalSessionRequest) -> TerminalSessionRes
     var received = 0
     var ended = false
     var closed_reads = 0
+    # All output, and the same with the echo of the keys stepped over.
     var outputs: [text] = []
+    var written: [text] = []
     var sent_keys = ""
     for turn in request.turns:
         val number = snapshots.len() + 1
         if screen_shows(screen, turn.shows):
             return TerminalSessionResult.Unavailable("turn {number}: '{turn.shows}' is on the screen before the keys are sent")
-        if turn.keys != "" and echo_shows(request, outputs, key_echoes(sent_keys, turn.keys), turn.shows):
-            return TerminalSessionResult.Unavailable("turn {number}: the echo of the keys can show '{turn.shows}' without the program; wait for a text that only the program can write")
-        sent_keys = sent_keys + turn.keys
-        var outgoing = text_to_bytes(turn.keys) + screen.take_reply()
         val deadline = time_now_monotonic_ms() + request.timeout.value.to_i64()
+        val echo_reason = "turn {number}: the echo of the keys can show '{turn.shows}' without the program; wait for a text that only the program can write"
+        if edits_other_characters(sent_keys + turn.keys):
+            return TerminalSessionResult.Unavailable("turn {number}: the keys erase in a line with tabs or characters beyond ASCII, whose echo is not known")
+        val echoes = if turn.keys == "": [] else: key_echoes(sent_keys, turn.keys)
+        var outgoing = text_to_bytes(turn.keys)
+        # Until nothing more came while the echo was tried.
+        var late = turn.keys
+        while late != "":
+            for echo in echoes:
+                if output_shows(request, outputs + [echo], turn.shows):
+                    return TerminalSessionResult.Unavailable(echo_reason)
+            late = sosix_pty_read(handle, 0)
+            received = received + late.byte_len()
+            if received > TERMINAL_CAPTURE_MAX_OUTPUT_BYTES:
+                return TerminalSessionResult.Unavailable(too_much(number, request))
+            if time_now_monotonic_ms() >= deadline:
+                return TerminalSessionResult.Unavailable("turn {number}: {request.command} did not stop writing within {request.timeout.value} ms, so the keys were not sent")
+            outputs.push(late)
+            written.push(late)
+            screen.feed_text(late)
+        outgoing = outgoing + screen.take_reply()
+        sent_keys = sent_keys + turn.keys
+        var said = ""
         var settled = false
         while not settled:
             if outgoing.len() > 0 and not ended:
@@ -205,8 +276,8 @@ fn run_turns(handle: i32, request: TerminalSessionRequest) -> TerminalSessionRes
             if output != "":
                 received = received + output.byte_len()
                 if received > TERMINAL_CAPTURE_MAX_OUTPUT_BYTES:
-                    return TerminalSessionResult.Unavailable("turn {number}: {request.command} wrote more than {TERMINAL_CAPTURE_MAX_OUTPUT_BYTES} bytes of output")
-                outputs.push(output)
+                    return TerminalSessionResult.Unavailable(too_much(number, request))
+                said = said + output
                 screen.feed_text(output)
                 # Answers to questions of the program, such as the cursor position.
                 outgoing = outgoing + screen.take_reply()
@@ -225,6 +296,14 @@ fn run_turns(handle: i32, request: TerminalSessionRequest) -> TerminalSessionRes
                 return TerminalSessionResult.Unavailable("turn {number}: {request.command} sent an escape sequence that the screen does not know: {screen.unknown_first}")
             if not settled and time_now_monotonic_ms() >= deadline:
                 return TerminalSessionResult.Unavailable("turn {number}: the screen did not settle with '{turn.shows}' within {request.timeout.value} ms{last_line(screen)}")
+        if needs_echo(request, written, said, echoes, turn.shows):
+            return TerminalSessionResult.Unavailable(echo_reason)
+        outputs.push(said)
+        val leading = echoes.filter(\echo: echo != "" and said.starts_with(echo))
+        if leading.len() > 0:
+            written.push(step_over(leading[0]))
+            said = said.substring(leading[0].byte_len())
+        written.push(said)
         snapshots.push(screen_snapshot(screen))
     TerminalSessionResult.Captured(snapshots)
 

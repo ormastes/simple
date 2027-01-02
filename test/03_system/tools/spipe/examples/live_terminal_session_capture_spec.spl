@@ -134,7 +134,7 @@ describe "live terminal session capture":
             ("", "bob", "Name: bob"), ("stty echo; ", "bob", "Name: bob"), ("stty sane; ", "bob", "Name: bob"),
             ("", "\x01", "^A"), ("stty raw; ", "bob\r", "bob^M"), ("stty -echoctl; ", "\x1b[5Gx", "Namex"),
             # Enter, and the keys that edit the line
-            ("", "x\nbob\n", "bob"), ("", "bxx\x7f\x7fob", "Name: bob"), ("", "a b\x15bob", "Name: bob"), ("", "b xx\x17ob", "Name: b ob"),
+            ("", "x\nbob\n", "bob"), ("", "bxx\x7f\x7fob", "Name: bob"), ("", "a b\x15bob", "Name: bob"), ("", "b xx\x17ob", "Name: b ob"), ("", "foo/bar\x17baz", "foo/baz"), ("", "a_b--\x17bob", "Name: bob"),
             # The echo goes on in the next row: 6 columns for the question, 250 for the keys
             ("", "-".repeat(250) + "bob", "bob")]:
             val silent = sample("{setup}printf 'Name: '; sleep 600", [wait_for("Name:"), TerminalTurn(keys: keys, shows: shows)], 20000)
@@ -148,6 +148,30 @@ describe "live terminal session capture":
         step("The edge of the screen splits the echo, so only the program can show the text in one row")
         val split = sample("printf 'Name: '; read name; echo bob", [wait_for("Name:"), TerminalTurn(keys: "-".repeat(248) + "bob\n", shows: "bob")], 20000)
         expect(unavailable(split)).to_equal("captured")
+
+    it "refuses a question that comes late and is completed by keys that nobody read":
+        for pause in ["0.1", "0.5", "2"]:
+            step("The question comes {pause} s after the text of the first turn")
+            val much = "i=0; while [ $i -lt 70 ]; do echo ------------------------------------------------------------------------; i=$((i+1)); done"
+            val late = sample("{much}; echo Welcome; sleep {pause}; printf 'Name: '; sleep 600", [wait_for("Welcome"), TerminalTurn(keys: "bob", shows: "Name: bob")], 4000)
+            expect(unavailable(late)).to_start_with("turn 2: ")
+
+            step("The question is then written to the left of the keys")
+            val around = sample("printf 'Welcome\\033[3;7H'; sleep {pause}; printf '\\033[3;1HName: '; sleep 600",
+                [wait_for("Welcome"), TerminalTurn(keys: "bob", shows: "Name: bob")], 20000)
+            expect(unavailable(around)).to_equal("turn 2: the echo of the keys can show 'Name: bob' without the program; wait for a text that only the program can write")
+
+        step("The keys of an earlier turn do not help either")
+        val earlier = sample("printf 'Welcome\\033[3;7H'; sleep 1; printf '\\033[1;1Hmore'; sleep 1; printf '\\033[3;1HName: '; sleep 600",
+            [wait_for("Welcome"), TerminalTurn(keys: "bob", shows: "more"), wait_for("Name: bob")], 20000)
+        expect(unavailable(earlier)).to_contain("turn 3: the echo of the keys can show")
+
+    it "takes an answer that repeats the keys":
+        for (script, keys, shows, rows) in [
+            ("read name; echo \"Hello $name\"", "bob\n", "Hello bob", "Name: bob|Hello bob"),
+            ("stty raw -echo; head -c 1 >/dev/null; printf '\\r\\nkeys 1'", " ", "keys 1", "Name:|keys 1"),
+            ("read name; echo \"Hello $name\"", "bax\x7f\x7fob\n", "Hello bob", "Name: bob|Hello bob")]:
+            expect(shown_rows(sample("printf 'Name: '; {script}; sleep 600", [wait_for("Name:"), TerminalTurn(keys: keys, shows: shows)], 20000))).to_equal(["Name:", rows])
 
     it "asks for a password without showing it":
         val script = "stty -echo; printf 'Password: '; read secret; printf '\\nhello %s' \"$secret\"; sleep 600"
