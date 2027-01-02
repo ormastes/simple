@@ -27,7 +27,7 @@ use std.common.spec.evidence.format.terminal_grid.{
 use std.common.term.grid.{GRID_MAX_COLS, GRID_MAX_ROWS}
 use std.common.term.screen.{TerminalScreen}
 use std.common.text_bytes.{text_to_bytes}
-use std.common.types.{DurationMs}
+use std.common.types.{Count, DurationMs}
 use std.nogc_sync_mut.io_runtime.{time_now_monotonic_ms}
 use std.sosix.pty.{
     PtyLaunchV1, PtyLaunchModeV1, PtyEnvironmentChangeV1, sosix_pty_open, sosix_pty_spawn_configured_v1,
@@ -48,8 +48,8 @@ pub struct TerminalTurn:
 pub struct TerminalSessionRequest:
     command: text
     args: [text]
-    columns: i64
-    rows: i64
+    columns: Count
+    rows: Count
     turns: [TerminalTurn]
     # For each turn. The first one includes the start of the program.
     timeout: DurationMs
@@ -90,8 +90,10 @@ fn request_problem(request: TerminalSessionRequest) -> text:
     val timeout_ms = request.timeout.value.to_i64()
     if timeout_ms <= 0 or timeout_ms > TERMINAL_CAPTURE_MAX_TIMEOUT_MS:
         return "timeout must be 1 to {TERMINAL_CAPTURE_MAX_TIMEOUT_MS} ms: {timeout_ms}"
-    if request.columns < 1 or request.columns > GRID_MAX_COLS or request.rows < 1 or request.rows > GRID_MAX_ROWS:
-        return "terminal must be 1x1 to {GRID_MAX_COLS}x{GRID_MAX_ROWS}: {request.columns}x{request.rows}"
+    val columns = request.columns.value.to_i64()
+    val rows = request.rows.value.to_i64()
+    if columns < 1 or columns > GRID_MAX_COLS or rows < 1 or rows > GRID_MAX_ROWS:
+        return "terminal must be 1x1 to {GRID_MAX_COLS}x{GRID_MAX_ROWS}: {columns}x{rows}"
     if request.turns.len() == 0:
         return "the session has no turn"
     for turn in request.turns:
@@ -102,7 +104,7 @@ fn request_problem(request: TerminalSessionRequest) -> text:
     ""
 
 fn run_turns(handle: i32, request: TerminalSessionRequest) -> TerminalSessionResult:
-    var screen = TerminalScreen.sized(request.columns, request.rows, 0)
+    var screen = TerminalScreen.sized(request.columns.value.to_i64(), request.rows.value.to_i64(), 0)
     var snapshots: [TerminalSnapshot] = []
     var received = 0
     var ended = false
@@ -143,11 +145,11 @@ pub fn capture_terminal_session(request: TerminalSessionRequest) -> TerminalSess
     val problem = request_problem(request)
     if problem != "":
         return TerminalSessionResult.Unavailable(problem)
-    val handle = sosix_pty_open(request.rows.to_i32(), request.columns.to_i32())
+    val handle = sosix_pty_open(request.rows.value.to_i32(), request.columns.value.to_i32())
     if handle < 0:
         return TerminalSessionResult.Unavailable("no pseudo terminal")
     val spawned = sosix_pty_spawn_configured_v1(handle, PtyLaunchV1(
-        mode: PtyLaunchModeV1.Exec(request.command, request.args), cwd: nil,
+        mode: PtyLaunchModeV1.Exec(request.command, request.args), cwd: None,
         environment: [PtyEnvironmentChangeV1.Set("TERM", "xterm-256color")]
     ))
     val result = match spawned:
@@ -158,13 +160,14 @@ pub fn capture_terminal_session(request: TerminalSessionRequest) -> TerminalSess
         return TerminalSessionResult.Unavailable("the pseudo terminal of {request.command} could not be closed")
     result
 
-# Evidence of turn `index`, counted from 0, with the regions to look at.
-pub fn terminal_turn_to_evidence(result: TerminalSessionResult, index: i64, regions: [TerminalRegion], profile_id: text) -> CanonicalEvidence:
+# Evidence of one turn, counted from 1 as in the reasons, with the regions to look at.
+pub fn terminal_turn_to_evidence(result: TerminalSessionResult, turn: Count, regions: [TerminalRegion], profile_id: text) -> CanonicalEvidence:
+    val number = turn.value.to_i64()
     match result:
         case TerminalSessionResult.Captured(snapshots):
-            if index < 0 or index >= snapshots.len():
-                return canonical_evidence_parse_error("terminal_grid", profile_id, "unavailable: no turn {index}")
-            var snapshot = snapshots[index]
+            if number < 1 or number > snapshots.len():
+                return canonical_evidence_parse_error("terminal_grid", profile_id, "unavailable: no turn {number}")
+            var snapshot = snapshots[number - 1]
             snapshot.semantic_regions = regions
             terminal_snapshot_to_evidence(snapshot, profile_id)
         case TerminalSessionResult.Unavailable(reason):
