@@ -45,16 +45,19 @@ Every page below is also a test with an answer known from mechanics.
 ## Compatibility and limitations
 
 A body that is very light to turn for the load on its joints is given more inertia for a
-substep, just enough to keep it stable; fast, tiny swings of such a link are damped. Where
+substep, just enough to keep it stable; its swings and spins against its neighbours are
+damped. A thin shaft (inertia 0.00125 kg m2) with an overhung load of 20 kg keeps its spin;
+with 40 kg it stops within a second. Where
 links whip around by more than about 60 degrees in one substep of 1/240 s the speeds
 are corrected in a simpler way that loses some energy.
 
-Thin links, with a radius below a fifth of their length, that a strong motor throws against
-a stop can overrun it for a moment: seen in 25 of 133 random arms with such links, and in 2
-of 67 with thicker ones.
+Links that strong motors throw against stops can overrun them for a moment: seen in 14 of
+200 random arms, mostly with links thinner than a fifth of their length.
 
-A body with very many joints, as a hub with over about 40 hinges or 65 balls, is solved one joint
-after another and holds heavy loads less well.
+A body with very many joints, as a hub with over about 40 hinges or 65 balls, and a net
+wider than about 14 by 14 are solved one joint after another. There, light bodies can
+still fly apart. Nets are slow before that, 0.2 s a step for 10 by 10; use the cloth
+solver for them.
 
 ## Verification guidance and troubleshooting
 

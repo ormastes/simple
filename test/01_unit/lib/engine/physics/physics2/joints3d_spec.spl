@@ -571,6 +571,50 @@ describe "PhysicsWorld3D joints":
         for _k in 0..240: world.step(H)
         expect(within(world.get_angular_velocity(node(2)).z, 10.0, 0.1)).to_equal(true)
 
+    it "stops a door whose motor sits at the other of its two hinges":
+        for first in [0, 1]:
+            var world = world_with(0.0)
+            add_body(world, 2, 0.5, 0.0, 1.0)
+            val low = world.add_hinge_joint(node(1), node(2), 0.0, 0.0, if first == 0: 0.0 else: 1.0, 0.0, 0.0, 1.0)
+            val top = world.add_hinge_joint(node(1), node(2), 0.0, 0.0, if first == 0: 1.0 else: 0.0, 0.0, 0.0, 1.0)
+            val _ = world.set_hinge_limits(if first == 0: low else: top, -0.5, 0.5)
+            val _ = world.set_hinge_motor(if first == 0: top else: low, 1.0, 50.0)
+            for _k in 0..120: world.step(H)
+            step("Driven at 1 rad/s for 1 s, it stands at its stop of 0.5 rad, whichever joint was added first")
+            expect(within(world.hinge_angle(low), 0.5, 0.001)).to_equal(true)
+            expect(within(world.hinge_angle(top), 0.5, 0.001)).to_equal(true)
+
+    it "keeps the spin of a light chain that turns as one in free flight":
+        var world = world_with(0.0)
+        for i in 0..3:
+            add_body(world, 2 + i, 0.5 * (i as f64 - 1.0), 0.0, 1.0)
+            world.bodies.set_inverse_inertia(1 + i, [1000.0, 1000.0, 1000.0, 0.0, 0.0, 0.0])
+            world.bodies.ang_vel_z[1 + i] = 20.0
+            world.bodies.vel_y[1 + i] = 20.0 * world.bodies.pos_x[1 + i]
+        val _ = world.add_ball_joint(node(2), node(3), -0.25, 0.0, 0.0)
+        val _ = world.add_ball_joint(node(3), node(4), 0.25, 0.0, 0.0)
+        for _k in 0..120: world.step(H)
+        step("Angular momentum: 3 * 0.001 * 20 + 2 * 0.5^2 * 20 = 10.06 kg m2/s")
+        var sum = 0.0
+        for b in 1..4: sum = sum + 0.001 * world.bodies.ang_vel_z[b] + world.bodies.pos_x[b] * world.bodies.vel_y[b] - world.bodies.pos_y[b] * world.bodies.vel_x[b]
+        expect(within(sum, 10.06, 0.05)).to_equal(true)
+
+    it "lets go at once when a motor in a chain is switched off":
+        var world = world_with(-9.81)
+        add_body(world, 2, 0.5, 0.0, 1.0)
+        add_body(world, 3, 1.0, 0.0, 1.0)
+        val hinge = world.add_hinge_joint(node(1), node(2), 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+        val _ = world.add_weld_joint(node(2), node(3))
+        val _ = world.set_hinge_motor(hinge, 0.0, 100.0)
+        for _k in 0..60: world.step(H)
+        step("It held 9.81 N * (0.5 m + 1 m) = 14.715 N m")
+        expect(within(world.hinge_motor_torque(hinge), 14.715, 0.05)).to_equal(true)
+        val _ = world.set_hinge_motor(hinge, 0.0, 0.0)
+        world.step(H)
+        expect(within(world.hinge_motor_torque(hinge), 0.0, 0.000001)).to_equal(true)
+        step("The arm falls: 14.715 N m / (2 kg m2 + 0.25 kg m2 + 1 kg m2) for 1/120 s = -0.0377 rad/s")
+        expect(within(world.get_angular_velocity(node(2)).z, -0.0377, 0.002)).to_equal(true)
+
     it "drives a slider again after its body had a broken place":
         var world = world_with(0.0)
         add_body(world, 2, 0.0, 0.0, 1.0)

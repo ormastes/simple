@@ -13,10 +13,11 @@ use std.common.math.{math_sqrt, math_abs}
 # A pivot this small against its diagonal is a row that the others already hold, as in a
 # closed loop.
 val HELD: f64 = 0.000000001
-# ponytail: a group whose joints nearly all share a body fills its matrix. Above this many
-# stored entries its joints are solved one after another; eliminate the bodies first if
-# such hubs matter.
+# ponytail: a group whose joints nearly all share a body, or a wide net, fills its matrix.
+# One with more stored entries than this, and than WIDE for each row, has its joints solved
+# one after another; eliminate the bodies first if such hubs matter.
 val MAX_ENTRIES: i64 = 20000
+val WIDE: i64 = 64
 
 # One row: an impulse x pushes b by x * f and turns it by x * wb, and a against it. The gap
 # is measured along n with the levers ma and mb. A row that twists about f pushes nothing
@@ -50,7 +51,8 @@ class LinkedRow3D:
     mbz: f64
     # What is to be brought to zero
     open: f64
-    # Added to the diagonal. A row with no n, ma and mb and 1 here gives the impulse `open`.
+    # Gives way by this share of its diagonal: of two rows that hold the same motion the
+    # stiffer wins. A row with no n, ma and mb, and 1 here, gives the impulse `open`.
     own: f64
 
 # What an impulse of row c does to the gap of row r
@@ -69,7 +71,9 @@ class LinkedRows3D:
     group_start: [i64]
     # Per joint: its group, or -1 when it is solved on its own
     group_of: [i64]
+    # Those in use come first; the others are kept for later
     rows: [LinkedRow3D]
+    row_count: i64
     # Per joint: its first row
     first_row: [i64]
     # Per row: the impulse that was found, and the inverse pivot
@@ -83,15 +87,16 @@ class LinkedRows3D:
     bodies_start: [i64]
     # Linked lists of the joints at a body, and work arrays of the ordering
     at_body: [i64]
+    group_at: [i64]
     next_a: [i64]
     next_b: [i64]
     place: [i64]
 
 impl LinkedRows3D:
     static fn create() -> LinkedRows3D:
-        LinkedRows3D(line: [], group_start: [0], group_of: [], rows: [], first_row: [],
+        LinkedRows3D(line: [], group_start: [0], group_of: [], rows: [], row_count: 0, first_row: [],
             gain: float_array(), low: float_array(), up: float_array(), pivot: float_array(),
-            change: float_array(), bodies_of: [], bodies_start: [0], at_body: [], next_a: [], next_b: [], place: [])
+            change: float_array(), bodies_of: [], bodies_start: [0], at_body: [], group_at: [], next_a: [], next_b: [], place: [])
 
     fn group_count() -> i64: self.group_start.len() - 1
 
@@ -102,13 +107,16 @@ impl LinkedRows3D:
         self.group_start = [0]
         self.group_of = []
         self.first_row = []
-        self.rows = []
+        self.row_count = 0
         self.bodies_of = []
         self.bodies_start = [0]
         self.at_body = []
         self.next_a = []
         self.next_b = []
-        for _b in 0..bodies.body_count: self.at_body.push(-1)
+        self.group_at = []
+        for _b in 0..bodies.body_count:
+            self.at_body.push(-1)
+            self.group_at.push(-1)
         while self.change.len() < 6 * bodies.body_count: self.change.push(0.0)
         # A list entry is 2 * joint, or 2 * joint + 1 for its body b
         for j in 0..a.len():
@@ -134,13 +142,13 @@ impl LinkedRows3D:
                 val far = self.line[self.line.len() - 1]
                 while self.line.len() > from: self.place[self.line.pop() ?? 0] = -1
                 self.spread(a, b, far)
-                val rows_before = self.rows.len()
+                val rows_before = self.row_count
                 val bodies_before = self.bodies_of.len()
                 val entries_before = entries
                 val group = self.group_count()
                 for at in from..self.line.len():
                     val j = self.line[at]
-                    self.first_row[j] = self.rows.len()
+                    self.first_row[j] = self.row_count
                     var first = at
                     for side in 0..2:
                         val body = if side == 0: a[j] else: b[j]
@@ -151,30 +159,35 @@ impl LinkedRows3D:
                             e = if e % 2 == 0: self.next_a[other] else: self.next_b[other]
                     val column = self.first_row[self.line[first]]
                     for _r in 0..rows[j]:
-                        self.rows.push(LinkedRow3D(
-                            a: if bodies.is_dynamic(a[j]): a[j] else: -1, b: if bodies.is_dynamic(b[j]): b[j] else: -1,
-                            first: column, at: entries - column, inv_a: 0.0, inv_b: 0.0,
+                        if self.row_count == self.rows.len(): self.rows.push(LinkedRow3D(
+                            a: -1, b: -1, first: 0, at: 0, inv_a: 0.0, inv_b: 0.0,
                             fx: 0.0, fy: 0.0, fz: 0.0, wax: 0.0, way: 0.0, waz: 0.0, wbx: 0.0, wby: 0.0, wbz: 0.0,
                             nx: 0.0, ny: 0.0, nz: 0.0, max: 0.0, may: 0.0, maz: 0.0, mbx: 0.0, mby: 0.0, mbz: 0.0, open: 0.0, own: 0.0))
-                        entries = entries + self.rows.len() - 1 - column
+                        val row = self.rows[self.row_count]
+                        row.a = if bodies.is_dynamic(a[j]): a[j] else: -1
+                        row.b = if bodies.is_dynamic(b[j]): b[j] else: -1
+                        row.first = column
+                        row.at = entries - column
+                        row.own = 0.0
+                        self.row_count = self.row_count + 1
+                        entries = entries + self.row_count - 1 - column
                     self.group_of[j] = group
                     for side in 0..2:
                         val body = if side == 0: a[j] else: b[j]
                         if bodies.is_dynamic(body):
-                            var known = false
-                            for k in bodies_before..self.bodies_of.len():
-                                if self.bodies_of[k] == body: known = true
-                            if not known: self.bodies_of.push(body)
+                            if self.group_at[body] != start:
+                                self.group_at[body] = start
+                                self.bodies_of.push(body)
                 # One joint alone is solved as well without a matrix.
-                if self.line.len() == from + 1 or entries - entries_before > MAX_ENTRIES:
+                if self.line.len() == from + 1 or (entries - entries_before > MAX_ENTRIES and entries - entries_before > WIDE * (self.row_count - rows_before)):
                     while self.line.len() > from: self.group_of[self.line.pop() ?? 0] = -1
-                    while self.rows.len() > rows_before: self.rows.pop()
+                    self.row_count = rows_before
                     while self.bodies_of.len() > bodies_before: self.bodies_of.pop()
                     entries = entries_before
                 else:
                     self.group_start.push(self.line.len())
                     self.bodies_start.push(self.bodies_of.len())
-        while self.gain.len() < self.rows.len():
+        while self.gain.len() < self.row_count:
             self.gain.push(0.0)
             self.pivot.push(0.0)
         while self.low.len() < entries:
@@ -202,7 +215,7 @@ impl LinkedRows3D:
     fn rows_from(group: i64) -> i64: self.first_row[self.line[self.group_start[group]]]
 
     fn rows_to(group: i64) -> i64:
-        if group + 1 < self.group_count(): self.rows_from(group + 1) else: self.rows.len()
+        if group + 1 < self.group_count(): self.rows_from(group + 1) else: self.row_count
 
     # Row r of `low` and column r of `up` are at rows[r].at + k for k from rows[r].first to r - 1.
     me factor(group: i64):
@@ -210,7 +223,8 @@ impl LinkedRows3D:
             val row = self.rows[r]
             val first = row.first
             val at = row.at
-            val whole = answer(row, row) + row.own
+            val rigid = answer(row, row)
+            val whole = rigid + row.own * (if rigid > 0.0: rigid else: 1.0)
             var d = whole
             for c in first..r:
                 val column = self.rows[c]
@@ -283,6 +297,37 @@ impl LinkedRows3D:
             bodies.ang_vel_x[b] = bodies.ang_vel_x[b] + share * self.change[at + 3]
             bodies.ang_vel_y[b] = bodies.ang_vel_y[b] + share * self.change[at + 4]
             bodies.ang_vel_z[b] = bodies.ang_vel_z[b] + share * self.change[at + 5]
+
+    # Slows spins and, about its centre of mass or the world that holds it, the group.
+    me slow(mut bodies: SolverBodyStore3D, group: i64, share: f64):
+        var held = false
+        for r in self.rows_from(group)..self.rows_to(group):
+            if self.rows[r].a < 0 or self.rows[r].b < 0: held = true
+        var mass = 0.0
+        var x = 0.0
+        var y = 0.0
+        var z = 0.0
+        if not held:
+            for g in self.bodies_start[group]..self.bodies_start[group + 1]:
+                val b = self.bodies_of[g]
+                if bodies.inv_mass[b] > 0.0:
+                    val m = 1.0 / bodies.inv_mass[b]
+                    mass = mass + m
+                    x = x + m * bodies.vel_x[b]
+                    y = y + m * bodies.vel_y[b]
+                    z = z + m * bodies.vel_z[b]
+            if mass > 0.0:
+                x = x / mass
+                y = y / mass
+                z = z / mass
+        for g in self.bodies_start[group]..self.bodies_start[group + 1]:
+            val b = self.bodies_of[g]
+            bodies.vel_x[b] = x + (bodies.vel_x[b] - x) * share
+            bodies.vel_y[b] = y + (bodies.vel_y[b] - y) * share
+            bodies.vel_z[b] = z + (bodies.vel_z[b] - z) * share
+            bodies.ang_vel_x[b] = bodies.ang_vel_x[b] * share
+            bodies.ang_vel_y[b] = bodies.ang_vel_y[b] * share
+            bodies.ang_vel_z[b] = bodies.ang_vel_z[b] * share
 
     # Moves and turns the bodies by `change`.
     me shift(mut bodies: SolverBodyStore3D, group: i64):

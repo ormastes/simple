@@ -52,6 +52,10 @@ val DRIVE_MOTOR: i64 = 1
 val DRIVE_LOW: i64 = 2
 val DRIVE_HIGH: i64 = 3
 val DRIVE_FULL: i64 = 4
+# How much motors and stops give way, as a share, so that a stop wins over a motor at another
+# joint of the same motion
+val MOTOR_GIVES: f64 = 0.00001
+val STOP_GIVES: f64 = 0.00000001
 # What read_group fills `open` with
 val READ_MOVE: i64 = 0
 val READ_SPEED: i64 = 1
@@ -100,6 +104,8 @@ class SolverJoint3D:
     drive: f64
     goal: f64
     keeps_up: bool
+    # Has or had a motor or stops
+    driven: bool
     # Hinge in this substep: axis, the push that holds the anchor against a unit twist
     # about it, and the answer to both. Always apply the two together: a twist alone
     # turns the bodies further, and motors on neighbouring hinges then blow up. For a
@@ -585,8 +591,8 @@ fn has_stops(j: SolverJoint3D) -> bool: j.low > 0.0 - FAR or j.high < FAR
 
 fn is_driven(j: SolverJoint3D) -> bool: j.kind == JOINT_HINGE or j.kind == JOINT_SLIDER
 
-# Whether its rows end with one for a motor or stop
-fn has_drive(j: SolverJoint3D) -> bool: is_driven(j) and (j.max_torque > 0.0 or has_stops(j))
+# Whether its rows end with one for a motor or stop. It stays when they are switched off.
+fn has_drive(j: SolverJoint3D) -> bool: j.driven
 
 fn rows_of(j: SolverJoint3D) -> i64: if j.kind == JOINT_BALL: 3 elif j.kind == JOINT_WELD or has_drive(j): 6 else: 5
 
@@ -845,6 +851,8 @@ class JointSet3D:
     softened: [bool]
     # Per body: what the pulls of its joints do to a small turn about each body axis
     sway: [f64]
+    # Per body: the spins of those jointed to it, summed, and their number
+    beside: [f64]
     # Per joint: the carried impulses of the move, what its drive row does, and for
     # DRIVE_FULL the impulse that it has yet to give
     old_pushes: [f64]
@@ -855,7 +863,7 @@ impl JointSet3D:
     static fn create() -> JointSet3D:
         JointSet3D(joints: [], active_count: 0, last_dt: 0.0, states: [], scratch: JointScratch3D.create(),
             rows: LinkedRows3D.create(), changed: false, round: 0, closed: [], lost: [],
-            old_places: float_array(), old_speeds: float_array(), own_inverse: float_array(), softened: [], sway: float_array(), old_pushes: float_array(), drive_row: [], drive_left: float_array())
+            old_places: float_array(), old_speeds: float_array(), own_inverse: float_array(), softened: [], sway: float_array(), beside: float_array(), old_pushes: float_array(), drive_row: [], drive_left: float_array())
 
     # `anchor` and the unit `axis` are in world axes. Handles are never reused.
     me add(bodies: SolverBodyStore3D, kind: i64, a: i64, b: i64, anchor: [f64], axis: [f64]) -> i64:
@@ -933,7 +941,7 @@ impl JointSet3D:
             anchor_b: vec3_new(ab_x, ab_y, ab_z),
             frame_a: frame_a, frame_b: frame_b,
             stiffness: 0.0, damping: 0.0, rest: 0.0, angle: 0.0, within: 0.0, turns: 0.0,
-            low: 0.0 - FAR, high: FAR, stop: 0.0, speed: 0.0, max_torque: 0.0, drive: 0.0, goal: 0.0, keeps_up: false,
+            low: 0.0 - FAR, high: FAR, stop: 0.0, speed: 0.0, max_torque: 0.0, drive: 0.0, goal: 0.0, keeps_up: false, driven: false,
             axis: vec3_zero(), grip: vec3_zero(), response: 0.0, active: true,
             old_ra: vec3_zero(), old_rb: vec3_zero(), old_gap: vec3_zero(), old_turn: vec3_zero(),
             old_sides: old_sides, old_place: 0.0, move_stop: 0.0, move_drive: 0.0, old_axes: old_axes,
@@ -987,9 +995,13 @@ impl JointSet3D:
         val sum = speed + max_torque
         if sum - sum != 0.0 or max_torque < 0.0: return false
         self.joints[handle].speed = speed
-        val had = rows_of(self.joints[handle])
         self.joints[handle].max_torque = max_torque
-        if rows_of(self.joints[handle]) != had: self.changed = true
+        if max_torque > 0.0:
+            self.keep_drive_row(handle)
+        else:
+            self.joints[handle].keeps_up = false
+            self.joints[handle].drive = 0.0
+            self.joints[handle].move_drive = 0.0
         true
 
     fn motor_effort(handle: i64) -> f64:
@@ -997,11 +1009,15 @@ impl JointSet3D:
 
     me set_stops(handle: i64, low: f64, high: f64) -> bool:
         if not (low <= high and low < FAR and high > 0.0 - FAR): return false
-        val had = rows_of(self.joints[handle])
         self.joints[handle].low = clamp(low, 0.0 - FAR, FAR)
         self.joints[handle].high = clamp(high, 0.0 - FAR, FAR)
-        if rows_of(self.joints[handle]) != had: self.changed = true
+        if has_stops(self.joints[handle]): self.keep_drive_row(handle)
         true
+
+    me keep_drive_row(handle: i64):
+        if not self.joints[handle].driven and is_driven(self.joints[handle]):
+            self.joints[handle].driven = true
+            self.changed = true
 
     me remove(handle: i64) -> bool:
         if not self.is_active(handle): return false
@@ -1242,7 +1258,7 @@ impl JointSet3D:
                         self.rows.shift(bodies, g)
                         self.rows.push(bodies, g, inv_dt)
                         self.keep_impulses(g, inv_dt, true)
-                        self.keep_drives(g, 1.0, true)
+                        self.keep_drives(g, dt * dt, true)
                     else:
                         self.lost[g] = true
 
@@ -1414,7 +1430,7 @@ impl JointSet3D:
             if self.solve_speeds(bodies, g, dt) and self.rows.gather(g, FAR):
                 self.rows.push(bodies, g, 1.0)
                 self.keep_impulses(g, 1.0, false)
-                self.keep_drives(g, 1.0, false)
+                self.keep_drives(g, dt, false)
 
     # Call when the velocities are solved, before solve_position turns the bodies.
     me end_velocity(bodies: SolverBodyStore3D):
@@ -1512,13 +1528,14 @@ impl JointSet3D:
         while self.drive_row.len() < self.joints.len():
             self.drive_row.push(DRIVE_NONE)
             self.drive_left.push(0.0)
-        while self.old_pushes.len() < 6 * self.joints.len(): self.old_pushes.push(0.0)
+        while self.old_pushes.len() < 8 * self.joints.len(): self.old_pushes.push(0.0)
         while self.softened.len() < bodies.body_count:
             self.softened.push(false)
             for _k in 0..7: self.old_places.push(0.0)
             for _k in 0..6: self.old_speeds.push(0.0)
             for _k in 0..6: self.own_inverse.push(0.0)
             for _k in 0..9: self.sway.push(0.0)
+            for _k in 0..4: self.beside.push(0.0)
         self.changed = false
 
     # Gives each linked body the inertia that it lacks for a stable swing, until end_step. A
@@ -1527,6 +1544,7 @@ impl JointSet3D:
     me soften(mut bodies: SolverBodyStore3D, dt: f64, ratio: f64):
         val s = self.scratch
         for k in 0..self.sway.len(): self.sway[k] = 0.0
+        for k in 0..self.beside.len(): self.beside[k] = 0.0
         for at in self.rows.line:
             val j = self.joints[at]
             val st = self.states[at]
@@ -1547,7 +1565,16 @@ impl JointSet3D:
             val tz = bc.r6 * u + bc.r7 * v + bc.r8 * w
             if bodies.is_dynamic(j.body_a): self.add_sway(s.ba, j.body_a, 0.0 - px, 0.0 - py, 0.0 - pz, s.ra_x, s.ra_y, s.ra_z, 0.0 - tx, 0.0 - ty, 0.0 - tz)
             if bodies.is_dynamic(j.body_b): self.add_sway(s.bb, j.body_b, px, py, pz, s.rb_x, s.rb_y, s.rb_z, tx, ty, tz)
+            self.add_spin(bodies, j.body_a, j.body_b)
+            self.add_spin(bodies, j.body_b, j.body_a)
         for b in self.rows.bodies_of: self.soften_body(bodies, b, dt * ratio)
+
+    me add_spin(bodies: SolverBodyStore3D, to: i64, of: i64):
+        val at = 4 * to
+        self.beside[at] = self.beside[at] + bodies.ang_vel_x[of]
+        self.beside[at + 1] = self.beside[at + 1] + bodies.ang_vel_y[of]
+        self.beside[at + 2] = self.beside[at + 2] + bodies.ang_vel_z[of]
+        self.beside[at + 3] = self.beside[at + 3] + 1.0
 
     me add_sway(body: JointBody3D, b: i64, px: f64, py: f64, pz: f64, x: f64, y: f64, z: f64, ux: f64, uy: f64, uz: f64):
         for k in 0..3:
@@ -1600,12 +1627,27 @@ impl JointSet3D:
         self.own_inverse[at + 3] = jxy
         self.own_inverse[at + 4] = jxz
         self.own_inverse[at + 5] = jyz
-        # The body keeps its angular momentum, so that the larger inertia adds no energy.
+        # Its spin against those beside it keeps its momentum, so that the larger inertia adds
+        # no energy. That is its whole spin where links whip about, and none of it in a group
+        # that turns as one.
         val body = self.scratch.ba
         body.load(bodies, b)
-        val wx = bodies.ang_vel_x[b]
-        val wy = bodies.ang_vel_y[b]
-        val wz = bodies.ang_vel_z[b]
+        val n = self.beside[4 * b + 3]
+        val bx = self.beside[4 * b] / n
+        val by = self.beside[4 * b + 1] / n
+        val bz = self.beside[4 * b + 2] / n
+        val dx = bodies.ang_vel_x[b] - bx
+        val dy = bodies.ang_vel_y[b] - by
+        val dz = bodies.ang_vel_z[b] - bz
+        val apart: f64 = math_sqrt(dx * dx + dy * dy + dz * dz)
+        val mean: f64 = math_sqrt(bx * bx + by * by + bz * bz)
+        val alike = if apart < mean: 1.0 - apart / mean else: 0.0
+        val sx = alike * bx
+        val sy = alike * by
+        val sz = alike * bz
+        val wx = bodies.ang_vel_x[b] - sx
+        val wy = bodies.ang_vel_y[b] - sy
+        val wz = bodies.ang_vel_z[b] - sz
         val ux = body.r0 * wx + body.r3 * wy + body.r6 * wz
         val uy = body.r1 * wx + body.r4 * wy + body.r7 * wz
         val uz = body.r2 * wx + body.r5 * wy + body.r8 * wz
@@ -1621,9 +1663,9 @@ impl JointSet3D:
         val vx = bodies.inv_inertia_x[b] * lx + bodies.inv_inertia_xy[b] * ly + bodies.inv_inertia_xz[b] * lz
         val vy = bodies.inv_inertia_xy[b] * lx + bodies.inv_inertia_y[b] * ly + bodies.inv_inertia_yz[b] * lz
         val vz = bodies.inv_inertia_xz[b] * lx + bodies.inv_inertia_yz[b] * ly + bodies.inv_inertia_z[b] * lz
-        bodies.ang_vel_x[b] = body.r0 * vx + body.r1 * vy + body.r2 * vz
-        bodies.ang_vel_y[b] = body.r3 * vx + body.r4 * vy + body.r5 * vz
-        bodies.ang_vel_z[b] = body.r6 * vx + body.r7 * vy + body.r8 * vz
+        bodies.ang_vel_x[b] = sx + body.r0 * vx + body.r1 * vy + body.r2 * vz
+        bodies.ang_vel_y[b] = sy + body.r3 * vx + body.r4 * vy + body.r5 * vz
+        bodies.ang_vel_z[b] = sz + body.r6 * vx + body.r7 * vy + body.r8 * vz
 
     # Call after the last solve_position of a substep.
     me end_step(mut bodies: SolverBodyStore3D):
@@ -1661,7 +1703,9 @@ impl JointSet3D:
             self.old_speeds[at + 5] = bodies.ang_vel_z[b]
         for i in self.rows.line:
             val st = self.states[i]
-            val at = 6 * i
+            val at = 8 * i
+            self.old_pushes[at + 6] = self.joints[i].move_stop
+            self.old_pushes[at + 7] = self.joints[i].move_drive
             self.old_pushes[at] = st.mp_x
             self.old_pushes[at + 1] = st.mp_y
             self.old_pushes[at + 2] = st.mp_z
@@ -1670,7 +1714,8 @@ impl JointSet3D:
             self.old_pushes[at + 5] = st.mt_z
 
     # Stops of a move: one that was passed before it does not pull back at once.
-    fn low_of_move(j: SolverJoint3D) -> f64: if j.old_place < j.low: j.old_place else: j.low
+    # Equal stops hold the place as it is, and solve_position brings it to theirs.
+    fn low_of_move(j: SolverJoint3D) -> f64: if j.old_place < j.low or j.low == j.high: j.old_place else: j.low
 
     fn high_of_move(j: SolverJoint3D) -> f64: if j.old_place > j.high: j.old_place else: j.high
 
@@ -1701,10 +1746,19 @@ impl JointSet3D:
             val j = self.joints[i]
             self.drive_row[i] = if not has_drive(j) or j.response <= 0.0: DRIVE_NONE
                 elif has_stops(j) and j.low == j.high: DRIVE_LOW
-                elif j.max_torque > 0.0: self.motor_row(j, dt)
+                elif j.max_torque > 0.0: self.motor_row_at_start(i, dt)
                 elif j.stop > 0.0: DRIVE_LOW
                 elif j.stop < 0.0: DRIVE_HIGH
                 else: DRIVE_NONE
+
+    # A motor that was at its limit starts there, which mostly saves solving twice.
+    me motor_row_at_start(i: i64, dt: f64) -> i64:
+        val j = self.joints[i]
+        val does = self.motor_row(j, dt)
+        if does != DRIVE_MOTOR or j.keeps_up or j.drive == 0.0: return does
+        val most = j.max_torque * dt
+        self.drive_left[i] = (if j.drive > 0.0: most else: 0.0 - most) - j.drive - j.move_drive / dt
+        DRIVE_FULL
 
     fn motor_row(j: SolverJoint3D, dt: f64) -> i64:
         if has_stops(j) and j.speed < self.rate_down(j, dt): DRIVE_LOW
@@ -1730,7 +1784,7 @@ impl JointSet3D:
         true
 
     # Rates with which the next move reaches the stops
-    fn rate_down(j: SolverJoint3D, dt: f64) -> f64: if j.angle > j.low: (j.low - j.angle) / dt else: 0.0
+    fn rate_down(j: SolverJoint3D, dt: f64) -> f64: if j.angle > j.low and j.low < j.high: (j.low - j.angle) / dt else: 0.0
 
     fn rate_up(j: SolverJoint3D, dt: f64) -> f64: if j.angle < j.high: (j.high - j.angle) / dt else: 0.0
 
@@ -1771,30 +1825,30 @@ impl JointSet3D:
                     any = true
         any
 
-    me keep_drives(group: i64, share: f64, moving: bool):
+    # `unit`: as `share` of drop_drives.
+    me keep_drives(group: i64, unit: f64, moving: bool):
         for at in self.rows.group_start[group]..self.rows.group_start[group + 1]:
             val i = self.rows.line[at]
             val j = self.joints[i]
             val does = self.drive_row[i]
             if has_drive(j) and does != DRIVE_NONE:
-                val x = self.rows.gain[self.rows.first_row[i] + 5] * share
+                val x = self.rows.gain[self.rows.first_row[i] + 5]
                 self.drive_left[i] = 0.0
-                # The stop gives what pushes away from it, and the motor the rest.
-                val stops = does != DRIVE_MOTOR and (j.max_torque == 0.0 or (moving and not j.keeps_up) or j.low == j.high)
+                # A motor that runs into a stop presses with all it has, and the stop gives
+                # the rest.
+                val most = if moving and not j.keeps_up: 0.0 else: j.max_torque * unit
+                val moved = if moving: 0.0 else: j.move_drive / self.last_dt
+                val sum = x + moved + (if moving: j.move_stop + j.move_drive else: j.stop + j.drive)
+                val motor = if does == DRIVE_LOW and j.low == j.high: (if moving: j.move_drive else: j.drive + moved)
+                    elif does == DRIVE_LOW: 0.0 - most
+                    elif does == DRIVE_HIGH: most
+                    else: clamp(sum, 0.0 - most, most)
                 if moving:
-                    val sum = j.move_stop + j.move_drive + x
-                    val stop = stops or (does == DRIVE_LOW and sum > 0.0) or (does == DRIVE_HIGH and sum < 0.0)
-                    if stops: j.move_stop = j.move_stop + x
-                    else:
-                        j.move_stop = if stop: sum else: 0.0
-                        j.move_drive = if stop: 0.0 else: sum
+                    j.move_drive = motor
+                    j.move_stop = sum - motor
                 else:
-                    val sum = j.stop + j.drive + x
-                    val stop = stops or (does == DRIVE_LOW and sum > 0.0) or (does == DRIVE_HIGH and sum < 0.0)
-                    if stops: j.stop = j.stop + x
-                    else:
-                        j.stop = if stop: sum else: 0.0
-                        j.drive = if stop: 0.0 else: sum
+                    j.drive = motor - moved
+                    j.stop = sum - motor
 
     # Fills the rows of a group with its joints as they stand. `open` gets what opened since the
     # move began (READ_MOVE, and impulses act as before the move) or the whole gap. True if
@@ -1871,15 +1925,19 @@ impl JointSet3D:
         var open = 0.0
         var used = true
         var full = false
+        # Whether a stop sets what it wants, and not the motor
+        var holds = true
         if reads == READ_PLACE:
             used = j.response > 0.0 and (j.keeps_up or has_stops(j))
             if used:
                 val place = place_now_s(bodies, s, j, st)
+                holds = not j.keeps_up or j.goal <= j.low or j.goal >= j.high
                 open = clamp(clamp(if j.keeps_up: j.goal else: place, j.low, j.high) - place, -0.1, 0.1)
                 used = open * open >= CLOSED
         else:
             val does = self.drive_row[i]
             used = does != DRIVE_NONE
+            holds = does != DRIVE_MOTOR
             full = does == DRIVE_FULL
             if full: open = self.drive_left[i]
             elif used and moved:
@@ -1903,7 +1961,7 @@ impl JointSet3D:
             else: self.write_twist(r, fx, fy, fz, nx, ny, nz)
             val row = self.rows.rows[r]
             row.open = open
-            row.own = if full: 1.0 else: 0.0
+            row.own = if full: 1.0 elif holds: STOP_GIVES else: MOTOR_GIVES
             if full:
                 row.nx = 0.0
                 row.ny = 0.0
@@ -2083,15 +2141,16 @@ impl JointSet3D:
             val i = self.rows.line[k]
             val j = self.joints[i]
             val st = self.states[i]
-            val at = 6 * i
+            val at = 8 * i
             st.mp_x = self.old_pushes[at]
             st.mp_y = self.old_pushes[at + 1]
             st.mp_z = self.old_pushes[at + 2]
             st.mt_x = self.old_pushes[at + 3]
             st.mt_y = self.old_pushes[at + 4]
             st.mt_z = self.old_pushes[at + 5]
-            j.move_stop = 0.0
-            j.move_drive = 0.0
+            # In units of speed until this is solved
+            j.move_stop = self.old_pushes[at + 6] / dt
+            j.move_drive = self.old_pushes[at + 7] / dt
             # Motors that kept up hold their speed here too, within their strength.
             self.drive_row[i] = if j.keeps_up: self.motor_row(j, dt) else: DRIVE_NONE
         val _ = self.read_group(bodies, group, READ_SPEED, CLOSED, dt)
@@ -2117,15 +2176,14 @@ impl JointSet3D:
             if w > fastest: fastest = w
         val turn = math_sqrt(fastest) * dt
         val slow = if turn > MOST_SPIN: MOST_SPIN / turn else: 1.0
+        for k in self.rows.group_start[group]..self.rows.group_start[group + 1]:
+            val j = self.joints[self.rows.line[k]]
+            j.move_stop = j.move_stop * dt
+            j.move_drive = j.move_drive * dt
+        if slow < 1.0: self.rows.slow(bodies, group, slow)
         for k in self.rows.bodies_start[group]..self.rows.bodies_start[group + 1]:
             val b = self.rows.bodies_of[k]
             val at = 6 * b
-            bodies.vel_x[b] = bodies.vel_x[b] * slow
-            bodies.vel_y[b] = bodies.vel_y[b] * slow
-            bodies.vel_z[b] = bodies.vel_z[b] * slow
-            bodies.ang_vel_x[b] = bodies.ang_vel_x[b] * slow
-            bodies.ang_vel_y[b] = bodies.ang_vel_y[b] * slow
-            bodies.ang_vel_z[b] = bodies.ang_vel_z[b] * slow
             self.rows.change[at] = bodies.vel_x[b] * dt
             self.rows.change[at + 1] = bodies.vel_y[b] * dt
             self.rows.change[at + 2] = bodies.vel_z[b] * dt

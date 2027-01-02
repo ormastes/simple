@@ -78,14 +78,18 @@ hardening — physics items in the phased plan below.
 - Joints that share a moving body are one group, solved at once in `linked_rows3d.spl`
   (LU in the envelope; rows are objects, since arrays of numbers were read 5 times
   slower). A joint alone keeps the path of its own, as do groups over `MAX_ENTRIES`
-  (a hub with about 40 hinges or 65 balls): what this list says of passes, `hold_drive`, `grip` and
+  and `WIDE` (a hub with about 40 hinges or 65 balls, a
+  net over about 14 by 14): what this list says of passes, `hold_drive`, `grip` and
   `closed_rate` holds for those only.
 - In a group the matrix is J(new) W J(old)^T and is made anew in every pass; made once
   it blows chains up. Motors and stops are its last row. At its limit one becomes
-  `DRIVE_FULL`, a given impulse, and the group is solved again.
+  `DRIVE_FULL`, a given impulse, and the group is solved again. `MOTOR_GIVES` and
+  `STOP_GIVES` make a stop win over a motor at a parallel joint; without them whichever
+  row came later was dropped, and a door passed its stop.
 - `soften` gives a body that is light to turn the least inertia for a stable substep
-  (Andrews, Teichmann, Kry 2017) and `end_step` takes it back. Scale the spin with it, or
-  a flywheel loses its own.
+  (Andrews, Teichmann, Kry 2017) and `end_step` takes it back. It damps only the spin
+  against the neighbours, as far as those do not turn alike: scaling the whole spin took
+  17 % of a free chain's in 2 s, and scaling none brought the blow-ups back.
 - `end_motion` does a move again that did not close (`move_again`): it costs energy and
   overruns stops. `MOST_ROUNDS` passes come first, whatever `velocity_iterations` says.
 - A joint in the centre of its bodies has no lever: compare its gap with 1e-12 m too,
