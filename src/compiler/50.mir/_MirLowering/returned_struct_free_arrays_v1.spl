@@ -79,6 +79,15 @@ var _rsf_owned_struct_array_fields_v1: Dict<text, text> = {}
 # A scan replaced one of the two results since the last promotion.
 var _rsf_scan_results_dirty_v1: bool = false
 
+# Per-function pair-list tracking for copied value-struct slots and loop-copy inner-free plans
+# (native_pair_struct_copies_memory_grows_2026-12-31). Reset per lowered function and saved/restored
+# across nested helper lowerings: the next function reads the tables of the last one, also after a
+# scope end, so rsf_scan_results_promote_v1 keeps them.
+var _rsf_pair_copied_slots_v1: Dict<i64, [text]> = {}
+var _rsf_loop_pair_inners_v1: Dict<i64, [i64]> = {}
+# The two tables were replaced since the last promotion.
+var _rsf_pair_tracking_dirty_v1: bool = false
+
 # Other modules change these variables through a function: the seed's native build
 # makes a local of a `_` variable that is imported with `.*` and assigned.
 pub fn rsf_owned_struct_array_fields_reset_v1():
@@ -94,6 +103,10 @@ pub fn rsf_rc3_last_let_copied_set_v1(copied: bool):
 pub fn rsf_scan_results_promote_v1() -> bool:
     """Call in each paused transient scope: later functions and modules read both scan results.
     A promotion walks every entry, so it runs only after a scan."""
+    if _rsf_pair_tracking_dirty_v1:
+        if not promote_and_release_transient_owner_roots([_rsf_pair_copied_slots_v1]) or not promote_and_release_transient_owner_roots([_rsf_loop_pair_inners_v1]):
+            return false
+        _rsf_pair_tracking_dirty_v1 = false
     if not _rsf_scan_results_dirty_v1:
         return true
     val kept = promote_and_release_transient_owner_roots([_rsf_fresh_scalar_prim_array_returns_v1]) and
@@ -101,6 +114,39 @@ pub fn rsf_scan_results_promote_v1() -> bool:
     if kept:
         _rsf_scan_results_dirty_v1 = false
     kept
+
+impl MirLowering:
+    me rsf_reset_pair_slot_tracking_v1():
+        _rsf_pair_copied_slots_v1 = {}
+        _rsf_loop_pair_inners_v1 = {}
+        _rsf_pair_tracking_dirty_v1 = true
+
+    fn rsf_snapshot_pair_copied_slots_v1() -> Dict<i64, [text]>:
+        _rsf_pair_copied_slots_v1
+
+    me rsf_restore_pair_copied_slots_v1(saved: Dict<i64, [text]>):
+        _rsf_pair_copied_slots_v1 = saved
+
+    fn rsf_snapshot_loop_pair_inners_v1() -> Dict<i64, [i64]>:
+        _rsf_loop_pair_inners_v1
+
+    me rsf_restore_loop_pair_inners_v1(saved: Dict<i64, [i64]>):
+        _rsf_loop_pair_inners_v1 = saved
+
+    me rsf_set_pair_copied_slots_v1(pairs_local_id: i64, slots: [text]):
+        _rsf_pair_copied_slots_v1[pairs_local_id] = slots
+
+    fn rsf_get_pair_copied_slots_v1(pairs_local_id: i64) -> [text]:
+        _rsf_pair_copied_slots_v1.get(pairs_local_id) ?? []
+
+    me rsf_set_loop_pair_inner_v1(pairs_local_id: i64, inner: [i64]):
+        if inner.len() > 0:
+            _rsf_loop_pair_inners_v1[pairs_local_id] = inner
+        elif _rsf_loop_pair_inners_v1.has(pairs_local_id):
+            _rsf_loop_pair_inners_v1[pairs_local_id] = []
+
+    fn rsf_get_loop_pair_inner_v1(pairs_local_id: i64) -> [i64]:
+        _rsf_loop_pair_inners_v1.get(pairs_local_id) ?? []
 
 fn rsf_array_literal_dup_place_v1(elements: [HirExpr], index: i64) -> bool:
     """Element `index` is a pure place that ANOTHER element of the same literal repeats (`[x, x]`,
@@ -1515,6 +1561,8 @@ impl MirLowering:
                                             count = count + 1
                                     case _: ()
                             case _: ()
+                elif elem_layout != "" and ix.aux[i] < 0 and ix.sym[i] != sid:
+                    count = count + self.rsf_pair_for_array_read_exempt_v1(ix.nodes[i], sid, elem_layout, struct_elems)
             elif k == RSF_IX_INDEX_V1:
                 if rsf_buffer_only_layout_v1(elem_layout) and ix.sym[i] == sid:
                     val index_node: HirNode = ix.nodes[i]
@@ -2133,7 +2181,7 @@ impl MirLowering:
                         if self.rsf_array_prim_elem_v1(declared_fold):
                             elem_layout = RSF_PRIM_LAYOUT_V1
                     mode = 8
-                elif ((mc_method == "zip" and mc_args.len() == 1) or (mc_method == "enumerate" and mc_args.len() == 0)):
+                elif ((mc_method == "zip" and mc_args.len() == 1) or ((mc_method == "enumerate" or mc_method == "entries" or mc_method == "items") and mc_args.len() == 0)):
                     # A pair list has its own, stricter rule: only `pairs.len()` and `for p in pairs` with `p.N`.
                     val holds_list = match rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1()).kind:
                         case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Array(_, _): true
@@ -2301,6 +2349,10 @@ impl MirLowering:
             if self.last_pair_list != init_local.id or not self.local_is_runtime_array(bound_local):
                 return
             owned = true
+            if val active_fn = self.active_return_hir_fn:
+                val pair_inner = self.rsf_pair_list_free_inner_v1(init_local.id, active_fn.body, sym_id, -1)
+                if pair_inner.len() > 0:
+                    self.array_release_inner_syms[sym_id] = pair_inner
         elif mode == 6:
             val effective_array_copy = if array_copy_dest >= 0: array_copy_dest else: self.last_array_value_copy_local
             if self.nogc_strict or bound_local.id != effective_array_copy or bound_local.id == init_local.id or not self.local_is_runtime_array(bound_local):

@@ -3529,6 +3529,31 @@ impl MirLowering:
             return method == "len" or method == "byte_len" or method == "is_empty" or method == "abs" or method == "min" or method == "max" or method == "clamp" or method == "trim" or method == "starts_with" or method == "ends_with" or method == "contains" or method == "find" or method == "index_of"
         false
 
+    me rsf_construction_runs_no_code_v1(type_id: i64) -> bool:
+        """True when building a record of this type runs no user code. The default of an omitted field is no child node
+        of the constructor expression, so a walk never meets it: every default of the type must be a plain literal.
+        False for a class, a generic type, and a type whose defaults are not known here."""
+        if val info = self.symbols.get_symbol_raw(type_id):
+            if info.kind != SymbolKind.Struct or info.generic_param_count != 0:
+                return false
+            val key = self.declared_struct_layout_key(self.composite_layout_key(info))
+            if key == "" or not self.struct_field_order.has(key) or not self.struct_field_has_default.has(key):
+                return false
+            val flags = self.struct_field_has_default[key]
+            if flags.len() != self.struct_field_order[key].len():
+                return false
+            var fi = 0
+            while fi < flags.len():
+                if flags[fi]:
+                    if not self.struct_field_default_expr.has(key):
+                        return false
+                    val defaults = self.struct_field_default_expr[key]
+                    if fi >= defaults.len() or not rsf_expr_is_plain_literal_v1(defaults[fi]):
+                        return false
+                fi = fi + 1
+            return true
+        false
+
     me rsf_call_leaves_layout_alone_v1(caller_fn: HirFunction, call_expr: HirExpr, watched_layout: text) -> bool:
         """True when `call_expr` and its transitive callee closure provably write neither any
         record of `watched_layout` (or nested types inside it) nor any slot/container that can
@@ -3565,7 +3590,7 @@ impl MirLowering:
                     return false
                 if val cinfo = self.symbols.get_symbol_raw(csid):
                     if cinfo.kind == SymbolKind.Struct or cinfo.kind == SymbolKind.Class:
-                        return true
+                        return self.rsf_construction_runs_no_code_v1(csid)
                     if cinfo.kind != SymbolKind.Function or cinfo.generic_param_count != 0 or cinfo.builtin_method_tag != BUILTIN_METHOD_NONE:
                         return false
                     if not self.rsf_disjoint_is_same_module_v1(cinfo.defining_module ?? ""):
@@ -3623,10 +3648,18 @@ impl MirLowering:
                                 return false
                     case HirNode.Expr(e):
                         match e.kind:
-                            case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) | HirExprKind.BoolLit(_) | HirExprKind.CharLit(_) | HirExprKind.NilLit | HirExprKind.Var(_) | HirExprKind.NamedVar(_, _) | HirExprKind.Field(_, _, _) | HirExprKind.Index(_, _) | HirExprKind.TupleIndex(_, _) | HirExprKind.TupleLit(_) | HirExprKind.ArrayLit(_, _) | HirExprKind.ArrayRepeat(_, _, _) | HirExprKind.DictLit(_, _, _) | HirExprKind.StructLit(_, _) | HirExprKind.If(_, _, _) | HirExprKind.IfChain(_, _) | HirExprKind.Block(_) | HirExprKind.While(_, _, _) | HirExprKind.Loop(_, _) | HirExprKind.Return(_) | HirExprKind.Break(_, _) | HirExprKind.Continue(_) | HirExprKind.Cast(_, _):
+                            case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) | HirExprKind.BoolLit(_) | HirExprKind.CharLit(_) | HirExprKind.NilLit | HirExprKind.Var(_) | HirExprKind.NamedVar(_, _) | HirExprKind.Field(_, _, _) | HirExprKind.Index(_, _) | HirExprKind.TupleIndex(_, _) | HirExprKind.TupleLit(_) | HirExprKind.ArrayLit(_, _) | HirExprKind.ArrayRepeat(_, _, _) | HirExprKind.DictLit(_, _, _) | HirExprKind.If(_, _, _) | HirExprKind.IfChain(_, _) | HirExprKind.Block(_) | HirExprKind.While(_, _, _) | HirExprKind.Loop(_, _) | HirExprKind.Return(_) | HirExprKind.Break(_, _) | HirExprKind.Continue(_) | HirExprKind.Cast(_, _):
                                 ()
                             case HirExprKind.For(vsym, _, _, _):
                                 bound[vsym.id] = true
+                            case HirExprKind.StructLit(lit_ty, _):
+                                var lit_ok = false
+                                match lit_ty.kind:
+                                    case HirTypeKind.Named(lsym, largs):
+                                        lit_ok = largs.len() == 0 and self.rsf_construction_runs_no_code_v1(lsym.id)
+                                    case _: ()
+                                if not lit_ok:
+                                    return false
                             case HirExprKind.StringLit(_, interp):
                                 if interp.?:
                                     return false
@@ -3647,7 +3680,8 @@ impl MirLowering:
                                     return false
                                 if val cinfo = self.symbols.get_symbol_raw(csid):
                                     if cinfo.kind == SymbolKind.Struct or cinfo.kind == SymbolKind.Class:
-                                        ()
+                                        if not self.rsf_construction_runs_no_code_v1(csid):
+                                            return false
                                     elif cinfo.kind == SymbolKind.Function and cinfo.generic_param_count == 0 and cinfo.builtin_method_tag == BUILTIN_METHOD_NONE and self.rsf_disjoint_is_same_module_v1(cinfo.defining_module ?? ""):
                                         val next_opt = self.rsf_module_function_v1(csid)
                                         if not next_opt.?:
