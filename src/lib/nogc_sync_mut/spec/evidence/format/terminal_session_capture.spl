@@ -7,15 +7,19 @@
 # Each turn names a text that the program draws last. The turn is over when that
 # text is on the screen and the program is quiet. Silence alone proves nothing:
 # a program that has not read the key yet is silent too. So the text must be
-# absent before the keys are sent. The terminal starts with its echo off, and the
-# keys go out only after that, so the keys cannot appear by themselves.
+# absent before the keys are sent.
+#
+# The terminal echoes the keys as usual, whether the program reads them or not.
+# So before the keys are sent, a copy of the screen gets their echo alone. When
+# that shows the awaited text, the turn is refused: wait for a text that only the
+# program can write. The copy does not know whether the echo is on, so a program
+# that echoes the keys itself is refused as well when the text could be the echo.
 #
 # Proven: after the keys were sent, output of the program (or of a process it
-# started) completed the text. Not proven: that it read the keys, since it could
-# have drawn the same without them; compare two sessions with different keys to
-# show that. Also not proven when the program turns the echo on itself:
-# then keys that it never read can complete the text. Keys that contain the whole
-# text are refused for that reason.
+# started) was needed for the text. Not proven: that it read the keys, since it
+# could have drawn the same without them; compare two sessions with different
+# keys to show that. Output that arrives in the instant between the check and
+# the keys is not in the copy, and neither are changed editing keys (`stty erase`).
 #
 # The program is ended and reaped before the capture returns, in every case. No
 # check can run while it lives.
@@ -32,6 +36,7 @@
 # runtime keeps the first bytes back and does not tell: the turn can end without
 # that character, so the awaited text must not stand before such a pause.
 
+use std.common.encoding.utf8.{char_from_codepoint, text_codepoints}
 use std.common.spec.evidence.model.{CanonicalEvidence, canonical_evidence_parse_error}
 use std.common.spec.evidence.format.terminal_grid.{
     TerminalCursor, TerminalRegion, TerminalSnapshot, terminal_snapshot_from_rows, terminal_snapshot_to_evidence
@@ -54,12 +59,9 @@ val QUIET_MS: i32 = 50
 # A read without output that comes back at once: nobody has the terminal open, or
 # a part of a character came. So many in a row, 50 ms apart, mean the first.
 val CLOSED_READS: i64 = 10
-# The shell writes this byte when the echo is off, then becomes the program.
-val ECHO_OFF = "\x06"
-val START_SCRIPT = "stty -echo && printf '\\006' && exec \"$@\""
 
 pub struct TerminalTurn:
-    # Sent as they are; empty to only wait, as for the first screen.
+    # Sent as they are. Empty to only wait; always so in the first turn.
     keys: text
     # The text that the program draws last in this turn.
     shows: text
@@ -118,22 +120,64 @@ fn request_problem(request: TerminalSessionRequest) -> text:
     for turn in request.turns:
         if turn.shows == "":
             return "a turn names no text to wait for"
-        if turn.keys.contains(turn.shows):
-            return "the echo of the keys would show '{turn.shows}'"
+    if request.turns[0].keys != "":
+        return "the first turn must wait for the program, without keys"
     ""
 
-# Waits until the echo is off and draws what came after that. Returns the problem.
-fn wait_echo_off(handle: i32, screen: TerminalScreen, timeout_ms: i64) -> text:
-    val deadline = time_now_monotonic_ms() + timeout_ms
-    var output = ""
-    while not output.contains(ECHO_OFF):
-        val more = sosix_pty_read(handle, QUIET_MS)
-        output = output + more
-        if more == "" and sosix_pty_exit_code(handle).is_ok() or time_now_monotonic_ms() >= deadline:
-            screen.feed_text(output)
-            return "the echo of the terminal could not be turned off{last_line(screen)}"
-    screen.feed_text(output.split(ECHO_OFF).slice(1, output.len()).join(ECHO_OFF))
-    ""
+# What the terminal can show for `keys` after `before`, as input for a screen:
+# while it edits lines, while it does not, and without the ^X form.
+fn key_echoes(before: text, keys: text) -> [text]:
+    var edited = ""
+    # The echo of each character that the line still holds.
+    var line: [text] = []
+    var left = before.chars().len()
+    for code in text_codepoints(before + keys):
+        if left == 0:
+            edited = ""
+        left = left - 1
+        if code == 8 or code == 127:                # erases a character
+            edited = edited + line_erase(line, 1)
+            line = line.slice(0, max(line.len() - 1, 0))
+        elif code == 21:                            # ^U erases the line
+            edited = edited + line_erase(line, line.len())
+            line = []
+        elif code == 23:                            # ^W erases a word
+            var keep = line.len()
+            while keep > 0 and line[keep - 1] == " ":
+                keep = keep - 1
+            while keep > 0 and line[keep - 1] != " ":
+                keep = keep - 1
+            edited = edited + line_erase(line, line.len() - keep)
+            line = line.slice(0, keep)
+        elif code == 10 or code == 13:
+            edited = edited + "\r\n"
+            line = []
+        elif code == 4:                             # ^D stays under the cursor
+            edited = edited + "^D\x08\x08"
+        else:
+            line.push(caret_form(code))
+            edited = edited + caret_form(code)
+    [if keys == "": "" else: edited, text_codepoints(keys).map(\code: caret_form(code)).join(""), keys]
+
+fn line_erase(line: [text], count: i64) -> text:
+    var out = ""
+    for echo in line.slice(max(line.len() - count, 0), line.len()):
+        out = out + "\x08 \x08".repeat(echo.len())
+    out
+
+fn caret_form(code: i64) -> text:
+    if code == 127: "^?" elif code < 32 and code != 9 and code != 10: "^" + char_from_codepoint(code + 64) else: char_from_codepoint(code)
+
+# True when the echo of the keys alone brings `wanted` on the screen that `output` made.
+fn echo_shows(request: TerminalSessionRequest, output: [text], echoes: [text], wanted: text) -> bool:
+    for echo in echoes:
+        var copy = TerminalScreen.sized(request.columns.value.to_i64(), request.rows.value.to_i64(), 0)
+        for part in output:
+            copy.feed_text(part)
+        copy.feed_text(echo)
+        if screen_shows(copy, wanted):
+            return true
+    false
 
 fn run_turns(handle: i32, request: TerminalSessionRequest) -> TerminalSessionResult:
     var screen = TerminalScreen.sized(request.columns.value.to_i64(), request.rows.value.to_i64(), 0)
@@ -141,14 +185,15 @@ fn run_turns(handle: i32, request: TerminalSessionRequest) -> TerminalSessionRes
     var received = 0
     var ended = false
     var closed_reads = 0
-    val start_problem = wait_echo_off(handle, screen, request.timeout.value.to_i64())
-    if start_problem != "":
-        return TerminalSessionResult.Unavailable(start_problem)
+    var outputs: [text] = []
+    var sent_keys = ""
     for turn in request.turns:
         val number = snapshots.len() + 1
-        # The first screen can be drawn already; any other text must be new.
-        if (number > 1 or turn.keys != "") and screen_shows(screen, turn.shows):
+        if screen_shows(screen, turn.shows):
             return TerminalSessionResult.Unavailable("turn {number}: '{turn.shows}' is on the screen before the keys are sent")
+        if turn.keys != "" and echo_shows(request, outputs, key_echoes(sent_keys, turn.keys), turn.shows):
+            return TerminalSessionResult.Unavailable("turn {number}: the echo of the keys can show '{turn.shows}' without the program; wait for a text that only the program can write")
+        sent_keys = sent_keys + turn.keys
         var outgoing = text_to_bytes(turn.keys) + screen.take_reply()
         val deadline = time_now_monotonic_ms() + request.timeout.value.to_i64()
         var settled = false
@@ -167,6 +212,7 @@ fn run_turns(handle: i32, request: TerminalSessionRequest) -> TerminalSessionRes
                 received = received + output.byte_len()
                 if received > TERMINAL_CAPTURE_MAX_OUTPUT_BYTES:
                     return TerminalSessionResult.Unavailable("turn {number}: {request.command} wrote more than {TERMINAL_CAPTURE_MAX_OUTPUT_BYTES} bytes of output")
+                outputs.push(output)
                 screen.feed_text(output)
                 # Answers to questions of the program, such as the cursor position.
                 outgoing = outgoing + screen.take_reply()
@@ -196,7 +242,7 @@ pub fn capture_terminal_session(request: TerminalSessionRequest) -> TerminalSess
     if handle < 0:
         return TerminalSessionResult.Unavailable("no pseudo terminal")
     val spawned = sosix_pty_spawn_configured_v1(handle, PtyLaunchV1(
-        mode: PtyLaunchModeV1.Exec("sh", ["-c", START_SCRIPT, "sh", request.command] + request.args), cwd: None,
+        mode: PtyLaunchModeV1.Exec(request.command, request.args), cwd: None,
         environment: [PtyEnvironmentChangeV1.Set("TERM", "xterm-256color")]
     ))
     val result = match spawned:

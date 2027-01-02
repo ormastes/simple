@@ -32,7 +32,7 @@
     Still missing: colours and attributes in the snapshot; ending a process that the program
     leaves behind and that ignores SIGHUP or called setsid (`std.sys.pty` has no group kill); a
     sign that the runtime holds back the first bytes of an unfinished UTF-8 character; a proof that
-    the program read the keys when it turns the terminal echo on itself; resizing during a session; Windows
+    the program read the keys (a turn whose text their echo alone can show is refused); resizing during a session; Windows
     (`spawn_configured_v1` refuses there); a capture of one of the TUI applications of this repo.
     `interactive_surface_manual_spec.spl` remains fixture-driven.
   - GUI action trace: same SGTTI driver, live dispatch instead of constructed
