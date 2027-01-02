@@ -1260,7 +1260,7 @@ impl Lowerer {
     /// True when some value path of `expr` yields a written `nil` / `None`,
     /// ignoring `x.?` existence tests when flowing into a `bool` return slot
     /// and synthetic `Result.ok`/`Result.err` payload projections.
-    fn expr_has_nil_return_path(expr: &HirExpr, bool_slot: bool) -> bool {
+    pub(in crate::hir::lower) fn expr_has_nil_return_path(expr: &HirExpr, bool_slot: bool) -> bool {
         if (bool_slot && super::super::expr::control::hir_is_existence_test(expr))
             || Self::is_synthetic_result_projection(expr)
         {
@@ -1348,7 +1348,7 @@ impl Lowerer {
         }
     }
 
-    fn is_float_or_optional_float(&self, expected: TypeId) -> bool {
+    pub(in crate::hir::lower) fn is_float_or_optional_float(&self, expected: TypeId) -> bool {
         matches!(expected, TypeId::F32 | TypeId::F64)
             || matches!(self.optional_declared_payload(expected), Some(TypeId::F32 | TypeId::F64))
     }
@@ -1540,7 +1540,7 @@ impl Lowerer {
         }
     }
 
-    fn validate_bool_return_expr(&self, expr: &HirExpr, ctx: &FunctionContext) -> LowerResult<()> {
+    pub(in crate::hir::lower) fn validate_bool_return_expr(&self, expr: &HirExpr, ctx: &FunctionContext) -> LowerResult<()> {
         if super::super::expr::control::hir_expr_definitely_returns(expr)
             || super::super::expr::control::hir_is_existence_test(expr)
             || Self::is_synthetic_result_projection(expr)
@@ -1688,7 +1688,7 @@ impl Lowerer {
         }
     }
 
-    fn validate_optional_return_payload(
+    pub(in crate::hir::lower) fn validate_optional_return_payload(
         &self,
         expected: TypeId,
         expected_payload: TypeId,
@@ -2803,8 +2803,10 @@ impl Lowerer {
         // doc/08_tracking/bug/seed_value_match_no_arm_yields_nil_2026-11-02.md
         let saved_value_tail_match = self.value_tail_match.take();
         if declared_return_type.map_or(false, |ty| ty != TypeId::VOID && ty != TypeId::NIL) {
-            if let Some(tail @ (ast::Node::Match(_) | ast::Node::Expression(ast::Expr::Match { .. }))) =
-                effective_body.statements.last()
+            if let Some(
+                tail @ (ast::Node::Match(_)
+                | ast::Node::Expression(ast::Expr::Match { .. } | ast::Expr::If { .. })),
+            ) = effective_body.statements.last()
             {
                 self.value_tail_match = Some(tail as *const ast::Node as usize);
             }
@@ -2861,6 +2863,8 @@ impl Lowerer {
         };
         let saved_generic_return_tails = std::mem::replace(&mut self.fn_generic_return_tails, generic_return_tails);
         self.infer_open_lambda_locals(effective_body, declared_return_type, params_len, &mut ctx);
+        ctx.has_declared_value_return =
+            declared_return_type.is_some_and(|ty| ty != TypeId::VOID && ty != TypeId::NIL);
         ctx.in_tail_block = true;
         let lowered_body = self.lower_block(effective_body, &mut ctx);
         ctx.in_tail_block = false;

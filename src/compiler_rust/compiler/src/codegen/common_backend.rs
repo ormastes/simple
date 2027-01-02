@@ -822,6 +822,7 @@ pub(crate) fn runtime_symbol_is_codegen_root(name: &str) -> bool {
             // Todo 1149: creation-time ownership answer of a released object local.
             | "rt_object_unscoped"
             | "rt_object_release_ok"
+            | "rt_allocation_owner_identity_v1"
             | "rt_print_str"
             | "rt_println_str"
             | "rt_eprint_str"

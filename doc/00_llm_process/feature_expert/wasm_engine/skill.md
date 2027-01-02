@@ -67,7 +67,13 @@ to the `WebAssembly.*` JS API. Use when work touches
   memory outside `_wasm_run` must call `mark_dirty` (or `mark_tier_dirty`), or
   native code reads a stale copy. `WasmJirTier.refusal(func)` says why a
   function is still interpreted; `native_entries(func)` counts real entries.
-- Under `simple run` (JIT host) the interpreter's own `f64.add`, `sub`, `mul`
-  and `div` return wrong values (both seeds, 2026-12-31): 0.5 + 1.5 gives bits
-  4886401197650477056. Native code is right, so a function's f64 results change
-  when it goes native. Compare f64 results in interpret mode or `simple test`.
+- Native compiling is paid from `WasmCompileBudget`, one per `BrowserSession`
+  and never refilled (`wasm-jir-page-budget`). In the seed's `run`, memory is
+  never reclaimed, so lowering and encoding must append in place
+  (`mut bytes: [u8]`) and keep the operand stack in plain words.
+- The tier is closed when the host is interpreted, which includes `simple test`.
+  A spec that needs native code uses `WasmJirTier.create(true)` or resets
+  `tiers[slot].closed` itself.
+- Seeds built before 2027-01-02 read an unbound `spl_bits_to_f64(..)` result as
+  an integer under `run` (0.5 + 1.5 gave bits 4886401197650477056).
+  `wasm_numeric.spl` binds it to an `f64` first and is right on those seeds too.

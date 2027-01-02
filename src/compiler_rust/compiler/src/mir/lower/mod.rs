@@ -5,6 +5,7 @@
 
 // Module declarations
 pub(super) mod array_move;
+mod call_writes;
 mod capture_copy;
 mod lowering_contracts;
 mod lowering_core;

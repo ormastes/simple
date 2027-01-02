@@ -5,6 +5,7 @@
 # operation history works, syntax facade parses, adapters dispatch.
 
 use std.spec
+use std.io_runtime.{file_delete, file_write}
 use std.editor.unified.backend_trait.{EditorBackendTrait, EditorResult, CursorPos, editor_ok, editor_err}
 use std.editor.unified.edit_operation.{EditOperation, OperationKind, OperationHistory, op_insert, op_delete, op_replace, invert_operation}
 use std.editor.unified.syntax_facade.{SyntaxTreeFacade, SyntaxNode, SyntaxDiagnostic}
@@ -79,6 +80,62 @@ describe "unified backend — edit_operation":
         hist.undo()
         expect(hist.can_redo()).to_equal(true)
         expect(hist.redo_count()).to_equal(1)
+
+describe "unified backend — undo and redo":
+
+    # redo returned the inverse operation, as undo does: the text came back twice.
+    it "redoes two deletes, non-ASCII and ASCII":
+        for row in [["가나다라", "가다라", "가다"], ["abcd", "acd", "ac"]]:
+            val whole = row[0]
+            val first = row[1]
+            val both = row[2]
+            val path = "unified_backend_redo_spec.txt"
+            file_write(path, whole)
+            val be = UnifiedEditorBackend.new()
+            be.open_file(path)
+            be.delete_range(0, 1, 1)
+            be.delete_range(0, 2, 1)
+            expect(be.active_content()).to_equal(both)
+            be.undo()
+            be.undo()
+            expect(be.active_content()).to_equal(whole)
+            be.redo()
+            expect(be.active_content()).to_equal(first)
+            be.redo()
+            expect(be.active_content()).to_equal(both)
+            be.undo()
+            expect(be.active_content()).to_equal(first)
+            file_delete(path)
+
+    it "redoes an insert and a replacement":
+        val path = "unified_backend_redo_spec.txt"
+        file_write(path, "가나")
+        val be = UnifiedEditorBackend.new()
+        be.open_file(path)
+        be.insert_text("é")
+        be.undo()
+        expect(be.active_content()).to_equal("가나")
+        be.redo()
+        expect(be.active_content()).to_equal("é가나")
+        # The text already holds the replacement of 日 by é.
+        be.get_history().record(op_replace(0, 0, "日", "é", 0, 0))
+        be.undo()
+        expect(be.active_content()).to_equal("日가나")
+        be.redo()
+        expect(be.active_content()).to_equal("é가나")
+        file_delete(path)
+
+    it "empties the redo side with a new edit":
+        val path = "unified_backend_redo_spec.txt"
+        file_write(path, "가나다")
+        val be = UnifiedEditorBackend.new()
+        be.open_file(path)
+        be.delete_range(0, 0, 1)
+        be.undo()
+        be.delete_range(0, 2, 1)
+        expect(be.redo().ok).to_equal(false)
+        expect(be.active_content()).to_equal("가나")
+        file_delete(path)
 
 describe "unified backend — syntax_facade":
 

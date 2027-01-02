@@ -1,0 +1,38 @@
+# @cover src/lib/gc_async_mut/web/browser_session.spl
+# @cover src/lib/gc_async_mut/web/browser_session_runtime.spl
+# Reproducer for web_host_reparse_drops_comments_2026-12-31.
+# Setting innerHTML to 'p<!--n-->q' in one script must preserve the comment when
+# the next script reads innerHTML of the same element.
+
+use std.spec.*
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+
+describe "Web page preserves HTML comments across scripts (reproducer)":
+    it "preserves 'p<!--n-->q' innerHTML across consecutive inline scripts":
+        var session = BrowserSession.new()
+        val html = "<html><body><div id='c'></div>" +
+            "<script>document.getElementById('c').innerHTML = 'p<!--n-->q';</script>" +
+            "<script>document.title = document.getElementById('c').innerHTML;</script>" +
+            "</body></html>"
+        match session.open_html("https://example.test/comment-repro-inline.html", html):
+            Ok(_): pass_do_nothing
+            Err(err): fail("expected page to load: {err}")
+        expect(session.current_title).to_equal("p<!--n-->q")
+        expect(session.current_body_html).to_contain("<div id=\"c\">p<!--n-->q</div>")
+
+    it "preserves 'p<!--n-->q' innerHTML and comment childNode across separate eval_script calls":
+        var session = BrowserSession.new()
+        val html = "<html><body><div id='c'></div></body></html>"
+        match session.open_html("https://example.test/comment-repro-eval.html", html):
+            Ok(_): pass_do_nothing
+            Err(err): fail("expected page to load: {err}")
+        match session.eval_script("document.getElementById('c').innerHTML = 'p<!--n-->q';"):
+            Ok(_): pass_do_nothing
+            Err(err): fail("script 1 failed: {err}")
+        match session.eval_script("var el = document.getElementById('c'); [el.innerHTML, el.textContent, el.childNodes.length, el.childNodes[1].nodeType, el.childNodes[1].data].join('|')"):
+            Ok(JsValue.String(s)): expect(s).to_equal("p<!--n-->q|pq|3|8|n")
+            Ok(other): fail("expected string, got {other}")
+            Err(err): fail("script 2 failed: {err}")
+        expect(session.current_body_html).to_equal("<div id=\"c\">p<!--n-->q</div>")

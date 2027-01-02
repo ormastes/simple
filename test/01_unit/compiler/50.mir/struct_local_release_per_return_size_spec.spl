@@ -1,13 +1,15 @@
 # @cover src/compiler/50.mir/mir_coverage_probe_admission.spl
+# @cover src/compiler/50.mir/_MirLowering/struct_refill_v2.spl
 # Bug: native_struct_store_leaks_old_block_2026-12-30
+# Bug: native_struct_refill_exit_frees_add_blocks_2026-12-31
 """
-The admission scan for coverage probes passed the locals of a function to its
-diagnostics for every instruction, so it cost instructions x locals. For 20
-struct locals and 5 early returns that was 112 of the 140 seconds of the LLVM
-step. It asks for the kind of the instruction first, and still refuses probes.
-
-The block count of the struct releases at early returns, which made this visible,
-is in native_struct_refill_exit_frees_add_blocks_2026-12-31.
+1. Plain struct refill exit frees lower to one straight-line block per `Ret`
+   (`rt_free((own_ptr * ok) as *i8)`), adding zero basic blocks per live local
+   at early returns, four instructions per plain exit release, one `rt_free`
+   per live local on each way out, and keeping 20 locals x 5 early returns
+   under `mir_m6_drop_insertion_v1`'s 256-block cap.
+2. The admission scan for coverage probes checks instruction kind before
+   passing function locals to diagnostics, and still refuses probes.
 """
 use std.spec.{describe, it, expect}
 use std.io_runtime.{file_read}
@@ -44,6 +46,41 @@ fn lowered(locals: i64, returns: i64) -> MirModule:
     lowering.prescan_literal_lend_closure_v1(closure)
     lowering.lower_module(hir)
 
+fn big_fn_of(mir: MirModule) -> MirFunction?:
+    for key in mir.functions.keys():
+        val f: MirFunction = mir.functions[key]
+        if f.name.ends_with("big"):
+            return Some(f)
+    nil
+
+fn exit_release_stats(f: MirFunction) -> (i64, i64, i64):
+    """Returns (exit_block_count, exit_release_inst_count, exit_rt_free_count)
+    across all `struct_refill_exit_free` blocks, excluding post-pass
+    `rt_num_box_rc_release` and unified-epilogue `Copy` instructions."""
+    var blocks = 0
+    var insts = 0
+    var frees = 0
+    for blk in f.blocks:
+        if blk.label == Some("struct_refill_exit_free"):
+            blocks = blocks + 1
+            for inst in blk.instructions:
+                var is_post_pass = false
+                match inst.kind:
+                    case MirInstKind.Copy(_, _):
+                        is_post_pass = true
+                    case MirInstKind.Call(_, func_op, _):
+                        match func_op.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(cname), _):
+                                if cname == "rt_num_box_rc_release":
+                                    is_post_pass = true
+                                elif cname == "rt_free":
+                                    frees = frees + 1
+                            case _: ()
+                    case _: ()
+                if not is_post_pass:
+                    insts = insts + 1
+    (blocks, insts, frees)
+
 fn with_probe(at_end: MirInst) -> text:
     """The admission answer for a module whose first function got one more instruction."""
     val mir = lowered(1, 0)
@@ -55,6 +92,39 @@ fn with_probe(at_end: MirInst) -> text:
             f.blocks = blocks
             mir.functions[key] = f
     mir_coverage_probe_admission_diagnostic_module_v1(mir)
+
+describe "struct refill exit release size":
+    it "early returns add no block for each live local":
+        val f20 = big_fn_of(lowered(2, 0)).unwrap()
+        val f24 = big_fn_of(lowered(2, 4)).unwrap()
+        val f60 = big_fn_of(lowered(6, 0)).unwrap()
+        val f64 = big_fn_of(lowered(6, 4)).unwrap()
+        val f20_5 = big_fn_of(lowered(20, 5)).unwrap()
+
+        val added_with_two = f24.blocks.len() - f20.blocks.len()
+        val added_with_six = f64.blocks.len() - f60.blocks.len()
+        expect(added_with_six).to_equal(added_with_two)
+
+        # 20 locals and 5 early returns stay under mir_m6_drop_insertion_v1's 256-block cap.
+        expect(f20_5.blocks.len()).to_be_less_than(257)
+
+        val stats_2_4 = exit_release_stats(f24)
+        val stats_6_4 = exit_release_stats(f64)
+        val stats_20_5 = exit_release_stats(f20_5)
+
+        # One exit-free block per return edge, one rt_free per live local per way out,
+        # and at most four instructions per plain exit release.
+        expect(stats_2_4.0).to_equal(5)
+        expect(stats_2_4.2).to_equal(10)
+        expect(stats_2_4.1).to_equal(40)
+
+        expect(stats_6_4.0).to_equal(5)
+        expect(stats_6_4.2).to_equal(30)
+        expect(stats_6_4.1).to_equal(120)
+
+        expect(stats_20_5.0).to_equal(6)
+        expect(stats_20_5.2).to_equal(120)
+        expect(stats_20_5.1).to_equal(480)
 
 describe "coverage probe admission":
     it "still refuses each kind of probe, and a malformed one with its own reason":

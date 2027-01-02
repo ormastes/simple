@@ -1,0 +1,190 @@
+# @req REQ-SSPEC-UNIT
+# @cover src/compiler/50.mir/_MirLoweringStmts/value_copy_resources_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/assignments_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_array_ops_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_runtime_decode_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/tuple_dict_key_v1.spl
+"""
+# Native MIR list-behind-any follow-ups: dicts out of a list, element stores, any-to-[i64], and ?? copy
+
+Covers remaining open items of `list_read_without_type_gives_wrong_values_2026-12-31`:
+1. A dict read out of a `list` (`var d = v[0]`, `var d = v.get(0)`, `var w = v`, nested dict/list)
+   gets its own copy and writing `d["a"] = 50` does not mutate the caller's dict.
+2. Element stores `rows.push(v)` and `rows[0] = v` into `rows: [[i64]]` check `v` at run time
+   and emit compile-time `E-LIST-TO-TYPED-LIST` / `W-LIST-TO-TYPED-LIST` for typed slots (`[[text]]`, `c.x = v`).
+3. A list of texts out of `any` entering `[i64]` (directly or inside a tuple) stops at run time.
+4. `var r = v.get(0) ?? []` on typed `v: [[i64]]` and `var r = [1, 2]; r = t.get(0) ?? []; r` copy
+   instead of aliasing `v` or `t`.
+"""
+
+# @tag: unit, compiler, mir, native
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_lowering_types.{mir_error_is_fatal}
+use compiler.mir._MirLowering.module_lowering.*
+use test.helpers.native_program_run.{native_program_build, native_program_run_case}
+
+val NATIVE_SRC = r"""extern fn native_program_case() -> i64
+
+fn dict_index(v: list) -> i64:
+    var d = v[0]
+    d["a"] = 50
+    d["a"]
+
+fn dict_whole(v: list) -> i64:
+    var w = v
+    w[0]["a"] = 50
+    w[0]["a"]
+
+fn dict_nested_list(v: list) -> i64:
+    var d = v[0]
+    d["xs"][0] = 50
+    d["xs"][0]
+
+fn dict_option(v: list) -> i64:
+    if val x = v.get(0):
+        var d = x
+        d["a"] = 50
+        return d["a"]
+    0
+
+fn deep3(v: list) -> i64:
+    var r = v[0]
+    r[0][0][0] = 50
+    r[0][0][0]
+
+fn made(v: list) -> list: v
+
+fn push_into_rows(v: list) -> i64:
+    var rows: [[i64]] = []
+    rows.push(v)
+    rows[0][0]
+
+fn set_into_rows(v: list) -> i64:
+    var rows: [[i64]] = [[9]]
+    rows[0] = v
+    rows[0][0]
+
+fn any_to_i64_list(v: any) -> i64:
+    val xs: [i64] = v
+    xs[0]
+
+fn any_tuple_to_i64_list(v: any) -> i64:
+    val p: ([i64], i64) = v
+    p.0[0] + p.1
+
+fn typed_coalesce_let(v: [[i64]]) -> i64:
+    var r = v.get(0) ?? []
+    r[0] = 50
+    r[0]
+
+fn typed_coalesce_reassign(t: [[i64]]) -> [i64]:
+    var r = [1, 2]
+    r = t.get(0) ?? []
+    r
+
+fn main() -> i64:
+    val n = native_program_case()
+    if n == 0:
+        val s: list = [{"a": 1}]
+        print "{dict_index(s)} {s[0]["a"]}"
+    if n == 1:
+        val s: list = [{"a": 1}]
+        print "{dict_whole(s)} {s[0]["a"]}"
+    if n == 2:
+        val s: list = [{"xs": [1, 2]}]
+        print "{dict_nested_list(s)} {s[0]["xs"][0]}"
+    if n == 3:
+        val s: list = [{"a": 1}]
+        print "{dict_option(s)} {s[0]["a"]}"
+    if n == 4:
+        val d = [[[[1, 2]]]]
+        print "{deep3(d)} {d[0][0][0][0]}"
+    if n == 5:
+        print "{push_into_rows(made(["hi"]))}"
+    if n == 6:
+        print "{set_into_rows(made(["hi"]))}"
+    if n == 7:
+        print "{push_into_rows(made([7, 8]))} {set_into_rows(made([4, 5]))}"
+    if n == 8:
+        val a: any = ["hi"]
+        print "{any_to_i64_list(a)}"
+    if n == 9:
+        val a: any = (["hi"], 1)
+        print "{any_tuple_to_i64_list(a)}"
+    if n == 10:
+        val a: any = [11, 22]
+        val b: any = ([30, 40], 5)
+        print "{any_to_i64_list(a)} {any_tuple_to_i64_list(b)}"
+    if n == 11:
+        val v: [[i64]] = [[1, 2]]
+        print "{typed_coalesce_let(v)} {v[0][0]}"
+    if n == 12:
+        var t: [[i64]] = [[10, 20]]
+        var x = typed_coalesce_reassign(t)
+        x[1] = 77
+        print "{x[0]} {x[1]} {t[0][0]} {t[0][1]}"
+    0
+"""
+
+fn slot_messages(body: text) -> text:
+    val source = "class A:\n    k: i64\nimpl A:\n    fn mk() -> list: [\"a\", \"b\"]\nstruct H:\n    xs: [text]\n" + body
+    val ast = parse_full_frontend(source, "list_store_slot.spl", "list_store_slot", Logger(level: 0))
+    var hl = HirLowering.with_filename("list_store_slot.spl")
+    val hir = hl.lower_module(ast)
+    var ml = MirLowering.new(hir.symbols)
+    val _ = ml.lower_module(hir)
+    var out = ""
+    for err in ml.errors:
+        if mir_error_is_fatal(err): out = out + err.message + "\n"
+    for note in ml.mir_advisories:
+        if note.message.starts_with("W-LIST-TO-TYPED-LIST"): out = out + note.message + "\n"
+    out
+
+describe "list-behind-any follow-ups (dicts, element stores, any->[i64], ??)":
+    it "diagnoses mismatched and unknown lists in push, index store, and field store":
+        val push_err = slot_messages("fn f() -> i64:\n    val d: list = [\"a\"]\n    var rows: [[i64]] = []\n    rows.push(d)\n    rows.len()\n")
+        expect(push_err).to_start_with("E-LIST-TO-TYPED-LIST")
+        expect(push_err).to_contain("a `list` of `text` is used as `[i64]`")
+
+        val idx_err = slot_messages("fn f() -> i64:\n    val d: list = [\"a\"]\n    var rows: [[i64]] = [[1]]\n    rows[0] = d\n    rows.len()\n")
+        expect(idx_err).to_start_with("E-LIST-TO-TYPED-LIST")
+        expect(idx_err).to_contain("a `list` of `text` is used as `[i64]`")
+
+        val field_err = slot_messages("fn f() -> i64:\n    val d: list = [1, 2]\n    var h = H(xs: [\"a\"])\n    h.xs = d\n    h.xs.len()\n")
+        expect(field_err).to_start_with("E-LIST-TO-TYPED-LIST")
+        expect(field_err).to_contain("a `list` of `i64` is used as `[text]`")
+
+        val push_warn = slot_messages("fn f(g: A) -> i64:\n    var rows: [[text]] = []\n    rows.push(g.mk())\n    rows.len()\n")
+        expect(push_warn).to_start_with("W-LIST-TO-TYPED-LIST: a `list` is used as `[text]`")
+
+        val idx_warn = slot_messages("fn f(g: A) -> i64:\n    var rows: [[text]] = [[\"a\"]]\n    rows[0] = g.mk()\n    rows.len()\n")
+        expect(idx_warn).to_start_with("W-LIST-TO-TYPED-LIST: a `list` is used as `[text]`")
+
+        val field_warn = slot_messages("fn f(g: A) -> i64:\n    var h = H(xs: [\"a\"])\n    h.xs = g.mk()\n    h.xs.len()\n")
+        expect(field_warn).to_start_with("W-LIST-TO-TYPED-LIST: a `list` is used as `[text]`")
+
+    if host_os() != "linux":
+        skip("native execution checks for dicts, element stores, any->[i64], and ??", "the link line uses Linux linker flags")
+    else:
+        it "copies dicts out of lists, checks element stores and any->[i64], and copies ?? results":
+            expect(native_program_build(NATIVE_SRC, "list_behind_any_followups")).to_equal("")
+            expect(native_program_run_case("list_behind_any_followups", 0)).to_equal("50 1\n")
+            expect(native_program_run_case("list_behind_any_followups", 1)).to_equal("50 1\n")
+            expect(native_program_run_case("list_behind_any_followups", 2)).to_equal("50 1\n")
+            expect(native_program_run_case("list_behind_any_followups", 3)).to_equal("50 1\n")
+            expect(native_program_run_case("list_behind_any_followups", 4)).to_equal("50 1\n")
+            expect(native_program_run_case("list_behind_any_followups", 5)).to_contain("list element is not an integer")
+            expect(native_program_run_case("list_behind_any_followups", 6)).to_contain("list element is not an integer")
+            expect(native_program_run_case("list_behind_any_followups", 7)).to_equal("7 4\n")
+            expect(native_program_run_case("list_behind_any_followups", 8)).to_contain("list element is not an integer")
+            expect(native_program_run_case("list_behind_any_followups", 9)).to_contain("list element is not an integer")
+            expect(native_program_run_case("list_behind_any_followups", 10)).to_equal("11 35\n")
+            expect(native_program_run_case("list_behind_any_followups", 11)).to_equal("50 1\n")
+            expect(native_program_run_case("list_behind_any_followups", 12)).to_equal("10 77 10 20\n")

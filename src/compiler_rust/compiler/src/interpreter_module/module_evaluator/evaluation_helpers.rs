@@ -1003,12 +1003,16 @@ pub(super) fn process_imports_and_assignments(
                         exports.insert(name.clone(), value);
                         continue;
                     }
-                    if stmt.op == simple_parser::ast::AssignOp::Assign {
-                        if let Some(slot_ty) = crate::interpreter::global_declared_slot_type(env, name) {
-                            crate::impl_duplicate_check::check_declared_integer_literal(Some(&slot_ty), &stmt.value)
+                    let slot_ty = if stmt.op == simple_parser::ast::AssignOp::Assign {
+                        let slot_ty = crate::interpreter::global_declared_slot_type(env, name);
+                        if let Some(ref slot_ty) = slot_ty {
+                            crate::impl_duplicate_check::check_declared_integer_literal(Some(slot_ty), &stmt.value)
                                 .map_err(CompileError::semantic)?;
                         }
-                    }
+                        slot_ty
+                    } else {
+                        None
+                    };
                     let evaluated =
                         evaluate_expr(
                             &stmt.value,
@@ -1024,6 +1028,7 @@ pub(super) fn process_imports_and_assignments(
                         }
                     }
                     if let Ok(value) = evaluated {
+                        let value = crate::interpreter::coerce_to_declared_type(value, slot_ty.as_ref());
                         let imported_target = module_path.map(module_owner_key).and_then(|mid_owner| {
                             if crate::interpreter::owned_global(&mid_owner, name).is_some() {
                                 return None;

@@ -1,0 +1,57 @@
+# @cover src/compiler/50.mir/_MirLowering/module_lowering.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/calls_lambda_lift_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/bootstrap_type_registration.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Native float into declared integer: module initializers and lifted lambdas
+
+Covers the remaining parity gaps from PR #22737 after Wave A Lane 1:
+- module-level explicitly annotated `val G_DIRECT: i64 = f` truncates to `35`
+- module-level unannotated `val G_FLOAT = f` preserves `35.87`
+- lifted lambda explicitly annotated `val lam_direct: i64 = f` truncates to `35`
+- lifted lambda unannotated `val lam_float = f` preserves `35.87`
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val MODULE_AND_LAMBDA_SRC = r"""fn min2(a: f64, b: f64) -> f64:
+    var m = a
+    if b < m: m = b
+    m
+
+val G_DIRECT: i64 = min2(41.7, 35.87)
+val G_FLOAT = min2(41.7, 35.87)
+var G_MUT: i64 = 0
+
+fn apply_i64(f: f64, cb: fn(f64) -> i64) -> i64:
+    cb(f)
+
+fn apply_f64(f: f64, cb: fn(f64) -> f64) -> f64:
+    cb(f)
+
+fn main() -> i64:
+    val src = min2(41.7, 35.87)
+    G_MUT = src
+    val lam_i64 = apply_i64(src, fn(x: f64) -> i64:
+        val lam_direct: i64 = x
+        lam_direct
+    )
+    val lam_f64 = apply_f64(src, fn(x: f64) -> f64:
+        val lam_float = x
+        lam_float
+    )
+    print "g_direct {G_DIRECT} g_float {G_FLOAT} g_mut {G_MUT} lam_i64 {lam_i64} lam_f64 {lam_f64}"
+    0
+"""
+
+describe "Native float into declared integer (module init & lifted lambdas)":
+    if host_os() != "linux":
+        skip("truncates annotated module/lambda int bindings while preserving unannotated floats", "native_program_output uses Linux linker flags")
+    else:
+        it "truncates annotated module/lambda int bindings while preserving unannotated floats":
+            step("Compile and run module-level and lifted-lambda float/int bindings natively")
+            val out = native_program_output(MODULE_AND_LAMBDA_SRC, "float_into_int_module_lambda_run")
+            expect(out.trim()).to_equal("g_direct 35 g_float 35.87 g_mut 35 lam_i64 35 lam_f64 35.87")

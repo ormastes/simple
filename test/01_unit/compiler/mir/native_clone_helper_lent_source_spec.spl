@@ -1,0 +1,318 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/mir_m6_ownership_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/value_copy_resources_v1.spl
+"""
+# A variable never frees a value that its struct clone helper handed back
+
+Regression for doc/08_tracking/bug/native_struct_refill_frees_boxed_source_2026-12-31.md
+
+The clone helper of a record returns its argument itself when the value is absent or a boxed
+option. Such a word still belongs to the list, dict, field or function result it was read from.
+Each record shape runs the same program; the expected values are those of the interpreter.
+More than 4,096 option boxes are made first, because the runtime never frees the first ones.
+"""
+
+# @tag: unit, compiler, native, memory
+
+use std.spec.*
+use std.io_runtime.{host_os, cwd_process, process_run_timeout}
+use test.helpers.native_program_run.{native_program_build, native_program_output}
+
+val EXPECTED = "list 1112 139914 151617 151617 1819\nmixed 2122 2324 2324 2526\nother 31 32 34 33 34 42\nuse 434444 46 51 52\n"
+
+val BODY = r"""struct H:
+    s: S?
+    n: i64
+fn maybe_s(i: i64) -> S?:
+    if i >= 0: Some(make(i)) else: None
+fn show(x: S?) -> i64:
+    if val y = x: read(y) else: 99
+fn total(xs: [S?]) -> i64:
+    var t = 0
+    for x in xs: t = t * 100 + show(x)
+    t
+fn bound() -> [S?]:
+    val mixed = [maybe_s(11), maybe_s(12)]
+    var f = mixed[0]
+    f = mixed[1]
+    mixed
+fn in_loop(n: i64) -> [S?]:
+    val mixed = [maybe_s(13), maybe_s(-1), maybe_s(14)]
+    var f = mixed[0]
+    for k in 0..n: f = mixed[k % 3]
+    mixed
+fn in_branch(c: bool) -> [S?]:
+    val mixed = [maybe_s(15), maybe_s(16), maybe_s(17)]
+    var f = mixed[0]
+    if c: f = mixed[1]
+    else: f = mixed[2]
+    mixed
+fn with_nil() -> [S?]:
+    val mixed = [maybe_s(18), maybe_s(19)]
+    var f = mixed[0]
+    f = None
+    f = mixed[1]
+    f = None
+    mixed
+fn bare_and_boxed(n: i64) -> [S?]:
+    val mixed = [maybe_s(21), make(22)]
+    for k in 0..n:
+        var f = mixed[k % 2]
+        f = mixed[(k + 1) % 2]
+    mixed
+fn joined(c: bool) -> [S?]:
+    val mixed = [maybe_s(23), maybe_s(24)]
+    val f = if c: mixed[0] else: mixed[1]
+    var g = mixed[1]
+    g = if c: mixed[1] else: mixed[0]
+    mixed
+fn wrapped() -> [S?]:
+    val mixed = [maybe_s(25), make(26)]
+    val o: S? = mixed[0]
+    val p = (mixed[0], 1)
+    mixed
+fn from_dict() -> Dict<text, S?>:
+    val d = {"a": maybe_s(31), "b": maybe_s(32)}
+    var f = d["a"]
+    f = d["b"]
+    d
+fn from_field(h: H, g: H) -> i64:
+    var f = h.s
+    f = g.s
+    show(f)
+fn from_call() -> i64:
+    var f = maybe_s(41)
+    f = maybe_s(42)
+    show(f)
+fn passed_on() -> i64:
+    val mixed = [maybe_s(43), maybe_s(44)]
+    var f = mixed[0]
+    f = mixed[1]
+    total(mixed) * 100 + show(f)
+fn dropped() -> i64:
+    val mixed = [maybe_s(45), maybe_s(46)]
+    var f = mixed[0]
+    f = mixed[1]
+    show(f)
+fn records(n: i64) -> [S]:
+    val plain = [make(51), make(52)]
+    var f = plain[0]
+    for k in 0..n: f = plain[k % 2]
+    plain
+fn main() -> i64:
+    var fill: [S?] = []
+    for k in 0..5000: fill.push(maybe_s(k % 90))
+    val a = bound()
+    val b = in_loop(7)
+    val c = in_branch(true)
+    val d = in_branch(false)
+    val e = with_nil()
+    val f = bare_and_boxed(5)
+    val g = joined(true)
+    val h = joined(false)
+    val w = wrapped()
+    val m = from_dict()
+    val h1 = H(s: maybe_s(33), n: 1)
+    val h2 = H(s: maybe_s(34), n: 2)
+    val n = from_field(h1, h2)
+    val p = from_call()
+    val q = passed_on()
+    val r = dropped()
+    val s = records(5)
+    var later: [S?] = []
+    for k in 0..200: later.push(maybe_s(k % 90))
+    print "list {total(a)} {total(b)} {total(c)} {total(d)} {total(e)}"
+    print "mixed {total(f)} {total(g)} {total(h)} {total(w)}"
+    print "other {show(m["a"])} {show(m["b"])} {n} {show(h1.s)} {show(h2.s)} {p}"
+    print "use {q} {r} {read(s[0])} {read(s[1])}"
+    0
+"""
+
+val TWO_NUMBERS = r"""struct S:
+    a: i64
+    b: i64
+fn make(i: i64) -> S: S(a: i, b: 1)
+fn read(y: S) -> i64: y.a + y.b - 1
+"""
+
+val TWO_WITH_LIST = r"""struct S:
+    a: i64
+    b: [i64]
+fn make(i: i64) -> S: S(a: i, b: [i, 1])
+fn read(y: S) -> i64: y.b[0] + y.b.len() - 2
+"""
+
+val THREE_WITH_TEXT = r"""struct S:
+    a: i64
+    b: text
+    c: [text]
+fn make(i: i64) -> S: S(a: i, b: "t{i}", c: ["x{i}"])
+fn read(y: S) -> i64: if y.b == "t{y.a}" and y.c[0] == "x{y.a}": y.a else: 98
+"""
+
+val FOUR_NUMBERS = r"""struct S:
+    a: i64
+    b: i64
+    c: i64
+    d: i64
+fn make(i: i64) -> S: S(a: i, b: 1, c: 1, d: 1)
+fn read(y: S) -> i64: y.a + y.b - y.d
+"""
+
+val FOUR_MIXED = r"""struct S:
+    a: i64
+    b: text
+    c: [i64]
+    d: i64
+fn make(i: i64) -> S: S(a: i, b: "t{i}", c: [i], d: 1)
+fn read(y: S) -> i64: if y.b == "t{y.a}": y.c[0] else: 98
+"""
+
+val OTHER_WAYS = r"""trait Sized2:
+    fn size(self) -> i64
+struct S:
+    a: i64
+    b: i64
+    c: i64
+    d: i64
+impl Sized2 for S:
+    fn size(self) -> i64: self.a + self.b
+fn make(i: i64) -> S: S(a: i, b: 1, c: 1, d: 1)
+fn maybe_s(i: i64) -> S?:
+    if i >= 0: Some(make(i)) else: None
+fn show(x: S?) -> i64:
+    if val y = x: y.a else: 99
+fn total(xs: [S?]) -> i64:
+    var t = 0
+    for x in xs: t = t * 100 + show(x)
+    t
+fn measure(s: Sized2) -> i64: s.size()
+fn some_of(n: i64) -> [S?]:
+    val mixed = [maybe_s(11), make(12)]
+    var c = 0
+    for k in 0..n:
+        val o = Some(mixed[k % 2])
+        if o.?: c = c + 1
+    mixed
+fn join_of(n: i64) -> [S?]:
+    val mixed = [maybe_s(13), make(14)]
+    var c = 0
+    var f = mixed[1]
+    for k in 0..n:
+        f = if k % 3 == 0: mixed[0] elif k % 3 == 1: make(k) else: mixed[1]
+        c = c + 1
+    mixed
+fn cross(n: i64) -> [S?]:
+    val mixed = [maybe_s(15), make(16)]
+    var acc = mixed[1]
+    for k in 0..n:
+        var nx = mixed[k % 2]
+        if k == 5: break
+        acc = nx
+    mixed
+fn cross_plain(n: i64) -> i64:
+    val xs = [make(17), make(18)]
+    var acc = make(0)
+    for k in 0..n:
+        var nx = xs[k % 2]
+        nx.a = nx.a + k
+        if nx.a > 21: break
+        acc = nx
+    acc.a + xs[0].a + xs[1].a
+fn tr(n: i64) -> i64:
+    val xs = [make(19), make(20)]
+    var t = 0
+    for k in 0..n: t = t + measure(xs[k % 2])
+    t
+fn self_store() -> [S?]:
+    val mixed = [maybe_s(21), maybe_s(22)]
+    var f = mixed[0]
+    f = f
+    f = mixed[0]
+    var g = f
+    g = mixed[1]
+    f = g
+    mixed
+fn main() -> i64:
+    var fill: [S?] = []
+    for k in 0..5000: fill.push(maybe_s(k % 90))
+    val a = some_of(4)
+    val b = join_of(7)
+    val c = cross(9)
+    val d = self_store()
+    val e = cross_plain(9)
+    val t = tr(4)
+    var later: [S?] = []
+    for k in 0..200: later.push(maybe_s(k % 90))
+    print "{total(a)} {total(b)} {total(c)} {total(d)} {e} {t}"
+    0
+"""
+
+val REFILLS = r"""extern fn native_program_case() -> i64
+struct S:
+    a: i64
+    b: i64
+    c: i64
+    d: i64
+fn maybe_s(i: i64) -> S?:
+    if i >= 0: Some(S(a: i, b: 1, c: 1, d: 1)) else: None
+fn plain(xs: [S], n: i64) -> i64:
+    var t = 0
+    var f = xs[0]
+    for k in 0..n:
+        f = xs[k % 2]
+        t = t + f.a
+    t
+fn mixed(n: i64) -> i64:
+    val xs = [maybe_s(1), S(a: 2, b: 2, c: 2, d: 2)]
+    var t = 0
+    for k in 0..n:
+        var f = xs[k % 2]
+        f = xs[(k + 1) % 2]
+        t = t + 1
+    t
+fn wrapped(xs: [S], n: i64) -> i64:
+    var t = 0
+    for k in 0..n:
+        val o = Some(xs[k % 2])
+        if val y = o: t = t + y.a
+    t
+fn main() -> i64:
+    val n = native_program_case()
+    val xs = [S(a: 1, b: 1, c: 1, d: 1), S(a: 2, b: 2, c: 2, d: 2)]
+    print "{plain(xs, n)} {mixed(n)} {wrapped(xs, n)}"
+    0
+"""
+
+fn max_rss_kb(name: text, rounds: text) -> i64:
+    val exe = cwd_process() + "/build/test/native_program_run/" + name + "/main.exe"
+    val (out, err, rc) = process_run_timeout("/usr/bin/time", ["-f", "%M", exe, rounds], 60000)
+    if rc == 0: err.trim().to_int() ?? -1 else: -1
+
+describe "a record variable that is filled from an optional source":
+    it "leaves the source alone with two number fields":
+        expect(native_program_output(TWO_NUMBERS + BODY, "lent_source_s2")).to_equal(EXPECTED)
+
+    it "leaves the source alone with two fields, one a list":
+        expect(native_program_output(TWO_WITH_LIST + BODY, "lent_source_s2l")).to_equal(EXPECTED)
+
+    it "leaves the source alone with three fields, text and list":
+        expect(native_program_output(THREE_WITH_TEXT + BODY, "lent_source_s3t")).to_equal(EXPECTED)
+
+    it "leaves the source alone with four number fields":
+        expect(native_program_output(FOUR_NUMBERS + BODY, "lent_source_s4")).to_equal(EXPECTED)
+
+    it "leaves the source alone with four fields, text and list":
+        expect(native_program_output(FOUR_MIXED + BODY, "lent_source_s4m")).to_equal(EXPECTED)
+
+    it "leaves the source alone when the value goes through Some, a join, another variable or a trait":
+        expect(native_program_output(OTHER_WAYS, "lent_source_ways")).to_equal("1112 1314 1516 2122 56 82\n")
+
+    if host_os() == "linux":
+        it "still frees the records that the variable owns":
+            expect(native_program_build(REFILLS, "lent_source_refills")).to_equal("")
+            val few = max_rss_kb("lent_source_refills", "1000")
+            val many = max_rss_kb("lent_source_refills", "500000")
+            expect(few).to_be_greater_than(0)
+            expect(many).to_be_greater_than(0)
+            expect(many - few).to_be_less_than(8192)

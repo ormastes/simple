@@ -36,6 +36,7 @@ use compiler.backend.runtime_c_source_manifest_v1.{
 use std.io_runtime.{host_arch, host_os, env_get_nullable, file_copy, file_exists, file_delete, file_read, file_read_bytes, file_write, file_hash_sha256_or_empty, process_run, file_size_raw, time_now_unix_micros, dir_create_all, dir_remove_all, dir_list_or_empty}
 use std.nogc_sync_mut.io_runtime.{rename_path}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_modified_time, file_is_regular_no_follow, file_read_regular_no_follow_bounded}
+use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
 use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
 use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
 use std.nogc_sync_mut.io.disk_bound.{disk_bound_enforce, disk_bound_cap_bytes, disk_bound_mark_dir_used, disk_bound_keep_newest_dirs}
@@ -481,8 +482,28 @@ fn _c_driver_env_frame_v1(name: text) -> text:
         case Some(v): "S{v.byte_len()}:{v};"
         case None: "U;"
 
+fn _c_driver_str_frame_v1(tag: text, v: text) -> text:
+    "{tag}{v.byte_len()}:{v};"
+
+fn _darwin_active_developer_dir_v1() -> text:
+    val os = host_os()
+    if os != "macos" and os != "darwin":
+        return ""
+    val env_dir = env_get_nullable("DEVELOPER_DIR") ?? ""
+    if env_dir != "":
+        return file_canonicalize(env_dir) ?? env_dir
+    val select_dir = file_canonicalize("/var/select/developer_dir") ?? ""
+    if select_dir != "":
+        return select_dir
+    val db_dir = file_canonicalize("/var/db/xcode_select_link") ?? ""
+    if db_dir != "":
+        return db_dir
+    "/Library/Developer/CommandLineTools"
+
 fn _c_driver_probe_env_sig_v1() -> text:
+    val dev_dir = _darwin_active_developer_dir_v1()
     val raw = (_c_driver_env_frame_v1("DEVELOPER_DIR") +
+        _c_driver_str_frame_v1("DEVDIR", dev_dir) +
         _c_driver_env_frame_v1("TOOLCHAINS") +
         _c_driver_env_frame_v1("SDKROOT") +
         _c_driver_env_frame_v1("PATH") +
@@ -496,26 +517,32 @@ fn _c_driver_version_with_status_v1(cc: text) -> (text, text, i64):
     val resolved_cc = backend_tool_on_path([cc])
     val lookup_cc = if resolved_cc != "": resolved_cc else: cc
     val norm_cc = lookup_cc.replace("\\", "/")
-    val canon_cc = if resolved_cc != "": (rt_path_absolute(resolved_cc) ?? resolved_cc) else: ""
+    val raw_canon_cc = if resolved_cc != "": (file_canonicalize(resolved_cc) ?? "") else: ""
+    val canon_cc = raw_canon_cc.replace("\\", "/")
     val is_wrapper = ((canon_cc != "" and _c_driver_is_launcher_wrapper_v1(canon_cc)) or
         _c_driver_is_launcher_wrapper_v1(lookup_cc))
     val content_sha = if resolved_cc != "": file_hash_sha256_or_empty(resolved_cc) else: ""
-    val has_digest = content_sha.len() == 64
+    val has_digest = content_sha.len() == 64 and canon_cc != ""
     val use_cache = (has_digest and not is_wrapper and not native_tool_strict_requested_v1() and
         (env_get_nullable("SIMPLE_TOOL_PROBE_NOCACHE") ?? "") != "1")
     val env_sig = if use_cache: _c_driver_probe_env_sig_v1() else: ""
-    val memo_key = if use_cache and sha256_lower_hex_valid(env_sig): "{norm_cc.byte_len()}:{norm_cc}|{content_sha}|{env_sig}" else: ""
+    val framed_norm_cc = "{norm_cc.byte_len()}:{norm_cc}"
+    val framed_canon_cc = "{canon_cc.byte_len()}:{canon_cc}"
+    val memo_key = if use_cache and sha256_lower_hex_valid(env_sig): "{framed_norm_cc}|{framed_canon_cc}|{content_sha}|{env_sig}" else: ""
     if memo_key != "" and _C_DRIVER_VERSION_CACHE.contains_key(memo_key):
         return (_C_DRIVER_VERSION_CACHE[memo_key], "", 0)
-    val cache_dir = if memo_key != "": _cc_probe_cache_dir_v1() else: ""
+    val os = host_os()
+    val is_darwin_xcselect_stub = ((os == "macos" or os == "darwin") and
+        (canon_cc.starts_with("/usr/bin/") or norm_cc.starts_with("/usr/bin/")))
+    val cache_dir = if memo_key != "" and not is_darwin_xcselect_stub: _cc_probe_cache_dir_v1() else: ""
     val cache_file = if cache_dir != "": "{cache_dir}/banner-{sha256_text(memo_key)}.v3" else: ""
     if cache_file != "" and file_is_regular_no_follow(cache_file):
         val read_res = file_read_regular_no_follow_bounded(cache_file, 16384)
         if read_res.is_ok():
             val lines = read_res.unwrap().replace("\r\n", "\n").split("\n")
-            if lines.len() >= 5 and lines[0] == "simple-cc-banner-v3" and lines[1] == norm_cc and lines[2] == content_sha and lines[3] == env_sig:
+            if lines.len() >= 6 and lines[0] == "simple-cc-banner-v3" and lines[1] == framed_norm_cc and lines[2] == framed_canon_cc and lines[3] == content_sha and lines[4] == env_sig:
                 var rest: [text] = []
-                var ri = 4
+                var ri = 5
                 while ri < lines.len():
                     rest.push(lines[ri])
                     ri = ri + 1
@@ -530,7 +557,7 @@ fn _c_driver_version_with_status_v1(cc: text) -> (text, text, i64):
     if memo_key != "":
         _C_DRIVER_VERSION_CACHE[memo_key] = banner
     if cache_file != "" and dir_create_all(cache_dir):
-        val _wrote = file_atomic_write(cache_file, "simple-cc-banner-v3\n{norm_cc}\n{content_sha}\n{env_sig}\n{banner}\n")
+        val _wrote = file_atomic_write(cache_file, "simple-cc-banner-v3\n{framed_norm_cc}\n{framed_canon_cc}\n{content_sha}\n{env_sig}\n{banner}\n")
     (banner, err, code)
 
 pub fn c_driver_version_cached_v1(cc: text) -> text:
@@ -549,7 +576,7 @@ fn _c_driver_probe_v1(name: text, explicit: bool) -> CDriverProbeV1:
     # Banner from the path as INVOKED (a ccache/wrapper symlink answers as the
     # tool it fronts); realpath only supplies the gcc-basename signal.
     val invoked = resolved
-    val canon = rt_path_absolute(invoked) ?? ""
+    val canon = file_canonicalize(invoked) ?? ""
     if canon != "":
         resolved = canon
     val (banner_out, banner_err, banner_code) = _c_driver_version_with_status_v1(invoked)

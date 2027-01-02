@@ -1,0 +1,441 @@
+"""
+# Unit Spec: Zero-Fork In-Memory COFF Symbol Extraction
+
+Verifies Wave Opt-2c (P1b): `_extract_symbols_coff_bytes_v1` in
+`src/compiler/70.backend/backend/llvm_backend_tools.spl`:
+1. Extracts defined COFF relocatable object symbols directly from object bytes
+   with exact 1-to-1 parity against `llvm-nm` + `extract_symbols_nm_output_v1`
+   across `x86_64-pc-windows-msvc` (-O0, -O1, -ffunction-sections/-fdata-sections),
+   `aarch64-pc-windows-msvc`, and `i386-pc-windows-msvc` fixtures.
+2. Proves zero `nm`/`llvm-nm` subprocess fork by shadowing both binaries in
+   `PATH` with failing `exit 99` sentinel scripts that record any invocation.
+3. Proves fail-closed fallback (`None` -> host `nm`) on weak external symbols,
+   deduplicating COMDAT (`__declspec(selectany)` / `inline`), COFF bigobj,
+   `ar` archives, LLVM bitcode, PE executables, and malformed tables.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.nogc_sync_mut.io_runtime.{
+    env_get, env_set_process, file_write, file_write_bytes, host_os
+}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_delete, secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
+use std.nogc_async_mut.env.platform.{get_temp_dir}
+use compiler.backend.llvm_backend_tools.{extract_symbols_nm, extract_symbols_nm_output_v1}
+use compiler.backend.backend.backend_types.{CompiledSymbol, CompiledSymbolKind}
+
+fn _coff_spec_tag_list(syms: [CompiledSymbol]) -> [text]:
+    var tags: [text] = []
+    for sym in syms:
+        val tag = if sym.kind == CompiledSymbolKind.Function:
+            "F"
+        elif sym.kind == CompiledSymbolKind.Data:
+            "D"
+        else:
+            "C"
+        tags.push(sym.name + ":" + tag)
+    tags
+
+fn _coff_spec_find_tool(name: text) -> text:
+    val orig_path = env_get("PATH")
+    for dir in orig_path.split(":"):
+        if dir != "":
+            val cand = dir + "/" + name
+            if file_exists(cand):
+                return cand
+    val home = env_get("HOME")
+    if home != "":
+        val fallback = home + "/h/opt/llvm/bin/" + name
+        if file_exists(fallback):
+            return fallback
+    ""
+
+fn _coff_spec_append_u16_le(buf: [u8], v: i64) -> [u8]:
+    var out = buf
+    out.push((v & 0xff) as u8)
+    out.push(((v >> 8) & 0xff) as u8)
+    out
+
+fn _coff_spec_append_u32_le(buf: [u8], v: i64) -> [u8]:
+    var out = buf
+    out.push((v & 0xff) as u8)
+    out.push(((v >> 8) & 0xff) as u8)
+    out.push(((v >> 16) & 0xff) as u8)
+    out.push(((v >> 24) & 0xff) as u8)
+    out
+
+fn _coff_spec_append_zeros(buf: [u8], count: i64) -> [u8]:
+    var out = buf
+    var i: i64 = 0
+    while i < count:
+        out.push(0 as u8)
+        i = i + 1
+    out
+
+fn _coff_spec_make_poison_bin(scratch: text, marker_path: text) -> (text, bool):
+    val poison_dir = scratch + "/poison"
+    val (_, _, mk_rc) = process_run("/bin/mkdir", ["-p", poison_dir])
+    if mk_rc != 0:
+        return (poison_dir, false)
+    val script = "#!/bin/sh\necho FORKED >> \"" + marker_path + "\"\nexit 99\n"
+    val fake_nm = poison_dir + "/nm"
+    val fake_llvm_nm = poison_dir + "/llvm-nm"
+    if not file_write(fake_nm, script) or not file_write(fake_llvm_nm, script):
+        return (poison_dir, false)
+    val (_, _, ch1_rc) = process_run("/bin/chmod", ["+x", fake_nm])
+    val (_, _, ch2_rc) = process_run("/bin/chmod", ["+x", fake_llvm_nm])
+    (poison_dir, ch1_rc == 0 and ch2_rc == 0)
+
+fn _coff_spec_check_fail_closed_file(path: text, poison_dir: text, marker_path: text, orig_path: text) -> (bool, i64):
+    if file_exists(marker_path):
+        file_delete(marker_path)
+    env_set_process("PATH", poison_dir + ":" + orig_path)
+    val syms = extract_symbols_nm(path)
+    env_set_process("PATH", orig_path)
+    val forked = file_exists(marker_path)
+    if forked:
+        file_delete(marker_path)
+    (forked, syms.len())
+
+fn _coff_spec_make_minimal_coff(machine: i64, sym_name_bytes: [u8], sec_chars: i64, sec_num_u16: i64, storage_class: i64, aux_count: i64, strtab_size: i64) -> [u8]:
+    var buf: [u8] = []
+    # COFF FileHeader (20 bytes)
+    buf = _coff_spec_append_u16_le(buf, machine)
+    buf = _coff_spec_append_u16_le(buf, 1)       # NumberOfSections
+    buf = _coff_spec_append_u32_le(buf, 0)       # TimeDateStamp
+    buf = _coff_spec_append_u32_le(buf, 60)      # PointerToSymbolTable = 20 + 40
+    buf = _coff_spec_append_u32_le(buf, 1)       # NumberOfSymbols
+    buf = _coff_spec_append_u16_le(buf, 0)       # SizeOfOptionalHeader
+    buf = _coff_spec_append_u16_le(buf, 0)       # Characteristics
+    # SectionHeader (40 bytes): ".text\0\0\0"
+    buf.push(0x2e as u8)
+    buf.push(0x74 as u8)
+    buf.push(0x65 as u8)
+    buf.push(0x78 as u8)
+    buf.push(0x74 as u8)
+    buf = _coff_spec_append_zeros(buf, 31)
+    buf = _coff_spec_append_u32_le(buf, sec_chars)
+    # Symbol record (18 bytes)
+    var ni: i64 = 0
+    while ni < 8:
+        if ni < sym_name_bytes.len():
+            buf.push(sym_name_bytes[ni])
+        else:
+            buf.push(0 as u8)
+        ni = ni + 1
+    buf = _coff_spec_append_u32_le(buf, 0)             # Value
+    buf = _coff_spec_append_u16_le(buf, sec_num_u16)   # SectionNumber
+    buf = _coff_spec_append_u16_le(buf, 0x20)          # Type (function)
+    buf.push((storage_class & 0xff) as u8)             # StorageClass
+    buf.push((aux_count & 0xff) as u8)                 # NumberOfAuxSymbols
+    # String table (4 bytes minimum)
+    buf = _coff_spec_append_u32_le(buf, strtab_size)
+    buf
+
+describe "Zero-fork in-memory COFF symbol extraction":
+    it "extracts real clang COFF symbols with zero nm forks and exact llvm-nm parity":
+        if host_os() == "linux" or host_os() == "macos" or host_os() == "freebsd":
+            val clang_bin = _coff_spec_find_tool("clang")
+            val llvm_nm_bin = _coff_spec_find_tool("llvm-nm")
+            if clang_bin != "" and llvm_nm_bin != "":
+                val tmp_root = get_temp_dir().replace("\\", "/")
+                val scratch = secure_temp_dir(tmp_root, "spipe-coffsym-").unwrap()
+                val marker = scratch + "/nm_forked.marker"
+                val orig_path = env_get("PATH")
+                val (poison_dir, poison_ok) = _coff_spec_make_poison_bin(scratch, marker)
+
+                val rich_c = scratch + "/rich.c"
+                val rich_code = """extern int ext_fn(int);
+extern int ext_var;
+int g_data = 42;
+static int s_data = 7;
+int g_bss = 0;
+static int s_bss = 0;
+const int g_ro = 99;
+static const int s_ro[2] = {11, 13};
+int short1(void) { return 1; }
+int a2345678(void) { return 2; }
+int a23456789_long_symbol_name(void) { return 3; }
+static int s_fn(int x) { return x + s_data + s_bss + s_ro[0]; }
+int g_pub_fn(int x) { return ext_fn(x) + ext_var + g_data + g_bss + g_ro + s_fn(x) + short1() + a2345678() + a23456789_long_symbol_name(); }
+"""
+                val wrote_rich = file_write(rich_c, rich_code)
+
+                val x64_o0 = scratch + "/rich_x64_o0.obj"
+                val x64_o1 = scratch + "/rich_x64_o1.obj"
+                val x64_ff = scratch + "/rich_x64_ff.obj"
+                val arm64_o0 = scratch + "/rich_arm64_o0.obj"
+                val i386_o0 = scratch + "/rich_i386_o0.obj"
+
+                val (_, _, rc1) = process_run(clang_bin, ["--target=x86_64-pc-windows-msvc", "-c", "-O0", rich_c, "-o", x64_o0])
+                val (_, _, rc2) = process_run(clang_bin, ["--target=x86_64-pc-windows-msvc", "-c", "-O1", rich_c, "-o", x64_o1])
+                val (_, _, rc3) = process_run(clang_bin, ["--target=x86_64-pc-windows-msvc", "-c", "-O0", "-ffunction-sections", "-fdata-sections", "-mno-incremental-linker-compatible", rich_c, "-o", x64_ff])
+                val (_, _, rc4) = process_run(clang_bin, ["--target=aarch64-pc-windows-msvc", "-c", "-O0", rich_c, "-o", arm64_o0])
+                val (_, _, rc5) = process_run(clang_bin, ["--target=i386-pc-windows-msvc", "-c", "-O0", rich_c, "-o", i386_o0])
+
+                val (nm_x64_o0, _, nm_rc1) = process_run(llvm_nm_bin, [x64_o0])
+                val (nm_x64_o1, _, nm_rc2) = process_run(llvm_nm_bin, [x64_o1])
+                val (nm_x64_ff, _, nm_rc3) = process_run(llvm_nm_bin, [x64_ff])
+                val (nm_arm64_o0, _, nm_rc4) = process_run(llvm_nm_bin, [arm64_o0])
+                val (nm_i386_o0, _, nm_rc5) = process_run(llvm_nm_bin, [i386_o0])
+
+                step("shadow nm and llvm-nm in PATH with exit 99 sentinels and extract COFF symbols in memory")
+                env_set_process("PATH", poison_dir + ":" + orig_path)
+                val act_x64_o0 = _coff_spec_tag_list(extract_symbols_nm(x64_o0))
+                val act_x64_o1 = _coff_spec_tag_list(extract_symbols_nm(x64_o1))
+                val act_x64_ff = _coff_spec_tag_list(extract_symbols_nm(x64_ff))
+                val act_arm64_o0 = _coff_spec_tag_list(extract_symbols_nm(arm64_o0))
+                val act_i386_o0 = _coff_spec_tag_list(extract_symbols_nm(i386_o0))
+                env_set_process("PATH", orig_path)
+
+                val forked_any = file_exists(marker)
+                val _rm = dir_remove(scratch, true)
+
+                expect(poison_ok).to_equal(true)
+                expect(wrote_rich).to_equal(true)
+                expect(rc1).to_equal(0)
+                expect(rc2).to_equal(0)
+                expect(rc3).to_equal(0)
+                expect(rc4).to_equal(0)
+                expect(rc5).to_equal(0)
+                expect(nm_rc1).to_equal(0)
+                expect(nm_rc2).to_equal(0)
+                expect(nm_rc3).to_equal(0)
+                expect(nm_rc4).to_equal(0)
+                expect(nm_rc5).to_equal(0)
+                expect(forked_any).to_equal(false)
+
+                val exp_x64_o0 = _coff_spec_tag_list(extract_symbols_nm_output_v1(nm_x64_o0))
+                val exp_x64_o1 = _coff_spec_tag_list(extract_symbols_nm_output_v1(nm_x64_o1))
+                val exp_x64_ff = _coff_spec_tag_list(extract_symbols_nm_output_v1(nm_x64_ff))
+                val exp_arm64_o0 = _coff_spec_tag_list(extract_symbols_nm_output_v1(nm_arm64_o0))
+                val exp_i386_o0 = _coff_spec_tag_list(extract_symbols_nm_output_v1(nm_i386_o0))
+
+                expect(act_x64_o0.len()).to_equal(exp_x64_o0.len())
+                for tag in exp_x64_o0:
+                    expect(act_x64_o0.contains(tag)).to_equal(true)
+                expect(act_x64_o0.contains("short1:F")).to_equal(true)
+                expect(act_x64_o0.contains("a2345678:F")).to_equal(true)
+                expect(act_x64_o0.contains("a23456789_long_symbol_name:F")).to_equal(true)
+                expect(act_x64_o0.contains("g_pub_fn:F")).to_equal(true)
+                expect(act_x64_o0.contains("s_fn:F")).to_equal(true)
+                expect(act_x64_o0.contains("g_data:D")).to_equal(true)
+                expect(act_x64_o0.contains("s_data:D")).to_equal(true)
+                expect(act_x64_o0.contains("g_bss:D")).to_equal(true)
+                expect(act_x64_o0.contains("s_bss:D")).to_equal(true)
+                expect(act_x64_o0.contains("g_ro:C")).to_equal(true)
+                expect(act_x64_o0.contains("s_ro:C")).to_equal(true)
+                expect(act_x64_o0.contains("ext_fn:F")).to_equal(false)
+                expect(act_x64_o0.contains("ext_var:D")).to_equal(false)
+
+                expect(act_x64_o1.len()).to_equal(exp_x64_o1.len())
+                for tag in exp_x64_o1:
+                    expect(act_x64_o1.contains(tag)).to_equal(true)
+
+                expect(act_x64_ff.len()).to_equal(exp_x64_ff.len())
+                for tag in exp_x64_ff:
+                    expect(act_x64_ff.contains(tag)).to_equal(true)
+
+                expect(act_arm64_o0.len()).to_equal(exp_arm64_o0.len())
+                for tag in exp_arm64_o0:
+                    expect(act_arm64_o0.contains(tag)).to_equal(true)
+
+                expect(act_i386_o0.len()).to_equal(exp_i386_o0.len())
+                for tag in exp_i386_o0:
+                    expect(act_i386_o0.contains(tag)).to_equal(true)
+                expect(act_i386_o0.contains("_g_pub_fn:F")).to_equal(true)
+                expect(act_i386_o0.contains("_a23456789_long_symbol_name:F")).to_equal(true)
+
+    it "fails closed to host nm on weak externals and deduplicating COMDAT objects":
+        if host_os() == "linux" or host_os() == "macos" or host_os() == "freebsd":
+            val clang_bin = _coff_spec_find_tool("clang")
+            val llvm_nm_bin = _coff_spec_find_tool("llvm-nm")
+            if clang_bin != "" and llvm_nm_bin != "":
+                val tmp_root = get_temp_dir().replace("\\", "/")
+                val scratch = secure_temp_dir(tmp_root, "spipe-coff-wc-").unwrap()
+                val marker = scratch + "/nm_forked.marker"
+                val orig_path = env_get("PATH")
+                val (poison_dir, poison_ok) = _coff_spec_make_poison_bin(scratch, marker)
+
+                val weak_c = scratch + "/weak.c"
+                val weak_obj = scratch + "/weak.obj"
+                val comdat_c = scratch + "/comdat.c"
+                val comdat_obj = scratch + "/comdat.obj"
+                val weak_code = """int __attribute__((weak)) weak_fn(void) { return 5; }
+int normal_fn(void) { return weak_fn(); }
+"""
+                val comdat_code = """__declspec(selectany) int sel_var = 123;
+inline int inl_fn(int x) { return x + 1; }
+int use_inl(int x) { return inl_fn(x) + sel_var; }
+"""
+                val w1 = file_write(weak_c, weak_code)
+                val w2 = file_write(comdat_c, comdat_code)
+                val (_, _, w_rc) = process_run(clang_bin, ["--target=x86_64-pc-windows-msvc", "-c", "-O0", weak_c, "-o", weak_obj])
+                val (_, _, c_rc) = process_run(clang_bin, ["--target=x86_64-pc-windows-msvc", "-c", "-O0", comdat_c, "-o", comdat_obj])
+
+                val (weak_nm_out, _, weak_nm_rc) = process_run(llvm_nm_bin, [weak_obj])
+                val (comdat_nm_out, _, comdat_nm_rc) = process_run(llvm_nm_bin, [comdat_obj])
+
+                step("verify weak and deduplicating COMDAT objects fail closed to poisoned nm")
+                val (weak_forked, weak_poison_len) = _coff_spec_check_fail_closed_file(weak_obj, poison_dir, marker, orig_path)
+                val (comdat_forked, comdat_poison_len) = _coff_spec_check_fail_closed_file(comdat_obj, poison_dir, marker, orig_path)
+
+                step("verify fallback recovers exact symbols via nm")
+                val (_, _, host_nm_rc) = process_run("nm", [weak_obj])
+                var weak_fallback_tags: [text] = []
+                var comdat_fallback_tags: [text] = []
+                if host_nm_rc == 0:
+                    weak_fallback_tags = _coff_spec_tag_list(extract_symbols_nm(weak_obj))
+                    comdat_fallback_tags = _coff_spec_tag_list(extract_symbols_nm(comdat_obj))
+                else:
+                    val wrap_dir = scratch + "/real_nm"
+                    val (_, _, _) = process_run("/bin/mkdir", ["-p", wrap_dir])
+                    val wrap_nm = wrap_dir + "/nm"
+                    val _ = file_write(wrap_nm, "#!/bin/sh\nexec \"" + llvm_nm_bin + "\" \"$1\"\n")
+                    val (_, _, _) = process_run("/bin/chmod", ["+x", wrap_nm])
+                    env_set_process("PATH", wrap_dir + ":" + orig_path)
+                    weak_fallback_tags = _coff_spec_tag_list(extract_symbols_nm(weak_obj))
+                    comdat_fallback_tags = _coff_spec_tag_list(extract_symbols_nm(comdat_obj))
+                    env_set_process("PATH", orig_path)
+
+                val _rm = dir_remove(scratch, true)
+
+                expect(poison_ok).to_equal(true)
+                expect(w1).to_equal(true)
+                expect(w2).to_equal(true)
+                expect(w_rc).to_equal(0)
+                expect(c_rc).to_equal(0)
+                expect(weak_nm_rc).to_equal(0)
+                expect(comdat_nm_rc).to_equal(0)
+                expect(weak_forked).to_equal(true)
+                expect(weak_poison_len).to_equal(0)
+                expect(comdat_forked).to_equal(true)
+                expect(comdat_poison_len).to_equal(0)
+
+                val exp_weak_tags = _coff_spec_tag_list(extract_symbols_nm_output_v1(weak_nm_out))
+                val exp_comdat_tags = _coff_spec_tag_list(extract_symbols_nm_output_v1(comdat_nm_out))
+                expect(weak_fallback_tags.len()).to_equal(exp_weak_tags.len())
+                for tag in exp_weak_tags:
+                    expect(weak_fallback_tags.contains(tag)).to_equal(true)
+                expect(comdat_fallback_tags.len()).to_equal(exp_comdat_tags.len())
+                for tag in exp_comdat_tags:
+                    expect(comdat_fallback_tags.contains(tag)).to_equal(true)
+
+    it "fails closed on bigobj, archives, bitcode, PE executables, and malformed COFF tables":
+        if host_os() == "linux" or host_os() == "macos" or host_os() == "freebsd":
+            val tmp_root = get_temp_dir().replace("\\", "/")
+            val scratch = secure_temp_dir(tmp_root, "spipe-coff-mal-").unwrap()
+            val marker = scratch + "/nm_forked.marker"
+            val orig_path = env_get("PATH")
+            val (poison_dir, poison_ok) = _coff_spec_make_poison_bin(scratch, marker)
+
+            # 1. Bigobj anonymous header: Machine=0x0000, NumberOfSections=0xFFFF
+            var bigobj: [u8] = []
+            bigobj = _coff_spec_append_u16_le(bigobj, 0x0000)
+            bigobj = _coff_spec_append_u16_le(bigobj, 0xffff)
+            bigobj = _coff_spec_append_zeros(bigobj, 52)
+            val bigobj_path = scratch + "/bigobj.obj"
+            val w_big = file_write_bytes(bigobj_path, bigobj)
+
+            # 2. Archive magic: "!<arch>\n"
+            val ar_path = scratch + "/lib.a"
+            val w_ar = file_write(ar_path, "!<arch>\n0123456789abcdef0123456789abcdef")
+
+            # 3. LLVM bitcode magic: 0x42 0x43 0xC0 0xDE
+            var bc: [u8] = [0x42 as u8, 0x43 as u8, 0xc0 as u8, 0xde as u8]
+            bc = _coff_spec_append_zeros(bc, 28)
+            val bc_path = scratch + "/mod.bc"
+            val w_bc = file_write_bytes(bc_path, bc)
+
+            # 4. PE executable ("MZ...")
+            var pe: [u8] = [0x4d as u8, 0x5a as u8, 0x90 as u8, 0x00 as u8]
+            pe = _coff_spec_append_zeros(pe, 28)
+            val pe_path = scratch + "/app.exe"
+            val w_pe = file_write_bytes(pe_path, pe)
+
+            # 5. Malformed COFF: aux_count exceeds num_syms
+            val bad_aux_bytes = _coff_spec_make_minimal_coff(0x8664, [0x66 as u8, 0x6f as u8, 0x6f as u8], 0x60000020, 1, 2, 2, 4)
+            val bad_aux_path = scratch + "/bad_aux.obj"
+            val w_aux = file_write_bytes(bad_aux_path, bad_aux_bytes)
+
+            # 6. Malformed COFF: SectionNumber out of bounds (sec=5 > num_sections=1)
+            val bad_sec_bytes = _coff_spec_make_minimal_coff(0x8664, [0x66 as u8, 0x6f as u8, 0x6f as u8], 0x60000020, 5, 2, 0, 4)
+            val bad_sec_path = scratch + "/bad_sec.obj"
+            val w_sec = file_write_bytes(bad_sec_path, bad_sec_bytes)
+
+            # 7. Malformed COFF: OOB string table size (claims 999 bytes)
+            val bad_str_bytes = _coff_spec_make_minimal_coff(0x8664, [0x66 as u8, 0x6f as u8, 0x6f as u8], 0x60000020, 1, 2, 0, 999)
+            val bad_str_path = scratch + "/bad_str.obj"
+            val w_str = file_write_bytes(bad_str_path, bad_str_bytes)
+
+            # 8. Malformed COFF: non-ASCII symbol name byte (0x80)
+            val bad_ascii_bytes = _coff_spec_make_minimal_coff(0x8664, [0x66 as u8, 0x80 as u8, 0x6f as u8], 0x60000020, 1, 2, 0, 4)
+            val bad_ascii_path = scratch + "/bad_ascii.obj"
+            val w_ascii = file_write_bytes(bad_ascii_path, bad_ascii_bytes)
+
+            # 9. Malformed COFF: IMAGE_SCN_LNK_COMDAT section with no AuxSectionDef
+            val bad_comdat_bytes = _coff_spec_make_minimal_coff(0x8664, [0x66 as u8, 0x6f as u8, 0x6f as u8], 0x60001020, 1, 2, 0, 4)
+            val bad_comdat_path = scratch + "/bad_comdat.obj"
+            val w_comdat = file_write_bytes(bad_comdat_path, bad_comdat_bytes)
+
+            # 10. Valid minimal synthetic COFF (RISC-V64 0x5064) control case succeeds without fork
+            val ok_rv64_bytes = _coff_spec_make_minimal_coff(0x5064, [0x72 as u8, 0x76 as u8, 0x5f as u8, 0x66 as u8, 0x6e as u8], 0x60000020, 1, 2, 0, 4)
+            val ok_rv64_path = scratch + "/ok_rv64.obj"
+            val w_rv64 = file_write_bytes(ok_rv64_path, ok_rv64_bytes)
+
+            step("verify each unsupported or malformed input triggers fail-closed fallback")
+            val (big_forked, big_len) = _coff_spec_check_fail_closed_file(bigobj_path, poison_dir, marker, orig_path)
+            val (ar_forked, ar_len) = _coff_spec_check_fail_closed_file(ar_path, poison_dir, marker, orig_path)
+            val (bc_forked, bc_len) = _coff_spec_check_fail_closed_file(bc_path, poison_dir, marker, orig_path)
+            val (pe_forked, pe_len) = _coff_spec_check_fail_closed_file(pe_path, poison_dir, marker, orig_path)
+            val (aux_forked, aux_len) = _coff_spec_check_fail_closed_file(bad_aux_path, poison_dir, marker, orig_path)
+            val (sec_forked, sec_len) = _coff_spec_check_fail_closed_file(bad_sec_path, poison_dir, marker, orig_path)
+            val (str_forked, str_len) = _coff_spec_check_fail_closed_file(bad_str_path, poison_dir, marker, orig_path)
+            val (ascii_forked, ascii_len) = _coff_spec_check_fail_closed_file(bad_ascii_path, poison_dir, marker, orig_path)
+            val (comdat_sec_forked, comdat_sec_len) = _coff_spec_check_fail_closed_file(bad_comdat_path, poison_dir, marker, orig_path)
+
+            step("verify valid minimal RISC-V64 COFF extracts without forking nm")
+            if file_exists(marker):
+                file_delete(marker)
+            env_set_process("PATH", poison_dir + ":" + orig_path)
+            val rv64_tags = _coff_spec_tag_list(extract_symbols_nm(ok_rv64_path))
+            env_set_process("PATH", orig_path)
+            val rv64_forked = file_exists(marker)
+
+            val _rm = dir_remove(scratch, true)
+
+            expect(poison_ok).to_equal(true)
+            expect(w_big).to_equal(true)
+            expect(w_ar).to_equal(true)
+            expect(w_bc).to_equal(true)
+            expect(w_pe).to_equal(true)
+            expect(w_aux).to_equal(true)
+            expect(w_sec).to_equal(true)
+            expect(w_str).to_equal(true)
+            expect(w_ascii).to_equal(true)
+            expect(w_comdat).to_equal(true)
+            expect(w_rv64).to_equal(true)
+
+            expect(big_forked).to_equal(true)
+            expect(big_len).to_equal(0)
+            expect(ar_forked).to_equal(true)
+            expect(ar_len).to_equal(0)
+            expect(bc_forked).to_equal(true)
+            expect(bc_len).to_equal(0)
+            expect(pe_forked).to_equal(true)
+            expect(pe_len).to_equal(0)
+            expect(aux_forked).to_equal(true)
+            expect(aux_len).to_equal(0)
+            expect(sec_forked).to_equal(true)
+            expect(sec_len).to_equal(0)
+            expect(str_forked).to_equal(true)
+            expect(str_len).to_equal(0)
+            expect(ascii_forked).to_equal(true)
+            expect(ascii_len).to_equal(0)
+            expect(comdat_sec_forked).to_equal(true)
+            expect(comdat_sec_len).to_equal(0)
+
+            expect(rv64_forked).to_equal(false)
+            expect(rv64_tags.len()).to_equal(1)
+            expect(rv64_tags.contains("rv_fn:F")).to_equal(true)

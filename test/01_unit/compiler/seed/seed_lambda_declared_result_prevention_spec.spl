@@ -1,0 +1,108 @@
+# Prevention spec for seed_lambda_declared_result_refused_2026-12-31.
+#
+# Prevents regressions across optional float/integer control-flow lambda
+# bodies (`if`, `match`, `Some(...)`, early `return`) and compile-time E1003
+# refusal of invalid `Some(...)` payloads, `None`/`Option.None` for
+# non-optional results, and numeric values for `bool` results.
+
+use std.spec.{describe, it, expect}
+use std.io.{process_run, env_get}
+use std.io_runtime.{file_write}
+
+fn simple_binary() -> text:
+    for name in ["SIMPLE_SEED_BIN", "SIMPLE_BIN", "SIMPLE_BINARY", "SIMPLE_RUNTIME", "SIMPLE_TEST_BINARY"]:
+        val path = env_get(name) ?? ""
+        if path != "":
+            return path
+    "bin/simple"
+
+fn run_child(mode: text, path: text) -> (text, text, i64):
+    process_run("/bin/sh", ["-c", "{mode} SIMPLE_RUST_SEED_WARNING=0 SIMPLE_JIT_SCRIPT_ENTRY=1 '{simple_binary()}' run '{path}'"])
+
+val STRICT_JIT = "SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1 SIMPLE_JIT_STRICT_ALL=1"
+val DEFAULT_JIT = "SIMPLE_EXECUTION_MODE=jit"
+
+fn assert_refused_e1003(name: text, lambda_src: text):
+    val path = "build/seed_lambda_declared_result_prev_{name}.spl"
+    val src = "fn main():\n    val f = {lambda_src}\n    print \"ran\"\n\nmain()\n"
+    expect(file_write(path, src)).to_equal(true)
+    val (s_out, s_err, s_code) = run_child(STRICT_JIT, path)
+    expect(s_code != 0).to_equal(true)
+    expect(s_out.contains("ran")).to_equal(false)
+    expect(s_out + s_err).to_contain("E1003")
+    val (d_out, d_err, d_code) = run_child(DEFAULT_JIT, path)
+    expect(d_code != 0).to_equal(true)
+    expect(d_out.contains("ran")).to_equal(false)
+    expect(d_out + d_err).to_contain("E1003")
+
+describe "Seed lambda declared result prevention":
+    it "converts optional float and integer control-flow and Some(x) bodies in interpreter and strict JIT":
+        val path = "build/seed_lambda_declared_result_prev_opt_cf.spl"
+        val src = [
+            "fn main():",
+            "    val f_if = fn(x: i64) -> f64?:",
+            "        if x > 1:",
+            "            x",
+            "        else:",
+            "            nil",
+            "    val f_match = fn(x: i64) -> f64?:",
+            "        match x:",
+            "            1: x",
+            "            _: nil",
+            "    val f_some = fn(x: i64) -> f64?: Some(x)",
+            "    val f_if_some = fn(x: i64) -> f64?:",
+            "        if x > 1:",
+            "            Some(x)",
+            "        else:",
+            "            nil",
+            "    val f_ret = fn(x: i64) -> f64?:",
+            "        if x > 1:",
+            "            return x",
+            "        nil",
+            "    val f_u64_if = fn(x: i64) -> u64?:",
+            "        if x > 1:",
+            "            x",
+            "        else:",
+            "            nil",
+            '    print "if:{f_if(3) ?? -1.0}|{f_if(0) ?? -1.0}"',
+            '    print "match:{f_match(1) ?? -1.0}|{f_match(2) ?? -1.0}"',
+            '    print "some:{f_some(3) ?? -1.0}"',
+            '    print "ifsome:{f_if_some(3) ?? -1.0}|{f_if_some(0) ?? -1.0}"',
+            '    print "ret:{f_ret(3) ?? -1.0}|{f_ret(0) ?? -1.0}"',
+            '    print "u64if:{f_u64_if(3) ?? 0}|{f_u64_if(0) ?? 9}"',
+            "",
+            "main()"
+        ].join("\n") + "\n"
+        expect(file_write(path, src)).to_equal(true)
+        val expected = [
+            "if:3.0|-1.0",
+            "match:1.0|-1.0",
+            "some:3.0",
+            "ifsome:3.0|-1.0",
+            "ret:3.0|-1.0",
+            "u64if:3|9"
+        ].join("\n")
+        val (i_out, _, i_code) = run_child("SIMPLE_EXECUTION_MODE=interpret", path)
+        expect(i_code).to_equal(0)
+        expect(i_out).to_contain(expected)
+        val (j_out, _, j_code) = run_child(STRICT_JIT, path)
+        expect(j_code).to_equal(0)
+        expect(j_out).to_contain(expected)
+
+    it "refuses wrong or nested Some payloads in optional-result lambdas with E1003":
+        assert_refused_e1003("some_bad", "fn(x: i64) -> i64?: Some(\"bad\")")
+        assert_refused_e1003("some_nested", "fn(x: i64) -> i64?: Some(Some(x))")
+        assert_refused_e1003("some_nil", "fn(x: i64) -> i64?: Some(nil)")
+        assert_refused_e1003("some_none", "fn(x: i64) -> i64?: Some(None)")
+        assert_refused_e1003("early_some_bad", "fn(x: i64) -> i64?:\n        if x > 1:\n            return Some(\"bad\")\n        x")
+
+    it "refuses None, Option.None, and nil branches for non-optional lambda results with E1003":
+        assert_refused_e1003("none_i64", "fn(x: i64) -> i64: None")
+        assert_refused_e1003("opt_none_i64", "fn(x: i64) -> i64: Option.None")
+        assert_refused_e1003("if_nil_i64", "fn(x: i64) -> i64:\n        if x > 1:\n            x\n        else:\n            nil")
+        assert_refused_e1003("early_none_i64", "fn(x: i64) -> i64:\n        if x > 1:\n            return None\n        x")
+
+    it "refuses numeric values for bool and float branches for integer optional lambda results with E1003":
+        assert_refused_e1003("num_bool", "fn(x: i64) -> bool: x")
+        assert_refused_e1003("if_num_bool", "fn(x: i64) -> bool:\n        if x > 1:\n            1\n        else:\n            0")
+        assert_refused_e1003("float_if_i64_opt", "fn(x: f64) -> i64?:\n        if x > 1.0:\n            x\n        else:\n            nil")

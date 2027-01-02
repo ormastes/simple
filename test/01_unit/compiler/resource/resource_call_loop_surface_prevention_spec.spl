@@ -1,0 +1,212 @@
+# Prevention spec for TODO #923:
+# Locks down:
+# 1. CallTerminator destination replacement kill (normal edge) vs unwind preservation
+#    and unwind_payload_dest kill.
+# 2. Loop backedge replacement kill (must not claim definite closure if loop body
+#    reinitializes the resource) and open-entry loop BorrowChecker double-close check.
+# 3. End-to-end parse_full_frontend -> parser_declaration_intent_index_v1 ->
+#    HirLowering -> MirLowering -> BorrowChecker for all 4 resource SFFI pilot
+#    families (File, Image, CudaPrimaryContext, AtomicCounter).
+
+use std.spec.*
+use compiler.borrow.borrow_check.mod.{BorrowChecker}
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.declaration_intent_v1.{parser_declaration_intent_index_v1}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir_data.*
+use compiler.mir.mir_instruction_graph.{MirBody}
+use compiler.mir.mir_instructions.{MirFunction}
+use compiler.mir.mir_lowering.{MirLowering}
+
+fn _prev_builder(name: text) -> MirBuilder:
+    var b = MirBuilder.new()
+    b.begin_function(
+        SymbolId(id: 924),
+        name,
+        MirSignature(params: [], return_type: MirType.unit(), is_variadic: false),
+        Span.empty()
+    )
+    b
+
+fn _prev_call_fn() -> MirOperand:
+    MirOperand(
+        kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_reopen"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
+        ),
+        call_origin: MirCallOrigin.Foreign
+    )
+
+fn _count_calls(fn_res: MirFunction, callee: text) -> i64:
+    var n = 0
+    for block in fn_res.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case MirInstKind.Call(_, func_op, _):
+                    match func_op.kind:
+                        case MirOperandKind.Const(MirConstValue.Str(name), _):
+                            if name == callee:
+                                n = n + 1
+                        case _: ()
+                case _: ()
+    n
+
+fn _lower_named_fn(src: text, file_path: text, mod_name: text, fn_name: text) -> (MirLowering, MirFunction):
+    val parsed = parse_full_frontend(src, file_path, mod_name, Logger(level: 0))
+    val indexed = parser_declaration_intent_index_v1(parsed.source_declaration_intents_v1)
+    expect(indexed.is_ok()).to_equal(true)
+    var hir_lowering = HirLowering.with_filename(file_path)
+    val hir = hir_lowering.lower_module(parsed)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    var found: MirFunction? = None
+    for entry in hir.functions:
+        val f = entry[1]
+        if f.name == fn_name:
+            found = Some(mir_lowering.lower_function(f))
+    expect(found.is_some()).to_equal(true)
+    (mir_lowering, found.unwrap())
+
+describe "TODO #923 prevention: call-edge kills, loop backedges, and 4 pilot families":
+    it "clears closure on CallTerminator normal overwrite while keeping unwind closure unless unwind dest overwrites":
+        var b = _prev_builder("call_edge_kill")
+        val owner = b.emit_const_int(1)
+        val normal_bb = b.new_block(Some("normal"))
+        val unwind_bb = b.new_block(Some("unwind"))
+        b.emit_drop(owner)
+        b.set_terminator(MirTerminator.CallTerminator(
+            Some(owner),
+            _prev_call_fn(),
+            [],
+            normal_bb,
+            Some(unwind_bb),
+            None,
+            None
+        ))
+        b.switch_to_block(normal_bb)
+        expect(b.resource_closed_in_block_v1(owner)).to_equal(false)
+        b.switch_to_block(unwind_bb)
+        expect(b.resource_closed_in_block_v1(owner)).to_equal(true)
+
+        var b2 = _prev_builder("call_unwind_payload_kill")
+        val owner2 = b2.emit_const_int(1)
+        val normal2 = b2.new_block(Some("normal2"))
+        val unwind2 = b2.new_block(Some("unwind2"))
+        b2.emit_drop(owner2)
+        b2.set_terminator(MirTerminator.CallTerminator(
+            None,
+            _prev_call_fn(),
+            [],
+            normal2,
+            Some(unwind2),
+            Some(owner2),
+            None
+        ))
+        b2.switch_to_block(normal2)
+        expect(b2.resource_closed_in_block_v1(owner2)).to_equal(true)
+        b2.switch_to_block(unwind2)
+        expect(b2.resource_closed_in_block_v1(owner2)).to_equal(false)
+
+    it "stops claiming definite closure when a loop backedge replaces the resource":
+        var b = _prev_builder("loop_replace")
+        val owner = b.emit_const_int(1)
+        val cond = b.emit_const_int(1)
+        val header = b.new_block(Some("header"))
+        val body = b.new_block(Some("body"))
+        val exit_bb = b.new_block(Some("exit"))
+        b.emit_drop(owner)
+        b.terminate_goto(header)
+        b.switch_to_block(header)
+        b.terminate_if(MirOperand(kind: MirOperandKind.Copy(cond)), body, exit_bb)
+        b.switch_to_block(body)
+        val fresh = b.emit_const_int(2)
+        b.emit_move(owner, fresh)
+        b.terminate_goto(header)
+        b.switch_to_block(exit_bb)
+        expect(b.resource_closed_in_block_v1(owner)).to_equal(false)
+
+    it "rejects double close in a loop body via BorrowChecker while not falsely claiming closed on entry":
+        var b = _prev_builder("loop_double_close")
+        val owner = b.emit_const_int(1)
+        val cond = b.emit_const_int(1)
+        val header = b.new_block(Some("header"))
+        val body = b.new_block(Some("body"))
+        val exit_bb = b.new_block(Some("exit"))
+        b.terminate_goto(header)
+        b.switch_to_block(header)
+        b.terminate_if(MirOperand(kind: MirOperandKind.Copy(cond)), body, exit_bb)
+        b.switch_to_block(body)
+        expect(b.resource_closed_in_block_v1(owner)).to_equal(false)
+        b.emit_drop(owner)
+        b.terminate_goto(header)
+        b.switch_to_block(exit_bb)
+        b.terminate_return(None)
+        val mir_fn = b.end_function()
+        var checker = BorrowChecker.create()
+        checker.check_function(MirBody.from_function(mir_fn))
+        expect(checker.errors.len()).to_be_greater_than(0)
+
+    it "end-to-end checks all 4 resource SFFI pilot families through frontend, surface intents, HIR, MIR, and BorrowChecker":
+        # 1. File: double close rejected at compile time
+        val file_src = "@sffi(prefix: \"rt_io_file\", invalid: -1)\n" +
+            "resource File\n" +
+            "fn pilot_file() -> i64:\n" +
+            "    val f = File.open(\"/tmp/does_not_matter.txt\")\n" +
+            "    f.close()\n" +
+            "    f.close()\n" +
+            "    0\n"
+        val (file_mir, _file_fn) = _lower_named_fn(file_src, "testdata/pilot_file.spl", "pilot_file", "pilot_file")
+        expect(file_mir.errors.len()).to_be_greater_than(0)
+        expect(file_mir.errors[0].message).to_contain("after close")
+
+        # 2. Image: use-after-close rejected at compile time
+        val img_src = "@sffi(prefix: \"rt_image\", invalid: 0)\n" +
+            "resource Image\n" +
+            "fn pilot_image() -> i64:\n" +
+            "    val img = Image.open(\"/tmp/does_not_matter.png\")\n" +
+            "    img.close()\n" +
+            "    val w = img.width()\n" +
+            "    w\n"
+        val (img_mir, _img_fn) = _lower_named_fn(img_src, "testdata/pilot_image.spl", "pilot_image", "pilot_image")
+        expect(img_mir.errors.len()).to_be_greater_than(0)
+        expect(img_mir.errors[0].message).to_contain("after close")
+
+        # 3. CudaPrimaryContext: foreign RC retain (1) + release (2), 0 errors
+        val cuda_src = "@sffi(prefix: \"rt_cuda_primary_ctx\", retain: rt_cuda_primary_ctx_retain, release: rt_cuda_primary_ctx_release, sharing: foreign)\n" +
+            "resource CudaPrimaryContext\n" +
+            "fn pilot_cuda() -> i64:\n" +
+            "    val c1 = CudaPrimaryContext.open(0)\n" +
+            "    val c2: *CudaPrimaryContext = c1\n" +
+            "    c1.close()\n" +
+            "    c2.close()\n" +
+            "    0\n"
+        val (cuda_mir, cuda_fn) = _lower_named_fn(cuda_src, "testdata/pilot_cuda.spl", "pilot_cuda", "pilot_cuda")
+        expect(cuda_mir.errors.len()).to_equal(0)
+        expect(_count_calls(cuda_fn, "rt_cuda_primary_ctx_open")).to_equal(1)
+        expect(_count_calls(cuda_fn, "rt_cuda_primary_ctx_retain")).to_equal(1)
+        expect(_count_calls(cuda_fn, "rt_cuda_primary_ctx_release")).to_equal(2)
+        var cuda_chk = BorrowChecker.create()
+        cuda_chk.check_function(MirBody.from_function(cuda_fn))
+        expect(cuda_chk.errors.len()).to_equal(0)
+
+        # 4. AtomicCounter: wrapper RC retain (1) + release (1) + base close (1), 0 errors
+        val atom_src = "@sffi(prefix: \"rt_atomic_int\", sharing: wrapper)\n" +
+            "resource AtomicCounter\n" +
+            "fn pilot_atomic() -> i64:\n" +
+            "    val a1 = AtomicCounter.open(0)\n" +
+            "    val a2: *AtomicCounter = a1\n" +
+            "    a1.close()\n" +
+            "    a2.close()\n" +
+            "    0\n"
+        val (atom_mir, atom_fn) = _lower_named_fn(atom_src, "testdata/pilot_atomic.spl", "pilot_atomic", "pilot_atomic")
+        expect(atom_mir.errors.len()).to_equal(0)
+        expect(_count_calls(atom_fn, "rt_atomic_int_open")).to_equal(1)
+        expect(_count_calls(atom_fn, "rt_resource_rc_retain")).to_equal(1)
+        expect(_count_calls(atom_fn, "rt_resource_rc_release")).to_equal(1)
+        expect(_count_calls(atom_fn, "rt_atomic_int_close")).to_equal(1)
+        var atom_chk = BorrowChecker.create()
+        atom_chk.check_function(MirBody.from_function(atom_fn))
+        expect(atom_chk.errors.len()).to_equal(0)

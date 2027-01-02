@@ -2,7 +2,7 @@
 
 - **Id:** native_struct_store_leaks_old_block_2026-12-30
 - **Severity:** P1: memory grows without bound in an ordinary loop
-- **Status:** open (steps one, two, and three owned/field/deep forms in source; aliased/borrowed container & passed-target soundness blockers below open)
+- **Status:** closed (steps one through four in source; Step-3 soundness blockers `blk_dict_shallow_copy_v3` and `blk_index_elem_borrow_v3` resolved)
 
 Native code copies a struct on every store (see native_struct_assignment_shares_value_2026-12-30.md). The copy is a new
 block, the slot is pointed at it, and nothing gives the old block back.
@@ -232,8 +232,57 @@ Reproducer & prevention specs:
 - `test/01_unit/compiler/mir/native_struct_store_step3_repro_spec.spl`
 - `test/01_unit/compiler/mir/native_struct_store_step3_prevention_spec.spl`
 
-## Open: remaining soundness-blocked sub-forms
+## Step four: deep `Dict<K, Struct>` copy, copy-on-read + exit-free for element reads, `mut`-param container refill, and borrowing call summaries (2027-01-01)
 
-- `xs[i] = e` on passed `mut xs: [S]` parameters or `[Struct]` arrays with whole-element borrows (`val b = xs[0]`), blocked on `record_read_shares_v1` borrowing element pointers without copying (`blk_index_elem_borrow_v3`);
-- `d[k] = e` on shallow-copied, passed, aliased, or element-borrowed `Dict<K, Struct>` containers (and `self.s = x` when `S` holds a `Dict<K, Struct>` field), blocked on `mir_copy_dict_value_v1` being shallow (`blk_dict_shallow_copy_v3`) and `val b = d[k]` borrowing value pointers;
-- targets passed to a call (pinned to stand down in `native_struct_store_step2_prevention_spec.spl`) and non-owned return-value stores.
+Implemented in `src/compiler/50.mir/_MirLowering/struct_refill_v2.spl` (with minimal non-overlapping hooks in
+`mir_lowering_stmts.spl`, `assignments_v1.spl`, `calls_lambda_capture_v1.spl`, `returned_struct_free_v1.spl`,
+`returned_struct_free_arrays_v1.spl`, `returned_struct_free_structs_v1.spl`, and `returned_struct_free_objects_v1.spl`):
+
+1. **Deep value-struct cloning on `Dict<K, Struct>` copies (`blk_dict_shallow_copy_v3` resolved):**
+   - `emit_copy_dict_value_v4` (`rsf_resolve_dict_value_struct_layout_v4` / `rsf_local_is_value_struct_dict_v4`)
+     clones every value-struct entry via `emit_copy_raw_struct_word_v3` when copying `Dict<K, Struct>` handles
+     (`var d2 = d1`, `val d2 = d1`, `val m = box.ds.m`, `d2 = d1`, global dict stores, and inline lambda captures),
+     while delegating to `mir_copy_dict_value_v1` for scalar/text/class/enum dicts.
+   - `plan_dict_struct_v3` (`#dict4:Layout[#deep]`) and `maybe_free_overwritten_planned_dict_v4` admit `Dict<K, Struct>`
+     locals initialized from `DictLit` or deep-copied dict places, copied into other bindings, reassigned, or passed to
+     verified borrowing callees (`#dict_val_borrow#`), emitting `dict_s4_refill` and `owned_dict_s4_free_do`
+     (`struct_refill_s4_exit_free`).
+   - `try_emit_field_inplace_refill_v3` (`field_s4_refill`) and `rsf_refill_store_source_count_v2` now admit `#deep`
+     value-struct fields containing `Dict<K, Struct>` (`SDictS`).
+2. **Copy-on-read + scope-exit release for container element reads and `mut`-param container refill (`blk_index_elem_borrow_v3` resolved):**
+   - `rsf_should_copy_val_container_record_v4` copies non-recursive refillable value structs read out of runtime
+     containers (`val b = xs[i]`, `val b = d[k]`, `.first().unwrap()`, etc.) under AOT M6 value ownership (leaving
+     recursive tree structs O(1) zero-copy and keeping `W-RECORD-ALIAS` verification intact), while
+     `scan_literal_struct_let_v1` (`#m6_val_copy_let` / `#m6_val_copy_deep`) releases non-escaping copies at block/loop/function exit.
+   - Enables in-place refill and release on element-borrowed `[Struct]` (`#arr_clear4` -> `arr_s4_refill`, `sarr_s4_elems_free_body`),
+     element-borrowed `Dict<K, Struct>` (`#dict4` -> `dict_s4_refill`), `#deep4` structs (`struct_deep_s4_refill`) with
+     element reads or verified `#arr_val_borrow#` / `#dict_val_borrow#` calls, and verified `mut xs: [Struct]` /
+     `mut d: Dict<K, Struct>` parameters (`plan_mut_param_containers_v4`, with `copy_on_self_assign` protecting
+     `fn(xs, xs[0])` self-argument aliasing and compile-time rejection when a second `Struct`-bearing parameter is read after the store).
+
+### Measured before vs after step four (native LLVM, OptLevel.Speed, C runtime, Linux `aarch64`, 3,000,000 rounds each, `SIMPLE_MEM_HARDEN=1 MALLOC_PERTURB_=165`)
+
+| # | Form (3,000,000 rounds each, 4-`i64`-field `struct S`) | Before Max RSS | Before Wall | After Max RSS | After Wall |
+|---:|---|---:|---:|---:|---:|
+| 0 | Control (no struct store) | 1,292 kB | 0.00 s | 1,256 kB | 0.00 s |
+| 1 | `copied_dict_store` (`var d2 = d1; d1["k"] = e; d2["k"] = e`) | 767,796 kB | 1.47 s | 1,416 kB | 0.41 s |
+| 2 | Per-call `copied_dict_once(d0, e)` (`var d2 = d0; d2["k"] = e`) | 2,026,108 kB | 3.73 s | 1,576 kB | 3.71 s |
+| 3 | `passed_dict_store` (`d["k"] = e; peek_dict(d)`) | 384,328 kB | 0.71 s | 1,416 kB | 0.23 s |
+| 4 | Per-call `passed_dict_once(e)` (`var d = {...}; d["k"] = e; peek_dict(d)`) | 2,165,944 kB | 3.66 s | 1,576 kB | 2.53 s |
+| 5 | `borrowed_list_store` (`val b0 = xs[0]; xs[i % 2] = e`) | 384,240 kB | 0.65 s | 1,400 kB | 0.08 s |
+| 6 | Loop-local `val b = xs[i % 2]; xs[i % 2] = e` | 384,312 kB | 0.65 s | 1,416 kB | 0.72 s |
+| 7 | `borrowed_dict_store` (`val b0 = d["k"]; d["k"] = e`) | 384,332 kB | 0.71 s | 1,240 kB | 0.24 s |
+| 8 | `param_list_store(mut xs: [S], i % 2, e)` (`mut` array param) | 767,692 kB | 1.24 s | 1,416 kB | 0.66 s |
+| 9 | `param_dict_store(mut d: Dict<text, S>, "k", e)` (`mut` dict param) | 767,784 kB | 1.30 s | 1,412 kB | 0.78 s |
+| 10 | `box.set_ds(src)` (`me set_ds(x: SDictS): self.ds = x`)* | 3,934,276 kB | 6.47 s | 1,628,284 kB | 4.05 s |
+| 11 | `#deep4` `SArr`: `val b0 = q.items[0]; q = p; peek_list(q.items)` | 1,050,992 kB | 2.13 s | 1,400 kB | 0.11 s |
+| 12 | `#deep4` `SDictS`: `val b0 = q.m["k"]; q = p; peek_dict(q.m)` | 1,974,120 kB | 3.29 s | 1,416 kB | 0.50 s |
+
+\* Row 10 (`box.set_ds(src)`) eliminates the entire 2.31 GB `self.ds = x` field-store + outer-`x` leak via `field_s4_refill`; the remaining entry-container clone on by-value `x: SDictS` belongs to `struct_param_read_only_v1.spl` (Wave-9 Lane 1 boundary). Direct `box.ds = src` refills in place with zero container allocation.
+
+Reproducer & prevention specs:
+- `test/01_unit/compiler/mir/native_struct_store_step4_repro_spec.spl`
+- `test/01_unit/compiler/mir/native_struct_store_step4_prevention_spec.spl`
+
+Remaining intentional soundness stand-downs (pinned by prevention specs):
+- untyped `list` stores, struct locals passed directly to arbitrary callees (`native_struct_store_step2_prevention_spec.spl`), `Dict<K, Struct>` escaping via `.values()` / non-primitive `.get()` / mutating callees, whole-field container replacement on `#deep` locals, and exit-free on `Optional`-wrapped returns.

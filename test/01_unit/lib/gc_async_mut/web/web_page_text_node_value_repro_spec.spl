@@ -1,0 +1,37 @@
+# @cover src/lib/gc_async_mut/web/browser_session.spl
+# Reproducer for web_page_text_node_value_lost_across_scripts_2026-12-31.
+# Changing only nodeValue on a page text node with no other mutation must persist
+# to the host DOM and remain visible to subsequent scripts.
+
+use std.spec.*
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+
+describe "Web page text node nodeValue-only edit across scripts (reproducer)":
+    it "persists a nodeValue-only edit across consecutive inline scripts":
+        var session = BrowserSession.new()
+        val html = "<html><body><div id='x'>old</div>" +
+            "<script>document.getElementById('x').firstChild.nodeValue = 'NV';</script>" +
+            "<script>document.title = document.getElementById('x').firstChild.nodeValue + '|' + document.getElementById('x').firstChild.data + '|' + document.getElementById('x').textContent + '|' + document.getElementById('x').innerHTML;</script>" +
+            "</body></html>"
+        match session.open_html("https://example.test/nv-repro-inline.html", html):
+            Ok(_): pass_do_nothing
+            Err(err): fail("expected page to load: {err}")
+        expect(session.current_title).to_equal("NV|NV|NV|NV")
+        expect(session.current_body_html).to_contain("<div id=\"x\">NV</div>")
+
+    it "persists a nodeValue-only edit across separate eval_script calls":
+        var session = BrowserSession.new()
+        val html = "<html><body><div id='x'>old</div></body></html>"
+        match session.open_html("https://example.test/nv-repro-eval.html", html):
+            Ok(_): pass_do_nothing
+            Err(err): fail("expected page to load: {err}")
+        match session.eval_script("document.getElementById('x').firstChild.nodeValue = 'NV';"):
+            Ok(_): pass_do_nothing
+            Err(err): fail("first eval_script failed: {err}")
+        match session.eval_script("document.getElementById('x').firstChild.nodeValue + '|' + document.getElementById('x').textContent"):
+            Ok(JsValue.String(s)): expect(s).to_equal("NV|NV")
+            Ok(other): fail("expected string, got {other}")
+            Err(err): fail("second eval_script failed: {err}")
+        expect(session.current_body_html).to_equal("<div id=\"x\">NV</div>")

@@ -1,0 +1,140 @@
+# Native check: caches staged while a transient scope is open must survive the
+# scope's end once promoted, even when released memory is reused across ints
+# and dynamically allocated texts. Interpreted runs cannot show the fault;
+# build this with `native-build`.
+use compiler.hir.hir_lowering.phase_memo_ownership.{
+    HirPhaseMemoRoot,
+    hir_phase_memo_stage_surface_cache,
+    hir_phase_memo_stage_msri_cache,
+    hir_phase_memo_stage_priv_base_cache,
+    hir_phase_memo_stage_priv_dir_cache,
+    hir_phase_memo_promote_global_caches
+}
+
+extern fn rt_transient_array_scope_begin() -> bool
+extern fn rt_transient_array_scope_pause() -> bool
+extern fn rt_transient_array_scope_end() -> bool
+extern fn rt_transient_array_scope_identity_v1() -> i64
+
+var _buckets: [i64] = []
+var _next: [i64] = []
+var _msri_buckets: [i64] = []
+var _msri_next: [i64] = []
+var _base_root: text = ""
+var _base_keys: [text] = []
+var _base_buckets: [i64] = []
+var _base_next: [i64] = []
+var _dir_root: text = ""
+var _dir_keys: [text] = []
+var _dir_roots: [text] = []
+var _dir_buckets: [i64] = []
+var _dir_next: [i64] = []
+
+fn filled_ints(count: i64, base: i64) -> [i64]:
+    var values: [i64] = []
+    var index = 0
+    while index < count:
+        values = values.push(base + index)
+        index = index + 1
+    values
+
+fn filled_texts(count: i64, prefix: text, base: i64) -> [text]:
+    var values: [text] = []
+    var index = 0
+    while index < count:
+        values = values.push("{prefix}_{base + index}")
+        index = index + 1
+    values
+
+# Same shape as the compiler's caches: store into the module globals while the
+# scope is open, then stage the module globals themselves.
+fn build_cache():
+    val scope_id = rt_transient_array_scope_identity_v1()
+
+    _buckets = filled_ints(128, 1000)
+    _next = filled_ints(40, 5000)
+    hir_phase_memo_stage_surface_cache(scope_id, [
+        HirPhaseMemoRoot.Ints(_buckets),
+        HirPhaseMemoRoot.Ints(_next),
+    ])
+
+    _msri_buckets = filled_ints(64, 2000)
+    _msri_next = filled_ints(32, 6000)
+    hir_phase_memo_stage_msri_cache(scope_id, [
+        HirPhaseMemoRoot.Ints(_msri_buckets),
+        HirPhaseMemoRoot.Ints(_msri_next),
+    ])
+
+    val base_tag = 7700
+    _base_root = "pkg_root_{base_tag}"
+    _base_keys = filled_texts(24, "baseline_entry", 3000)
+    _base_buckets = filled_ints(32, 3100)
+    _base_next = filled_ints(24, 3200)
+    hir_phase_memo_stage_priv_base_cache(scope_id, [
+        HirPhaseMemoRoot.Texts([_base_root]),
+        HirPhaseMemoRoot.Texts(_base_keys),
+        HirPhaseMemoRoot.Ints(_base_buckets),
+        HirPhaseMemoRoot.Ints(_base_next),
+    ])
+
+    val dir_tag = 8800
+    _dir_root = "repo_root_{dir_tag}"
+    _dir_keys = filled_texts(20, "visited_dir", 4000)
+    _dir_roots = filled_texts(20, "resolved_root", 4500)
+    _dir_buckets = filled_ints(32, 4100)
+    _dir_next = filled_ints(20, 4200)
+    hir_phase_memo_stage_priv_dir_cache(scope_id, [
+        HirPhaseMemoRoot.Texts([_dir_root]),
+        HirPhaseMemoRoot.Texts(_dir_keys),
+        HirPhaseMemoRoot.Texts(_dir_roots),
+        HirPhaseMemoRoot.Ints(_dir_buckets),
+        HirPhaseMemoRoot.Ints(_dir_next),
+    ])
+
+fn main() -> i64:
+    if not rt_transient_array_scope_begin(): return 1
+    build_cache()
+    if not rt_transient_array_scope_pause(): return 2
+    if not hir_phase_memo_promote_global_caches(): return 3
+    if not rt_transient_array_scope_end(): return 4
+    var int_churn: [[i64]] = []
+    var text_churn: [[text]] = []
+    var round = 0
+    while round < 200:
+        int_churn.push(filled_ints(if round % 2 == 0: 128 else: 40, -900000))
+        text_churn.push(filled_texts(24, "churn_slot", 900000 + round * 100))
+        round = round + 1
+    if _buckets.len() != 128 or _next.len() != 40: return 5
+    var index = 0
+    while index < 128:
+        if _buckets[index] != 1000 + index: return 6
+        if index < 40 and _next[index] != 5000 + index: return 7
+        index = index + 1
+    if _msri_buckets.len() != 64 or _msri_next.len() != 32: return 8
+    var m_idx = 0
+    while m_idx < 64:
+        if _msri_buckets[m_idx] != 2000 + m_idx: return 9
+        if m_idx < 32 and _msri_next[m_idx] != 6000 + m_idx: return 10
+        m_idx = m_idx + 1
+    if _base_root != "pkg_root_7700": return 11
+    if _base_keys.len() != 24 or _base_buckets.len() != 32 or _base_next.len() != 24: return 12
+    var b_idx = 0
+    while b_idx < 32:
+        if _base_buckets[b_idx] != 3100 + b_idx: return 13
+        if b_idx < 24:
+            if _base_keys[b_idx] != "baseline_entry_{3000 + b_idx}": return 14
+            if _base_next[b_idx] != 3200 + b_idx: return 15
+        b_idx = b_idx + 1
+    if _dir_root != "repo_root_8800": return 16
+    if _dir_keys.len() != 20 or _dir_roots.len() != 20 or _dir_buckets.len() != 32 or _dir_next.len() != 20: return 17
+    var d_idx = 0
+    while d_idx < 32:
+        if _dir_buckets[d_idx] != 4100 + d_idx: return 18
+        if d_idx < 20:
+            if _dir_keys[d_idx] != "visited_dir_{4000 + d_idx}": return 19
+            if _dir_roots[d_idx] != "resolved_root_{4500 + d_idx}": return 20
+            if _dir_next[d_idx] != 4200 + d_idx: return 21
+        d_idx = d_idx + 1
+    if int_churn.len() != 200 or text_churn.len() != 200: return 22
+    print "staged cache survived its scope"
+    0
