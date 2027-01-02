@@ -1139,6 +1139,83 @@ fn flattened_extern_return_type_follows_calling_module_declaration() {
     assert_eq!(local_ty("word_reader", "w"), TypeId::I64);
 }
 
+/// Bug `seed_jit_check_refuses_every_file_with_a_type_name_2026-12-31`:
+/// Co-compiled modules may declare `extern fn rt_tuple_get` with conflicting
+/// parameter shapes (`(i64, i64) -> T?` in `parser_types_expr.spl` vs
+/// `((i64, i64), i64) -> i64` in `rt_prims.spl`). Each call must stamp its
+/// owning module's `HirType::Function` onto `func.ty` so MIR's
+/// `callee_param_types` honors the caller's own parameter types rather than
+/// the last-wins flat `extern_param_types`.
+#[test]
+fn flattened_extern_param_types_follow_calling_module_declaration() {
+    use crate::hir::{HirExprKind, HirStmt, HirType};
+    use simple_parser::ast::{Attribute, Node};
+    use simple_parser::Parser;
+
+    let tag_items = |source: &str, owner: &str| -> Vec<Node> {
+        let parsed = Parser::new(source).parse().expect("parse");
+        parsed
+            .items
+            .into_iter()
+            .map(|mut item| {
+                let make_attr = |span| Attribute {
+                    span,
+                    name: format!("{}{owner}", crate::interpreter::FLATTEN_MODULE_OWNER_ATTR_PREFIX),
+                    value: None,
+                    args: None,
+                    named_args: None,
+                };
+                match &mut item {
+                    Node::Function(f) => crate::interpreter::tag_function_module_owner(f, owner),
+                    Node::Extern(e) => e.attributes.push(make_attr(e.span)),
+                    _ => {}
+                }
+                item
+            })
+            .collect()
+    };
+
+    let mut entry = Parser::new("fn main() -> i64:\n    0\n").parse().expect("parse entry");
+    entry.items.extend(tag_items(
+        "extern fn rt_tuple_get<T>(tuple: i64, index: i64) -> T?\n\nfn raw_reader(tuple: any) -> text?:\n    rt_tuple_get<text>(tuple, 0)\n",
+        "parser_types_expr.spl",
+    ));
+    entry.items.extend(tag_items(
+        "extern fn rt_tuple_get(pair: (i64, i64), index: i64) -> i64\n\nfn pair_reader(pair: (i64, i64)) -> i64:\n    rt_tuple_get(pair, 0)\n",
+        "rt_prims.spl",
+    ));
+
+    let hir = crate::hir::lower(&entry).expect("flattened conflicting extern param declarations");
+    let first_param_ty = |func_name: &str| -> TypeId {
+        let f = hir.functions.iter().find(|f| f.name == func_name).unwrap();
+        let call_expr = f
+            .body
+            .iter()
+            .find_map(|stmt| match stmt {
+                HirStmt::Return(Some(e)) | HirStmt::Expr(e) => Some(e),
+                _ => None,
+            })
+            .expect("call body");
+        let HirExprKind::Call { func, .. } = &call_expr.kind else {
+            panic!("expected HirExprKind::Call, got {:?}", call_expr.kind);
+        };
+        let Some(HirType::Function { params, .. }) = hir.types.get(func.ty) else {
+            panic!("expected owner-scoped HirType::Function on callee.ty, got {:?}", hir.types.get(func.ty));
+        };
+        params[0]
+    };
+
+    assert_eq!(
+        first_param_ty("raw_reader"),
+        TypeId::I64,
+        "parser_types_expr.spl must keep its own i64 first parameter"
+    );
+    assert!(
+        matches!(hir.types.get(first_param_ty("pair_reader")), Some(HirType::Tuple(_))),
+        "rt_prims.spl must keep its own tuple first parameter"
+    );
+}
+
 /// Bug `seed_free_fn_byte_len_hijacks_text_byte_len_stage2_scv_cold_init_2026-11-28`
 /// (script lane): the flattened unit holds one free `fn byte_len(data: [u8])`.
 /// A module that neither defines nor imports it calls `x.byte_len()` on an

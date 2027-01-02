@@ -186,7 +186,10 @@ impl MirLowering:
         val is_short_param = self.nogc_strict and hir_type_is_short_candidate(param.type_)
         if is_me_receiver or is_short_param:
             return false
-        if not fn_has_mut_param and struct_param_read_only_leaf_v1(fn_.body, param.symbol.id, self.symbols):
+        # Woven before/field advice runs user code inside the callee and may
+        # mutate the caller's variable, so read-only-leaf elision is unsound
+        # when advice follows MIR lowering.
+        if not fn_has_mut_param and not self.advice_follows and struct_param_read_only_leaf_v1(fn_.body, param.symbol.id, self.symbols):
             return false
         true
 
@@ -932,6 +935,74 @@ impl MirLowering:
             idx = idx + 1
         added
 
+    me _record_surface_rsf_harmless_key_v1(key: text, state: i64) -> bool:
+        if key == "" or state <= 0 or self.surface_rsf_harmless_bad_v1.has(key):
+            return false
+        if self.surface_rsf_harmless_callees_v1.has(key):
+            if self.surface_rsf_harmless_callees_v1[key] != state:
+                self.surface_rsf_harmless_bad_v1[key] = true
+                self.surface_rsf_harmless_callees_v1.remove(key)
+            return false
+        self.surface_rsf_harmless_callees_v1[key] = state
+        true
+
+    me register_surface_rsf_harmless_rows_v1(
+        owners: [text],
+        names: [text],
+        is_methods: [bool],
+        flags: [i64]
+    ) -> i64:
+        """Consume digest-covered ModuleSurface RSF harmlessness rows captured
+        before HIR released the surfaces so unit-scoped file->obj workers can
+        elide read-only struct-param entry copies across imported callees
+        without inspecting foreign HirFunction.body."""
+        if not self.free_returned_structs or self.verification_capture_enabled or self.advice_follows:
+            return 0
+        if (mir_lower_env_get("SIMPLE_FILE_WORKER_REUSE") ?? "") != "" or
+           (mir_lower_env_get("SIMPLE_FILE_WORKER_INC_DIR") ?? "") != "" or
+           (mir_lower_env_get("SIMPLE_FILE_WORKER_INC_PRODUCER") ?? "") != "" or
+           (mir_lower_env_get("SIMPLE_FILE_WORKER_INC_RECORD") ?? "") != "" or
+           (mir_lower_env_get("SIMPLE_LIBRARY_UNIT_OWN_PATHS") ?? "") != "" or
+           (mir_lower_env_get("SIMPLE_NATIVE_PRELOWER_CACHE") ?? "") == "1":
+            return 0
+        var added = 0
+        var idx = 0
+        while idx < names.len() and idx < owners.len() and idx < is_methods.len() and idx < flags.len():
+            val owner_raw = owners[idx]
+            val name = names[idx]
+            val is_method = is_methods[idx]
+            val flag = flags[idx]
+            idx = idx + 1
+            if owner_raw == "" or name == "" or (flag & 4) == 0:
+                continue
+            val state = if (flag & 8) != 0: 2 else: 1
+            val canon_owner = self.canonical_module_owner_v1(owner_raw)
+            val layout_owner = mir_layout_canonical_module_name(owner_raw)
+            var did_add = false
+            if canon_owner != "":
+                val qkey = canon_owner + "::" + name
+                if self._record_surface_rsf_harmless_key_v1(qkey, state):
+                    did_add = true
+                val key = mir_provider_callable_key(canon_owner, name)
+                val link = if self.callable_link_names.has(key):
+                    self.callable_link_names[key]
+                else:
+                    mir_provider_callable_identity_for_mode(canon_owner, name, mir_no_mangle_requested())
+                val norm = link.replace("::", ".")
+                if self._record_surface_rsf_harmless_key_v1(norm, state):
+                    did_add = true
+                val norm_u = norm.replace("-", "_")
+                if norm_u != norm:
+                    val _ = self._record_surface_rsf_harmless_key_v1(norm_u, state)
+            if layout_owner != "" and layout_owner != canon_owner:
+                val lkey = layout_owner + "::" + name
+                if self._record_surface_rsf_harmless_key_v1(lkey, state):
+                    did_add = true
+            val _ = is_method
+            if did_add:
+                added = added + 1
+        added
+
     me prescan_fresh_rc_tuple_returns_v1(modules: Dict<text, HirModule>, module_key: text, module_id: text):
         """Struct-prescan half of compute_fresh_rc_tuple_returns_v1: record this
         module's fresh-tuple-literal callees in xmod_fresh_rc_tuple_returns, so a
@@ -979,6 +1050,10 @@ impl MirLowering:
         ""
 
     fn rsf_leaves_fresh_struct_v1(fn_def: HirFunction, leaves: [HirExpr], ret_layout: text, allow_forwarded: bool = false) -> bool:
+        val body_ix = rsf_body_index_new_v1()
+        self.rsf_leaves_fresh_struct_ix_v1(fn_def, body_ix, leaves, ret_layout, allow_forwarded)
+
+    fn rsf_leaves_fresh_struct_ix_v1(fn_def: HirFunction, ix: RsfBodyIndexV1, leaves: [HirExpr], ret_layout: text, allow_forwarded: bool = false) -> bool:
         """Every leaf is a fresh ctor, a single-bound fresh local, or a param keeping its entry copy,
         and none of those locals/params is mentioned outside the leaves."""
         var sym_leaf_counts: Dict<i64, i64> = {}
@@ -1001,6 +1076,7 @@ impl MirLowering:
                         sym_leaf_counts[sid] = sym_leaf_counts[sid] + 1
                 case _:
                     return false
+        var ix_ref = ix
         for sid in checked_syms:
             val leaf_count = sym_leaf_counts[sid]
             var param_idx = -1
@@ -1013,12 +1089,14 @@ impl MirLowering:
             if param_idx >= 0:
                 if not self.rsf_param_keeps_entry_copy_v1(fn_def, param_idx, ret_layout):
                     return false
-                if rsf_escape_scan_v1(fn_def.body, sid, -1) != leaf_count:
+                ix_ref.ensure_v1(fn_def.body)
+                if rsf_ix_escape_scan_v1(ix_ref, sid, -1, false, false) != leaf_count:
                     return false
             else:
                 if not self.rsf_find_single_fresh_let_v1(fn_def.body, sid, ret_layout):
                     return false
-                if rsf_escape_scan_v1(fn_def.body, sid, sid) != leaf_count:
+                ix_ref.ensure_v1(fn_def.body)
+                if rsf_ix_escape_scan_v1(ix_ref, sid, sid, false, false) != leaf_count:
                     return false
         true
 
@@ -1217,6 +1295,7 @@ impl MirLowering:
                 val leaves = rsf_collect_return_leaves_v1(fn_def.body) ?? []
                 if leaves.len() == 0:
                     return
+                var fn_ix = rsf_body_index_new_v1()
                 var slot = 0
                 while slot < types.len() and slot < 16:
                     val slot_layout = self.rsf_value_struct_layout_key_v1(types[slot])
@@ -1274,8 +1353,9 @@ impl MirLowering:
                                         if not self.rsf_param_keeps_entry_copy_v1(fn_def, pidx, slot_layout):
                                             slot_ok = false
                                         else:
-                                            val plends = self.rsf_lend_count_in_v1(fn_def.body, csid, slot_layout, self.literal_lend_params)
-                                            if rsf_escape_scan_v1(fn_def.body, csid, -1) != lcount + plends:
+                                            fn_ix.ensure_v1(fn_def.body)
+                                            val plends = self.rsf_ix_lend_count_in_v1(fn_ix, csid, slot_layout, self.literal_lend_params)
+                                            if rsf_ix_escape_scan_v1(fn_ix, csid, -1, false, false) != lcount + plends:
                                                 slot_ok = false
                                             elif param_at_slot < 0:
                                                 param_at_slot = pidx
@@ -1285,8 +1365,9 @@ impl MirLowering:
                                         if not self.rsf_find_single_fresh_let_v1(fn_def.body, csid, slot_layout):
                                             slot_ok = false
                                         else:
-                                            val llends = self.rsf_lend_count_in_v1(fn_def.body, csid, slot_layout, self.literal_lend_params)
-                                            if rsf_escape_scan_v1(fn_def.body, csid, csid) != lcount + llends:
+                                            fn_ix.ensure_v1(fn_def.body)
+                                            val llends = self.rsf_ix_lend_count_in_v1(fn_ix, csid, slot_layout, self.literal_lend_params)
+                                            if rsf_ix_escape_scan_v1(fn_ix, csid, csid, false, false) != lcount + llends:
                                                 slot_ok = false
                                         non_param_leaves = non_param_leaves + 1
                             if slot_ok:
@@ -1394,6 +1475,10 @@ impl MirLowering:
         leaf_params
 
     fn rsf_param_mentions_private_v1(fn_def: HirFunction, param_idx: i64, layout: text, kept: Dict<text, [text]>, leaf_borrows: Dict<text, [text]> = {}) -> bool:
+        val body_ix = rsf_body_index_new_v1()
+        self.rsf_param_mentions_private_ix_v1(fn_def, body_ix, param_idx, layout, kept, leaf_borrows)
+
+    fn rsf_param_mentions_private_ix_v1(fn_def: HirFunction, ix: RsfBodyIndexV1, param_idx: i64, layout: text, kept: Dict<text, [text]>, leaf_borrows: Dict<text, [text]> = {}) -> bool:
         """Every mention of the parameter is a field chain root, a result leaf, or a bare argument at a
         position where the (direct) callee keeps its own entry copy (twin of seed `param_mentions_private`)
         or (at native RC stage 3) borrows it as a read-only leaf."""
@@ -1473,7 +1558,9 @@ impl MirLowering:
         # A binding `val x = m` of the bare parameter to a local of its own type copies the block (site G):
         # the incoming block is still never kept (seed #14228 B, bound-then-dead).
         exempt = exempt + self.rsf_bind_lets_v1(fn_def.body, sid, layout).len()
-        rsf_escape_scan_v1(fn_def.body, sid, -1) == exempt
+        var ix_ref = ix
+        ix_ref.ensure_v1(fn_def.body)
+        rsf_ix_escape_scan_v1(ix_ref, sid, -1, false, false) == exempt
 
     fn rsf_bind_lets_v1(body: HirBlock, sid: i64, layout: text) -> [i64]:
         """Let symbols `x` of `val x = m` / `var x = m` whose initializer is exactly the bare parameter `sid`
@@ -1543,6 +1630,7 @@ impl MirLowering:
                 defs_by_link[link_name] = defs_here
         # Phase 1: parameters that keep their entry copy in every definition.
         var kept: Dict<text, [text]> = {}
+        var ix_by_link: Dict<text, [RsfBodyIndexV1]> = {}
         for link_name in link_order:
             if bad_links.has(link_name):
                 continue
@@ -1554,6 +1642,11 @@ impl MirLowering:
                     defs_ok = false
             if not defs_ok:
                 continue
+            var d_ixs: [RsfBodyIndexV1] = []
+            var di_init = 0
+            while di_init < defs.len():
+                d_ixs.push(rsf_body_index_new_v1())
+                di_init = di_init + 1
             var layouts: [text] = []
             var any_kept = false
             var pi = 0
@@ -1561,17 +1654,25 @@ impl MirLowering:
                 val layout = self.rsf_value_struct_layout_key_v1(defs[0].params[pi].type_)
                 var admitted = layout != "" and not (defs[0].is_method and pi == 0)
                 if admitted:
-                    for d in defs:
+                    var di = 0
+                    while di < defs.len():
+                        val d = defs[di]
                         if self.rsf_value_struct_layout_key_v1(d.params[pi].type_) != layout or not self.rsf_param_keeps_entry_copy_v1(d, pi, layout):
                             admitted = false
-                        elif not self.rsf_fn_has_mut_param_v1(d) and rsf_escape_scan_v1(d.body, d.params[pi].symbol.id, -1) == 0 and not self.rsf_body_has_calls_v1(d.body):
-                            admitted = false
+                        elif not self.rsf_fn_has_mut_param_v1(d):
+                            var d_ix = d_ixs[di]
+                            d_ix.ensure_v1(d.body)
+                            d_ixs[di] = d_ix
+                            if rsf_ix_escape_scan_v1(d_ix, d.params[pi].symbol.id, -1, false, false) == 0 and not self.rsf_body_has_calls_v1(d.body):
+                                admitted = false
+                        di = di + 1
                 layouts.push(if admitted: layout else: "")
                 if admitted:
                     any_kept = true
                 pi = pi + 1
             if any_kept:
                 kept[link_name] = layouts
+                ix_by_link[link_name] = d_ixs
         # Phase 2: drop a parameter some definition mentions in any other way.
         var leaf_borrows: Dict<text, [text]> = {}
         if (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3" and not self.free_literal_object_locals:
@@ -1585,6 +1686,7 @@ impl MirLowering:
             if not kept.has(link_name):
                 continue
             val defs = defs_by_link[link_name]
+            var d_ixs: [RsfBodyIndexV1] = ix_by_link[link_name]
             val layouts = kept[link_name]
             var final_layouts: [text] = []
             var any_final = false
@@ -1592,9 +1694,14 @@ impl MirLowering:
             while pi < layouts.len():
                 var keep_it = layouts[pi] != ""
                 if keep_it:
-                    for d in defs:
-                        if not self.rsf_param_mentions_private_v1(d, pi, layouts[pi], kept, leaf_borrows):
+                    var di = 0
+                    while di < defs.len():
+                        val d = defs[di]
+                        var d_ix = d_ixs[di]
+                        if not self.rsf_param_mentions_private_ix_v1(d, d_ix, pi, layouts[pi], kept, leaf_borrows):
                             keep_it = false
+                        d_ixs[di] = d_ix
+                        di = di + 1
                 final_layouts.push(if keep_it: layouts[pi] else: "")
                 if keep_it:
                     any_final = true
@@ -1780,12 +1887,13 @@ impl MirLowering:
             if bind_param >= 0:
                 layout = self.rsf_param_layout_v1(fn_, bind_param)
                 if layout == "":
-                    return
-                var ix_ref = ix
-                ix_ref.ensure_v1(fn_.body)
-                if rsf_ix_has_lambda_v1(ix):
-                    return
-            elif rc3_here and rsf_is_place_expr_v1(init_expr):
+                    bind_param = -1
+                else:
+                    var ix_ref = ix
+                    ix_ref.ensure_v1(fn_.body)
+                    if rsf_ix_has_lambda_v1(ix):
+                        return
+            if layout == "" and rc3_here and rsf_is_place_expr_v1(init_expr):
                 layout = self.rsf_resolve_let_struct_layout_rc3_v1(fn_, stmt, sid, init_expr)
                 if layout == "":
                     return
@@ -1794,7 +1902,7 @@ impl MirLowering:
                 if rsf_ix_has_lambda_v1(ix):
                     return
                 is_rc3_place_copy = true
-            elif not self.symbol_is_reassignable(sid) and self.m6_value_ownership_enabled_v1() and not self.m6_in_pointer_identity_context_v1() and self.rsf_expr_may_produce_container_struct_v4(init_expr):
+            elif layout == "" and not self.symbol_is_reassignable(sid) and self.m6_value_ownership_enabled_v1() and not self.m6_in_pointer_identity_context_v1() and (self.rsf_expr_may_produce_container_struct_v4(init_expr) or (rsf_let_type_present_v1(stmt.kind) and rsf_is_place_expr_v1(init_expr))):
                 layout = self.rsf_expr_value_struct_layout_v3(fn_, init_expr)
                 if layout == "":
                     layout = self.rsf_resolve_let_struct_layout_rc3_v1(fn_, stmt, sid, init_expr)
@@ -1806,10 +1914,13 @@ impl MirLowering:
                 ix_ref.ensure_v1(fn_.body)
                 if rsf_ix_has_lambda_v1(ix):
                     return
-                if not self.rsf_elem_struct_only_scalar_or_text_v1(layout) and not self.rsf_deep_refill_uses_safe_v4(ix, sid, layout).0:
+                if rsf_is_place_expr_v1(init_expr) and (not rsf_let_type_present_v1(stmt.kind) or self.rsf_let_type_matches_v1(rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1()), layout)) and self.rsf_reads_end_before_writes_v1(fn_, blk, stmt_index, sid, layout, ix):
+                    self.struct_refill_own["{sid}#m6_val_borrow"] = 1
+                    return
+                if not self.rsf_elem_struct_only_scalar_or_text_v1(layout) and not self.rsf_deep_refill_uses_safe_v4(fn_, ix, sid, layout).0:
                     return
                 is_m6_val_index_copy = true
-            else:
+            elif layout == "":
                 return
         if rsf_let_type_present_v1(stmt.kind):
             val declared: HirType = rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1())
@@ -2182,6 +2293,10 @@ impl MirLowering:
         count
 
     me rsf_param_copy_exit_plan_v1(fn_: HirFunction, sid: i64, layout: text) -> (bool, [i64]):
+        val body_ix = rsf_body_index_new_v1()
+        self.rsf_param_copy_exit_plan_ix_v1(fn_, body_ix, sid, layout)
+
+    me rsf_param_copy_exit_plan_ix_v1(fn_: HirFunction, ix: RsfBodyIndexV1, sid: i64, layout: text) -> (bool, [i64]):
         """Twin of seed `param_copy_exit_plan` (#13963). The site-J entry copy of by-value struct
         param `sid` is freed on exit when every mention is a field chain or a bare lend: an argument or
         receiver whose callee copies it on entry or only reads it (each planned here, confirmed by `confirm_param_copy_lends_v1`). Returns
@@ -2189,17 +2304,19 @@ impl MirLowering:
         `rsf_param_mentions_private_v1`, returning the param is an escape: it hands the copy out.
         Inner blocks are freed only in a plain frame where every field chain ends in a primitive
         scalar, so no inner block was read out or replaced."""
-        val bare = rsf_escape_scan_v1(fn_.body, sid, -1)
+        var ix_ref = ix
+        ix_ref.ensure_v1(fn_.body)
+        val bare = rsf_ix_escape_scan_v1(ix_ref, sid, -1, false, false)
         if bare < 0:
             return (false, [])
         var lends: i64 = 0
         if layout != "" and (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3" and self.literal_struct_releases:
             if self.arg_temp_enabled or self.lit_arg_temp_enabled:
-                lends = self.rsf_lend_count_in_v1(fn_.body, sid, layout, self.literal_lend_params)
+                lends = self.rsf_ix_lend_count_in_v1(ix_ref, sid, layout, self.literal_lend_params)
         val bflags = self.rsf_cached_body_flags_v1(fn_)
         val plain_frame = not fn_.has_suspension and not fn_.is_async and (bflags & RSF_BODY_FLAG_TRANSIENT_SCOPE) == 0
         if layout != "" and self.free_returned_structs and plain_frame and (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") != "3":
-            val arg_lends = self.rsf_lend_count_in_v1(fn_.body, sid, layout, self.rsf_param_copy_lend_params_v1())
+            val arg_lends = self.rsf_ix_lend_count_in_v1(ix_ref, sid, layout, self.rsf_param_copy_lend_params_v1())
             lends = arg_lends + self.rsf_receiver_lend_count_v1(fn_.body, sid, layout)
         # `val x = m` (seed #14205 `binds`): the binding deep-copies, so the bare mention hands nothing
         # out. Only in a plain frame without a closure; lowering confirms each binding emitted a copy.
@@ -2207,7 +2324,7 @@ impl MirLowering:
         var refill_stores: i64 = 0
         if plain_frame and layout != "" and (bflags & RSF_BODY_FLAG_LAMBDA) == 0:
             binds = self.rsf_bind_lets_v1(fn_.body, sid, layout)
-            refill_stores = self.rsf_refill_store_source_count_v2(fn_, None, sid, layout, false)
+            refill_stores = self.rsf_refill_store_source_count_v2(fn_, Some(ix_ref), sid, layout, false)
         if bare != lends + binds.len() + refill_stores:
             return (false, [])
         if lends + binds.len() + refill_stores > 0:

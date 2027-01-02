@@ -9,10 +9,10 @@ use std.io.quic.quic_udp_socket.{QuicUdpSocket, UdpResult}
 use std.common.string_core.{text_to_bytes}
 use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms}
 use nogc_async_mut.quic.quic_connection.{
-    _QSESS, QuicConnection, quic_config_client_tls, quic_config_server_tls, quic_connect,
+    _QSESS, _QuicLiveSess, QuicConnection, quic_config_client_tls, quic_config_server_tls, quic_connect,
     quic_feed_udp_bytes, quic_get_outgoing_bytes, quic_stream_send_bytes, quic_take_stream_events
 }
-use nogc_async_mut.quic.h3_server.{H3Server, H3ServerEvent, h3_server_new, h3_server_process, h3_server_respond}
+use nogc_async_mut.quic.h3_server.{_H3_LIVE, H3Server, H3ServerEvent, h3_server_new, h3_server_process, h3_server_respond}
 
 fn filled(value: i64) -> [u8]:
     var out: [u8] = []
@@ -24,20 +24,23 @@ var ended: [i64] = []
 var given_up: [i64] = []
 var most_waiting: i64 = 0
 
+# The session of the server for the one client.
+fn served(server: H3Server) -> _QuicLiveSess:
+    _QSESS[_H3_LIVE[server.udp_fd].conns.keys()[0]]
+
 # Bring what waits to the other end, both ways.
 fn turn(start: H3Server, socket: QuicUdpSocket, client: QuicConnection, answer: text) -> H3Server:
     var server = start
     val address = "127.0.0.1:{server.port}"
-    for packet in quic_get_outgoing_bytes(client).packets:
-        socket.send_to(packet, address)
-        val (next, events) = h3_server_process(server)
-        server = next
-        for event in events:
-            match event:
-                case Request(asking): server = h3_server_respond(server, asking.stream_id, 200, [], answer).unwrap()
-                case Data(data): print "the server got {data.data.len()} bytes, all right {data.data == "0123456789".repeat(20000)}"
-                case Finished(_): print "finished"
-    if _QSESS[server.quic.handle].waiting > most_waiting: most_waiting = _QSESS[server.quic.handle].waiting
+    for packet in quic_get_outgoing_bytes(client).packets: socket.send_to(packet, address)
+    val (next, events) = h3_server_process(server)
+    server = next
+    for event in events:
+        match event:
+            case Request(asking): server = h3_server_respond(server, asking.connection, asking.stream_id, 200, [], text_to_bytes(answer)).unwrap()
+            case Data(data): print "the server got {data.data.len()} bytes, all right {data.data == text_to_bytes("0123456789".repeat(20000))}"
+            case Finished(_): print "finished"
+    if served(server).waiting > most_waiting: most_waiting = served(server).waiting
     while true:
         match socket.recv_from(65535):
             case Received(data, _): quic_feed_udp_bytes(client, data)
@@ -84,28 +87,36 @@ fn main():
     server = exchange(server, socket, client, 0, long)
     # HEADERS with ":status 200" are 5 bytes, the type and length of DATA are 5.
     print "the client got {got[0].len()} bytes, all right {got[0].slice(10, got[0].len()) == text_to_bytes(long)}"
-    print "all that waited: {most_waiting > 1000000 and _QSESS[server.quic.handle].waiting == 0}"
+    print "all that waited: {most_waiting > 1000000 and served(server).waiting == 0}"
     print "control stream: {got[3].map(\b: "{b.to_i64()}").join(" ")}"
 
     for i in 1..150:
         quic_stream_send_bytes(client, 4 * i, head, true)
         server = exchange(server, socket, client, 4 * i, "ok")
-    val streams = _QSESS[server.quic.handle].streams
+    val streams = served(server).streams
     print "{ended.len()} answers, open streams of the server: {streams.keys()}"
 
     # A request without headers.
     quic_stream_send_bytes(client, 600, h3_encode_frame(H3_FRAME_DATA, [1u8]), true)
     server = exchange(server, socket, client, 600, "no")
-    print "refused: {given_up}, connected {server.quic.established}"
+    val reply = got[600]
+    print "refused: {reply.map(\b: "{b.to_i64()}").join(" ")}, connected {served(server).established}"
 
-    # Requests that do not end: the server keeps 4 MiB of them, and gives up the fifth.
+    # A request of more than 1 MiB that goes on.
+    var long: [u8] = [0u8, 0x80u8, 0x20u8, 0u8, 0u8]
+    for _ in 0..1100000: long.push(1u8)
+    quic_stream_send_bytes(client, 604, head + long, false)
+    server = exchange(server, socket, client, 604, "no")
+    print "too long: {got[604].map(\b: "{b.to_i64()}").join(" ")}, connected {served(server).established}"
+
+    # Requests that do not end: the server keeps 4 MiB of them, and refuses the fifth.
     var part: [u8] = [0u8, 0x80u8, 0x20u8, 0u8, 0u8]
     for _ in 0..900000: part.push(1u8)
-    for i in 151..156:
+    for i in 152..157:
         quic_stream_send_bytes(client, 4 * i, head + part, false)
         val start = time_now_monotonic_ms()
         while (_QSESS[client.handle].waiting > 0 or _QSESS[client.handle].in_flight > 0) and time_now_monotonic_ms() - start < 20000:
             server = turn(server, socket, client, "no")
-    print "without an end: {given_up}, connected {server.quic.established}"
+    print "without an end: {got[624].map(\b: "{b.to_i64()}").join(" ")}, others {[608, 612, 616, 620].filter(\id: got.contains(id))}, connected {served(server).established}"
 
 main()

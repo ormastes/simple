@@ -124,6 +124,7 @@ pub(crate) fn spawn_actor_with_expr(
                             if let Ok(mut local_env) = bound {
                                 let _ = super::lambda_body::eval_lambda_body(
                                     &body,
+                                    params.return_type(),
                                     &mut local_env,
                                     &mut funcs,
                                     &mut classes_clone,

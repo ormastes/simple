@@ -60,6 +60,7 @@
 #include <mach/task_info.h>
 #else
 #include <libproc.h>
+#include <sys/resource.h>
 #endif
 #elif defined(__FreeBSD__)
 #include <sys/sysctl.h>
@@ -151,12 +152,21 @@ static SPL_MEM_LIMIT_MAYBE_UNUSED uint64_t spl_mem_limit_read_rss_bytes(void) {
     if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &count) != KERN_SUCCESS) return 0;
     return (uint64_t)info.resident_size;
 #elif defined(__APPLE__)
+    pid_t self_pid = getpid();
+    uint64_t mem_bytes = 0;
     struct proc_taskinfo ti;
     memset(&ti, 0, sizeof(ti));
-    if (proc_pidinfo(getpid(), PROC_PIDTASKINFO, 0, &ti, (int)sizeof(ti)) != (int)sizeof(ti)) {
-        return 0;
+    if (proc_pidinfo(self_pid, PROC_PIDTASKINFO, 0, &ti, (int)sizeof(ti)) == (int)sizeof(ti)) {
+        mem_bytes = (uint64_t)ti.pti_resident_size;
     }
-    return (uint64_t)ti.pti_resident_size;
+    struct rusage_info_v2 ri;
+    memset(&ri, 0, sizeof(ri));
+    if (proc_pid_rusage(self_pid, RUSAGE_INFO_V2, (rusage_info_t *)&ri) == 0) {
+        if ((uint64_t)ri.ri_phys_footprint > mem_bytes) {
+            mem_bytes = (uint64_t)ri.ri_phys_footprint;
+        }
+    }
+    return mem_bytes;
 #elif defined(__FreeBSD__)
     struct kinfo_proc kp;
     size_t len = sizeof(kp);

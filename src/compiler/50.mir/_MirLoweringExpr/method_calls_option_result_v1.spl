@@ -76,6 +76,174 @@ fn mir_dict_elem_trace_on() -> bool:
     mir_dict_elem_trace_state == 1
 
 
+fn _ufcs_mut_ref_primitive_inner_v1(param_type: HirType) -> HirType?:
+    match param_type.kind:
+        case HirTypeKind.Ref(ref_inner, true):
+            match ref_inner.kind:
+                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
+                    return Some(ref_inner)
+                case _: ()
+        case _: ()
+    None
+
+fn _ufcs_opt_scalar_hir_from_mir_v1(mir_ty: MirType, span: Span) -> HirType?:
+    match mir_ty.kind:
+        case MirTypeKind.I64: Some(HirType(kind: HirTypeKind.Int(64, true), span: span))
+        case MirTypeKind.I32: Some(HirType(kind: HirTypeKind.Int(32, true), span: span))
+        case MirTypeKind.I16: Some(HirType(kind: HirTypeKind.Int(16, true), span: span))
+        case MirTypeKind.I8: Some(HirType(kind: HirTypeKind.Int(8, true), span: span))
+        case MirTypeKind.U64: Some(HirType(kind: HirTypeKind.Int(64, false), span: span))
+        case MirTypeKind.U32: Some(HirType(kind: HirTypeKind.Int(32, false), span: span))
+        case MirTypeKind.U16: Some(HirType(kind: HirTypeKind.Int(16, false), span: span))
+        case MirTypeKind.U8: Some(HirType(kind: HirTypeKind.Int(8, false), span: span))
+        case MirTypeKind.F64: Some(HirType(kind: HirTypeKind.Float(64), span: span))
+        case MirTypeKind.F32: Some(HirType(kind: HirTypeKind.Float(32), span: span))
+        case MirTypeKind.Bool: Some(HirType(kind: HirTypeKind.Bool, span: span))
+        case MirTypeKind.Char: Some(HirType(kind: HirTypeKind.Char, span: span))
+        case _: None
+
+fn _ufcs_opt_builtin_scalar_nonmut_v1(method: text, explicit_arg_count: i64) -> bool:
+    if explicit_arg_count == 0:
+        return match method:
+            case "abs" | "ord" | "to_digit" | "ptr" | "to_text" | "to_string" |
+                 "to_int" | "to_i64" | "to_i32" | "to_i16" | "to_i8" |
+                 "to_u64" | "to_u32" | "to_u16" | "to_u8" |
+                 "to_float" | "to_f64" | "to_f32" |
+                 "is_some" | "is_none" | "unwrap" | "is_ok" | "is_err":
+                true
+            case _:
+                false
+    if explicit_arg_count == 1:
+        return method == "min" or method == "max" or method == "char_code_at" or method == "to_string" or method == "unwrap_or" or method == "expect"
+    if explicit_arg_count == 2:
+        return method == "clamp"
+    false
+
+fn _ufcs_opt_inst_writes_local_v1(inst: MirInst, target: i64) -> bool:
+    match inst.kind:
+        case MirInstKind.Const(dest, _, _) | MirInstKind.Copy(dest, _) | MirInstKind.Move(dest, _) |
+             MirInstKind.BinOp(dest, _, _, _) | MirInstKind.UnaryOp(dest, _, _) | MirInstKind.CheckedBinOp(dest, _, _, _) |
+             MirInstKind.Alloc(dest, _) | MirInstKind.Load(dest, _) | MirInstKind.GetElementPtr(dest, _, _) |
+             MirInstKind.LoadGlobal(dest, _) | MirInstKind.GlobalAddr(dest, _, _) |
+             MirInstKind.Aggregate(dest, _, _) | MirInstKind.GetField(dest, _, _) |
+             MirInstKind.Cast(dest, _, _) | MirInstKind.Bitcast(dest, _, _) | MirInstKind.Ref(dest, _, _) |
+             MirInstKind.TransferOut(dest, _, _, _, _, _) | MirInstKind.TransferIn(dest, _, _, _) |
+             MirInstKind.AcquireSnapshot(dest, _) |
+             MirInstKind.PipeForward(dest, _, _) | MirInstKind.Compose(dest, _, _, _) |
+             MirInstKind.Parallel(dest, _) | MirInstKind.LayerConnect(dest, _, _) |
+             MirInstKind.CreatePromise(dest, _, _) | MirInstKind.Await(dest, _) |
+             MirInstKind.Spawn(dest, _, _) | MirInstKind.Send(dest, _, _) | MirInstKind.Receive(dest, _):
+            dest.id == target
+        case MirInstKind.Call(dest, _, _) | MirInstKind.CallIndirect(dest, _, _, _) |
+             MirInstKind.Intrinsic(dest, _, _) | MirInstKind.CommitUpdates(dest, _, _):
+            if val d = dest: d.id == target else: false
+        case _:
+            false
+
+fn ufcs_free_fn_takes_mut_ref_primitive_v1(ml: MirLowering, method: text, explicit_arg_count: i64) -> bool:
+    """True when a free function in scope named `method` takes `&mut <primitive>`
+    as its first parameter and accepts `explicit_arg_count` extra arguments,
+    and `method` is not a closed non-mutating scalar builtin."""
+    if _ufcs_opt_builtin_scalar_nonmut_v1(method, explicit_arg_count):
+        return false
+    val func_id = ml.symbols.lookup_function(method) ?? SymbolId(id: -1)
+    if func_id.id < 0:
+        return false
+    val param_types = ml.resolved_call_hir_param_types(func_id)
+    if param_types.len() < explicit_arg_count + 1:
+        return false
+    _ufcs_mut_ref_primitive_inner_v1(param_types[0]).?
+
+fn ufcs_local_slot_addr_mode_v1(ml: MirLowering, local: LocalId, depth: i64 = 0) -> i64:
+    """0 when `local` holds a direct/encoded value (`MirInstKind.Ref` or scalar),
+    1 when `local` holds an immutable slot address (`GlobalAddr(..., false)` or `MirTypeKind.Ptr(_, false)`),
+    2 when `local` holds a mutable slot address (`GlobalAddr(..., true)`, `Alloc`, or `MirTypeKind.Ptr(_, true)`)."""
+    if local.id < 0 or depth > 8:
+        return 0
+    var cap_mut = true
+    if val loc_hir = ml.find_local_hir_type(local.id):
+        match loc_hir.kind:
+            case HirTypeKind.Ref(_, hm) | HirTypeKind.Ptr(_, hm):
+                if not hm: cap_mut = false
+            case _: ()
+    if val direct_mir = ml.local_mir_type_of(local):
+        match direct_mir.kind:
+            case MirTypeKind.Ptr(_, pm):
+                return if pm and cap_mut: 2 else: 1
+            case MirTypeKind.Ref(_, rm):
+                if not rm: cap_mut = false
+            case _: ()
+    for ptr_arg in ml.builder.mut_ref_param_ptrs:
+        if ptr_arg.id == local.id:
+            return if cap_mut: 2 else: 1
+    var writer_count = 0
+    var all_mut = cap_mut
+    var bi = 0
+    while bi <= ml.builder.blocks.len():
+        val insts: [MirInst] = if bi < ml.builder.blocks.len():
+            ml.builder.blocks[bi].instructions
+        else:
+            ml.builder.instructions
+        for inst in insts:
+            if _ufcs_opt_inst_writes_local_v1(inst, local.id):
+                writer_count = writer_count + 1
+                var w_mode = 0
+                match inst.kind:
+                    case MirInstKind.GlobalAddr(dest, _, g_mut):
+                        if dest.id == local.id:
+                            w_mode = if g_mut: 2 else: 1
+                    case MirInstKind.Alloc(dest, _):
+                        if dest.id == local.id:
+                            w_mode = 2
+                    case MirInstKind.GetElementPtr(dest, _, _):
+                        if dest.id == local.id:
+                            w_mode = 1
+                            if val gep_mir = ml.local_mir_type_of(dest):
+                                match gep_mir.kind:
+                                    case MirTypeKind.Ptr(_, gm) | MirTypeKind.Ref(_, gm):
+                                        if gm: w_mode = 2
+                                    case _: ()
+                    case MirInstKind.Copy(dest, src) | MirInstKind.Move(dest, src):
+                        if dest.id == local.id and src.id != local.id:
+                            w_mode = ufcs_local_slot_addr_mode_v1(ml, src, depth + 1)
+                    case _: ()
+                if w_mode == 0:
+                    return 0
+                if w_mode == 1:
+                    all_mut = false
+        bi = bi + 1
+    if writer_count == 0:
+        return 0
+    if all_mut: 2 else: 1
+
+fn ufcs_slot_addr_inner_mir_v1(ml: MirLowering, local: LocalId, depth: i64 = 0) -> MirType:
+    """Recover pointee `MirType` for a local proven to hold a real slot address."""
+    if local.id < 0 or depth > 8:
+        return MirType.i64()
+    if val direct_mir = ml.local_mir_type_of(local):
+        match direct_mir.kind:
+            case MirTypeKind.Ptr(inner_mir, _) | MirTypeKind.Ref(inner_mir, _):
+                return inner_mir
+            case _: ()
+    var bi = 0
+    while bi <= ml.builder.blocks.len():
+        val insts: [MirInst] = if bi < ml.builder.blocks.len():
+            ml.builder.blocks[bi].instructions
+        else:
+            ml.builder.instructions
+        for inst in insts:
+            if _ufcs_opt_inst_writes_local_v1(inst, local.id):
+                match inst.kind:
+                    case MirInstKind.Alloc(dest, alloc_ty):
+                        if dest.id == local.id:
+                            return alloc_ty
+                    case MirInstKind.Copy(dest, src) | MirInstKind.Move(dest, src):
+                        if dest.id == local.id and src.id != local.id:
+                            return ufcs_slot_addr_inner_mir_v1(ml, src, depth + 1)
+                    case _: ()
+        bi = bi + 1
+    MirType.i64()
+
 impl MirLowering:
     fn is_registered_bracket_projection(element: HirType, param: HirParam, body: HirExpr) -> bool:
         if not is_query_row(param) or not hir_types_equal(element, param.type_) or not body.has_type_: return false
@@ -364,6 +532,8 @@ impl MirLowering:
         silently return false always)."""
         if (self.is_runtime_value_local(value_local.id) or self.is_tagged_text_local(value_local.id)) and self.local_is_str(value_local):
             return value_local
+        if self.local_is_char_v1(value_local):
+            return self.char_as_text_v1(value_local)
         val ets_cstr_op = MirOperand(kind: MirOperandKind.Const(
             MirConstValue.Str("rt_interp_cstr"),
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType(kind: MirTypeKind.Opaque("str")), is_variadic: false)))
@@ -1124,7 +1294,8 @@ impl MirLowering:
         var b = self.builder
         val result = b.emit_call(func_operand, final_args, return_type)
         self.builder = b
-        self.emit_method_writeback(wb_kind, actual_wb_base, wb_index, wb_field_idx, actual_recv)
+        if self.is_mutating_method(method) and wb_kind >= 1 and wb_kind <= 4:
+            self.emit_method_writeback(wb_kind, actual_wb_base, wb_index, wb_field_idx, actual_recv)
         self.emit_mut_ref_primitive_writebacks_v1(ufcs_writebacks)
         if val result_local = result:
             self.remember_call_hir_return(result_local, func_id)
@@ -1155,6 +1326,18 @@ impl MirLowering:
         match recv_type.kind:
             case HirTypeKind.Error | HirTypeKind.Infer(_, _): return false
             case _: ()
+        match (recv_type.kind, param_type.kind):
+            case (HirTypeKind.Ref(r_inner, r_mut), HirTypeKind.Ref(p_inner, p_mut)):
+                if p_mut and not r_mut:
+                    return false
+                return self.ufcs_scalar_or_option_param_matches_v1(r_inner, p_inner)
+            case (_, HirTypeKind.Ref(p_inner, true)):
+                if _ufcs_mut_ref_primitive_inner_v1(param_type).?:
+                    return self.ufcs_scalar_or_option_param_matches_v1(recv_type, p_inner)
+                return false
+            case (HirTypeKind.Ref(_, _), _):
+                return false
+            case _: ()
         match param_type.kind:
             case HirTypeKind.TypeParam(_, _) | HirTypeKind.Any:
                 return match recv_type.kind:
@@ -1176,37 +1359,99 @@ impl MirLowering:
     me ufcs_receiver_scalar_or_option_type_v1(receiver: HirExpr, receiver_local: LocalId, fallback_type: HirType?) -> HirType?:
         """Recover a concrete scalar, text, or Optional HIR type for an
         Unresolved method receiver; None for untyped or non-scalar values."""
+        match receiver.kind:
+            case HirExprKind.Unary(uop, operand):
+                val ref_is_mut_opt: bool? = match uop:
+                    case HirUnaryOp.RefMut: Some(true)
+                    case HirUnaryOp.Ref: Some(false)
+                    case _: None
+                if val ref_is_mut = ref_is_mut_opt:
+                    var inner_hir_opt: HirType? = None
+                    if receiver.has_type_:
+                        match receiver.type_.kind:
+                            case HirTypeKind.Ref(r_inner, _):
+                                match r_inner.kind:
+                                    case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Optional(_):
+                                        inner_hir_opt = Some(r_inner)
+                                    case _: ()
+                            case _: ()
+                    if inner_hir_opt == None and operand.has_type_:
+                        match operand.type_.kind:
+                            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Optional(_):
+                                inner_hir_opt = Some(operand.type_)
+                            case _: ()
+                    if inner_hir_opt == None:
+                        if val op_decl = self.receiver_declared_type(operand):
+                            match op_decl.kind:
+                                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Optional(_):
+                                    inner_hir_opt = Some(op_decl)
+                                case _: ()
+                    if inner_hir_opt == None:
+                        if val loc_hir = self.find_local_hir_type(receiver_local.id):
+                            match loc_hir.kind:
+                                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Optional(_):
+                                    inner_hir_opt = Some(loc_hir)
+                                case HirTypeKind.Ref(lh_inner, _):
+                                    match lh_inner.kind:
+                                        case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Optional(_):
+                                            inner_hir_opt = Some(lh_inner)
+                                        case _: ()
+                                case _: ()
+                    if inner_hir_opt == None and (self.local_is_str(receiver_local) or self.local_hir_type_is_str(receiver_local)):
+                        inner_hir_opt = Some(HirType(kind: HirTypeKind.Str, span: receiver.span))
+                    if inner_hir_opt == None:
+                        if val mir_ty = self.local_mir_type_of(receiver_local):
+                            match mir_ty.kind:
+                                case MirTypeKind.Ptr(inner_mir, _) | MirTypeKind.Ref(inner_mir, _):
+                                    inner_hir_opt = _ufcs_opt_scalar_hir_from_mir_v1(inner_mir, receiver.span)
+                                case _:
+                                    if not self.local_is_runtime_array(receiver_local) and not self.local_is_runtime_dict(receiver_local) and not self.option_value_locals.contains(receiver_local.id) and not self.struct_value_syms.contains(receiver_local.id) and not self.nil_locals.contains(receiver_local.id):
+                                        inner_hir_opt = _ufcs_opt_scalar_hir_from_mir_v1(mir_ty, receiver.span)
+                    if val inner_hir = inner_hir_opt:
+                        return Some(HirType(kind: HirTypeKind.Ref(inner_hir, ref_is_mut), span: receiver.span))
+            case _: ()
         if val opt_inner = self.option_inner_hir_type_for_local(receiver, receiver_local):
             return Some(HirType(kind: HirTypeKind.Optional(opt_inner), span: receiver.span))
         if val fb = fallback_type:
             match fb.kind:
                 case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Optional(_):
                     return Some(fb)
+                case HirTypeKind.Ref(fb_inner, _):
+                    match fb_inner.kind:
+                        case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Optional(_):
+                            return Some(fb)
+                        case _: ()
                 case _: ()
         if val decl = self.receiver_declared_or_result_type(receiver, receiver_local):
             match decl.kind:
                 case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Optional(_):
                     return Some(decl)
+                case HirTypeKind.Ref(d_inner, _):
+                    match d_inner.kind:
+                        case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Optional(_):
+                            return Some(decl)
+                        case _: ()
                 case _: ()
         if self.local_is_str(receiver_local) or self.local_hir_type_is_str(receiver_local):
             return Some(HirType(kind: HirTypeKind.Str, span: receiver.span))
         if self.is_runtime_value_local(receiver_local.id) or self.local_is_runtime_array(receiver_local) or self.local_is_runtime_dict(receiver_local) or self.option_value_locals.contains(receiver_local.id) or self.struct_value_syms.contains(receiver_local.id) or self.nil_locals.contains(receiver_local.id):
             return None
+        match receiver.kind:
+            case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _):
+                val slot_mode_probe = ufcs_local_slot_addr_mode_v1(self, receiver_local)
+                if slot_mode_probe > 0:
+                    val slot_inner_probe = ufcs_slot_addr_inner_mir_v1(self, receiver_local)
+                    if val slot_inner_hir = _ufcs_opt_scalar_hir_from_mir_v1(slot_inner_probe, receiver.span):
+                        return Some(HirType(kind: HirTypeKind.Ref(slot_inner_hir, slot_mode_probe == 2), span: receiver.span))
+            case _: ()
         if val mir_ty = self.local_mir_type_of(receiver_local):
             match mir_ty.kind:
-                case MirTypeKind.I64: return Some(HirType(kind: HirTypeKind.Int(64, true), span: receiver.span))
-                case MirTypeKind.I32: return Some(HirType(kind: HirTypeKind.Int(32, true), span: receiver.span))
-                case MirTypeKind.I16: return Some(HirType(kind: HirTypeKind.Int(16, true), span: receiver.span))
-                case MirTypeKind.I8: return Some(HirType(kind: HirTypeKind.Int(8, true), span: receiver.span))
-                case MirTypeKind.U64: return Some(HirType(kind: HirTypeKind.Int(64, false), span: receiver.span))
-                case MirTypeKind.U32: return Some(HirType(kind: HirTypeKind.Int(32, false), span: receiver.span))
-                case MirTypeKind.U16: return Some(HirType(kind: HirTypeKind.Int(16, false), span: receiver.span))
-                case MirTypeKind.U8: return Some(HirType(kind: HirTypeKind.Int(8, false), span: receiver.span))
-                case MirTypeKind.F64: return Some(HirType(kind: HirTypeKind.Float(64), span: receiver.span))
-                case MirTypeKind.F32: return Some(HirType(kind: HirTypeKind.Float(32), span: receiver.span))
-                case MirTypeKind.Bool: return Some(HirType(kind: HirTypeKind.Bool, span: receiver.span))
-                case MirTypeKind.Char: return Some(HirType(kind: HirTypeKind.Char, span: receiver.span))
-                case _: ()
+                case MirTypeKind.Ptr(inner_mir, is_mut) | MirTypeKind.Ref(inner_mir, is_mut):
+                    if val ptr_inner_hir = _ufcs_opt_scalar_hir_from_mir_v1(inner_mir, receiver.span):
+                        return Some(HirType(kind: HirTypeKind.Ref(ptr_inner_hir, is_mut), span: receiver.span))
+                case _:
+                    if val scalar_hir = _ufcs_opt_scalar_hir_from_mir_v1(mir_ty, receiver.span):
+                        return Some(scalar_hir)
         None
 
     me try_lower_unresolved_scalar_or_option_ufcs_v1(receiver: HirExpr, receiver_local: LocalId, method: text, args: [HirCallArg], fallback_type: HirType?, wb_kind: i64, wb_base: LocalId, wb_index: LocalId, wb_field_idx: i64) -> LocalId?:
@@ -1219,14 +1464,117 @@ impl MirLowering:
         val param_types = self.resolved_call_hir_param_types(func_id)
         if param_types.len() < args.len() + 1:
             return None
-        val recv_hir_opt = self.ufcs_receiver_scalar_or_option_type_v1(receiver, receiver_local, fallback_type)
+        var recv_hir_opt = self.ufcs_receiver_scalar_or_option_type_v1(receiver, receiver_local, fallback_type)
+        if recv_hir_opt == None and wb_kind == 1 and wb_base.id >= 0 and not self.array_element_struct_syms.contains(wb_base.id):
+            var arr_elem_hir: HirType? = None
+            if val base_hir = self.find_local_hir_type(wb_base.id):
+                match base_hir.kind:
+                    case HirTypeKind.Array(eh, _) | HirTypeKind.Slice(eh):
+                        match eh.kind:
+                            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
+                                arr_elem_hir = Some(eh)
+                            case _: ()
+                    case _: ()
+            if arr_elem_hir == None and self.runtime_elem_value_type.contains(wb_base.id):
+                arr_elem_hir = _ufcs_opt_scalar_hir_from_mir_v1(self.runtime_elem_value_type[wb_base.id], receiver.span)
+            if arr_elem_hir == None:
+                if val base_mir = self.local_mir_type_of(wb_base):
+                    match base_mir.kind:
+                        case MirTypeKind.Array(em, _) | MirTypeKind.Slice(em):
+                            arr_elem_hir = _ufcs_opt_scalar_hir_from_mir_v1(em, receiver.span)
+                        case _: ()
+            if val elem_hir = arr_elem_hir:
+                recv_hir_opt = match receiver.kind:
+                    case HirExprKind.Unary(uop, _):
+                        match uop:
+                            case HirUnaryOp.RefMut: Some(HirType(kind: HirTypeKind.Ref(elem_hir, true), span: receiver.span))
+                            case HirUnaryOp.Ref: Some(HirType(kind: HirTypeKind.Ref(elem_hir, false), span: receiver.span))
+                            case _: Some(elem_hir)
+                    case _: Some(elem_hir)
         if recv_hir_opt == None:
             return None
         val recv_hir = recv_hir_opt.unwrap()
         if not self.ufcs_scalar_or_option_param_matches_v1(recv_hir, param_types[0]):
             return None
+        if _ufcs_mut_ref_primitive_inner_v1(param_types[0]).?:
+            val slot_mode = ufcs_local_slot_addr_mode_v1(self, receiver_local)
+            if slot_mode == 1:
+                return None
+            if slot_mode == 2:
+                val ufcs_ptr_pack = self.lower_explicit_call_args_with_writebacks_v1([mir_operand_copy(receiver_local)], args, param_types, 1, func_id)
+                val ptr_func_operand = self.symbol_to_operand(func_id)
+                val ptr_return_type = self.resolved_call_return_type(func_id)
+                val ptr_final_args = self.pad_trailing_default_args(ptr_func_operand, ufcs_ptr_pack.operands, Some(func_id))
+                var b_ptr = self.builder
+                val ptr_result = b_ptr.emit_call(ptr_func_operand, ptr_final_args, ptr_return_type)
+                self.builder = b_ptr
+                self.emit_mut_ref_primitive_writebacks_v1(ufcs_ptr_pack.writebacks)
+                if val ptr_result_local = ptr_result:
+                    self.remember_call_hir_return(ptr_result_local, func_id)
+                    return Some(ptr_result_local)
+                var b_ptr_unit = self.builder
+                val ptr_unit_local = b_ptr_unit.emit_const_int(0)
+                self.builder = b_ptr_unit
+                return Some(ptr_unit_local)
+            if val recv_mir_chk = self.local_mir_type_of(receiver_local):
+                match recv_mir_chk.kind:
+                    case MirTypeKind.Ptr(_, _) | MirTypeKind.Ref(_, _):
+                        return None
+                    case _: ()
+            val recv_is_ref_unary = match receiver.kind:
+                case HirExprKind.Unary(uop, _):
+                    match uop:
+                        case HirUnaryOp.Ref | HirUnaryOp.RefMut: true
+                        case _: false
+                case _: false
+            val recv_is_ref_mut_unary = match receiver.kind:
+                case HirExprKind.Unary(uop, _):
+                    match uop:
+                        case HirUnaryOp.RefMut: true
+                        case _: false
+                case _: false
+            val recv_is_mut_ref_type = match recv_hir.kind:
+                case HirTypeKind.Ref(_, true): true
+                case _: false
+            val recv_is_place = match receiver.kind:
+                case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _) | HirExprKind.Field(_, _, _) | HirExprKind.Index(_, _): true
+                case _: false
+            if not (recv_is_ref_mut_unary or recv_is_mut_ref_type or recv_is_place):
+                return None
+            val prelowered_recv: LocalId? = if wb_kind != 0: Some(receiver_local) elif recv_is_ref_unary: None else: Some(receiver_local)
+            val recv_prep = self.prepare_mut_ref_primitive_expr_v1(receiver, param_types[0], prelowered_recv)
+            if not recv_prep.matched:
+                return None
+            val ufcs_pack = self.lower_explicit_call_args_with_writebacks_v1([recv_prep.operand], args, param_types, 1, func_id)
+            val func_operand = self.symbol_to_operand(func_id)
+            val return_type = self.resolved_call_return_type(func_id)
+            val final_args = self.pad_trailing_default_args(func_operand, ufcs_pack.operands, Some(func_id))
+            var b = self.builder
+            val result = b.emit_call(func_operand, final_args, return_type)
+            if wb_kind >= 1 and wb_kind <= 4:
+                val updated_recv = b.emit_load(mir_operand_copy(recv_prep.slot), recv_prep.inner_mir_type)
+                self.builder = b
+                self.emit_method_writeback(wb_kind, wb_base, wb_index, wb_field_idx, updated_recv)
+            else:
+                self.builder = b
+                if recv_prep.has_writeback:
+                    self.emit_mut_ref_primitive_writebacks_v1([recv_prep.writeback])
+            self.emit_mut_ref_primitive_writebacks_v1(ufcs_pack.writebacks)
+            if val result_local = result:
+                self.remember_call_hir_return(result_local, func_id)
+                return Some(result_local)
+            var b_unit = self.builder
+            val unit_local = b_unit.emit_const_int(0)
+            self.builder = b_unit
+            return Some(unit_local)
         var recv_arg = receiver_local
         match param_types[0].kind:
+            case HirTypeKind.Ref(_, false):
+                if ufcs_local_slot_addr_mode_v1(self, receiver_local) > 0:
+                    val ref_inner_mir = ufcs_slot_addr_inner_mir_v1(self, receiver_local)
+                    var b_ref_load = self.builder
+                    recv_arg = b_ref_load.emit_load(mir_operand_copy(receiver_local), ref_inner_mir)
+                    self.builder = b_ref_load
             case HirTypeKind.Optional(_):
                 recv_arg = self.ensure_option_handle(receiver_local, param_types[0])
             case HirTypeKind.TypeParam(_, _) | HirTypeKind.Any:
@@ -1240,7 +1588,8 @@ impl MirLowering:
         var b = self.builder
         val result = b.emit_call(func_operand, final_args, return_type)
         self.builder = b
-        self.emit_method_writeback(wb_kind, wb_base, wb_index, wb_field_idx, receiver_local)
+        if self.is_mutating_method(method) and wb_kind >= 1 and wb_kind <= 4:
+            self.emit_method_writeback(wb_kind, wb_base, wb_index, wb_field_idx, receiver_local)
         self.emit_mut_ref_primitive_writebacks_v1(ufcs_pack.writebacks)
         if val result_local = result:
             self.remember_call_hir_return(result_local, func_id)

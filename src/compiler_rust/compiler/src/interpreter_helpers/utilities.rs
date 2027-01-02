@@ -268,6 +268,7 @@ fn execute_callable_with_arg(
             ).map_err(|e| format!("{:?}", e))?;
             super::lambda_body::eval_lambda_body(
                 body,
+                params.return_type(),
                 &mut local_env,
                 &mut ctx.functions,
                 &mut ctx.classes,

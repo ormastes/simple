@@ -1109,6 +1109,182 @@ impl Lowerer {
     /// Also another type argument (`Result<i64, text>` for `Result<text, text>`,
     /// see `type_arguments_conflict`), and any other `Result` in an `early`
     /// return: only a `?` is judged by its error type alone.
+    /// Convert integer arms/payloads inside an optional-integer lambda result
+    /// (`if x > 1: x else: nil`, `match`, `Some(x)`) to the declared optional
+    /// integer type `expected` (with payload `target_int`), updating enclosing
+    /// control-expression types from the old optional integer type to `expected`.
+    /// Never converts floats to integers.
+    fn coerce_lambda_optional_int_value(
+        &self,
+        expr: HirExpr,
+        expected: TypeId,
+        target_int: TypeId,
+        ctx: &FunctionContext,
+    ) -> HirExpr {
+        let is_int = |ty: TypeId| matches!(self.module.types.get(ty), Some(HirType::Int { .. }));
+        let updated_ty = |current_ty: TypeId, has_target: bool, has_expected: bool| -> TypeId {
+            if has_expected {
+                return expected;
+            }
+            if let Some(opt_inner) = self.optional_declared_payload(current_ty) {
+                if is_int(opt_inner) && opt_inner != target_int {
+                    return expected;
+                }
+            }
+            if is_int(current_ty) && has_target {
+                return target_int;
+            }
+            if current_ty == TypeId::NIL && has_target {
+                return expected;
+            }
+            current_ty
+        };
+        let HirExpr { kind, mut ty } = expr;
+        match kind {
+            HirExprKind::LetIn { local_idx, value, body } => {
+                let body = Box::new(self.coerce_lambda_optional_int_value(*body, expected, target_int, ctx));
+                ty = updated_ty(ty, body.ty == target_int, body.ty == expected);
+                HirExpr {
+                    kind: HirExprKind::LetIn { local_idx, value, body },
+                    ty,
+                }
+            }
+            HirExprKind::If {
+                condition,
+                then_branch,
+                else_branch: Some(else_branch),
+            } => {
+                let then_branch = Box::new(self.coerce_lambda_optional_int_value(*then_branch, expected, target_int, ctx));
+                let else_branch = Box::new(self.coerce_lambda_optional_int_value(*else_branch, expected, target_int, ctx));
+                ty = updated_ty(
+                    ty,
+                    then_branch.ty == target_int || else_branch.ty == target_int,
+                    then_branch.ty == expected || else_branch.ty == expected,
+                );
+                HirExpr {
+                    kind: HirExprKind::If {
+                        condition,
+                        then_branch,
+                        else_branch: Some(else_branch),
+                    },
+                    ty,
+                }
+            }
+            HirExprKind::Block(mut stmts) => {
+                self.coerce_lambda_optional_int_tail(&mut stmts, expected, target_int, ctx);
+                let has_target = Self::stmts_tail_matches_type(&stmts, target_int);
+                let has_expected = Self::stmts_tail_matches_type(&stmts, expected);
+                ty = updated_ty(ty, has_target, has_expected);
+                HirExpr {
+                    kind: HirExprKind::Block(stmts),
+                    ty,
+                }
+            }
+            HirExprKind::UnsafeBlock {
+                mut statements,
+                capabilities,
+            } => {
+                self.coerce_lambda_optional_int_tail(&mut statements, expected, target_int, ctx);
+                let has_target = Self::stmts_tail_matches_type(&statements, target_int);
+                let has_expected = Self::stmts_tail_matches_type(&statements, expected);
+                ty = updated_ty(ty, has_target, has_expected);
+                HirExpr {
+                    kind: HirExprKind::UnsafeBlock {
+                        statements,
+                        capabilities,
+                    },
+                    ty,
+                }
+            }
+            HirExprKind::Call { func, mut args }
+                if args.len() == 1
+                    && matches!(
+                        &func.kind,
+                        HirExprKind::Global(name)
+                            if matches!(name.as_str(), "Some" | "Option::Some" | "Option.Some" | "Option_dot_Some")
+                    ) =>
+            {
+                let arg = args.remove(0);
+                let arg = if is_int(arg.ty) && arg.ty != target_int {
+                    HirExpr {
+                        kind: HirExprKind::Cast {
+                            expr: Box::new(arg),
+                            target: target_int,
+                        },
+                        ty: target_int,
+                    }
+                } else {
+                    arg
+                };
+                HirExpr {
+                    kind: HirExprKind::Call { func, args: vec![arg] },
+                    ty,
+                }
+            }
+            other => {
+                let leaf = HirExpr { kind: other, ty };
+                if is_int(leaf.ty)
+                    && leaf.ty != target_int
+                    && !self.is_slot_yielding_array_accessor(&leaf)
+                    && !self.suffix_guessed_return_types.contains(&leaf.ty)
+                    && !self.is_erased_runtime_value_expr(&leaf, Some(ctx))
+                {
+                    HirExpr {
+                        kind: HirExprKind::Cast {
+                            expr: Box::new(leaf),
+                            target: target_int,
+                        },
+                        ty: target_int,
+                    }
+                } else {
+                    leaf
+                }
+            }
+        }
+    }
+
+    fn coerce_lambda_optional_int_tail(
+        &self,
+        body: &mut [HirStmt],
+        expected: TypeId,
+        target_int: TypeId,
+        ctx: &FunctionContext,
+    ) {
+        match body.last_mut() {
+            Some(HirStmt::Expr(expr)) => {
+                let value = std::mem::replace(
+                    expr,
+                    HirExpr {
+                        kind: HirExprKind::Nil,
+                        ty: TypeId::NIL,
+                    },
+                );
+                *expr = self.coerce_lambda_optional_int_value(value, expected, target_int, ctx);
+            }
+            Some(HirStmt::If {
+                then_block,
+                else_block: Some(else_block),
+                ..
+            }) => {
+                self.coerce_lambda_optional_int_tail(then_block, expected, target_int, ctx);
+                self.coerce_lambda_optional_int_tail(else_block, expected, target_int, ctx);
+            }
+            _ => {}
+        }
+    }
+
+    fn stmts_tail_matches_type(stmts: &[HirStmt], target: TypeId) -> bool {
+        match stmts.last() {
+            Some(HirStmt::Expr(e)) => e.ty == target,
+            Some(HirStmt::If {
+                then_block,
+                else_block: Some(else_block),
+                ..
+            }) => Self::stmts_tail_matches_type(then_block, target) || Self::stmts_tail_matches_type(else_block, target),
+            _ => false,
+        }
+    }
+
     pub(in crate::hir::lower) fn lambda_result_value(
         &mut self,
         expr: HirExpr,
@@ -1122,6 +1298,38 @@ impl Lowerer {
         }
         self.reject_array_element_mismatch(expected, &expr, "the result of the lambda")?;
         self.reject_out_of_range_literal(expected, &expr, "the result of the lambda")?;
+        if !hir_expr_definitely_returns(&expr) {
+            let allows_nil = self.is_option_type(expected)
+                || matches!(
+                    self.module.types.get(expected),
+                    Some(HirType::Pointer {
+                        kind: PointerKind::RawConst | PointerKind::RawMut,
+                        ..
+                    })
+                );
+            if !allows_nil && Self::expr_has_nil_return_path(&expr, expected == TypeId::BOOL) {
+                let want = self.signature_type_name(expected);
+                return Err(LowerError::Unsupported(format!(
+                    "{LOWERING_TYPE_ERROR_TAG} type mismatch: lambda return type is declared `{want}` but returns `nil`; declare `-> {want}?` or return a value"
+                )));
+            }
+            if expected == TypeId::BOOL {
+                self.validate_bool_return_expr(&expr, ctx)?;
+            }
+            if let Some(expected_payload) = self.optional_declared_payload(expected) {
+                if !matches!(expected_payload, TypeId::ANY | TypeId::VOID | TypeId::NIL) {
+                    self.validate_optional_return_payload(expected, expected_payload, &expr, ctx)?;
+                }
+            }
+        }
+        if self.is_float_or_optional_float(expected) {
+            expr = self.coerce_return_float_value(expr, expected, ctx);
+        } else if let Some(target_int) = self
+            .optional_declared_payload(expected)
+            .filter(|&p| matches!(self.module.types.get(p), Some(HirType::Int { .. })))
+        {
+            expr = self.coerce_lambda_optional_int_value(expr, expected, target_int, ctx);
+        }
         let found = expr.ty;
         if self.fn_positions_unify(expected, found) {
             return Ok(expr);
@@ -2241,7 +2449,18 @@ impl Lowerer {
         let saved_local_fn_module_namespaces = self.local_fn_module_namespaces.clone();
         let saved_local_fn_global_scope = self.local_fn_saved_global_scope.take();
         let unit_scope = self.enter_lambda_unit_scope(params, ctx);
-        let body_result = self.lower_expr(body, ctx);
+        let body_result = if !matches!(body, Expr::DoBlock(_)) {
+            if let Some(bdd_stmts) = self.try_lower_bdd_assertion_in_lambda(body, ctx)? {
+                Ok(HirExpr {
+                    kind: HirExprKind::Block(bdd_stmts),
+                    ty: TypeId::NIL,
+                })
+            } else {
+                self.lower_expr(body, ctx)
+            }
+        } else {
+            self.lower_expr(body, ctx)
+        };
         Self::leave_lambda_unit_scope(unit_scope, ctx);
         let body_result = body_result.and_then(|expr| match lambda_body_expected {
             Some(expected_ret) => self.lambda_result_value(expr, expected_ret, false, ctx),
@@ -2302,6 +2521,11 @@ impl Lowerer {
                 && (self.is_optional_source_type(expected_ret) || hir_expr_definitely_returns(&body_hir))
             {
                 body_ty = expected_ret;
+            } else if body_ty == TypeId::ANY && self.is_optional_source_type(expected_ret) {
+                // `Some(x)` and `if cond: Some(x) else: nil` lower with `TypeId::ANY`;
+                // preserve the declared `T?` on the lambda's function type so callers
+                // unbox `f(x) ?? default` with the payload's real representation.
+                body_ty = expected_ret;
             } else if !self.fn_position_is_open(body_ty) && !self.fn_positions_unify(expected_ret, body_ty) {
                 ctx.uninferred_locals.retain(|index, _| *index < saved_locals_len);
                 ctx.local_map = saved_local_map;
@@ -2346,6 +2570,91 @@ impl Lowerer {
             kind: HirExprKind::Lambda {
                 params: param_info,
                 param_local_indices,
+                body: body_hir,
+                captures,
+            },
+            ty,
+        })
+    }
+
+    /// Lower a zero-argument BDD `before_each` / `after_each` hook lambda so its
+    /// body runs through statement-level BDD lowering (`expect`, `fail`, etc.)
+    /// rather than expression-only `lower_do_block`, while keeping full closure
+    /// capture analysis and lexical isolation identical to `lower_lambda`.
+    pub(in crate::hir::lower) fn lower_bdd_hook_lambda(
+        &mut self,
+        body: &Expr,
+        capture_all: bool,
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<HirExpr> {
+        // Capture strictly from live lexical bindings in `ctx.local_map`, NOT
+        // dead/shadowed slots remaining in `ctx.locals` from earlier sibling
+        // `describe`/`it` blocks or lambdas.
+        let mut captures: Vec<usize> = if capture_all {
+            ctx.local_map.values().copied().collect()
+        } else {
+            let used_vars = collect_used_identifiers(body);
+            ctx.local_map
+                .iter()
+                .filter(|(name, _)| used_vars.contains(name.as_str()))
+                .map(|(_, &idx)| idx)
+                .collect()
+        };
+        captures.sort_unstable();
+        captures.dedup();
+
+        let saved_locals_len = ctx.locals.len();
+        let saved_local_map = ctx.local_map.clone();
+        let prev_expected = self.expected_target_type.take();
+        let prev_value_tail = self.value_tail_match.take();
+        let prev_lambda_return_expected = std::mem::replace(&mut ctx.lambda_return_expected, Some(None));
+        let prev_lambda_return_declared = std::mem::replace(&mut ctx.lambda_return_declared, false);
+        let saved_presence_guarded = std::mem::take(&mut ctx.presence_guarded);
+        let saved_presence_guarded_places = std::mem::take(&mut ctx.presence_guarded_places);
+        let saved_local_fn_import_bindings = self.local_fn_import_bindings.clone();
+        let saved_local_fn_glob_sources = self.local_fn_glob_sources.clone();
+        let saved_local_fn_module_namespaces = self.local_fn_module_namespaces.clone();
+
+        let body_result = (|| -> LowerResult<Vec<HirStmt>> {
+            let mut stmts = Vec::new();
+            if let Expr::DoBlock(body_stmts) = body {
+                for stmt in body_stmts {
+                    stmts.extend(self.lower_node(stmt, ctx)?);
+                }
+            } else if let Some(bdd_stmts) = self.try_lower_bdd_statement(body, ctx)? {
+                stmts.extend(bdd_stmts);
+            } else {
+                let expr_hir = self.lower_expr(body, ctx)?;
+                stmts.push(HirStmt::Expr(expr_hir));
+            }
+            Ok(stmts)
+        })();
+
+        self.local_fn_import_bindings = saved_local_fn_import_bindings;
+        self.local_fn_glob_sources = saved_local_fn_glob_sources;
+        self.local_fn_module_namespaces = saved_local_fn_module_namespaces;
+        ctx.presence_guarded = saved_presence_guarded;
+        ctx.presence_guarded_places = saved_presence_guarded_places;
+        ctx.lambda_return_expected = prev_lambda_return_expected;
+        ctx.lambda_return_declared = prev_lambda_return_declared;
+        self.value_tail_match = prev_value_tail;
+        self.expected_target_type = prev_expected;
+        ctx.uninferred_locals.retain(|index, _| *index < saved_locals_len);
+        ctx.local_map = saved_local_map;
+
+        let stmts = body_result?;
+        let body_hir = Box::new(HirExpr {
+            kind: HirExprKind::Block(stmts),
+            ty: TypeId::NIL,
+        });
+        let ty = self.module.types.register(HirType::Function {
+            params: vec![],
+            ret: TypeId::NIL,
+        });
+        Ok(HirExpr {
+            kind: HirExprKind::Lambda {
+                params: vec![],
+                param_local_indices: vec![],
                 body: body_hir,
                 captures,
             },
@@ -5697,6 +6006,12 @@ impl Lowerer {
                         false,
                     );
                 }
+                if let Some(bdd_stmts) = self.try_lower_bdd_assertion_in_lambda(expr, ctx)? {
+                    return Ok(HirExpr {
+                        kind: HirExprKind::Block(bdd_stmts),
+                        ty: TypeId::NIL,
+                    });
+                }
                 return self.lower_expr(expr, ctx);
             }
         }
@@ -5746,9 +6061,14 @@ impl Lowerer {
                         block_stmts.extend(lowered);
                     }
                     simple_parser::ast::Node::Expression(expr) => {
-                        let expr = self.lower_expr(expr, ctx)?;
-                        result_ty = expr.ty;
-                        block_stmts.push(crate::hir::HirStmt::Expr(expr));
+                        if let Some(bdd_stmts) = self.try_lower_bdd_assertion_in_lambda(expr, ctx)? {
+                            result_ty = TypeId::NIL;
+                            block_stmts.extend(bdd_stmts);
+                        } else {
+                            let expr = self.lower_expr(expr, ctx)?;
+                            result_ty = expr.ty;
+                            block_stmts.push(crate::hir::HirStmt::Expr(expr));
+                        }
                     }
                     simple_parser::ast::Node::Return(ret_stmt) => {
                         // S70 root cause (native-smoke-matrix `match_value_position_return`):

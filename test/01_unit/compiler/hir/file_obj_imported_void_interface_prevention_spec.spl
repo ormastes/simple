@@ -1,0 +1,166 @@
+# @cover src/compiler/80.driver/cache/module_surface_skeleton_v1.spl
+# @cover src/compiler/80.driver/driver_mir_shard_hir_residency_v1.spl
+# @cover src/compiler/80.driver/driver_worker_surface_closure_v1.spl
+# @cover src/compiler/80.driver/cache/module_artifacts_v1.spl
+# @cover src/compiler/20.hir/hir_lowering/module_surface_declarations.spl
+# @req REQ-SSPEC-UNIT
+"""
+# File->Obj Worker Boundary: Imported Untyped Methods Across Skeleton Surface & Interface-Only HIR
+
+Discriminating prevention spec for `native_importer_takes_value_of_function_without_result_2026-12-31`
+across the multi-module `file->obj` worker boundary (`module_surface_skeleton_v1`
++ `hir_module_interface_only_v1`):
+1. Untyped value-returning methods (`Buf.read`, `Buf.give`, `Buf.tail_call`)
+   must NOT be misclassified as `inferred_unit_return_v1 = true` when the
+   provider module surface is built from `module_surface_skeleton_v1`.
+2. Provably void untyped methods (`Buf.plain`, `Buf.bare_ret`) MUST remain
+   `inferred_unit_return_v1 = true` and emit `W-UNIT-VALUE-USED` (exact count=2,
+   never 5) when lowered against skeleton surface + interface-only provider HIR.
+3. Explicitly typed methods (`-> i64`) continue to be blanked to
+   `pass_do_nothing` in `module_surface_skeleton_v1`, while untyped functions
+   whose parameter list contains `->` (e.g., `cb: fn() -> i64`) keep their body.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.driver.cache.module_surface_skeleton_v1.{module_surface_skeleton_v1}
+use compiler.driver.cache.module_artifacts_v1.{MODULE_TLDR_COMPANION_HEADER_V1}
+use compiler.driver.driver_mir_shard_hir_residency_v1.{hir_module_interface_only_v1}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface, ModuleSurfaceCallable}
+use compiler.hir.hir_types.{HirTypeKind}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+val PREV_LIB_SRC =
+    "pub fn helper_num(x: i64) -> i64:\n" +
+    "    x * 10\n\n" +
+    "pub class Buf:\n" +
+    "    n: i64\n" +
+    "    me plain(x: i64):\n" +
+    "        self.n = x\n" +
+    "    me bare_ret(x: i64):\n" +
+    "        self.n = x\n" +
+    "        return\n" +
+    "    fn read():\n" +
+    "        self.n\n" +
+    "    fn give(x: i64):\n" +
+    "        self.n + x\n" +
+    "    fn tail_call(x: i64):\n" +
+    "        helper_num(x)\n"
+
+val PREV_MAIN_SRC =
+    "use void_skel_prev_lib.\{Buf\}\n\n" +
+    "fn main() -> i64:\n" +
+    "    var b = Buf(n: 3)\n" +
+    "    val u1 = b.plain(4)\n" +
+    "    val u2 = b.bare_ret(5)\n" +
+    "    val r = b.read()\n" +
+    "    val g = b.give(2)\n" +
+    "    val t = b.tail_call(6)\n" +
+    "    print \"\{u1\} \{u2\} \{r\} \{g\} \{t\}\"\n" +
+    "    0\n"
+
+fn find_impl_method(surface: ModuleSurface, method_name: text) -> ModuleSurfaceCallable?:
+    for imp in surface.impls:
+        if imp.methods.contains_key(method_name):
+            return Some(imp.methods[method_name])
+    None
+
+describe "File->obj worker boundary: imported untyped methods (B12 prevention)":
+    it "keeps untyped method bodies intact and emits exact W-UNIT-VALUE-USED count=2 across skeleton + interface-only HIR":
+        step("Build surfaces from module_surface_skeleton_v1 and lower provider HIR through hir_module_interface_only_v1")
+        val names = ["void_skel_prev_lib", "void_skel_prev_main"]
+        val sources = [PREV_LIB_SRC, PREV_MAIN_SRC]
+        var skel_modules: Dict<text, ParserModule> = {}
+        var full_modules: Dict<text, ParserModule> = {}
+        var files: [SourceFile] = []
+        for i in 0..2:
+            val skel_text = module_surface_skeleton_v1(sources[i])
+            skel_modules[names[i]] = parse_full_frontend(skel_text, names[i] + ".spl", names[i], Logger(level: 0))
+            full_modules[names[i]] = parse_full_frontend(sources[i], names[i] + ".spl", names[i], Logger(level: 0))
+            files.push(SourceFile(path: names[i] + ".spl", content: sources[i], module_name: names[i]))
+        val surfaces = module_surfaces_from_modules(skel_modules, files).unwrap()
+        var lib_surface: ModuleSurface = surfaces.surfaces[0]
+        for s in surfaces.surfaces:
+            if s.logical_name == "void_skel_prev_lib":
+                lib_surface = s
+        expect(find_impl_method(lib_surface, "plain").unwrap().inferred_unit_return_v1).to_equal(true)
+        expect(find_impl_method(lib_surface, "bare_ret").unwrap().inferred_unit_return_v1).to_equal(true)
+        expect(find_impl_method(lib_surface, "read").unwrap().inferred_unit_return_v1).to_equal(false)
+        expect(find_impl_method(lib_surface, "give").unwrap().inferred_unit_return_v1).to_equal(false)
+        expect(find_impl_method(lib_surface, "tail_call").unwrap().inferred_unit_return_v1).to_equal(false)
+
+        var full_hirs: [HirModule] = []
+        for name in names:
+            var lowering = hirlowering_for_module(name, surfaces)
+            val hir = lowering.lower_module(full_modules[name])
+            var hir_fatals: [text] = []
+            for err in lowering.errors:
+                if not err.message.starts_with("[W-"):
+                    hir_fatals.push(err.message)
+            expect(hir_fatals).to_equal([])
+            full_hirs.push(hir)
+        # Skeleton blanking of `helper_num` shifts byte offsets (`span.start`)
+        # of every subsequent declaration while preserving `(line, col)`.
+        # Both provider HIR lowering and the importer surface must agree on
+        # `i64` for `Buf.read` / `Buf.give` / `Buf.tail_call` (never `Any` on
+        # the provider vs `i64` on the importer, which leaked tagged 5<<3=40
+        # and 7<<3=56 words across separate file->obj units).
+        var lib_fn_ret_kinds: Dict<text, text> = {}
+        for fn_key in full_hirs[0].functions.keys():
+            val hfn = full_hirs[0].functions[fn_key]
+            val ktext = match hfn.return_type.kind:
+                case HirTypeKind.Int(64, true): "i64"
+                case HirTypeKind.Unit: "unit"
+                case HirTypeKind.Any: "any"
+                case _: "other"
+            lib_fn_ret_kinds[hfn.name] = ktext
+        expect(lib_fn_ret_kinds["plain"]).to_equal("unit")
+        expect(lib_fn_ret_kinds["bare_ret"]).to_equal("unit")
+        expect(lib_fn_ret_kinds["read"]).to_equal("i64")
+        expect(lib_fn_ret_kinds["give"]).to_equal("i64")
+        expect(lib_fn_ret_kinds["tail_call"]).to_equal("i64")
+        val (iface_lib_hir, dropped) = hir_module_interface_only_v1(full_hirs[0], true)
+        expect(dropped).to_be_greater_than(0)
+        val worker_providers = [iface_lib_hir, full_hirs[1]]
+        var prescan: Dict<text, HirModule> = {}
+        prescan["void_skel_prev_lib"] = iface_lib_hir
+        prescan["void_skel_prev_main"] = full_hirs[1]
+        var mir_lowering = MirLowering.new(full_hirs[1].symbols)
+        for name in names:
+            mir_lowering.prescan_module_struct_names(prescan, name)
+        val _mir = mir_lowering.lower_module(full_hirs[1], worker_providers, true)
+        var mir_fatals: [text] = []
+        for err in mir_lowering.errors:
+            if err.fatal:
+                mir_fatals.push(err.message)
+        expect(mir_fatals).to_equal([])
+        var unit_warns: [text] = []
+        for adv in mir_lowering.mir_advisories:
+            if adv.message.starts_with("W-UNIT-VALUE-USED"):
+                unit_warns.push(adv.message)
+        expect(unit_warns.len()).to_equal(2)
+        expect(unit_warns[0]).to_contain("`plain`")
+        expect(unit_warns[1]).to_contain("`bare_ret`")
+
+    it "still blanks typed fn/method bodies while keeping untyped callback-param headers and bumped companion header":
+        step("Verify typed bodies stay blanked while untyped headers with fn() -> T params keep their body")
+        val src =
+            "pub fn typed_add(x: i64) -> i64:\n" +
+            "    x + 1\n\n" +
+            "pub fn untyped_cb(cb: fn(i64) -> i64, x: i64):\n" +
+            "    cb(x)\n\n" +
+            "pub fn untyped_comment(x: i64): # -> i64\n" +
+            "    x * 2\n"
+        val skel = module_surface_skeleton_v1(src)
+        expect(skel).to_contain("    pass_do_nothing")
+        expect(skel.contains("x + 1")).to_equal(false)
+        expect(skel).to_contain("    cb(x)")
+        expect(skel).to_contain("    x * 2")
+        expect(MODULE_TLDR_COMPANION_HEADER_V1).to_equal("simple-tldr-companion: 9")

@@ -1,0 +1,144 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/struct_refill_v2.spl
+"""
+# A store through a list or dict parameter keeps the elements others still hold
+
+`fn put(mut xs: [S], e: S): xs[0] = e` cannot see what its caller did with the
+list before. The results of `slice`, `filter`, `+`, `map`, `first`, `get` and
+`values` share the element blocks, so the store must put a new block in the slot
+and leave the old one alone.
+
+A function that returns an element of its dict or list parameter as `S?` lends
+the block to its caller: the caller must not free or overwrite it.
+
+Each program prints what the interpreter prints.
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_set}
+use test.helpers.native_program_run.{native_program_output}
+
+val PARAM_STORE_TYPES = r"""struct S:
+    a: i64
+    t: text
+
+class R:
+    xs: [S]
+    d: Dict<text, S>
+
+fn mk(k: i64) -> S: S(a: k, t: "t{k}")
+fn src(k: i64) -> [S]: [mk(k), mk(k + 1), mk(k + 2)]
+fn shw(s: S) -> text: "{s.a}/{s.t}"
+fn put(mut xs: [S], e: S):
+    xs[0] = e
+fn putd(mut d: Dict<text, S>, e: S):
+    d["a"] = e
+fn pad() -> i64:
+    var ks: [S] = []
+    for i in 0..8:
+        ks.push(S(a: 900 + i, t: "pad{i}"))
+    ks[2].a
+"""
+
+val LIST_PROGRAM = PARAM_STORE_TYPES + r"""
+fn main() -> i64:
+    var xs: [S] = src(1)
+    val a = xs.slice(0, 2)
+    val b = xs.filter(\x: x.a < 3)
+    val c = xs + [mk(9)]
+    val m = xs.map(\x: x)
+    val f = xs.first()
+    val g = xs.get(0)
+    val h = xs[0:2]
+    put(xs, mk(61))
+    val z = pad()
+    print "parts {shw(a[0])} {shw(b[0])} {shw(c[0])} {shw(m[0])} {shw(h[0])}"
+    print "options {shw(f.unwrap())} {shw(g.unwrap())}"
+    print "list {shw(xs[0])} {shw(xs[1])} {z}"
+    0
+"""
+
+val FIELD_PROGRAM = PARAM_STORE_TYPES + r"""
+fn main() -> i64:
+    val r = R(xs: src(1), d: {"a": mk(4)})
+    val a = r.xs.first()
+    val t = (r.xs[0], 1)
+    put(r.xs, mk(62))
+    val v = r.d.values()
+    putd(r.d, mk(65))
+    val z = pad()
+    print "held {shw(a.unwrap())} {shw(t.0)} {shw(v[0])} {z}"
+    print "fields {shw(r.xs[0])} {shw(r.d["a"])}"
+    0
+"""
+
+val DICT_PROGRAM = PARAM_STORE_TYPES + r"""
+fn main() -> i64:
+    var d: Dict<text, S> = {"a": mk(1), "b": mk(2)}
+    val a = d.values()
+    val b = d.get("a")
+    val c = d
+    putd(d, mk(63))
+    val z = pad()
+    print "held {shw(a[0])} {shw(b.unwrap())} {shw(c["a"])} {z}"
+    print "dict {shw(d["a"])} {shw(d["b"])}"
+    0
+"""
+
+val RETURN_PROGRAM = PARAM_STORE_TYPES + r"""
+fn dfind(d: Dict<text, S>, k: text) -> S?:
+    if d.has(k): return d[k]
+    nil
+fn lfind(xs: [S], k: i64) -> S?:
+    for i in 0..xs.len():
+        if xs[i].a == k: return xs[i]
+    nil
+fn from_dict() -> text:
+    var d: Dict<text, S> = {"a": mk(1), "b": mk(2)}
+    val a = dfind(d, "a")
+    val b = dfind(d, "b")
+    d["b"] = mk(52)
+    d.clear()
+    val z = pad()
+    "{shw(a.unwrap())} {shw(b.unwrap())} {z}"
+fn from_list() -> text:
+    var xs: [S] = [mk(1), mk(2)]
+    val a = lfind(xs, 1)
+    val b = lfind(xs, 2)
+    xs[1] = mk(52)
+    xs.clear()
+    val z = pad()
+    "{shw(a.unwrap())} {shw(b.unwrap())} {z}"
+fn main() -> i64:
+    print "dict {from_dict()}"
+    print "list {from_list()}"
+    0
+"""
+
+describe "Store through a list or dict parameter":
+    it "keeps elements held by an earlier result on the caller's list":
+        env_set("SIMPLE_MEM_HARDEN", "1")
+        val out = native_program_output(LIST_PROGRAM, "param_store_list")
+        expect(out).to_contain("parts 1/t1 1/t1 1/t1 1/t1 1/t1\n")
+        expect(out).to_contain("options 1/t1 1/t1\n")
+        expect(out).to_contain("list 61/t61 2/t2 902\n")
+
+    it "keeps elements held from a class field":
+        env_set("SIMPLE_MEM_HARDEN", "1")
+        val out = native_program_output(FIELD_PROGRAM, "param_store_field")
+        expect(out).to_contain("held 1/t1 1/t1 4/t4 902\n")
+        expect(out).to_contain("fields 62/t62 65/t65\n")
+
+    it "keeps values held by an earlier result on the caller's dict":
+        env_set("SIMPLE_MEM_HARDEN", "1")
+        val out = native_program_output(DICT_PROGRAM, "param_store_dict")
+        expect(out).to_contain("held 1/t1 1/t1 1/t1 902\n")
+        expect(out).to_contain("dict 63/t63 2/t2\n")
+
+    it "keeps an element returned as an optional from a parameter":
+        env_set("SIMPLE_MEM_HARDEN", "1")
+        val out = native_program_output(RETURN_PROGRAM, "param_element_return")
+        expect(out).to_contain("dict 1/t1 2/t2 902\n")
+        expect(out).to_contain("list 1/t1 2/t2 902\n")

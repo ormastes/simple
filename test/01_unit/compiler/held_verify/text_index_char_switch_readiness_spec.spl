@@ -5,7 +5,7 @@
 # 1. HIR staged char diagnostics (`W-CHAR-INT-CONTEXT` / `W-CHAR-CONDITION`)
 #    are wired cleanly and promote cleanly under env/safety-profile overrides.
 # 2. Safe explicit char/byte conversions maintain runtime semantics parity.
-# 3. `50.mir` defaults `text[i]` -> `rt_string_index_char` + `MirTypeKind.Char`
+# 3. `50.mir` with SIMPLE_TEXT_INDEX_CHAR=1 lowers `text[i]` -> `rt_string_index_char` + `MirTypeKind.Char`
 #    (while `SIMPLE_TEXT_INDEX_CHAR=0` rolls back to `rt_index_get` + `Opaque("str")`)
 #    and `chr()` emits `rt_char_from_code`.
 # 4. Lexer (`10.frontend/core/lexer_struct.spl`) and `20.hir` stay free of
@@ -156,14 +156,14 @@ describe "text[i] -> char compiler codegen switch readiness":
             expect(char.from_code(55)).to_equal('7')
             expect(char.from_code(233)).to_equal('é')
 
-    context "default-ON MIR text[i] -> Char codegen and rollback readiness":
-        it "emits rt_string_index_char by default while chr() emits rt_char_from_code and 0 rolls back to rt_index_get":
+    context "opt-in MIR text[i] -> Char codegen and rollback readiness":
+        it "emits rt_string_index_char on 1 while chr() emits rt_char_from_code; unset and 0 keep rt_index_get":
             val mir_src = "fn peek_and_chr(s: text, i: i64, c: i64) -> text:\n" +
                 "    val a = s[i]\n" +
                 "    val b = c.chr()\n" +
                 "    b\n"
             val prev = env_get("SIMPLE_TEXT_INDEX_CHAR")
-            val _s_def = env_set("SIMPLE_TEXT_INDEX_CHAR", "")
+            val _s_on = env_set("SIMPLE_TEXT_INDEX_CHAR", "1")
             val callees = hv_char_callee_names(mir_src)
             expect(callees.contains("rt_string_index_char")).to_equal(true)
             expect(callees.contains("rt_index_get")).to_equal(false)
@@ -173,6 +173,10 @@ describe "text[i] -> char compiler codegen switch readiness":
             val rollback_callees = hv_char_callee_names(mir_src)
             expect(rollback_callees.contains("rt_index_get")).to_equal(true)
             expect(rollback_callees.contains("rt_string_index_char")).to_equal(false)
+            val _s_unset = env_set("SIMPLE_TEXT_INDEX_CHAR", "")
+            val default_callees = hv_char_callee_names(mir_src)
+            expect(default_callees.contains("rt_index_get")).to_equal(true)
+            expect(default_callees.contains("rt_string_index_char")).to_equal(false)
             val _s_rest = env_set("SIMPLE_TEXT_INDEX_CHAR", prev)
 
             val dispatch_src = ((file_read("src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl")) + "\n" + (file_read("src/compiler/50.mir/_MirLoweringExpr/expr_field_provenance_v1.spl")) + "\n" + (file_read("src/compiler/50.mir/_MirLoweringExpr/expr_optional_coalesce_v1.spl")) + "\n" + (file_read("src/compiler/50.mir/_MirLoweringExpr/expr_equality_and_boxing_v1.spl")) + "\n" + (file_read("src/compiler/50.mir/_MirLoweringExpr/expr_runtime_decode_v1.spl")) + "\n" + (file_read("src/compiler/50.mir/_MirLoweringExpr/expr_string_interp_v1.spl")) + "\n" + (file_read("src/compiler/50.mir/_MirLoweringExpr/expr_enum_dict_interp_v1.spl")) + "\n" + (file_read("src/compiler/50.mir/_MirLoweringExpr/expr_call_return_v1.spl")) + "\n" + (file_read("src/compiler/50.mir/_MirLoweringExpr/expr_index_return_match_v1.spl")) + "\n" + (file_read("src/compiler/50.mir/_MirLoweringExpr/expr_casts_and_units_v1.spl")) + "\n" + (file_read("src/compiler/50.mir/_MirLoweringExpr/expr_binary_ops_v1.spl")))

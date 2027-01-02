@@ -40,7 +40,7 @@ pub(super) fn eval_control_expr(
             params,
             body,
             move_mode,
-            ..
+            return_type,
         } => {
             let names: Vec<String> = params.iter().map(|LambdaParam { name, .. }| name.clone()).collect();
             if std::env::var("SIMPLE_DEBUG_LAMBDA_SYNC").is_ok() {
@@ -101,7 +101,11 @@ pub(super) fn eval_control_expr(
                 Vec::new()
             };
             Ok(Some(Value::Lambda {
-                params: Arc::new(crate::value::LambdaParams::new(names, defaults)),
+                params: Arc::new(crate::value::LambdaParams::with_return_type(
+                    names,
+                    defaults,
+                    return_type.as_deref().cloned(),
+                )),
                 body: body.clone(),
                 env: captured_env,
             }))

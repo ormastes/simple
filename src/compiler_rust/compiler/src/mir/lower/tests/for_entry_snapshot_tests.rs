@@ -226,27 +226,36 @@ fn return_out_of_a_copied_walk_in_a_lambda_body_releases_the_copy() {
     assert_eq!(jit_copy_free(source), (2, 4));
 }
 
-/// The reader shortcut is for a local only: a callee can change a global, or
-/// a field of an object it is also given, by another route.
+/// A callee that writes nothing leaves a global or a field alone too; one that
+/// changes the array by another route does not.
 #[test]
-fn body_that_hands_a_global_or_a_field_to_a_reader_walks_a_released_copy() {
-    let reader = "fn peek(b: [i64], i: i64) -> i64:\n    b[i]\n\n";
-    let with = |it: &str, body: &str| format!("{reader}{}", loop_over(it, body));
-    assert_eq!(jit_copy_free(&with("g_arr", "        acc = acc + x + peek(g_arr, 0)\n")), (1, 1));
-    assert_eq!(jit_copy_free(&with("h.xs", "        acc = acc + x + peek(h.xs, 0)\n")), (1, 1));
+fn body_that_hands_a_global_or_a_field_to_a_reader_walks_it_in_place() {
+    let callees = "fn peek(b: [i64], i: i64) -> i64:\n    b[i]\n\nfn grow_global(b: [i64]) -> i64:\n    g_arr.push(1)\n    b.len()\n\nfn grow_field(b: [i64], o: Holder) -> i64:\n    o.xs.push(1)\n    b.len()\n\n";
+    let with = |it: &str, body: &str| format!("{callees}{}", loop_over(it, body));
+    assert_eq!(jit_copy_free(&with("g_arr", "        acc = acc + x + peek(g_arr, 0)\n")), (0, 0));
+    assert_eq!(jit_copy_free(&with("h.xs", "        acc = acc + x + peek(h.xs, 0)\n")), (0, 0));
+    assert_eq!(jit_copy_free(&with("g_arr", "        acc = acc + x + grow_global(g_arr)\n")), (1, 1));
+    // The call copies `h.xs` for its first argument, in a loop or not; the loop adds its own copy and release.
+    let call = "fn f(p: [i64], h: Holder) -> i64:\n    grow_field(h.xs, h) + h.xs.len()\n";
+    assert_eq!(jit_copy_free(&format!("{callees}{call}")), (1, 0));
+    assert_eq!(jit_copy_free(&with("h.xs", "        acc = acc + x + grow_field(h.xs, h)\n")), (2, 1));
 }
 
-/// The reader shortcut needs every other argument to be a scalar: an object
-/// or a closure handed along can carry a second route to the same array.
+/// An object handed along can carry a second route to the same array, and a
+/// closure can run anything: only a callee that uses neither is harmless.
 #[test]
-fn body_that_hands_its_array_and_a_heap_value_to_a_reader_walks_a_released_copy() {
-    let readers = "fn peek(b: [i64], i: i64) -> i64:\n    b[i]\n\nfn peek_with(b: [i64], o: Holder) -> i64:\n    b.len() + o.n\n\nfn peek_fn(b: [i64], g: fn(i64) -> i64) -> i64:\n    b.len()\n\n";
-    let with = |body: &str| format!("{readers}{}", loop_over("p", body));
-    assert_eq!(jit_copy_free(&with("        acc = acc + x + peek(p, 0)\n")), (0, 0));
-    assert_eq!(jit_copy_free(&with("        acc = acc + x + peek_with(p, h)\n")), (1, 1));
+fn body_that_hands_its_array_and_a_heap_value_to_a_callee_copies_when_it_may_write() {
+    let callees = "fn peek_with(b: [i64], o: Holder) -> i64:\n    b.len() + o.n\n\nfn grow_with(b: [i64], o: Holder) -> i64:\n    o.xs.push(1)\n    b.len()\n\nfn call_fn(b: [i64], g: fn(i64) -> i64) -> i64:\n    b.len() + g(1)\n\n";
+    let with = |body: &str| format!("{callees}{}", loop_over("p", body));
+    assert_eq!(jit_copy_free(&with("        acc = acc + x + peek_with(p, h)\n")), (0, 0));
+    // `p` may be `h.xs`, so `f` copies it on entry, in a loop or not; the loop adds its own copy and release.
+    let call = "fn f(p: [i64], h: Holder) -> i64:\n    grow_with(p, h) + p.len()\n";
+    assert_eq!(jit_copy_free(&format!("{callees}{call}")), (1, 0));
+    assert_eq!(jit_copy_free(&with("        acc = acc + x + grow_with(p, h)\n")), (2, 1));
+    // The same two copies: `call_fn` runs a closure, which may write `p`.
     assert_eq!(
-        jit_copy_free(&with("        val g = \\k: k + 1\n        acc = acc + x + peek_fn(p, g)\n")),
-        (1, 1)
+        jit_copy_free(&with("        val g = \\k: k + 1\n        acc = acc + x + call_fn(p, g)\n")),
+        (2, 1)
     );
 }
 
@@ -828,5 +837,199 @@ fn val_field_alias(h: H, other: H) -> i64:
         assert!(count_agg_copy(mir, "local_ps_alias") >= 1, "{lane} local_ps_alias AggregateCopy");
         // `val q = h.p` followed by `other.p.x = 7` keeps its struct copy.
         assert!(count_agg_copy(mir, "val_field_alias") >= 1, "{lane} val_field_alias AggregateCopy");
+    }
+}
+
+/// Regression: `compiled_loop_element_shows_inner_list_write_2026-12-31`.
+/// A `for` loop whose body mutates an inner list (or a record's list field)
+/// through the iterated collection or an alias must emit an outlined deep
+/// entry snapshot (`__spl_copy_container_ty_`) plus `rt_array_free` on both
+/// JIT and hosted native, while read-only loops, outer-only writes
+/// (`rows[1] = [9]`, `rows.push([3])`), and scalar-only element field writes
+/// (`ps[0].n = 5`) stay off the deep-copy helper.
+#[test]
+fn for_loop_inner_list_writes_deep_snapshot_only_when_needed() {
+    let src = r#"struct P:
+    n: i64
+    data: [i64]
+
+class H:
+    rows: [[i64]]
+    ps: [P]
+
+class Third:
+    h: H
+    me poke():
+        self.h.ps[0].data.push(5)
+
+fn row_push() -> i64:
+    var rows = [[1], [2]]
+    var acc = 0
+    for r in rows:
+        acc = acc * 10 + r.len()
+        rows[1].push(5)
+    acc
+
+fn row_index_assign() -> i64:
+    var rows = [[1], [2]]
+    var acc = 0
+    for r in rows:
+        acc = acc * 10 + r[0]
+        rows[1][0] = 9
+    acc
+
+fn rec_list_push() -> i64:
+    var ps = [P(n: 1, data: [1])]
+    var acc = 0
+    for p in ps:
+        ps[0].data.push(5)
+        acc = acc + p.data.len()
+    acc
+
+fn field_alias_row_push(h: H, other: H) -> i64:
+    var acc = 0
+    for r in h.rows:
+        other.rows[1].push(5)
+        acc = acc * 10 + r.len()
+    acc
+
+fn field_alias_rec_push(h: H, other: H) -> i64:
+    var acc = 0
+    for p in h.ps:
+        other.ps[0].data.push(5)
+        acc = acc + p.data.len()
+    acc
+
+fn third_poke_rec_push(h: H, third: Third) -> i64:
+    var acc = 0
+    for p in h.ps:
+        third.poke()
+        acc = acc + p.data.len()
+    acc
+
+fn read_only_rows() -> i64:
+    var rows = [[1], [2]]
+    var acc = 0
+    for r in rows:
+        acc = acc + r.len()
+    acc
+
+fn outer_replace_only() -> i64:
+    var rows = [[1], [2]]
+    var acc = 0
+    for r in rows:
+        acc = acc + r.len()
+        rows[1] = [9, 8]
+    acc
+
+fn outer_push_only() -> i64:
+    var rows = [[1], [2]]
+    var acc = 0
+    for r in rows:
+        acc = acc + r.len()
+        rows.push([9])
+    acc
+
+fn scalar_field_only() -> i64:
+    var ps = [P(n: 1, data: [1])]
+    var acc = 0
+    for p in ps:
+        ps[0].n = 9
+        acc = acc + p.n
+    acc
+
+fn tuple_elem_inner_push() -> i64:
+    var pairs: [(i64, [i64])] = [(10, [1]), (20, [2])]
+    var acc = 0
+    for pr in pairs:
+        pairs[1].1.push(5)
+        acc = acc * 10 + pr.1.len()
+    acc
+
+fn slot_accessor_last_push() -> i64:
+    var rows = [[1], [2]]
+    var acc = 0
+    for r in rows:
+        rows.last().push(5)
+        acc = acc * 10 + r.len()
+    acc
+
+fn slot_accessor_first_unwrap_push() -> i64:
+    var rows = [[1], [2]]
+    var acc = 0
+    for r in rows:
+        rows.first().unwrap().push(5)
+        acc = acc * 10 + r.len()
+    acc
+
+fn target_side_inner_pop(out: [i64]) -> i64:
+    var rows = [[1, 0], [2, 1]]
+    var acc = 0
+    for r in rows:
+        out[rows[1].pop()] = 42
+        acc = acc * 10 + r.len()
+    acc
+"#;
+    let mut parser = Parser::new(src);
+    let ast = parser.parse().expect("parse failed");
+    let mut hir_lowerer = hir::Lowerer::new();
+    hir_lowerer.set_strict_mode(false);
+    let hir_module = hir_lowerer.lower_module(&ast).expect("hir lower failed");
+    let jit_mir = lower_to_mir_jit(&hir_module).expect("jit mir failed");
+    let native_mir = crate::mir::lower::lower_to_mir_full_with_file_and_word_lane(
+        &hir_module,
+        crate::mir::ContractMode::All,
+        None,
+        false,
+        None,
+        true,
+        false,
+    )
+    .expect("hosted native mir failed");
+
+    let count_call = |mir: &MirModule, func_name: &str, callee: &str| -> usize {
+        let f = mir.functions.iter().find(|f| f.name == func_name).unwrap();
+        f.blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter(|i| matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name(callee)))
+            .count()
+    };
+    let count_deep_helper = |mir: &MirModule, func_name: &str| -> usize {
+        let f = mir.functions.iter().find(|f| f.name == func_name).unwrap();
+        f.blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter(|i| matches!(i, MirInst::Call { target, .. } if target.name().contains("__spl_copy_container_ty_")))
+            .count()
+    };
+
+    for (lane, mir) in [("jit", &jit_mir), ("hosted_native", &native_mir)] {
+        for name in [
+            "row_push",
+            "row_index_assign",
+            "rec_list_push",
+            "field_alias_row_push",
+            "field_alias_rec_push",
+            "third_poke_rec_push",
+            "tuple_elem_inner_push",
+            "slot_accessor_last_push",
+            "slot_accessor_first_unwrap_push",
+            "target_side_inner_pop",
+        ] {
+            assert_eq!(count_deep_helper(mir, name), 1, "{lane} {name} must deep-snapshot");
+            assert_eq!(count_call(mir, name, "rt_array_free"), 1, "{lane} {name} must release outer snapshot");
+        }
+        assert_eq!(count_deep_helper(mir, "read_only_rows"), 0, "{lane} read_only_rows no deep copy");
+        assert_eq!(count_call(mir, "read_only_rows", "rt_array_copy"), 0, "{lane} read_only_rows no shallow copy");
+
+        assert_eq!(count_deep_helper(mir, "outer_replace_only"), 0, "{lane} outer_replace_only no deep copy");
+        assert_eq!(count_call(mir, "outer_replace_only", "rt_array_copy"), 1, "{lane} outer_replace_only shallow copy");
+
+        assert_eq!(count_deep_helper(mir, "outer_push_only"), 0, "{lane} outer_push_only no deep copy");
+        assert_eq!(count_call(mir, "outer_push_only", "rt_array_copy"), 1, "{lane} outer_push_only shallow copy");
+
+        assert_eq!(count_deep_helper(mir, "scalar_field_only"), 0, "{lane} scalar_field_only no deep copy");
+        assert_eq!(count_call(mir, "scalar_field_only", "rt_array_copy"), 1, "{lane} scalar_field_only shallow copy");
     }
 }

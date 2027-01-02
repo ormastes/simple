@@ -34,6 +34,33 @@ use compiler.mir._MirLoweringExpr.calls_erased_payload_v1.*
 use compiler.mir._MirLoweringExpr.calls_lambda_lift_v1.*
 use compiler.mir._MirLoweringExpr.calls_direct_invoke_v1.*
 
+# @allow(primitive_api) internal package-scoped carrier enum key predicate
+pub(package) fn is_pointer_identity_carrier_enum_key_v1(key: text) -> bool:
+    if key == "":
+        return false
+    val sep = key.last_index_of("::")
+    var owner = key
+    if sep >= 0:
+        val after_sep = if sep + 2 < key.byte_len(): key.substring(sep + 2) else: ""
+        if after_sep != "HirPhaseMemoRoot" and after_sep != "ModuleSurfaceRoot":
+            owner = key.substring(0, sep)
+    val lt = owner.index_of("<")
+    if lt >= 0:
+        owner = owner.substring(0, lt)
+    if owner == "HirPhaseMemoRoot" or owner == "ModuleSurfaceRoot":
+        return true
+    var tail = owner
+    val dcol = tail.rfind("::")
+    if dcol >= 0 and dcol + 2 < tail.byte_len():
+        tail = tail.substring(dcol + 2)
+    val dot = tail.rfind(".")
+    if dot >= 0 and dot + 1 < tail.byte_len():
+        tail = tail.substring(dot + 1)
+    val dunder = tail.rfind("__")
+    if dunder >= 0 and dunder + 2 < tail.byte_len():
+        tail = tail.substring(dunder + 2)
+    tail == "HirPhaseMemoRoot" or tail == "ModuleSurfaceRoot"
+
 fn _ecp_unsuffixed_int_lit_value_v1(expr: HirExpr) -> i64?:
     match expr.kind:
         case HirExprKind.IntLit(v, suffix):
@@ -450,6 +477,16 @@ impl MirLowering:
         single-field, multi-field, and method-call constructors.
         `Full(idg(n))` stores the scalar, as `Full(n)` does, not its tagged word
         (native_generic_result_merge_leftovers_2026-12-24)."""
+        val slot_sep = slot_key.last_index_of("::")
+        val slot_owner = if slot_sep < 0: slot_key else: slot_key.substring(0, slot_sep)
+        val untyped_sep = untyped_owner.last_index_of("::")
+        val untyped_head = if untyped_sep < 0: untyped_owner else: untyped_owner.substring(0, untyped_sep)
+        val is_ptr_carrier = (
+            is_pointer_identity_carrier_enum_key_v1(slot_key) or
+            is_pointer_identity_carrier_enum_key_v1(self.enum_bare_of(slot_owner)) or
+            is_pointer_identity_carrier_enum_key_v1(untyped_owner) or
+            is_pointer_identity_carrier_enum_key_v1(self.enum_bare_of(untyped_head))
+        )
         if val expected = self.declared_enum_payload_slot_for_construct(slot_key, slot_index, typed_slots):
             val value = self.some_of_optional_v1(given, expected)
             val lowered = self.lower_declared_enum_payload_expression(expected, value)
@@ -459,7 +496,7 @@ impl MirLowering:
                 self.error_fatal(self.enum_payload_mismatch_message(err_loc, slot_index, expected, value), Some(err_span))
                 return None
             var adapted = self.adapt_declared_enum_payload(expected, local)
-            if self.copies_stored_structs_v1():
+            if not is_ptr_carrier and self.copies_stored_structs_v1():
                 if self.local_is_runtime_array(adapted):
                     adapted = self.m6_materialize_stored_array_v1(given, adapted, None)
                 else:
@@ -467,7 +504,7 @@ impl MirLowering:
             return Some(adapted)
         val untyped = self.lower_untyped_enum_payload_expression(untyped_owner, given)
         var untyped_decoded = self.decode_scalar_call_arm_v1(untyped, [], None, true)
-        if self.copies_stored_structs_v1():
+        if not is_ptr_carrier and self.copies_stored_structs_v1():
             if self.local_is_runtime_array(untyped_decoded):
                 untyped_decoded = self.m6_materialize_stored_array_v1(given, untyped_decoded, None)
             else:
@@ -2097,7 +2134,7 @@ impl MirLowering:
         element (`raw_u64 = true`) holds every integer raw, u64 too; a
         class-erased field (`raw_params = true, raw_u64 = false`) stores u64
         tagged (`rt_value_u64`) and other integers raw; without `raw_params` a
-        bare `T` field is a tagged word in the concrete record as well."""
+        bare `T` or `T?` field is a tagged word in the concrete record as well."""
         val param = self.erased_type_param_name_v1(declared)
         if param != "" and bound.has(param):
             if not raw_params: return false
@@ -2105,6 +2142,11 @@ impl MirLowering:
                 case HirTypeKind.Int(bits, signed):
                     if bits == 64 and not signed and not raw_u64: return false
                     return true
+                case _: ()
+        if not raw_params:
+            match declared.kind:
+                case HirTypeKind.Optional(inner):
+                    if self.erased_type_param_name_v1(inner) != "": return false
                 case _: ()
         self.erased_value_decodes_v1(declared, bound, visiting)
 
@@ -2130,13 +2172,17 @@ impl MirLowering:
         fields
 
     fn erased_class_bindings_v1(declared: HirType, bound: Dict<text, HirType>) -> Dict<text, HirType>:
-        """What the parameters of the generic class `declared` stand for."""
+        """What the parameters of the generic class `declared` stand for. With
+        `bound`, `declared` is the result an erased body made: an argument that
+        names no `T` of it (`i64` in `-> Box<i64, T>`) was stored as the
+        concrete class stores it, so its parameter stays out."""
         var class_bound: Dict<text, HirType> = {}
         match declared.kind:
             case HirTypeKind.Named(symbol, args):
                 val names = self.lookup_owner_type_param_names_v1(symbol)
                 if names.len() == args.len():
                     for index in 0..names.len():
+                        if bound.len() > 0 and not self.hir_type_mentions_type_param(args[index], self.symbols): continue
                         class_bound[names[index]] = self.erased_enum_result_instance_v1(args[index], bound)
             case _: ()
         class_bound
@@ -2264,10 +2310,16 @@ impl MirLowering:
     me emit_erased_option_rebuild_v1(word: LocalId, inner: HirType, bound: Dict<text, HirType>, visiting: [text]) -> LocalId:
         """`Some(v)` with a `v` that decodes (a generic-built enum, an array or
         a dict of them, a tuple, a tagged `T`): decode `v` and rebuild the
-        Option (one more rt_enum_new); `None` keeps its word."""
+        Option (one more rt_enum_new / rt_enum_new_raw_f64); `None` keeps its word."""
         if not self.erased_value_decodes_v1(inner, bound, []): return word
         val option_id = self.enum_runtime_id("Option")
         if option_id < 0: return word
+        var is_raw_f64 = false
+        val inner_param = self.erased_type_param_name_v1(inner)
+        if inner_param != "" and bound.has(inner_param):
+            match bound[inner_param].kind:
+                case HirTypeKind.Float(_): is_raw_f64 = true
+                case _: ()
         val is_some_fn = MirOperand(kind: MirOperandKind.Const(
             MirConstValue.Str("rt_is_some"),
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
@@ -2277,7 +2329,7 @@ impl MirLowering:
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
         ), call_origin: MirCallOrigin.Runtime)
         val ctor_fn = MirOperand(kind: MirOperandKind.Const(
-            MirConstValue.Str("rt_enum_new"),
+            MirConstValue.Str(if is_raw_f64: "rt_enum_new_raw_f64" else: "rt_enum_new"),
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType(kind: MirTypeKind.I32), MirType(kind: MirTypeKind.I32), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
         ), call_origin: MirCallOrigin.Runtime)
         var b = self.builder

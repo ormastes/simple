@@ -36,10 +36,12 @@ and `[text]`; all four behave the same.
 The two engines differ only in the first two rows. The record-field row is
 the same in both, but does not follow the rule.
 
-`mut` has one gap under `run`: when the argument is a tuple element
-(`wipe(t.0)`, also for a tuple taken out of `Ok((a, b))`), the write is lost
+`mut` had one gap under `run`: when the argument is a tuple element
+(`wipe(t.0)`, also for a tuple taken out of `Ok((a, b))`), the write was lost
 even with `mut`. The native build writes the `Ok` case through; the plain tuple
-was not run natively.
+was not run natively. **Fixed in Wave M Lane 7 (2027-01-02):** see the section
+below (`interpreter_places.spl` / `interpreter_control.spl` /
+`interpreter_calls.spl`).
 
 The JIT was not measured. rc.87 answers `run --mode=jit` with
 `requested=jit actual=interpreter fallback=true`, so its results are
@@ -208,6 +210,35 @@ altering re-exported signatures:
 - `gc_async_mut/cli/cli_util.spl`, `nogc_async_mut/cli/cli_util.spl`, `nogc_sync_mut/cli/cli_util.spl` (`parse_dependency_entry` exported via `cli/__init__.spl`)
 - `nogc_async_immut/persistent_vec/rrb_node.spl` (`rrb_collect_elements` exported via `persistent_vec/__init__.spl`)
 - `nogc_sync_mut/test_runner/test_runner_coverage.spl` (`find_or_add_file` exported in file)
+
+## Fixed in Wave M Lane 7 (2027-01-02): HIR interpreter `mut` tuple-element copy-back
+
+Closed the tuple-element `mut` copy-back gap under the self-hosted HIR
+interpreter (`run`):
+
+- **Root cause:** HIR lowers `t.0` to `HirExprKind.Index(t, IntLit(0))`. During
+  `copyout_finish` -> `write_back` -> `store_place` -> `assign_compound_place`,
+  `Value.Tuple` was unhandled in both the `Value.Object` field-index fast path
+  and the general `HirExprKind.Index` container match (returning
+  `BackendError.not_implemented("index assignment target must be an array or dict")`,
+  which `copyout_finish` swallowed as best-effort). `HirExprKind.TupleIndex`
+  was also unhandled in `assign_compound_place` and copy-out place helpers.
+- **Fix:** Added `Value.Tuple` element write-back (with bounds check, compound
+  assign op support, and recursive `store_place` into the enclosing variable,
+  struct, class field, array element, or opened `Result`/`Option` place) plus
+  `HirExprKind.TupleIndex` handling across `src/compiler/70.backend/backend/interpreter_places.spl`,
+  `interpreter_control.spl`, and `interpreter_calls.spl`.
+- **Verification:** Added in-process `InterpreterBackendImpl` reproducer and
+  prevention specs (`test/01_unit/compiler/backend/interp_mut_tuple_element_copyback_repro_spec.spl`
+  and `test/01_unit/compiler/backend/interp_mut_tuple_element_copyback_prevention_spec.spl`)
+  covering `wipe(t.0)`, `wipe(t.1)`, simultaneous `both(t.0, t.1)`, nested
+  `t.0.1`, tuples from `Ok((a, b))` (`match`, `unwrap()`, `!`), struct/class/array
+  tuple containers, `t.0.push(x)`, `t.0[0] = v`, and non-`mut` isolation. Updated
+  `c29` in `test/01_unit/compiler/backend/interpreter_mut_param_copyout_spec.spl`
+  from `"1"` to `"9"`.
+- **Remaining:** Bug remains `open` for remaining exported/re-exported group
+  `(a)`/`(c)` census sites and `W-PARAM-WRITE-NO-MUT` -> `E-PARAM-WRITE-NO-MUT`
+  compiler enforcement.
 
 ## Not fixed: census of `src/lib` and `src/app`
 

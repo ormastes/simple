@@ -1,0 +1,243 @@
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_structs_v1.spl
+# @cover src/compiler/50.mir/mir_aop_injection.spl
+"""
+# Prevention: MIR before-advice placement after struct parameter copy prologue
+
+Guards `before_advice_runs_before_struct_param_copy_2026-12-31`:
+1. `inject_before_advice` targets `aop_body_entry` when present, leaving any
+   parameter-copy instructions in `entry_block` ahead of the advice call.
+2. Multiple `before` advices preserve priority order inside `aop_body_entry`,
+   all running after the parameter-copy prologue.
+3. Denying `before` advice (`AdviceDenial.ReturnErr`) targets `aop_body_entry`
+   and does not run body `defer` cleanup before body entry.
+4. Functions without `aop_body_entry` continue to prepend to `entry_block`.
+5. Without advice (`advice_follows == false`), read-only leaf struct params
+   keep zero-copy elision and emit no `aop_body_entry` block.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set}
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.driver_compile_options.{driver_core_compile_options_default}
+use compiler.common.driver_core_modes.{CompileMode}
+use compiler.driver.driver.{CompilerDriver, compiler_driver_create}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.frontend.core.aop.{WeavingResult, AdviceCallInfo, AdviceDenial, JoinPointKind, AdviceForm}
+use compiler.mir.mir_data.*
+use compiler.mir.mir_instructions.{MirFunction, MirBlock, MirInst, MirInstKind, MirTerminator, MirOperand, MirOperandKind, MirCallOrigin}
+use compiler.mir.mir_types.{MirType, MirTypeKind, MirSignature, MirConstValue, MirLocal, LocalKind, LocalId, BlockId}
+use compiler.mir.mir_aop_injection.{inject_before_advice, apply_weaving_result_checked_v1}
+use test.helpers.native_program_run.{native_ir_output}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+
+fn call_name(inst: MirInst) -> text:
+    match inst.kind:
+        case MirInstKind.Call(_, callee, _):
+            match callee.kind:
+                case MirOperandKind.Const(MirConstValue.Str(name), _): name
+                case _: ""
+        case _: ""
+
+fn call_names_in(block: MirBlock) -> [text]:
+    var out: [text] = []
+    for inst in block.instructions:
+        val name = call_name(inst)
+        if name != "":
+            out.push(name)
+    out
+
+fn plain_call(name: text) -> MirInst:
+    val callee = MirOperand(kind: MirOperandKind.Const(
+        MirConstValue.Str(name),
+        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.unit(), is_variadic: false)))
+    ), call_origin: MirCallOrigin.Source)
+    MirInst(kind: MirInstKind.Call(None, callee, []), span: None)
+
+fn fn_with_prologue_and_body() -> MirFunction:
+    val b0 = MirBlock(
+        id: BlockId(id: 0),
+        label: Some("entry"),
+        instructions: [plain_call("__param_copy_step")],
+        terminator: MirTerminator.Goto(BlockId(id: 1))
+    )
+    val b1 = MirBlock(
+        id: BlockId(id: 1),
+        label: Some("aop_body_entry"),
+        instructions: [plain_call("__body_step")],
+        terminator: MirTerminator.Ret(None)
+    )
+    MirFunction(
+        symbol: SymbolId.new(1),
+        name: "reads",
+        signature: MirSignature(params: [], return_type: MirType.unit(), is_variadic: false),
+        locals: [],
+        blocks: [b0, b1],
+        entry_block: BlockId(id: 0),
+        span: Span.empty(),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: None,
+        type_bindings: {},
+        layout_phase: None,
+        is_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_export_c: false,
+        export_name: "",
+        has_fast_math: false,
+        unroll_factor: 0,
+        pipeline_ii: 0,
+        memory_banks: 0
+    )
+
+fn fn_without_prologue_split() -> MirFunction:
+    val b0 = MirBlock(
+        id: BlockId(id: 0),
+        label: Some("entry"),
+        instructions: [plain_call("__body_step")],
+        terminator: MirTerminator.Ret(None)
+    )
+    MirFunction(..fn_with_prologue_and_body(), blocks: [b0])
+
+fn block_by_id(func: MirFunction, bid: i64) -> MirBlock:
+    for b in func.blocks:
+        if b.id.id == bid:
+            return b
+    func.blocks[0]
+
+val MULTI_BEFORE_PROGRAM = """
+struct Item:
+    num: i64
+struct Names:
+    values: [Item]
+
+var shared: Names = Names(values: [])
+var trace: text = ""
+
+fn first_advice():
+    trace = trace + "A"
+    shared.values[0].num = shared.values[0].num + 10
+
+fn second_advice():
+    trace = trace + "B"
+    shared.values[0].num = shared.values[0].num + 100
+
+fn reads(names: Names) -> i64:
+    trace = trace + "R"
+    names.values[0].num
+
+on pc{ execution(* reads(..)) } use first_advice before priority 20
+on pc{ execution(* reads(..)) } use second_advice before priority 10
+
+fn main() -> i64:
+    shared = Names(values: [Item(num: 5)])
+    val got = reads(shared)
+    print "{trace}:{got}:{shared.values[0].num}"
+    0
+"""
+
+val NO_ADVICE_LEAF_PROGRAM = """
+struct Item:
+    num: i64
+struct Names:
+    values: [Item]
+
+fn reads(names: Names) -> i64: names.values[0].num
+
+fn main() -> i64:
+    val s = Names(values: [Item(num: 5)])
+    print "{reads(s)}"
+    0
+"""
+
+fn lower_and_weave(source: text, name: text) -> MirModule?:
+    val path = "build/test/{name}.spl"
+    if not file_write(path, source): return None
+    val mcdc = env_get("SIMPLE_MCDC_MODE") ?? ""
+    env_set("SIMPLE_MCDC_MODE", "off")
+    var opts = driver_core_compile_options_default()
+    opts.mode = CompileMode.Aot
+    opts.backend = "llvm"
+    opts.input_files = [path]
+    var driver = compiler_driver_create(opts)
+    val (_, _loaded) = driver.load_sources_impl()
+    val (_, _parsed) = driver.parse_all_impl()
+    val (_, _checked) = driver.lower_and_check_impl()
+    val _mir = driver.lower_to_mir_for_explicit_target(driver_mir_target_context(opts))
+    driver.weave_aop_for_explicit_compilation()
+    env_set("SIMPLE_MCDC_MODE", mcdc)
+    if driver.ctx.error_count() > 0: return None
+    for key in driver.ctx.mir_modules.keys():
+        return Some(driver.ctx.mir_modules[key])
+    None
+
+fn module_to_ir(module: MirModule) -> text:
+    var llvm = MirToLlvm.create(module.name, CodegenTarget.Host, None)
+    val ir = llvm.translate_module(module)
+    if llvm.codegen_errors.len() > 0: return "llvm: " + llvm.codegen_errors[0]
+    val at = ir.index_of(".main(") ?? -1
+    if at < 0: return ir
+    var start = at
+    while ir.substring(start - 1, start) != "@": start = start - 1
+    ir.replace("@" + ir.substring(start, at) + ".main(", "@__simple_main(")
+
+describe "before_advice_runs_before_struct_param_copy_2026-12-31 prevention":
+    it "injects before advice into aop_body_entry after entry_block param copies":
+        step("Weave a single before advice onto a function with aop_body_entry")
+        val woven = inject_before_advice(fn_with_prologue_and_body(), "adv_before")
+        expect(call_names_in(block_by_id(woven, 0))).to_equal(["__param_copy_step"])
+        expect(call_names_in(block_by_id(woven, 1))).to_equal(["adv_before", "__body_step"])
+
+    it "keeps multiple before advices in source order inside aop_body_entry":
+        val calls = [
+            AdviceCallInfo(join_point_kind: JoinPointKind.Execution, advice_function: "adv_first", form: AdviceForm.Before, block_id: 0, instruction_index: 0, predicate_text: "execution(* reads(..))"),
+            AdviceCallInfo(join_point_kind: JoinPointKind.Execution, advice_function: "adv_second", form: AdviceForm.Before, block_id: 0, instruction_index: 0, predicate_text: "execution(* reads(..))")
+        ]
+        val woven = apply_weaving_result_checked_v1(fn_with_prologue_and_body(), WeavingResult(join_points_woven: 2, advices_inserted: 2, advice_calls: calls, diagnostics: [])).unwrap()
+        expect(call_names_in(block_by_id(woven, 0))).to_equal(["__param_copy_step"])
+        expect(call_names_in(block_by_id(woven, 1))).to_equal(["adv_first", "adv_second", "__body_step"])
+
+    it "places denying before advice at aop_body_entry instead of ahead of param copies":
+        val deny = AdviceCallInfo(
+            join_point_kind: JoinPointKind.Execution,
+            advice_function: "guard_before",
+            form: AdviceForm.Before,
+            block_id: 0,
+            instruction_index: 0,
+            predicate_text: "execution(* reads(..))",
+            on_error: AdviceDenial.ReturnErr
+        )
+        val woven = apply_weaving_result_checked_v1(fn_with_prologue_and_body(), WeavingResult(join_points_woven: 1, advices_inserted: 1, advice_calls: [deny], diagnostics: [])).unwrap()
+        expect(call_names_in(block_by_id(woven, 0))).to_equal(["__param_copy_step"])
+        expect(call_names_in(block_by_id(woven, 1))[0]).to_equal("guard_before")
+
+    it "still prepends to entry_block when a function has no aop_body_entry split":
+        val woven = inject_before_advice(fn_without_prologue_split(), "adv_before")
+        expect(call_names_in(block_by_id(woven, 0))).to_equal(["adv_before", "__body_step"])
+
+    it "runs prioritized before advices in order while preserving the snapshotted struct parameter":
+        step("Compile and execute two prioritized before advices on reads(shared)")
+        val mod_opt = lower_and_weave(MULTI_BEFORE_PROGRAM, "before_advice_multi_priority")
+        expect(mod_opt.is_some()).to_equal(true)
+        val ir = module_to_ir(mod_opt.unwrap())
+        expect(native_ir_output([ir], "before_advice_multi_priority")).to_equal("ABR:5:115\n")
+
+    it "does not emit aop_body_entry or entry copies when a program has no advice":
+        step("Lower a read-only leaf struct function with no advice rules")
+        val mod_opt = lower_and_weave(NO_ADVICE_LEAF_PROGRAM, "before_advice_none_leaf")
+        expect(mod_opt.is_some()).to_equal(true)
+        val module = mod_opt.unwrap()
+        var saw_reads = false
+        var saw_body_entry = false
+        for func in module.functions.values():
+            if func.name == "reads" or func.name.ends_with(".reads"):
+                saw_reads = true
+                for blk in func.blocks:
+                    if (blk.label ?? "") == "aop_body_entry":
+                        saw_body_entry = true
+        expect(saw_reads).to_equal(true)
+        expect(saw_body_entry).to_equal(false)

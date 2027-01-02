@@ -21,8 +21,13 @@ use super::heap::{
 };
 use super::objects::{
     enum_new_with_flags, enum_payload_is_raw_f64, rt_object_field_set, rt_object_new, RuntimeEnum, RuntimeObject,
-    RT_ENUM_FLAG_RAW_F64_PAYLOAD,
+    RT_ENUM_FLAG_NONE_VARIANT, RT_ENUM_FLAG_RAW_F64_PAYLOAD,
 };
+
+/// Semantic `RuntimeEnum.header.reserved` bits preserved across wire transfer.
+/// Sender-lifetime bits (`HEAP_FLAG_SCOPE_OWNED`, `RT_ENUM_FLAG_PER_CALL_OPTION`)
+/// are stripped on encode and rejected if forged on wire decode.
+const WIRE_ENUM_FLAGS_MASK: u16 = RT_ENUM_FLAG_RAW_F64_PAYLOAD | RT_ENUM_FLAG_NONE_VARIANT;
 use super::transfer::{RuntimeEncodedCopy, RuntimeTransferEnvelopeV1, RuntimeTransferPacket, TransferDomain};
 use super::value_struct_layout::{
     alloc_value_struct_raw, lookup_raw_value_struct_info, lookup_value_struct, read_struct_u64, rt_struct_type_id_of,
@@ -192,6 +197,430 @@ impl RuntimeChannelGraph {
             }
         }
     }
+}
+
+const ACTOR_GRAPH_MAGIC: [u8; 8] = *b"GGRAPHV1";
+const ACTOR_GRAPH_HEADER_LEN: usize = super::transfer::TRANSFER_ENVELOPE_LEN + 8 + 8;
+
+fn actor_graph_checksum(payload: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in payload {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn write_u32_len(out: &mut Vec<u8>, len: usize) -> Option<()> {
+    let n = u32::try_from(len).ok()?;
+    out.extend_from_slice(&n.to_le_bytes());
+    Some(())
+}
+
+fn encode_graph_node_wire(node: &ChannelGraphNode, out: &mut Vec<u8>, depth: usize) -> Option<()> {
+    if depth > MAX_CHANNEL_GRAPH_DEPTH || out.len() > MAX_CHANNEL_GRAPH_BYTES {
+        return None;
+    }
+    match node {
+        ChannelGraphNode::Inline(bits) => {
+            out.push(1);
+            out.extend_from_slice(&bits.to_le_bytes());
+        }
+        ChannelGraphNode::Float(bits) => {
+            out.push(2);
+            out.extend_from_slice(&bits.to_le_bytes());
+        }
+        ChannelGraphNode::UInt(v) => {
+            out.push(3);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        ChannelGraphNode::Int(v) => {
+            out.push(4);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        ChannelGraphNode::String(bytes) => {
+            out.push(5);
+            write_u32_len(out, bytes.len())?;
+            out.extend_from_slice(bytes);
+        }
+        ChannelGraphNode::Unit { type_id, inner } => {
+            out.push(6);
+            out.extend_from_slice(&type_id.to_le_bytes());
+            encode_graph_node_wire(inner, out, depth + 1)?;
+        }
+        ChannelGraphNode::ByteArray(bytes) => {
+            out.push(7);
+            write_u32_len(out, bytes.len())?;
+            out.extend_from_slice(bytes);
+        }
+        ChannelGraphNode::WordArray { words, flags } => {
+            out.push(8);
+            out.push(*flags);
+            write_u32_len(out, words.len())?;
+            for w in words {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        ChannelGraphNode::Array(elems) => {
+            out.push(9);
+            write_u32_len(out, elems.len())?;
+            for e in elems {
+                encode_graph_node_wire(e, out, depth + 1)?;
+            }
+        }
+        ChannelGraphNode::Tuple(elems) => {
+            out.push(10);
+            write_u32_len(out, elems.len())?;
+            for e in elems {
+                encode_graph_node_wire(e, out, depth + 1)?;
+            }
+        }
+        ChannelGraphNode::Dict(entries) => {
+            out.push(11);
+            write_u32_len(out, entries.len())?;
+            for (k, v) in entries {
+                encode_graph_node_wire(k, out, depth + 1)?;
+                encode_graph_node_wire(v, out, depth + 1)?;
+            }
+        }
+        ChannelGraphNode::Object { class_id, fields } => {
+            out.push(12);
+            out.extend_from_slice(&class_id.to_le_bytes());
+            write_u32_len(out, fields.len())?;
+            for f in fields {
+                encode_graph_node_wire(f, out, depth + 1)?;
+            }
+        }
+        ChannelGraphNode::Enum {
+            enum_id,
+            discriminant,
+            flags,
+            payload,
+        } => {
+            if (*flags & !WIRE_ENUM_FLAGS_MASK) != 0 {
+                return None;
+            }
+            out.push(13);
+            out.extend_from_slice(&enum_id.to_le_bytes());
+            out.extend_from_slice(&discriminant.to_le_bytes());
+            out.extend_from_slice(&flags.to_le_bytes());
+            match payload {
+                EncodedEnumPayload::RawF64(bits) => {
+                    if (*flags & RT_ENUM_FLAG_RAW_F64_PAYLOAD) == 0 {
+                        return None;
+                    }
+                    out.push(0);
+                    out.extend_from_slice(&bits.to_le_bytes());
+                }
+                EncodedEnumPayload::Value(inner) => {
+                    if (*flags & RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0 {
+                        return None;
+                    }
+                    out.push(1);
+                    encode_graph_node_wire(inner, out, depth + 1)?;
+                }
+            }
+        }
+        ChannelGraphNode::ValueStruct {
+            nominal_type_id,
+            layout_desc,
+            raw_bytes,
+            tagged_fields,
+        } => {
+            if (*layout_desc & RT_STRUCT_LAYOUT_HAS_VTABLE_BIT) != 0
+                || raw_bytes.len() < 8
+                || raw_bytes.len() % 8 != 0
+            {
+                return None;
+            }
+            out.push(14);
+            out.extend_from_slice(&nominal_type_id.to_le_bytes());
+            out.extend_from_slice(&layout_desc.to_le_bytes());
+            write_u32_len(out, raw_bytes.len())?;
+            out.extend_from_slice(raw_bytes);
+            write_u32_len(out, tagged_fields.len())?;
+            for (off, field_node) in tagged_fields {
+                out.extend_from_slice(&off.to_le_bytes());
+                encode_graph_node_wire(field_node, out, depth + 1)?;
+            }
+        }
+        ChannelGraphNode::ChannelHandle { raw, channel_id } => {
+            out.push(15);
+            out.extend_from_slice(&raw.to_le_bytes());
+            out.extend_from_slice(&channel_id.to_le_bytes());
+        }
+    }
+    (out.len() <= MAX_CHANNEL_GRAPH_BYTES).then_some(())
+}
+
+struct WireReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> WireReader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(n)?;
+        if end > self.data.len() {
+            return None;
+        }
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
+        Some(slice)
+    }
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
+    }
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+    fn i64(&mut self) -> Option<i64> {
+        Some(i64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+}
+
+fn decode_graph_node_wire(
+    reader: &mut WireReader<'_>,
+    depth: usize,
+    budget: &mut ChannelGraphBudget,
+) -> Option<ChannelGraphNode> {
+    if depth > MAX_CHANNEL_GRAPH_DEPTH || !budget.take_node() {
+        return None;
+    }
+    match reader.u8()? {
+        1 => Some(ChannelGraphNode::Inline(reader.u64()?)),
+        2 => Some(ChannelGraphNode::Float(reader.u64()?)),
+        3 => Some(ChannelGraphNode::UInt(reader.u64()?)),
+        4 => Some(ChannelGraphNode::Int(reader.i64()?)),
+        5 => {
+            let len = reader.u32()? as usize;
+            if !budget.take_bytes(len) {
+                return None;
+            }
+            Some(ChannelGraphNode::String(reader.take(len)?.to_vec()))
+        }
+        6 => {
+            let type_id = reader.u64()?;
+            let inner = decode_graph_node_wire(reader, depth + 1, budget)?;
+            Some(ChannelGraphNode::Unit {
+                type_id,
+                inner: Box::new(inner),
+            })
+        }
+        7 => {
+            let len = reader.u32()? as usize;
+            if !budget.take_bytes(len) {
+                return None;
+            }
+            Some(ChannelGraphNode::ByteArray(reader.take(len)?.to_vec()))
+        }
+        8 => {
+            let flags = reader.u8()?;
+            let len = reader.u32()? as usize;
+            let byte_len = len.checked_mul(std::mem::size_of::<u64>())?;
+            if !budget.take_bytes(byte_len) {
+                return None;
+            }
+            let mut words = Vec::with_capacity(len);
+            for _ in 0..len {
+                words.push(reader.u64()?);
+            }
+            Some(ChannelGraphNode::WordArray { words, flags })
+        }
+        9 => {
+            let len = reader.u32()? as usize;
+            if len > budget.remaining_nodes {
+                return None;
+            }
+            let mut elems = Vec::with_capacity(len);
+            for _ in 0..len {
+                elems.push(decode_graph_node_wire(reader, depth + 1, budget)?);
+            }
+            Some(ChannelGraphNode::Array(elems))
+        }
+        10 => {
+            let len = reader.u32()? as usize;
+            if len > budget.remaining_nodes {
+                return None;
+            }
+            let mut elems = Vec::with_capacity(len);
+            for _ in 0..len {
+                elems.push(decode_graph_node_wire(reader, depth + 1, budget)?);
+            }
+            Some(ChannelGraphNode::Tuple(elems))
+        }
+        11 => {
+            let len = reader.u32()? as usize;
+            if len.saturating_mul(2) > budget.remaining_nodes {
+                return None;
+            }
+            let mut entries = Vec::with_capacity(len);
+            for _ in 0..len {
+                let k = decode_graph_node_wire(reader, depth + 1, budget)?;
+                let v = decode_graph_node_wire(reader, depth + 1, budget)?;
+                entries.push((k, v));
+            }
+            Some(ChannelGraphNode::Dict(entries))
+        }
+        12 => {
+            let class_id = reader.u32()?;
+            let len = reader.u32()? as usize;
+            if len > budget.remaining_nodes {
+                return None;
+            }
+            let mut fields = Vec::with_capacity(len);
+            for _ in 0..len {
+                fields.push(decode_graph_node_wire(reader, depth + 1, budget)?);
+            }
+            Some(ChannelGraphNode::Object { class_id, fields })
+        }
+        13 => {
+            let enum_id = reader.u32()?;
+            let discriminant = reader.u32()?;
+            let flags = reader.u16()?;
+            if (flags & !WIRE_ENUM_FLAGS_MASK) != 0 {
+                return None;
+            }
+            let payload = match reader.u8()? {
+                0 => {
+                    if (flags & RT_ENUM_FLAG_RAW_F64_PAYLOAD) == 0 {
+                        return None;
+                    }
+                    EncodedEnumPayload::RawF64(reader.u64()?)
+                }
+                1 => {
+                    if (flags & RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0 {
+                        return None;
+                    }
+                    EncodedEnumPayload::Value(Box::new(decode_graph_node_wire(reader, depth + 1, budget)?))
+                }
+                _ => return None,
+            };
+            Some(ChannelGraphNode::Enum {
+                enum_id,
+                discriminant,
+                flags,
+                payload,
+            })
+        }
+        14 => {
+            let nominal_type_id = reader.i64()?;
+            let layout_desc = reader.u64()?;
+            if (layout_desc & RT_STRUCT_LAYOUT_HAS_VTABLE_BIT) != 0 {
+                return None;
+            }
+            let raw_len = reader.u32()? as usize;
+            if raw_len < 8 || raw_len % 8 != 0 || !budget.take_bytes(raw_len) {
+                return None;
+            }
+            let raw_bytes = reader.take(raw_len)?.to_vec();
+            let field_len = reader.u32()? as usize;
+            if field_len > budget.remaining_nodes {
+                return None;
+            }
+            let mut tagged_fields = Vec::with_capacity(field_len);
+            let mut covered_words = HashSet::with_capacity(field_len);
+            for _ in 0..field_len {
+                let off = reader.u32()?;
+                let off_usize = off as usize;
+                if off % 8 != 0 || off_usize.checked_add(8).is_none_or(|end| end > raw_len) {
+                    return None;
+                }
+                if !covered_words.insert(off_usize / 8) {
+                    return None;
+                }
+                let f = decode_graph_node_wire(reader, depth + 1, budget)?;
+                tagged_fields.push((off, f));
+            }
+            let word_count = raw_len / 8;
+            for w_idx in 0..word_count {
+                if covered_words.contains(&w_idx) {
+                    continue;
+                }
+                match unpack_struct_layout_field_kind(layout_desc, w_idx) {
+                    RT_SFIELD_RAW64 | RT_SFIELD_BOOL | RT_SFIELD_F64 | RT_SFIELD_F32 => {}
+                    _ => {
+                        let start = w_idx * 8;
+                        let word = u64::from_le_bytes(raw_bytes[start..start + 8].try_into().ok()?);
+                        if !RuntimeValue::from_raw(word).is_inline_transfer_value() {
+                            return None;
+                        }
+                    }
+                }
+            }
+            Some(ChannelGraphNode::ValueStruct {
+                nominal_type_id,
+                layout_desc,
+                raw_bytes,
+                tagged_fields,
+            })
+        }
+        15 => {
+            let raw = reader.u64()?;
+            let channel_id = reader.u64()?;
+            Some(ChannelGraphNode::ChannelHandle { raw, channel_id })
+        }
+        _ => None,
+    }
+}
+
+/// Encode an acyclic transferable value graph (lists, dicts, tuples, structs,
+/// objects, enums, wide ints, units, etc.) into a verified transfer byte buffer
+/// addressed to `target_domain`. Refuses closures, forged pointers, and cycles.
+pub(crate) fn encode_actor_graph_bytes(
+    value: RuntimeValue,
+    source_domain: TransferDomain,
+    target_domain: TransferDomain,
+) -> Option<Vec<u8>> {
+    let graph = RuntimeChannelGraph::from_value(value, source_domain, target_domain)?;
+    let env_bytes = graph.envelope.encode()?;
+    let mut payload = Vec::new();
+    encode_graph_node_wire(&graph.root, &mut payload, 0)?;
+    let checksum = actor_graph_checksum(&payload);
+    let mut out = Vec::with_capacity(ACTOR_GRAPH_HEADER_LEN + payload.len());
+    out.extend_from_slice(&env_bytes);
+    out.extend_from_slice(&ACTOR_GRAPH_MAGIC);
+    out.extend_from_slice(&checksum.to_le_bytes());
+    out.extend_from_slice(&payload);
+    Some(out)
+}
+
+/// Decode and materialize a value graph encoded by `encode_actor_graph_bytes`
+/// for `target` domain, verifying the envelope, magic, checksum, and full
+/// consumption of the payload.
+pub(crate) fn decode_actor_graph_bytes(bytes: &[u8], target: TransferDomain) -> Option<RuntimeValue> {
+    if bytes.len() < ACTOR_GRAPH_HEADER_LEN {
+        return None;
+    }
+    let env_len = super::transfer::TRANSFER_ENVELOPE_LEN;
+    let envelope = RuntimeTransferEnvelopeV1::decode(&bytes[..env_len])?;
+    if envelope.target_domain() != target
+        || envelope.mode != super::transfer::TransferMode::Copy
+        || envelope.payload != super::transfer::TransferPayload::EncodedCopy
+    {
+        return None;
+    }
+    if bytes[env_len..env_len + 8] != ACTOR_GRAPH_MAGIC {
+        return None;
+    }
+    let expected_checksum = u64::from_le_bytes(bytes[env_len + 8..ACTOR_GRAPH_HEADER_LEN].try_into().ok()?);
+    let payload = &bytes[ACTOR_GRAPH_HEADER_LEN..];
+    if actor_graph_checksum(payload) != expected_checksum {
+        return None;
+    }
+    let mut reader = WireReader { data: payload, pos: 0 };
+    let mut budget = ChannelGraphBudget::new();
+    let root = decode_graph_node_wire(&mut reader, 0, &mut budget)?;
+    if reader.pos != payload.len() {
+        return None;
+    }
+    RuntimeChannelGraph { envelope, root }.materialize_for_target(target)
 }
 
 fn encode_graph_node(
@@ -408,16 +837,25 @@ fn encode_graph_node(
                     with_typed_ptr::<RuntimeEnum, _>(value, HeapObjectType::Enum, |ptr| unsafe {
                         ((*ptr).enum_id, (*ptr).discriminant, (*ptr).payload, (*ptr).header.reserved)
                     })?;
-                let encoded_payload =
-                    if (flags & RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0 || enum_payload_is_raw_f64(enum_id, discriminant) {
-                        EncodedEnumPayload::RawF64(payload.to_raw())
+                let semantic_flags = flags & WIRE_ENUM_FLAGS_MASK;
+                let (out_flags, encoded_payload) =
+                    if (semantic_flags & RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0
+                        || enum_payload_is_raw_f64(enum_id, discriminant)
+                    {
+                        (
+                            semantic_flags | RT_ENUM_FLAG_RAW_F64_PAYLOAD,
+                            EncodedEnumPayload::RawF64(payload.to_raw()),
+                        )
                     } else {
-                        EncodedEnumPayload::Value(Box::new(encode_graph_node(payload, depth + 1, visiting, budget)?))
+                        (
+                            semantic_flags & !RT_ENUM_FLAG_RAW_F64_PAYLOAD,
+                            EncodedEnumPayload::Value(Box::new(encode_graph_node(payload, depth + 1, visiting, budget)?)),
+                        )
                     };
                 Some(ChannelGraphNode::Enum {
                     enum_id,
                     discriminant,
-                    flags,
+                    flags: out_flags,
                     payload: encoded_payload,
                 })
             })();
@@ -455,7 +893,7 @@ fn encode_value_struct_node(
             return None;
         }
         let result = (|| {
-            let raw_bytes = unsafe { std::slice::from_raw_parts(base as *const u8, byte_size).to_vec() };
+            let mut raw_bytes = unsafe { std::slice::from_raw_parts(base as *const u8, byte_size).to_vec() };
             let mut tagged_fields = Vec::new();
             for field in &layout.fields {
                 let end = (field.byte_offset as usize).checked_add(field.kind.access_width() as usize)?;
@@ -467,6 +905,10 @@ fn encode_value_struct_node(
                         let raw_word = unsafe { read_struct_u64(base, field.byte_offset) };
                         let encoded =
                             encode_graph_node(RuntimeValue::from_raw(raw_word), depth + 1, visiting, budget)?;
+                        let off = field.byte_offset as usize;
+                        if off.checked_add(8).is_some_and(|e| e <= raw_bytes.len()) {
+                            raw_bytes[off..off + 8].fill(0);
+                        }
                         tagged_fields.push((field.byte_offset, encoded));
                     }
                     ValueStructFieldKind::Char => {
@@ -474,6 +916,10 @@ fn encode_value_struct_node(
                         let rv = RuntimeValue::from_raw(raw_word);
                         if registered_heap_type(rv) == Some(HeapObjectType::String) {
                             let encoded = encode_graph_node(rv, depth + 1, visiting, budget)?;
+                            let off = field.byte_offset as usize;
+                            if off.checked_add(8).is_some_and(|e| e <= raw_bytes.len()) {
+                                raw_bytes[off..off + 8].fill(0);
+                            }
                             tagged_fields.push((field.byte_offset, encoded));
                         }
                     }
@@ -507,7 +953,7 @@ fn encode_value_struct_node(
         return None;
     }
     let result = (|| {
-        let raw_bytes = unsafe { std::slice::from_raw_parts(base as *const u8, byte_size).to_vec() };
+        let mut raw_bytes = unsafe { std::slice::from_raw_parts(base as *const u8, byte_size).to_vec() };
         let start_word = if (layout_desc & RT_STRUCT_LAYOUT_HAS_VTABLE_BIT) != 0 && words > 0 {
             1
         } else {
@@ -521,6 +967,7 @@ fn encode_value_struct_node(
                 RT_SFIELD_RAW64 | RT_SFIELD_BOOL | RT_SFIELD_F64 | RT_SFIELD_F32 => {}
                 RT_SFIELD_TAGGED => {
                     let encoded = encode_graph_node(RuntimeValue::from_raw(word), depth + 1, visiting, budget)?;
+                    raw_bytes[w_idx * 8..w_idx * 8 + 8].fill(0);
                     tagged_fields.push((off, encoded));
                 }
                 RT_SFIELD_AUTO | _ => {
@@ -532,6 +979,7 @@ fn encode_value_struct_node(
                             || rt_struct_type_id_of(rv) != 0)
                     {
                         let encoded = encode_graph_node(rv, depth + 1, visiting, budget)?;
+                        raw_bytes[w_idx * 8..w_idx * 8 + 8].fill(0);
                         tagged_fields.push((off, encoded));
                     }
                 }
@@ -692,11 +1140,18 @@ fn materialize_graph_node(node: &ChannelGraphNode, rollback: &mut MaterializedRo
             raw_bytes,
             tagged_fields,
         } => {
+            if raw_bytes.len() < 8 || raw_bytes.len() % 8 != 0 {
+                return None;
+            }
             // Materialize every child field before allocating the struct block
             // and track the allocated raw block in rollback so any failure in a
             // sibling/enclosing node releases it cleanly without leaking.
             let mut materialized_fields = Vec::with_capacity(tagged_fields.len());
             for (offset, field_node) in tagged_fields {
+                let off_usize = *offset as usize;
+                if *offset % 8 != 0 || off_usize.checked_add(8).is_none_or(|end| end > raw_bytes.len()) {
+                    return None;
+                }
                 let fv = materialize_graph_node(field_node, rollback)?;
                 materialized_fields.push((*offset, fv));
             }
@@ -2129,5 +2584,242 @@ mod tests {
 
         rt_channel_free(ch_inner);
         rt_channel_free(ch_outer);
+    }
+
+    fn build_crafted_actor_graph_packet(payload: &[u8]) -> Vec<u8> {
+        let env = RuntimeTransferEnvelopeV1::encoded_copy(TransferDomain::Parent, TransferDomain::Actor).unwrap();
+        let mut out = Vec::with_capacity(ACTOR_GRAPH_HEADER_LEN + payload.len());
+        out.extend_from_slice(&env.encode().unwrap());
+        out.extend_from_slice(&ACTOR_GRAPH_MAGIC);
+        out.extend_from_slice(&actor_graph_checksum(payload).to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn actor_graph_wire_rejects_crafted_enum_and_value_struct_packets() {
+        // 1. Tag 14 with out-of-bounds field offset (off = 8 for 8-byte struct).
+        let mut oob_payload = Vec::new();
+        oob_payload.push(14);
+        oob_payload.extend_from_slice(&1i64.to_le_bytes()); // nominal_type_id
+        oob_payload.extend_from_slice(&0u64.to_le_bytes()); // layout_desc
+        oob_payload.extend_from_slice(&8u32.to_le_bytes()); // raw_len = 8
+        oob_payload.extend_from_slice(&[0u8; 8]);
+        oob_payload.extend_from_slice(&1u32.to_le_bytes()); // field_len = 1
+        oob_payload.extend_from_slice(&8u32.to_le_bytes()); // off = 8 (OOB!)
+        oob_payload.push(1); // Inline
+        oob_payload.extend_from_slice(&RuntimeValue::from_int(7).to_raw().to_le_bytes());
+        assert!(
+            decode_actor_graph_bytes(&build_crafted_actor_graph_packet(&oob_payload), TransferDomain::Actor).is_none(),
+            "tag-14 OOB offset must fail closed"
+        );
+
+        // 2. Tag 14 with unaligned field offset (off = 4 for 16-byte struct).
+        let mut unaligned_payload = Vec::new();
+        unaligned_payload.push(14);
+        unaligned_payload.extend_from_slice(&1i64.to_le_bytes());
+        unaligned_payload.extend_from_slice(&0u64.to_le_bytes());
+        unaligned_payload.extend_from_slice(&16u32.to_le_bytes());
+        unaligned_payload.extend_from_slice(&[0u8; 16]);
+        unaligned_payload.extend_from_slice(&1u32.to_le_bytes());
+        unaligned_payload.extend_from_slice(&4u32.to_le_bytes()); // unaligned!
+        unaligned_payload.push(1);
+        unaligned_payload.extend_from_slice(&RuntimeValue::from_int(7).to_raw().to_le_bytes());
+        assert!(
+            decode_actor_graph_bytes(&build_crafted_actor_graph_packet(&unaligned_payload), TransferDomain::Actor)
+                .is_none(),
+            "tag-14 unaligned offset must fail closed"
+        );
+
+        // 3. Tag 14 with duplicate field offset (off = 0 twice).
+        let mut dup_payload = Vec::new();
+        dup_payload.push(14);
+        dup_payload.extend_from_slice(&1i64.to_le_bytes());
+        dup_payload.extend_from_slice(&0u64.to_le_bytes());
+        dup_payload.extend_from_slice(&8u32.to_le_bytes());
+        dup_payload.extend_from_slice(&[0u8; 8]);
+        dup_payload.extend_from_slice(&2u32.to_le_bytes());
+        for _ in 0..2 {
+            dup_payload.extend_from_slice(&0u32.to_le_bytes());
+            dup_payload.push(1);
+            dup_payload.extend_from_slice(&RuntimeValue::from_int(7).to_raw().to_le_bytes());
+        }
+        assert!(
+            decode_actor_graph_bytes(&build_crafted_actor_graph_packet(&dup_payload), TransferDomain::Actor).is_none(),
+            "tag-14 duplicate offset must fail closed"
+        );
+
+        // 4. Tag 14 with forged TAG_HEAP word (0x1001) smuggled in uncovered raw_bytes.
+        let mut forged_heap_payload = Vec::new();
+        forged_heap_payload.push(14);
+        forged_heap_payload.extend_from_slice(&1i64.to_le_bytes());
+        forged_heap_payload.extend_from_slice(&0u64.to_le_bytes()); // RT_SFIELD_AUTO
+        forged_heap_payload.extend_from_slice(&8u32.to_le_bytes());
+        forged_heap_payload.extend_from_slice(&0x1001u64.to_le_bytes()); // forged TAG_HEAP!
+        forged_heap_payload.extend_from_slice(&0u32.to_le_bytes());
+        assert!(
+            decode_actor_graph_bytes(
+                &build_crafted_actor_graph_packet(&forged_heap_payload),
+                TransferDomain::Actor,
+            )
+            .is_none(),
+            "tag-14 forged TAG_HEAP word in raw_bytes must fail closed"
+        );
+
+        // 5. Tag 14 with vtable bit set in layout_desc.
+        let mut vtable_payload = Vec::new();
+        vtable_payload.push(14);
+        vtable_payload.extend_from_slice(&1i64.to_le_bytes());
+        vtable_payload.extend_from_slice(&RT_STRUCT_LAYOUT_HAS_VTABLE_BIT.to_le_bytes());
+        vtable_payload.extend_from_slice(&16u32.to_le_bytes());
+        vtable_payload.extend_from_slice(&[0u8; 16]);
+        vtable_payload.extend_from_slice(&0u32.to_le_bytes());
+        assert!(
+            decode_actor_graph_bytes(&build_crafted_actor_graph_packet(&vtable_payload), TransferDomain::Actor)
+                .is_none(),
+            "tag-14 vtable bit must fail closed"
+        );
+
+        // 6. Tag 13 (Enum) with sub-tag 0 (RawF64) WITHOUT RT_ENUM_FLAG_RAW_F64_PAYLOAD.
+        let mut bad_enum_raw = Vec::new();
+        bad_enum_raw.push(13);
+        bad_enum_raw.extend_from_slice(&100u32.to_le_bytes());
+        bad_enum_raw.extend_from_slice(&1u32.to_le_bytes());
+        bad_enum_raw.extend_from_slice(&0u16.to_le_bytes()); // missing RAW_F64 flag!
+        bad_enum_raw.push(0); // RawF64 sub-tag
+        bad_enum_raw.extend_from_slice(&0x1001u64.to_le_bytes());
+        assert!(
+            decode_actor_graph_bytes(&build_crafted_actor_graph_packet(&bad_enum_raw), TransferDomain::Actor).is_none(),
+            "tag-13 RawF64 without RT_ENUM_FLAG_RAW_F64_PAYLOAD must fail closed"
+        );
+
+        // 7. Tag 13 (Enum) with sub-tag 1 (Value) WITH RT_ENUM_FLAG_RAW_F64_PAYLOAD set.
+        let mut bad_enum_val = Vec::new();
+        bad_enum_val.push(13);
+        bad_enum_val.extend_from_slice(&100u32.to_le_bytes());
+        bad_enum_val.extend_from_slice(&1u32.to_le_bytes());
+        bad_enum_val.extend_from_slice(&RT_ENUM_FLAG_RAW_F64_PAYLOAD.to_le_bytes());
+        bad_enum_val.push(1); // Value sub-tag
+        bad_enum_val.push(1); // Inline
+        bad_enum_val.extend_from_slice(&RuntimeValue::from_int(5).to_raw().to_le_bytes());
+        assert!(
+            decode_actor_graph_bytes(&build_crafted_actor_graph_packet(&bad_enum_val), TransferDomain::Actor).is_none(),
+            "tag-13 Value with RT_ENUM_FLAG_RAW_F64_PAYLOAD must fail closed"
+        );
+
+        // 8. Tag 13 (Enum) with unknown reserved flag bits.
+        let mut bad_enum_flags = Vec::new();
+        bad_enum_flags.push(13);
+        bad_enum_flags.extend_from_slice(&100u32.to_le_bytes());
+        bad_enum_flags.extend_from_slice(&1u32.to_le_bytes());
+        bad_enum_flags.extend_from_slice(&0x0002u16.to_le_bytes()); // unknown flag bit
+        bad_enum_flags.push(1);
+        bad_enum_flags.push(1);
+        bad_enum_flags.extend_from_slice(&RuntimeValue::from_int(5).to_raw().to_le_bytes());
+        assert!(
+            decode_actor_graph_bytes(&build_crafted_actor_graph_packet(&bad_enum_flags), TransferDomain::Actor)
+                .is_none(),
+            "tag-13 unknown flag bits must fail closed"
+        );
+    }
+
+    #[test]
+    fn actor_graph_wire_redacts_value_struct_tagged_pointers_and_roundtrips() {
+        use super::super::collections::{rt_string_data, rt_string_free, rt_string_len};
+
+        const STRUCT_TYPE_ID: i64 = 0x0052_4544_4143;
+        // Layout: word 0 = RT_SFIELD_RAW64, word 1 = RT_SFIELD_TAGGED (3 bits per field at bit 3 + 3*idx).
+        let layout_desc: u64 = super::super::value_struct_layout::RT_STRUCT_LAYOUT_PRESENT_BIT
+            | ((RT_SFIELD_RAW64 as u64) << 3)
+            | ((RT_SFIELD_TAGGED as u64) << 6);
+        let ptr = unsafe { alloc_value_struct_raw(16, layout_desc, STRUCT_TYPE_ID) };
+        assert!(!ptr.is_null());
+        let text = rt_string_new(b"secret-ptr-test".as_ptr(), 15);
+        let text_raw_bytes = text.to_raw().to_le_bytes();
+        unsafe {
+            write_struct_u64(ptr as usize, 0, 12345u64);
+            write_struct_u64(ptr as usize, 8, text.to_raw());
+        }
+        let sv = RuntimeValue::from_raw((ptr as u64) | super::super::tags::TAG_HEAP);
+        let wire = encode_actor_graph_bytes(sv, TransferDomain::Parent, TransferDomain::Actor)
+            .expect("value struct with raw scalar + string field must encode");
+        assert!(
+            !wire.windows(8).any(|w| w == text_raw_bytes),
+            "wire bytes must not contain sender's raw RuntimeString heap pointer"
+        );
+
+        let decoded = decode_actor_graph_bytes(&wire, TransferDomain::Actor)
+            .expect("encoded value struct must decode cleanly");
+        assert_ne!(decoded.to_raw(), sv.to_raw());
+        let dec_base = (decoded.to_raw() & !super::super::tags::TAG_MASK) as usize;
+        let dec_num = unsafe { read_struct_u64(dec_base, 0) };
+        let dec_str = RuntimeValue::from_raw(unsafe { read_struct_u64(dec_base, 8) });
+        assert_eq!(dec_num, 12345u64);
+        assert_ne!(dec_str.to_raw(), text.to_raw());
+        let len = rt_string_len(dec_str) as usize;
+        let s_ptr = rt_string_data(dec_str);
+        let got = unsafe { std::str::from_utf8(std::slice::from_raw_parts(s_ptr, len)).unwrap() };
+        assert_eq!(got, "secret-ptr-test");
+
+        assert_eq!(rt_string_free(text), 1);
+        assert_eq!(rt_string_free(dec_str), 1);
+        super::super::sffi::memory::rt_free(ptr);
+        super::super::sffi::memory::rt_free(dec_base as *mut u8);
+    }
+
+    #[test]
+    fn actor_graph_wire_preserves_none_variant_and_strips_sender_lifetime_enum_flags() {
+        use super::super::collections::{rt_transient_array_scope_begin, rt_transient_array_scope_end};
+        use super::super::objects::{rt_box_tagged_option_for_any, rt_enum_new, rt_enum_new_none};
+
+        // 1. User enum variant named `None` carries RT_ENUM_FLAG_NONE_VARIANT and must survive round-trip.
+        let none_variant = rt_enum_new_none(701, 0, RuntimeValue::NIL);
+        let wire_none = encode_actor_graph_bytes(none_variant, TransferDomain::Parent, TransferDomain::Actor)
+            .expect("rt_enum_new_none must encode cleanly");
+        let dec_none = decode_actor_graph_bytes(&wire_none, TransferDomain::Actor)
+            .expect("rt_enum_new_none must decode cleanly");
+        let (dec_id, dec_disc, dec_flags) =
+            with_typed_ptr::<RuntimeEnum, _>(dec_none, HeapObjectType::Enum, |ptr| unsafe {
+                ((*ptr).enum_id, (*ptr).discriminant, (*ptr).header.reserved)
+            })
+            .expect("decoded none variant must be RuntimeEnum");
+        assert_eq!(dec_id, 701);
+        assert_eq!(dec_disc, 0);
+        assert_eq!(dec_flags & RT_ENUM_FLAG_NONE_VARIANT, RT_ENUM_FLAG_NONE_VARIANT);
+        assert_eq!(dec_flags & !WIRE_ENUM_FLAGS_MASK, 0);
+
+        // 2. Per-call option boxed for `any` carries RT_ENUM_FLAG_PER_CALL_OPTION (sender-lifetime bit):
+        //    must encode cleanly with sender-lifetime bit stripped on wire.
+        let per_call_opt = rt_box_tagged_option_for_any(RuntimeValue::from_int(77));
+        let wire_opt = encode_actor_graph_bytes(per_call_opt, TransferDomain::Parent, TransferDomain::Actor)
+            .expect("rt_box_tagged_option_for_any must encode cleanly");
+        let dec_opt = decode_actor_graph_bytes(&wire_opt, TransferDomain::Actor)
+            .expect("rt_box_tagged_option_for_any must decode cleanly");
+        let (opt_payload, opt_flags) =
+            with_typed_ptr::<RuntimeEnum, _>(dec_opt, HeapObjectType::Enum, |ptr| unsafe {
+                ((*ptr).payload, (*ptr).header.reserved)
+            })
+            .expect("decoded option must be RuntimeEnum");
+        assert_eq!(opt_payload.as_int(), 77);
+        assert_eq!(opt_flags & !WIRE_ENUM_FLAGS_MASK, 0);
+
+        // 3. Scope-owned RuntimeEnum allocated inside transient scope carries HEAP_FLAG_SCOPE_OWNED:
+        //    must encode cleanly with sender-lifetime bit stripped on wire.
+        assert!(rt_transient_array_scope_begin());
+        let scoped_enum = rt_enum_new(702, 2, RuntimeValue::from_int(99));
+        let wire_scoped = encode_actor_graph_bytes(scoped_enum, TransferDomain::Parent, TransferDomain::Actor)
+            .expect("scope-owned rt_enum_new must encode cleanly");
+        assert!(rt_transient_array_scope_end());
+        let dec_scoped = decode_actor_graph_bytes(&wire_scoped, TransferDomain::Actor)
+            .expect("scope-owned rt_enum_new must decode cleanly");
+        let (sc_id, sc_disc, sc_payload, sc_flags) =
+            with_typed_ptr::<RuntimeEnum, _>(dec_scoped, HeapObjectType::Enum, |ptr| unsafe {
+                ((*ptr).enum_id, (*ptr).discriminant, (*ptr).payload, (*ptr).header.reserved)
+            })
+            .expect("decoded scoped enum must be RuntimeEnum");
+        assert_eq!(sc_id, 702);
+        assert_eq!(sc_disc, 2);
+        assert_eq!(sc_payload.as_int(), 99);
+        assert_eq!(sc_flags & !WIRE_ENUM_FLAGS_MASK, 0);
     }
 }

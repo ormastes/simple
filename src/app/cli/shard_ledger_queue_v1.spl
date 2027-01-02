@@ -8,9 +8,34 @@
 # in-cache placement for writable caches.
 
 use app.io.env_ops.{env_get}
-use std.io_runtime.{dir_create_all, dir_exists, getpid}
-use std.nogc_sync_mut.io.disk_bound.{disk_bound_keep_newest_prefix_dirs}
+use std.io_runtime.{dir_create_all, dir_exists, dir_list_or_empty, file_exists, file_read_nullable, getpid}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove, dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{file_modified_time}
 use std.nogc_sync_mut.io.stderr_ops.{stderr_write}
+use std.nogc_sync_mut.io.time_ops.{time_now_seconds}
+
+val _SHARD_LEDGER_KEEP_DEFAULT_V1: i64 = 2
+val _SHARD_LEDGER_KEEP_MIN_V1: i64 = 1
+val _SHARD_LEDGER_MIN_AGE_S_DEFAULT_V1: i64 = 3600
+val _SHARD_LEDGER_MIN_AGE_S_MIN_V1: i64 = 0
+
+fn _shard_ledger_keep_v1() -> i64:
+    val raw = (env_get("SIMPLE_SHARD_LEDGER_KEEP") ?? "").trim()
+    if raw == "":
+        return _SHARD_LEDGER_KEEP_DEFAULT_V1
+    val parsed = raw.to_int() ?? _SHARD_LEDGER_KEEP_DEFAULT_V1
+    if parsed < _SHARD_LEDGER_KEEP_MIN_V1:
+        return _SHARD_LEDGER_KEEP_MIN_V1
+    parsed
+
+fn _shard_ledger_min_age_s_v1() -> i64:
+    val raw = (env_get("SIMPLE_SHARD_LEDGER_MIN_AGE_S") ?? "").trim()
+    if raw == "":
+        return _SHARD_LEDGER_MIN_AGE_S_DEFAULT_V1
+    val parsed = raw.to_int() ?? _SHARD_LEDGER_MIN_AGE_S_DEFAULT_V1
+    if parsed < _SHARD_LEDGER_MIN_AGE_S_MIN_V1:
+        return _SHARD_LEDGER_MIN_AGE_S_DEFAULT_V1
+    parsed
 
 fn _valid_temp_base(value: text) -> text:
     if value == "" or value.contains("\u{0}") or value.contains("\r") or value.contains("\n"):
@@ -35,19 +60,99 @@ pub fn shard_ledger_temp_root_v1() -> text:
         return "/simple-shard-ledger"
     "{base}/simple-shard-ledger"
 
+fn _join_root_child_v1(norm_root: text, child: text) -> text:
+    if norm_root == "/":
+        return "/{child}"
+    "{norm_root}/{child}"
+
+fn _protected_mir_latest_name_v1(norm_root: text, prefix: text) -> text:
+    if prefix != "mir-queue" or norm_root == "":
+        return ""
+    val latest_path = _join_root_child_v1(norm_root, "mir-run-latest")
+    if not file_exists(latest_path) or dir_exists(latest_path):
+        return ""
+    val target = _valid_temp_base((file_read_nullable(latest_path) ?? "").trim())
+    if target == "":
+        return ""
+    val root_prefix = if norm_root == "/": "/" else: "{norm_root}/"
+    if not target.starts_with(root_prefix):
+        return ""
+    var rel = target.substring(root_prefix.byte_len())
+    while rel.starts_with("/"):
+        rel = rel.substring(1)
+    if rel == "" or rel.contains("/") or not rel.starts_with("mir-queue-"):
+        return ""
+    rel
+
+fn _prune_queue_dirs_v1(norm_root: text, prefix: text, active_name: text, keep: i64, min_age_s: i64) -> i64:
+    val match_prefix = "{prefix}-"
+    if keep <= 0 or norm_root == "" or prefix == "" or prefix.contains("/") or prefix.contains("\\") or not dir_exists(norm_root):
+        return 0
+    val protected_latest = _protected_mir_latest_name_v1(norm_root, prefix)
+    val young_after = time_now_seconds() - min_age_s
+    var rows: [text] = []
+    var latest_present = false
+    for entry in dir_list_or_empty(norm_root):
+        if entry == "" or entry == "." or entry == ".." or entry.contains("/") or entry.contains("\\"):
+            continue
+        if not entry.starts_with(match_prefix) or entry.byte_len() <= match_prefix.byte_len():
+            continue
+        val child = _join_root_child_v1(norm_root, entry)
+        if not dir_is_real_no_follow(child):
+            continue
+        if entry == active_name:
+            continue
+        if protected_latest != "" and entry == protected_latest:
+            latest_present = true
+            continue
+        var used = file_modified_time(child)
+        for sub in dir_list_or_empty(child):
+            if sub == "" or sub == "." or sub == ".." or sub.contains("/") or sub.contains("\\"):
+                continue
+            val sub_time = file_modified_time("{child}/{sub}")
+            if sub_time > used:
+                used = sub_time
+        val stamp = if used <= 0: "9999999999999" else: "{used}"
+        val pad_len = if stamp.byte_len() < 13: 13 - stamp.byte_len() else: 0
+        rows.push("0000000000000".substring(0, pad_len) + stamp + "|" + entry)
+    val protected_count = if latest_present: 2 else: 1
+    val keep_other = if keep > protected_count: keep - protected_count else: 0
+    val ordered = rows.sort()
+    var excess = ordered.len() - keep_other
+    var removed = 0
+    var index = 0
+    while excess > 0 and index < ordered.len():
+        val row_text = ordered[index]
+        val parts = row_text.split("|")
+        index = index + 1
+        excess = excess - 1
+        if parts.len() < 2:
+            continue
+        val used = parts[0].to_int() ?? 0
+        if min_age_s > 0 and (used <= 0 or used > young_after):
+            continue
+        val dir_name: text = parts[1:].join("|")
+        val victim = _join_root_child_v1(norm_root, dir_name)
+        if dir_is_real_no_follow(victim) and dir_remove(victim, true):
+            removed = removed + 1
+    removed
+
 fn _create_unique_queue_dir(root: text, prefix: text) -> text:
-    if root == "" or root.contains("\u{0}") or root.contains("\r") or root.contains("\n"):
+    val norm_root = _valid_temp_base(root)
+    if norm_root == "":
         return ""
     var serial: i64 = 0
-    var dir = "{root}/{prefix}-{getpid()}-{serial}"
+    var name = "{prefix}-{getpid()}-{serial}"
+    var dir = _join_root_child_v1(norm_root, name)
     while dir_exists(dir):
         serial = serial + 1
         if serial >= 1024:
             return ""
-        dir = "{root}/{prefix}-{getpid()}-{serial}"
+        name = "{prefix}-{getpid()}-{serial}"
+        dir = _join_root_child_v1(norm_root, name)
     if not dir_create_all(dir):
         return ""
-    val _pruned = disk_bound_keep_newest_prefix_dirs(root, "{prefix}-", 4, 21600)
+    val _pruned = _prune_queue_dirs_v1(norm_root, prefix, name, _shard_ledger_keep_v1(), _shard_ledger_min_age_s_v1())
     dir
 
 pub fn shard_ledger_queue_dir_with_fallback_v1(root: text, cache_selection: text,

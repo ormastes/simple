@@ -656,6 +656,10 @@ impl MirLowering:
         assign_pushes
 
     fn rsf_param_safe_for_overwrite_arg_v1(fn_def: HirFunction, psid: i64, layout: text) -> bool:
+        val body_ix = rsf_body_index_new_v1()
+        self.rsf_param_safe_for_overwrite_arg_ix_v1(fn_def, body_ix, psid, layout)
+
+    fn rsf_param_safe_for_overwrite_arg_ix_v1(fn_def: HirFunction, ix: RsfBodyIndexV1, psid: i64, layout: text) -> bool:
         """True when parameter `psid` never escapes except as a deep-copied `Let` initializer or scalar/len read."""
         if self.nogc_strict:
             return false
@@ -693,8 +697,10 @@ impl MirLowering:
             for leaf in leaves:
                 if rsf_bare_symbol_v1(leaf) == psid:
                     leaf_mentions = leaf_mentions + 1
-        val bare = rsf_escape_scan_v1(fn_def.body, psid, -1)
-        val reads = self.rsf_array_read_exempt_count_v1(fn_def.body, psid, layout)
+        var ix_ref = ix
+        ix_ref.ensure_v1(fn_def.body)
+        val bare = rsf_ix_escape_scan_v1(ix_ref, psid, -1, false, false)
+        val reads = self.rsf_ix_array_read_exempt_count_v1(ix_ref, psid, layout)
         bare >= 0 and bare == init_mentions + reads + leaf_mentions
 
     me rsf_pushed_leaf_local_ok_v1(fn_def: HirFunction, sid: i64, layout: text) -> bool:
@@ -1206,11 +1212,12 @@ impl MirLowering:
                         scalar_prim_candidates.push(fn_def)
                         scalar_prim_candidate_links.push(link_name)
                     if layout == RSF_PRIM_LAYOUT_V1 and not self.nogc_strict:
+                        var fn_ix = rsf_body_index_new_v1()
                         var safe_flags: [bool] = []
                         for p in fn_def.params:
                             val p_ok = (not p.is_mutable and p.name != "self" and p.name != "me"
                                 and self.rsf_array_prim_elem_v1(p.type_)
-                                and self.rsf_param_safe_for_overwrite_arg_v1(fn_def, p.symbol.id, layout))
+                                and self.rsf_param_safe_for_overwrite_arg_ix_v1(fn_def, fn_ix, p.symbol.id, layout))
                             safe_flags.push(p_ok)
                         safe_param_map[link_name] = safe_flags
         for link_name in order:
@@ -1437,7 +1444,9 @@ impl MirLowering:
                                     self.rsf_field_chains_private_rc3_v1(loop_body, loop_var.id, elem_layout, true)
                                 else:
                                     self.rsf_field_chains_all_scalar_v1(loop_body, loop_var.id, elem_layout)
-                                if rsf_escape_scan_v1(loop_body, loop_var.id, loop_var.id) == 0 and for_chains_ok:
+                                var loop_ix = rsf_body_index_new_v1()
+                                loop_ix.ensure_v1(loop_body)
+                                if rsf_ix_escape_scan_v1(loop_ix, loop_var.id, loop_var.id, false, false) == 0 and for_chains_ok:
                                     count = count + 1
                         case HirExprKind.Index(indexed, index_expr):
                             # `r[i]` of a primitive array is a word read (seed `array_read_exempt(.., prim)`).
@@ -1500,7 +1509,9 @@ impl MirLowering:
                                             self.rsf_field_chains_private_rc3_v1(loop_body, loop_var.id, elem_layout, true)
                                         else:
                                             self.rsf_field_chains_all_scalar_v1(loop_body, loop_var.id, elem_layout)
-                                        if rsf_escape_scan_v1(loop_body, loop_var.id, loop_var.id) == 0 and ix_for_chains_ok:
+                                        val loop_lo = ix.end[i + 1]
+                                        val loop_hi = ix.end[i]
+                                        if rsf_ix_escape_scan_range_v1(ix, loop_lo, loop_hi, loop_var.id, loop_var.id, false, false) == 0 and ix_for_chains_ok:
                                             count = count + 1
                                     case _: ()
                             case _: ()
@@ -2127,9 +2138,10 @@ impl MirLowering:
                     val holds_list = match rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1()).kind:
                         case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Array(_, _): true
                         case _: false
-                    if holds_list and rsf_pairs_stay_v1(fn_.body, -1, sid) and
-                        rsf_count_symbol_mentions_block_v1(fn_.body, sid) == 1 + rsf_ix_later_mentions_v1(ix, fn_, blk, stmt_index, sid):
-                        self.array_release_syms[sid] = 9
+                    if holds_list and rsf_pairs_stay_v1(fn_.body, -1, sid):
+                        val later = rsf_ix_later_mentions_v1(ix, fn_, blk, stmt_index, sid)
+                        if rsf_ix_count_mentions_v1(ix, 0, ix.kind.len(), sid) == 1 + later:
+                            self.array_release_syms[sid] = 9
                     return
                 else:
                     val chain_depth = self.rsf_pushed_chain_depth_v1(init_expr)
@@ -2211,7 +2223,7 @@ impl MirLowering:
             sarr_clears = extra_sarr.0
             overwrites = extra_sarr.1
             sarr_idx_stores = extra_sarr.2
-            val s4_sarr = self.rsf_ix_struct_array_step4_uses_v4(ix, sid, elem_layout)
+            val s4_sarr = self.rsf_ix_struct_array_step4_uses_v4(fn_, ix, sid, elem_layout)
             sarr_s4_reads = s4_sarr.0
             sarr_s4_calls = s4_sarr.1
         val bare = rsf_ix_escape_scan_v1(ix, sid, sid, false, overwrites > 0)

@@ -216,7 +216,7 @@ fn _interp_vs_same_fields(a: [text], b: [text]) -> bool:
 
 # reason: internal HIR interpreter hook marking compound-op vs replacement before writeback
 @allow(primitive_api)
-pub fn interp_note_val_struct_replacement(target: HirExpr, rhs_expr: HirExpr?, is_compound_op: bool, ctx: EvalContext):
+pub fn interp_note_val_struct_replacement(target: &HirExpr, rhs_expr: HirExpr?, is_compound_op: bool, ctx: EvalContext):
     """Record the pre-overwrite value of a container/struct slot on an active
     by-value struct parameter (e.g. plain `fn` method `self`) right before a
     replacement assignment or `.clear()`, so subsequent mutations stay isolated
@@ -337,7 +337,7 @@ fn interp_xfer_publish(depth: i64, idx: [i64]):
         _interp_xfer_depth = depth
         _interp_xfer_idx = idx
 
-fn interp_call_publish(depth: i64, idx: [i64], has_recv: bool, recv: HirExpr, call_args: [HirCallArg]):
+fn interp_call_publish(depth: i64, idx: [i64], has_recv: bool, recv: &HirExpr, call_args: [HirCallArg]):
     """Both call-site slots for the dispatch entering at `depth`."""
     interp_xfer_publish(depth, idx)
     interp_callsite_publish(depth, has_recv, recv, call_args)
@@ -393,7 +393,7 @@ fn interp_call_publish_args(depth: i64, idx: [i64], call_args: [HirCallArg], val
     elif _interp_cs_depth >= 0:
         _interp_cs_depth = -1
 
-fn interp_call_publish_vals(depth: i64, idx: [i64], has_recv: bool, recv: HirExpr, call_args: [HirCallArg], vals: [Value]):
+fn interp_call_publish_vals(depth: i64, idx: [i64], has_recv: bool, recv: &HirExpr, call_args: [HirCallArg], vals: [Value]):
     """interp_call_publish when the argument values (receiver first) are known:
     with nothing transferred and no array argument the callee has nothing to
     read, so both slots stay empty and the callee skips its prologue."""
@@ -434,7 +434,7 @@ var _interp_cs_has_recv: bool = false
 var _interp_cs_recv: [HirExpr] = []
 var _interp_cs_args: [HirCallArg] = []
 
-fn interp_callsite_publish(depth: i64, has_recv: bool, recv: HirExpr, call_args: [HirCallArg]):
+fn interp_callsite_publish(depth: i64, has_recv: bool, recv: &HirExpr, call_args: [HirCallArg]):
     _interp_cs_depth = depth
     _interp_cs_has_recv = has_recv
     if has_recv:
@@ -477,7 +477,7 @@ var _interp_lent_tail_end: i64 = -1
 var _interp_lent_tail_line: i64 = -1
 var _interp_lent_tail_col: i64 = -1
 
-fn interp_lent_tail_record(name: text, span: Span):
+fn interp_lent_tail_record(name: text, span: &Span):
     _interp_lent_tail_name = name
     _interp_lent_tail_start = span.start
     _interp_lent_tail_end = span.end
@@ -488,7 +488,7 @@ fn interp_lent_tail_clear():
     if _interp_lent_tail_name != "":
         _interp_lent_tail_name = ""
 
-fn interp_lent_tail_take(span: Span) -> text:
+fn interp_lent_tail_take(span: &Span) -> text:
     """The recorded place when the record was made for this very call
     expression (same non-empty span); always clears the record."""
     if _interp_lent_tail_name == "":
@@ -518,12 +518,24 @@ fn interp_copyout_copy_values(xs: [Value]) -> [Value]:
         out.push(v)
     out
 
-fn interp_copyout_pin_candidate(e: HirExpr) -> bool:
-    """Only a Field/Index chain can carry a module-level index to pin; every
-    other argument shape costs this one match."""
+fn interp_copyout_pin_candidate(e: &HirExpr) -> bool:
+    """Only a Field/Index chain that is not trivially rooted at a plain
+    variable can carry a computed/module-level index or call root to pin;
+    every other receiver/argument shape costs this read-only leaf match."""
     match e.kind:
         case HirExprKind.Index(_, _): true
-        case HirExprKind.Field(_, _, _): true
+        case HirExprKind.Field(fb, _, _):
+            match fb.kind:
+                case HirExprKind.NamedVar(_, _) | HirExprKind.Var(_): false
+                case HirExprKind.Field(fb2, _, _):
+                    match fb2.kind:
+                        case HirExprKind.NamedVar(_, _) | HirExprKind.Var(_): false
+                        case _: true
+                case _: true
+        case HirExprKind.TupleIndex(tb, _):
+            match tb.kind:
+                case HirExprKind.NamedVar(_, _) | HirExprKind.Var(_): false
+                case _: true
         case HirExprKind.Unwrap(_): true
         case HirExprKind.MethodCall(_, _, _, MethodResolution.Unresolved): true
         case _: false
@@ -545,17 +557,18 @@ struct InterpParamUse:
     written: bool
     ctx: EvalContext
 
-fn interp_expr_names(e: HirExpr, name: text, ctx: EvalContext) -> bool:
+fn interp_expr_names(e: &HirExpr, name: text, ctx: EvalContext) -> bool:
     match e.kind:
         case HirExprKind.NamedVar(_, n): n == name
         case HirExprKind.Var(sym): resolve_sym_name(sym, ctx) == name
         case _: false
 
-fn interp_expr_rooted_at(e: HirExpr, name: text, ctx: EvalContext) -> bool:
+fn interp_expr_rooted_at(e: &HirExpr, name: text, ctx: EvalContext) -> bool:
     match e.kind:
         case HirExprKind.NamedVar(_, n): n == name
         case HirExprKind.Var(sym): resolve_sym_name(sym, ctx) == name
         case HirExprKind.Field(b, _, _): interp_expr_rooted_at(b, name, ctx)
+        case HirExprKind.TupleIndex(b, _): interp_expr_rooted_at(b, name, ctx)
         case HirExprKind.Index(b, _): interp_expr_rooted_at(b, name, ctx)
         case _: false
 
@@ -584,7 +597,7 @@ fn interp_param_use_visit(node: HirWalkNode, state: InterpParamUse) -> InterpPar
         case _: ()
     st
 
-fn interp_expr_shallow_tag(e: HirExpr) -> i64:
+fn interp_expr_shallow_tag(e: &HirExpr) -> i64:
     """Discriminant-only shallow tag (read-only leaf: no HirExpr entry copy)."""
     match e.kind:
         case HirExprKind.IntLit(_, _): 1
@@ -609,7 +622,7 @@ fn interp_expr_shallow_tag(e: HirExpr) -> i64:
         case HirExprKind.TupleLit(_): 20
         case _: 21
 
-fn interp_stmt_shallow_tag(s: HirStmt) -> i64:
+fn interp_stmt_shallow_tag(s: &HirStmt) -> i64:
     """Discriminant-only shallow tag (read-only leaf: no HirStmt entry copy)."""
     match s.kind:
         case HirStmtKind.Expr(_): 1
@@ -629,7 +642,7 @@ struct InterpFnWriteSig:
     body_anchor: text
     stmt_anchor: text
 
-fn interp_fn_write_sig(fn_: HirFunction) -> InterpFnWriteSig:
+fn interp_fn_write_sig(fn_: &HirFunction) -> InterpFnWriteSig:
     """Compute parameter + body-shape identity fields (cold/cache-miss path;
     matches the inline discriminator in call_hir_function)."""
     val param_count = fn_.params.len()
@@ -979,7 +992,7 @@ pub fn interp_param_writes_bucket_len_v1(sym: i64) -> i64:
 
 # reason: internal HIR interpreter per-parameter write-verdict cache query
 @allow(primitive_api)
-pub fn interp_param_writes(fn_: HirFunction, ctx: EvalContext) -> [bool]:
+pub fn interp_param_writes(fn_: &HirFunction, ctx: EvalContext) -> [bool]:
     """Per parameter: the body may write it. Computed once per function and
     cached under (defining module, symbol, param sig, body shape). The defining
     module is ctx.module only when that module's own table holds this exact
@@ -1059,7 +1072,7 @@ fn interp_copyout_struct_receiver(is_method: bool, name: text, value: Value) -> 
         case Value.Struct(_, _): true
         case _: false
 
-fn interp_copyout_index_is_plain(ix: HirExpr) -> bool:
+fn interp_copyout_index_is_plain(ix: &HirExpr) -> bool:
     """An index copy-out never pins: a literal or a variable (re-read or
     pinned by copyout_pin_index), or a range (a slice is a copy, never a
     copy-out place, so its bounds keep their own evaluation)."""
@@ -1070,7 +1083,7 @@ fn interp_copyout_index_is_plain(ix: HirExpr) -> bool:
                 HirExprKind.Range(_, _, _, _): true
         case _: false
 
-fn interp_copyout_prepin_needed(e: HirExpr) -> bool:
+fn interp_copyout_prepin_needed(e: &HirExpr) -> bool:
     """A Field/Index chain rooted at a variable with an index that is neither
     a literal nor a variable (e.g. the receiver `ps[pick()]`): copy-out cannot
     re-evaluate that index, so it must be evaluated once and pinned before the
@@ -1086,6 +1099,8 @@ fn interp_copyout_prepin_needed(e: HirExpr) -> bool:
             case HirExprKind.Var(_): return impure
             case HirExprKind.Field(fb, _, _):
                 cur = fb
+            case HirExprKind.TupleIndex(tb, _):
+                cur = tb
             case HirExprKind.Index(ib, ix):
                 if not interp_copyout_index_is_plain(ix):
                     impure = true
@@ -1097,7 +1112,7 @@ fn interp_copyout_prepin_needed(e: HirExpr) -> bool:
                     return false
     false
 
-fn interp_fn_has_copyout_param(fn_: HirFunction) -> bool:
+fn interp_fn_has_copyout_param(fn_: &HirFunction) -> bool:
     if fn_.is_mutable and not fn_.is_static:
         if fn_.is_method:
             return true
@@ -1108,7 +1123,7 @@ fn interp_fn_has_copyout_param(fn_: HirFunction) -> bool:
             return true
     false
 
-fn interp_copyout_param_eligible(param: HirParam) -> bool:
+fn interp_copyout_param_eligible(param: &HirParam) -> bool:
     # Both parameter spellings bind plain argument values in this interpreter.
     # Explicit runtime references are excluded by interp_copyout_supported_value.
     if param.name == "self" or param.name == "me":
@@ -1249,10 +1264,10 @@ fn interp_key_matches(qualified: text, key: text) -> bool:
         return false
     c.ends_with(key.substring(ks, key.byte_len()))
 
-fn interp_find_method(pm: HirModule, key: text) -> HirFunction?:
+fn interp_find_method(pm: &HirModule, key: text) -> HirFunction?:
     """The function of `pm` whose symbol or own name has method key `key`."""
     for pf_ in pm.functions.values():
-        val pf: HirFunction = pf_
+        val pf: &HirFunction = pf_
         if interp_key_matches(pf.name, key):
             return Some(pf)
         if val psym = pm.symbols.get_symbol_raw(pf.symbol.id):
@@ -1281,19 +1296,19 @@ pub fn interp_module_index_rebuild_count() -> i64:
 pub fn interp_reset_module_index_rebuild_count():
     _interp_module_index_rebuild_count = 0
 
-pub fn interp_build_module_index(m: HirModule) -> InterpModuleIndex:
+pub fn interp_build_module_index(m: &HirModule) -> InterpModuleIndex:
     """Build `(names, fn_by_name, fn_by_id, method_by_key)` once for `m`."""
     _interp_module_index_rebuild_count = _interp_module_index_rebuild_count + 1
     var names_map: SymbolNameMap = {}
     for nsym_ in m.symbols.symbols.values():
-        val ns: HirSymbol = nsym_
+        val ns: &HirSymbol = nsym_
         val ns_id: i64 = ns.id.id
         names_map[ns_id] = ns.name
     var fn_index: FnByNameMap = {}
     var fn_by_id: FnByIdMap = {}
     var method_by_key: FnByNameMap = {}
     for fidx_fn_ in m.functions.values():
-        val pf: HirFunction = fidx_fn_
+        val pf: &HirFunction = fidx_fn_
         # Methods and statics share `functions` under their bare name; only a
         # free function answers a bare call (methods: `method_by_key`).
         if not pf.is_method and not pf.is_static:
@@ -1318,7 +1333,7 @@ pub fn interp_build_module_index(m: HirModule) -> InterpModuleIndex:
                     method_by_key[s_sym] = pf
     var struct_by_name: StructByNameMap = {}
     for s_ in m.structs.values():
-        val s: HirStruct = s_
+        val s: &HirStruct = s_
         if not struct_by_name.has(s.name):
             struct_by_name[s.name] = s
     var scope_owner_map: ModuleByNameMap = {}
@@ -1327,7 +1342,7 @@ pub fn interp_build_module_index(m: HirModule) -> InterpModuleIndex:
     var scope_type_unbound_map: Dict<text, bool> = {}
     var class_by_name: ClassByNameMap = {}
     for c_ in m.classes.values():
-        val c: HirClass = c_
+        val c: &HirClass = c_
         if not class_by_name.has(c.name):
             class_by_name[c.name] = c
     InterpModuleIndex(
@@ -1345,7 +1360,7 @@ pub fn interp_build_module_index(m: HirModule) -> InterpModuleIndex:
         ready: true
     )
 
-fn interp_scope_binding_owner(m: HirModule, name: text) -> text:
+fn interp_scope_binding_owner(m: &HirModule, name: text) -> text:
     """Defining module of the symbol `m`'s module scope binds `name` to, or
     "" when `name` is unbound there or carries no owner."""
     val roots: Dict<text, i64> = m.symbols.root_scope_symbols
@@ -1353,11 +1368,11 @@ fn interp_scope_binding_owner(m: HirModule, name: text) -> text:
         return ""
     val sid: i64 = roots[name]
     if val sym_ = m.symbols.get_symbol_raw(sid):
-        val sym: HirSymbol = sym_
+        val sym: &HirSymbol = sym_
         return sym.defining_module ?? ""
     ""
 
-fn interp_cache_scope_owner(cache: ModuleByNameMap, name: text, owner: HirModule):
+fn interp_cache_scope_owner(cache: ModuleByNameMap, name: text, owner: &HirModule):
     """Record `owner` in a module's shared `scope_owner` Dict."""
     cache[name] = owner
 
@@ -1373,7 +1388,7 @@ fn interp_type_identity(type_name: text, declaring_module: text, ctx: EvalContex
     val owner = hir_symbol_owner_module(if declaring_module == "": ctx.module.name else: declaring_module)
     if owner == "": type_name else: type_name + "\u001f" + owner
 
-fn interp_symbol_type_identity(type_name: text, symbol: SymbolId, ctx: EvalContext) -> text:
+fn interp_symbol_type_identity(type_name: text, symbol: &SymbolId, ctx: EvalContext) -> text:
     if not ctx.env.has_same_named_types or not ctx.env.same_named_types.has(type_name):
         return type_name
     if val declared = ctx.module.symbols.get_symbol_raw(symbol.id):
@@ -1392,7 +1407,7 @@ fn interp_value_type_identity(value: Value, ctx: EvalContext) -> text:
             if ctx.env.has_same_named_types and ctx.env.same_named_types.has(name): identity else: name
         case _: value.type_name()
 
-fn interp_guest_enum_identity(type_name: text, symbol: SymbolId, ctx: EvalContext) -> text:
+fn interp_guest_enum_identity(type_name: text, symbol: &SymbolId, ctx: EvalContext) -> text:
     if type_name == "": return type_name
     if val declared = ctx.module.symbols.get_symbol_raw(symbol.id):
         if declared.kind == SymbolKind.Enum:
@@ -1430,7 +1445,7 @@ fn interp_guest_discriminant(args: [Value], ctx: EvalContext) -> Result<Value, B
                         case None:
                             return Err(BackendError.runtime_error("missing enum declaration owner for {type_name}.{variant}", None))
             for e_ in declaration_module.enums.values():
-                val e: HirEnum = e_
+                val e: &HirEnum = e_
                 if e.name == type_name:
                     var tag: i64 = 0
                     var selected_tag: i64 = -1
@@ -1494,7 +1509,7 @@ pub fn interp_guest_tuple_len(value: Value) -> Result<Value, BackendError>:
         case Value.Array(items): Ok(Value.Int(items.len()))
         case _: Ok(Value.Int(-1))
 
-pub fn interp_subst_hir_type(ty: HirType, bindings: Dict<text, HirType>) -> HirType:
+pub fn interp_subst_hir_type(ty: &HirType, bindings: Dict<text, HirType>) -> HirType:
     if not rt_heap_ref_wellformed(ty) or bindings.len() == 0:
         return ty
     match ty.kind:
@@ -1530,14 +1545,14 @@ pub fn interp_subst_hir_type(ty: HirType, bindings: Dict<text, HirType>) -> HirT
             HirType(kind: HirTypeKind.Ptr(interp_subst_hir_type(inner, bindings), is_mut), span: ty.span)
         case _: ty
 
-pub fn interp_subst_env_type(ty: HirType, ctx: EvalContext) -> HirType:
+pub fn interp_subst_env_type(ty: &HirType, ctx: EvalContext) -> HirType:
     if not rt_heap_ref_wellformed(ty):
         return ty
     if val tp = ctx.env.current_type_params():
         return interp_subst_hir_type(ty, tp)
     ty
 
-fn interp_type_is_concrete_for_tp(ty: HirType) -> bool:
+fn interp_type_is_concrete_for_tp(ty: &HirType) -> bool:
     if not rt_heap_ref_wellformed(ty):
         return false
     match ty.kind:
@@ -1558,7 +1573,7 @@ fn interp_type_is_concrete_for_tp(ty: HirType) -> bool:
             true
         case _: true
 
-pub fn interp_unify_type_params(template: HirType, actual: HirType, bindings: Dict<text, HirType>) -> Dict<text, HirType>:
+pub fn interp_unify_type_params(template: &HirType, actual: &HirType, bindings: Dict<text, HirType>) -> Dict<text, HirType>:
     var out: Dict<text, HirType> = bindings
     if not rt_heap_ref_wellformed(template) or not rt_heap_ref_wellformed(actual):
         return out
@@ -1622,7 +1637,7 @@ pub fn interp_build_type_bindings_from_args(type_params: [HirTypeParam], type_ar
     var i = 0
     while i < type_params.len() and i < type_args.len():
         val tp: HirTypeParam = type_params[i]
-        val ta: HirType = type_args[i]
+        val ta: &HirType = type_args[i]
         if interp_type_is_concrete_for_tp(ta):
             out[tp.name] = ta
         i = i + 1
@@ -1631,7 +1646,7 @@ pub fn interp_build_type_bindings_from_args(type_params: [HirTypeParam], type_ar
 @allow(primitive_api)  # reason: internal cross-module HIR interpreter narrow-generic gate
 pub fn interp_bindings_have_narrow(bindings: Dict<text, HirType>) -> bool:
     for v_ in bindings.values():
-        val ty: HirType = v_
+        val ty: &HirType = v_
         if interp_admits_narrow_int_slot(ty) or hir_type_is_u64(ty):
             return true
         match ty.kind:
@@ -1663,7 +1678,7 @@ pub fn interp_round_f32_result(result: Result<Value, BackendError>) -> Result<Va
 # listed passes: Unit from a body without a value, a char, an opaque pointer.
 # Runs at every call, so it allocates nothing.
 @allow(primitive_api)  # reason: internal cross-module HIR interpreter type check
-pub fn interp_scalar_result_mismatch_v1(value: Value, declared: HirType) -> bool:
+pub fn interp_scalar_result_mismatch_v1(value: Value, declared: &HirType) -> bool:
     if not rt_heap_ref_wellformed(declared):
         return false
     match declared.kind:
@@ -1691,14 +1706,14 @@ fn interp_is_no_scalar_v1(value: Value) -> bool:
         case _: false
 
 @allow(primitive_api)  # reason: internal cross-module HIR interpreter type check
-pub fn interp_scalar_type_name_v1(declared: HirType) -> text:
+pub fn interp_scalar_type_name_v1(declared: &HirType) -> text:
     match declared.kind:
         case HirTypeKind.Int(bits, signed): if signed: "i{bits}" else: "u{bits}"
         case HirTypeKind.Float(bits): "f{bits}"
         case _: "bool"
 
 @allow(primitive_api)  # reason: internal cross-module HIR interpreter scalar place check
-pub fn interp_check_scalar_place_v1(value: Value, slot: HirType, what: text, span: Span) -> Result<Value, BackendError>:
+pub fn interp_check_scalar_place_v1(value: Value, slot: &HirType, what: text, span: &Span) -> Result<Value, BackendError>:
     if not rt_heap_ref_wellformed(slot):
         return Ok(value)
     match slot.kind:
@@ -1732,7 +1747,7 @@ pub fn interp_check_scalar_place_v1(value: Value, slot: HirType, what: text, spa
 # ends the program with the line and the status of compiled code. Any other place
 # takes it as it is. An integer that lowering did not cast comes from an `any`; it
 # still converts, until the compiler asks for `as f64` (Fable 2026-12-25).
-pub fn interp_float_place(value: Value, slot: HirType) -> Result<Value, BackendError>:
+pub fn interp_float_place(value: Value, slot: &HirType) -> Result<Value, BackendError>:
     match slot.kind:
         case HirTypeKind.Float(bits):
             match value:
@@ -1764,7 +1779,7 @@ pub fn interp_float_place(value: Value, slot: HirType) -> Result<Value, BackendE
         case _: ()
     Ok(value)
 
-fn interp_holds_float(slot: HirType) -> bool:
+fn interp_holds_float(slot: &HirType) -> bool:
     match slot.kind:
         case HirTypeKind.Float(_): true
         case HirTypeKind.Optional(inner): env_is_float(inner)
@@ -1772,7 +1787,7 @@ fn interp_holds_float(slot: HirType) -> bool:
         case _: false
 
 # A value stored in a slot of type `slot`. 0..127 fits every narrow type.
-pub fn interp_narrow_to_slot(value: Value, slot: HirType) -> Value:
+pub fn interp_narrow_to_slot(value: Value, slot: &HirType) -> Value:
     match value:
         case Value.Int(v):
             if v >= 0 and v < 128:
@@ -1788,7 +1803,7 @@ pub fn interp_narrow_to_slot(value: Value, slot: HirType) -> Value:
 # True when `init` builds an array whose elements were never stored in a narrow
 # slot. Every other array was narrowed when its elements were stored.
 @allow(primitive_api)  # reason: internal cross-module HIR interpreter type check
-pub fn interp_builds_wide_elements(init: HirExpr) -> bool:
+pub fn interp_builds_wide_elements(init: &HirExpr) -> bool:
     match init.kind:
         case HirExprKind.ArrayLit(_, _) | HirExprKind.ArrayRepeat(_, _, _) | HirExprKind.Comprehension(_, _, _) | HirExprKind.DictLit(_, _, _): true
         case HirExprKind.MethodCall(_, method, _, _): method == "map"
@@ -1796,7 +1811,7 @@ pub fn interp_builds_wide_elements(init: HirExpr) -> bool:
 
 # False when `value` surely fits every narrow slot it could be stored in.
 @allow(primitive_api)  # reason: internal cross-module HIR interpreter hot-path narrowing guard
-pub fn interp_may_need_narrowing(init: HirExpr, value: Value) -> bool:
+pub fn interp_may_need_narrowing(init: &HirExpr, value: Value) -> bool:
     match value:
         case Value.Int(v): v < 0 or v >= 128
         case Value.Float(_): true
@@ -1814,7 +1829,7 @@ pub fn interp_may_need_narrowing(init: HirExpr, value: Value) -> bool:
 # True for a `U?` that is no `U??`, and for a type that holds one. A type
 # parameter can stand for an option: `Some(x)` with an `x: T` keeps its level.
 @allow(primitive_api)  # reason: a yes-or-no question about a type
-pub fn interp_takes_one_level_v1(slot: HirType) -> bool:
+pub fn interp_takes_one_level_v1(slot: &HirType) -> bool:
     match slot.kind:
         case HirTypeKind.Optional(payload):
             match payload.kind:
@@ -1832,7 +1847,7 @@ pub fn interp_takes_one_level_v1(slot: HirType) -> bool:
 # `Some(p)` with a `p: U?` in a place of type `U?` is `p`, so an absent `p` stays
 # absent; `Some(nil)` is absence too (decision 25). Interim, until the type
 # checker refuses it (W-SOME-OF-OPTIONAL). Native: some_of_optional_v1.
-pub fn interp_one_level_v1(value: Value, slot: HirType) -> Value:
+pub fn interp_one_level_v1(value: Value, slot: &HirType) -> Value:
     match slot.kind:
         case HirTypeKind.Optional(payload):
             match value:
@@ -1863,7 +1878,7 @@ pub fn interp_one_level_v1(value: Value, slot: HirType) -> Value:
 
 # `interp_narrow_to_slot` for an initializer, also inside the array or tuple it
 # builds. An optional slot is left alone: native code keeps the wide value there.
-pub fn interp_narrow_init(init: HirExpr, value: Value, slot: HirType) -> Value:
+pub fn interp_narrow_init(init: &HirExpr, value: Value, slot: &HirType) -> Value:
     match slot.kind:
         case HirTypeKind.Int(_, _) | HirTypeKind.Float(_): interp_narrow_to_slot(value, slot)
         case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
@@ -1909,7 +1924,7 @@ pub fn interp_narrow_init(init: HirExpr, value: Value, slot: HirType) -> Value:
         case _: value
 
 # `value` rounded when `slot` is f32; every other slot keeps it.
-fn interp_round_f32_slot(value: Value, slot: HirType) -> Value:
+fn interp_round_f32_slot(value: Value, slot: &HirType) -> Value:
     # `Some(0.1)` into an `f32?`: the payload is the value that enters.
     match value:
         case Value.Option(present):
@@ -1922,7 +1937,7 @@ fn interp_round_f32_slot(value: Value, slot: HirType) -> Value:
         case _: value
 
 # The expression that builds part `at` of `init`; `init` when it has none.
-fn interp_part_init(init: HirExpr, at: i64) -> HirExpr:
+fn interp_part_init(init: &HirExpr, at: i64) -> HirExpr:
     match init.kind:
         case HirExprKind.ArrayLit(parts, _) | HirExprKind.TupleLit(parts):
             if at < parts.len(): parts[at] else: init
@@ -2026,14 +2041,14 @@ fn _fast_b_has_local_name(name: text) -> bool:
         i = i + 1
     false
 
-fn _fast_int_is_i64_type_v1(ty: HirType) -> bool:
+fn _fast_int_is_i64_type_v1(ty: &HirType) -> bool:
     if not rt_heap_ref_wellformed(ty):
         return false
     match ty.kind:
         case HirTypeKind.Int(bits, signed): bits == 64 and signed
         case _: false
 
-fn _fast_int_is_i64_or_infer_v1(ty: HirType) -> bool:
+fn _fast_int_is_i64_or_infer_v1(ty: &HirType) -> bool:
     if not rt_heap_ref_wellformed(ty):
         return true
     match ty.kind:
@@ -2041,7 +2056,7 @@ fn _fast_int_is_i64_or_infer_v1(ty: HirType) -> bool:
         case HirTypeKind.Infer(_, _) | HirTypeKind.Any: true
         case _: false
 
-fn _fast_int_compile_block_v1(blk: HirBlock, ctx: EvalContext, need_val: bool) -> bool:
+fn _fast_int_compile_block_v1(blk: &HirBlock, ctx: EvalContext, need_val: bool) -> bool:
     val saved_locals = _fast_b_lids.len()
     val n_stmts = blk.stmts.len()
     var i = 0
@@ -2062,7 +2077,7 @@ fn _fast_int_compile_block_v1(blk: HirBlock, ctx: EvalContext, need_val: bool) -
         _fast_b_lnames.pop()
     true
 
-fn _fast_int_compile_stmt_v1(stmt: HirStmt, ctx: EvalContext, need_val: bool) -> bool:
+fn _fast_int_compile_stmt_v1(stmt: &HirStmt, ctx: EvalContext, need_val: bool) -> bool:
     match stmt.kind:
         case HirStmtKind.Let(sym, let_type, init):
             if need_val:
@@ -2124,7 +2139,7 @@ fn _fast_int_compile_stmt_v1(stmt: HirStmt, ctx: EvalContext, need_val: bool) ->
         case _:
             false
 
-fn _fast_int_compile_expr_v1(expr: HirExpr, ctx: EvalContext, need_val: bool) -> bool:
+fn _fast_int_compile_expr_v1(expr: &HirExpr, ctx: EvalContext, need_val: bool) -> bool:
     match expr.kind:
         case HirExprKind.IntLit(v, _):
             if need_val:
@@ -2278,7 +2293,7 @@ fn _fast_int_compile_expr_v1(expr: HirExpr, ctx: EvalContext, need_val: bool) ->
                 return true
             false
         case HirExprKind.Call(callee, call_args, type_args):
-            val callee_t: HirExpr = callee
+            val callee_t: &HirExpr = callee
             val cargs_t: [HirCallArg] = call_args
             val targs_t: [HirType] = type_args
             if targs_t.len() > 0 or cargs_t.len() != _fast_b_arity:
@@ -2296,7 +2311,7 @@ fn _fast_int_compile_expr_v1(expr: HirExpr, ctx: EvalContext, need_val: bool) ->
                 return false
             var ci = 0
             while ci < cargs_t.len():
-                val carg: HirCallArg = cargs_t[ci]
+                val carg: &HirCallArg = cargs_t[ci]
                 if carg.has_name:
                     return false
                 if not _fast_int_compile_expr_v1(carg.value, ctx, true):
@@ -2309,7 +2324,7 @@ fn _fast_int_compile_expr_v1(expr: HirExpr, ctx: EvalContext, need_val: bool) ->
         case _:
             false
 
-fn _fast_int_fn_compile_v1(fn_: HirFunction, ctx: EvalContext) -> [i64]:
+fn _fast_int_fn_compile_v1(fn_: &HirFunction, ctx: EvalContext) -> [i64]:
     val reject: [i64] = [0, 0, 0, 4]
     if fn_.is_extern or fn_.params.len() == 0 or fn_.params.len() > 4:
         return reject
@@ -2562,7 +2577,7 @@ impl InterpreterBackendImpl:
         var copied = false
         var i = 0
         while i < hir_args.len() and i < args.len() and i + param_offset < params.len():
-            val arg: HirCallArg = hir_args[i]
+            val arg: &HirCallArg = hir_args[i]
             if arg.has_name:
                 break
             val builds = match args[i]:
@@ -2574,7 +2589,7 @@ impl InterpreterBackendImpl:
                     for kept in args:
                         out.push(kept)
                     copied = true
-                val param: HirParam = params[i + param_offset]
+                val param: &HirParam = params[i + param_offset]
                 out[i] = interp_narrow_init(arg.value, args[i], param.type_)
             i = i + 1
         out
@@ -2590,7 +2605,7 @@ impl InterpreterBackendImpl:
         var i = 0
         val n = candidates.len()
         while i < n:
-            val candidate: HirFunction = candidates[i]
+            val candidate: &HirFunction = candidates[i]
             if candidate.name == name and not candidate.is_method and not candidate.is_static:
                 found_index = i
             i = i + 1
@@ -2599,7 +2614,7 @@ impl InterpreterBackendImpl:
         else:
             None
 
-    fn ensure_module_index(m: HirModule, ctx: EvalContext) -> InterpModuleIndex:
+    fn ensure_module_index(m: &HirModule, ctx: EvalContext) -> InterpModuleIndex:
         """Return pre-indexed lookup tables for `m` in O(1), lazily building and
         caching in `ctx.env` only when `ctx` omitted pre-built indexes."""
         if m.name != "":
@@ -2632,7 +2647,7 @@ impl InterpreterBackendImpl:
         val owner_opt: HirModule? = ctx.fn_owner.get(name)
         if owner_opt.is_none():
             return None
-        val owner: HirModule = owner_opt.unwrap()
+        val owner: &HirModule = owner_opt.unwrap()
         Some(self.module_context(owner, ctx))
 
     fn scoped_owner_module(name: text, ctx: EvalContext) -> HirModule?:
@@ -2669,7 +2684,7 @@ impl InterpreterBackendImpl:
         if sid < 0:
             return None
         if val sym_ = ctx.module.symbols.get_symbol_raw(sid):
-            val sym: HirSymbol = sym_
+            val sym: &HirSymbol = sym_
             if sym.name != name or sym.kind != SymbolKind.Function:
                 return None
             val owner_raw = sym.defining_module ?? ""
@@ -2731,7 +2746,7 @@ impl InterpreterBackendImpl:
                 return mod_opt
         None
 
-    fn module_context(owner: HirModule, ctx: EvalContext) -> EvalContext:
+    fn module_context(owner: &HirModule, ctx: EvalContext) -> EvalContext:
         """Context that evaluates in `owner`, reusing pre-indexed module tables and cached EvalContext in O(1)."""
         if owner.name != "" and owner.name == ctx.module.name and owner.path == ctx.module.path:
             return ctx
@@ -2793,7 +2808,7 @@ impl InterpreterBackendImpl:
                 case _: return default_val
         default_val
 
-    fn try_dispatch_spy_pool_intrinsic_v1(name: text, args: [Value], mut ctx: EvalContext, span: Span) -> Result<Value, BackendError>?:
+    fn try_dispatch_spy_pool_intrinsic_v1(name: text, args: [Value], mut ctx: EvalContext, span: &Span) -> Result<Value, BackendError>?:
         if name != "__spy_pool_acquire_v1" and name != "__spy_pool_release_v1" and name != "__spy_pool_read_v1":
             return None
         val slot_id = self._spy_arg_int_v1(args, 0, 0)
@@ -2852,24 +2867,24 @@ impl InterpreterBackendImpl:
             return Some(Ok(Value.Int(0)))
         None
 
-    fn linked_runtime_alias(name: text, owner: HirModule, ctx: EvalContext) -> HirFunction?:
+    fn linked_runtime_alias(name: text, owner: &HirModule, ctx: EvalContext) -> HirFunction?:
         val index = self.ensure_module_index(owner, ctx)
         if val target = index.fn_by_name.get(name):
             if target.is_extern and target.extern_link_name != "" and target.extern_link_name != name:
                 return Some(target)
         None
 
-    fn call_function(fn_value: Value, args: [Value], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+    fn call_function(fn_value: Value, args: [Value], ctx: EvalContext, span: &Span) -> Result<Value, BackendError>:
         self.call_function_with_hir_args(fn_value, [], false, args, ctx, span)
 
-    fn dispatch_hir_call_with_hir_args(fn_: HirFunction, hir_args: [HirCallArg], has_hir_args: bool, param_offset: i64, args: [Value], caller_ctx: EvalContext, callee_ctx: EvalContext) -> Result<Value, BackendError>:
+    fn dispatch_hir_call_with_hir_args(fn_: &HirFunction, hir_args: [HirCallArg], has_hir_args: bool, param_offset: i64, args: [Value], caller_ctx: EvalContext, callee_ctx: EvalContext) -> Result<Value, BackendError>:
         if has_hir_args:
             if self.validate_call_args_contextual_integers(fn_, hir_args, param_offset, caller_ctx)?:
                 return self.dispatch_hir_call_by_names(fn_, hir_args, param_offset, self.narrow_array_literal_args(fn_.params, hir_args, param_offset, args), caller_ctx, callee_ctx)
             return self.dispatch_hir_call_by_names(fn_, hir_args, param_offset, args, caller_ctx, callee_ctx)
         self.dispatch_hir_call(fn_, args, callee_ctx)
 
-    fn infer_call_type_params(fn_: HirFunction, call_type_args: [HirType], hir_args: [HirCallArg], param_offset: i64, receiver_ty: HirType?, args: [Value], caller_ctx: EvalContext) -> Dict<text, HirType>:
+    fn infer_call_type_params(fn_: &HirFunction, call_type_args: [HirType], hir_args: [HirCallArg], param_offset: i64, receiver_ty: HirType?, args: [Value], caller_ctx: EvalContext) -> Dict<text, HirType>:
         var bindings: Dict<text, HirType> = {}
         if call_type_args.len() > 0 and fn_.type_params.len() > 0:
             var ti = 0
@@ -2880,7 +2895,7 @@ impl InterpreterBackendImpl:
                     bindings[tp.name] = resolved_ta
                 ti = ti + 1
         if param_offset == 1 and fn_.params.len() > 0:
-            val self_param: HirParam = fn_.params[0]
+            val self_param: &HirParam = fn_.params[0]
             if val rty = receiver_ty:
                 bindings = interp_unify_type_params(self_param.type_, interp_subst_env_type(rty, caller_ctx), bindings)
             elif args.len() > 0:
@@ -2902,26 +2917,26 @@ impl InterpreterBackendImpl:
         var claimed: Dict<text, bool> = {}
         var ci = 0
         while ci < n_args:
-            val ca: HirCallArg = hir_args[ci]
+            val ca: &HirCallArg = hir_args[ci]
             if ca.has_name and ca.name != "":
                 claimed[ca.name] = true
             ci = ci + 1
         var pos_p = param_offset
         var ai = 0
         while ai < n_args:
-            val harg: HirCallArg = hir_args[ai]
+            val harg: &HirCallArg = hir_args[ai]
             var target_p = -1
             if harg.has_name and harg.name != "":
                 var pk = param_offset
                 while pk < n_params:
-                    val cand: HirParam = fn_.params[pk]
+                    val cand: &HirParam = fn_.params[pk]
                     if cand.name == harg.name:
                         target_p = pk
                         break
                     pk = pk + 1
             else:
                 while pos_p < n_params:
-                    val cand: HirParam = fn_.params[pos_p]
+                    val cand: &HirParam = fn_.params[pos_p]
                     if not claimed.has(cand.name):
                         break
                     pos_p = pos_p + 1
@@ -2929,14 +2944,14 @@ impl InterpreterBackendImpl:
                     target_p = pos_p
                 pos_p = pos_p + 1
             if target_p >= 0 and target_p < n_params:
-                val p_decl: HirParam = fn_.params[target_p]
+                val p_decl: &HirParam = fn_.params[target_p]
                 if val arg_ty = self.resolve_expr_hir_type(harg.value, caller_ctx):
                     val resolved_arg_ty = interp_subst_env_type(arg_ty, caller_ctx)
                     bindings = interp_unify_type_params(p_decl.type_, resolved_arg_ty, bindings)
             ai = ai + 1
         bindings
 
-    fn dispatch_hir_call_by_names(fn_: HirFunction, hir_args: [HirCallArg], param_offset: i64, args: [Value], caller_ctx: EvalContext, callee_ctx: EvalContext) -> Result<Value, BackendError>:
+    fn dispatch_hir_call_by_names(fn_: &HirFunction, hir_args: [HirCallArg], param_offset: i64, args: [Value], caller_ctx: EvalContext, callee_ctx: EvalContext) -> Result<Value, BackendError>:
         """dispatch_hir_call for arguments in written order: a call that names
         an argument is bound by name first. One bool scan otherwise."""
         val call_type_args = caller_ctx.env.take_pending_call_type_args()
@@ -2956,7 +2971,7 @@ impl InterpreterBackendImpl:
                 var clear_call_acc = false
                 var has_named_args = false
                 for raw_chk in hir_args:
-                    val chk_a: HirCallArg = raw_chk
+                    val chk_a: &HirCallArg = raw_chk
                     if chk_a.has_name and chk_a.name != "":
                         has_named_args = true
                         break
@@ -3065,10 +3080,12 @@ impl InterpreterBackendImpl:
                         ni = ni + 1
                 if clear_call_acc:
                     caller_ctx.env.take_array_accessor()
-        for raw_arg in hir_args:
-            val arg: HirCallArg = raw_arg
-            if arg.has_name and arg.name != "":
+        var ha_i = 0
+        val n_hargs = hir_args.len()
+        while ha_i < n_hargs:
+            if hir_args[ha_i].has_name and hir_args[ha_i].name != "":
                 return self.dispatch_named_hir_call(fn_, hir_args, param_offset, args, caller_ctx, callee_ctx)
+            ha_i = ha_i + 1
         self.dispatch_hir_call(fn_, args, callee_ctx)
 
     fn record_untyped_arg_value_types_v1(params: [HirParam], hir_args: [HirCallArg], param_offset: i64, caller_ctx: EvalContext, callee_ctx: EvalContext):
@@ -3080,8 +3097,7 @@ impl InterpreterBackendImpl:
         var has_untyped_param = false
         var pi = param_offset
         while pi < n_params:
-            val p_check: HirParam = params[pi]
-            if not rt_heap_ref_wellformed(p_check.type_) or not interp_type_is_concrete(p_check.type_):
+            if not rt_heap_ref_wellformed(params[pi].type_) or not interp_type_is_concrete(params[pi].type_):
                 has_untyped_param = true
                 break
             pi = pi + 1
@@ -3090,26 +3106,26 @@ impl InterpreterBackendImpl:
         var claimed: Dict<text, bool> = {}
         var ci = 0
         while ci < n_args:
-            val ca: HirCallArg = hir_args[ci]
+            val ca: &HirCallArg = hir_args[ci]
             if ca.has_name and ca.name != "":
                 claimed[ca.name] = true
             ci = ci + 1
         var pos_p = param_offset
         var ai = 0
         while ai < n_args:
-            val harg: HirCallArg = hir_args[ai]
+            val harg: &HirCallArg = hir_args[ai]
             var target_p = -1
             if harg.has_name and harg.name != "":
                 var pk = param_offset
                 while pk < n_params:
-                    val cand: HirParam = params[pk]
+                    val cand: &HirParam = params[pk]
                     if cand.name == harg.name:
                         target_p = pk
                         break
                     pk = pk + 1
             else:
                 while pos_p < n_params:
-                    val cand: HirParam = params[pos_p]
+                    val cand: &HirParam = params[pos_p]
                     if not claimed.has(cand.name):
                         break
                     pos_p = pos_p + 1
@@ -3117,7 +3133,7 @@ impl InterpreterBackendImpl:
                     target_p = pos_p
                 pos_p = pos_p + 1
             if target_p >= 0 and target_p < n_params:
-                val p_decl: HirParam = params[target_p]
+                val p_decl: &HirParam = params[target_p]
                 if not rt_heap_ref_wellformed(p_decl.type_) or not interp_type_is_concrete(p_decl.type_):
                     if val arg_ty = self.resolve_expr_hir_type(harg.value, caller_ctx):
                         val resolved_arg_ty = interp_subst_env_type(arg_ty, caller_ctx)
@@ -3125,7 +3141,7 @@ impl InterpreterBackendImpl:
                             callee_ctx.env.set_pending_arg_value_type(target_p, resolved_arg_ty)
             ai = ai + 1
 
-    fn dispatch_named_hir_call(fn_: HirFunction, hir_args: [HirCallArg], param_offset: i64, args: [Value], caller_ctx: EvalContext, callee_ctx: EvalContext) -> Result<Value, BackendError>:
+    fn dispatch_named_hir_call(fn_: &HirFunction, hir_args: [HirCallArg], param_offset: i64, args: [Value], caller_ctx: EvalContext, callee_ctx: EvalContext) -> Result<Value, BackendError>:
         """Bind named arguments to their parameters. `args` holds the values in
         written order (receiver first), already evaluated; the slot of each is
         decided by the resolver native lowering uses (call_argument_slots_v1).
@@ -3136,13 +3152,13 @@ impl InterpreterBackendImpl:
         val recv = args.len() - hir_args.len()
         var names: [text] = []
         for raw_arg in hir_args:
-            val arg: HirCallArg = raw_arg
+            val arg: &HirCallArg = raw_arg
             names.push(if arg.has_name: arg.name else: "")
         var parameters: [text] = []
         var defaults: [bool] = []
         var pi = param_offset
         while pi < fn_.params.len():
-            val np: HirParam = fn_.params[pi]
+            val np: &HirParam = fn_.params[pi]
             parameters.push(np.name)
             defaults.push(np.has_default)
             pi = pi + 1
@@ -3185,7 +3201,7 @@ impl InterpreterBackendImpl:
                 ordered.push(args[recv + written[wi]])
                 ordered_args.push(hir_args[written[wi]])
             else:
-                val hole_param: HirParam = fn_.params[wi + param_offset]
+                val hole_param: &HirParam = fn_.params[wi + param_offset]
                 ordered.push(Value.Nil)
                 ordered_args.push(HirCallArg(has_name: false, name: "", value: hole_param.default, span: hir_args[0].span))
                 holes.push(wi + param_offset)
@@ -3217,7 +3233,7 @@ impl InterpreterBackendImpl:
             _interp_copyout_idx = back
         result
 
-    fn call_function_with_hir_args(fn_value: Value, hir_args: [HirCallArg], has_hir_args: bool, args: [Value], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+    fn call_function_with_hir_args(fn_value: Value, hir_args: [HirCallArg], has_hir_args: bool, args: [Value], ctx: EvalContext, span: &Span) -> Result<Value, BackendError>:
         val tracing = interp_trace_enabled()
         if tracing:
             itrace("[CF] call_function enter")
@@ -3263,7 +3279,7 @@ impl InterpreterBackendImpl:
                 # A value made in another module runs in that module (its
                 # `owner`), not as the invoking module's same-named function.
                 if val f_owner = f_t.owner:
-                    val f_owner_mod: HirModule = f_owner
+                    val f_owner_mod: &HirModule = f_owner
                     if f_owner_mod.name != ctx.module.name:
                         val f_owner_ctx = self.module_context(f_owner_mod, ctx)
                         if val f_owner_fn = self.resolve_function_by_name(f_t.name, f_owner_ctx):
@@ -3289,7 +3305,7 @@ impl InterpreterBackendImpl:
                 val c_t: ClosureValue = c
                 if has_hir_args:
                     for raw_harg in hir_args:
-                        val harg: HirCallArg = raw_harg
+                        val harg: &HirCallArg = raw_harg
                         if harg.has_name and harg.name != "":
                             return Err(BackendError.type_error("[E-NAMED-ARG-FUNCTION-VALUE] argument names are not allowed when calling a lambda or function value (`{harg.name}:`)", Some(harg.span)))
                     self.validate_param_args_contextual_integers(c_t.params, hir_args, 0, ctx)?
@@ -3345,12 +3361,58 @@ impl InterpreterBackendImpl:
                     itrace("[CF] default arm (not callable)")
                 Err(BackendError.type_error("value is not callable", Some(span)))
 
-    fn dispatch_hir_call(fn_: HirFunction, args: [Value], ctx: EvalContext) -> Result<Value, BackendError>:
+    fn dispatch_hir_call(fn_: &HirFunction, args: [Value], ctx: EvalContext) -> Result<Value, BackendError>:
         if ctx.has_jit_dispatch:
             return invoke_jit_dispatch(ctx, fn_, args)
         self.call_hir_function(fn_, args, ctx)
 
-    fn call_hir_function(fn_: HirFunction, args: [Value], mut ctx: EvalContext) -> Result<Value, BackendError>:
+    fn bind_hir_param_value_v1(fn_: &HirFunction, param: &HirParam, eff_param_type: &HirType, value: Value, param_has_decl: bool, param_type_wellformed: bool, has_active_tp: bool, ctx: EvalContext) -> Result<Value, BackendError>:
+        var bound = value
+        val param_needs_open = match bound:
+            case Value.Option(_) | Value.Nil | Value.Result(_, _): true
+            case _: false
+        if param_has_decl and param_type_wellformed and param_needs_open:
+            bound = interp_open_into(bound, eff_param_type, ctx, fn_.span)?
+        match param.type_.kind:
+            case HirTypeKind.Int(bits, _):
+                val is_int_val = match bound:
+                    case Value.Int(_): true
+                    case _: false
+                if not is_int_val and param_has_decl and param_type_wellformed:
+                    bound = interp_check_scalar_place_v1(bound, param.type_, "parameter '{param.name}' of '{fn_.name}'", fn_.span)?
+                if bits < 64:
+                    bound = interp_narrow_to_slot(bound, param.type_)
+            case HirTypeKind.Bool:
+                val is_bool_val = match bound:
+                    case Value.Bool(_): true
+                    case _: false
+                if not is_bool_val and param_has_decl and param_type_wellformed:
+                    bound = interp_check_scalar_place_v1(bound, param.type_, "parameter '{param.name}' of '{fn_.name}'", fn_.span)?
+            case HirTypeKind.Tuple(_):
+                if param_has_decl and param_type_wellformed:
+                    bound = interp_check_scalar_place_v1(bound, param.type_, "parameter '{param.name}' of '{fn_.name}'", fn_.span)?
+            case HirTypeKind.Float(bits):
+                val is_float = match bound:
+                    case Value.Float(_): true
+                    case _: false
+                if not is_float:
+                    bound = interp_float_place(bound, param.type_)?
+                if bits == 32:
+                    bound = interp_narrow_to_slot(bound, param.type_)
+            case HirTypeKind.Optional(opt_inner):
+                if env_is_float(opt_inner):
+                    bound = interp_float_place(bound, eff_param_type)?
+                elif has_active_tp and interp_admits_narrow_int_slot(eff_param_type):
+                    bound = interp_narrow_to_slot(bound, eff_param_type)
+            case _:
+                if has_active_tp and interp_admits_narrow_int_slot(eff_param_type):
+                    bound = interp_narrow_to_slot(bound, eff_param_type)
+        ctx.env.define(param.name, bound)
+        if param_has_decl and param_type_wellformed:
+            ctx.env.set_declared_type(param.name, Some(eff_param_type))
+        Ok(bound)
+
+    fn call_hir_function(fn_: &HirFunction, args: [Value], mut ctx: EvalContext) -> Result<Value, BackendError>:
         # First: params whose caller handed over its owned array (call
         # ownership transfer); taken before advice or defaults can call.
         val active_tp_opt = ctx.env.take_pending_type_params()
@@ -3372,14 +3434,17 @@ impl InterpreterBackendImpl:
             # (inline: no HirFunction entry copy) before computing/allocating
             # call-site place keys; always clear the slot when unused.
             var cs_wants = false
-            for cs_p in fn_.params:
-                if not cs_wants and cs_p.name != "self" and cs_p.name != "me":
-                    var cs_mut = cs_p.is_mutable
-                    match cs_p.type_.kind:
+            var cs_pi = 0
+            val cs_np = fn_.params.len()
+            while cs_pi < cs_np and not cs_wants:
+                if fn_.params[cs_pi].name != "self" and fn_.params[cs_pi].name != "me":
+                    var cs_mut = fn_.params[cs_pi].is_mutable
+                    match fn_.params[cs_pi].type_.kind:
                         case HirTypeKind.Ref(_, cs_ref_mut): cs_mut = cs_ref_mut
                         case _: ()
                     if cs_mut:
                         cs_wants = true
+                cs_pi = cs_pi + 1
             if cs_wants:
                 cs_names = self.callsite_take_names(ctx, args)
             else:
@@ -3497,24 +3562,24 @@ impl InterpreterBackendImpl:
         val module_provenance_ok = rt_heap_ref_wellformed(ctx.module) and rt_heap_ref_wellformed(ctx.module.local_annotation_provenance)
         var i = 0
         while i < n_params:
-            val param = fn_.params[i]
+            val p_name = fn_.params[i].name
             if i < n_args and not has_mut_param:
                 # Same answer as interp_copyout_param_eligible, read inline:
                 # its `Ref(_, mutable)` payload binding is not a read-only leaf
                 # for the seed's site-J gate, so each call there deep-copied
                 # the HirParam on entry (~8 never-freed blocks per parameter).
-                var copyout_candidate = param.is_mutable
-                match param.type_.kind:
+                var copyout_candidate = fn_.params[i].is_mutable
+                match fn_.params[i].type_.kind:
                     case HirTypeKind.Ref(_, ref_mutable): copyout_candidate = ref_mutable
                     case _: ()
                 if copyout_candidate:
-                    has_mut_param = param.name != "self" and param.name != "me"
-            val param_has_decl = (not module_provenance_ok) or hir_local_annotation_state(ctx.module, param.symbol) != 0
+                    has_mut_param = p_name != "self" and p_name != "me"
+            val param_has_decl = (not module_provenance_ok) or hir_local_annotation_state(ctx.module, fn_.params[i].symbol) != 0
             val value = if i < n_args and not (hole_idx.len() > 0 and hole_idx.contains(i)):
                 call_vals[i]
-            elif param.has_default:
+            elif fn_.params[i].has_default:
                 val def_chk = if param_has_decl:
-                    self.validate_contextual_integer_slot(param.default, param.type_, ctx)
+                    self.validate_contextual_integer_slot(fn_.params[i].default, fn_.params[i].type_, ctx)
                 else:
                     Ok(())
                 if def_chk.is_err():
@@ -3523,7 +3588,7 @@ impl InterpreterBackendImpl:
                     ctx.env.leave_frame(frame_depth, caller_base)
                     decrement_recursion_depth()
                     return Err(def_chk.unwrap_err())
-                match self.eval_expr(param.default, ctx):
+                match self.eval_expr(fn_.params[i].default, ctx):
                     case Ok(dv): dv
                     case Err(e):
                         interp_vs_frame_pop(frame_depth)
@@ -3536,110 +3601,35 @@ impl InterpreterBackendImpl:
                 ctx.env.spy_active_fn = prev_spy_fn
                 ctx.env.leave_frame(frame_depth, caller_base)
                 decrement_recursion_depth()
-                return Err(BackendError.runtime_error("missing argument for parameter {param.name}", Some(fn_.span)))
+                return Err(BackendError.runtime_error("missing argument for parameter {p_name}", Some(fn_.span)))
 
             # Env is name-keyed (iteration 21, target (a)); HirParam.name is
             # reliable while param.symbol is a corrupt looked-up handle.
-            val param_type_wellformed = rt_heap_ref_wellformed(param.type_)
-            val eff_param_type: HirType = if has_active_tp and param_type_wellformed: interp_subst_hir_type(param.type_, active_tp_opt.unwrap()) else: param.type_
-            var bound = value
-            val param_needs_open = match bound:
-                case Value.Option(_) | Value.Nil | Value.Result(_, _): true
-                case _: false
-            if param_has_decl and param_type_wellformed and param_needs_open:
-                val opened_param = interp_open_into(bound, eff_param_type, ctx, fn_.span)
-                if opened_param.is_err():
-                    interp_vs_frame_pop(frame_depth)
-                    ctx.env.spy_active_fn = prev_spy_fn
-                    ctx.env.leave_frame(frame_depth, caller_base)
-                    decrement_recursion_depth()
-                    return opened_param
-                bound = opened_param.unwrap()
-            match param.type_.kind:
-                case HirTypeKind.Int(bits, _):
-                    val is_int_val = match bound:
-                        case Value.Int(_): true
-                        case _: false
-                    if not is_int_val and param_has_decl and rt_heap_ref_wellformed(param.type_):
-                        val stopped_i = interp_check_scalar_place_v1(bound, param.type_, "parameter '{param.name}' of '{fn_.name}'", fn_.span)
-                        if stopped_i.is_err():
-                            interp_vs_frame_pop(frame_depth)
-                            ctx.env.spy_active_fn = prev_spy_fn
-                            ctx.env.leave_frame(frame_depth, caller_base)
-                            decrement_recursion_depth()
-                            return stopped_i
-                        bound = stopped_i.unwrap()
-                    if bits < 64:
-                        bound = interp_narrow_to_slot(bound, param.type_)
-                case HirTypeKind.Bool:
-                    val is_bool_val = match bound:
-                        case Value.Bool(_): true
-                        case _: false
-                    if not is_bool_val and param_has_decl and rt_heap_ref_wellformed(param.type_):
-                        val stopped_b = interp_check_scalar_place_v1(bound, param.type_, "parameter '{param.name}' of '{fn_.name}'", fn_.span)
-                        if stopped_b.is_err():
-                            interp_vs_frame_pop(frame_depth)
-                            ctx.env.spy_active_fn = prev_spy_fn
-                            ctx.env.leave_frame(frame_depth, caller_base)
-                            decrement_recursion_depth()
-                            return stopped_b
-                        bound = stopped_b.unwrap()
-                case HirTypeKind.Tuple(_):
-                    if param_has_decl and rt_heap_ref_wellformed(param.type_):
-                        val stopped_t = interp_check_scalar_place_v1(bound, param.type_, "parameter '{param.name}' of '{fn_.name}'", fn_.span)
-                        if stopped_t.is_err():
-                            interp_vs_frame_pop(frame_depth)
-                            ctx.env.spy_active_fn = prev_spy_fn
-                            ctx.env.leave_frame(frame_depth, caller_base)
-                            decrement_recursion_depth()
-                            return stopped_t
-                        bound = stopped_t.unwrap()
-                case HirTypeKind.Float(bits):
-                    val is_float = match bound:
-                        case Value.Float(_): true
-                        case _: false
-                    if not is_float:
-                        val stopped = interp_float_place(bound, param.type_)
-                        if stopped.is_err():
-                            interp_vs_frame_pop(frame_depth)
-                            ctx.env.spy_active_fn = prev_spy_fn
-                            ctx.env.leave_frame(frame_depth, caller_base)
-                            decrement_recursion_depth()
-                            return stopped
-                        bound = stopped.unwrap()
-                    if bits == 32:
-                        bound = interp_narrow_to_slot(bound, param.type_)
-                case HirTypeKind.Optional(opt_inner):
-                    if env_is_float(opt_inner):
-                        val stopped_of = interp_float_place(bound, eff_param_type)
-                        if stopped_of.is_err():
-                            interp_vs_frame_pop(frame_depth)
-                            ctx.env.spy_active_fn = prev_spy_fn
-                            ctx.env.leave_frame(frame_depth, caller_base)
-                            decrement_recursion_depth()
-                            return stopped_of
-                        bound = stopped_of.unwrap()
-                    elif has_active_tp and interp_admits_narrow_int_slot(eff_param_type):
-                        bound = interp_narrow_to_slot(bound, eff_param_type)
-                case _:
-                    if has_active_tp and interp_admits_narrow_int_slot(eff_param_type):
-                        bound = interp_narrow_to_slot(bound, eff_param_type)
-            ctx.env.define(param.name, bound)
-            if param_has_decl and param_type_wellformed:
-                ctx.env.set_declared_type(param.name, Some(eff_param_type))
+            val param_type_wellformed = rt_heap_ref_wellformed(fn_.params[i].type_)
+            val bind_res = if has_active_tp and param_type_wellformed:
+                val subst_pt = interp_subst_hir_type(fn_.params[i].type_, active_tp_opt.unwrap())
+                self.bind_hir_param_value_v1(fn_, fn_.params[i], subst_pt, value, param_has_decl, param_type_wellformed, has_active_tp, ctx)
+            else:
+                self.bind_hir_param_value_v1(fn_, fn_.params[i], fn_.params[i].type_, value, param_has_decl, param_type_wellformed, has_active_tp, ctx)
+            if bind_res.is_err():
+                interp_vs_frame_pop(frame_depth)
+                ctx.env.spy_active_fn = prev_spy_fn
+                ctx.env.leave_frame(frame_depth, caller_base)
+                decrement_recursion_depth()
+                return bind_res
             if has_pending_arg_vtys:
                 if val p_vty = pending_arg_vtys.get(i):
-                    ctx.env.set_value_type(param.name, Some(p_vty))
+                    ctx.env.set_value_type(p_name, Some(p_vty))
             # Same answer as interp_copyout_param_eligible, read inline (no
             # HirParam entry copy), and only when a transfer or a shared group
             # names this position.
             var bind_mut = false
             if (xfer_idx.len() > 0 and xfer_idx.contains(i)) or (m_owned.len() > 0 and m_owned.contains(i)):
-                bind_mut = param.is_mutable
-                match param.type_.kind:
+                bind_mut = fn_.params[i].is_mutable
+                match fn_.params[i].type_.kind:
                     case HirTypeKind.Ref(_, bind_ref_mut): bind_mut = bind_ref_mut
                     case _: ()
-                bind_mut = bind_mut and param.name != "self" and param.name != "me"
+                bind_mut = bind_mut and p_name != "self" and p_name != "me"
             if bind_mut and xfer_idx.len() > 0 and xfer_idx.contains(i):
                 if xfer_writes.len() == 0:
                     val pw_p0 = if n_params > 0: fn_.params[0].name else: ""
@@ -3648,14 +3638,13 @@ impl InterpreterBackendImpl:
                     var pw_ptail = ""
                     var pw_pk = 0
                     while pw_pk < n_params:
-                        val pw_pp = fn_.params[pw_pk]
-                        var pw_pmut = pw_pp.is_mutable
-                        match pw_pp.type_.kind:
+                        var pw_pmut = fn_.params[pw_pk].is_mutable
+                        match fn_.params[pw_pk].type_.kind:
                             case HirTypeKind.Ref(_, pw_prm): pw_pmut = pw_prm
                             case _: ()
-                        pw_pmask = ((pw_pmask & 0x7FFFFFFF) * 131 + (if pw_pmut: 2 else: 1) + ((pw_pp.symbol.id & 0x7FFFFFFF) * 7)) & 0x7FFFFFFF
+                        pw_pmask = ((pw_pmask & 0x7FFFFFFF) * 131 + (if pw_pmut: 2 else: 1) + ((fn_.params[pw_pk].symbol.id & 0x7FFFFFFF) * 7)) & 0x7FFFFFFF
                         if pw_pk >= 2:
-                            pw_ptail = if pw_pk == 2: pw_pp.name else: pw_ptail + "," + pw_pp.name
+                            pw_ptail = if pw_pk == 2: fn_.params[pw_pk].name else: pw_ptail + "," + fn_.params[pw_pk].name
                         pw_pk = pw_pk + 1
                     val pw_scount = fn_.body.stmts.len()
                     val pw_htail = fn_.body.has
@@ -3930,13 +3919,13 @@ impl InterpreterBackendImpl:
                             xfer_untouched_hi = []
                         xfer_untouched_hi.push(i)
                 else:
-                    ctx.env.mark_owned_array(param.name, frame_depth)
+                    ctx.env.mark_owned_array(p_name, frame_depth)
             if bind_mut and m_owned.len() > 0 and m_owned.contains(i):
-                ctx.env.mark_shared_mut(param.name, frame_depth)
+                ctx.env.mark_shared_mut(p_name, frame_depth)
             # HIR carries me on the function for implicit and explicit receivers.
             var is_me_recv = false
             if i == 0 and i < n_args and fn_.is_mutable and not fn_.is_static:
-                copy_receiver = interp_copyout_struct_receiver(fn_.is_method, param.name, value)
+                copy_receiver = interp_copyout_struct_receiver(fn_.is_method, p_name, value)
                 is_me_recv = copy_receiver
                 if copy_receiver:
                     # A non-source binding scoped to this frame authorizes self stores.
@@ -3948,9 +3937,9 @@ impl InterpreterBackendImpl:
                     case _: false
                 if arg_is_struct and interp_struct_has_container_field_v1(value):
                     var param_copyout = false
-                    if param.name != "self" and param.name != "me":
-                        param_copyout = param.is_mutable
-                        match param.type_.kind:
+                    if p_name != "self" and p_name != "me":
+                        param_copyout = fn_.params[i].is_mutable
+                        match fn_.params[i].type_.kind:
                             case HirTypeKind.Ref(_, vs_ref_mut): param_copyout = vs_ref_mut
                             case _: ()
                     if not param_copyout:
@@ -3958,7 +3947,7 @@ impl InterpreterBackendImpl:
                             vs_slots = []
                         vs_slots.push(InterpValStructSlot(
                             param_idx: i,
-                            param_name: param.name,
+                            param_name: p_name,
                             entry_val: value,
                             replaced_paths: [],
                             carried_snapshots: {}
@@ -3981,13 +3970,22 @@ impl InterpreterBackendImpl:
             decrement_recursion_depth()
             return Err(tail_chk.unwrap_err())
         val has_return_type = rt_heap_ref_wellformed(fn_.return_type)
-        val eff_ret_type: HirType = if has_active_tp and has_return_type: interp_subst_hir_type(fn_.return_type, active_tp_opt.unwrap()) else: fn_.return_type
-        val active_ret_ty: HirType? = if has_return_type and (interp_admits_narrow_int_slot(eff_ret_type) or interp_takes_one_level_v1(eff_ret_type)): Some(eff_ret_type) else: None
+        val active_ret_ty: HirType? = if has_return_type:
+            if has_active_tp:
+                val subst_rt = interp_subst_hir_type(fn_.return_type, active_tp_opt.unwrap())
+                if interp_admits_narrow_int_slot(subst_rt) or interp_takes_one_level_v1(subst_rt): Some(subst_rt) else: None
+            elif interp_admits_narrow_int_slot(fn_.return_type) or interp_takes_one_level_v1(fn_.return_type):
+                Some(fn_.return_type)
+            else:
+                None
+        else:
+            None
         val pushed_ret_ty = active_ret_ty.is_some() or ctx.env.return_type_stack.len() > 0
         if pushed_ret_ty:
             ctx.env.push_return_type(active_ret_ty)
 
         # Execute body directly in the parameter frame scope (no redundant second scope).
+        val vs_entry_gen = ctx.env.frame_write_gen
         var result: Value = Value.Nil
         val prev_early_ret = ctx.env.last_body_early_return
         ctx.env.last_body_early_return = false
@@ -4035,9 +4033,9 @@ impl InterpreterBackendImpl:
             val wanted_result = interp_scalar_type_name_v1(fn_.return_type)
             return Err(BackendError.type_error("'{fn_.name}' is declared to return {wanted_result}, but its result is of another kind", Some(fn_.span)))
 
-        if active_ret_ty.is_some():
+        if val art = active_ret_ty:
             val tail_expr = interp_block_tail_expr(fn_.body)
-            result = if tail_expr.is_some(): interp_narrow_init(tail_expr.unwrap(), result, eff_ret_type) else: interp_narrow_to_slot(result, eff_ret_type)
+            result = if tail_expr.is_some(): interp_narrow_init(tail_expr.unwrap(), result, art) else: interp_narrow_to_slot(result, art)
 
         if has_return_type:
             match fn_.return_type.kind:
@@ -4054,7 +4052,7 @@ impl InterpreterBackendImpl:
                     result = checked_ret.unwrap()
                 case HirTypeKind.Optional(ret_inner):
                     if env_is_float(ret_inner):
-                        val stopped_ret_of = interp_float_place(result, eff_ret_type)
+                        val stopped_ret_of = if has_active_tp: interp_float_place(result, interp_subst_hir_type(fn_.return_type, active_tp_opt.unwrap())) else: interp_float_place(result, fn_.return_type)
                         if stopped_ret_of.is_err():
                             ctx.env.set_last_return_value_type(None)
                             if vs_slots.len() > 0:
@@ -4071,7 +4069,8 @@ impl InterpreterBackendImpl:
                             result = backend_value_option_v1(wrapped_opt)
                 case _: ()
 
-        if has_return_type and interp_type_is_concrete(eff_ret_type):
+        val ret_is_concrete = has_return_type and (if has_active_tp: interp_type_is_concrete(interp_subst_hir_type(fn_.return_type, active_tp_opt.unwrap())) else: interp_type_is_concrete(fn_.return_type))
+        if ret_is_concrete:
             ctx.env.set_last_return_value_type(None)
         elif not body_early_return:
             val tail_ret_vty = ctx.env.take_last_return_value_type()
@@ -4100,21 +4099,21 @@ impl InterpreterBackendImpl:
             val tail_push = if ctx.env.lent_array != "": interp_block_tail_push_name(fn_.body, ctx) else: ""
             var j = 0
             while j < n_params and j < n_args:
-                val mp = fn_.params[j]
+                val mp_name = fn_.params[j].name
                 var mp_copyout = false
                 if j == 0 and copy_receiver:
                     mp_copyout = true
-                elif mp.name != "self" and mp.name != "me":
-                    mp_copyout = mp.is_mutable
-                    match mp.type_.kind:
+                elif mp_name != "self" and mp_name != "me":
+                    mp_copyout = fn_.params[j].is_mutable
+                    match fn_.params[j].type_.kind:
                         case HirTypeKind.Ref(_, mp_ref_mut): mp_copyout = mp_ref_mut
                         case _: ()
                 if mp_copyout:
                     # Peeked before resolve_binding forgets it.
                     val mp_untouched = if j < 60: (xfer_untouched_mask & (1 << j)) != 0 else: (xfer_untouched_hi.len() > 0 and xfer_untouched_hi.contains(j))
-                    val mp_owned = ctx.env.owns_array(mp.name, frame_depth) or mp_untouched
-                    val mp_lent = tail_push != "" and tail_push == mp.name and ctx.env.lent_is(mp.name)
-                    if val final_v = ctx.env.resolve_binding(mp.name).value:
+                    val mp_owned = ctx.env.owns_array(mp_name, frame_depth) or mp_untouched
+                    val mp_lent = tail_push != "" and tail_push == mp_name and ctx.env.lent_is(mp_name)
+                    if val final_v = ctx.env.resolve_binding(mp_name).value:
                         if interp_copyout_supported_value(final_v):
                             if out_idx.len() == 0:
                                 out_idx = []
@@ -4123,17 +4122,18 @@ impl InterpreterBackendImpl:
                             out_vals.push(final_v)
                 j = j + 1
         if vs_slots.len() > 0:
-            if _interp_vs_frames.len() > 0 and _interp_vs_frames[_interp_vs_frames.len() - 1].frame_depth == frame_depth:
-                val done_frame = _interp_vs_frames[_interp_vs_frames.len() - 1]
-                for slot in done_frame.slots:
-                    if val cur_vs = ctx.env.resolve_binding_peek(slot.param_name).value:
-                        val (merged_vs, vs_changed) = self.merge_val_struct_containers(slot.entry_val, cur_vs, "", slot.replaced_paths, slot.carried_snapshots)
-                        if vs_changed:
-                            if out_idx.len() == 0:
-                                out_idx = []
-                                out_vals = []
-                            out_idx.push(slot.param_idx + INTERP_COPYOUT_VAL_CARRY_FLAG)
-                            out_vals.push(merged_vs)
+            if ctx.env.frame_write_gen != vs_entry_gen:
+                if _interp_vs_frames.len() > 0 and _interp_vs_frames[_interp_vs_frames.len() - 1].frame_depth == frame_depth:
+                    val done_frame = _interp_vs_frames[_interp_vs_frames.len() - 1]
+                    for slot in done_frame.slots:
+                        if val cur_vs = ctx.env.resolve_binding_peek(slot.param_name).value:
+                            val (merged_vs, vs_changed) = self.merge_val_struct_containers(slot.entry_val, cur_vs, "", slot.replaced_paths, slot.carried_snapshots)
+                            if vs_changed:
+                                if out_idx.len() == 0:
+                                    out_idx = []
+                                    out_vals = []
+                                out_idx.push(slot.param_idx + INTERP_COPYOUT_VAL_CARRY_FLAG)
+                                out_vals.push(merged_vs)
             interp_vs_frame_pop(frame_depth)
         ctx.env.spy_active_fn = prev_spy_fn
         ctx.env.leave_frame(frame_depth, caller_base)
@@ -4149,7 +4149,7 @@ impl InterpreterBackendImpl:
 
     # ---- call ownership transfer (see interp_xfer_take) ----
 
-    fn callsite_place_chain_key(e: HirExpr, ctx: EvalContext) -> text:
+    fn callsite_place_chain_key(e: &HirExpr, ctx: EvalContext) -> text:
         """Dot-separated place key for a variable or pure field chain, including `self`/`me` bases."""
         val extracted = interp_extract_place_chain_v1(e)
         if not extracted.valid:
@@ -4160,7 +4160,7 @@ impl InterpreterBackendImpl:
             resolve_sym_name(SymbolId(id: extracted.var_sym_id), ctx)
         interp_format_place_chain_key_v1(root, extracted.fields)
 
-    fn callsite_place_key(e: HirExpr, ctx: EvalContext) -> text:
+    fn callsite_place_key(e: &HirExpr, ctx: EvalContext) -> text:
         """Canonical key for deferred `mut` array re-read / alias merging:
         bare locals (excluding bare `self`/`me`, matching copyout_bare_name)
         or pure field chains such as `self.items` / `s.box.items`."""
@@ -4286,7 +4286,7 @@ impl InterpreterBackendImpl:
                 return _interp_empty_text
         names
 
-    fn mut_args_prepare(fn_: HirFunction, args: [Value], names: [text], xfer_idx: [i64], ctx: EvalContext) -> [Value]:
+    fn mut_args_prepare(fn_: &HirFunction, args: [Value], names: [text], xfer_idx: [i64], ctx: EvalContext) -> [Value]:
         """Each eligible `mut` array param named by a place key reads that
         place now (in the caller's scope, after every argument ran), so a
         later argument's own copy-out is not lost. Two `mut` params naming the
@@ -4430,7 +4430,7 @@ impl InterpreterBackendImpl:
             return _interp_empty_text
         plan
 
-    fn xfer_plan(has_recv: bool, recv: HirExpr, call_args: [HirCallArg], ctx: EvalContext) -> [text]:
+    fn xfer_plan(has_recv: bool, recv: &HirExpr, call_args: [HirCallArg], ctx: EvalContext) -> [text]:
         """Per param position (the receiver first when `has_recv`): the plain
         local argument that owns its array and is named by no other plain
         argument, else "". Empty when nothing is owned (the common case)."""
@@ -4575,7 +4575,7 @@ impl InterpreterBackendImpl:
             return _interp_empty_text
         plan
 
-    fn xfer_pos_expr(has_recv: bool, recv: HirExpr, call_args: [HirCallArg], p: i64) -> HirExpr:
+    fn xfer_pos_expr(has_recv: bool, recv: &HirExpr, call_args: [HirCallArg], p: i64) -> HirExpr:
         if has_recv:
             if p == 0:
                 return recv
@@ -4640,7 +4640,7 @@ impl InterpreterBackendImpl:
         interp_copyout_clear()
         ctx.env.scope_depth()
 
-    fn copyout_finish(result: Result<Value, BackendError>, has_recv: bool, recv: HirExpr, call_args: [HirCallArg], depth: i64, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+    fn copyout_finish(result: Result<Value, BackendError>, has_recv: bool, recv: &HirExpr, call_args: [HirCallArg], depth: i64, ctx: EvalContext, span: &Span) -> Result<Value, BackendError>:
         """Store each `mut` param the immediate callee published back
         into the caller's argument place (best-effort: never fails the call). Parameter 0 maps to `recv` when the
         call has a receiver (instance method / UFCS), else to `call_args[0]`.
@@ -4667,7 +4667,7 @@ impl InterpreterBackendImpl:
                 targets.push(recv)
                 has_target.push(true)
             elif pi - shift < call_args.len():
-                val ca: HirCallArg = call_args[pi - shift]
+                val ca: &HirCallArg = call_args[pi - shift]
                 targets.push(ca.value)
                 has_target.push(true)
             else:
@@ -4741,15 +4741,13 @@ impl InterpreterBackendImpl:
                     case Value.Struct(ctype, cfields):
                         if etype != ctype:
                             return (entry_val, false)
-                        val ef: Dict<text, Value> = efields
-                        val cf: Dict<text, Value> = cfields
                         var out_fields: Dict<text, Value> = {}
                         var any_changed = false
-                        for fname in ef.keys():
-                            val ef_val = ef[fname]
+                        for fname in efields.keys():
+                            val ef_val = efields[fname]
                             val child_path = if path_prefix == "": fname else: path_prefix + "." + fname
-                            if cf.contains_key(fname):
-                                val (merged_f, f_changed) = self.merge_val_struct_containers(ef_val, cf[fname], child_path, replaced_paths, snapshots)
+                            if cfields.contains_key(fname):
+                                val (merged_f, f_changed) = self.merge_val_struct_containers(ef_val, cfields[fname], child_path, replaced_paths, snapshots)
                                 out_fields[fname] = merged_f
                                 if f_changed:
                                     any_changed = true
@@ -4779,7 +4777,7 @@ impl InterpreterBackendImpl:
             case _:
                 return (entry_val, false)
 
-    fn copyout_merge_aliases(targets: [HirExpr], has_target: [bool], vals: [Value], has_recv: bool, recv: HirExpr, call_args: [HirCallArg], ctx: EvalContext, span: Span) -> [bool]:
+    fn copyout_merge_aliases(targets: [HirExpr], has_target: [bool], vals: [Value], has_recv: bool, recv: &HirExpr, call_args: [HirCallArg], ctx: EvalContext, span: &Span) -> [bool]:
         """Seed parity (merge_aliased_mut_array_group, function_exec.rs): when
         the SAME caller place (variable or pure field chain) reaches two or more `mut` params and every
         argument naming it is such a param, merge the published array forks
@@ -4898,10 +4896,10 @@ impl InterpreterBackendImpl:
                     case _: false
             case _: false
 
-    fn call_function_by_id(method_id: SymbolId, args: [Value], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+    fn call_function_by_id(method_id: &SymbolId, args: [Value], ctx: EvalContext, span: &Span) -> Result<Value, BackendError>:
         self.call_function_by_id_with_hir_args(method_id, [], false, 0, args, ctx, span)
 
-    fn call_function_by_id_with_hir_args(method_id: SymbolId, hir_args: [HirCallArg], has_hir_args: bool, param_offset: i64, args: [Value], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+    fn call_function_by_id_with_hir_args(method_id: &SymbolId, hir_args: [HirCallArg], has_hir_args: bool, param_offset: i64, args: [Value], ctx: EvalContext, span: &Span) -> Result<Value, BackendError>:
         """Look up function by symbol ID and call it."""
         val raw_id: i64 = method_id.id
         if ctx.has_fn_by_id:
@@ -4969,7 +4967,7 @@ impl InterpreterBackendImpl:
             return None
         var seen: Dict<text, bool> = {}
         for pm_ in ctx.fn_owner.values():
-            val pm: HirModule = pm_
+            val pm: &HirModule = pm_
             if not seen.has(pm.name):
                 seen[pm.name] = true
                 val pm_idx = self.ensure_module_index(pm, ctx)
@@ -4988,7 +4986,7 @@ impl InterpreterBackendImpl:
         val fn_opt: HirFunction? = ctx.env.owned_methods.get(key)
         if fn_opt.is_none():
             return None
-        val m: HirModule = ctx.env.owned_method_module[key]
+        val m: &HirModule = ctx.env.owned_method_module[key]
         Some(self.dispatch_hir_call_with_hir_args(fn_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, self.module_context(m, ctx)))
 
     fn index_owned_methods(ctx: EvalContext):
@@ -4996,7 +4994,7 @@ impl InterpreterBackendImpl:
         impl's type symbol names the owner, also through an import alias."""
         ctx.env.owned_methods_ready = true
         for m_ in ctx.env.modules_by_name.values():
-            val m: HirModule = m_
+            val m: &HirModule = m_
             val here = hir_symbol_owner_module(m.name)
             for impl_ in m.impls:
                 val im: HirImpl = impl_
@@ -5004,20 +5002,20 @@ impl InterpreterBackendImpl:
                     case HirTypeKind.Named(sym, _): sym.id
                     case _: -1
                 if val declared_ = m.symbols.get_symbol_raw(symbol_id):
-                    val declared: HirSymbol = declared_
+                    val declared: &HirSymbol = declared_
                     if ctx.env.same_named_types.has(declared.name):
                         val written = declared.defining_module ?? ""
                         val owner = if written == "": here else: hir_symbol_owner_module(written)
                         val idx = self.ensure_module_index(m, ctx)
                         for name in im.methods.keys():
-                            val mid: SymbolId = im.methods[name]
+                            val mid: &SymbolId = im.methods[name]
                             val method: HirFunction? = idx.fn_by_id.get(mid.id)
                             val key = declared.name + "\u001f" + owner + "::" + name
                             # The declaring module's own method comes first.
                             if method.is_some() and (owner == here or not ctx.env.owned_methods.has(key)):
                                 ctx.env.note_owned_method(key, method.unwrap(), m)
 
-    fn call_method_in_module(m: HirModule, key: text, hir_args: [HirCallArg], has_hir_args: bool, param_offset: i64, args: [Value], ctx: EvalContext) -> Result<Value, BackendError>?:
+    fn call_method_in_module(m: &HirModule, key: text, hir_args: [HirCallArg], has_hir_args: bool, param_offset: i64, args: [Value], ctx: EvalContext) -> Result<Value, BackendError>?:
         val idx = self.ensure_module_index(m, ctx)
         val fn_opt: HirFunction? = idx.method_by_key.get(key)
         if fn_opt.is_none():
@@ -5147,7 +5145,7 @@ impl InterpreterBackendImpl:
             interp_copyout_publish(frame_depth, out_idx, out_vals)
         Ok(result)
 
-    fn call_spec_catch_panic(args: [Value], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+    fn call_spec_catch_panic(args: [Value], ctx: EvalContext, span: &Span) -> Result<Value, BackendError>:
         """Panic capture boundary behind std.spec.expect_panic; twin of the seed's
         `spec_catch_panic` arm (interpreter_call/bdd.rs). Calls args[0]() and
         returns Some(message) for a `panic(...)`, None when the block completes;
@@ -5167,7 +5165,7 @@ impl InterpreterBackendImpl:
                     return Ok(backend_value_option_v1(some_v))
                 Err(e)
 
-    fn apply_assign_op(op: HirAssignOp, left: Value, right: Value, target: HirExpr, span: Span, ctx: EvalContext) -> Result<Value, BackendError>:
+    fn apply_assign_op(op: HirAssignOp, left: Value, right: Value, target: &HirExpr, span: &Span, ctx: EvalContext) -> Result<Value, BackendError>:
         # `x += v` with a `T?` on a side reads its `T`; the place stays a `T?`.
         if interp_is_option(left) or interp_is_option(right):
             val opened = self.apply_assign_op(op, interp_open_operand(left, span)?, interp_open_operand(right, span)?, target, span, ctx)?
@@ -5235,7 +5233,7 @@ impl InterpreterBackendImpl:
             case HirTypeKind.Float(bits): (if bits == 32: interp_round_f32_result(Ok(checked_target)) else: Ok(checked_target))
             case _: interp_wrap_narrow_result(Ok(checked_target), hir_narrow_int_code(eff_target_ty))
 
-    fn eval_fn_body(fn_: HirFunction, has_return_type: bool, ctx: EvalContext) -> Result<Value, BackendError>:
+    fn eval_fn_body(fn_: &HirFunction, has_return_type: bool, ctx: EvalContext) -> Result<Value, BackendError>:
         """The value of the body or of its `return`. An option opens for a declared
         plain type, and that of a direct `a.pop()` for a type parameter too. A
         `return` arrives as a ControlFlow error that carries its value."""
@@ -5251,7 +5249,12 @@ impl InterpreterBackendImpl:
         ctx.env.last_body_early_return = returned
         if not has_return_type:
             return Ok(result)
-        val eff_ret_ty: HirType = if ctx.env.has_active_type_params(): interp_subst_env_type(fn_.return_type, ctx) else: fn_.return_type
+        if ctx.env.has_active_type_params():
+            val subst_ret_ty = interp_subst_env_type(fn_.return_type, ctx)
+            return self.finalize_fn_body_result_v1(fn_, result, returned, subst_ret_ty, ctx)
+        self.finalize_fn_body_result_v1(fn_, result, returned, fn_.return_type, ctx)
+
+    fn finalize_fn_body_result_v1(fn_: &HirFunction, result: Value, returned: bool, eff_ret_ty: &HirType, ctx: EvalContext) -> Result<Value, BackendError>:
         if not interp_is_option(result):
             match result:
                 case Value.Result(_, _):

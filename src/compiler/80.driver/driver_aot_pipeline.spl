@@ -518,14 +518,19 @@ impl CompilerDriver:
             aot_bootstrap_entry_idx = aot_bootstrap_entry_idx + 1
         if aot_bootstrap_entry_requested and (env_get_opt("SIMPLE_BOOTSTRAP") ?? "") == "1" and (env_get_opt("SIMPLE_BOOTSTRAP_WHOLE_PROGRAM") ?? "") == "1" and (env_get_opt("SIMPLE_BOOTSTRAP_STAGE4") ?? "") != "1":
             log_phase("aot:bootstrap_native_context_dispatch")
-            return self.compile_to_native(output)
+            self.native_staged_codegen.smf_reusable_native_objects = {}
+            val bootstrap_native_result = self.compile_to_native(output)
+            self.native_staged_codegen.smf_reusable_native_objects = {}
+            return bootstrap_native_result
         if driver_output_format_is_smf(format):
             val smf_only_result = self.compile_to_smf(output)
             self.native_staged_codegen.smf_part_manifests = {}
+            self.native_staged_codegen.smf_reusable_native_objects = {}
             return smf_only_result
         if driver_output_format_is_self_contained(format):
             val sc_result = self.compile_to_self_contained(output)
             self.native_staged_codegen.smf_part_manifests = {}
+            self.native_staged_codegen.smf_reusable_native_objects = {}
             return sc_result
         if smf_effective_output_is_both_v1(format):
             val native_result = self.compile_to_native(output)
@@ -533,12 +538,15 @@ impl CompilerDriver:
                 self.native_staged_codegen.smf_part_manifests = {}
                 self.native_staged_codegen.smf_part_objects = smf_object_spool_release_v1(
                     self.native_staged_codegen.smf_part_objects)
+                self.native_staged_codegen.smf_reusable_native_objects = {}
                 return native_result
             return self.emit_both_smf_half_v1(output)
         log_phase("aot:native_dispatch:start")
         self.native_staged_codegen.smf_part_manifests = {}
+        self.native_staged_codegen.smf_reusable_native_objects = {}
         val native_only_result = self.compile_to_native(output)
         self.native_staged_codegen.smf_part_manifests = {}
+        self.native_staged_codegen.smf_reusable_native_objects = {}
         return native_only_result
 
     me emit_both_smf_half_v1(output: text) -> CompileResult:
@@ -550,10 +558,12 @@ impl CompilerDriver:
             self.native_staged_codegen.smf_part_objects = smf_object_spool_release_v1(
                 self.native_staged_codegen.smf_part_objects)
             self.native_staged_codegen.smf_part_manifests = {}
+            self.native_staged_codegen.smf_reusable_native_objects = {}
             return CompileResult.CodegenError("SMF object spool: {spool_err}")
         val recorded_parts = smf_object_spool_count_v1(self.native_staged_codegen.smf_part_objects)
         if recorded_parts == 0 and self.ctx.mir_modules.len() == 0:
             self.native_staged_codegen.smf_part_manifests = {}
+            self.native_staged_codegen.smf_reusable_native_objects = {}
             return CompileResult.CodegenError(
                 "SMF compile produced no MIR modules; nothing to package")
         if not native_file_worker_smf_sidecar_supported_for_target_v1(
@@ -561,6 +571,7 @@ impl CompilerDriver:
             self.native_staged_codegen.smf_part_objects = smf_object_spool_release_v1(
                 self.native_staged_codegen.smf_part_objects)
             self.native_staged_codegen.smf_part_manifests = {}
+            self.native_staged_codegen.smf_reusable_native_objects = {}
             return CompileResult.Success(output)
         if recorded_parts > 1 and smf_effective_output_mode_v1(self.ctx.options.smf_output_mode, Target.of_build(self.ctx.options.native_target)) == "object_image":
             # This copy is a cache entry nobody asked for by name, and the
@@ -570,11 +581,13 @@ impl CompilerDriver:
             self.native_staged_codegen.smf_part_objects = smf_object_spool_release_v1(
                 self.native_staged_codegen.smf_part_objects)
             self.native_staged_codegen.smf_part_manifests = {}
+            self.native_staged_codegen.smf_reusable_native_objects = {}
             return CompileResult.Success(output)
         val source_path = smf_entry_source_input_v1(self.ctx.options.input_files)
         val smf_cache_path = source_to_cache_path(source_path, native_build_cache_dir(), ".smf")
         val smf_result = self.compile_to_smf(smf_cache_path)
         self.native_staged_codegen.smf_part_manifests = {}
+        self.native_staged_codegen.smf_reusable_native_objects = {}
         if smf_result.is_success():
             val source_result = file_read_result(source_path)
             val src = match source_result:
@@ -882,6 +895,7 @@ impl CompilerDriver:
                     batch_failed = true
         if not smf_effective_output_is_both_v1(self.ctx.options.output_format):
             self.native_staged_codegen.smf_part_manifests = {}
+            self.native_staged_codegen.smf_reusable_native_objects = {}
         log_phase("aot:staged_codegen:batch:smf_parts:done index={batch_index}")
         if batch_failed:
             val failed_units = batch_names.join(",")
@@ -1172,6 +1186,7 @@ impl CompilerDriver:
         self.native_staged_codegen.smf_part_objects = smf_object_spool_release_v1(
             self.native_staged_codegen.smf_part_objects)
         self.native_staged_codegen.smf_part_manifests = {}
+        self.native_staged_codegen.smf_reusable_native_objects = {}
         # Like the HIR shard child: everything after this point (verdict,
         # link, output publication) is the final worker's job, and exiting
         # here is what returns this worker's MIR to the OS.
@@ -1276,6 +1291,7 @@ impl CompilerDriver:
             self.native_staged_codegen.smf_part_manifests = {}
             self.native_staged_codegen.smf_part_objects = smf_object_spool_release_v1(
                 self.native_staged_codegen.smf_part_objects)
+            self.native_staged_codegen.smf_reusable_native_objects = {}
             return native_result
         self.emit_both_smf_half_v1(output)
 
@@ -1309,5 +1325,6 @@ impl CompilerDriver:
         self.native_staged_codegen.smf_part_objects = smf_object_spool_release_v1(
             self.native_staged_codegen.smf_part_objects)
         self.native_staged_codegen.smf_part_manifests = {}
+        self.native_staged_codegen.smf_reusable_native_objects = {}
         ""
 use compiler.common.diagnostics.span.{Span}

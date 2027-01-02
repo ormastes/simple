@@ -636,6 +636,12 @@ pub struct MirLowerer<'a> {
     /// Stored array-local values (`HirExpr` address) that get a private
     /// `rt_array_copy` (`stored_array_copy.rs`).
     pub(super) stored_array_copies: HashSet<usize>,
+    /// Array place copies (`HirExpr` address, either `Let`/field-store places or
+    /// entries in `stored_array_copies`) whose element type holds nested mutable
+    /// containers or value structs and whose inner elements may be mutated or
+    /// escape, requiring `copy_container_value_with_depth` instead of shallow
+    /// 1-level `rt_array_copy` (`stored_array_copy.rs`).
+    pub(super) deep_array_copies: HashSet<usize>,
     /// Stored value-struct places (`HirExpr` address) whose struct copy gets
     /// private buffers at these array-field paths (`stored_array_copy.rs`).
     pub(super) struct_array_copies: HashMap<usize, Vec<Vec<usize>>>,
@@ -649,6 +655,8 @@ pub struct MirLowerer<'a> {
     /// `stored_array_copy.rs` type-reachability memo `(ty, class) -> holds`,
     /// valid for the current `type_registry` (cleared when it is set).
     pub(super) stored_array_reach_memo: std::cell::RefCell<HashMap<(TypeId, TypeId), bool>>,
+    /// Which calls write what, for the unit being lowered.
+    pub(super) call_writes: std::cell::RefCell<super::call_writes::CallWrites>,
     /// Registers of the planned fresh call-argument temporaries
     /// (`struct_return_releases.arg_temp_sources`), by expression address;
     /// `None` once a node lowered twice or not through the plain call arm.
@@ -849,6 +857,9 @@ pub struct MirLowerer<'a> {
     pub(super) example_scopes: Vec<ExampleScope>,
     /// HIR functions indexed by name for generic/const-generic specialization.
     pub(super) hir_functions_by_name: HashMap<String, HirFunction>,
+    /// Names with more than one definition: `hir_functions_by_name` holds only
+    /// the last one, so its body answers for no call.
+    pub(super) repeated_function_names: HashSet<String>,
     /// Generic HIR functions whose unspecialized bodies contain an unresolved
     /// `TypeParamStaticCall` (e.g., `C.from_iter(self)` in a trait default).
     /// They stay in `hir_functions_by_name` for `$__spec_*` specialization,
@@ -1011,11 +1022,13 @@ impl<'a> MirLowerer<'a> {
             current_call_is_return_value: false,
             current_func_local_types: Vec::new(),
             stored_array_copies: HashSet::new(),
+            deep_array_copies: HashSet::new(),
             struct_array_copies: HashMap::new(),
             param_struct_escapes: HashMap::new(),
             preplanned_callee_copies: HashSet::new(),
             pending_struct_array_copies: HashMap::new(),
             stored_array_reach_memo: Default::default(),
+            call_writes: Default::default(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
             track_struct_init_coerced_tokens: false,
@@ -1082,6 +1095,7 @@ impl<'a> MirLowerer<'a> {
             text_loop_char_drops: Vec::new(),
             example_scopes: Vec::new(),
             hir_functions_by_name: HashMap::new(),
+            repeated_function_names: HashSet::new(),
             unspecialized_template_fns: HashSet::new(),
             pending_specializations: Vec::new(),
             specialization_cache: HashMap::new(),
@@ -1178,11 +1192,13 @@ impl<'a> MirLowerer<'a> {
             current_call_is_return_value: false,
             current_func_local_types: Vec::new(),
             stored_array_copies: HashSet::new(),
+            deep_array_copies: HashSet::new(),
             struct_array_copies: HashMap::new(),
             param_struct_escapes: HashMap::new(),
             preplanned_callee_copies: HashSet::new(),
             pending_struct_array_copies: HashMap::new(),
             stored_array_reach_memo: Default::default(),
+            call_writes: Default::default(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
             track_struct_init_coerced_tokens: false,
@@ -1249,6 +1265,7 @@ impl<'a> MirLowerer<'a> {
             block_expr_tail: None,
             current_decision_span: None,
             hir_functions_by_name: HashMap::new(),
+            repeated_function_names: HashSet::new(),
             unspecialized_template_fns: HashSet::new(),
             pending_specializations: Vec::new(),
             specialization_cache: HashMap::new(),
@@ -5713,6 +5730,11 @@ impl<'a> MirLowerer<'a> {
                 let Some(root) = super::array_move::place_storage_root(val) else {
                     continue;
                 };
+                let harmless = |e: &HirExpr| self.call_leaves_alone(e, &[(*ty, true)]);
+                let ro = super::array_move::CallFacts {
+                    reads_param_only: &ro,
+                    harmless: &harmless,
+                };
                 let origin = match &root.kind {
                     HirExprKind::Local(l) => self.local_place_origins.get(l),
                     _ => None,
@@ -5729,7 +5751,7 @@ impl<'a> MirLowerer<'a> {
                     super::array_move::stmts_may_change_place_with_reaches(
                         &list[i + 1..],
                         orig,
-                        &ro,
+                        ro,
                         orig_captured,
                         Some(&reaches),
                         Some(&is_builtin_container),
@@ -5743,7 +5765,7 @@ impl<'a> MirLowerer<'a> {
                     super::array_move::stmts_may_change_place_with_reaches(
                         &list[i + 1..],
                         owner,
-                        &ro,
+                        ro,
                         owner_captured,
                         Some(&reaches),
                         Some(&is_builtin_container),
@@ -5760,7 +5782,7 @@ impl<'a> MirLowerer<'a> {
                         origin.unwrap_or(root),
                         *ty,
                         None,
-                        &ro,
+                        ro,
                         &reaches,
                         &is_builtin_container,
                         Some(&global_reaches),
@@ -5771,7 +5793,7 @@ impl<'a> MirLowerer<'a> {
                 if super::array_move::stmts_may_change_place_with_reaches(
                     &list[i + 1..],
                     root,
-                    &ro,
+                    ro,
                     root_captured,
                     Some(&reaches),
                     Some(&is_builtin_container),
@@ -5832,7 +5854,13 @@ impl<'a> MirLowerer<'a> {
             .map_or(0, |last| last + 1);
         let rest = &rest[..live];
         let summary = &self.borrow_summary;
-        let ro = |callee: &str, pos: usize, nargs: usize| summary.reads_param_only(callee, pos, nargs);
+        let reads = |callee: &str, pos: usize, nargs: usize| summary.reads_param_only(callee, pos, nargs);
+        // Every slot on the way to the payload holds its type.
+        let harmless = |e: &HirExpr| self.call_leaves_alone(e, &[(payload_ty, true)]);
+        let ro = super::array_move::CallFacts {
+            reads_param_only: &reads,
+            harmless: &harmless,
+        };
         let reaches = |ty: TypeId, target: TypeId| self.type_reaches(ty, target);
         let is_builtin_container = |ty: TypeId| self.is_builtin_container(ty);
         let global_reaches = |target: TypeId| self.global_may_reach_type(target);
@@ -5853,7 +5881,7 @@ impl<'a> MirLowerer<'a> {
             if super::array_move::stmts_may_change_place_with_reaches(
                 rest,
                 root,
-                &ro,
+                ro,
                 captured,
                 Some(&reaches),
                 Some(&is_builtin_container),
@@ -5913,7 +5941,7 @@ impl<'a> MirLowerer<'a> {
                 &slot,
                 payload_ty,
                 None,
-                &ro,
+                ro,
                 &reaches,
                 &is_builtin_container,
                 Some(&global_reaches),
@@ -6076,7 +6104,10 @@ impl<'a> MirLowerer<'a> {
                 let compares = matches!(method.as_str(), "contains" | "contains_key" | "index_of" | "get");
                 let compared = |ty: TypeId| self.holds_only_plain_data(ty) || self.equality_runs_no_code(ty);
                 let data = |e: &HirExpr| {
-                    plain(e) || (moves && self.is_struct_value(e.ty)) || (compares && compared(e.ty))
+                    plain(e)
+                        || (moves && self.is_struct_value(e.ty))
+                        || (compares && compared(e.ty))
+                        || self.function_value_writes_nothing(e)
                 };
                 let elements = || match self.type_registry.and_then(|r| r.get(receiver.ty)) {
                     Some(crate::hir::HirType::Array { element, .. }) => compared(*element),
@@ -6202,8 +6233,13 @@ impl<'a> MirLowerer<'a> {
                                     && (Self::is_fresh_struct_array_literal(src_arr)
                                         || matches!(src_arr.kind, HirExprKind::Local(l) if self.fresh_non_escaping_array_locals.contains(&l)));
                                 let summary = &self.borrow_summary;
-                                let ro = |callee: &str, pos: usize, nargs: usize| {
+                                let reads = |callee: &str, pos: usize, nargs: usize| {
                                     summary.reads_param_only(callee, pos, nargs)
+                                };
+                                let harmless = |e: &HirExpr| self.call_leaves_alone(e, &[(copy_ty, true)]);
+                                let ro = super::array_move::CallFacts {
+                                    reads_param_only: &reads,
+                                    harmless: &harmless,
                                 };
                                 let reaches = |ty: TypeId, target: TypeId| self.type_reaches(ty, target);
                                 let is_builtin_container = |ty: TypeId| self.is_builtin_container(ty);
@@ -6214,7 +6250,7 @@ impl<'a> MirLowerer<'a> {
                                     effective_src,
                                     copy_ty,
                                     None,
-                                    &ro,
+                                    ro,
                                     &reaches,
                                     &is_builtin_container,
                                     Some(&global_reaches),
@@ -8015,6 +8051,7 @@ impl<'a> MirLowerer<'a> {
         self.imported_readonly_params = hir.imported_readonly_params.clone();
         self.extern_link_names = hir.extern_link_names.keys().cloned().collect();
         self.hir_functions_by_name.clear();
+        self.repeated_function_names.clear();
         self.unspecialized_template_fns.clear();
         self.pending_specializations.clear();
         self.specialization_cache.clear();
@@ -8028,7 +8065,9 @@ impl<'a> MirLowerer<'a> {
         self.container_copy_module_prefix =
             Self::compute_container_copy_module_prefix(hir, self.current_file.as_deref());
         for func in &hir.functions {
-            self.hir_functions_by_name.insert(func.name.clone(), func.clone());
+            if self.hir_functions_by_name.insert(func.name.clone(), func.clone()).is_some() {
+                self.repeated_function_names.insert(func.name.clone());
+            }
         }
         self.global_types = hir.globals.iter().map(|(name, ty)| (name.clone(), *ty)).collect();
         self.const_primitive_globals = hir
@@ -8315,6 +8354,8 @@ impl<'a> MirLowerer<'a> {
             let is_mutable = !hir.immutable_globals.contains(name);
             module.globals.push((name.clone(), *ty, is_mutable));
         }
+
+        self.reset_call_writes(hir);
 
         // S2 callee summary (JIT lane only). AOP advice can wrap any call, so
         // a module with advice keeps the S1 rule (no call argument released).
@@ -9029,15 +9070,16 @@ impl<'a> MirLowerer<'a> {
             .collect();
         let extra_entry_copy_map: HashMap<usize, ExtraEntryCopyMode> =
             extra_entry_copy_modes.into_iter().collect();
-        (self.stored_array_copies, self.struct_array_copies) = self.plan_stored_array_copies(
-            &func.body,
-            &func.params.iter().map(|p| p.is_mutable()).collect::<Vec<_>>(),
-            &func.params.iter().map(|p| p.ty).collect::<Vec<_>>(),
-            &func.locals.iter().map(|l| l.ty).collect::<Vec<_>>(),
-            func.contract.is_some() || func.has_suspension,
-            &hoisted_by_stmt,
-            &unconditional_entry_copy_set,
-        );
+        (self.stored_array_copies, self.struct_array_copies, self.deep_array_copies) =
+            self.plan_stored_array_copies(
+                &func.body,
+                &func.params.iter().map(|p| p.is_mutable()).collect::<Vec<_>>(),
+                &func.params.iter().map(|p| p.ty).collect::<Vec<_>>(),
+                &func.locals.iter().map(|l| l.ty).collect::<Vec<_>>(),
+                func.contract.is_some() || func.has_suspension,
+                &hoisted_by_stmt,
+                &unconditional_entry_copy_set,
+            );
         if self.block_array_release {
             self.augment_direct_return_param_copies(&func.body);
         }
@@ -10564,7 +10606,7 @@ impl<'a> MirLowerer<'a> {
                     .into_iter()
                     .collect();
                 let hoisted_by_stmt = self.collect_hoisted_exit_windows(&func.body);
-                let (out, _) = self.plan_stored_array_copies(
+                let (out, _, _) = self.plan_stored_array_copies(
                     &func.body,
                     &func.params.iter().map(|p| p.is_mutable()).collect::<Vec<_>>(),
                     &func.params.iter().map(|p| p.ty).collect::<Vec<_>>(),
@@ -12439,7 +12481,12 @@ impl<'a> MirLowerer<'a> {
                         return self.callee_may_mutate_in_place(method, target, visited, memo, depth);
                     }
                     // Builtin method: check if it takes a closure / runs hidden user code (e.g. `.map(cb)`).
-                    return args.iter().any(|a| !self.holds_only_plain_data(a.ty) && !self.is_struct_value(a.ty));
+                    // A named function that stores into nothing (`ns.map(inc)`) is no such code.
+                    return args.iter().any(|a| {
+                        !self.holds_only_plain_data(a.ty)
+                            && !self.is_struct_value(a.ty)
+                            && !self.function_value_writes_nothing(a)
+                    });
                 }
                 let Some(type_name) = registry.get_type_name(receiver.ty) else {
                     return true;

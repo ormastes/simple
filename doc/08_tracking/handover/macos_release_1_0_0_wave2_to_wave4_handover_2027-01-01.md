@@ -1,7 +1,7 @@
 # macOS `release/1.0.0` Verification & Closure Handover (Wave 2 to Wave 4)
 
 **Date:** 2027-01-01
-**Status:** Open — Handover prepared while Wave 1 (Stage 2 admission) finishes on the originating Apple M4 Mac
+**Status:** Open — Wave 1 also transferred (originating Stage 2 admission REJECTED on 17h timeout, 2027-01-01). Start from [macos_release_1_0_0_wave1_to_wave4_handover_2027-01-02.md](macos_release_1_0_0_wave1_to_wave4_handover_2027-01-02.md); sections 2 to 4 below describe the superseded state.
 **Target Branch:** `release/1.0.0` (originating Stage 1/2 source SHA: `9c0942db532b32bba7c4fcaaef4743b5d6adc4c8`)
 **Scope:** Transfer remaining macOS `aarch64-apple-darwin` verification, closure, and RC qualification work to the remote Apple Silicon Mac SDK-CI host (`scripts/ci/macos-arm64-ci.shs`, `config/ci/macos_arm64_ci.sdn`, `doc/03_plan/infra/macos_arm64_ci_plan_2027-01-01.md`) **without repeating Phase 1 (Rust seed) or Phase 2 (Stage 2 compiler)**.
 

@@ -2892,10 +2892,19 @@ pub(crate) fn infer_optional_scalar_expr_type(
                     .and_then(|f| f.return_type.clone())
                     .or_else(|| match env.get(name) {
                         Some(Value::Function { def, .. }) => def.return_type.clone(),
+                        Some(Value::Lambda { params, .. }) => params.return_type().cloned(),
                         _ => None,
                     }),
+                Expr::Lambda { return_type, .. } => return_type.as_deref().cloned(),
                 Expr::FieldAccess { receiver, field } => match receiver.as_ref() {
-                    Expr::Identifier(cls) => find_method_return_type(cls, field, classes, impl_methods),
+                    Expr::Identifier(cls) => find_method_return_type(cls, field, classes, impl_methods).or_else(|| {
+                        let class_name = resolve_place_class_name(receiver, env)?;
+                        let class_def = classes.get(class_name.as_str())?;
+                        match class_def.fields.iter().find(|f| f.name == *field)?.ty {
+                            Type::Function { ret: Some(ref ret), .. } => Some((**ret).clone()),
+                            _ => None,
+                        }
+                    }),
                     _ => None,
                 },
                 _ => None,

@@ -11,7 +11,7 @@ use compiler.tools.lint.main.{
     run_lint_source_with_linter_policy,
     simple_lint_verdict_name, simple_lint_human_summary,
     LintRunBudgetV1, LintEvaluatedRunReceiptV1, LintParsedChildStatsV1,
-    lint_parse_child_stats_v1, lint_evaluate_run_receipt_v1,
+    lint_parse_child_stats_v1, lint_parse_child_stats_with_timeout_v1, lint_evaluate_run_receipt_v1,
     lint_baseline_config_for_policy_v1, lint_collect_exempted_rule_masks_v1}
 use compiler.tools.lint.rules.perf_analysis_rule.{
     collect_perf_profile_findings_v1, perf_rule_explanation_v1,
@@ -309,6 +309,11 @@ pub fn cli_lint_chunk_timeout_s_v1(per_file_s: i64, chunk_len: i64) -> i64:
 @allow(primitive_api)
 pub fn cli_lint_parse_child_stats_v1(stdout: text, exit_code: i64) -> LintParsedChildStatsV1:
     lint_parse_child_stats_v1(stdout, exit_code)
+
+# reason: child process stdout and exit-code parser carrying supervisor forced-timeout proof
+@allow(primitive_api)
+pub fn cli_lint_parse_child_stats_with_timeout_v1(stdout: text, exit_code: i64, forced_timeout_kill: bool) -> LintParsedChildStatsV1:
+    lint_parse_child_stats_with_timeout_v1(stdout, exit_code, forced_timeout_kill)
 
 # reason: CLI run-receipt evaluator forwarding aggregate counters and masks
 @allow(primitive_api)
@@ -692,14 +697,18 @@ pub fn run_lint_command(args: [text]) -> i64:
                 if exit_code == 0:
                     exit_code = 1
                 continue
-            val parsed = cli_lint_parse_child_stats_v1(fan_run.stdout, fan_run.exit)
+            val parsed = cli_lint_parse_child_stats_with_timeout_v1(
+                fan_run.stdout, fan_run.exit, fan_run.forced_timeout_kill)
             if parsed.cleaned_stdout.len() > 0:
                 print(parsed.cleaned_stdout)
             if fan_run.stderr.len() > 0:
                 _cli_eprint(_fan_trim_nl(fan_run.stderr))
             if not parsed.has_stats:
                 if parsed.timed_out:
-                    _cli_eprint("Error: lint child timed out (exit {fan_run.exit})")
+                    if fan_run.forced_timeout_kill:
+                        _cli_eprint("Error: lint child killed after timeout grace (exit {fan_run.exit})")
+                    else:
+                        _cli_eprint("Error: lint child timed out (exit {fan_run.exit})")
                     timed_out_files = timed_out_files + (chunk_sz as u32)
                     budget_exhausted = true
                 else:
