@@ -276,7 +276,7 @@ fn _interp_substitute_record_field_type_v1(ml: MirLowering, layout_key: text, sh
             case _: ()
     rebound
 
-fn _interp_render_record_field_v1(ml: MirLowering, base: LocalId, layout_key: text, field_index: i64, field_hir: HirType) -> LocalId:
+fn _interp_render_record_field_v1(ml: MirLowering, base: LocalId, layout_key: text, field_index: i64, field_hir: HirType, debug: bool = false) -> LocalId:
     """Load and format field `field_index` of record `base` as a fresh owned
     tagged string temp (always safe to free after concat)."""
     val is_bare_tp_field = ml.generic_field_param_name(layout_key, field_index) != "" and not ml.is_class_erased_container_owner_v1(layout_key)
@@ -384,7 +384,7 @@ fn _interp_render_record_field_v1(ml: MirLowering, base: LocalId, layout_key: te
                 opt_word = ml.decode_erased_option_handle_for_target_v1(opt_word, field_hir)
             ml.option_value_locals[opt_word.id] = true
             ml.remember_local_hir_type(opt_word.id, field_hir, 2, 0)
-            if val opt_op = ml.render_optional_interp_operand(opt_word, true):
+            if val opt_op = ml.render_optional_interp_operand(opt_word, true, not debug):
                 match opt_op.kind:
                     case MirOperandKind.Copy(l) | MirOperandKind.Move(l):
                         return l
@@ -438,7 +438,7 @@ fn _interp_render_record_field_v1(ml: MirLowering, base: LocalId, layout_key: te
             var b_rec = ml.builder
             val rec_word = b_rec.emit_get_field(mir_operand_copy(base), field_index, MirType.i64())
             ml.builder = b_rec
-            return _interp_render_record_value_v1(ml, rec_word, field_hir)
+            return _interp_render_record_value_v1(ml, rec_word, field_hir, debug)
         case HirTypeKind.Any:
             var b_any = ml.builder
             val any_word = b_any.emit_get_field(mir_operand_copy(base), field_index, MirType.i64())
@@ -461,7 +461,7 @@ fn _interp_render_record_field_v1(ml: MirLowering, base: LocalId, layout_key: te
         return copied_rs
     ml.emit_interpolation_segment("<?>")
 
-fn _interp_emit_record_render_body_v1(ml: MirLowering, word: LocalId, depth: LocalId, layout_key: text, short_name: text, instance: HirType?) -> LocalId:
+fn _interp_emit_record_render_body_v1(ml: MirLowering, word: LocalId, depth: LocalId, layout_key: text, short_name: text, instance: HirType?, debug: bool = false) -> LocalId:
     """Emit `Name(f0: v0, f1: v1, ...)` in declaration order with a 32-level
     recursion cap (`...` when `depth >= 32`) and null/nil pointer safety."""
     var b = ml.builder
@@ -532,7 +532,7 @@ fn _interp_emit_record_render_body_v1(ml: MirLowering, word: LocalId, depth: Loc
         var field_hir = HirType(kind: HirTypeKind.Error, span: Span.empty())
         if fi < declared_types.len():
             field_hir = _interp_substitute_record_field_type_v1(ml, layout_key, short_name, fi, declared_types[fi], instance)
-        val val_txt = _interp_render_record_field_v1(ml, word, layout_key, fi, field_hir)
+        val val_txt = _interp_render_record_field_v1(ml, word, layout_key, fi, field_hir, debug)
         val with_val = ml.emit_interpolation_concat(acc, mir_operand_copy(val_txt))
         ml.emit_text_temp_free(acc.id)
         ml.emit_text_temp_free(val_txt.id)
@@ -554,7 +554,7 @@ fn _interp_emit_record_render_body_v1(ml: MirLowering, word: LocalId, depth: Loc
     ml.fresh_text_temps[result.id] = true
     result
 
-fn _interp_define_depth_thunk_v1(ml: MirLowering, name: text, is_enum: bool, key: text, short_name: text, body_instance: HirType?):
+fn _interp_define_depth_thunk_v1(ml: MirLowering, name: text, is_enum: bool, key: text, short_name: text, body_instance: HirType?, debug: bool = false):
     """Emit a 2-arg `fn(word: i64, depth: i64) -> i64` shared render thunk once
     per module (for structs/classes or depth-tracked enums inside records)."""
     for existing in ml.native_trait_thunks:
@@ -681,7 +681,7 @@ fn _interp_define_depth_thunk_v1(ml: MirLowering, name: text, is_enum: bool, key
         ml.fresh_text_temps[ed_res.id] = true
         rendered = ed_res
     else:
-        rendered = _interp_emit_record_render_body_v1(ml, arg_word, arg_depth, key, short_name, body_instance)
+        rendered = _interp_emit_record_render_body_v1(ml, arg_word, arg_depth, key, short_name, body_instance, debug)
     var done = ml.builder
     done.set_terminator(MirTerminator.Ret(Some(mir_operand_copy(rendered))))
     val function = done.end_function()
@@ -780,7 +780,7 @@ fn _interp_render_enum_with_depth_v1(ml: MirLowering, word: LocalId, owner_id: i
         return text_local
     ml.emit_interpolation_segment(short_label)
 
-fn _interp_render_record_value_v1(ml: MirLowering, raw: LocalId, record_type: HirType) -> LocalId:
+fn _interp_render_record_value_v1(ml: MirLowering, raw: LocalId, record_type: HirType, debug: bool = false) -> LocalId:
     """Format a struct or class value as `Name(field: val, ...)` via its shared
     depth-capped `__record_to_text_*` render thunk; falls back to the nominal
     label only when the layout is absent from this module."""
@@ -789,10 +789,11 @@ fn _interp_render_record_value_v1(ml: MirLowering, raw: LocalId, record_type: Hi
         val label = ml.nominal_interp_label(record_type)
         return ml.emit_interpolation_segment(if label != "": label else: "<?>")
     val inst_key = _interp_record_instance_key_v1(ml, Some(record_type))
-    val hash_in = if inst_key == "": ml.current_module_id + "\n" + layout_key else: ml.current_module_id + "\n" + layout_key + "\n" + inst_key
+    val base_hash_in = if inst_key == "": ml.current_module_id + "\n" + layout_key else: ml.current_module_id + "\n" + layout_key + "\n" + inst_key
+    val hash_in = if debug: base_hash_in + "\ndebug" else: base_hash_in
     val name = "__record_to_text_" + short_name + "_" + sha256_text(hash_in).substring(0, 16)
     val body_inst: HirType? = if inst_key == "": None else: Some(record_type)
-    _interp_define_depth_thunk_v1(ml, name, false, layout_key, short_name, body_inst)
+    _interp_define_depth_thunk_v1(ml, name, false, layout_key, short_name, body_inst, debug)
     var word_i64 = raw
     if val raw_ty = ml.local_mir_type_of(raw):
         if raw_ty.kind != MirTypeKind.I64:
@@ -867,7 +868,7 @@ impl MirLowering:
                     return self.render_unit_interp_text_v1(unit_val, unit_layout, debug, Some(slot_type))
                 val nested_owner = self.interp_enum_owner_id(slot_type)
                 if nested_owner < 0:
-                    return _interp_render_record_value_v1(self, raw, slot_type)
+                    return _interp_render_record_value_v1(self, raw, slot_type, debug)
                 supported = true
             case _: ()
         if not supported:
