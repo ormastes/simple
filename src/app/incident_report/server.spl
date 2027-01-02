@@ -12,13 +12,13 @@ records; see reads.spl. Guide: doc/07_guide/app/incident_report/server.md
 use app.incident_report.reads.{
     INCIDENT_READ_MAX_BYTES_V1, incident_read_groups_v1, incident_read_metrics_v1, incident_read_occurrence_v1
 }
+use app.incident_report.options.{incident_token_error_v1, incident_token_v1}
+use app.incident_report.record_mask.{incident_masked_record_v1}
 use std.common.crypto.constant_time.{constant_time_compare}
-use std.common.incident.model_v1.{IncidentRecordV1, OccurrenceIdV1}
+use std.common.incident.model_v1.{OccurrenceIdV1}
 use std.common.incident.sdn_codec_v1.{INCIDENT_MAX_RECORD_BYTES_V1, incident_decode_sdn_v1}
 use std.common.json.tokenizer.{json_tokenize_bounded, json_unescape_string}
 use std.common.net.addr.{ipv4_addr_parse}
-use std.common.redaction.secret_mask_v1.{secret_mask_text_v1}
-use std.common.redaction.visible_text_v1.{visible_clean_v1, visible_mask_block_v1}
 use std.common.types.{PortNumber}
 use std.nogc_sync_mut.http_server.router.{Router}
 use std.nogc_sync_mut.http_server.server.{SecureServerPolicy, SimpleHttpServer, plaintext_development_capability}
@@ -34,6 +34,13 @@ pub val INCIDENT_GITHUB_CREDENTIAL_ENVS: [text] = ["SIMPLE_INCIDENT_GITHUB_TOKEN
 
 pub val INCIDENT_MAX_BATCH_BYTES_V1: i64 = 65536
 pub val INCIDENT_MAX_BATCH_RECORDS_V1: i64 = 32
+# Only the publishing worker may hold a GitHub credential.
+pub fn incident_github_credential_check_v1() -> Result<(), text>:
+    for name in INCIDENT_GITHUB_CREDENTIAL_ENVS:
+        if env_get(name) != "":
+            return Err("refusing to run: {name} is set; only the publishing worker may hold a GitHub credential")
+    Ok(())
+
 const _HEADER_LIMIT: i32 = 16
 const _REQUEST_ARRIVAL_MS: i64 = 5000
 const _OCCURRENCE_PATH: text = "/incident/v1/occurrence"
@@ -54,15 +61,6 @@ pub struct IncidentServerConfigV1:
     read_token: text
     listen: IncidentListenV1
 
-fn _token_error(name: text, token: text) -> text:
-    if token.byte_len() < 32 or token.byte_len() > 256:
-        return "{name} must hold 32..256 bytes"
-    if token.contains(" ") or token.trim() != token or token.split("\n").len() > 1 or token.contains("\t"):
-        return "{name} must not hold white space"
-    if secret_mask_text_v1(token) != token:
-        return "{name} has the shape of a provider credential"
-    ""
-
 fn _listen_error(listen: IncidentListenV1) -> text:
     if listen.port.value < 1024 or listen.port.value > 65535:
         return "a port in 1024..65535 is required"
@@ -77,21 +75,25 @@ pub fn incident_server_config_check_v1(config: IncidentServerConfigV1) -> Result
     """The start conditions; serving checks them again for a hand-made config."""
     if config.spool_dir == "":
         return Err("a spool directory is required")
-    val read_problem = if config.read_token == "": "" else: _token_error(INCIDENT_READ_TOKEN_ENV, config.read_token)
-    for problem in [_token_error(INCIDENT_INGEST_TOKEN_ENV, config.ingest_token), read_problem, _listen_error(config.listen)]:
+    val read_problem = if config.read_token == "": "" else: incident_token_error_v1(INCIDENT_READ_TOKEN_ENV, config.read_token)
+    for problem in [incident_token_error_v1(INCIDENT_INGEST_TOKEN_ENV, config.ingest_token), read_problem, _listen_error(config.listen)]:
         if problem != "":
             return Err(problem)
     if constant_time_compare(config.ingest_token, config.read_token):
         return Err("{INCIDENT_READ_TOKEN_ENV} must differ from {INCIDENT_INGEST_TOKEN_ENV}")
     Ok(())
 
-pub fn incident_server_config_from_env_v1(spool_dir: text, listen: IncidentListenV1) -> Result<IncidentServerConfigV1, text>:
-    """Refuse to start in a process that could read a GitHub credential."""
-    for name in INCIDENT_GITHUB_CREDENTIAL_ENVS:
-        if env_get(name) != "":
-            return Err("refusing to serve: {name} is set; the ingest server must not hold a GitHub credential")
-    val config = IncidentServerConfigV1(spool_dir: spool_dir, ingest_token: env_get(INCIDENT_INGEST_TOKEN_ENV),
-        read_token: env_get(INCIDENT_READ_TOKEN_ENV), listen: listen)
+pub fn incident_server_config_from_env_v1(
+    spool_dir: text,
+    listen: IncidentListenV1,
+    token_file: text = "",
+    read_token_file: text = ""
+) -> Result<IncidentServerConfigV1, text>:
+    """Refuse to start in a process that could read a GitHub credential. A token
+    comes from its file when one is given, otherwise from the environment."""
+    incident_github_credential_check_v1()?
+    val config = IncidentServerConfigV1(spool_dir: spool_dir, ingest_token: incident_token_v1(INCIDENT_INGEST_TOKEN_ENV, token_file)?,
+        read_token: incident_token_v1(INCIDENT_READ_TOKEN_ENV, read_token_file)?, listen: listen)
     incident_server_config_check_v1(config)?
     Ok(config)
 
@@ -112,47 +114,16 @@ fn _single_header(http: HttpRequest, name: text) -> text:
             found = header.1
     if count == 1: found else: ""
 
-# The record as it may reach the disk: no secret, also none that is split by
-# invisible characters, a line break or a field border. None when a secret is in
-# a field that identifies or classifies the record: masking that would make a
-# different record.
-fn _storable(record: IncidentRecordV1) -> IncidentRecordV1?:
-    val fixed = [
-        record.incident_id.value, record.occurrence_id.value, record.fingerprint.value,
-        record.fingerprint_version, record.target_triple, record.runtime_family,
-        record.requested_engine, record.actual_engine, record.provider,
-        record.component.value, record.rule.value, record.observed_at, record.bug_id
-    ]
-    val free = [record.build_id, record.source_revision, record.exit_reason, record.last_stage, record.summary]
-    val shown = visible_mask_block_v1(fixed.concat(free).concat(record.normalized_frames).concat(record.event_tail)).members
-    var i = 0
-    while i < fixed.len():
-        if shown[i] != visible_clean_v1(fixed[i]):
-            return None
-        i = i + 1
-    val frames = i + free.len()
-    val events = frames + record.normalized_frames.len()
-    var clean = record
-    clean.build_id = shown[i]
-    clean.source_revision = shown[i + 1]
-    clean.exit_reason = shown[i + 2]
-    clean.last_stage = shown[i + 3]
-    clean.summary = shown[i + 4]
-    clean.normalized_frames = shown.slice(frames, events)
-    clean.event_tail = shown.slice(events, shown.len())
-    Some(clean)
-
 # Store one encoded record. The code is the whole answer for that record.
-fn _record_code(spool_dir: text, encoded: text) -> text:
+fn _record_code(store: OccurrenceStoreV1, encoded: text) -> text:
     if encoded.byte_len() > INCIDENT_MAX_RECORD_BYTES_V1:
         return "record_too_large"
     val decoded = match incident_decode_sdn_v1(encoded):
         case Ok(value): value
         case Err(_): return "record_malformed"
-    val record = match _storable(decoded):
+    val record = match incident_masked_record_v1(decoded):
         case Some(value): value
         case None: return "record_contains_secret"
-    var store = OccurrenceStoreV1.default_at(spool_dir)
     match store.write_occurrence(record):
         case Ok(OccurrenceWriteOutcomeV1.Written): "recorded"
         case Ok(OccurrenceWriteOutcomeV1.AlreadyRecorded): "already_recorded"
@@ -181,7 +152,7 @@ fn _record_status(code: text) -> HttpStatus:
 fn _ingest(config: IncidentServerConfigV1, http: HttpRequest) -> HttpResponse:
     if _single_header(http, "content-type").lower() != "application/sdn":
         return _reply(HttpStatus.BadRequest, "content_type_rejected")
-    val code = _record_code(config.spool_dir, http.body)
+    val code = _record_code(OccurrenceStoreV1.default_at(config.spool_dir), http.body)
     _reply(_record_status(code), code)
 
 # The records of exactly {"records": ["...", ...]}, or the code of the refusal.
@@ -218,8 +189,10 @@ fn _ingest_batch(config: IncidentServerConfigV1, http: HttpRequest) -> HttpRespo
         case Ok(found): found
         case Err(code): return _reply(if code == "batch_malformed": HttpStatus.BadRequest else: HttpStatus.PayloadTooLarge, code)
     var results: [text] = []
+    # One store for the batch: it measures each spool file once, not per record.
+    val store = OccurrenceStoreV1.default_at(config.spool_dir)
     for encoded in records:
-        val code = _record_code(config.spool_dir, encoded)
+        val code = _record_code(store, encoded)
         results.push("\"" + code + "\"")
     _reply_json("\{\"results\":[" + results.join(",") + "]\}")
 
