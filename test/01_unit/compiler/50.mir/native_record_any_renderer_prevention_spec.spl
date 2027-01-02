@@ -1,0 +1,100 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_enum_dict_interp_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/tuple_dict_key_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_array_ops_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_collection_literals_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/assignments_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: dynamic `any` record rendering across all boxing boundaries without overhead on typed paths
+
+Prevention spec for `native_record_in_any_parameter_or_global_list_prints_address_2027-01-02`:
+- Registers the depth-capped `__record_to_text_*` renderer when a struct or class
+  crosses into an `any` parameter, global `[any]` (push/insert/literal), `Dict<text, any>`
+  (literal/index store), or `-> any` return value.
+- Emits zero `rt_struct_register_any_renderer` calls for typed struct calls, typed `[R]`
+  lists, primitives passed to `any`, and user enums passed to `any`.
+- Formats nested structs, classes, and heterogeneous `[any]` collections natively without
+  printing raw heap addresses.
+"""
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use test.helpers.native_program_run.{native_program_output}
+
+struct PrevShape:
+    callees: [text]
+    helpers: [text]
+    errors: i64
+
+fn prev_shape(src: text) -> PrevShape:
+    val file = "testdata/native_record_any_renderer_prevention_spec.spl"
+    val parsed = parse_full_frontend(src, file, "native_record_any_renderer_prevention_spec", Logger(level: 0))
+    var hl = HirLowering.with_filename(file)
+    val hir = hl.lower_module(parsed)
+    var ml = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = ml.lower_module(hir)
+    var callees: [text] = []
+    var helpers: [text] = []
+    for function in mir.functions.values():
+        if function.name.starts_with("__record_to_text_"):
+            helpers.push(function.name)
+        for block in function.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.Call(_, callee, _):
+                        match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                callees.push(name)
+                            case _: ()
+                    case _: ()
+    var real_errors = 0
+    for err in ml.errors:
+        if not err.message.contains("(warning under profile"):
+            real_errors = real_errors + 1
+    PrevShape(callees: callees, helpers: helpers, errors: real_errors)
+
+fn count_calls(xs: [text], want: text) -> i64:
+    var n = 0
+    for x in xs:
+        if x == want:
+            n = n + 1
+    n
+
+describe "Prevention: record-in-any renderer registration boundaries":
+    it "emits zero registration calls for typed struct parameters and typed struct lists":
+        step("Check typed struct calls and typed [R] lists stay registration-free")
+        val src = "struct R:\n    id: i64\n\nfn take(r: R) -> i64:\n    r.id\n\nfn f() -> i64:\n    val r = R(id: 5)\n    var xs: [R] = [r]\n    xs.push(r)\n    take(r)\n"
+        val s = prev_shape(src)
+        expect(s.errors).to_equal(0)
+        expect(count_calls(s.callees, "rt_struct_register_any_renderer")).to_equal(0)
+
+    it "emits zero registration calls for primitives and enums passed to any":
+        step("Check primitives and enums do not emit struct-any renderer registration")
+        val src = "enum Color:\n    Red\n    Blue\n\nfn show(x: any) -> text:\n    \"\{x}\"\n\nfn f() -> text:\n    val a = show(42)\n    val b = show(\"hi\")\n    val c = show(Color.Red)\n    a + b + c\n"
+        val s = prev_shape(src)
+        expect(s.errors).to_equal(0)
+        expect(count_calls(s.callees, "rt_struct_register_any_renderer")).to_equal(0)
+
+    it "emits registration when returning a record as any or storing in Dict<text, any>":
+        step("Check return-as-any and Dict<text, any> emit rt_struct_register_any_renderer")
+        val src = "struct R:\n    id: i64\n\nfn box_it(r: R) -> any:\n    r\n\nfn f() -> text:\n    val r = R(id: 9)\n    var d: Dict<text, any> = {}\n    d[\"k\"] = r\n    val x: any = box_it(r)\n    \"\{x}\"\n"
+        val s = prev_shape(src)
+        expect(s.errors).to_equal(0)
+        expect(count_calls(s.callees, "rt_struct_register_any_renderer") >= 2).to_equal(true)
+
+    if host_os() != "linux":
+        skip("native LLVM output", "the link line uses Linux linker flags")
+    else:
+        it "formats struct, class, nested struct, global [any], insert, literal, Dict<text, any>, and -> any natively":
+            step("Compile and execute comprehensive native LLVM matrix")
+            val src = "struct R:\n    id: i64\n    w: i64\n\nstruct Outer:\n    tag: text\n    inner: R\n\nclass Box:\n    n: i64\n\nfn show(x: any) -> text:\n    \"\{x}\"\n\nfn wrap(r: R) -> any:\n    r\n\nvar g_list: [any] = []\nvar g_lit: [any] = []\nvar g_dict: Dict<text, any> = {}\n\nfn main() -> i64:\n    val r = R(id: 1, w: 10)\n    val o = Outer(tag: \"hi\", inner: R(id: 2, w: 20))\n    val b = Box(n: 7)\n    print \"param_r:\{show(r)}\"\n    print \"param_o:\{show(o)}\"\n    print \"param_b:\{show(b)}\"\n    print \"ret_r:\{show(wrap(r))}\"\n    g_list.push(r)\n    g_list.insert(0, b)\n    for item in g_list:\n        print \"g_list:\{item}\"\n    g_lit = [r, o]\n    for item in g_lit:\n        print \"g_lit:\{item}\"\n    g_dict[\"a\"] = r\n    if val v = g_dict.get(\"a\"):\n        print \"g_dict:\{v}\"\n    print \"int:\{show(42)}\"\n    0\n"
+            val want = "param_r:R(id: 1, w: 10)\nparam_o:Outer(tag: hi, inner: R(id: 2, w: 20))\nparam_b:Box(n: 7)\nret_r:R(id: 1, w: 10)\ng_list:Box(n: 7)\ng_list:R(id: 1, w: 10)\ng_lit:R(id: 1, w: 10)\ng_lit:Outer(tag: hi, inner: R(id: 2, w: 20))\ng_dict:R(id: 1, w: 10)\nint:42\n"
+            expect(native_program_output(src, "native_record_any_prev")).to_equal(want)
