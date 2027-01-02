@@ -12,6 +12,7 @@ use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
 use std.io_runtime.{file_copy, file_hash_sha256_or_empty}
 use compiler.driver.cache.incremental_rebuild_plan_v1.{incremental_link_decision_v1}
 use compiler.driver.driver_aot_native_output.{driver_native_source_interface_text}
+use compiler.driver.cache.module_rsf_summary_cache_v1.{module_rsf_cache_summary_digest_for_source_v1}
 use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_deps_read_v1,
     native_file_worker_source_path_record_v1, native_file_worker_deps_publish_v1}
 use compiler.driver.driver_build.native_mir_shard.{native_mir_shard_adopt_row_v1,
@@ -105,10 +106,17 @@ fn _manifest_path_v1(dir: text) -> text:
 fn _publish_v1(path: text, content: text) -> bool:
     file_atomic_write(path, content)
 
+pub fn file_worker_inc_iface_digest_for_text_v1(path: text, content: text, tldr_root: text) -> text:
+    val iface_text = driver_native_source_interface_text(content)
+    val rsf_digest = module_rsf_cache_summary_digest_for_source_v1(tldr_root, path, content)
+    if rsf_digest == "":
+        return sha256_text(iface_text)
+    sha256_text(iface_text + "\nrsf-harmless-v1:" + rsf_digest)
+
 pub fn file_worker_inc_iface_digest_v1(path: text) -> text:
     if not file_exists(path):
         return ""
-    sha256_text(driver_native_source_interface_text(file_read(path)))
+    file_worker_inc_iface_digest_for_text_v1(path, file_read(path), "")
 
 pub fn file_worker_inc_source_digest_v1(path: text) -> text:
     if not file_exists(path):
@@ -654,10 +662,10 @@ pub fn file_worker_inc_prepare_with_snapshot_v1(dir: text, producer: text, selec
                     iface[r.path] = r.iface_digest
                     counters.witnessed_iface_hits = counters.witnessed_iface_hits + 1
                 elif snapshot_active and snapshot.source_texts.contains_key(r.path):
-                    iface[r.path] = sha256_text(driver_native_source_interface_text(snapshot.source_texts[r.path]))
+                    iface[r.path] = file_worker_inc_iface_digest_for_text_v1(r.path, snapshot.source_texts[r.path], tldr_root)
                     counters.witnessed_iface_hits = counters.witnessed_iface_hits + 1
                 else:
-                    iface[r.path] = file_worker_inc_iface_digest_v1(r.path)
+                    iface[r.path] = if file_exists(r.path): file_worker_inc_iface_digest_for_text_v1(r.path, file_read(r.path), tldr_root) else: ""
                     counters.disk_iface_reads = counters.disk_iface_reads + 1
     # Authority for "did any source change": a content-digest reconcile of the
     # manifest's recorded digests against the selected digests. The loop above
@@ -863,10 +871,10 @@ pub fn file_worker_inc_finish_with_snapshot_v1(dir: text, producer: text, mir_qu
                 counters.witnessed_iface_hits = counters.witnessed_iface_hits + 1
         if iface_digest == "":
             if snapshot_active and snapshot.source_texts.contains_key(source_path):
-                iface_digest = sha256_text(driver_native_source_interface_text(snapshot.source_texts[source_path]))
+                iface_digest = file_worker_inc_iface_digest_for_text_v1(source_path, snapshot.source_texts[source_path], tldr_root)
                 counters.witnessed_iface_hits = counters.witnessed_iface_hits + 1
             else:
-                iface_digest = file_worker_inc_iface_digest_v1(source_path)
+                iface_digest = if file_exists(source_path): file_worker_inc_iface_digest_for_text_v1(source_path, file_read(source_path), tldr_root) else: ""
                 counters.disk_iface_reads = counters.disk_iface_reads + 1
         sc_obj_by_path[source_path] = sc[0]
         cached_obj_by_path[source_path] = cached
@@ -1119,7 +1127,7 @@ pub fn file_worker_inc_prepare_unified_v1(
 export FileWorkerIncFinishV1, FileWorkerIncReadCountersV1, FileWorkerIncSnapshotV1
 export FileWorkerIncPrepareResultV1, FileWorkerIncFinishWithCountersV1
 export FileWorkerIncUnifiedPrepareV1
-export file_worker_inc_producer_v1, file_worker_inc_dir_v1, file_worker_inc_iface_digest_v1, file_worker_inc_source_digest_v1
+export file_worker_inc_producer_v1, file_worker_inc_dir_v1, file_worker_inc_iface_digest_for_text_v1, file_worker_inc_iface_digest_v1, file_worker_inc_source_digest_v1
 export file_worker_inc_prepare_v1, file_worker_inc_prepare_with_snapshot_v1, file_worker_inc_prepare_unified_v1
 export file_worker_inc_fast_restore_output_v1, file_worker_inc_fast_restore_with_digest_v1
 export file_worker_inc_finish_v1, file_worker_inc_finish_with_snapshot_v1
