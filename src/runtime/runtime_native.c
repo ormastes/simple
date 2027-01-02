@@ -12182,15 +12182,9 @@ static void rt_core_transient_raw_reclaim_batch(void** raws, size_t count) {
      * unregisters each entry safely while the table is scanned. */
     spl_free_batch_v1((uint8_t**)raws, count);
 #else
-    rt_struct_alloc_lock_acquire();
-    for (size_t i = 0; i < count; i++) rt_struct_alloc_unregister_locked(raws[i]);
-    rt_struct_alloc_lock_release();
+    rt_struct_alloc_unregister_batch((uint8_t**)raws, count);
     rt_struct_type_unregister_batch((uint8_t**)raws, count);
-    rt_persistent_raw_lock_acquire();
-    if (rt_persistent_raw_cap != 0 && rt_persistent_raw_len != 0) {
-        for (size_t i = 0; i < count; i++) rt_persistent_raw_unregister_locked(raws[i]);
-    }
-    rt_persistent_raw_lock_release();
+    rt_persistent_raw_unregister_batch((uint8_t**)raws, count);
     for (size_t i = 0; i < count; i++) {
         /* Now that sampled guard slots are registered here too, reclaim
          * must not hand one to free(): a slot is a page-aligned mmap

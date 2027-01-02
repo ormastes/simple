@@ -16,6 +16,10 @@ extern fn proc_listallpids(buffer: i64, buffersize: i32) -> i32
 @unsafe(reason: "libproc writes proc_taskallinfo struct for readable PIDs into caller-owned buffer", capabilities: [ffi, raw_ptr])
 extern fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: i64, buffersize: i32) -> i32
 
+# contract: flavor 2 (RUSAGE_INFO_V2) writes 160-byte rusage_info_v2 into caller-owned buffer; returns 0 on success
+@unsafe(reason: "libproc writes rusage_info_v2 struct (including ri_phys_footprint) for readable PIDs into caller-owned buffer", capabilities: [ffi, raw_ptr])
+extern fn proc_pid_rusage(pid: i32, flavor: i32, buffer: i64) -> i32
+
 # Capacity is exposed for genuine dyld truncation qualification.
 # @allow(primitive_api): byte-buffer capacity bound exposed for genuine dyld truncation testing
 @unsafe(reason: "bounded private dyld image buffer resolved via realpath and freed before return", capabilities: [ffi, raw_ptr])
@@ -65,10 +69,13 @@ val DARWIN_PBI_STATUS_OFFSET: i64 = 4
 val DARWIN_PBI_PID_OFFSET: i64 = 12
 val DARWIN_PBI_PPID_OFFSET: i64 = 16
 val DARWIN_PTI_RESIDENT_SIZE_OFFSET: i64 = 144
+val DARWIN_RUSAGE_INFO_V2: i32 = 2
+val DARWIN_RUSAGE_INFO_V2_SIZE: i64 = 160
+val DARWIN_RI_PHYS_FOOTPRINT_OFFSET: i64 = 72
 val DARWIN_PROC_SZOMB: i64 = 5
 val DARWIN_PROC_LIST_MAX_PIDS: i64 = 65536
 
-@unsafe(reason: "bounded libproc PID + proc_taskallinfo buffers allocated via malloc and freed before return", capabilities: [ffi, raw_ptr])
+@unsafe(reason: "bounded libproc PID, proc_taskallinfo, and rusage_info_v2 buffers allocated via malloc and freed before return", capabilities: [ffi, raw_ptr])
 fn _darwin_process_table_snapshot_impl(include_state: bool) -> Result<text, text>:
     val est = proc_listallpids(0, 0) as i64
     if est <= 0:
@@ -84,8 +91,15 @@ fn _darwin_process_table_snapshot_impl(include_state: bool) -> Result<text, text
     if info_buf == 0:
         free(pids_buf)
         return Err("Darwin process table info buffer allocation failed")
+    val rusage_buf = if include_state: 0 else: malloc(DARWIN_RUSAGE_INFO_V2_SIZE as u64)
+    if not include_state and rusage_buf == 0:
+        free(info_buf)
+        free(pids_buf)
+        return Err("Darwin process table rusage buffer allocation failed")
     val count = proc_listallpids(pids_buf, pid_bytes as i32) as i64
     if count <= 0:
+        if rusage_buf != 0:
+            free(rusage_buf)
         free(info_buf)
         free(pids_buf)
         return Err("Darwin proc_listallpids read failed")
@@ -105,10 +119,18 @@ fn _darwin_process_table_snapshot_impl(include_state: bool) -> Result<text, text
                         val st = if pbi_status == DARWIN_PROC_SZOMB: "Z" else: "R"
                         lines.push("{pbi_pid} {pbi_ppid} {st}")
                     else:
-                        val rss_bytes = volatile_read_u64(info_buf + DARWIN_PTI_RESIDENT_SIZE_OFFSET)
-                        val rss_kib = if rss_bytes > 0: rss_bytes / 1024 else: 0
+                        val raw_rss = volatile_read_u64(info_buf + DARWIN_PTI_RESIDENT_SIZE_OFFSET)
+                        var mem_bytes = if raw_rss > 0: raw_rss else: 0
+                        val ru_rc = proc_pid_rusage(pid_val as i32, DARWIN_RUSAGE_INFO_V2, rusage_buf) as i64
+                        if ru_rc == 0:
+                            val fp_bytes = volatile_read_u64(rusage_buf + DARWIN_RI_PHYS_FOOTPRINT_OFFSET)
+                            if fp_bytes > mem_bytes:
+                                mem_bytes = fp_bytes
+                        val rss_kib = if mem_bytes > 0: mem_bytes / 1024 else: 0
                         lines.push("{pbi_pid} {pbi_ppid} {rss_kib}")
         i = i + 1
+    if rusage_buf != 0:
+        free(rusage_buf)
     free(info_buf)
     free(pids_buf)
     if lines.len() == 0:

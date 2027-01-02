@@ -112,16 +112,22 @@ fn rsf_call_passes_v1(expr: HirExpr, sid: i64) -> bool:
 
 impl MirLowering:
     me rsf_for_loop_struct_copy_elidable_v1(body: HirBlock, loop_var_id: i64, collection_sym_id: i64, elem_layout: text) -> bool:
+        val body_ix = rsf_body_index_new_v1()
+        self.rsf_for_loop_struct_copy_elidable_ix_v1(body, body_ix, loop_var_id, collection_sym_id, elem_layout)
+
+    me rsf_for_loop_struct_copy_elidable_ix_v1(body: HirBlock, ix: RsfBodyIndexV1, loop_var_id: i64, collection_sym_id: i64, elem_layout: text) -> bool:
         """True when a plain `for v in arr` loop over value structs can borrow
         the element in place instead of copying per iteration:
         - `arr` is unmutated/unaliased in `body`
-        - `v` never escapes (`rsf_escape_scan_v1 == 0`)
+        - `v` never escapes (`rsf_ix_escape_scan_v1 == 0`)
         - every field chain on `v` ends in a primitive scalar (or at RC=3, `text`/array)
         - `v` (and any indexed struct field slot) is never assigned in `body`."""
         val rc3_for = (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3"
         if loop_var_id < 0 or loop_var_id == collection_sym_id:
             return false
-        if rsf_escape_scan_v1(body, loop_var_id, -1) != 0:
+        var ix_ref = ix
+        ix_ref.ensure_v1(body)
+        if rsf_ix_escape_scan_v1(ix_ref, loop_var_id, -1, false, false) != 0:
             return false
         val chains_ok = if rc3_for:
             self.rsf_field_chains_private_rc3_v1(body, loop_var_id, elem_layout, true)
@@ -384,12 +390,13 @@ impl MirLowering:
         val tail_block = HirBlock(stmts: tail_stmts, has: body.has, value: body.value, span: body.span)
         if rsf_count_symbol_mentions_block_v1(tail_block, loop_var_id) != 0:
             return []
+        var tail_ix = rsf_body_index_new_v1()
         var elidable: [i64] = []
         var i = 0
         while i < candidate_syms.len():
             val target_id = candidate_syms[i]
             val layout = candidate_layouts[i]
-            if self.rsf_for_loop_struct_copy_elidable_v1(tail_block, target_id, collection_sym_id, layout):
+            if self.rsf_for_loop_struct_copy_elidable_ix_v1(tail_block, tail_ix, target_id, collection_sym_id, layout):
                 elidable.push(target_id)
             i = i + 1
         elidable
@@ -407,7 +414,9 @@ impl MirLowering:
             plain_frame = not fn_.has_suspension and not fn_.is_async and not fn_.is_gpu_kernel and (flags & (RSF_BODY_FLAG_ERROR | RSF_BODY_FLAG_TRANSIENT_SCOPE)) == 0
         if not plain_frame:
             return false
-        val bare = rsf_escape_scan_v1(body, sid, -1)
+        var body_ix = rsf_body_index_new_v1()
+        body_ix.ensure_v1(body)
+        val bare = rsf_ix_escape_scan_v1(body_ix, sid, -1, false, false)
         if bare < 0:
             return false
         val starts = self.rsf_lend_starts_in_v1(body, sid, layout, bare)
