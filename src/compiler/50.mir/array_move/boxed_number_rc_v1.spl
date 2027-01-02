@@ -889,6 +889,150 @@ fn _bnr_types_compat_depth_v1(a: MirType, b: MirType, depth: i64) -> bool:
 fn bnr_types_compat_for_epilogue(a: MirType, b: MirType) -> bool:
     _bnr_types_compat_depth_v1(a, b, 16)
 
+fn bnr_block_index(func: MirFunction, id: i64) -> i64:
+    var i: i64 = 0
+    while i < func.blocks.len():
+        if func.blocks[i].id.id == id:
+            return i
+        i = i + 1
+    0
+
+fn bnr_block_succs(func: MirFunction) -> [[i64]]:
+    var blk_idx_of: Dict<i64, i64> = {}
+    var b_i: i64 = 0
+    while b_i < func.blocks.len():
+        blk_idx_of[func.blocks[b_i].id.id] = b_i
+        b_i = b_i + 1
+    var succs: [[i64]] = []
+    b_i = 0
+    while b_i < func.blocks.len():
+        var s_list: [i64] = []
+        match func.blocks[b_i].terminator:
+            case Goto(t):
+                if val ti = blk_idx_of.get(t.id):
+                    s_list.push(ti)
+            case If(_, t, e):
+                if val ti = blk_idx_of.get(t.id):
+                    s_list.push(ti)
+                if val ei = blk_idx_of.get(e.id):
+                    s_list.push(ei)
+            case Switch(_, cases, dflt):
+                if val di = blk_idx_of.get(dflt.id):
+                    s_list.push(di)
+                for c in cases:
+                    if val ci = blk_idx_of.get(c.target.id):
+                        s_list.push(ci)
+            case CallTerminator(_, _, _, normal, unwind, _, _):
+                if val ni = blk_idx_of.get(normal.id):
+                    s_list.push(ni)
+                if val uw = unwind:
+                    if val ui = blk_idx_of.get(uw.id):
+                        s_list.push(ui)
+            case _: ()
+        succs.push(s_list)
+        b_i = b_i + 1
+    succs
+
+# Blocks and uses looked at behind one read; `any` to f64 has 6 of each.
+val BNR_LOOK_BLOCKS: i64 = 8
+
+fn bnr_is_held_read(inst: MirInst) -> bool:
+    """A dict read: the dict keeps its number alive until it is changed or freed."""
+    match inst.kind:
+        case Call(_, func, _): func.call_origin != MirCallOrigin.Source and bnr_callee_name(func) == "rt_dict_get"
+        case _: false
+
+fn bnr_is_const_int(op: MirOperand, wanted: i64) -> bool:
+    match op.kind:
+        case Const(value, _):
+            match value:
+                case Int(n): n == wanted
+                case _: false
+        case _: false
+
+fn bnr_is_look(inst: MirInst) -> bool:
+    """A runtime call or a tag test that gives nothing of the number's address."""
+    match inst.kind:
+        case BinOp(_, op, _, right):
+            match op:
+                case BitAnd: bnr_is_const_int(right, 7)
+                case Shr: bnr_is_const_int(right, 3)
+                case Eq | Ne: true
+                case _: false
+        case Call(_, func, _): func.call_origin != MirCallOrigin.Source and BNR_UNBOX_FNS.contains(bnr_callee_name(func))
+        case _: false
+
+fn bnr_keeps_numbers(inst: MirInst) -> bool:
+    """Instructions that cannot release a number; everything not named here may."""
+    match inst.kind:
+        case Const(_, _, _) | Copy(_, _) | Move(_, _) | BinOp(_, _, _, _) | CheckedBinOp(_, _, _, _) | UnaryOp(_, _, _): true
+        case Cast(_, _, _) | Bitcast(_, _, _) | GetField(_, _, _) | Load(_, _) | DebugValue(_, _) | Nop: true
+        case _: bnr_is_look(inst)
+
+fn bnr_looks_in_block(block: MirBlock, from: i64, id: i64) -> (i64, bool):
+    """Uses of `id` from instruction `from` up to the first instruction that may
+    release a number, and whether the block has none. -1 uses: `id` is not only looked at."""
+    var looks: i64 = 0
+    var i = from
+    while i < block.instructions.len():
+        val inst = block.instructions[i]
+        var reads: i64 = 0
+        for r in bnr_inst_info(inst).reads:
+            if r == id:
+                reads = reads + 1
+        if reads > 0 and not bnr_is_look(inst):
+            return (-1, false)
+        if not bnr_keeps_numbers(inst):
+            return (looks, false)
+        looks = looks + reads
+        i = i + 1
+    val through = match block.terminator:
+        case Goto(_) | If(_, _, _) | Switch(_, _, _): true
+        case _: false
+    (looks, through)
+
+fn bnr_only_looked_at(func: MirFunction, succs: [[i64]], preds: [[i64]], entry: i64, id: i64, def_bi: i64, def_ii: i64, uses: i64) -> bool:
+    """True when every use of `id` tests or decodes it and no path from its read to a
+    use passes an instruction that may release a number. A block is entered only when all
+    its predecessors were passed to their end without one."""
+    val first = bnr_looks_in_block(func.blocks[def_bi], def_ii + 1, id)
+    if first.0 < 0:
+        return false
+    var found = first.0
+    if found == uses:
+        return true
+    if not first.1:
+        return false
+    var passed: Dict<i64, bool> = {}
+    passed[def_bi] = true
+    var entered: Dict<i64, bool> = {}
+    entered[def_bi] = true
+    var work: [i64] = [def_bi]
+    var at: i64 = 0
+    while at < work.len():
+        for s in succs[work[at]]:
+            if s == entry or entered.contains(s) or entered.len() >= BNR_LOOK_BLOCKS:
+                continue
+            var all_passed = true
+            for p in preds[s]:
+                if not passed.contains(p):
+                    all_passed = false
+                    break
+            if not all_passed:
+                continue
+            entered[s] = true
+            val here = bnr_looks_in_block(func.blocks[s], 0, id)
+            if here.0 < 0:
+                return false
+            found = found + here.0
+            if found == uses:
+                return true
+            if here.1:
+                passed[s] = true
+                work.push(s)
+        at = at + 1
+    false
+
 fn bnr_compute_block_in_loop(succs: [[i64]]) -> [bool]:
     # Iterative Tarjan SCC: a block lies on a directed cycle iff it has a
     # self-edge or belongs to an SCC of size >= 2. O(B + E) instead of running
@@ -1143,6 +1287,36 @@ fn boxed_number_rc_v1(func: MirFunction, noalloc_callees: Dict<text, bool> = {},
         if safe_window:
             peephole_unboxed[id] = true
 
+    # The same for a number that is tested before it is decoded (`val a: f64 = d[k]`):
+    # several uses, in the branches behind the test.
+    var succs: [[i64]] = []
+    var preds: [[i64]] = []
+    # `bnr_inst_info` does not report what inline assembly reads.
+    var has_asm = false
+    for id in word_locals.keys():
+        val uses = use_count.get(id) ?? 0
+        if uses < 2 or uses > BNR_LOOK_BLOCKS or (def_count.get(id) ?? 0) != 1 or arg_locals.contains(id) or term_used.contains(id) or not may_box.contains(id):
+            continue
+        val look_bi = def_block.get(id) ?? -1
+        val look_ii = def_index.get(id) ?? -1
+        if look_bi < 0 or not bnr_is_held_read(func.blocks[look_bi].instructions[look_ii]):
+            continue
+        if succs.len() == 0:
+            succs = bnr_block_succs(func)
+            for block in func.blocks:
+                preds.push([])
+                for inst in block.instructions:
+                    match inst.kind:
+                        case InlineAsm(_, _, _, _, _, _, _): has_asm = true
+                        case _: ()
+            var from: i64 = 0
+            while from < succs.len():
+                for to in succs[from]:
+                    preds[to].push(from)
+                from = from + 1
+        if not has_asm and bnr_only_looked_at(func, succs, preds, bnr_block_index(func, func.entry_block.id), id, look_bi, look_ii, uses):
+            peephole_unboxed[id] = true
+
     # Exclude peephole-unboxed temps from may_box so they never trigger retain/release.
     var clean_may_box: Dict<i64, bool> = {}
     for id in may_box.keys():
@@ -1233,41 +1407,10 @@ fn boxed_number_rc_v1(func: MirFunction, noalloc_callees: Dict<text, bool> = {},
     # Compute CFG loop membership so single-def non-loop locals skip redundant
     # `%old = Copy(dest)` + `release(%old)` and entry-block single-def locals
     # skip redundant entry zero-initialization.
-    var blk_idx_of: Dict<i64, i64> = {}
-    var b_i: i64 = 0
-    while b_i < func.blocks.len():
-        blk_idx_of[func.blocks[b_i].id.id] = b_i
-        b_i = b_i + 1
-    var succs: [[i64]] = []
-    b_i = 0
-    while b_i < func.blocks.len():
-        var s_list: [i64] = []
-        match func.blocks[b_i].terminator:
-            case Goto(t):
-                if val ti = blk_idx_of.get(t.id):
-                    s_list.push(ti)
-            case If(_, t, e):
-                if val ti = blk_idx_of.get(t.id):
-                    s_list.push(ti)
-                if val ei = blk_idx_of.get(e.id):
-                    s_list.push(ei)
-            case Switch(_, cases, dflt):
-                if val di = blk_idx_of.get(dflt.id):
-                    s_list.push(di)
-                for c in cases:
-                    if val ci = blk_idx_of.get(c.target.id):
-                        s_list.push(ci)
-            case CallTerminator(_, _, _, normal, unwind, _, _):
-                if val ni = blk_idx_of.get(normal.id):
-                    s_list.push(ni)
-                if val uw = unwind:
-                    if val ui = blk_idx_of.get(uw.id):
-                        s_list.push(ui)
-            case _: ()
-        succs.push(s_list)
-        b_i = b_i + 1
+    if succs.len() == 0:
+        succs = bnr_block_succs(func)
     val block_in_loop = bnr_compute_block_in_loop(succs)
-    val entry_bi = blk_idx_of.get(func.entry_block.id) ?? 0
+    val entry_bi = bnr_block_index(func, func.entry_block.id)
 
     # A single-def copy of a value that lives until Ret (an unwritten argument,
     # or a single-def local outside every loop) borrows it: no count of its own.
