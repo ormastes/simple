@@ -1,0 +1,180 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/struct_refill_v2.spl
+"""
+Prevention spec for native_val_record_copied_before_harmless_call_2027-01-02:
+Ensures `val m = xs[i]` STILL copies the record whenever an intervening call
+could mutate `m`'s record type, any nested record type inside `m`, any container
+holding `m`, a holder owning a container of `m`, an `Any`/unknown slot, or an
+extern/trait/indirect callee.
+"""
+# @tag: unit, compiler, mir, memory, safety
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{CompileOptions, CompileMode}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+val PREVENTION_PROGRAM = r"""extern fn ext_side_effect() -> i64
+
+struct Inner:
+    v: i64
+
+struct P:
+    f: i64
+    inner: Inner
+    t: text
+
+    me inc_self() -> i64:
+        self.f = self.f + 1
+        self.f
+
+class H:
+    xs: [P]
+    inner_box: Inner
+    any_slot: Any
+    c: i64
+
+    me poke() -> i64:
+        self.xs[0].f = 9
+        1
+
+    me drop() -> i64:
+        self.xs = []
+        1
+
+    me clear_xs() -> i64:
+        self.xs.clear()
+        1
+
+    me push_p() -> i64:
+        self.xs.push(P(f: 1, inner: Inner(v: 2), t: "x"))
+        1
+
+    me give() -> P:
+        self.xs[0]
+
+    me poke_inner() -> i64:
+        self.inner_box.v = 99
+        1
+
+    me poke_any() -> i64:
+        self.any_slot = 0
+        1
+
+class OuterHolder:
+    h: H
+
+    me replace_h(other: H) -> i64:
+        self.h = other
+        1
+
+fn evil_wrap(h: H) -> i64:
+    h.poke()
+
+fn copy_on_poke(h: H) -> i64:
+    val m = h.xs[0]
+    val _x = h.poke()
+    m.f
+
+fn copy_on_drop(h: H) -> i64:
+    val m = h.xs[0]
+    val _x = h.drop()
+    m.f
+
+fn copy_on_clear_xs(h: H) -> i64:
+    val m = h.xs[0]
+    val _x = h.clear_xs()
+    m.f
+
+fn copy_on_push_p(h: H) -> i64:
+    val m = h.xs[0]
+    val _x = h.push_p()
+    m.f
+
+fn copy_on_give(h: H) -> i64:
+    val m = h.xs[0]
+    val q = h.give()
+    m.f + q.f
+
+fn copy_on_nested_inner_write(h: H) -> i64:
+    val m = h.xs[0]
+    val _x = h.poke_inner()
+    m.inner.v
+
+fn copy_on_any_write(h: H) -> i64:
+    val m = h.xs[0]
+    val _x = h.poke_any()
+    m.f
+
+fn copy_on_outer_holder_replace(o: OuterHolder, other: H) -> i64:
+    val m = o.h.xs[0]
+    val _x = o.replace_h(other)
+    m.f
+
+fn copy_on_transitive_evil(h: H) -> i64:
+    val m = h.xs[0]
+    val _x = evil_wrap(h)
+    m.f
+
+fn copy_on_extern_call(h: H) -> i64:
+    val m = h.xs[0]
+    val _x = ext_side_effect()
+    m.f
+
+fn copy_on_same_record_method(h: H, other_p: P) -> i64:
+    val m = h.xs[0]
+    var p = other_p
+    val _x = p.inc_self()
+    m.f
+
+fn copy_on_indirect_callback(h: H, cb: fn() -> i64) -> i64:
+    val m = h.xs[0]
+    val _x = cb()
+    m.f
+"""
+
+fn lower_prev(source: text) -> MirModule:
+    val ast = parse_full_frontend(source, "rbw_prev.spl", "rbw_prev", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("rbw_prev.spl")
+    val hir = hir_lowering.lower_module(ast)
+    var options = CompileOptions.default()
+    options.mode = CompileMode.Aot
+    options.backend = "llvm"
+    var lowering = MirLowering.new(hir.symbols)
+    lowering.use_release_passes(driver_mir_release_passes(options))
+    var closure: Dict<text, HirModule> = {}
+    closure["rbw_prev"] = hir
+    lowering.prescan_module_struct_names(closure, "rbw_prev")
+    lowering.prescan_literal_lend_closure_v1(closure)
+    lowering.lower_module(hir)
+
+fn count_records_built(module: MirModule, prefix: text) -> [text]:
+    var found: [text] = []
+    for f in module.functions.values():
+        val name = f.name.replace("rbw_prev.", "")
+        if not name.starts_with(prefix):
+            continue
+        var built = 0
+        for block in f.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.Aggregate(_, _, _): built = built + 1
+                    case _: ()
+        found.push("{name}={built}")
+    found
+
+describe "val m = xs[i] conservatively keeps copy on aliasing or unknown calls (prevention)":
+    it "never elides the copy when an intervening call can alias, mutate, release, or is unknown":
+        val mir = lower_prev(PREVENTION_PROGRAM)
+        val built = count_records_built(mir, "copy_")
+        expect(built.len()).to_equal(12)
+        for entry in built:
+            expect(entry.ends_with("=0")).to_equal(false)
