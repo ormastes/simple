@@ -53,4 +53,5 @@ Parts of the engineering application come here with
 
 `render`, `view --out` and `gen` write the new file beside the old one and swap them at the
 end. Stopped halfway, they leave the previous file whole, and at most a leftover named
-`<file>.tmp.<number>` that can be deleted.
+`<file>.tmp.<process>.<number>` that can be deleted. Pipes, devices, and files in a folder that
+may not be written have no such protection.

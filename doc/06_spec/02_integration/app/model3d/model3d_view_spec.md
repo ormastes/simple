@@ -98,6 +98,8 @@ expect(changed_scene("no_mesh", "vertices:", "points:").exit_code).to_equal(1)
 - without the limit the new picture takes its place
    - Expected: run_cli("render {PLATE} --eye 60,90,10 --out {path}").exit_code equals `0`
    - Expected: file_read(path) == before is false
+- a pipe stays a pipe, and a file that may not be written is refused
+   - Expected: shell("chmod 444 {path}; {CLI} render {PLATE} --out {path}").exit_code equals `1`
 - a folder that does not exist yet is made
    - Expected: run_cli("render {PLATE} --out {deep}").exit_code equals `0`
 
@@ -105,7 +107,7 @@ expect(changed_scene("no_mesh", "vertices:", "points:").exit_code).to_equal(1)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 16 lines folded for reproduction.
+Runnable source: 22 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -121,6 +123,12 @@ val _ = shell("rm -f {path}.tmp.*")
 step("without the limit the new picture takes its place")
 expect(run_cli("render {PLATE} --eye 60,90,10 --out {path}").exit_code).to_equal(0)
 expect(file_read(path) == before).to_equal(false)
+step("a pipe stays a pipe, and a file that may not be written is refused")
+val piped = shell("rm -f {OUT_DIR}/pipe; mkfifo {OUT_DIR}/pipe; (timeout 60 cat {OUT_DIR}/pipe | wc -c) & {CLI} render {PLATE} --out {OUT_DIR}/pipe >/dev/null; wait; test -p {OUT_DIR}/pipe && echo still a pipe")
+expect(piped.stdout).to_contain("444319")
+expect(piped.stdout).to_contain("still a pipe")
+expect(shell("chmod 444 {path}; {CLI} render {PLATE} --out {path}").exit_code).to_equal(1)
+val _ = shell("chmod 644 {path}")
 step("a folder that does not exist yet is made")
 val deep = "{OUT_DIR}/new_folder/a/b.ppm"
 expect(run_cli("render {PLATE} --out {deep}").exit_code).to_equal(0)
