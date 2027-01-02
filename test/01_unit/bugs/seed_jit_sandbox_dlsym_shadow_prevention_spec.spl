@@ -1,0 +1,55 @@
+# @req REQ-SSPEC-UNIT
+# @tag: unit, compiler, seed, jit
+# @cover src/compiler_rust/compiler/src/codegen/jit_dlsym.rs
+# @cover src/compiler_rust/compiler/src/codegen/jit.rs
+# @cover src/compiler_rust/compiler/src/codegen/cranelift_sffi.rs
+# Prevention spec for seed_jit_import_resolves_shadows_jit_sandbox_2026-12-24.
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run, file_write, dir_create_all}
+use app.io.sysinfo_ops.{getpid}
+
+describe "Seed JIT routes full rt_jit_sandbox_* lifecycle through interpreter bridge":
+    it "compiles and invokes a sandboxed function from JIT mode without twin refusal":
+        val bin = simple_binary()
+        val root = "build/tmp/jit_sandbox_dlsym_prev_{getpid()}"
+        expect(dir_create_all(root)).to_equal(true)
+        val probe = root + "/sandbox_lifecycle_probe.spl"
+        val src = "extern fn rt_jit_sandbox_create(imports: text) -> i64\n" +
+            "extern fn rt_jit_sandbox_set_budget(handle: i64, steps: i64, task_micros: i64, memory_bytes: i64) -> i64\n" +
+            "extern fn rt_jit_sandbox_compile(handle: i64, source: text, trust: text) -> text\n" +
+            "extern fn rt_jit_sandbox_has_function(handle: i64, name: text) -> bool\n" +
+            "extern fn rt_jit_sandbox_arg_i64(handle: i64, value: i64) -> i64\n" +
+            "extern fn rt_jit_sandbox_invoke(handle: i64, name: text) -> i64\n" +
+            "extern fn rt_jit_sandbox_result_i64(handle: i64) -> i64\n" +
+            "extern fn rt_jit_sandbox_cleanup(handle: i64) -> i64\n" +
+            "fn main() -> i64:\n" +
+            "    val h = rt_jit_sandbox_create(\"\")\n" +
+            "    if h < 0:\n" +
+            "        return 1\n" +
+            "    if rt_jit_sandbox_set_budget(h, 100000, 1000000, 16777216) < 0:\n" +
+            "        return 2\n" +
+            "    val err = rt_jit_sandbox_compile(h, \"fn add1(x: i64) -> i64:\\n    x + 1\\n\", \"trusted_bundle\")\n" +
+            "    if err != \"\":\n" +
+            "        print \"COMPILE_ERR\"\n" +
+            "        return 3\n" +
+            "    if not rt_jit_sandbox_has_function(h, \"add1\"):\n" +
+            "        return 4\n" +
+            "    if rt_jit_sandbox_arg_i64(h, 41) < 0:\n" +
+            "        return 5\n" +
+            "    val status = rt_jit_sandbox_invoke(h, \"add1\")\n" +
+            "    val res = rt_jit_sandbox_result_i64(h)\n" +
+            "    rt_jit_sandbox_cleanup(h)\n" +
+            "    if status != 0 or res != 42:\n" +
+            "        return 6\n" +
+            "    print \"SANDBOX_OK_42\"\n" +
+            "    0\n"
+        expect(file_write(probe, src)).to_equal(true)
+
+        val (out, err, code) = process_run(
+            "env",
+            ["SIMPLE_LIB=src", "SIMPLE_EXECUTION_MODE=jit", bin, "run", probe]
+        )
+        val combined = out + "\n" + err
+        expect(code).to_equal(0)
+        expect(combined.contains("SANDBOX_OK_42")).to_equal(true)
