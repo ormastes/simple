@@ -1,0 +1,74 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_call_return_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_string_interp_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_option_handles_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+Prevention spec for `native_class_method_prints_own_optional_field_as_pair_2026-12-31`:
+Covers bare `"{self.top}"` and debug `"{self.top:?}"` inside methods of generic
+`class St<T>: top: T?, n: i64` across `text`, `i64`, `f64`, `bool` (both `Some`
+and `nil`), field mutation (`me put` / `me clear`), typed field reads, method
+returns (`fn peek() -> T?`), and free generic function interpolation.
+"""
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "native_class_method_prints_own_optional_field_as_pair_2026-12-31 (prevention)":
+    if host_os() != "linux":
+        skip("verifies bare and debug self.top interpolation, mutation, typed reads, and generic fn parity natively", "the link line uses Linux linker flags")
+    else:
+        it "renders bare and debug self.top, mutation, typed reads, peek(), and free generic fn parity":
+            step("Compile and run full native prevention matrix for St<T>")
+            val src = r"""class St<T>:
+    top: T?
+    n: i64
+    fn bare() -> text:
+        "{self.top}"
+    fn dbg() -> text:
+        "{self.top:?}"
+    fn peek() -> T?:
+        self.top
+    me put(v: T):
+        self.top = Some(v)
+    me clear():
+        self.top = nil
+
+fn free_bare<T>(s: St<T>) -> text:
+    "{s.top}"
+
+fn main():
+    var st_t: St<text> = St(top: Some("hi"), n: 1)
+    var st_i: St<i64> = St(top: Some(5), n: 2)
+    var st_f: St<f64> = St(top: Some(1.5), n: 3)
+    var st_b: St<bool> = St(top: Some(true), n: 4)
+    val st_bf: St<bool> = St(top: Some(false), n: 5)
+    val st_tn: St<text> = St(top: nil, n: 6)
+    val st_in: St<i64> = St(top: nil, n: 7)
+    val st_fn: St<f64> = St(top: nil, n: 8)
+    val st_bn: St<bool> = St(top: nil, n: 9)
+
+    print "bare:{st_t.bare()}|{st_i.bare()}|{st_f.bare()}|{st_b.bare()}|{st_bf.bare()}"
+    print "nil:{st_tn.bare()}|{st_in.bare()}|{st_fn.bare()}|{st_bn.bare()}"
+    print "dbg:{st_t.dbg()}|{st_i.dbg()}|{st_f.dbg()}|{st_b.dbg()}|{st_bf.dbg()}"
+    print "dbgn:{st_tn.dbg()}|{st_in.dbg()}|{st_fn.dbg()}|{st_bn.dbg()}"
+    print "typed:{st_t.top}|{st_i.top}|{st_f.top}|{st_b.top}|{st_in.top}"
+    print "peek:{st_t.peek() ?? "-"}|{st_i.peek() ?? -1}|{st_f.peek() ?? 0.0}|{st_b.peek() ?? false}|{st_in.peek() ?? -1}"
+    print "free:{free_bare(st_t)}|{free_bare(st_i)}|{free_bare(st_f)}|{free_bare(st_b)}|{free_bare(st_in)}"
+
+    st_i.put(-42)
+    st_f.put(2.25)
+    st_b.put(false)
+    st_t.clear()
+    print "mut:{st_i.bare()}|{st_f.bare()}|{st_b.bare()}|{st_t.bare()}|{st_i.peek() ?? 0}|{st_f.peek() ?? 0.0}"
+"""
+            val expected =
+                "bare:hi|5|1.5|true|false\n" +
+                "nil:nil|nil|nil|nil\n" +
+                "dbg:Option::Some(hi)|Option::Some(5)|Option::Some(1.5)|Option::Some(true)|Option::Some(false)\n" +
+                "dbgn:Option::None|Option::None|Option::None|Option::None\n" +
+                "typed:hi|5|1.5|true|nil\n" +
+                "peek:hi|5|1.5|true|-1\n" +
+                "free:hi|5|1.5|true|nil\n" +
+                "mut:-42|2.25|false|nil|-42|2.25\n"
+            expect(native_program_output(src, "native_class_method_opt_field_prev")).to_equal(expected)

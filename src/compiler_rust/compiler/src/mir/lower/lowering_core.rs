@@ -636,6 +636,12 @@ pub struct MirLowerer<'a> {
     /// Stored array-local values (`HirExpr` address) that get a private
     /// `rt_array_copy` (`stored_array_copy.rs`).
     pub(super) stored_array_copies: HashSet<usize>,
+    /// Array place copies (`HirExpr` address, either `Let`/field-store places or
+    /// entries in `stored_array_copies`) whose element type holds nested mutable
+    /// containers or value structs and whose inner elements may be mutated or
+    /// escape, requiring `copy_container_value_with_depth` instead of shallow
+    /// 1-level `rt_array_copy` (`stored_array_copy.rs`).
+    pub(super) deep_array_copies: HashSet<usize>,
     /// Stored value-struct places (`HirExpr` address) whose struct copy gets
     /// private buffers at these array-field paths (`stored_array_copy.rs`).
     pub(super) struct_array_copies: HashMap<usize, Vec<Vec<usize>>>,
@@ -1016,6 +1022,7 @@ impl<'a> MirLowerer<'a> {
             current_call_is_return_value: false,
             current_func_local_types: Vec::new(),
             stored_array_copies: HashSet::new(),
+            deep_array_copies: HashSet::new(),
             struct_array_copies: HashMap::new(),
             param_struct_escapes: HashMap::new(),
             preplanned_callee_copies: HashSet::new(),
@@ -1185,6 +1192,7 @@ impl<'a> MirLowerer<'a> {
             current_call_is_return_value: false,
             current_func_local_types: Vec::new(),
             stored_array_copies: HashSet::new(),
+            deep_array_copies: HashSet::new(),
             struct_array_copies: HashMap::new(),
             param_struct_escapes: HashMap::new(),
             preplanned_callee_copies: HashSet::new(),
@@ -9062,15 +9070,16 @@ impl<'a> MirLowerer<'a> {
             .collect();
         let extra_entry_copy_map: HashMap<usize, ExtraEntryCopyMode> =
             extra_entry_copy_modes.into_iter().collect();
-        (self.stored_array_copies, self.struct_array_copies) = self.plan_stored_array_copies(
-            &func.body,
-            &func.params.iter().map(|p| p.is_mutable()).collect::<Vec<_>>(),
-            &func.params.iter().map(|p| p.ty).collect::<Vec<_>>(),
-            &func.locals.iter().map(|l| l.ty).collect::<Vec<_>>(),
-            func.contract.is_some() || func.has_suspension,
-            &hoisted_by_stmt,
-            &unconditional_entry_copy_set,
-        );
+        (self.stored_array_copies, self.struct_array_copies, self.deep_array_copies) =
+            self.plan_stored_array_copies(
+                &func.body,
+                &func.params.iter().map(|p| p.is_mutable()).collect::<Vec<_>>(),
+                &func.params.iter().map(|p| p.ty).collect::<Vec<_>>(),
+                &func.locals.iter().map(|l| l.ty).collect::<Vec<_>>(),
+                func.contract.is_some() || func.has_suspension,
+                &hoisted_by_stmt,
+                &unconditional_entry_copy_set,
+            );
         if self.block_array_release {
             self.augment_direct_return_param_copies(&func.body);
         }
@@ -10597,7 +10606,7 @@ impl<'a> MirLowerer<'a> {
                     .into_iter()
                     .collect();
                 let hoisted_by_stmt = self.collect_hoisted_exit_windows(&func.body);
-                let (out, _) = self.plan_stored_array_copies(
+                let (out, _, _) = self.plan_stored_array_copies(
                     &func.body,
                     &func.params.iter().map(|p| p.is_mutable()).collect::<Vec<_>>(),
                     &func.params.iter().map(|p| p.ty).collect::<Vec<_>>(),

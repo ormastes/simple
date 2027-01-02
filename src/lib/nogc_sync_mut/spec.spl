@@ -361,8 +361,8 @@ var _aggregate_in_hook: [i64] = []
 # like the aggregate markers above, so nested-call global writeback cannot
 # restore a stale scalar. Empty means no case can consume a failure.
 var _case_depth: [i64] = []
-# One entry per skip() called inside the running example (see skip()).
-var _skipped_in_case: [i64] = []
+# One entry (reason text) per skip() called inside the running example (see skip()).
+var _skipped_in_case: [text] = []
 var _aggregate_failed_cases: [i64] = []
 var _aggregate_selected_case: [text] = []
 var _aggregate_selected_results: [text] = []
@@ -603,6 +603,12 @@ fn _run_test(kind: text) -> bool:
         return kind == "skipped"
     kind != "skipped"
 
+fn _should_report_skip() -> bool:
+    if _aggregate_active():
+        return true
+    val filter = _test_filter()
+    filter == "" or filter == "skipped"
+
 fn _write_test_result_evidence(passed: i64, failed: i64):
     """Persist the running tally.
 
@@ -775,13 +781,19 @@ fn _execute_it_with_kind(name: text, kind: text, block: fn()) -> text:
     # body, but a failing after_each hook wins over skip(). After an earlier
     # failure skip() records nothing, so that example stays failed.
     if _skipped_in_case.len() > skipped_before and not after_hook_failed:
+        var skip_reason = ""
         while _skipped_in_case.len() > skipped_before:
-            val _ = _skipped_in_case.pop()
+            val popped = _skipped_in_case.pop()
+            if skip_reason == "":
+                skip_reason = popped ?? ""
         if test_pending > pending_before:
             test_pending = pending_before
         test_skipped = test_skipped + 1
         _write_test_result_evidence(test_passed, test_failed)
-        print "{indent}  it {name} ... skipped"
+        if skip_reason != "":
+            print "{indent}  it {name} ... skipped ({skip_reason})"
+        else:
+            print "{indent}  it {name} ... skipped"
         if measure_timing:
             _spec_record_example_timing(indent, kind, name, "skip", start_ns)
         # The trace vocabulary has no skipped outcome; pending is the
@@ -1039,7 +1051,7 @@ pub fn skip(name: text, reason: text):
             return
         # A case that has already failed stays failed: skip() must not hide it.
         if current_test_errors.len() == 0:
-            _skipped_in_case.push(1)
+            _skipped_in_case.push(reason)
         return
     if _aggregate_active():
         val id = _aggregate_declare(name, "skip")
@@ -1053,7 +1065,7 @@ pub fn skip(name: text, reason: text):
             test_skipped = test_skipped + 1
             _aggregate_result(id, "skip")
         return
-    if not _run_test("skipped"):
+    if not _should_report_skip():
         return
     val validation = validate_free_text_skip(reason, _active_assurance_profile())
     if not validation.ok:
@@ -1082,7 +1094,7 @@ pub fn skip_via_ref(name: text, id: text, block: fn()):
             test_skipped = test_skipped + 1
             _aggregate_result(case_id, "skip")
         return
-    if not _run_test("skipped"):
+    if not _should_report_skip():
         return
     val record = skip_ref(id)
     val validation = validate_skip_ref_record(record, _active_assurance_profile())
@@ -1828,6 +1840,8 @@ impl ExpectScalarMatcher for i64:
         _expect_helper_slots = [helper]
 
     fn to_be_close_to(expected: f64, tolerance: f64):
+        if _expect_helper_slots.len() == 0:
+            _expect_helper_slots = [ExpectHelper(value: self, negated: false, implicit_error: false)]
         var helper = _expect_helper_slots[0]
         helper.to_be_close_to(expected, tolerance)
         _expect_helper_slots = [helper]
@@ -2088,16 +2102,29 @@ pub class ExpectHelper:
 
     fn to_be_close_to(expected: f64, tolerance: f64):
         _expect_begin_matcher(self.implicit_error)
-        val diff = self.value - expected
-        var abs_diff = diff
-        if diff < 0:
-            abs_diff = -diff
+        val sa: text = "{self.value}"
+        val ka = _expect_num_kind(sa)
+        val sb: text = "{expected}"
+        val kb = _expect_num_kind(sb)
+        var is_close = false
+        var diff_text = "unordered"
+        if ka != 0 and ka != 5 and kb != 0 and kb != 5 and tolerance == tolerance and tolerance >= 0.0:
+            if (ka == 3 and kb == 3) or (ka == 4 and kb == 4):
+                is_close = true
+                diff_text = "0.0"
+            elif ka != 3 and ka != 4 and kb != 3 and kb != 4:
+                val actual: f64 = sa.to_float()
+                if actual == actual and expected == expected:
+                    val diff: f64 = actual - expected
+                    val abs_diff: f64 = if diff < 0.0: -diff else: diff
+                    diff_text = "{abs_diff}"
+                    is_close = abs_diff <= tolerance
         if self.negated:
-            if abs_diff <= tolerance:
-                fail_assertion("Expected {self.value} to NOT be close to {expected} (tolerance: {tolerance})")
+            if is_close:
+                fail_assertion("Expected {self.value} to NOT be close to {expected} (tolerance: {tolerance}), diff: {diff_text}")
         else:
-            if abs_diff > tolerance:
-                fail_assertion("Expected {self.value} to be close to {expected} (tolerance: {tolerance}), diff: {abs_diff}")
+            if not is_close:
+                fail_assertion("Expected {self.value} to be close to {expected} (tolerance: {tolerance}), diff: {diff_text}")
         ()
 
     fn to_match(pattern: text):
@@ -2628,6 +2655,10 @@ pub fn get_test_count() -> i64:
 
 pub fn get_executed_test_count() -> i64:
     _bdd_executed_total()
+
+@allow(primitive_api)  # reason: std.spec skip counter inspection helper; matches get_test_count/get_executed_test_count without expanding std.spec import closure
+pub fn get_skipped_test_count() -> i64:
+    test_skipped
 
 pub fn get_expectation_count() -> i64:
     _expectations_evaluated

@@ -54,6 +54,24 @@ fn rsf_pair_slot_v1(expr: HirExpr, pair_id: i64) -> i64:
                 case _: -1
         case _: -1
 
+fn rsf_pair_struct_slot_field_root_v1(expr: HirExpr, pair_id: i64, layouts: [text]) -> i64:
+    """Slot index `N` when `expr` is a `Field` chain `pair.N.f...` on a value-struct slot (`layouts[N] != ""`), else -1."""
+    if pair_id < 0:
+        return -1
+    match expr.kind:
+        case HirExprKind.Field(base, _, _):
+            var root: HirExpr = base
+            var walking = true
+            while walking:
+                match root.kind:
+                    case HirExprKind.Field(inner, _, _): root = inner
+                    case _: walking = false
+            val slot = rsf_pair_slot_v1(root, pair_id)
+            if slot >= 0 and slot < layouts.len() and layouts[slot] != "":
+                return slot
+            -1
+        case _: -1
+
 fn rsf_pairs_stay_v1(body: HirBlock, pair_id: i64, list_id: i64) -> bool:
     """True when nothing in `body` keeps a pair of an `xs.zip(ys)` / `xs.enumerate()` list: every mention of the
     loop variable `pair_id` is `pair.N`, and every mention of the list `list_id` (-1 = it has no name) after its
@@ -186,9 +204,35 @@ impl MirLowering:
                         case _: ()
                 case HirNode.Expr(expr):
                     match expr.kind:
+                        case HirExprKind.Call(callee, args, type_args):
+                            var lend_layouts: [text] = []
+                            if rc3_for and type_args.len() == 0:
+                                val clink = self.rsf_direct_callee_link_v1(callee)
+                                val cnorm = clink.replace("::", ".")
+                                if clink != "" and self.literal_lend_params.has(clink):
+                                    lend_layouts = self.literal_lend_params[clink]
+                                elif clink != "" and self.literal_lend_params.has(cnorm):
+                                    lend_layouts = self.literal_lend_params[cnorm]
+                            var ai = 0
+                            while ai < args.len():
+                                val ca = args[ai]
+                                if rsf_field_chain_root_v1(ca.value) == loop_var_id:
+                                    var exempt_lend = false
+                                    if rc3_for and lend_layouts.len() == args.len() and not ca.has_name and lend_layouts[ai] != "":
+                                        if val leaf_ty = self.rsf_resolve_field_chain_leaf_type_v1(ca.value, elem_layout):
+                                            if self.rsf_value_struct_layout_key_v1(leaf_ty) == lend_layouts[ai]:
+                                                exempt_lend = true
+                                    if not exempt_lend:
+                                        return false
+                                ai = ai + 1
                         case HirExprKind.MethodCall(receiver, method, args, _):
                             if (method == "len" or method == "is_empty") and args.len() == 0 and rsf_bare_symbol_v1(receiver) == collection_sym_id:
                                 safe_coll_reads = safe_coll_reads + 1
+                            if rsf_field_chain_root_v1(receiver) == loop_var_id:
+                                return false
+                            for arg in args:
+                                if rsf_field_chain_root_v1(arg.value) == loop_var_id:
+                                    return false
                         case _: ()
                 case _: ()
             for child in hir_children_of(node):
@@ -293,15 +337,27 @@ impl MirLowering:
                     if slot >= 0 and (slot >= layouts.len() or layouts[slot] != ""):
                         return false
                     match expr.kind:
-                        case HirExprKind.Field(base, _, _):
-                            var root: HirExpr = base
-                            var walking = true
-                            while walking:
-                                match root.kind:
-                                    case HirExprKind.Field(inner, _, _): root = inner
-                                    case _: walking = false
-                            val read = rsf_pair_slot_v1(root, pair_id)
-                            if read >= 0 and read < layouts.len() and layouts[read] != "":
+                        case HirExprKind.Unary(uop, _):
+                            match uop:
+                                case HirUnaryOp.Ref | HirUnaryOp.RefMut | HirUnaryOp.Deref:
+                                    if pair_id >= 0 and rsf_mentioned_v1(node, pair_id):
+                                        return false
+                                case _: ()
+                        case HirExprKind.Call(_, args, _):
+                            if pair_id >= 0:
+                                for arg in args:
+                                    if rsf_pair_struct_slot_field_root_v1(arg.value, pair_id, layouts) >= 0:
+                                        return false
+                        case HirExprKind.MethodCall(recv, _, args, _):
+                            if pair_id >= 0:
+                                if rsf_pair_struct_slot_field_root_v1(recv, pair_id, layouts) >= 0:
+                                    return false
+                                for arg in args:
+                                    if rsf_pair_struct_slot_field_root_v1(arg.value, pair_id, layouts) >= 0:
+                                        return false
+                        case HirExprKind.Field(_, _, _):
+                            val read = rsf_pair_struct_slot_field_root_v1(expr, pair_id, layouts)
+                            if read >= 0:
                                 if not self.rsf_field_chain_ends_scalar_v1(expr, layouts[read]):
                                     return false
                                 descend = false

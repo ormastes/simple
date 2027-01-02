@@ -2313,6 +2313,20 @@ impl Lowerer {
             }
         }
 
+        // When co-compiled modules declare the same extern with differing
+        // parameter types (e.g. `rt_tuple_get(i64, i64)` vs
+        // `rt_tuple_get((i64, i64), i64)`), stamp the calling module's own
+        // `HirType::Function` onto `func_hir.ty` so MIR's `callee_param_types`
+        // uses this module's parameter slots rather than the last-wins flat
+        // `extern_param_types` map.
+        if let (HirExprKind::Global(symbol), Expr::Identifier(name)) = (&func_hir.kind, callee) {
+            if symbol == name && self.extern_fn_names.contains(name) {
+                if let Some(owner_fn_ty) = self.owner_scoped_extern_fn_type(name) {
+                    func_hir.ty = owner_fn_ty;
+                }
+            }
+        }
+
         // Prefer the declared return type for the named callee when we know it.
         // This keeps local variables initialized from imported/helper calls on a
         // concrete type path instead of degrading to ANY at the next field access.

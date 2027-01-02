@@ -8205,6 +8205,9 @@ impl Lowerer {
         let Some((subject, negated)) = Self::peel_expect_matcher_receiver(receiver) else {
             return Ok(None);
         };
+        if ctx.local_map.contains_key("expect") || self.bdd_name_declared_here("expect") {
+            return Ok(None);
+        }
         if args.len() > 1 || args.first().is_some_and(|a| a.name.is_some()) {
             return Ok(None);
         }
@@ -8371,11 +8374,101 @@ impl Lowerer {
         })]))
     }
 
+    /// True when the current non-framework module defines its own function
+    /// named `name`, so BDD DSL interception must not shadow it.
+    fn bdd_name_declared_here(&self, name: &str) -> bool {
+        let framework_owner = self
+            .current_function_owner
+            .as_deref()
+            .is_some_and(crate::interpreter::interpreter_call::bdd::is_spec_framework_owner);
+        if framework_owner {
+            return false;
+        }
+        if self.flatten_fn_owners.is_empty() {
+            self.own_declared_function_names.contains(name)
+        } else {
+            self.flatten_owner_defines(self.current_function_owner.as_deref(), name)
+        }
+    }
+
+    /// Narrow BDD assertion lowering for expression-position lambdas and
+    /// `do:` blocks (e.g. `val h = fn(): expect(1).to_equal(1); before_each(h)`).
+    ///
+    /// Never hijacks value-returning lambdas, shadowed local/parameter names
+    /// (such as `fn(test: fn(i64)): test(99)`, `fn(skip): skip(9)`, or
+    /// `fn(expect: fn(i64) -> i64) -> i64: expect(41)`), or non-assertion BDD
+    /// keywords (`test`, `it`, `describe`, `context`, `skip`, etc.).
+    pub(super) fn try_lower_bdd_assertion_in_lambda(
+        &mut self,
+        expr: &Expr,
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<Option<Vec<HirStmt>>> {
+        if ctx.lambda_return_declared
+            || self
+                .expected_target_type
+                .is_some_and(|ty| !matches!(ty, TypeId::NIL | TypeId::VOID | TypeId::ANY))
+        {
+            return Ok(None);
+        }
+        if let Some(stmts) = self.try_lower_bdd_matcher_statement(expr, ctx)? {
+            return Ok(Some(stmts));
+        }
+        let (name, args) = match expr {
+            Expr::Call { callee, args } => match callee.as_ref() {
+                Expr::Identifier(name) => (name.as_str(), args),
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        if ctx.local_map.contains_key(name) || self.bdd_name_declared_here(name) {
+            return Ok(None);
+        }
+        match name {
+            "fail" | "fail_assertion" | "fail_test" if args.len() <= 1 && args.iter().all(|a| a.name.is_none()) => {
+                let msg = match args.first() {
+                    Some(a) => self.lower_expr(&a.value, ctx)?,
+                    None => HirExpr {
+                        kind: HirExprKind::String("assertion failed".to_string()),
+                        ty: TypeId::STRING,
+                    },
+                };
+                Ok(Some(vec![HirStmt::Expr(HirExpr {
+                    kind: HirExprKind::BuiltinCall {
+                        name: "rt_bdd_fail_rv".to_string(),
+                        args: vec![msg],
+                    },
+                    ty: TypeId::NIL,
+                })]))
+            }
+            "expect" if args.len() == 1 && args[0].name.is_none() => {
+                if let Expr::Binary { op, left, right } = &args[0].value {
+                    if matches!(op, simple_parser::BinOp::Eq) {
+                        let left_hir = self.lower_expr(left, ctx)?;
+                        let right_hir = self.lower_expr(right, ctx)?;
+                        return Ok(Some(vec![HirStmt::Expr(HirExpr {
+                            kind: HirExprKind::BuiltinCall {
+                                name: "rt_bdd_expect_eq_rv".to_string(),
+                                args: vec![left_hir, right_hir],
+                            },
+                            ty: TypeId::NIL,
+                        })]));
+                    }
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Try to lower a BDD/SPipe call expression as a statement sequence.
     /// Returns Some(stmts) if the expression is a BDD call, None otherwise.
     ///
     /// Handles: describe, context, it, test, expect, before_each, after_each
-    fn try_lower_bdd_statement(&mut self, expr: &Expr, ctx: &mut FunctionContext) -> LowerResult<Option<Vec<HirStmt>>> {
+    pub(super) fn try_lower_bdd_statement(
+        &mut self,
+        expr: &Expr,
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<Option<Vec<HirStmt>>> {
         // `expect(<subject>).<matcher>(<expected>)` — the method/matcher form,
         // which the parser also folds `expect <subject> to_equal <expected>`
         // into (parser/src/expressions/no_paren.rs). Without this arm the whole
@@ -8396,22 +8489,11 @@ impl Lowerer {
             _ => return Ok(None),
         };
 
-        // A DSL name the module being lowered declares itself (`fn context(v)`
-        // in a spec) is that module's function: lower it as an ordinary call,
-        // the interpreter twin of `evaluate_call`'s caller-shadowing gate.
+        // A local variable or parameter (e.g. `fn(test: fn(i64)): test(99)`)
+        // or a DSL name declared by the module itself must never be hijacked
+        // as a BDD builtin.
         // Bug: seed_same_name_fn_binding_2026-11-27 (form 2).
-        // Flattened units know each definition's owner; the non-flattened
-        // (native/AOT) lane only knows this file's own declarations.
-        let framework_owner = self
-            .current_function_owner
-            .as_deref()
-            .is_some_and(crate::interpreter::interpreter_call::bdd::is_spec_framework_owner);
-        let declared_here = !framework_owner && if self.flatten_fn_owners.is_empty() {
-            self.own_declared_function_names.contains(name)
-        } else {
-            self.flatten_owner_defines(self.current_function_owner.as_deref(), name)
-        };
-        if declared_here {
+        if ctx.local_map.contains_key(name) || self.bdd_name_declared_here(name) {
             return Ok(None);
         }
 
@@ -8584,34 +8666,91 @@ impl Lowerer {
                 })]))
             }
 
-            "before_each" => {
-                // The block is lowered in place and so runs once, where it is
-                // written, and a failed expectation in it is cleared by the next
-                // example. Record it: the JIT run lane hands the spec to the
-                // interpreter (or stops under SIMPLE_JIT_STRICT_ALL) instead.
+            "before_each" | "after_each" => {
+                // Lower the hook block as a zero-arg RuntimeClosure and register
+                // it on the current describe group's hook stack so `rt_bdd_it_start*`
+                // runs `before_each` outer->inner and `rt_bdd_it_end` runs `after_each`
+                // inner->outer before finalizing the example pass/fail verdict.
                 // doc/08_tracking/bug/db/seed_jit_spec_entry_before_each_failure_is_not_counted_2026-12-24.sdn
-                // Only the spec library's own env-gated `_dir_prevention_init`
-                // hooks are exempt; any other hook (even inside
-                // `src/lib/**/spec.spl`) is recorded.
-                if !self.in_spec_library_dir_prevention_init() {
-                    crate::hir::lower::record_dropped_unsupported_expr("before_each hook");
+                //
+                // Fail closed when the hook argument is missing, has extra/named
+                // arguments, takes >= 1 parameters, or is not statically proven
+                // to be a zero-arg `fn()` type — preventing unsound `transmute`
+                // ABI calls (SIGSEGV) and silent false-green verdicts.
+                if args.len() != 1 || args[0].name.is_some() || args[0].label.is_some() {
+                    crate::hir::lower::record_dropped_unsupported_expr(if name == "before_each" {
+                        "before_each hook requires a single zero-arg callable argument"
+                    } else {
+                        "after_each hook requires a single zero-arg callable argument"
+                    });
+                    return Ok(Some(vec![]));
                 }
-                if !args.is_empty() {
-                    let mut stmts = Vec::new();
-                    self.lower_bdd_body(&args[0].value, &mut stmts, ctx)?;
-                    if !stmts.is_empty() {
-                        return Ok(Some(stmts));
+                let hook_arg = &args[0];
+                let hook_hir = match &hook_arg.value {
+                    Expr::Lambda {
+                        params,
+                        body,
+                        capture_all,
+                        ..
+                    } => {
+                        if !params.is_empty() {
+                            crate::hir::lower::record_dropped_unsupported_expr(if name == "before_each" {
+                                "before_each hook expects a zero-arg callable"
+                            } else {
+                                "after_each hook expects a zero-arg callable"
+                            });
+                            return Ok(Some(vec![]));
+                        }
+                        self.lower_bdd_hook_lambda(body, *capture_all, ctx)?
+                    }
+                    other => {
+                        let lowered = self.lower_expr(other, ctx)?;
+                        let is_zero_arg_fn = matches!(
+                            self.module.types.get(lowered.ty),
+                            Some(HirType::Function { params, .. }) if params.is_empty()
+                        );
+                        if !is_zero_arg_fn {
+                            crate::hir::lower::record_dropped_unsupported_expr(if name == "before_each" {
+                                "before_each hook expects a zero-arg callable"
+                            } else {
+                                "after_each hook expects a zero-arg callable"
+                            });
+                            return Ok(Some(vec![]));
+                        }
+                        lowered
+                    }
+                };
+                // Closures in compiled mode capture locals by value rather than
+                // mutable cell. Module globals (`HirExprKind::Global`) and
+                // immutable `val` locals match interpreter semantics; a hook
+                // capturing a mutable function/describe-local `var` fails closed
+                // so the JIT never diverges from the interpreter.
+                if let HirExprKind::Lambda { captures, .. } = &hook_hir.kind {
+                    let captures_mut_local = captures.iter().any(|&idx| {
+                        ctx.locals
+                            .get(idx)
+                            .is_some_and(|local| local.mutability == simple_parser::ast::Mutability::Mutable)
+                    });
+                    if captures_mut_local {
+                        crate::hir::lower::record_dropped_unsupported_expr(if name == "before_each" {
+                            "before_each hook capturing mutable local"
+                        } else {
+                            "after_each hook capturing mutable local"
+                        });
                     }
                 }
-                Ok(None)
-            }
-
-            "after_each" => {
-                // Not lowered at all; see before_each.
-                if !self.in_spec_library_dir_prevention_init() {
-                    crate::hir::lower::record_dropped_unsupported_expr("after_each hook");
-                }
-                Ok(Some(vec![]))
+                let runtime_fn = if name == "before_each" {
+                    "rt_bdd_before_each"
+                } else {
+                    "rt_bdd_after_each"
+                };
+                Ok(Some(vec![HirStmt::Expr(HirExpr {
+                    kind: HirExprKind::BuiltinCall {
+                        name: runtime_fn.to_string(),
+                        args: vec![hook_hir],
+                    },
+                    ty: TypeId::NIL,
+                })]))
             }
 
             "before_all" => {
@@ -8643,49 +8782,43 @@ impl Lowerer {
         }
     }
 
-    /// Only the spec library's own env-gated `_dir_prevention_init` hook
-    /// registration is exempt; any other hook in `src/lib/**/spec.spl` is
-    /// recorded so a failing hook cannot produce a false green verdict.
-    fn in_spec_library_dir_prevention_init(&self) -> bool {
-        let file = self.body_diagnostic_file().replace('\\', "/");
-        if !(file.contains("src/lib/") && file.ends_with("/spec.spl")) {
-            return false;
-        }
-        self.current_function_name.as_deref().is_some_and(|name| {
-            name == "_dir_prevention_init" || name.ends_with("__dir_prevention_init")
-        })
-    }
-
     /// Extract and lower the body of a BDD block (describe/it/before_each).
     /// The body is typically a Lambda { body: DoBlock([nodes]) } from colon-block syntax.
+    /// Restores `ctx.local_map` after the block (keeping `ctx.locals` slots intact)
+    /// so bindings declared inside one `describe`/`it` never leak into sibling blocks.
     fn lower_bdd_body(
         &mut self,
         body_expr: &Expr,
         stmts: &mut Vec<HirStmt>,
         ctx: &mut FunctionContext,
     ) -> LowerResult<()> {
-        // Colon-block: Lambda { params: [], body: DoBlock([...]) }
-        if let Expr::Lambda { body, .. } = body_expr {
-            if let Expr::DoBlock(body_stmts) = body.as_ref() {
+        let saved_local_map = ctx.local_map.clone();
+        let res = (|| -> LowerResult<()> {
+            // Colon-block: Lambda { params: [], body: DoBlock([...]) }
+            if let Expr::Lambda { body, .. } = body_expr {
+                if let Expr::DoBlock(body_stmts) = body.as_ref() {
+                    for stmt in body_stmts {
+                        let lowered = self.lower_node(stmt, ctx)?;
+                        stmts.extend(lowered);
+                    }
+                    return Ok(());
+                }
+            }
+            // Direct DoBlock (shouldn't happen but handle it)
+            if let Expr::DoBlock(body_stmts) = body_expr {
                 for stmt in body_stmts {
                     let lowered = self.lower_node(stmt, ctx)?;
                     stmts.extend(lowered);
                 }
                 return Ok(());
             }
-        }
-        // Direct DoBlock (shouldn't happen but handle it)
-        if let Expr::DoBlock(body_stmts) = body_expr {
-            for stmt in body_stmts {
-                let lowered = self.lower_node(stmt, ctx)?;
-                stmts.extend(lowered);
-            }
-            return Ok(());
-        }
-        // Fallback: lower as expression
-        let body_hir = self.lower_expr(body_expr, ctx)?;
-        stmts.push(HirStmt::Expr(body_hir));
-        Ok(())
+            // Fallback: lower as expression
+            let body_hir = self.lower_expr(body_expr, ctx)?;
+            stmts.push(HirStmt::Expr(body_hir));
+            Ok(())
+        })();
+        ctx.local_map = saved_local_map;
+        res
     }
 }
 
