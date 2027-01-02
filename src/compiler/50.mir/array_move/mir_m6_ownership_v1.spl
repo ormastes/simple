@@ -4512,6 +4512,8 @@ fn mir_m6_drop_insertion_v1(
         var ov_writes: [(i64, i64)] = []
         var ov_claimed: [i64] = []
         var ov_xblk_cands: [(i64, i64, i64, i64, i64)] = []
+        # Every holder whose record moves into `vid`: (holder, def block, def index, write block, write index).
+        var ov_holders: [(i64, i64, i64, i64, i64)] = []
         var ov_clone_slots: Dict<i64, bool> = {}
         var ov_rec_sym: i64 = -1
         if val v_mir_ty = local_types.get(vid):
@@ -4697,6 +4699,7 @@ fn mir_m6_drop_insertion_v1(
                     ov_claimed.push(xblk_origin)
                     if xblk_holder != xblk_origin:
                         ov_claimed.push(xblk_holder)
+                    ov_holders.push((xblk_holder, xblk_dbid, xblk_didx, d.block_id, d.index))
                     if xblk_dbid != d.block_id:
                         ov_xblk_cands.push((xblk_holder, xblk_dbid, xblk_didx, d.block_id, d.index))
                     if ov_rec_sym < 0:
@@ -4888,22 +4891,6 @@ fn mir_m6_drop_insertion_v1(
             continue
         if rc3_mode and ov_kind == M6_DROP_OPTION_BOX:
             continue
-        # Ensure we can also safely place the final exit drop of `vid`.
-        var ov_loop_dbid: i64 = -1
-        var ov_loop_dafter: i64 = -1
-        if in_cycle.contains(init_bid):
-            # Include all overwrite blocks in `ov_use_max` so final drop is after the last overwrite.
-            for ws in ov_writes:
-                val pm = ov_use_max.get(ws.0) ?? -1
-                if ws.1 > pm:
-                    ov_use_max[ws.0] = ws.1
-            val (dbid, dafter) = m6_find_loop_safe_drop_point(
-                init_bid, init_idx, ov_use_max, ov_term_blocks, ov_use_before_init,
-                block_ids, reachable, dom, succ_of, in_cycle, ret_blocks)
-            if dbid < 0:
-                continue
-            ov_loop_dbid = dbid
-            ov_loop_dafter = dafter
         # Check if `vid` (and its claimed transfer sources) own private
         # scalar-element array fields that never escape and can be `rt_array_free`d
         # on overwrite and final/early exit.
@@ -4936,6 +4923,73 @@ fn mir_m6_drop_insertion_v1(
                     break
             if all_pf_private:
                 verified_prim_fields = cand_pf
+        # A list handle read from the record is used after the free of the record: keep the lists.
+        # Overwrites come first, and then the final drop goes after the last of these uses.
+        var list_use_max: Dict<i64, i64> = {}
+        if verified_prim_fields.len() > 0:
+            val vid_reads = m6_record_list_reads_v1(vid, verified_prim_fields, uses, def_count, get_field_idx)
+            var lists_outlive = m6_reached_sites_v1(succ_of, ov_writes, vid_reads).contains(true)
+            for rd in vid_reads:
+                if rd.3 > (list_use_max.get(rd.2) ?? -1):
+                    list_use_max[rd.2] = rd.3
+            for hd in ov_holders:
+                if lists_outlive:
+                    break
+                var h_sites: [(i64, i64, i64, i64)] = []
+                for rd in m6_record_list_reads_v1(hd.0, verified_prim_fields, uses, def_count, get_field_idx):
+                    h_sites.push((hd.1, hd.2, rd.2, rd.3))
+                val use_count = h_sites.len()
+                if use_count == 0:
+                    continue
+                # What the move reaches before the holder is defined again: first its uses, then the writes.
+                for ws in ov_writes:
+                    h_sites.push((hd.1, hd.2, ws.0, ws.1))
+                val h_reached = m6_reached_sites_v1(succ_of, [(hd.3, hd.4)], h_sites)
+                var h_after: [(i64, i64, i64, i64)] = []
+                var h_frees: [(i64, i64)] = []
+                var hi = 0
+                while hi < h_sites.len():
+                    if h_reached[hi]:
+                        val h_at = h_sites[hi]
+                        if hi >= use_count:
+                            h_frees.push((h_at.2, h_at.3))
+                        else:
+                            h_after.push(h_at)
+                            if h_at.3 > (list_use_max.get(h_at.2) ?? -1):
+                                list_use_max[h_at.2] = h_at.3
+                    hi = hi + 1
+                if h_after.len() > 0 and h_frees.len() > 0:
+                    lists_outlive = m6_reached_sites_v1(succ_of, h_frees, h_after).contains(true)
+            if lists_outlive:
+                verified_prim_fields = []
+        # Ensure we can also safely place the final exit drop of `vid`.
+        var ov_loop_dbid: i64 = -1
+        var ov_loop_dafter: i64 = -1
+        if in_cycle.contains(init_bid):
+            # Include all overwrite blocks in `ov_use_max` so final drop is after the last overwrite.
+            for ws in ov_writes:
+                val pm = ov_use_max.get(ws.0) ?? -1
+                if ws.1 > pm:
+                    ov_use_max[ws.0] = ws.1
+            if verified_prim_fields.len() > 0:
+                for ub in ov_use_max.keys():
+                    if ov_use_max[ub] > (list_use_max.get(ub) ?? -1):
+                        list_use_max[ub] = ov_use_max[ub]
+                val (ldbid, ldafter) = m6_find_loop_safe_drop_point(
+                    init_bid, init_idx, list_use_max, ov_term_blocks, ov_use_before_init,
+                    block_ids, reachable, dom, succ_of, in_cycle, ret_blocks)
+                ov_loop_dbid = ldbid
+                ov_loop_dafter = ldafter
+                if ldbid < 0:
+                    verified_prim_fields = []
+            if ov_loop_dbid < 0:
+                val (dbid, dafter) = m6_find_loop_safe_drop_point(
+                    init_bid, init_idx, ov_use_max, ov_term_blocks, ov_use_before_init,
+                    block_ids, reachable, dom, succ_of, in_cycle, ret_blocks)
+                if dbid < 0:
+                    continue
+                ov_loop_dbid = dbid
+                ov_loop_dafter = dafter
         for cl in ov_claimed:
             claimed_by_deep_parent[cl] = true
         for xc in ov_xblk_cands:
@@ -5116,7 +5170,7 @@ fn mir_m6_drop_insertion_v1(
             if val_ov_kind[bovid] == M6_DROP_RECORD and bov_pfs.len() > 0:
                 val (next_b, next_l, next_is, next_lid, next_bid, added_bs, next_locs) = m6_append_record_with_array_fields_free(
                     LocalId(id: bovid), -1, bov_pfs, cur_bid, cur_label, cur_insts,
-                    next_local_id, max_block_id, locals, start_span, "m6_ov_rec")
+                    next_local_id, max_block_id, locals, start_span, "m6_ov_rec", lent: lent_of.get(bovid))
                 cur_bid = next_b
                 cur_label = next_l
                 cur_insts = next_is
@@ -5257,7 +5311,7 @@ fn mir_m6_drop_insertion_v1(
                 if ov_k == M6_DROP_RECORD and ov_pfs.len() > 0:
                     val (fb, fl, fis, flid, fbid, fadded, flocs) = m6_append_record_with_array_fields_free(
                         LocalId(id: old_id), vov_var, ov_pfs, ov_free_bid, Some("m6_ov_val_free"), [],
-                        next_local_id, max_block_id, locals, inst.span, "m6_ov_rec")
+                        next_local_id, max_block_id, locals, inst.span, "m6_ov_rec", lent: lent_of.get(old_id), compare_lent: lent_of.get(vov_var))
                     next_local_id = flid
                     max_block_id = fbid
                     locals = flocs
@@ -5333,7 +5387,7 @@ fn mir_m6_drop_insertion_v1(
                 if val_ov_kind[sovid] == M6_DROP_RECORD and sov_pfs.len() > 0:
                     val (next_b, next_l, next_is, next_lid, next_bid, added_bs, next_locs) = m6_append_record_with_array_fields_free(
                         LocalId(id: sovid), -1, sov_pfs, cur_bid, cur_label, cur_insts,
-                        next_local_id, max_block_id, locals, inst.span, "m6_ov_rec")
+                        next_local_id, max_block_id, locals, inst.span, "m6_ov_rec", lent: lent_of.get(sovid))
                     cur_bid = next_b
                     cur_label = next_l
                     cur_insts = next_is
@@ -5373,7 +5427,7 @@ fn mir_m6_drop_insertion_v1(
                         if dom_here_x.contains(xdb) and bid != xwb and not dom_here_x.contains(xwb):
                             val (nb, nl, nis, nlid, nbid, nbs, nlocs) = m6_append_flagged_xblk_drop(
                                 LocalId(id: xsid), xblk_flag_of[xsid], xblk_src_owner.get(xsid) ?? -1, xblk_src_prim_fields.get(xsid) ?? [],
-                                cur_bid, cur_label, cur_insts, next_local_id, max_block_id, locals, term_span)
+                                cur_bid, cur_label, cur_insts, next_local_id, max_block_id, locals, term_span, lent_of.get(xblk_src_owner.get(xsid) ?? -1))
                             cur_bid = nb
                             cur_label = nl
                             cur_insts = nis
@@ -5393,7 +5447,7 @@ fn mir_m6_drop_insertion_v1(
                         if dom_here_x.contains(xdb) and bid != xwb and not dom_here_x.contains(xwb) and not dom_tgt.contains(xdb):
                             val (nb, nl, nis, nlid, nbid, nbs, nlocs) = m6_append_flagged_xblk_drop(
                                 LocalId(id: xsid), xblk_flag_of[xsid], xblk_src_owner.get(xsid) ?? -1, xblk_src_prim_fields.get(xsid) ?? [],
-                                cur_bid, cur_label, cur_insts, next_local_id, max_block_id, locals, term_span)
+                                cur_bid, cur_label, cur_insts, next_local_id, max_block_id, locals, term_span, lent_of.get(xblk_src_owner.get(xsid) ?? -1))
                             cur_bid = nb
                             cur_label = nl
                             cur_insts = nis
@@ -5430,7 +5484,7 @@ fn mir_m6_drop_insertion_v1(
                         for xsid in t1_leaves:
                             val (nb, nl, nis, nlid, nbid, nbs, nlocs) = m6_append_flagged_xblk_drop(
                                 LocalId(id: xsid), xblk_flag_of[xsid], xblk_src_owner.get(xsid) ?? -1, xblk_src_prim_fields.get(xsid) ?? [],
-                                tb, tl, tis, next_local_id, max_block_id, locals, term_span)
+                                tb, tl, tis, next_local_id, max_block_id, locals, term_span, lent_of.get(xblk_src_owner.get(xsid) ?? -1))
                             tb = nb
                             tl = nl
                             tis = nis
@@ -5450,7 +5504,7 @@ fn mir_m6_drop_insertion_v1(
                         for xsid in t2_leaves:
                             val (nb, nl, nis, nlid, nbid, nbs, nlocs) = m6_append_flagged_xblk_drop(
                                 LocalId(id: xsid), xblk_flag_of[xsid], xblk_src_owner.get(xsid) ?? -1, xblk_src_prim_fields.get(xsid) ?? [],
-                                tb, tl, tis, next_local_id, max_block_id, locals, term_span)
+                                tb, tl, tis, next_local_id, max_block_id, locals, term_span, lent_of.get(xblk_src_owner.get(xsid) ?? -1))
                             tb = nb
                             tl = nl
                             tis = nis
@@ -5489,7 +5543,7 @@ fn mir_m6_drop_insertion_v1(
                     if val_ov_kind[vvid] == M6_DROP_RECORD and ev_pfs.len() > 0:
                         val (next_b, next_l, next_is, next_lid, next_bid, added_bs, next_locs) = m6_append_record_with_array_fields_free(
                             LocalId(id: vvid), -1, ev_pfs, cur_bid, cur_label, cur_insts,
-                            next_local_id, max_block_id, locals, end_span, "m6_ov_rec")
+                            next_local_id, max_block_id, locals, end_span, "m6_ov_rec", lent: lent_of.get(vvid))
                         cur_bid = next_b
                         cur_label = next_l
                         cur_insts = next_is
@@ -5694,6 +5748,110 @@ fn m6_record_array_field_private(
                 return false
     true
 
+fn m6_reached_sites_v1(succ_of: Dict<i64, [i64]>, from: [(i64, i64)], sites: [(i64, i64, i64, i64)]) -> [bool]:
+    """Per site `(stop block, stop index, block, index)`: does a path that starts right after one of the
+    instructions `from` execute the site before it executes the stop? The indexes decide first; the other
+    sites share one search per stop block, which starts from all of `from` at once."""
+    var from_in: Dict<i64, [i64]> = {}
+    var from_blocks: [i64] = []
+    var from_max: Dict<i64, i64> = {}
+    for at in from:
+        if not from_in.contains(at.0):
+            from_blocks.push(at.0)
+        var here = from_in.get(at.0) ?? []
+        here.push(at.1)
+        from_in[at.0] = here
+        if at.1 > (from_max.get(at.0) ?? -1):
+            from_max[at.0] = at.1
+    var out: [bool] = []
+    # (stop block, a start stands after the stop in that block) -> the sites that need a search
+    var open_keys: [(i64, bool)] = []
+    var open_sites: Dict<text, [i64]> = {}
+    for site in sites:
+        val (stop_bid, stop_idx, bid, idx) = site
+        val past_stop = bid == stop_bid and idx > stop_idx
+        # Straight on from a start in the same block; past the stop only when the start is past it too.
+        var reached = false
+        for from_idx in from_in.get(bid) ?? []:
+            if from_idx < idx and (not past_stop or from_idx >= stop_idx):
+                reached = true
+                break
+        if not reached and not past_stop:
+            val restarts = (from_max.get(stop_bid) ?? -1) >= stop_idx
+            val key = "{stop_bid}:{restarts}"
+            if not open_sites.contains(key):
+                open_keys.push((stop_bid, restarts))
+            var waiting = open_sites.get(key) ?? []
+            waiting.push(out.len())
+            open_sites[key] = waiting
+        out.push(reached)
+    # One mark table and one work list for all searches; a block is entered when its mark is the search number.
+    var mark: Dict<i64, i64> = {}
+    var work: [i64] = []
+    var search: i64 = 0
+    for open_key in open_keys:
+        val (stop_bid, restarts) = open_key
+        search = search + 1
+        var top: i64 = 0
+        var fi: i64 = 0
+        var wi: i64 = 0
+        while fi < from_blocks.len() or wi < top:
+            var cur: i64 = -1
+            if wi < top:
+                cur = work[wi]
+                wi = wi + 1
+                if cur == stop_bid:
+                    continue
+            else:
+                cur = from_blocks[fi]
+                fi = fi + 1
+                if cur == stop_bid and not restarts:
+                    continue
+            for nxt in succ_of.get(cur) ?? []:
+                if (mark.get(nxt) ?? 0) != search:
+                    mark[nxt] = search
+                    if top < work.len():
+                        work[top] = nxt
+                    else:
+                        work.push(nxt)
+                    top = top + 1
+        for si in open_sites["{stop_bid}:{restarts}"]:
+            out[si] = (mark.get(sites[si].2) ?? 0) == search
+    out
+
+fn m6_record_list_reads_v1(
+    root_id: i64,
+    fields: [i64],
+    uses: Dict<i64, [M6MirUse]>,
+    def_count: Dict<i64, i64>,
+    get_field_idx: Dict<i64, i64>
+) -> [(i64, i64, i64, i64)]:
+    """Every use of a list handle read out of `root_id` (a field in `fields`), also through
+    single-def copies and casts: `(read block, read index, use block, use index)`. The record
+    owns the list, so each of them is a use of the record. Anything that lets the handle out
+    of this chain was already refused by `m6_record_array_field_private`."""
+    var out: [(i64, i64, i64, i64)] = []
+    # (local, block and index of the field read it comes from; -1 = an alias of the record itself)
+    var work: [(i64, i64, i64)] = [(root_id, -1, -1)]
+    var seen: Dict<i64, bool> = {}
+    var wi = 0
+    while wi < work.len():
+        val (cur, read_bid, read_idx) = work[wi]
+        wi = wi + 1
+        if seen.contains(cur):
+            continue
+        seen[cur] = true
+        for u in uses.get(cur) ?? []:
+            if read_bid >= 0:
+                out.push((read_bid, read_idx, u.block_id, u.index))
+            if u.def_id < 0 or (def_count.get(u.def_id) ?? 0) != 1:
+                continue
+            if u.is_copy or u.is_cast:
+                work.push((u.def_id, read_bid, read_idx))
+            elif read_bid < 0 and u.is_get_field and fields.contains(get_field_idx.get(u.def_id) ?? -1):
+                work.push((u.def_id, u.block_id, u.index))
+    out
+
 fn m6_append_guarded_array_free(
     arr_local: LocalId,
     cur_bid: BlockId,
@@ -5756,11 +5914,15 @@ fn m6_append_record_with_array_fields_free(
     max_block_id_in: i64,
     locals_in: [MirLocal],
     span: Span?,
-    label_prefix: text
+    label_prefix: text,
+    lent: LocalId? = None,
+    compare_lent: LocalId? = None
 ) -> (BlockId, text?, [MirInst], i64, i64, [MirBlock], [MirLocal]):
     """Free `root_local`'s owned scalar-element array fields (skipping any field
     whose handle equals `compare_new_id`'s same field when `compare_new_id >= 0`)
-    and then free `root_local`'s struct block, all under a single heap-tag guard."""
+    and then free `root_local`'s struct block, all under a single heap-tag guard.
+    Nothing is freed when the word is `lent` (see `m6_append_guarded_rt_free`), and
+    no field is read from a new value that is `compare_lent`: it may be an option box."""
     var insts = cur_insts
     var next_lid = next_local_id_in
     var next_bid = max_block_id_in
@@ -5797,11 +5959,20 @@ fn m6_append_record_with_array_fields_free(
     insts.push(MirInst(kind: MirInstKind.BinOp(non_null, MirBinOp.Ne, mir_operand_copy(untagged_loc), mir_operand_copy(zero_loc)), span: span))
     insts.push(MirInst(kind: MirInstKind.BinOp(tag_ok, MirBinOp.Eq, mir_operand_copy(spec_bits), mir_operand_copy(zero_loc)), span: span))
     insts.push(MirInst(kind: MirInstKind.BinOp(can_free, MirBinOp.BitAnd, mir_operand_copy(non_null), mir_operand_copy(tag_ok)), span: span))
+    var free_when = can_free
+    if val lent_word = lent:
+        val is_own = LocalId(id: next_lid)
+        free_when = LocalId(id: next_lid + 1)
+        next_lid = next_lid + 2
+        locals.push(MirLocal(id: is_own, name: None, type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false))
+        locals.push(MirLocal(id: free_when, name: None, type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false))
+        insts.push(MirInst(kind: MirInstKind.BinOp(is_own, MirBinOp.Ne, mir_operand_copy(word_loc), mir_operand_copy(lent_word)), span: span))
+        insts.push(MirInst(kind: MirInstKind.BinOp(free_when, MirBinOp.BitAnd, mir_operand_copy(can_free), mir_operand_copy(is_own)), span: span))
     val free_bid = BlockId(id: next_bid)
     val cont_bid = BlockId(id: next_bid + 1)
     next_bid = next_bid + 2
     added.push(MirBlock(id: cur_bid, label: cur_label, instructions: insts,
-        terminator: MirTerminator.If(mir_operand_copy(can_free), free_bid, cont_bid)))
+        terminator: MirTerminator.If(mir_operand_copy(free_when), free_bid, cont_bid)))
     var fb = free_bid
     var fl: text? = Some("{label_prefix}_fields")
     var fis: [MirInst] = []
@@ -5830,6 +6001,14 @@ fn m6_append_record_with_array_fields_free(
         fis.push(MirInst(kind: MirInstKind.BinOp(cmp_tag_ok, MirBinOp.Eq, mir_operand_copy(cmp_spec), mir_operand_copy(zero_loc)), span: span))
         fis.push(MirInst(kind: MirInstKind.BinOp(cmp_ok, MirBinOp.BitAnd, mir_operand_copy(cmp_non_null), mir_operand_copy(cmp_tag_ok)), span: span))
         cmp_valid_loc = cmp_ok
+        if val new_lent = compare_lent:
+            val cmp_own = LocalId(id: next_lid)
+            cmp_valid_loc = LocalId(id: next_lid + 1)
+            next_lid = next_lid + 2
+            locals.push(MirLocal(id: cmp_own, name: None, type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false))
+            locals.push(MirLocal(id: cmp_valid_loc, name: None, type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false))
+            fis.push(MirInst(kind: MirInstKind.BinOp(cmp_own, MirBinOp.Ne, mir_operand_copy(cmp_word), mir_operand_copy(new_lent)), span: span))
+            fis.push(MirInst(kind: MirInstKind.BinOp(cmp_valid_loc, MirBinOp.BitAnd, mir_operand_copy(cmp_ok), mir_operand_copy(cmp_own)), span: span))
     for fi in prim_fields:
         val old_arr = LocalId(id: next_lid)
         next_lid = next_lid + 1
@@ -5891,7 +6070,8 @@ fn m6_append_flagged_xblk_drop(
     next_local_id_in: i64,
     max_block_id_in: i64,
     locals_in: [MirLocal],
-    span: Span?
+    span: Span?,
+    owner_lent: LocalId? = None
 ) -> (BlockId, text?, [MirInst], i64, i64, [MirBlock], [MirLocal]):
     var insts = cur_insts
     var next_lid = next_local_id_in
@@ -5930,7 +6110,7 @@ fn m6_append_flagged_xblk_drop(
     if prim_fields.len() > 0:
         val (db, dl, dis, dlid, dbid, dadded, dlocs) = m6_append_record_with_array_fields_free(
             root_local, owner_vid, prim_fields, drop_bid, Some("m6_xblk_drop"), [clr_inst],
-            next_lid, next_bid, locals, span, "m6_xblk_rec")
+            next_lid, next_bid, locals, span, "m6_xblk_rec", compare_lent: owner_lent)
         next_lid = dlid
         next_bid = dbid
         locals = dlocs
