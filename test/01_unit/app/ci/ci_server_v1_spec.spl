@@ -288,7 +288,7 @@ describe "ExecutionReceiptV1 & KMS verifier":
     it "accepts valid Submit/Lookup requests including genuine FAIL verdicts":
         val pass_rec = wrap_execution_receipt_v1(
             sample_run_receipt(VERDICT_PASS), "grant-1", "pr_linux_1", Generation(value: 5),
-            "ci-pr", sample_commit_a(), "", "", SIGNING_STATE_ADVISORY_1A
+            "ci-pr", sample_commit_a(), "", "", SIGNING_STATE_UNSIGNED
         ).unwrap()
         val req = KmsSignRequestV1(
             op: SigningOp.Submit, protocol_version: KMS_PROTOCOL_V1, request_id: "req-1",
@@ -303,7 +303,7 @@ describe "ExecutionReceiptV1 & KMS verifier":
 
         val fail_rec = wrap_execution_receipt_v1(
             sample_run_receipt(VERDICT_FAIL), "grant-1", "pr_linux_1", Generation(value: 5),
-            "ci-pr", sample_commit_a(), "", "", SIGNING_STATE_ADVISORY_1A
+            "ci-pr", sample_commit_a(), "", "", SIGNING_STATE_UNSIGNED
         ).unwrap()
         val fail_req = KmsSignRequestV1(
             op: SigningOp.Lookup, protocol_version: KMS_PROTOCOL_V1, request_id: "req-2",
@@ -317,7 +317,7 @@ describe "ExecutionReceiptV1 & KMS verifier":
     it "fails closed on empty/mismatched digest, revoked/stale gen, bad cmd, extra args, or missing proof":
         val rec = wrap_execution_receipt_v1(
             sample_run_receipt(VERDICT_PASS), "grant-1", "pr_linux_1", Generation(value: 5),
-            "ci-pr", sample_commit_a(), "", "", SIGNING_STATE_ADVISORY_1A
+            "ci-pr", sample_commit_a(), "", "", SIGNING_STATE_UNSIGNED
         ).unwrap()
         val base_exp = "sha256:" + rec.unsigned_digest
 
@@ -418,6 +418,31 @@ describe "ExecutionReceiptV1 & KMS verifier":
             verify_kms_sign_request_v1(req_lkp, Generation(value: 5)).unwrap().request_digest
         )
 
+    it "never lets a caller label a receipt advisory-1a, signed or central":
+        for label in [SIGNING_STATE_ADVISORY_1A, SIGNING_STATE_SIGNED, "central", ""]:
+            expect(validate_signing_state_v1(label).is_err()).to_be(true)
+            expect(wrap_execution_receipt_v1(
+                sample_run_receipt(VERDICT_PASS), "grant-1", "pr_linux_1", Generation(value: 5),
+                "ci-pr", sample_commit_a(), "", "", label
+            ).is_err()).to_be(true)
+
+            # The label is outside the digest, so a receipt file can carry any text here.
+            var relabelled = decode_execution_receipt_sdn_v1(encode_execution_receipt_sdn_v1(
+                wrap_execution_receipt_v1(
+                    sample_run_receipt(VERDICT_PASS), "grant-1", "pr_linux_1", Generation(value: 5),
+                    "ci-pr", sample_commit_a(), "", "", SIGNING_STATE_UNSIGNED
+                ).unwrap()
+            )).unwrap()
+            relabelled.signing_state = label
+            val req = KmsSignRequestV1(
+                op: SigningOp.Submit, protocol_version: KMS_PROTOCOL_V1, request_id: "req-label",
+                command: SCI_SIGN_COMMAND_V1, command_args: [], project: "ormastes/simple",
+                grant_id: "grant-1", generation: Generation(value: 5), generation_state: GenerationState.Active,
+                expected_digest: relabelled.unsigned_digest, receipt: relabelled,
+                required_proof_status: ProofStatus.Present, proof_ref: "proof://1"
+            )
+            expect(verify_kms_sign_request_v1(req, Generation(value: 5)).is_err()).to_be(true)
+
 describe "SimplyTagEventV1":
     it "matches ormastes/simply#51 client_payload.payload envelope and literal result_digest key":
         val raw_hex = sha256_text("release-result")
@@ -471,7 +496,38 @@ describe "SimplyTagEventV1":
             )
             expect(r.is_err()).to_be(true)
 
+fn verify_receipt_args(digest: text, signing_state: text) -> [text]:
+    ["verify-receipt", "--op", "Submit", "--request-id", "req-1", "--project", "ormastes/simple",
+     "--grant-id", "grant-1", "--generation", "5", "--expected-generation", "5",
+     "--generation-state", "active", "--command", SCI_SIGN_COMMAND_V1,
+     "--expected-digest", digest, "--unsigned-digest", digest, "--slot", "pr_linux_1",
+     "--workflow", "ci-pr", "--source-sha", sample_commit_a(), "--run-id", "run-1",
+     "--pipeline", "pr-fast", "--verdict", VERDICT_PASS,
+     "--proof-status", "present", "--proof-ref", "proof://1", "--signing-state", signing_state]
+
 describe "CLI server dispatcher":
+    it "verify-receipt reports an unsigned digest check, never a verified receipt":
+        val digest = compute_unsigned_receipt_digest_v1(
+            RunReceiptV1(run_id: "run-1", pipeline: "pr-fast", verdict: VERDICT_PASS, jobs: []),
+            "grant-1", "pr_linux_1", Generation(value: 5), "ci-pr", sample_commit_a(), "")
+        val request_digest = sha256_text(KMS_PROTOCOL_V1 + "|req-1|ormastes/simple|grant-1|5|" + digest)
+        val ok = dispatch_ci_server_v1(verify_receipt_args(digest, SIGNING_STATE_UNSIGNED))
+        expect(ok.exit_code.value).to_equal(EXIT_OK_V1)
+        expect(ok.stdout).to_equal(
+            "status: digest-consistent\nsignature: none\nrequest_id: req-1\nrequest_digest: " + request_digest +
+            "\nresult_digest: sha256:" + digest +
+            "\naudit_ref: audit:" + sha256_text(request_digest + "|proof://1").substring(0, 16) +
+            "\nsigning_state: unsigned\n")
+
+        val relabelled = dispatch_ci_server_v1(verify_receipt_args(digest, SIGNING_STATE_ADVISORY_1A))
+        expect(relabelled.exit_code.value).to_equal(EXIT_REJECTED_V1)
+        expect(relabelled.stdout).to_equal("")
+        expect(relabelled.stderr).to_contain("advisory-1a")
+
+        val mismatched = dispatch_ci_server_v1(verify_receipt_args(sha256_text("other"), SIGNING_STATE_UNSIGNED))
+        expect(mismatched.exit_code.value).to_equal(EXIT_REJECTED_V1)
+        expect(mismatched.stdout).to_equal("")
+
     it "returns 0/1/2 exit codes cleanly across subcommands":
         expect(dispatch_ci_server_v1(["help"]).exit_code.value).to_equal(EXIT_OK_V1)
         expect(dispatch_ci_server_v1(["no-such-cmd"]).exit_code.value).to_equal(EXIT_USAGE_V1)
