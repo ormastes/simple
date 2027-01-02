@@ -1,0 +1,71 @@
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/calls.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_builtin.rs
+# @cover src/compiler_rust/runtime/src/value/actors.rs
+# @req REQ-SSPEC-COMPILER
+"""Reproducer for `seed_jit_actor_recv_wrong_value_2026-12-31`.
+
+An actor that printed `recv()` previously showed `<value:0xffffffffffffffff>`
+for `send(h, 5)`, `send(h, text)` and `send(h, list)` in the seed JIT while the
+interpreter printed 5, the text, and the list.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_exists, file_write, file_delete, env_set, getpid}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+var REPRO_RUNS: i64 = 0
+
+fn repro_seed_bin() -> text:
+    var b = env_get("SIMPLE_SEED_BIN") ?? ""
+    if b == "":
+        b = env_get("SIMPLE_BINARY") ?? ""
+    if b == "" or not file_exists(b):
+        return ""
+    val prev = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+    env_set("SIMPLE_RUST_SEED_WARNING", "1")
+    val (out, err, _code) = process_run_bounded(b, ["--version"], 30000, 4096)
+    env_set("SIMPLE_RUST_SEED_WARNING", prev)
+    if (out + err).contains("bootstrap seed"): b else: ""
+
+fn run_seed_mode(bin: text, mode: text, source: text) -> text:
+    REPRO_RUNS = REPRO_RUNS + 1
+    val path = "/tmp/seed_jit_actor_recv_repro_{getpid()}_{REPRO_RUNS}.spl"
+    file_write(path, source)
+    val args = if mode == "jit":
+        ["SIMPLE_RUST_SEED_WARNING=0", "SIMPLE_EXECUTION_MODE=jit", "SIMPLE_JIT_STRICT=1", bin, "run", path]
+    else:
+        ["SIMPLE_RUST_SEED_WARNING=0", "SIMPLE_EXECUTION_MODE=interpreter", bin, "run", path]
+    val (out, err, code) = process_run_bounded("/usr/bin/env", args, 60000, 65536)
+    file_delete(path)
+    if code != 0:
+        return "rc={code} {err.trim()}"
+    out.trim()
+
+describe "seed JIT actor recv() reproducer":
+    it "prints the received integer message instead of <value:0xffffffffffffffff>":
+        val bin = repro_seed_bin()
+        if bin == "":
+            print("no seed binary: set SIMPLE_SEED_BIN to run this case")
+        else:
+            val prog = "fn w():\n    print recv()\nfn main():\n    val h = spawn w()\n    val a = send(h, 5)\n    val j = join(h)\n"
+            expect(run_seed_mode(bin, "interpreter", prog)).to_equal("5")
+            expect(run_seed_mode(bin, "jit", prog)).to_equal("5")
+
+    it "prints the received text message in both interpreter and seed JIT":
+        val bin = repro_seed_bin()
+        if bin == "":
+            print("no seed binary: set SIMPLE_SEED_BIN to run this case")
+        else:
+            val prog = "fn w():\n    print recv()\nfn main():\n    val h = spawn w()\n    val a = send(h, \"hello\")\n    val j = join(h)\n"
+            expect(run_seed_mode(bin, "interpreter", prog)).to_equal("hello")
+            expect(run_seed_mode(bin, "jit", prog)).to_equal("hello")
+
+    it "prints the received list message in both interpreter and seed JIT":
+        val bin = repro_seed_bin()
+        if bin == "":
+            print("no seed binary: set SIMPLE_SEED_BIN to run this case")
+        else:
+            val prog = "fn w():\n    print recv()\nfn main():\n    val h = spawn w()\n    val a = send(h, [1, 2, 3])\n    val j = join(h)\n"
+            expect(run_seed_mode(bin, "interpreter", prog)).to_equal("[1, 2, 3]")
+            expect(run_seed_mode(bin, "jit", prog)).to_equal("[1, 2, 3]")
