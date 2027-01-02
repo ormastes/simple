@@ -123,6 +123,18 @@ hardening — physics items in the phased plan below.
 - `physics/simple/joints3d.spl` belongs to the Gen-1 world and is unrelated.
 - Spec: `test/01_unit/lib/engine/physics/physics2/joints3d_spec.spl`.
 
+## Heat
+
+- `heat3d.spl`, `HeatGrid3D`: conduction in a block of box cells (finite volumes), each
+  cell with its own conductivity, capacity and source; per side a held temperature, a film
+  coefficient or a flux. `step(dt)` is implicit, second order with
+  `implicit_part` 0.5, `settle()` gives the
+  final state; both use conjugate gradients and answer false without changing anything.
+- Independent of `PhysicsWorld3D`. No radiation, contact resistance, flow or
+  temperature-dependent material.
+- Spec and manual: `test/03_system/engine/physics_3d/heat3d_manual_spec.spl`, against exact
+  solutions. Timing: `test/05_perf/physics_3d/bench_heat3d.spl`.
+
 ## Sleep (3D)
 
 - `graph/sleep3d.spl`, `SleepIslands3D`, used with `config.sleep_enabled` (off by default):
