@@ -33,7 +33,7 @@ fn hir_stmts_definitely_returns(stmts: &[HirStmt]) -> bool {
     }
 }
 
-fn hir_expr_definitely_returns(expr: &HirExpr) -> bool {
+pub(in crate::hir::lower) fn hir_expr_definitely_returns(expr: &HirExpr) -> bool {
     match &expr.kind {
         HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
             hir_stmts_definitely_returns(stmts)
@@ -79,7 +79,7 @@ fn weak_expr(expr: &HirExpr) -> Option<bool> {
     match &expr.kind {
         HirExprKind::Array(items) => Some(items.is_empty()),
         HirExprKind::Dict(pairs) => Some(pairs.is_empty()),
-        HirExprKind::Block(stmts) => weak_stmts(stmts),
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => weak_stmts(stmts),
         HirExprKind::LetIn { body, .. } => weak_expr(body),
         // `Some([])` is as weak as `[]`: the Option wrapper adds no element evidence.
         HirExprKind::Call { func, args } if args.len() == 1 && matches!(&func.kind, HirExprKind::Global(n) if n == "Some") => {
@@ -124,7 +124,7 @@ fn weak_literal_is_dict(expr: &HirExpr) -> Option<bool> {
             weak_literal_is_dict(&args[0])
         }
         HirExprKind::LetIn { body, .. } => weak_literal_is_dict(body),
-        HirExprKind::Block(stmts) => match stmts.last() {
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => match stmts.last() {
             Some(HirStmt::Expr(e)) => weak_literal_is_dict(e),
             _ => None,
         },
@@ -166,7 +166,7 @@ fn hir_hollow_literal_depth(expr: &HirExpr) -> Option<usize> {
             }
             Some(if items.is_empty() { 1 } else { depth + 1 })
         }
-        HirExprKind::Block(stmts) => match stmts.last() {
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => match stmts.last() {
             Some(HirStmt::Expr(tail)) => hir_hollow_literal_depth(tail),
             _ => None,
         },
@@ -191,7 +191,9 @@ fn hir_is_value_join(expr: &HirExpr) -> bool {
     match &expr.kind {
         HirExprKind::If { else_branch: Some(_), .. } => true,
         HirExprKind::LetIn { body, .. } => hir_is_value_join(body),
-        HirExprKind::Block(stmts) => matches!(stmts.last(), Some(HirStmt::Expr(tail)) if hir_is_value_join(tail)),
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            matches!(stmts.last(), Some(HirStmt::Expr(tail)) if hir_is_value_join(tail))
+        }
         _ => false,
     }
 }
@@ -221,7 +223,7 @@ fn widen_arm(arm: &mut HirExpr, target: TypeId) {
 
 /// Some path through `expr` ends in a written `nil` / `None`. `panic(..)` has
 /// the type NIL too, but it is a call and gives no value.
-fn hir_has_nil_path(expr: &HirExpr) -> bool {
+pub(in crate::hir::lower) fn hir_has_nil_path(expr: &HirExpr) -> bool {
     match &expr.kind {
         HirExprKind::Nil => true,
         HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
@@ -1005,7 +1007,7 @@ impl Lowerer {
                 .fn_local_resolved_sigs
                 .get(&ctx.canonical_fn_local(*index))
                 .copied(),
-            HirExprKind::Block(stmts) => match stmts.last() {
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => match stmts.last() {
                 Some(HirStmt::Expr(tail)) => self.lambda_closure_signature(tail, ctx).map(|_| e.ty),
                 _ => None,
             },
@@ -1047,7 +1049,7 @@ impl Lowerer {
                 .or_else(|| ctx.fn_local_early_returns.get(&ctx.canonical_fn_local(*index)))
                 .cloned()
                 .unwrap_or_default(),
-            HirExprKind::Block(stmts) => match stmts.last() {
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => match stmts.last() {
                 Some(HirStmt::Expr(tail)) => self.closure_early_return_types(tail, ctx),
                 _ => Vec::new(),
             },
@@ -1078,7 +1080,7 @@ impl Lowerer {
             HirExprKind::Local(index) => ctx
                 .fn_locals_literal_tail_only
                 .contains(&ctx.canonical_fn_local(*index)),
-            HirExprKind::Block(stmts) => match stmts.last() {
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => match stmts.last() {
                 Some(HirStmt::Expr(tail)) => self.closure_result_is_tail_only(tail, ctx),
                 _ => false,
             },
@@ -1705,12 +1707,51 @@ impl Lowerer {
             )
     }
 
+    fn lower_if_arm_expr(&mut self, arm: &Expr, join_arms: bool, ctx: &mut FunctionContext) -> LowerResult<HirExpr> {
+        if join_arms {
+            return self.lower_expr(arm, ctx);
+        }
+        let saved_tail = std::mem::replace(&mut ctx.in_tail_block, false);
+        let res = match arm {
+            Expr::If {
+                let_pattern: elif_pat,
+                condition: elif_cond,
+                then_branch: elif_then,
+                else_branch: elif_else,
+            } => self.lower_if_with(elif_pat.as_ref(), elif_cond, elif_then, elif_else.as_deref(), false, ctx),
+            Expr::DoBlock(stmts) if stmts.len() == 1 => match &stmts[0] {
+                simple_parser::ast::Node::Expression(Expr::If {
+                    let_pattern: elif_pat,
+                    condition: elif_cond,
+                    then_branch: elif_then,
+                    else_branch: elif_else,
+                }) => self.lower_if_with(elif_pat.as_ref(), elif_cond, elif_then, elif_else.as_deref(), false, ctx),
+                _ => self.lower_expr(arm, ctx),
+            },
+            _ => self.lower_expr(arm, ctx),
+        };
+        ctx.in_tail_block = saved_tail;
+        res
+    }
+
     pub(super) fn lower_if(
         &mut self,
         let_pattern: Option<&Pattern>,
         condition: &Expr,
         then_branch: &Expr,
         else_branch: Option<&Expr>,
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<HirExpr> {
+        self.lower_if_with(let_pattern, condition, then_branch, else_branch, true, ctx)
+    }
+
+    pub(in crate::hir::lower) fn lower_if_with(
+        &mut self,
+        let_pattern: Option<&Pattern>,
+        condition: &Expr,
+        then_branch: &Expr,
+        else_branch: Option<&Expr>,
+        join_arms: bool,
         ctx: &mut FunctionContext,
     ) -> LowerResult<HirExpr> {
         // `if val PAT = expr: a else: b` used as an EXPRESSION must thread the
@@ -1728,7 +1769,7 @@ impl Lowerer {
         // the compiled HIR/MIR/LLVM path was left behind, which is why no
         // interpreter spec catches this.
         if let Some(pattern) = let_pattern {
-            return self.lower_if_let_expr(pattern, condition, then_branch, else_branch, ctx);
+            return self.lower_if_let_expr_with(pattern, condition, then_branch, else_branch, join_arms, ctx);
         }
         let saved_target = self.expected_target_type.take();
         let cond_res = self.lower_condition(condition, ctx);
@@ -1739,8 +1780,10 @@ impl Lowerer {
                 return Err(e);
             }
         };
-        if let Some(target) = saved_target.filter(|&t| self.should_propagate_branch_target(t)) {
-            self.expected_target_type = Some(target);
+        if join_arms {
+            if let Some(target) = saved_target.filter(|&t| self.should_propagate_branch_target(t)) {
+                self.expected_target_type = Some(target);
+            }
         }
         let base_places = ctx.presence_guarded_places.clone();
         let mut cleared_places = vec![false; base_places.len()];
@@ -1772,7 +1815,7 @@ impl Lowerer {
                 false,
             );
         }
-        let then_result = self.lower_expr(then_branch, ctx);
+        let then_result = self.lower_if_arm_expr(then_branch, join_arms, ctx);
         ctx.presence_guarded.truncate(guarded_depth);
         ctx.presence_guarded_places.truncate(guarded_places_depth);
         super::super::stmt_lowering::record_cleared_places(
@@ -1812,7 +1855,7 @@ impl Lowerer {
                     false,
                 );
             }
-            let else_result = self.lower_expr(eb, ctx);
+            let else_result = self.lower_if_arm_expr(eb, join_arms, ctx);
             ctx.presence_guarded.truncate(guarded_depth);
             ctx.presence_guarded_places.truncate(guarded_places_depth);
             super::super::stmt_lowering::record_cleared_places(
@@ -1887,9 +1930,13 @@ impl Lowerer {
                 }
             }
         }
-        self.reject_uninferred_join(&then_hir, else_hir.as_deref(), ctx)?;
-        if let Some(other) = else_hir.as_mut() {
-            self.join_value_arms(&mut then_hir, other, &mut ty, ("the then-arm", "the else-arm"), ctx)?;
+        if join_arms {
+            self.reject_uninferred_join(&then_hir, else_hir.as_deref(), ctx)?;
+            if let Some(other) = else_hir.as_mut() {
+                self.join_value_arms(&mut then_hir, other, &mut ty, ("the then-arm", "the else-arm"), ctx)?;
+            }
+        } else {
+            ty = TypeId::VOID;
         }
 
         Ok(HirExpr {
@@ -1909,12 +1956,13 @@ impl Lowerer {
     /// subject store and the pattern payload extraction are emitted as HIR
     /// statements wrapped in `HirExprKind::Block`, the same shape match-arm
     /// bindings use (`lower_match_arms`).
-    fn lower_if_let_expr(
+    fn lower_if_let_expr_with(
         &mut self,
         pattern: &Pattern,
         condition: &Expr,
         then_branch: &Expr,
         else_branch: Option<&Expr>,
+        join_arms: bool,
         ctx: &mut FunctionContext,
     ) -> LowerResult<HirExpr> {
         // `if val v = expr.?:` parses `expr.?` as `Expr::ExistsCheck` (a bool
@@ -1975,9 +2023,13 @@ impl Lowerer {
                 false,
             );
         }
-        let branch_target = saved_target.filter(|&t| self.should_propagate_branch_target(t));
+        let branch_target = if join_arms {
+            saved_target.filter(|&t| self.should_propagate_branch_target(t))
+        } else {
+            None
+        };
         self.expected_target_type = branch_target;
-        let then_res = self.lower_expr(then_branch, ctx);
+        let then_res = self.lower_if_arm_expr(then_branch, join_arms, ctx);
         self.expected_target_type = saved_target;
         let then_hir = then_res?;
         super::super::stmt_lowering::record_cleared_places(
@@ -2013,7 +2065,7 @@ impl Lowerer {
                 );
             }
             self.expected_target_type = branch_target;
-            let expr_res = self.lower_expr(eb, ctx);
+            let expr_res = self.lower_if_arm_expr(eb, join_arms, ctx);
             self.expected_target_type = saved_target;
             let expr = expr_res?;
             super::super::stmt_lowering::record_cleared_places(
@@ -2027,8 +2079,12 @@ impl Lowerer {
         };
         ctx.presence_guarded_places = base_places;
         super::super::stmt_lowering::apply_cleared_places(&mut ctx.presence_guarded_places, &cleared_places);
-        if let Some(other) = else_hir.as_mut() {
-            self.join_value_arms(&mut then_hir, other, &mut ty, ("the then-arm", "the else-arm"), ctx)?;
+        if join_arms {
+            if let Some(other) = else_hir.as_mut() {
+                self.join_value_arms(&mut then_hir, other, &mut ty, ("the then-arm", "the else-arm"), ctx)?;
+            }
+        } else {
+            ty = TypeId::VOID;
         }
 
         let if_expr = HirExpr {
@@ -2183,6 +2239,7 @@ impl Lowerer {
         let saved_local_fn_import_bindings = self.local_fn_import_bindings.clone();
         let saved_local_fn_glob_sources = self.local_fn_glob_sources.clone();
         let saved_local_fn_module_namespaces = self.local_fn_module_namespaces.clone();
+        let saved_local_fn_global_scope = self.local_fn_saved_global_scope.take();
         let unit_scope = self.enter_lambda_unit_scope(params, ctx);
         let body_result = self.lower_expr(body, ctx);
         Self::leave_lambda_unit_scope(unit_scope, ctx);
@@ -2190,6 +2247,8 @@ impl Lowerer {
             Some(expected_ret) => self.lambda_result_value(expr, expected_ret, false, ctx),
             None => Ok(expr),
         });
+        self.restore_local_fn_global_scope(body_result.is_ok());
+        self.local_fn_saved_global_scope = saved_local_fn_global_scope;
         self.local_fn_import_bindings = saved_local_fn_import_bindings;
         self.local_fn_glob_sources = saved_local_fn_glob_sources;
         self.local_fn_module_namespaces = saved_local_fn_module_namespaces;
@@ -2224,6 +2283,17 @@ impl Lowerer {
                 } else {
                     body_ty = TypeId::ANY;
                 }
+            }
+        }
+
+        // `\x: nil` in a slot `fn([f64]) -> f64?`.
+        if let Some(slot) = contextual_ret.filter(|_| explicit_ret.is_none()) {
+            if body_ty == TypeId::NIL
+                && !hir_expr_definitely_returns(&body_hir)
+                && Self::collect_lambda_early_return_types(&body_hir).is_empty()
+                && self.is_optional_source_type(slot)
+            {
+                body_ty = slot;
             }
         }
 
@@ -3083,61 +3153,16 @@ impl Lowerer {
                     return Ok(self.class_pattern_condition(&subject_ref, &variant, payload, ctx));
                 }
 
-                // Validate the stable enum identity and the OWNING enum's
-                // declared variant index (#6953).
-                let expected_disc: i64 =
-                    self.owner_variant_discriminant(subject_ty, Some(pattern_enum.as_str()), variant, "hir match arm");
-
-                let expected_val = HirExpr {
-                    kind: HirExprKind::Integer(expected_disc),
-                    ty: TypeId::I64,
-                };
-
-                let tag_test = HirExpr {
-                    kind: HirExprKind::BuiltinCall {
-                        name: "rt_enum_check_variant".to_string(),
-                        args: vec![
-                            subject_ref.clone(),
-                            HirExpr {
-                                kind: HirExprKind::Integer(self.enum_runtime_id_for_type(subject_ty)),
-                                ty: TypeId::I64,
-                            },
-                            expected_val,
-                        ],
-                    },
-                    ty: TypeId::BOOL,
-                };
-
-                // Test refutable payload sub-patterns too. Testing only the outer
-                // tag made a nested variant sub-pattern irrefutable — see
-                // `nested_payload_condition`.
-                let nested = match pattern {
-                    Pattern::Enum {
-                        payload: Some(payload_patterns),
-                        name: outer_enum,
-                        ..
-                    } => self.nested_payload_condition(
-                        outer_enum,
-                        variant,
-                        subject_ty,
-                        &subject_ref,
-                        payload_patterns,
-                        ctx,
-                    ),
-                    _ => None,
-                };
-
-                Ok(match nested {
-                    None => tag_test,
-                    Some(nested_test) => HirExpr {
-                        kind: HirExprKind::Binary {
-                            op: BinOp::And,
-                            left: Box::new(tag_test),
-                            right: Box::new(nested_test),
-                        },
-                        ty: TypeId::BOOL,
-                    },
-                })
+                return Ok(self.lower_enum_variant_pattern_condition(
+                    pattern,
+                    pattern_enum.as_str(),
+                    variant,
+                    subject_ty,
+                    &subject_ref,
+                    subject_enum_owns_variant,
+                    "hir match arm",
+                    ctx,
+                ));
             }
             Pattern::MutIdentifier(_) | Pattern::MoveIdentifier(_) | Pattern::Rest => Ok(HirExpr {
                 kind: HirExprKind::Bool(true),
@@ -3176,6 +3201,168 @@ impl Lowerer {
                 let fields = fields.clone();
                 Ok(self.named_struct_pattern_condition(&subject_ref, &name, &fields, ctx))
             }
+        }
+    }
+
+    /// Shared enum-variant arm condition for expression-form and statement-form
+    /// pattern lowering. When matching a non-`Option` variant (`Ok`, `Err`,
+    /// `E.A`, `A`, ...) against an optional (`T?` / `Option<T>`) or erased
+    /// (`ANY`) subject, guard presence (`rt_is_some`) and peel one `Option`
+    /// layer (`rt_unwrap_or_self`) before checking the inner enum's identity,
+    /// discriminant, and payload sub-patterns.
+    ///
+    /// Without this peel, a boxed `Some(Err("bad"))` tested against `case Ok(v):`
+    /// checked the outer `Option` enum (discriminant 0 == `Some` == `Ok`) with
+    /// wildcard/Option enum id, took the `Ok` arm, and then extracted `"bad"` as
+    /// `v` (seed_plain_ok_arm_on_optional_result_takes_err_2026-12-31).
+    pub(crate) fn lower_enum_variant_pattern_condition(
+        &mut self,
+        pattern: &Pattern,
+        pattern_enum: &str,
+        variant: &str,
+        subject_ty: TypeId,
+        subject_ref: &HirExpr,
+        subject_enum_owns_variant: bool,
+        site: &'static str,
+        ctx: &mut FunctionContext,
+    ) -> HirExpr {
+        let subject_is_optional = self.slot_is_builtin_option(subject_ty);
+        let unwrap_optional_subject = (subject_is_optional || subject_ty == TypeId::ANY)
+            && !subject_enum_owns_variant
+            && variant != "Some"
+            && variant != "None"
+            && pattern_enum != "Option";
+        let effective_subject_ty = if unwrap_optional_subject {
+            if subject_is_optional {
+                self.optional_enum_payload_inner(subject_ty)
+                    .or_else(|| self.module.types.optional_inner(subject_ty))
+                    .unwrap_or(TypeId::ANY)
+            } else {
+                subject_ty
+            }
+        } else {
+            subject_ty
+        };
+        let effective_subject_ref = if unwrap_optional_subject {
+            HirExpr {
+                kind: HirExprKind::BuiltinCall {
+                    name: "rt_unwrap_or_self".to_string(),
+                    args: vec![subject_ref.clone()],
+                },
+                ty: effective_subject_ty,
+            }
+        } else {
+            subject_ref.clone()
+        };
+
+        // Validate the stable enum identity and the OWNING enum's
+        // declared variant index (#6953).
+        let expected_disc: i64 =
+            self.owner_variant_discriminant(effective_subject_ty, Some(pattern_enum), variant, site);
+
+        let expected_enum_id = if unwrap_optional_subject {
+            self.enum_runtime_id_for_slot_pattern(effective_subject_ty, pattern_enum, variant)
+        } else {
+            self.enum_runtime_id_for_type(effective_subject_ty)
+        };
+        let expected_val = HirExpr {
+            kind: HirExprKind::Integer(expected_disc),
+            ty: TypeId::I64,
+        };
+
+        let mut tag_test = HirExpr {
+            kind: HirExprKind::BuiltinCall {
+                name: "rt_enum_check_variant".to_string(),
+                args: vec![
+                    effective_subject_ref.clone(),
+                    HirExpr {
+                        kind: HirExprKind::Integer(expected_enum_id),
+                        ty: TypeId::I64,
+                    },
+                    expected_val,
+                ],
+            },
+            ty: TypeId::BOOL,
+        };
+
+        if unwrap_optional_subject {
+            let is_present = HirExpr {
+                kind: HirExprKind::BuiltinCall {
+                    name: "rt_is_some".to_string(),
+                    args: vec![subject_ref.clone()],
+                },
+                ty: TypeId::BOOL,
+            };
+            // `expected_enum_id == 0` is both `RESULT_ENUM_ID` and the wildcard
+            // id in `rt_enum_check_variant`, so exclude an inner `Option`
+            // (`OPTION_ENUM_ID == 1`, e.g. from `Option<Option<T>>`) explicitly
+            // so `Some(Some(x))` / `Some(None)` cannot falsely match `Ok`/`Err`.
+            if expected_enum_id == 0 {
+                let not_inner_option = HirExpr {
+                    kind: HirExprKind::Binary {
+                        op: BinOp::NotEq,
+                        left: Box::new(HirExpr {
+                            kind: HirExprKind::BuiltinCall {
+                                name: "rt_enum_id".to_string(),
+                                args: vec![effective_subject_ref.clone()],
+                            },
+                            ty: TypeId::I64,
+                        }),
+                        right: Box::new(HirExpr {
+                            kind: HirExprKind::Integer(1),
+                            ty: TypeId::I64,
+                        }),
+                    },
+                    ty: TypeId::BOOL,
+                };
+                tag_test = HirExpr {
+                    kind: HirExprKind::Binary {
+                        op: BinOp::And,
+                        left: Box::new(not_inner_option),
+                        right: Box::new(tag_test),
+                    },
+                    ty: TypeId::BOOL,
+                };
+            }
+            tag_test = HirExpr {
+                kind: HirExprKind::Binary {
+                    op: BinOp::And,
+                    left: Box::new(is_present),
+                    right: Box::new(tag_test),
+                },
+                ty: TypeId::BOOL,
+            };
+        }
+
+        // Test refutable payload sub-patterns too. Testing only the outer
+        // tag made a nested variant sub-pattern irrefutable — see
+        // `nested_payload_condition`.
+        let nested = match pattern {
+            Pattern::Enum {
+                payload: Some(payload_patterns),
+                name: outer_enum,
+                ..
+            } => self.nested_payload_condition(
+                outer_enum,
+                variant,
+                effective_subject_ty,
+                &effective_subject_ref,
+                payload_patterns,
+                ctx,
+            ),
+            _ => None,
+        };
+
+        match nested {
+            None => tag_test,
+            Some(nested_test) => HirExpr {
+                kind: HirExprKind::Binary {
+                    op: BinOp::And,
+                    left: Box::new(tag_test),
+                    right: Box::new(nested_test),
+                },
+                ty: TypeId::BOOL,
+            },
         }
     }
 
@@ -4731,6 +4918,12 @@ impl Lowerer {
         if expected_ty != TypeId::ANY {
             let mut base_ty = expected_ty;
             for _ in 0..4 {
+                if variant_name != "Some" && variant_name != "None" {
+                    if let Some(opt_inner) = self.optional_enum_payload_inner(base_ty) {
+                        base_ty = opt_inner;
+                        continue;
+                    }
+                }
                 match self.module.types.get(base_ty) {
                     Some(HirType::Pointer { inner, .. }) => base_ty = *inner,
                     _ => break,
@@ -5509,6 +5702,11 @@ impl Lowerer {
         }
 
         let saved_target = self.expected_target_type.take();
+        let saved_local_map = ctx.local_map.clone();
+        let saved_local_fn_imports = self.local_fn_import_bindings.clone();
+        let saved_local_fn_globs = self.local_fn_glob_sources.clone();
+        let saved_local_fn_namespaces = self.local_fn_module_namespaces.clone();
+        let saved_local_fn_global_scope = self.local_fn_saved_global_scope.take();
         let mut block_stmts = Vec::new();
         let mut result_ty = TypeId::NIL;
         let last_index = statements.len() - 1;
@@ -5575,6 +5773,12 @@ impl Lowerer {
             })
         })();
         self.expected_target_type = saved_target;
+        ctx.local_map = saved_local_map;
+        self.restore_local_fn_global_scope(block_result.is_ok());
+        self.local_fn_saved_global_scope = saved_local_fn_global_scope;
+        self.local_fn_import_bindings = saved_local_fn_imports;
+        self.local_fn_glob_sources = saved_local_fn_globs;
+        self.local_fn_module_namespaces = saved_local_fn_namespaces;
         block_result
     }
 
@@ -5618,7 +5822,35 @@ impl Lowerer {
         }
         match &ret_stmt.value {
             Some(expr) => {
-                let lowered = self.lower_expr(expr, ctx)?;
+                let prev_expected = std::mem::replace(
+                    &mut self.expected_target_type,
+                    (ctx.return_type != TypeId::ANY && ctx.return_type != TypeId::VOID).then_some(ctx.return_type),
+                );
+                let lowered = self.lower_bool_return_expr(expr, ctx);
+                self.expected_target_type = prev_expected;
+                let lowered = self.narrowed_value_for_slot(lowered?, ctx.return_type, ctx);
+                self.reject_array_element_mismatch(ctx.return_type, &lowered, "the return value")
+                    .and_then(|()| {
+                        self.reject_closure_early_return_mismatch(ctx.return_type, &lowered, "the return value", ctx)
+                    })
+                    .and_then(|()| self.validate_declared_return_expr(ctx.return_type, &lowered, ctx))
+                    .and_then(|()| {
+                        if self.guarded_return_place(expr, ctx) {
+                            Ok(())
+                        } else {
+                            self.reject_generic_option_return(&lowered, ctx)
+                        }
+                    })
+                    .and_then(|()| self.reject_out_of_range_return_literal(ctx.return_type, &lowered))
+                    .map_err(|error| match error {
+                        LowerError::Unsupported(message) => LowerError::Unsupported(format!(
+                            "{message} ({}, return at line {})",
+                            self.body_diagnostic_file(),
+                            ret_stmt.span.line
+                        )),
+                        other => other,
+                    })?;
+                let lowered = self.coerce_return_float_value(lowered, ctx.return_type, ctx);
                 let ty = lowered.ty;
                 Ok((Some(lowered), ty))
             }
@@ -5803,6 +6035,15 @@ impl Lowerer {
         let block_stmts = lowered?;
         let result_ty = match block_stmts.last() {
             Some(crate::hir::HirStmt::Expr(expr)) => expr.ty,
+            Some(crate::hir::HirStmt::If { .. }) => {
+                if let Some(ty) = hir_tail_if_value_type(&block_stmts) {
+                    let (mut types, mut nil) = (Vec::new(), false);
+                    hir_tail_arms(&block_stmts, &mut types, &mut nil);
+                    self.optional_scalar_join(&types, nil).unwrap_or(ty)
+                } else {
+                    TypeId::NIL
+                }
+            }
             _ => TypeId::NIL,
         };
         Ok(HirExpr {
@@ -6292,7 +6533,7 @@ impl Lowerer {
                     && matches!(method.as_str(), "Some" | "None")
             }
             HirExprKind::LetIn { body, .. } => Self::is_erased_option_expr(body),
-            HirExprKind::Block(stmts) => match stmts.last() {
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => match stmts.last() {
                 Some(HirStmt::Expr(e)) => Self::is_erased_option_expr(e),
                 _ => false,
             },
@@ -7883,7 +8124,7 @@ impl Lowerer {
     ) -> LowerResult<HirExpr> {
         // Lower start and end expressions
         let start_hir = if let Some(s) = start {
-            self.lower_expr(s, ctx)?
+            self.lower_present_operand(s, ctx)?
         } else {
             HirExpr {
                 kind: HirExprKind::Integer(0),
@@ -7892,7 +8133,7 @@ impl Lowerer {
         };
 
         let end_hir = if let Some(e) = end {
-            self.lower_expr(e, ctx)?
+            self.lower_present_operand(e, ctx)?
         } else {
             // If no end, use a large value (or could return error)
             HirExpr {

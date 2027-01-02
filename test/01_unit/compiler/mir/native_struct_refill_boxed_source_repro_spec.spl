@@ -1,0 +1,62 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/struct_refill_v2.spl
+"""
+# A struct store never takes an option box of its source for its own block
+
+Reproducer for doc/08_tracking/bug/native_struct_refill_frees_boxed_source_2026-12-31.md
+
+The copy of a boxed option is the box itself. A slot that took it for the block it had made
+wrote the next store into the box and freed it when the function returned, while the list that
+it was read from still held it. The runtime keeps the first 4,096 option boxes for ever, so the
+free shows only in a program that made more.
+
+`native-build` refuses these stores in its type check (E-OPTION-UNGUARDED-ASSIGN), which this
+helper does not run. The lowering must be safe without it.
+"""
+
+# @tag: unit, compiler, native, memory
+
+use std.spec.*
+use test.helpers.native_program_run.{native_program_output}
+
+val PROGRAM = r"""struct S:
+    a: i64
+    b: i64
+    c: i64
+    d: i64
+fn maybe_s(i: i64) -> S?:
+    if i >= 0: Some(S(a: i, b: 1, c: 1, d: 1)) else: None
+fn show(x: S?) -> i64:
+    if val y = x: y.a else: 99
+fn stores_twice(i: i64) -> i64:
+    val mixed = [maybe_s(7), S(a: 8, b: 2, c: 2, d: 2)]
+    var f = S(a: 0, b: 0, c: 0, d: 0)
+    for k in 0..2:
+        f = mixed[k]
+    f.a = i
+    show(mixed[0]) * 100 + show(mixed[1])
+fn keeps_list(i: i64) -> [S?]:
+    val mixed = [maybe_s(7), S(a: 8, b: 2, c: 2, d: 2)]
+    var f = S(a: 0, b: 0, c: 0, d: 0)
+    f = mixed[0]
+    mixed
+fn binds_first(i: i64) -> [S?]:
+    val mixed = [maybe_s(17), S(a: 18, b: 2, c: 2, d: 2)]
+    var f = mixed[0]
+    if i > 1: f = mixed[1]
+    mixed
+fn main() -> i64:
+    print "{stores_twice(1)} {stores_twice(2)}"
+    var fill: [S?] = []
+    for k in 0..5000: fill.push(maybe_s(k))
+    val kept = keeps_list(1)
+    val bound = binds_first(1)
+    var later: [S?] = []
+    for k in 0..50: later.push(maybe_s(1000 + k))
+    print "{show(kept[0])} {show(kept[1])} {show(bound[0])} {show(bound[1])}"
+    0
+"""
+
+describe "a struct local that an option box is stored into":
+    it "leaves the box to the list that holds it":
+        expect(native_program_output(PROGRAM, "struct_refill_boxed_source")).to_equal("708 708\n7 8 17 18\n")

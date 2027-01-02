@@ -1,0 +1,716 @@
+# @cover src/compiler/20.hir/hir_lowering/module_surface_tail_return_v1.spl
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_callable_types.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Whole programs with functions that have no return type
+
+Each program is lowered with this tree's compiler, linked and run; the expected
+output is what the interpreter prints. A value whose type the compiler does not
+know must never become nothing: the program prints the right value, or the build
+stops with an error.
+
+The programs of the first four groups came out of the review of the return type
+search over modules: they were right before it.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use compiler.common.driver_compile_options.{driver_core_compile_options_default}
+use compiler.common.driver_core_modes.{CompileMode}
+use compiler.driver.driver.{CompilerDriver, compiler_driver_create}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.mir.mir_data.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use test.helpers.native_modules_run.{native_modules_output}
+use test.helpers.native_program_run.{native_ir_output}
+
+fn ran(name: text, names: [text], sources: [text]) -> text:
+    native_modules_output(names, sources, "undeclared_return_programs/" + name)
+
+# The same through the driver, which also fills the registries that find a
+# function by its name. The last module is `app`; its `main` returns 0.
+fn driven(name: text, names: [text], sources: [text]) -> text:
+    val dir = "build/test/undeclared_return_programs_{name}"
+    expect(dir_create_all(dir)).to_equal(true)
+    var opts = driver_core_compile_options_default()
+    opts.mode = CompileMode.Aot
+    opts.backend = "llvm"
+    for i in 0..names.len():
+        expect(file_write("{dir}/{names[i]}.spl", sources[i])).to_equal(true)
+        opts.input_files = opts.input_files.push("{dir}/{names[i]}.spl")
+    var driver = compiler_driver_create(opts)
+    val (_loaded_ctx, loaded) = driver.load_sources_impl()
+    expect(loaded).to_equal(true)
+    val (_parsed_ctx, parsed) = driver.parse_all_impl()
+    expect(parsed).to_equal(true)
+    val (_checked_ctx, checked) = driver.lower_and_check_impl()
+    if checked:
+        val _lowered = driver.lower_to_mir_for_explicit_target(driver_mir_target_context(opts))
+    if driver.ctx.error_count() > 0: return driver.ctx.error_message_at(0)
+    var irs: [text] = []
+    for key in driver.ctx.mir_modules.keys():
+        val module: MirModule = driver.ctx.mir_modules[key]
+        var llvm = MirToLlvm.create(key, CodegenTarget.Host, None)
+        irs.push(llvm.translate_module(module).replace("@test.undeclared_return_programs_{name}.app.main(", "@__simple_main("))
+        if llvm.codegen_errors.len() > 0: return "llvm: " + llvm.codegen_errors[0]
+    native_ir_output(irs, "undeclared_return_programs/driven_" + name)
+
+describe "a function without a return type that calls another one":
+    it "gives the value of a `return` in the other one":
+        val got = ran("w_retval", ["app"], [r"""fn a(n: i64):
+    if n == 0: return 7
+    n + 1
+fn b(n: i64):
+    a(n)
+fn main():
+    print "{b(0)} {b(4)}"
+"""])
+        expect(got).to_equal("7 5\n")
+
+    it "gives the text of a `return` in the other one":
+        val got = ran("w_retval_text", ["app"], [r"""fn w(n: i64) -> text:
+    "n{n}"
+fn a(n: i64):
+    if n == 0: return "zero"
+    w(n)
+fn b(n: i64):
+    a(n)
+fn main():
+    print b(0)
+    print b(3)
+"""])
+        expect(got).to_equal("zero\nn3\n")
+
+    it "gives a list element":
+        val got = ran("w_index", ["app"], [r"""fn a(l: [i64], i: i64):
+    l[i]
+fn b(l: [i64], i: i64):
+    a(l, i)
+fn main():
+    print "{b([5, 6], 1)}"
+"""])
+        expect(got).to_equal("6\n")
+
+    it "gives a text out of a list":
+        val got = ran("w_index_text", ["app"], [r"""fn a(l: [text], i: i64):
+    l[i]
+fn b(l: [text], i: i64):
+    a(l, i)
+fn main():
+    print b(["x", "yy"], 1)
+"""])
+        expect(got).to_equal("yy\n")
+
+    it "gives a list literal":
+        val got = ran("w_listlit", ["app"], [r"""fn a(n: i64):
+    [n, 2]
+fn b(n: i64):
+    a(n)
+fn main():
+    print "{b(3)[0]} {b(3).len()}"
+"""])
+        expect(got).to_equal("3 2\n")
+
+    it "gives a dictionary literal":
+        val got = ran("w_dictlit", ["app"], [r"""fn a(n: i64):
+    {"k": n}
+fn b(n: i64):
+    a(n)
+fn main():
+    print "{b(3)["k"]}"
+"""])
+        expect(got).to_equal("3\n")
+
+    it "gives the value of `??`":
+        val got = ran("w_coalesce", ["app"], [r"""fn g(n: i64) -> i64?:
+    if n > 0: Some(n) else: None
+fn a(n: i64):
+    g(n) ?? 9
+fn b(n: i64):
+    a(n)
+fn main():
+    print "{b(3)} {b(0)}"
+"""])
+        expect(got).to_equal("3 9\n")
+
+    it "gives an operation on a field":
+        val got = ran("w_fieldop", ["app"], [r"""struct P:
+    v: f64
+    n: i64
+fn a(p: P):
+    p.v * 2.0
+fn b(p: P):
+    a(p)
+fn c(p: P):
+    p.n + 1
+fn d(p: P):
+    c(p)
+fn main():
+    val p = P(v: 1.5, n: 4)
+    print "{b(p)} {d(p)}"
+"""])
+        expect(got).to_equal("3.0 5\n")
+
+    it "gives a local that holds an operation":
+        val got = ran("w_letcallop", ["app"], [r"""fn g(n: i64) -> i64:
+    n
+fn a(n: i64):
+    val r = g(n) + 1
+    r
+fn b(n: i64):
+    a(n)
+fn main():
+    print "{b(3)}"
+"""])
+        expect(got).to_equal("4\n")
+
+    it "gives a local that a loop changes":
+        val got = ran("w_forvar", ["app"], [r"""fn a(l: [i64]):
+    var best = l[0]
+    for x in l:
+        if x > best: best = x
+    best
+fn b(l: [i64]):
+    a(l)
+fn main():
+    print "{b([1, 9, 3])}"
+"""])
+        expect(got).to_equal("9\n")
+
+    it "gives the value when the other one stands below it":
+        val got = ran("or_free", ["app"], [r"""fn a(n: i64):
+    z(n)
+fn z(n: i64):
+    n + 1
+fn b(x: f64):
+    y(x)
+fn y(x: f64):
+    x * 2.0
+fn main():
+    print "{a(3)} {b(1.5)}"
+"""])
+        expect(got).to_equal("4 3.0\n")
+
+
+describe "a method without a return type that calls another one":
+    it "gives an operation on an i64 method":
+        val got = ran("m_min", ["app"], [r"""class C:
+    k: i64
+    fn get() -> i64:
+        self.k
+    fn twice():
+        self.get() * 2
+    fn again():
+        self.twice()
+fn main():
+    print "{C(k: 3).again()}"
+"""])
+        expect(got).to_equal("6\n")
+
+    it "gives an operation on an f64 method":
+        val got = ran("m_min_f64", ["app"], [r"""class C:
+    k: f64
+    fn get() -> f64:
+        self.k
+    fn twice():
+        self.get() * 2.0
+    fn again():
+        self.twice()
+fn main():
+    print "{C(k: 3.0).twice()} {C(k: 3.0).again()}"
+"""])
+        expect(got).to_equal("6.0 6.0\n")
+
+    it "gives a value that a local can hold":
+        val got = ran("m_min_let", ["app"], [r"""class C:
+    k: i64
+    fn get() -> i64:
+        self.k
+    fn twice():
+        self.get() * 2
+    fn again():
+        self.twice()
+fn main():
+    val c = C(k: 3)
+    val r = c.again()
+    print "{r + 1}"
+"""])
+        expect(got).to_equal("7\n")
+
+    it "gives a joined text and a comparison":
+        val got = ran("m_min_text", ["app"], [r"""class C:
+    k: text
+    fn get() -> text:
+        self.k
+    fn br():
+        "[" + self.get() + "]"
+    fn again():
+        self.br()
+    fn cmp():
+        self.get() == "a"
+    fn cmp2():
+        self.cmp()
+fn main():
+    val c = C(k: "a")
+    print c.again()
+    print "{c.cmp()} {c.cmp2()}"
+"""])
+        expect(got).to_equal("[a]\ntrue true\n")
+
+    it "gives an operation on a length":
+        val got = ran("m_len_plus", ["app"], [r"""class C:
+    l: [i64]
+    fn n():
+        self.l.len() + 1
+    fn m():
+        self.n()
+fn main():
+    print "{C(l: [1, 2]).m()}"
+"""])
+        expect(got).to_equal("3\n")
+
+    it "gives an element of a list field":
+        val got = ran("m_index", ["app"], [r"""class C:
+    l: [i64]
+    fn at(i: i64):
+        self.l[i]
+    fn first():
+        self.at(0)
+fn main():
+    print "{C(l: [7, 8]).first()}"
+"""])
+        expect(got).to_equal("7\n")
+
+    it "gives a list literal":
+        val got = ran("m_list", ["app"], [r"""class C:
+    l: i64
+    fn at():
+        [self.l, 2]
+    fn first():
+        self.at()
+fn main():
+    print "{C(l: 7).first().len()}"
+"""])
+        expect(got).to_equal("2\n")
+
+    it "gives the value of `??` on a field":
+        val got = ran("m_unwrap", ["app"], [r"""class C:
+    l: i64?
+    fn at():
+        self.l ?? 5
+    fn first():
+        self.at()
+fn main():
+    print "{C(l: None).first()} {C(l: Some(3)).first()}"
+"""])
+        expect(got).to_equal("5 3\n")
+
+    it "gives the value when the class is imported":
+        val got = ran("m_import", ["a", "app"], [r"""pub class C:
+    k: i64
+    fn get() -> i64:
+        self.k
+    fn twice():
+        self.get() * 2
+    fn again():
+        self.twice()
+""", r"""use a.{C}
+fn main():
+    print "{C(k: 3).again()}"
+"""])
+        expect(got).to_equal("6\n")
+
+    it "gives the value of a `return`":
+        val got = ran("mw_ret", ["app"], [r"""class C:
+    n: i64
+    fn a():
+        if self.n == 0: return 7
+        self.n + 1
+    fn b():
+        self.a()
+fn main():
+    print "{C(n: 0).b()} {C(n: 5).b()}"
+"""])
+        expect(got).to_equal("7 6\n")
+
+    it "gives an element and an operation on it":
+        val got = ran("mw_index", ["app"], [r"""class C:
+    l: [i64]
+    fn a(i: i64):
+        self.l[i]
+    fn b(i: i64):
+        self.a(i)
+    fn c(i: i64):
+        self.l[i] + 1
+    fn d(i: i64):
+        self.c(i)
+fn main():
+    val c = C(l: [5, 6])
+    print "{c.b(1)} {c.d(1)}"
+"""])
+        expect(got).to_equal("6 7\n")
+
+    it "runs the calls and gives their sum":
+        val got = ran("mw_side", ["app"], [r"""class C:
+    n: i64
+    me inc() -> i64:
+        self.n = self.n + 1
+        self.n
+    me two():
+        self.inc() + self.inc()
+    me run():
+        self.two()
+fn main():
+    var c = C(n: 0)
+    val r = c.run()
+    print "{c.n} {r}"
+"""])
+        expect(got).to_equal("2 3\n")
+
+    it "gives the value after a change of the field":
+        val got = ran("class_mut", ["app"], [r"""class C:
+    k: i64
+    me inc():
+        self.k = self.k + 1
+    fn get() -> i64:
+        self.k
+    fn twice():
+        self.get() * 2
+    fn again():
+        self.twice()
+fn mk():
+    C(k: 3)
+fn main():
+    var c = mk()
+    c.inc()
+    print "{c.get()} {c.twice()} {c.again()}"
+"""])
+        expect(got).to_equal("4 8 8\n")
+
+    it "gives the value when the other one stands below it":
+        val got = ran("or_method", ["app"], [r"""class C:
+    k: f64
+    fn a():
+        self.z()
+    fn z():
+        self.k * 2.0
+fn main():
+    print "{C(k: 1.5).a()}"
+"""])
+        expect(got).to_equal("3.0\n")
+
+    it "gives an operation that no rule types, as before":
+        val got = ran("un_method", ["app"], [r"""class C:
+    k: i32
+    fn dbl():
+        self.k + self.k
+    fn a():
+        self.dbl()
+    me step():
+        self.a()
+fn main():
+    var c = C(k: 3)
+    c.a()
+    c.step()
+    print "{c.a()}"
+"""])
+        expect(got).to_equal("6\n")
+
+
+describe "a function that ends in a value of type Self":
+    it "gives the record of the method":
+        val got = ran("self_ret", ["app"], [r"""struct P:
+    v: f64
+impl P:
+    fn me2() -> Self:
+        P(v: self.v + 1.0)
+fn a(p: P):
+    p.me2()
+fn main():
+    print "{a(P(v: 1.0)).v}"
+"""])
+        expect(got).to_equal("2.0\n")
+
+    it "gives the record of its own method":
+        val got = ran("self_ret2", ["app"], [r"""struct P:
+    v: f64
+    fn bump() -> Self:
+        P(v: self.v + 1.0)
+    fn b2():
+        self.bump()
+fn mk(x: f64) -> P:
+    P(v: x)
+fn main():
+    print "{mk(1.0).b2().v}"
+"""])
+        expect(got).to_equal("2.0\n")
+
+    it "gives the value of a method of that record":
+        val got = ran("self_param", ["app"], [r"""struct P:
+    v: f64
+    fn bump() -> Self:
+        P(v: self.v + 1.0)
+    fn g() -> f64:
+        self.v
+fn a(p: P):
+    p.bump().g()
+fn main():
+    print "{a(P(v: 1.0))}"
+"""])
+        expect(got).to_equal("2.0\n")
+
+    it "gives the class that the method returns":
+        val got = ran("self_in_method", ["app"], [r"""class B:
+    n: i64
+    me with_(x: i64) -> Self:
+        self.n = x
+        self
+    me wa(x: i64):
+        self.with_(x)
+fn main():
+    var b = B(n: 1)
+    print "{b.wa(5).n}"
+"""])
+        expect(got).to_equal("5\n")
+
+
+describe "a function without a return type that uses a type alias":
+    it "finds the methods and fields of the record behind it":
+        val got = ran("al_struct", ["app"], [r"""struct P:
+    v: f64
+impl P:
+    fn g() -> f64:
+        self.v
+type Q = P
+fn a(q: Q):
+    q.g()
+fn b(q: Q):
+    q.v
+fn main():
+    val r = a(P(v: 1.5))
+    print "{r} {b(P(v: 2.5))}"
+"""])
+        expect(got).to_equal("1.5 2.5\n")
+
+    it "finds the methods of a text behind it":
+        val got = ran("al_text", ["app"], [r"""type Name = text
+fn mk() -> Name:
+    "abc"
+fn a():
+    mk()
+fn b():
+    mk().len()
+fn c(n: Name):
+    n.len()
+fn main():
+    val n = c("abcd")
+    print "{a()} {b()} {n}"
+"""])
+        expect(got).to_equal("abc 3 4\n")
+
+    it "finds the methods of a list behind it":
+        val got = ran("al_param_method", ["app"], [r"""type Names = [text]
+fn a(n: Names):
+    n.len()
+fn b(n: Names):
+    n.is_empty()
+fn main():
+    print "{a(["x", "y"])} {b([])}"
+"""])
+        expect(got).to_equal("2 true\n")
+
+    it "finds the record behind an imported alias":
+        val got = ran("al_import", ["a", "app"], [r"""pub struct P:
+    v: f64
+impl P:
+    fn g() -> f64:
+        self.v
+pub type Q = P
+pub fn mk(x: f64) -> Q:
+    P(v: x)
+""", r"""use a.{Q, P, mk}
+fn a1(x: f64):
+    mk(x)
+fn a2(x: f64):
+    mk(x).g()
+fn main():
+    print "{a1(1.5).v} {a2(2.5)}"
+"""])
+        expect(got).to_equal("1.5 2.5\n")
+
+
+describe "a chain of functions without a return type over three modules":
+    it "keeps the type of a record, a list and a number":
+        val got = ran("or_two", ["a", "b", "app"], [r"""pub struct P:
+    v: f64
+    fn twice():
+        self.v * 2.0
+pub fn mk(x: f64):
+    P(v: x)
+""", r"""use a.{P, mk}
+pub fn a1(x: f64):
+    z1(x)
+pub fn z1(x: f64):
+    mk(x).twice()
+pub fn list_(x: f64):
+    [mk(x).v, x]
+""", r"""use b.{a1, list_}
+fn last(x: f64):
+    list_(x)[1]
+fn main():
+    print "{a1(1.5)} {last(2.5)}"
+"""])
+        expect(got).to_equal("3.0 2.5\n")
+
+describe "functions without a return type that lead back to themselves":
+    it "have the type of the branch that ends":
+        val one = ran("cycle_one", ["app"], [r"""fn f(n: i64):
+    if n == 0: 1 else: f(n - 1)
+fn main():
+    print "{f(3)}"
+"""])
+        expect(one).to_equal("1\n")
+        val two = ran("cycle_two", ["app"], [r"""fn a(n: i64):
+    if n == 0: 1.5 else: b(n - 1)
+fn b(n: i64):
+    a(n)
+fn main():
+    print "{b(3)}"
+"""])
+        expect(two).to_equal("1.5\n")
+
+    it "run when nobody uses the value":
+        expect(ran("cycle_unused", ["app"], [r"""fn a(n: i64):
+    if n > 0:
+        print "a{n}"
+        b(n - 1)
+fn b(n: i64):
+    a(n)
+fn main():
+    b(2)
+"""])).to_equal("a2\na1\n")
+
+# The branches of `cycle` and of `m` disagree: i64 beside an f64 product.
+val UNKNOWN = r"""fn cycle(n: i64):
+    if n == 0: 1 else: 0.5 * cycle(n - 1)
+fn first<T>(x: T, y: T):
+    x
+class C:
+    k: i64
+    fn m(n: i64):
+        if n == 0: self.k else: 0.5 * self.m(n - 1)
+"""
+
+describe "a value whose type nobody knows":
+    it "is an error in every place that takes it":
+        val places = [
+            r"""fn go() -> i64:
+    cycle(3)
+""", r"""fn go(b: bool) -> i64:
+    if b: C(k: 2).m(3) else: 2
+""", r"""fn go():
+    print "{C(k: 2).m(3)}"
+""", r"""fn go():
+    val r = C(k: 2).m(3)
+    print "{r}"
+""", r"""fn go():
+    for i in 0..C(k: 2).m(3): print "{i}"
+""", r"""fn go():
+    if C(k: 2).m(3) > 1: print "a"
+""", r"""fn go():
+    print "{first(3, 4)}"
+"""]
+        for at in 0..places.len():
+            val got = ran("unknown_{at}", ["app"], [UNKNOWN + places[at] + "fn main():\n    print 1\n"])
+            expect("{at} {got}").to_contain("E-RET-INFER-002")
+
+    it "is no error where nobody takes it":
+        val source = r"""fn main():
+    C(k: 2).m(3)
+    if true: C(k: 2).m(3) else: cycle(2)
+    print "ok"
+"""
+        expect(ran("unknown_statement", ["app"], [UNKNOWN + source])).to_equal("ok\n")
+
+    it "is an error for a function of another module":
+        val module = r"""pub fn first<T>(x: T, y: T):
+    x
+pub class Bag<T>:
+    items: [T]
+    fn size():
+        self.items.len()
+pub class C:
+    k: i64
+    fn m(n: i64):
+        if n == 0: self.k else: 0.5 * self.back(n - 1)
+    fn back(n: i64):
+        self.m(n)
+"""
+        val uses = ["first(3, 4)", "Bag<i64>(items: [1]).size()", "C(k: 2).m(3)"]
+        for at in 0..uses.len():
+            val app = "use a.\{first, Bag, C}\nfn main():\n    val r = {uses[at]}\n    print \"\{r}\"\n"
+            val got = ran("unknown_import_{at}", ["a", "app"], [module, app])
+            expect("{at} {got}").to_contain("E-RET-INFER-002")
+
+describe "Self of another module":
+    it "is the type whose method it is":
+        val module = r"""pub struct P:
+    v: f64
+    fn bump() -> Self:
+        P(v: self.v + 1.0)
+    fn again():
+        self.bump()
+pub fn mk(x: f64):
+    P(v: x)
+"""
+        val app = r"""use a.{P, mk}
+fn b(p: P):
+    p.bump()
+fn main():
+    print "{b(mk(1.0)).v} {mk(2.0).again().v}"
+"""
+        expect(ran("self_import", ["a", "app"], [module, app])).to_equal("2.0 3.0\n")
+
+# rc.87 took the types of the function of the same name in the other module:
+# neither program printed the right value.
+describe "a function without a return type and one of the same name in another module":
+    it "gives its own tuple, not the text of the other one":
+        val got = driven("sn_str", ["a", "b", "app"], [r"""pub fn obj(pairs: [text]) -> text:
+    "o" + pairs[0]
+pub fn other(x: i64) -> i64:
+    x
+""", r"""pub fn obj(k: i64):
+    ("object", k)
+pub fn kind_of(v: any) -> text:
+    val p: (text, any) = v
+    p.0
+""", r"""use a.{other}
+use b.{obj, kind_of}
+fn made() -> any:
+    obj(42)
+fn main() -> i64:
+    print kind_of(made())
+    0
+"""])
+        expect(got).to_equal("object\n")
+
+    it "takes its own list, not the one of the other one":
+        val got = driven("sn_list", ["a", "b", "app"], [r"""pub fn json_object(pairs: [text]) -> text:
+    "o" + pairs[0]
+pub fn other(x: i64) -> i64:
+    x
+""", r"""pub fn json_object(pairs: [i64]):
+    pairs[0]
+""", r"""use a.{other}
+use b.{json_object}
+fn main() -> i64:
+    val r = json_object([41])
+    print "{r + 1}"
+    0
+"""])
+        expect(got).to_equal("42\n")
+
+# Which function or type a name means is what the importer binds: a `use` in the
+# body, then a name written in `use m.{name}`, then whole modules.

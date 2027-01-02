@@ -400,8 +400,10 @@ pub(crate) fn evaluate_default(
 pub(crate) fn publish_and_repoint(env: &mut Env) {
     env.release_scope();
     publish_live_bound_globals(env);
-    env.refresh_scope(owned_globals_snapshot());
-    env.drop_published_globals();
+    if env.scope().is_some() {
+        env.refresh_scope(owned_globals_snapshot());
+        env.drop_published_globals();
+    }
     env.mark_published_globals_refreshed();
 }
 
@@ -410,10 +412,10 @@ pub(crate) fn publish_and_repoint(env: &mut Env) {
 /// `env` from the store, so a callee reached from the clone can update a global
 /// the frame also holds. Publish first, exactly as a call does: the frame then
 /// holds no unpublished write that the refresh could revert, and no copy that
-/// could be published over the callee's newer value. A frame with no global in
-/// its overlay pays one length check.
+/// could be published over the callee's newer value. A frame with no bound
+/// global candidates pays one O(1) length check.
 pub(crate) fn publish_before_block_clone(env: &mut Env) {
-    if env.nonlocal_overlay_len() != 0 {
+    if env.has_bound_publish_candidates() {
         publish_and_repoint(env);
     }
 }
@@ -445,7 +447,7 @@ pub(crate) fn publish_live_bound_globals(env: &Env) {
         crate::perf_counters::bump(&crate::perf_counters::PUBLISH_GLOBALS_CALLS, 1);
         crate::perf_counters::bump(
             &crate::perf_counters::PUBLISH_GLOBALS_SCANNED,
-            env.publish_candidate_len() as u64,
+            env.bound_publish_candidate_len() as u64,
         );
         crate::perf_counters::bump(
             &crate::perf_counters::PUBLISH_GLOBALS_NONLOCAL,
@@ -463,15 +465,17 @@ pub(crate) fn publish_live_bound_globals(env: &Env) {
             );
         }
     }
-    // Empty for the ordinary frame, and `Vec::new()` does not allocate, so the
-    // common path here is a single pass over an empty candidate set.
-    // Candidate-driven (see CowEnv::publish_candidate_entries): O(names this
-    // frame wrote or synced), not O(superset) — a module-level caller frame's
-    // superset holds every declared global, and this scan runs on EVERY call
-    // out of the frame. `changed` is identical to the superset walk: the
-    // candidates are exactly the overlay entries a publish can act on.
+    if !env.has_bound_publish_candidates() {
+        return;
+    }
+    // Candidate-driven (see CowEnv::bound_publish_candidate_entries): walks
+    // the smallest set among nonlocal_overlay, (dirty_names U refreshed_globals),
+    // and (when scope is None) global_bindings. Initialized module-top-level
+    // var/val globals carry no scope and no global_bindings entry, and
+    // function-local writes do not enter nonlocal_overlay, so both scan 0
+    // entries per call.
     let changed = env
-        .publish_candidate_entries()
+        .bound_publish_candidate_entries()
         .filter(|(name, _)| !env.is_refreshed_global(name))
         .filter_map(|(name, value)| {
             env.global_binding(name)
@@ -499,12 +503,16 @@ pub(crate) fn publish_live_bound_globals(env: &Env) {
 /// Make a frame see the current live globals: O(1) scope re-point, plus a
 /// refresh of any stale global copy sitting in the frame's own overlay.
 pub(crate) fn refresh_live_bound_globals(env: &mut Env) {
-    env.refresh_scope(owned_globals_snapshot());
-    // Same set the superset walk produced, off the publish candidates
-    // (see CowEnv::publish_candidate_entries): O(names written or synced)
-    // instead of O(frame width).
+    if env.scope().is_some() {
+        env.refresh_scope(owned_globals_snapshot());
+    }
+    if !env.has_bound_publish_candidates() {
+        return;
+    }
+    // Same set the superset walk produced, off the bound publish candidates
+    // (see CowEnv::bound_publish_candidate_entries).
     let stale = env
-        .publish_candidate_entries()
+        .bound_publish_candidate_entries()
         .filter_map(|(name, _)| env.global_binding(name))
         .collect::<HashSet<_>>();
     for (owner, name) in stale {
@@ -516,12 +524,14 @@ pub(crate) fn refresh_live_bound_globals(env: &mut Env) {
 
 pub(crate) fn sync_live_bound_globals(local_env: &Env, outer_env: &mut Env) {
     publish_live_bound_globals(local_env);
-    outer_env.refresh_scope(owned_globals_snapshot());
+    if outer_env.scope().is_some() {
+        outer_env.refresh_scope(owned_globals_snapshot());
+    }
     let mut packets = local_env
         .forwarded_globals()
         .map(|((owner, name), value)| ((Arc::clone(owner), name.clone()), value.clone()))
         .collect::<HashMap<_, _>>();
-    for (local_name, _) in local_env.publish_candidate_entries() {
+    for (local_name, _) in local_env.bound_publish_candidate_entries() {
         let Some((owner, source_name)) = local_env.global_binding(local_name) else {
             continue;
         };
@@ -555,11 +565,15 @@ fn sync_globals_of_module(owner: Option<Arc<str>>, params: &[Parameter], local_e
     let caller_owner = CURRENT_EXEC_MODULE.with(|cell| cell.borrow().clone());
     let owner = owner.or_else(|| local_env.scope().map(|scope| Arc::clone(scope.owner())));
     let Some(owner) = owner.or_else(|| caller_owner.clone()) else {
-        outer_env.refresh_scope(owned_globals_snapshot());
+        if outer_env.scope().is_some() {
+            outer_env.refresh_scope(owned_globals_snapshot());
+        }
         return;
     };
     if !owner_has_globals(&owner) {
-        outer_env.refresh_scope(owned_globals_snapshot());
+        if outer_env.scope().is_some() {
+            outer_env.refresh_scope(owned_globals_snapshot());
+        }
         return;
     }
     let mut changed = Vec::new();
@@ -611,7 +625,9 @@ fn sync_globals_of_module(owner: Option<Arc<str>>, params: &[Parameter], local_e
     // Store writes are done: now the caller may hold a snapshot again. It
     // reads every live global through the re-pointed scope; only stale copies
     // in its overlay still need the explicit refresh below.
-    outer_env.refresh_scope(owned_globals_snapshot());
+    if outer_env.scope().is_some() {
+        outer_env.refresh_scope(owned_globals_snapshot());
+    }
     let Some(caller_owner) = caller_owner else {
         return;
     };
@@ -1371,7 +1387,7 @@ pub(crate) fn exec_function(
     impl_methods: &ImplMethods,
     self_ctx: Option<(&str, &Arc<HashMap<String, Value>>)>,
 ) -> Result<Value, CompileError> {
-    super::reject_accessor_args(&func.name, &func.params, args, outer_env, classes, enums)?;
+    super::reject_accessor_args(&func.name, &func.params, args, outer_env, functions, classes, enums)?;
     with_effect_check!(func, {
         exec_function_inner(func, args, outer_env, functions, classes, enums, impl_methods, self_ctx)
     })
@@ -1618,7 +1634,7 @@ pub(crate) fn exec_function_with_captured_env(
     enums: &Enums,
     impl_methods: &ImplMethods,
 ) -> Result<Value, CompileError> {
-    super::reject_accessor_args(&func.name, &func.params, args, outer_env, classes, enums)?;
+    super::reject_accessor_args(&func.name, &func.params, args, outer_env, functions, classes, enums)?;
     with_effect_check!(func, {
         publish_and_repoint(outer_env);
         let mut local_env = captured_env_with_live_globals(func, captured_env);

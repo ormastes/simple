@@ -499,6 +499,9 @@ impl<'a> Parser<'a> {
             let forwards = std::mem::take(&mut self.trait_alias_forwards);
             expand_trait_alias_forwards(&mut items, &forwards)?;
         }
+        if let Some(error) = crate::assign_before_decl::find(&items) {
+            return Err(error);
+        }
         self.debug_trace(&format!("Finished parse(), {} items", items.len()));
         if std::env::var_os("SIMPLE_TRY_PROBE").is_some() {
             let dump = format!("{:?}", items);
@@ -1624,9 +1627,11 @@ impl<'a> Parser<'a> {
     fn parse_block_body_inner(&mut self) -> Result<Block, ParseError> {
         self.debug_enter("parse_block_body");
         let start_span = self.current.span;
+        let in_enclosing_brackets = self.lexer.has_enclosing_forced_brackets();
 
         let mut statements = Vec::new();
         let mut iterations = 0usize;
+        let mut ended_on_enclosing_delimiter = false;
 
         // A block body statement may be followed by a same-line trailing
         // `else:`/`elif` at the body's own column (no Dedent in between) —
@@ -1652,10 +1657,34 @@ impl<'a> Parser<'a> {
             {
                 break;
             }
+            // Inside enclosing brackets (e.g. an anonymous `fn(...) -> T:` call
+            // argument), the closing delimiter or argument comma may sit on the
+            // last line of a nested indented block (`if`/`else`/`for`/`while`/
+            // `loop`) before the lexer flushes a Dedent. Stop cleanly, pop only
+            // this block's indent below, and leave the delimiter for the
+            // enclosing block/call/collection. Top-level blocks have
+            // `in_enclosing_brackets == false` and still reject stray closers.
+            if in_enclosing_brackets
+                && !statements.is_empty()
+                && matches!(
+                    self.current.kind,
+                    TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace | TokenKind::Comma
+                )
+            {
+                ended_on_enclosing_delimiter = true;
+                break;
+            }
 
             statements.push(self.parse_item()?);
             statements.append(&mut self.pending_statements);
-            self.check_statement_end();
+            if !(in_enclosing_brackets
+                && matches!(
+                    self.current.kind,
+                    TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace | TokenKind::Comma
+                ))
+            {
+                self.check_statement_end();
+            }
 
             // Consume newline after statement if present
             if self.check(&TokenKind::Newline) {
@@ -1667,6 +1696,8 @@ impl<'a> Parser<'a> {
 
         if self.check(&TokenKind::Dedent) {
             self.advance();
+        } else if ended_on_enclosing_delimiter {
+            self.lexer.pop_indent();
         }
 
         self.debug_exit("parse_block_body");

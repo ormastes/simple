@@ -1,0 +1,116 @@
+"""Prevention spec for module_resolver clone() coverage and deep-copy isolation.
+
+Bug: module_resolver_clone_unresolved_native_2026-12-31
+Ensures all data types in `src/compiler/99.loader/module_resolver/types.spl`
+implement deep `clone()` methods, that nested structures (`ManifestAttribute`,
+`ManifestImportTarget.Group`, `CommonUseStmt`, `ExportUseStmt`, `AutoImportStmt`,
+`ChildModule`, `DirectoryManifest`, `ResolvedModule`, `ModuleProfile`) do not
+alias mutable arrays across clones, and that `resolution.spl` does not rely on
+unresolved list `.clone()` calls.
+@req: REQ-SSPEC-UNIT
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.gc_config.{GcConfig, GcMode}
+use compiler.loader.module_resolver.types.{
+    ModulePath, ManifestAttribute, ManifestImportTarget,
+    CommonUseStmt, ExportUseStmt, AutoImportStmt,
+    ChildModule, DirectoryManifest, ResolvedModule, ModuleProfile, Capability
+}
+
+describe "module_resolver deep clone() prevention":
+    it "deep-clones nested DirectoryManifest fields without aliasing arrays":
+        val attr = ManifestAttribute(name: "allow", args: ["a", "b"])
+        val child = ChildModule(
+            name: "sub",
+            visibility: Visibility.Public,
+            attributes: [attr],
+            gc_config: Some(GcConfig.from_module(GcMode.NoGc))
+        )
+        val group_target = ManifestImportTarget.Group(items: [
+            ManifestImportTarget.Single(name: "Foo"),
+            ManifestImportTarget.Aliased(name: "Bar", alias: "Baz"),
+            ManifestImportTarget.Glob
+        ])
+        val cu = CommonUseStmt(path: ModulePath(segments: ["std", "core"]), target: ManifestImportTarget.Glob)
+        val ex = ExportUseStmt(path: ModulePath(segments: ["inner"]), target: group_target)
+        val ai = AutoImportStmt(path: ModulePath(segments: ["macros"]), macro_name: "trace")
+
+        val manifest = DirectoryManifest(
+            name: "pkg",
+            attributes: [attr],
+            child_modules: [child],
+            common_uses: [cu],
+            exports: [ex],
+            auto_imports: [ai],
+            capabilities: [Capability.Pure, Capability.Io],
+            is_bypass: false,
+            gc_config: Some(GcConfig.from_module(GcMode.Gc))
+        )
+
+        var cloned = manifest.clone()
+        cloned.attributes[0].args.push("mutated")
+        cloned.child_modules.push(ChildModule(
+            name: "added",
+            visibility: Visibility.Private,
+            attributes: [],
+            gc_config: None
+        ))
+        cloned.common_uses[0].path.segments.push("extra")
+        cloned.exports[0].path.segments.push("extra")
+        cloned.auto_imports[0].path.segments.push("extra")
+        cloned.capabilities.push(Capability.Fs)
+
+        expect(manifest.attributes[0].args.len()).to_equal(2)
+        expect(manifest.child_modules.len()).to_equal(1)
+        expect(manifest.common_uses[0].path.segments.len()).to_equal(2)
+        expect(manifest.exports[0].path.segments.len()).to_equal(1)
+        expect(manifest.auto_imports[0].path.segments.len()).to_equal(1)
+        expect(manifest.capabilities.len()).to_equal(2)
+        expect(cloned.name).to_equal("pkg")
+        expect(cloned.gc_config.?.is_gc()).to_equal(true)
+        expect(cloned.child_modules[0].gc_config.?.is_nogc()).to_equal(true)
+
+    it "deep-clones ResolvedModule and ModuleProfile":
+        val m = DirectoryManifest(
+            name: "dirmod",
+            attributes: [],
+            child_modules: [],
+            common_uses: [],
+            exports: [],
+            auto_imports: [],
+            capabilities: [],
+            is_bypass: true,
+            gc_config: None
+        )
+        val res = ResolvedModule(
+            path: "/tmp/dirmod/__init__.spl",
+            module_path: ModulePath(segments: ["crate", "dirmod"]),
+            is_directory: true,
+            manifest: Some(m)
+        )
+        var res_copy = res.clone()
+        res_copy.module_path.segments.push("mut")
+        expect(res.module_path.segments.len()).to_equal(2)
+        expect(res_copy.is_directory).to_equal(true)
+        expect(res_copy.manifest.?.name).to_equal("dirmod")
+
+        val prof = ModuleProfile(attributes: ["a"], imports: ["b"])
+        var prof_copy = prof.clone()
+        prof_copy.attributes.push("c")
+        prof_copy.imports.push("d")
+        expect(prof.attributes.len()).to_equal(1)
+        expect(prof.imports.len()).to_equal(1)
+
+    it "avoids unresolved list .clone() calls in module_resolver sources":
+        val res_src = file_read("src/compiler/99.loader/module_resolver/resolution.spl")
+        expect(res_src).to_contain("for common_use in manifest.common_uses:")
+        expect(res_src.contains("manifest.common_uses.clone()")).to_equal(false)
+
+        val types_src = file_read("src/compiler/99.loader/module_resolver/types.spl")
+        expect(types_src).to_contain("impl DirectoryManifest:")
+        expect(types_src).to_contain("impl ModulePath:")
+        expect(types_src).to_contain("impl CommonUseStmt:")
+        expect(types_src).to_contain("impl ResolvedModule:")

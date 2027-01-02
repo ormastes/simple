@@ -523,9 +523,8 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 340
     # Stable (blocking): linux-aarch64, windows-x86_64 (linux-x86_64 runs in linux-x86_64-build).
-    # windows-x86_64 still fails here: Stage 4 refuses a non-host target. A native
-    # Windows MinGW lane is not attempted yet (no Windows producer in
-    # stage4_compiler_backfill_archive_file, stage4_symbol_closure.spl).
+    # cross-compile-platform-rc.shs gates Stage 4 capsule linking off for non-host
+    # targets (SIMPLE_BOOTSTRAP=1 instead of SIMPLE_BOOTSTRAP_STAGE4=1).
     # Experimental (continue-on-error): linux-riscv64, windows-aarch64, freebsd-*.
     continue-on-error: ${{ !(matrix.platform == 'linux-aarch64' || matrix.platform == 'windows-x86_64') }}
     strategy:
@@ -690,7 +689,10 @@ jobs:
           INPUT_BACKENDS: ${{ inputs.backends || 'c,wasm' }}
           BUILD_THREADS: ${{ inputs.build_threads || '2' }}
           LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
-          SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB: "12582912"
+          SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB: "10485760"
+          SIMPLE_FILE_WORKER_BATCH: "4"
+          MALLOC_ARENA_MAX: "2"
+          MALLOC_TRIM_THRESHOLD_: "0"
           SIMPLE_RELEASE_LINK_JOBS: "1"
           SIMPLE_RELEASE_LINK_THREADS: "1"
           SIMPLE_LINK_THREADS: "2"
@@ -1078,7 +1080,7 @@ jobs:
           llvm_prefix=$(brew --prefix llvm)
           hb_prefix=$(brew --prefix)
           sdkroot=$(xcrun --sdk macosx --show-sdk-path)
-          macos_target=$(xcrun --sdk macosx --show-sdk-version)
+          macos_target=$(sh scripts/ci/macos-arm64-ci.shs policy-deployment-target)
           echo "LLVM_PREFIX=$llvm_prefix" >> "$GITHUB_ENV"
           echo "LLVM_BIN=$llvm_prefix/bin" >> "$GITHUB_ENV"
           echo "CC=$llvm_prefix/bin/clang" >> "$GITHUB_ENV"
@@ -1092,6 +1094,10 @@ jobs:
           echo "LIBRARY_PATH=$(brew --prefix freetype)/lib:$(brew --prefix zstd)/lib:${LIBRARY_PATH:-}" >> "$GITHUB_ENV"
           echo "CPATH=$(brew --prefix freetype)/include:${CPATH:-}" >> "$GITHUB_ENV"
           echo "$llvm_prefix/bin" >> "$GITHUB_PATH"
+          if [ "${{ matrix.platform }}" = "darwin-arm64" ]; then
+            sh scripts/ci/macos-arm64-ci.shs toolchain-receipt --out "$RUNNER_TEMP/darwin-toolchain-receipt.sdn"
+            cat "$RUNNER_TEMP/darwin-toolchain-receipt.sdn"
+          fi
       - name: Install bootstrap Rust toolchain (for cold-start fallback)
         if: github.event_name == 'schedule' || inputs.allow_cold_start_bootstrap != false
         uses: dtolnay/rust-toolchain@nightly
@@ -1373,6 +1379,16 @@ jobs:
       - name: Hide Git link.exe
         run: |
           if [ -f /usr/bin/link ]; then mv /usr/bin/link /usr/bin/link.bak; fi
+      - name: Preflight Windows MSVC worker (shared SHS)
+        timeout-minutes: 5
+        run: |
+          sh scripts/ci/windows-msvc-worker.shs preflight \
+            --llvm-root "$SIMPLE_LLVM_ROOT" \
+            --work-dir "$RUNNER_TEMP/windows-msvc-preflight" \
+            --receipt "$PWD/build/platform-rc/evidence/windows-msvc-preflight.sdn" \
+            --env-file "$GITHUB_ENV" \
+            --host-id "github-${RUNNER_NAME:-windows-2025}" \
+            --expected-llvm-version "23.1.1"
       - name: Materialize Windows source aliases
         run: |
           if [ -f scripts/setup/materialize-symlinks-windows.shs ]; then
@@ -1431,6 +1447,8 @@ jobs:
             export SIMPLE_LINKER_FLAVOR="msvc"
             export SIMPLE_LINK_THREADS="${SIMPLE_LINK_THREADS:-2}"
             export SIMPLE_LINK_LOW_MEMORY="${SIMPLE_LINK_LOW_MEMORY:-1}"
+            export SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB="10485760"
+            export SIMPLE_FILE_WORKER_BATCH="4"
             dump_cold_start_diag() {
               for f in "$cold_out"/stage2-compiler-tests/*/rejection.env "$cold_out"/stage2-compiler-tests/*/verification/summary.env; do
                 if [ -f "$f" ]; then
@@ -1503,7 +1521,9 @@ jobs:
           BUILD_THREADS: ${{ inputs.build_threads || '2' }}
           LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
           SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB: "10485760"
-          SIMPLE_FILE_WORKER_BATCH: "8"
+          # Clamp compiler-closure builds to batch=4 on 16 GiB windows-2025
+          # runners (mirrors PR #22782 for tools-cross).
+          SIMPLE_FILE_WORKER_BATCH: "4"
           SIMPLE_LINK_THREADS: "2"
           SIMPLE_LINK_LOW_MEMORY: "1"
         run: |
@@ -2101,7 +2121,15 @@ jobs:
           REQUESTED_TAG: ${{ inputs.rc_tag }}
         run: |
           set -euo pipefail
-          BASE=$(sed 's/-.*$//' VERSION)
+          BASE=$(sed 's/-.*$//' VERSION | tr -d ' \r\n')
+          case "${GITHUB_REF_NAME:-}" in
+            release/[0-9]*.[0-9]*.[0-9]*)
+              _ref_base="${GITHUB_REF_NAME#release/}"
+              if printf '%s\n' "$_ref_base" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+                BASE="$_ref_base"
+              fi
+              ;;
+          esac
           TAG=$(gh release list --limit 100 --json tagName --jq '.[].tagName' \
             | sh scripts/release/next-immutable-rc-tag.shs --prefix rc --base-version "$BASE" --requested "$REQUESTED_TAG" --allow-compiler-v)
           mkdir -p build/platform-rc

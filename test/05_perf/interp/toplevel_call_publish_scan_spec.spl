@@ -1,0 +1,59 @@
+# @req REQ-SSPEC-PERF
+# @cover src/compiler_rust/compiler/src/value.rs
+# @cover src/compiler_rust/compiler/src/interpreter_call/core/function_exec.rs
+"""
+# A call from module top level does not walk the module's globals
+
+Owning bug: doc/08_tracking/bug/seed_per_call_env_rebuild_o_globals_regression_2026-08-21.md
+
+The seed interpreter publishes the caller's global writes before every call. The
+top-level frame of the entry file had every initialised global in the set it
+walks, so 4096 unused globals cost 4096 more entries for each call, and nothing
+was published. The lock is the count of walked entries
+(`PUBLISH_GLOBALS_SCANNED`), not a time: the count does not depend on the load of
+the host. A seed without the counter gives -1 and fails.
+"""
+
+# @tag: unix, perf, seed
+
+use std.spec.*
+use std.io_runtime.{file_write, dir_create_all, cwd_process, process_run_timeout, env_get}
+
+val CALLS = 2000
+val LIB = "var counter: i64 = 0\npub fn bump(i: i64) -> i64:\n    counter = counter + i\n    counter\n"
+
+fn seed_binary() -> text:
+    val named = env_get("SIMPLE_BINARY") ?? ""
+    if named != "": named else: cwd_process() + "/bin/simple"
+
+fn caller_with(globals: i64) -> text:
+    """An entry file with `globals` module variables that it never reads, and a top-level loop of calls."""
+    var lines = ["use envlib.\{bump\}"]
+    for i in 0..globals:
+        lines.push("var g_{i}: i64 = {i}")
+    lines.push("var i: i64 = 0\nvar last: i64 = 0\nwhile i < {CALLS}:\n    last = bump(1)\n    i = i + 1\nprint \"last=\{last\}\"\n")
+    lines.join("\n")
+
+fn scanned_per_run(globals: i64) -> i64:
+    """Entries walked in the whole run, or -1 when the program or the counter did not answer."""
+    val dir = cwd_process() + "/build/test/toplevel_call_publish_scan/n{globals}"
+    if not dir_create_all(dir) or not file_write(dir + "/envlib.spl", LIB) or not file_write(dir + "/main.spl", caller_with(globals)):
+        return -1
+    val command = "cd \"$1\" && SIMPLE_EXECUTION_MODE=interpreter SIMPLE_PERF_COUNTERS=1 SIMPLE_PERF_COUNTERS_OUT=counters.txt \"$2\" run main.spl && sed -nE 's/^ +PUBLISH_GLOBALS_SCANNED +([0-9]+) *$/scanned=\\1/p' counters.txt"
+    val (out, err, rc) = process_run_timeout("/bin/sh", ["-c", command, "sh", dir, seed_binary()], 300000)
+    if rc != 0 or not out.contains("last={CALLS}\n"):
+        print "globals={globals} rc={rc} out={out} err={err}"
+        return -1
+    val parts = out.split("scanned=")
+    if parts.len() != 2: -1 else: parts[1].trim().to_int() ?? -1
+
+describe "a call from module top level":
+    it "walks no more entries with 4096 unused globals than with none":
+        val none = scanned_per_run(0)
+        val many = scanned_per_run(4096)
+        print "[perf] binary={seed_binary()} scanned: globals=0 {none}, globals=4096 {many}"
+        # -1: the program or the counter gave no answer. 0 entries is a good answer.
+        expect(none).to_be_greater_than(-1)
+        expect(many).to_be_greater_than(-1)
+        # One walk of the globals is allowed (start of the program); one for each call is 2000 walks.
+        expect(many - none).to_be_less_than(3 * 4096)

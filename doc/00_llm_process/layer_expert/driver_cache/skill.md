@@ -153,3 +153,12 @@ gateway nor the GC removes them yet.
   (`smf_record_validated_row_v1` in `watcher_client.spl`). Product writer
   liveness is still open. See `../compiler_driver/skill.md`
   § "Interpret SMF cache: effective target triple".
+
+## Simple Cache Server 4-Set Gateway Policy (2027-01-01)
+
+Landed in **PR #22861** (`c30f4eb5c35c`, `release/1.0.0`; workflows/scripts synced to `main` via PR #22870):
+
+- **Hardened gateway (`src/app/cache_gateway/{gateway,sets,publish,request,main}.spl`):** Replaced the earlier unavailable-helper refusal stubs with real `namespace_policy` auditing, `promotion_receipt`/`promotion_gate` Mode A publishing, constant-time digest authentication, and branch TTL read-expiry/pruning.
+- **4 retained logical sets (`sets.spl`):** `main_1` / `main_2` (current/previous main generations) and `release_1` / `release_2` (current/previous release generations) with atomic pointer swap, verified rollback, active-reader lease protection, and fail-closed GC.
+- **Workflows & scripts:** `scripts/ci/cache-{preflight,publish-main,promote}.shs`, `.github/workflows/cache-main-writer.yml`, and `.github/workflows/cache-branch-ci.yml` (`cache-preflight-selftest` 18/18, `cache-4sets-selftest` 14/14, `rc76` `compile` 132/132 clean).
+- **Live-write boundary:** GitHub repo secrets `CACHE_GATEWAY_URL`, `CACHE_GATEWAY_TOKEN_ID`, `CACHE_GATEWAY_SECRET`, `CACHE_GATEWAY_ROOT`, `PROMOTION_SIGNING_KEY`, and variable `CACHE_APPROVED_WORKFLOW_DIGEST` are not yet provisioned (reported by `scripts/ci/check-gh-ci-readiness.shs`). Until provisioned, remote writes stay gated off and jobs fall back to local/Actions cache.

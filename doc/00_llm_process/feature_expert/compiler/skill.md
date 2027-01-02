@@ -93,3 +93,14 @@ Follow-up: the design-required cfg fields in `hir_declaration_summary_v1` are no
   only from a marker-mode entry while the driver declared marker mode, else fail closed (`U`).
 - Step 3 (2026-10-27): `src/compiler/30.types/cfg_decl_check.spl` `cfg_decl_check_module` proves guarded same-name items exclusive over the os x arch (+feature) matrix and emits E-CFG-OVERLAP / NONEXHAUSTIVE / SIG-DIVERGE / IMPL-OVERLAP; wired in `80.driver/hir_typecheck_consumer_v1.spl` as errors. Spec: `test/01_unit/compiler/30.types/cfg_decl_check_spec.spl`.
 - TODO (cfg_decl_check): MethodCall callers are not walked; @cfg on methods inside impl/class is not collected; move `mir_cfg_eval_for_target` to core next to `cfg_platform` (30.types currently imports 50.mir, a layering inversion). Deferred from design row 3: checker.spl coherence integration and SymbolTable canonical group-id indexes.
+
+## 2027-01-02 - form of a `T?` field in native code
+
+- A struct, or a class that also has a field `T`, holds in a field `T?` an Option of the tagged word.
+  Every reader decodes it once with `decode_erased_option_handle_for_target_v1`, the record printer
+  too (`field_holds_tagged_option_v1`). A class with `T` only in optionals or containers holds plain values.
+- A `u64?` and a `text?` (also a `char` stored as a one-character text) keep their word: `??`,
+  `if val` and print unbox it. Do not add a conversion for them at the read or the write.
+- An argument a method fixes itself (`i64` in `-> Box<i64, T>`) is stored plain.
+- Spec: `generic_method_result_values_prevention_spec.spl`. A new kind of payload needs the
+  constructor, a generic method, `??` and the print in one program.

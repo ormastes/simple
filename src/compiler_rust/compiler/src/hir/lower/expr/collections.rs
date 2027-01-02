@@ -293,7 +293,12 @@ impl Lowerer {
             };
             self.expected_target_type = None;
 
+            let declared = saved_target.and_then(|t| match self.module.types.get(t) {
+                Some(HirType::Array { element, .. }) => Some(*element),
+                _ => None,
+            });
             let elem_ty = match inferred_ty {
+                _ if declared == Some(TypeId::ANY) => TypeId::ANY,
                 _ if elem_target.is_some() && (inferred_ty == TypeId::VOID || elem_target == Some(hir_value.ty)) => {
                     hir_value.ty
                 }
@@ -309,7 +314,7 @@ impl Lowerer {
 
             // Try to evaluate count as a compile-time constant
             let size = match count {
-                Expr::Integer(n) => Some(*n as usize),
+                Expr::Integer(n) if *n >= 0 => Some(*n as usize),
                 _ => None, // Dynamic size - will be runtime evaluated
             };
 
@@ -383,7 +388,11 @@ impl Lowerer {
 
     fn is_pure_scalar_repeat_value(value: &HirExpr) -> bool {
         match &value.kind {
-            HirExprKind::Integer(_) | HirExprKind::Float(_) | HirExprKind::Bool(_) | HirExprKind::Global(_) => true,
+            HirExprKind::Integer(_)
+            | HirExprKind::Float(_)
+            | HirExprKind::Bool(_)
+            | HirExprKind::Local(_)
+            | HirExprKind::Global(_) => true,
             HirExprKind::Unary { operand, .. } => Self::is_pure_scalar_repeat_value(operand),
             HirExprKind::Cast { expr, .. } => Self::is_pure_scalar_repeat_value(expr),
             _ => false,
@@ -470,7 +479,7 @@ impl Lowerer {
         let provided: Vec<(Option<&str>, &Expr)> = fields.iter().map(|(n, e)| (Some(n.as_str()), e)).collect();
         let (fields_hir, spread_binding) = self.lower_struct_init_fields(name, struct_ty, &provided, spread, ctx)?;
 
-        Ok(Self::finish_struct_init(struct_ty, fields_hir, spread_binding))
+        Ok(self.instantiate_constructed(Self::finish_struct_init(struct_ty, fields_hir, spread_binding)))
     }
 
     /// Assemble the final `StructInit`, wrapping it in a `LetIn` when a

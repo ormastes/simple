@@ -1,0 +1,41 @@
+# Reproducer spec for seed_parser_integration_tests_seven_failing_2026-12-23
+#
+# Verifies the two parser contracts whose stale integration tests failed in
+# `cargo test -p simple-parser --no-fail-fast`:
+# 1. At the same indent, attached `-1` is refused as `ambiguous leading operator`
+#    while spaced `- 1` continues as subtraction and `return -1` stays separate.
+# 2. `@slow` is accepted as a known test-metadata attribute alongside decorators.
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run, file_write}
+use std.env.variables.{env_get}
+
+fn resolve_bin_r() -> text:
+    val env_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+    if env_bin != "":
+        return env_bin
+    simple_binary()
+
+describe "seed parser leading-operator and attribute contract reproducer":
+    it "refuses attached same-indent -1 as ambiguous and accepts spaced - 1 and return -1":
+        val bin = resolve_bin_r()
+        val p = "/tmp/seed_parser_leading_op_repro.spl"
+        val bad = "fn f() -> i64:\n    15\n    -1\nfn main():\n    print(f())\n"
+        expect(file_write(p, bad)).to_equal(true)
+        val (o1, e1, c1) = process_run("env", ["SIMPLE_RUST_SEED_WARNING=0", bin, "run", p])
+        expect(c1 != 0).to_equal(true)
+        expect(o1 + e1).to_contain("ambiguous leading operator")
+
+        val good = "fn sub_same() -> i64:\n    15\n    - 1\nfn ret_neg(c: text) -> i64:\n    if c == \"f\": return 15\n    return -1\nfn main():\n    print(sub_same().to_string() + \",\" + ret_neg(\"a\").to_string())\n"
+        expect(file_write(p, good)).to_equal(true)
+        val (o2, e2, c2) = process_run("env", ["SIMPLE_RUST_SEED_WARNING=0", bin, "run", p])
+        expect(if c2 == 0: o2.trim() else: e2).to_equal("14,-1")
+
+    it "parses @property_test with @slow attribute cleanly":
+        val bin = resolve_bin_r()
+        val p = "/tmp/seed_parser_attr_slow_repro.spl"
+        val src = "@property_test(iterations: 500)\n@slow\nfn helper(x: i64) -> i64:\n    x + 1\nfn main():\n    print(helper(41))\n"
+        expect(file_write(p, src)).to_equal(true)
+        val (o, e, c) = process_run("env", ["SIMPLE_RUST_SEED_WARNING=0", bin, "run", p])
+        expect(if c == 0: o.trim() else: e).to_equal("42")

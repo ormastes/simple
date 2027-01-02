@@ -1,0 +1,79 @@
+# @cover src/compiler/50.mir/_MirLoweringStmts/value_copy_resources_v1.spl
+# @cover src/compiler/50.mir/array_move/rc_retain_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A struct parameter replaced as a whole, natively, with and without RC=3
+
+The copy that a function makes of a changed struct parameter comes from an
+outlined clone helper. The first replacement in the function frees that copy,
+and later records take its address. While the helper returned an i64, the
+`SIMPLE_NATIVE_TEXT_RC=3` passes counted its result as a word and released the
+old address again: `in_loop` ended with "rejected invalid array handle".
+"""
+
+use std.spec.{describe, it, expect, skip}
+use std.env.variables.{env_has, env_get, env_set, env_unset}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val REPLACED_SOURCE = r"""struct Item:
+    n: i64
+    s: text
+struct Rec:
+    a: i64
+    b: text
+    xs: [i64]
+    items: [Item]
+    d: Dict<text, i64>
+fn mk(i: i64) -> Rec: Rec(a: i, b: "b{i}", xs: [i, i + 1], items: [Item(n: i, s: "s{i}"), Item(n: i + 1, s: "t")], d: {"k": i})
+fn whole(r: Rec, k: i64) -> i64:
+    r.xs[0] = 7
+    r = mk(k)
+    r.xs.push(k)
+    r.items[0].n + r.xs.len() + r.d["k"]
+fn maybe_whole(r: Rec, k: i64) -> i64:
+    r.items[1].n = 50
+    if k % 3 == 0:
+        r = mk(k)
+        return r.a + r.items[1].n
+    if k % 3 == 1: return r.items[1].n
+    r.d["z"] = 4
+    r.d.len() + r.xs.len()
+fn in_loop(r: Rec, k: i64) -> i64:
+    var t = 0
+    for i in 0..3:
+        r = mk(i + k)
+        t = t + r.xs[1]
+    t
+fn from_other(r: Rec, o: Rec) -> i64:
+    r = o
+    r.items[0].n = 90
+    r.xs[0] + o.items[0].n
+fn main() -> i64:
+    val r = mk(1)
+    val o = mk(2)
+    var t = 0
+    for i in 0..300: t = t + whole(r, i) + maybe_whole(r, i) + in_loop(r, i) + from_other(r, o)
+    print "{t} {r.a} {r.b} {r.xs[0]} {r.xs.len()} {r.items[0].n} {r.items[1].n} {r.d.len()} {o.items[0].n} {o.xs[0]}"
+    0
+"""
+
+val EXPECTED = "263350 1 b1 1 2 1 2 1 2 2"
+
+fn output_with_rc(level: text) -> text:
+    val had = env_has("SIMPLE_NATIVE_TEXT_RC")
+    val prev = env_get("SIMPLE_NATIVE_TEXT_RC")
+    if level == "": env_unset("SIMPLE_NATIVE_TEXT_RC") else: env_set("SIMPLE_NATIVE_TEXT_RC", level)
+    val out = native_program_output(REPLACED_SOURCE, "struct_param_replaced_rc" + level)
+    if had: env_set("SIMPLE_NATIVE_TEXT_RC", prev) else: env_unset("SIMPLE_NATIVE_TEXT_RC")
+    out.trim()
+
+describe "a struct parameter replaced as a whole":
+    if host_os() != "linux":
+        skip("runs with RC=3 and without", "native_program_output uses Linux linker flags")
+    else:
+        it "runs with RC=3":
+            expect(output_with_rc("3")).to_equal(EXPECTED)
+
+        it "runs without RC":
+            expect(output_with_rc("")).to_equal(EXPECTED)

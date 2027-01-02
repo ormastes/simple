@@ -1,0 +1,207 @@
+# @req REQ-BUG-NATIVE-SPEC-MATCHER-AGGREGATE-EQ
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_structs_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/80.driver/driver_surface_call_origin_rows_v1.spl
+#
+# Native multi-module soundness & exit-free verification for cross-module
+# entry-copy callee summaries transported via SurfaceCalleeSummaryRowsV1.
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.driver.driver_surface_call_origin_rows_v1.{
+    surface_call_origin_rows_capture_v1,
+    surface_param_rows_capture_v1,
+    surface_callee_summary_rows_capture_v1
+}
+use test.helpers.native_program_run.{native_ir_output, native_program_settings}
+
+val STYLE_MOD_SRC = """
+struct Rgb:
+    r: i64
+    g: i64
+    b: i64
+
+struct Style:
+    fg: i64
+    name: text
+    rgb: Rgb
+
+class MutBox:
+    n: i64
+
+var _saved_fg: i64 = -1
+var _saved_style: Style = Style(fg: 0, name: "init", rgb: Rgb(r: 0, g: 0, b: 0))
+
+pub fn render_style(content: text, s: Style) -> text:
+    content + ":" + s.name + ":" + (s.fg + s.rgb.r).to_text()
+
+pub fn mutate_local_copy(s: Style) -> i64:
+    var local = s
+    local.fg = 99
+    local.fg
+
+pub fn store_global_copy(s: Style) -> i64:
+    _saved_style = s
+    _saved_fg = s.fg
+    _saved_fg
+
+pub fn read_saved_name() -> text:
+    _saved_style.name + ":" + _saved_style.fg.to_text() + ":" + _saved_style.rgb.g.to_text()
+
+pub fn leaf_name(s: Style) -> text:
+    s.name
+
+pub fn mutate_mut_param(mut s: Style) -> i64:
+    s.fg = 77
+    s.fg
+
+pub fn mutate_class_param(b: MutBox) -> i64:
+    b.n = 55
+    b.n
+
+pub me bump_pub(w: Style, v: i64) -> i64:
+    w.fg = w.fg + v
+    w.fg
+
+pub me bump_with_copy(w: Style, extra: Style) -> i64:
+    w.fg = w.fg + extra.fg
+    w.fg
+"""
+
+val CALLER_MOD_SRC = """
+use style_mod.{Rgb, Style, MutBox, render_style, mutate_local_copy, store_global_copy, read_saved_name, leaf_name, mutate_mut_param, mutate_class_param, bump_pub, bump_with_copy}
+
+fn paint_wrapper(content: text, s: Style) -> text:
+    render_style(content, s)
+
+fn relay_mutate_copy(s: Style) -> i64:
+    mutate_local_copy(s)
+
+fn relay_store_global(s: Style) -> i64:
+    store_global_copy(s)
+
+fn relay_leaf_name(s: Style) -> text:
+    leaf_name(s)
+
+fn main() -> i64:
+    val base = Style(fg: 12, name: "ok", rgb: Rgb(r: 3, g: 7, b: 9))
+    var acc = 0
+    var i = 0
+    while i < 200:
+        val line = paint_wrapper("x", base)
+        if i == 0:
+            print line
+        acc = acc + line.len()
+        i = i + 1
+    val m1 = relay_mutate_copy(base)
+    print "mut_copy={m1}|base={base.fg}"
+    val g1 = relay_store_global(base)
+    print "global={g1}|saved={read_saved_name()}"
+    val ln = relay_leaf_name(base)
+    print "leaf={ln}"
+    var mb = Style(fg: 5, name: "m", rgb: Rgb(r: 1, g: 2, b: 3))
+    val mm = mutate_mut_param(mb)
+    print "mut_param={mm}|after={mb.fg}"
+    val bx = MutBox(n: 1)
+    val cm = mutate_class_param(bx)
+    print "class_param={cm}|after={bx.n}"
+    var fw = Style(fg: 10, name: "free_me", rgb: Rgb(r: 4, g: 5, b: 6))
+    val fm1 = bump_pub(fw, 25)
+    val fm2 = bump_with_copy(fw, base)
+    print "free_me={fm1}:{fm2}|after={fw.fg}:{fw.name}"
+    val fw_lit = Style(fg: 4, name: "lit_me", rgb: Rgb(r: 1, g: 2, b: 3))
+    val fm3 = bump_pub(fw_lit, 9)
+    print "free_me_lit={fm3}"
+    print "acc={acc}"
+    0
+"""
+
+fn build_xmod_surface_test(binary_name: text) -> (text, text):
+    val log = Logger(level: 0)
+    val ast_style = parse_full_frontend(STYLE_MOD_SRC, "style_mod.spl", "style_mod", log)
+    val ast_caller = parse_full_frontend(CALLER_MOD_SRC, "caller_mod.spl", "caller_mod", log)
+    var mods: Dict<text, ParserModule> = {}
+    mods["style_mod"] = ast_style
+    mods["caller_mod"] = ast_caller
+    val files = [
+        SourceFile(path: "style_mod.spl", module_name: "style_mod", content: STYLE_MOD_SRC),
+        SourceFile(path: "caller_mod.spl", module_name: "caller_mod", content: CALLER_MOD_SRC)
+    ]
+    val surfaces = module_surfaces_from_modules(mods, files).unwrap()
+    val origin_rows = surface_call_origin_rows_capture_v1(surfaces)
+    val param_rows = surface_param_rows_capture_v1(surfaces)
+    val summary_rows = surface_callee_summary_rows_capture_v1(surfaces)
+
+    var hl_style = hirlowering_for_module("style_mod", surfaces)
+    val hir_style: HirModule = hl_style.lower_module(ast_style)
+    var hl_caller = hirlowering_for_module("caller_mod", surfaces)
+    val hir_caller: HirModule = hl_caller.lower_module(ast_caller)
+
+    var only_style: Dict<text, HirModule> = {}
+    only_style["style_mod"] = hir_style
+    var ml_style = MirLowering.new_for_target(
+        hir_style.symbols,
+        driver_mir_target_context(driver_core_compile_options_default()))
+    ml_style.use_build_settings(native_program_settings(false))
+    ml_style.prescan_module_struct_names(only_style, "style_mod")
+    val mir_style = ml_style.lower_module(hir_style, [], false)
+    var llvm_style = MirToLlvm.create("style_mod", CodegenTarget.Host, None)
+    val ir_style = llvm_style.translate_module(mir_style)
+
+    # Caller lowers with ONLY caller_mod in its HIR map; style_mod metadata arrives
+    # solely through the flat surface rows (mirroring PM3 unit compilation).
+    var only_caller: Dict<text, HirModule> = {}
+    only_caller["caller_mod"] = hir_caller
+    var ml_caller = MirLowering.new_for_target(
+        hir_caller.symbols,
+        driver_mir_target_context(driver_core_compile_options_default()))
+    ml_caller.use_build_settings(native_program_settings(false))
+    # Provide struct layouts (same role as prescan_frozen_provider_modules_v1 in PM3).
+    var layout_map: Dict<text, HirModule> = {}
+    layout_map["style_mod"] = hir_style
+    layout_map["caller_mod"] = hir_caller
+    ml_caller.prescan_module_struct_names(layout_map, "style_mod")
+    ml_caller.prescan_module_struct_names(only_caller, "caller_mod")
+    ml_caller.register_surface_callable_origin_rows_v1(
+        origin_rows.owners, origin_rows.names, origin_rows.externs,
+        origin_rows.methods, origin_rows.statics, origin_rows.unmangled_abis,
+        origin_rows.extern_link_names)
+    ml_caller.register_surface_param_rows_v1(
+        param_rows.owners, param_rows.names, param_rows.param_counts,
+        param_rows.param_names_flat, param_rows.param_defaults_flat)
+    val registered = ml_caller.register_surface_callee_summary_rows_v1(
+        summary_rows.owners, summary_rows.names, summary_rows.is_methods,
+        summary_rows.summary_flags, summary_rows.param_counts,
+        summary_rows.param_type_owners_flat, summary_rows.param_type_names_flat,
+        summary_rows.param_mutable_flat)
+    val mir_caller = ml_caller.lower_module(hir_caller, [], true)
+    var llvm_caller = MirToLlvm.create("caller_mod", CodegenTarget.Host, None)
+    val ir_caller = llvm_caller.translate_module(mir_caller)
+    val out = native_ir_output([ir_style, ir_caller], binary_name)
+    (ir_caller, out + "|reg={registered}")
+
+describe "cross-module SurfaceCalleeSummaryRowsV1 entry-copy freeing":
+    it "frees caller entry copies soundly across value mutation, global store, leaf text return, mut, and class":
+        val (caller_ir, out) = build_xmod_surface_test("xmod_surface_entry_copy_free")
+        expect(caller_ir).to_contain("@rt_free")
+        expect(out).to_contain("x:ok:15\n")
+        expect(out).to_contain("mut_copy=99|base=12\n")
+        expect(out).to_contain("global=12|saved=ok:12:7\n")
+        expect(out).to_contain("leaf=ok\n")
+        expect(out).to_contain("mut_param=77|after=77\n")
+        expect(out).to_contain("class_param=55|after=55\n")
+        expect(out).to_contain("free_me=35:47|after=47:free_me\n")
+        expect(out).to_contain("free_me_lit=13\n")
+        expect(out).to_contain("acc=1400\n")
+        expect(out.contains("|reg=0")).to_equal(false)

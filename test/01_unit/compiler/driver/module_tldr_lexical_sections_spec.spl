@@ -65,7 +65,7 @@ describe "TLDR sections respect multiline string ownership":
             case Err(error): fail("private cache setup failed: " + error)
         val source = "\"\"\"\nclass Phantom:\n    fake: text\n\"\"\"\nclass Live:\n    actual: i64\n"
         val current = tldr_summary_produce_v1("owner", source)
-        val old = current.replace("tldr-summary-v1.11\n", "tldr-summary-v1.10\n")
+        val old = current.replace("tldr-summary-v1.13\n", "tldr-summary-v1.12\n")
         val path = tldr_summary_path_v1(root, "owner")
         val published = tldr_summary_publish_v1(path, old)
         val old_rejected = tldr_summary_parse_v1(file_read(path)).is_none()
@@ -76,10 +76,30 @@ describe "TLDR sections respect multiline string ownership":
         expect(published).to_equal(true)
         expect(old_rejected).to_equal(true)
         expect(regenerated.is_some()).to_equal(true)
-        expect(disk.starts_with("tldr-summary-v1.11\n")).to_equal(true)
+        expect(disk.starts_with("tldr-summary-v1.13\n")).to_equal(true)
         expect(unit_tldr_required_nominals_v1(regenerated.unwrap())).to_equal(["class Live"])
         expect(removed_file).to_equal(true)
         expect(removed_root).to_equal(true)
+
+    it "does not read a prior-version summary whose impl row lost the body of an untyped member":
+        val root = match secure_temp_dir(temp_dir(), "tldr-untyped-member-spec-"):
+            case Ok(path): path
+            case Err(error): fail("private cache setup failed: " + error)
+        val source = "class Box:\n    value: i64\n\nimpl Box:\n    fn total():\n        self.value\n    fn typed() -> i64:\n        2\n"
+        val current = tldr_summary_produce_v1("owner", source)
+        val bodyless = current.replace("    fn total():\n        self.value\n", "    fn total():\n")
+        val path = tldr_summary_path_v1(root, "owner")
+        val published = tldr_summary_publish_v1(path, bodyless.replace("tldr-summary-v1.13\n", "tldr-summary-v1.12\n"))
+        val rows = tldr_summary_ensure_v1(root, "owner", source).unwrap()
+        val removed_file = file_delete(path)
+        val removed_root = dir_remove(root, false)
+        expect(published).to_equal(true)
+        expect(bodyless == current).to_equal(false)
+        expect(rows.contains("impl|impl Box:\n    fn total():\n        self.value\n    fn typed() -> i64:")).to_equal(true)
+        expect(module_surface_tldr_reject_reason_v1("owner", rows)).to_equal("")
+        val old_rows = ["impls|impl Box:", "impl|impl Box:\n    fn total():\n    fn typed() -> i64:"]
+        expect(module_surface_tldr_reject_reason_v1("owner", old_rows)).to_equal("untyped-member")
+        expect(removed_file and removed_root).to_equal(true)
 
     it "extracts scoped pub(...) visibility declarations and multiline headers without fallbacks":
         val source = "pub fn public_fn() -> i64:\n    0\n\npub(package) class PkgClass:\n    x: i64\n\npub(package) struct PkgStruct:\n    y: i64\n\npub(package) enum PkgEnum:\n    A\n    B\n\npub(package) fn multi_arg(\n    a: i64,\n    b: text\n) -> Result<(), text>:\n    Ok(())\n\npub(package) extern fn raw_hook(x: i64)\n\npub(friend) fn friend_fn() -> i64:\n    1\n\npub(peer) fn peer_fn() -> i64:\n    2\n\npub(up) val UP_CONST: i64 = 3\n\npub(crate) fn crate_fn() -> i64:\n    4\n\npub(super) fn super_fn() -> i64:\n    5\n\nimpl PkgClass:\n    pub(package) me bump() -> i64:\n        self.x + 1\n    pub(package) static fn reset() -> i64:\n        0\n"

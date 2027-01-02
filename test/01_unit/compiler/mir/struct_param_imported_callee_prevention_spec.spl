@@ -1,0 +1,446 @@
+# @cover src/compiler/50.mir/_MirLowering/struct_param_read_only_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/struct_param_harmless_callees_v1.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+"""
+# Soundness prevention: global-mutating, alias-returning, `me`, shadowed-wrapper, body-pruned, unit-scoped, `HirExprKind.Block`, and 3-hop same-named struct collisions
+
+Prevention spec for `struct_param_copied_when_callee_is_imported_2026-12-31`:
+verifies that `rsf_param_is_container_read_only_v1` and M6 value-struct
+materialization strictly preserve by-value caller/snapshot isolation and memory
+safety across:
+  1. Imported function mutates its own module global (`g_imp_counter`)
+  2. Imported function mutates a shared global (`shared.g_scope.values[0].num = 888`)
+     aliased with the reader's `Scope` argument (snapshot isolation check!)
+  3. Imported function stashes a struct entry into a global list (`g_stash.push(q)`)
+  4. Imported function returns a non-fresh parameter alias (`id_qty`, `pick_first`)
+     pushed onto `stack` and mutated
+  5. Imported `me` method (`bump_me`) or non-`me` imported method that mutates a global
+  6. Explicit `Ok(s.values[0])`, `Some(s.values[0])`, or `return if flag: s.values[0] else: ...`
+     escaping an uncopied mutable struct alias
+  7. User-defined `fn Ok(x)` shadowing builtin `Ok` that mutates a global
+  8. Interface-only body-pruned provider `HirModule` (`hir_module_interface_only_v1`)
+     where imported function bodies were stripped to empty placeholder blocks
+  9. `cur = do: s.values[0]` and desugared `cur = match tag: case "fresh": Quantity(...) case _: s.values[0]`
+     (`HirExprKind.Block` tail-place materialization preventing caller mutation and heap UAF)
+ 10. Unit-scoped / incremental file-worker MIR lowering (`MirLowering.mir_unit_scoped = true`)
+     failing closed without inspecting cross-module `provider_method_modules` bodies
+ 11. Two same-named structs (`coll_mod_a::Quantity` harmless vs `coll_mod_b::Quantity` global-mutating)
+     across a 3-hop method chain (`a.step1().step2().eval()`) never falling back to bare `"Quantity::eval"`
+"""
+
+# @tag: unit, compiler, mir
+
+use std.spec.{describe, it, expect, step}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_definitions.{HirModule}
+use compiler.hir.module_initialization_order.{imported_module_statements_as_initializers}
+use compiler.driver.driver_mir_shard_hir_residency_v1.{hir_module_interface_only_v1}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_data.{MirInstKind, MirOperandKind, MirConstValue, MirModule, MirFunction, AggregateKind}
+use test.helpers.native_program_run.{native_program_settings}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val SHARED_SRC = """
+pub struct Quantity:
+    num: i64
+    den: i64
+
+pub struct Scope:
+    at: Dict<text, i64>
+    values: [Quantity]
+
+pub var g_scope: Scope = Scope(at: {}, values: [])
+pub var g_stash: [Quantity] = []
+"""
+
+val BAD_IMP_SRC = """
+use shared.{Quantity, Scope, g_scope, g_stash}
+
+var g_imp_counter: i64 = 0
+
+impl Quantity:
+    pub me bump_me():
+        self.num = self.num + 50
+
+    pub fn clobber_shared_method() -> i64:
+        g_scope.values[0].num = 777
+        self.num
+
+pub fn bump_mutates_own_global(k: i64) -> i64:
+    g_imp_counter = g_imp_counter + 1
+    k + g_imp_counter
+
+pub fn bump_mutates_shared_global(k: i64) -> i64:
+    g_scope.values[0].num = 888
+    k + 1
+
+pub fn stash_qty(q: Quantity) -> i64:
+    g_stash.push(q)
+    q.num
+
+pub fn id_qty(q: Quantity) -> Quantity:
+    q
+
+pub fn pick_first(s: Scope) -> Quantity:
+    s.values[0]
+
+pub fn harmless_bump(k: i64) -> i64:
+    k + 1
+"""
+
+val PREV_MAIN_SRC = """
+use shared.{Quantity, Scope, g_scope, g_stash}
+use bad_imp.{
+    bump_mutates_own_global,
+    bump_mutates_shared_global,
+    stash_qty,
+    id_qty,
+    pick_first,
+    harmless_bump
+}
+
+fn calls_own_global_mut_import(s: Scope) -> i64:
+    s.values[0].num + bump_mutates_own_global(0)
+
+fn calls_shared_global_mut_import(s: Scope) -> i64:
+    val before = s.values[0].num
+    val _ = bump_mutates_shared_global(0)
+    val after = s.values[0].num
+    before * 1000 + after
+
+fn calls_stashing_import(s: Scope) -> i64:
+    stash_qty(s.values[0])
+
+fn pushes_imported_non_fresh_id(s: Scope) -> i64:
+    var stack: [Quantity] = []
+    stack.push(id_qty(s.values[0]))
+    stack[0].num = 99
+    s.values[0].num + stack[0].num
+
+fn pushes_imported_pick_first(s: Scope) -> i64:
+    var stack: [Quantity] = []
+    stack.push(pick_first(s))
+    stack[0].num = 95
+    s.values[0].num + stack[0].num
+
+fn calls_imported_me_method(s: Scope) -> i64:
+    s.values[0].bump_me()
+    s.values[0].num
+
+fn calls_imported_global_mut_method(s: Scope) -> i64:
+    val before = s.values[0].num
+    val _ = s.values[0].clobber_shared_method()
+    val after = s.values[0].num
+    before * 1000 + after
+
+fn returns_ok_uncopied_alias(s: Scope) -> Result<Quantity, text>:
+    Ok(s.values[0])
+
+fn returns_some_uncopied_alias(s: Scope) -> Option<Quantity>:
+    Some(s.values[0])
+
+fn returns_if_uncopied_alias(s: Scope, flag: bool) -> Quantity:
+    if flag: s.values[0] else: Quantity(num: 0, den: 1)
+
+fn assigns_do_block_place(s: Scope) -> i64:
+    var cur = Quantity(num: 1, den: 1)
+    cur = do:
+        s.values[0]
+    cur.num = 999
+    s.values[0].num + cur.num + harmless_bump(0)
+
+fn assigns_desugared_match_place(s: Scope, tag: text) -> i64:
+    var cur = Quantity(num: 1, den: 1)
+    cur = match tag:
+        case "fresh": Quantity(num: 2, den: 1)
+        case _: s.values[0]
+    cur.num = 888
+    s.values[0].num + cur.num + harmless_bump(0)
+
+fn main():
+    g_scope = Scope(at: {}, values: [])
+    g_scope.at["a"] = 0
+    g_scope.values.push(Quantity(num: 10, den: 1))
+
+    print "own_global {calls_own_global_mut_import(g_scope)}"
+    print "shared_snap {calls_shared_global_mut_import(g_scope)} global_now={g_scope.values[0].num}"
+
+    g_scope.values[0].num = 10
+    print "id_iso {pushes_imported_non_fresh_id(g_scope)} caller={g_scope.values[0].num}"
+    print "pick_iso {pushes_imported_pick_first(g_scope)} caller={g_scope.values[0].num}"
+    print "me_iso {calls_imported_me_method(g_scope)} caller={g_scope.values[0].num}"
+    print "method_snap {calls_imported_global_mut_method(g_scope)} global_now={g_scope.values[0].num}"
+
+    g_scope.values[0].num = 10
+    val _ = calls_stashing_import(g_scope)
+    g_stash[0].num = 444
+    print "stash_iso caller={g_scope.values[0].num} stashed={g_stash[0].num}"
+
+    val ok_q = match returns_ok_uncopied_alias(g_scope):
+        case Ok(q): q
+        case Err(_): Quantity(num: -1, den: 1)
+    g_scope.values[0].num = 333
+    print "ok_alias_iso got={ok_q.num} caller={g_scope.values[0].num}"
+
+    g_scope.values[0].num = 10
+    val some_q = returns_some_uncopied_alias(g_scope) ?? Quantity(num: -1, den: 1)
+    g_scope.values[0].num = 222
+    print "some_alias_iso got={some_q.num} caller={g_scope.values[0].num}"
+
+    g_scope.values[0].num = 10
+    val if_q = returns_if_uncopied_alias(g_scope, true)
+    g_scope.values[0].num = 111
+    print "if_alias_iso got={if_q.num} caller={g_scope.values[0].num}"
+
+    g_scope.values[0].num = 10
+    val db1 = assigns_do_block_place(g_scope)
+    val db2 = assigns_do_block_place(g_scope)
+    print "do_block_iso r1={db1} r2={db2} caller={g_scope.values[0].num}"
+
+    val mb1 = assigns_desugared_match_place(g_scope, "alias")
+    val mb2 = assigns_desugared_match_place(g_scope, "alias")
+    val mb3 = assigns_desugared_match_place(g_scope, "fresh")
+    print "match_block_iso r1={mb1} r2={mb2} fresh={mb3} caller={g_scope.values[0].num}"
+"""
+
+val SHADOWED_OK_SRC = """
+struct Quantity:
+    num: i64
+    den: i64
+
+struct Scope:
+    at: Dict<text, i64>
+    values: [Quantity]
+
+var g_shadow_flag: i64 = 0
+
+fn Ok(x: i64) -> i64:
+    g_shadow_flag = g_shadow_flag + 1
+    x
+
+fn reader_calls_shadowed_ok(s: Scope) -> i64:
+    Ok(s.values[0].num)
+"""
+
+val PRUNED_CONSUMER_SRC = """
+use shared.{Quantity, Scope}
+use bad_imp.{harmless_bump}
+
+fn reader_over_pruned_provider(s: Scope) -> i64:
+    var stack: [Quantity] = []
+    stack.push(s.values[0])
+    stack[0].num + harmless_bump(0)
+"""
+
+val COLL_MOD_B_SRC = """
+pub var g_mod_b_mutations: i64 = 0
+
+pub struct Quantity:
+    num: i64
+    den: i64
+
+impl Quantity:
+    pub fn eval() -> i64:
+        g_mod_b_mutations = g_mod_b_mutations + 1
+        self.num + g_mod_b_mutations
+"""
+
+val COLL_MOD_A_SRC = """
+use coll_mod_b.{Quantity as BQuantity}
+
+pub struct Quantity:
+    num: i64
+    den: i64
+
+pub struct ScopeA:
+    at: Dict<text, i64>
+    values: [Quantity]
+
+impl Quantity:
+    pub fn eval() -> i64:
+        self.num + 1
+
+    pub fn step1() -> Quantity:
+        Quantity(num: self.num + 2, den: self.den)
+
+    pub fn step2() -> BQuantity:
+        BQuantity(num: self.num + 3, den: self.den)
+"""
+
+val COLL_MAIN_SRC = """
+use coll_mod_b.{g_mod_b_mutations}
+use coll_mod_a.{Quantity, ScopeA}
+
+var g_coll_scope: ScopeA = ScopeA(at: {}, values: [])
+
+fn reader_three_hop_same_name(s: ScopeA) -> i64:
+    var stack: [Quantity] = []
+    stack.push(s.values[0])
+    val a = stack[0]
+    a.eval() + a.step1().step2().eval()
+
+fn main():
+    g_coll_scope = ScopeA(at: {}, values: [])
+    g_coll_scope.at["k"] = 0
+    g_coll_scope.values.push(Quantity(num: 10, den: 1))
+    val r1 = reader_three_hop_same_name(g_coll_scope)
+    val r2 = reader_three_hop_same_name(g_coll_scope)
+    print "coll_3hop r1={r1} r2={r2} b_mut={g_mod_b_mutations} caller={g_coll_scope.values[0].num}"
+"""
+
+fn lower_multi_mir(names: [text], srcs: [text], prune_non_entry: bool, unit_scoped: bool = false) -> MirModule:
+    var parsed_mods: Dict<text, ParserModule> = {}
+    var files: [SourceFile] = []
+    var i = 0
+    while i < names.len():
+        val mname = names[i]
+        val path = mname + ".spl"
+        val parsed = parse_full_frontend(srcs[i], path, mname, Logger(level: 0))
+        parsed_mods[mname] = if i + 1 < names.len(): imported_module_statements_as_initializers(parsed) else: parsed
+        files.push(SourceFile(path: path, content: srcs[i], module_name: mname))
+        i = i + 1
+    val surfaces = module_surfaces_from_modules(parsed_mods, files).unwrap()
+    var hirs: [HirModule] = []
+    var closure: Dict<text, HirModule> = {}
+    i = 0
+    while i < names.len():
+        val mname = names[i]
+        var hl = hirlowering_for_module(mname, surfaces)
+        var hir = hl.lower_module(parsed_mods[mname])
+        if prune_non_entry and i + 1 < names.len():
+            val (projected, _) = hir_module_interface_only_v1(hir, false)
+            hir = projected
+        hirs.push(hir)
+        closure[mname] = hir
+        i = i + 1
+    val main_hir = hirs[names.len() - 1]
+    var lowering = MirLowering.new(main_hir.symbols)
+    lowering.use_build_settings(native_program_settings(false))
+    lowering.mir_unit_scoped = unit_scoped
+    for mname in names:
+        lowering.prescan_module_struct_names(closure, mname)
+    lowering.prescan_literal_lend_closure_v1(closure)
+    lowering.lower_module(main_hir, hirs, true)
+
+fn clone_helpers_called(mfn: MirFunction) -> [text]:
+    """A struct clone is made in place or in a shared `__simple_m6_clone_*` function: one name for each call of one."""
+    var names: [text] = []
+    for blk in mfn.blocks:
+        for inst in blk.instructions:
+            match inst.kind:
+                case MirInstKind.Call(_, func_op, _):
+                    match func_op.kind:
+                        case MirOperandKind.Const(MirConstValue.Str(name), _):
+                            if name.starts_with("__simple_m6_clone_"):
+                                names.push(name)
+                        case _: ()
+                case _: ()
+    names
+
+fn count_mir_calls(mir: MirModule, fn_name: text, callee_name: text) -> i64:
+    var count = -1
+    for mfn in mir.functions.values():
+        if mfn.name == fn_name or mfn.name.ends_with(".{fn_name}") or mfn.name.ends_with("__{fn_name}") or mfn.name.ends_with("::{fn_name}"):
+            count = 0
+            for blk in mfn.blocks:
+                for inst in blk.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, func_op, _):
+                            match func_op.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == callee_name:
+                                        count = count + 1
+                                case _: ()
+                        case _: ()
+            for helper in clone_helpers_called(mfn):
+                count = count + count_mir_calls(mir, helper, callee_name)
+    count
+
+fn count_mir_struct_aggregates(mir: MirModule, fn_name: text) -> i64:
+    var count = -1
+    for mfn in mir.functions.values():
+        if mfn.name == fn_name or mfn.name.ends_with(".{fn_name}") or mfn.name.ends_with("__{fn_name}") or mfn.name.ends_with("::{fn_name}"):
+            count = 0
+            for blk in mfn.blocks:
+                for inst in blk.instructions:
+                    match inst.kind:
+                        case MirInstKind.Aggregate(_, AggregateKind.Struct(_), _):
+                            count = count + 1
+                        case _: ()
+            for helper in clone_helpers_called(mfn):
+                count = count + count_mir_struct_aggregates(mir, helper)
+    count
+
+describe "unsafe imported callees, alias-escaping wrappers/conditionals, and body-pruned providers keep struct-param copies":
+    it "retains entry container deep-copies in MIR for every mutating or alias-escaping cross-module form and materializes Block place copies":
+        step("Check rt_dict_new > 0 across all 10 unsafe cross-module / wrapper / conditional forms and struct Aggregate copies on Block assignments")
+        val mir = lower_multi_mir(["shared", "bad_imp", "main"], [SHARED_SRC, BAD_IMP_SRC, PREV_MAIN_SRC], false)
+        for fn_name in [
+            "calls_own_global_mut_import",
+            "calls_shared_global_mut_import",
+            "calls_stashing_import",
+            "pushes_imported_non_fresh_id",
+            "pushes_imported_pick_first",
+            "calls_imported_me_method",
+            "calls_imported_global_mut_method",
+            "returns_ok_uncopied_alias",
+            "returns_some_uncopied_alias",
+            "returns_if_uncopied_alias"
+        ]:
+            val dict_clones = count_mir_calls(mir, fn_name, "rt_dict_new")
+            expect(dict_clones).to_be_greater_than(0)
+
+        expect(count_mir_calls(mir, "assigns_do_block_place", "rt_dict_new")).to_equal(0)
+        expect(count_mir_struct_aggregates(mir, "assigns_do_block_place")).to_be_greater_than(1)
+        expect(count_mir_calls(mir, "assigns_desugared_match_place", "rt_dict_new")).to_equal(0)
+        expect(count_mir_struct_aggregates(mir, "assigns_desugared_match_place")).to_be_greater_than(2)
+
+    it "retains entry container deep-copies for shadowed user fn Ok and body-pruned interface-only HIR providers":
+        step("Verify shadowed fn Ok and hir_module_interface_only_v1 stripped bodies fail closed")
+        val shadow_mir = lower_multi_mir(["shadow_main"], [SHADOWED_OK_SRC], false)
+        expect(count_mir_calls(shadow_mir, "reader_calls_shadowed_ok", "rt_dict_new")).to_be_greater_than(0)
+
+        val pruned_mir = lower_multi_mir(["shared", "bad_imp", "pruned_main"], [SHARED_SRC, BAD_IMP_SRC, PRUNED_CONSUMER_SRC], true)
+        expect(count_mir_calls(pruned_mir, "reader_over_pruned_provider", "rt_dict_new")).to_be_greater_than(0)
+
+    it "fails closed in unit-scoped MIR lowering without inspecting imported provider bodies":
+        step("Contrast whole-closure elision against unit-scoped fail-closed behavior on unpruned provider HIR")
+        val whole_mir = lower_multi_mir(["shared", "bad_imp", "pruned_main"], [SHARED_SRC, BAD_IMP_SRC, PRUNED_CONSUMER_SRC], false, false)
+        expect(count_mir_calls(whole_mir, "reader_over_pruned_provider", "rt_dict_new")).to_equal(0)
+
+        val unit_mir = lower_multi_mir(["shared", "bad_imp", "pruned_main"], [SHARED_SRC, BAD_IMP_SRC, PRUNED_CONSUMER_SRC], false, true)
+        expect(count_mir_calls(unit_mir, "reader_over_pruned_provider", "rt_dict_new")).to_be_greater_than(0)
+
+    it "refuses bare method-key fallback for two same-named structs across a 3-hop chain":
+        step("Verify coll_mod_a::Quantity (harmless) vs coll_mod_b::Quantity (global-mutating) on a.step1().step2().eval()")
+        val coll_mir = lower_multi_mir(["coll_mod_b", "coll_mod_a", "coll_main"], [COLL_MOD_B_SRC, COLL_MOD_A_SRC, COLL_MAIN_SRC], false)
+        expect(count_mir_calls(coll_mir, "reader_three_hop_same_name", "rt_dict_new")).to_be_greater_than(0)
+
+        val coll_out = native_modules_output(["coll_mod_b", "coll_mod_a", "coll_main"], [COLL_MOD_B_SRC, COLL_MOD_A_SRC, COLL_MAIN_SRC], "struct_param_3hop_same_name_collision")
+        expect(coll_out).to_equal("coll_3hop r1=27 r2=28 b_mut=2 caller=10\n")
+
+    it "preserves strict by-value caller and snapshot isolation on native LLVM execution":
+        step("Compile and execute the 3-module prevention suite natively including do-block and desugared match place assignments")
+        val out = native_modules_output(["shared", "bad_imp", "main"], [SHARED_SRC, BAD_IMP_SRC, PREV_MAIN_SRC], "struct_param_imported_callee_prevention")
+        expect(out).to_equal([
+            "own_global 11",
+            "shared_snap 10010 global_now=888",
+            "id_iso 109 caller=10",
+            "pick_iso 105 caller=10",
+            "me_iso 60 caller=10",
+            "method_snap 10010 global_now=777",
+            "stash_iso caller=10 stashed=444",
+            "ok_alias_iso got=10 caller=333",
+            "some_alias_iso got=10 caller=222",
+            "if_alias_iso got=10 caller=111",
+            "do_block_iso r1=1010 r2=1010 caller=10",
+            "match_block_iso r1=899 r2=899 fresh=899 caller=10",
+            ""
+        ].join("\n"))

@@ -57,6 +57,7 @@ use compiler.mir._MirLoweringExpr.method_calls_option_result_v1.*
 use compiler.mir._MirLoweringExpr.method_calls_array_ops_v1.*
 use compiler.mir._MirLoweringExpr.method_calls_resolution_v1.*
 use compiler.mir._MirLoweringExpr.method_calls_array_hofs_v1.*
+use compiler.mir._MirLowering.struct_refill_v2.*
 
 struct MirWbLoadedV1:
     base: LocalId
@@ -209,7 +210,8 @@ impl MirLowering:
         var wb_deferred: bool = false
         match receiver.kind:
             case Index(base, index):
-                wb_base = self.lower_expr(base)
+                val base_cow = self.lower_and_unshare_place_info_v1(base)
+                wb_base = base_cow.local
                 if self.local_is_runtime_dict(wb_base):
                     wb_index = self.lower_dict_key(index, Some(base))
                     wb_kind = 3
@@ -240,38 +242,68 @@ impl MirLowering:
                                 if oname != "str" and not self.struct_value_syms.contains(wb_receiver.id):
                                     self.struct_value_syms[wb_receiver.id] = oname
                             case _: ()
+                        self.path_cow_mark_wb_base_v1(wb_receiver.id, base_cow.was_cloned, base_cow.container_depth)
                         wb_deferred = true
                     else:
                         wb_receiver = self.lower_dict_runtime_get(base, wb_base, wb_index)
+                        val cow_d_wb = self.path_cow_unshare_value_v1(wb_receiver, base_cow.was_cloned, base_cow.container_depth, true)
+                        if cow_d_wb.was_cloned:
+                            self.path_cow_writeback_step_v1(3, wb_base, wb_index, 0, cow_d_wb.local)
+                            wb_receiver = cow_d_wb.local
                 elif self.writeback_index_base_is_tuple(wb_base, base):
                     wb_index = self.lower_expr(index)
                     wb_kind = 4
+                    val tup_lit_wb = self.tuple_index_literal(index)
+                    val tup_elem_ty = if tup_lit_wb >= 0: self.path_cow_tuple_member_mir_type_v1(wb_base, tup_lit_wb, receiver) else: receiver_type
                     if defer_read:
                         var wb_b = self.builder
-                        wb_receiver = wb_b.new_temp(receiver_type)
+                        wb_receiver = wb_b.new_temp(tup_elem_ty)
                         self.builder = wb_b
+                        if tup_lit_wb >= 0:
+                            self.mark_native_tuple_projection(wb_receiver, tup_elem_ty)
+                            self.remember_native_tuple_member_hir_type(wb_base, tup_lit_wb, wb_receiver)
                         if receiver.has_type_ and receiver.type_ != None:
-                            self.remember_local_hir_type(wb_receiver.id, receiver.type_, 0, 0)
+                            if self.find_local_hir_type(wb_receiver.id).is_none():
+                                self.remember_local_hir_type(wb_receiver.id, receiver.type_, 0, 0)
                             match receiver.type_.kind:
                                 case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
                                     self.runtime_array_locals[wb_receiver.id] = true
                                 case HirTypeKind.Dict(_, _):
                                     self.runtime_dict_locals[wb_receiver.id] = true
                                 case _: ()
-                        match receiver_type.kind:
+                        match tup_elem_ty.kind:
                             case MirTypeKind.Array(_, _):
                                 self.runtime_array_locals[wb_receiver.id] = true
                             case _: ()
+                        self.path_cow_mark_wb_base_v1(wb_receiver.id, base_cow.was_cloned, base_cow.container_depth)
                         wb_deferred = true
                     else:
-                        var wb_b = self.builder
-                        val wb_ptr = wb_b.emit_gep(
-                            mir_operand_copy(wb_base),
-                            [mir_operand_copy(wb_index)],
-                            MirType.ptr(receiver_type, false)
-                        )
-                        wb_receiver = wb_b.emit_load(mir_operand_copy(wb_ptr), receiver_type)
-                        self.builder = wb_b
+                        if tup_lit_wb >= 0:
+                            if self.any_tuple_views.contains(wb_base.id):
+                                wb_receiver = self.tuple_view_member_v1(wb_base, tup_lit_wb, tup_elem_ty)
+                            else:
+                                var wb_b = self.builder
+                                wb_receiver = wb_b.emit_get_field(mir_operand_copy(wb_base), tup_lit_wb, tup_elem_ty)
+                                self.builder = wb_b
+                            self.mark_native_tuple_projection(wb_receiver, tup_elem_ty)
+                            self.remember_native_tuple_member_hir_type(wb_base, tup_lit_wb, wb_receiver)
+                            val cow_tl_wb = self.path_cow_unshare_value_v1(wb_receiver, base_cow.was_cloned, base_cow.container_depth, false)
+                            if cow_tl_wb.was_cloned:
+                                self.path_cow_writeback_step_v1(2, wb_base, LocalId(id: 0), tup_lit_wb, cow_tl_wb.local)
+                                wb_receiver = cow_tl_wb.local
+                        else:
+                            var wb_b = self.builder
+                            val wb_ptr = wb_b.emit_gep(
+                                mir_operand_copy(wb_base),
+                                [mir_operand_copy(wb_index)],
+                                MirType.ptr(receiver_type, false)
+                            )
+                            wb_receiver = wb_b.emit_load(mir_operand_copy(wb_ptr), receiver_type)
+                            self.builder = wb_b
+                            val cow_t_wb = self.path_cow_unshare_value_v1(wb_receiver, base_cow.was_cloned, base_cow.container_depth, false)
+                            if cow_t_wb.was_cloned:
+                                self.path_cow_writeback_step_v1(4, wb_base, wb_index, 0, cow_t_wb.local)
+                                wb_receiver = cow_t_wb.local
                 else:
                     wb_index = self.lower_expr(index)
                     wb_kind = 1
@@ -286,6 +318,7 @@ impl MirLowering:
                             if not wb_float_receiver:
                                 self.mark_runtime_value_local(wb_receiver.id)
                             self.remember_array_index_projection_provenance(wb_base, wb_receiver)
+                            self.path_cow_mark_wb_base_v1(wb_receiver.id, base_cow.was_cloned, base_cow.container_depth)
                             wb_deferred = true
                         else:
                             val wb_base_hir = if base.has_type_ and base.type_ != None: Some(base.type_) else: self.find_local_hir_type(wb_base.id)
@@ -303,11 +336,16 @@ impl MirLowering:
                             else:
                                 self.mark_runtime_value_local(wb_receiver.id)
                             self.remember_array_index_projection_provenance(wb_base, wb_receiver)
+                            val cow_a_wb = self.path_cow_unshare_value_v1(wb_receiver, base_cow.was_cloned, base_cow.container_depth, false)
+                            if cow_a_wb.was_cloned:
+                                self.path_cow_writeback_step_v1(1, wb_base, wb_index, 0, cow_a_wb.local)
+                                wb_receiver = cow_a_wb.local
                     else:
                         if defer_read:
                             var wb_b = self.builder
                             wb_receiver = wb_b.new_temp(receiver_type)
                             self.builder = wb_b
+                            self.path_cow_mark_wb_base_v1(wb_receiver.id, base_cow.was_cloned, base_cow.container_depth)
                             wb_deferred = true
                         else:
                             var wb_b = self.builder
@@ -319,20 +357,123 @@ impl MirLowering:
                             wb_receiver = wb_b.emit_load(mir_operand_copy(wb_ptr), receiver_type)
                             self.builder = wb_b
             case Field(base, field_name, resolved):
-                wb_base = self.option_record_receiver_payload_v1(base, self.lower_expr(base))
+                val base_cow_f = self.lower_and_unshare_place_info_v1(base)
+                wb_base = self.option_record_receiver_payload_v1(base, base_cow_f.local)
                 wb_field_idx = self.resolve_field_index(base, wb_base, field_name, resolved)
                 wb_kind = 2
+                var gen_wb_hir: HirType? = None
+                var gen_wb_mir = receiver_type
+                var gen_wb_nested = ""
+                val wb_owner_opt = self.resolve_base_struct_name(base, wb_base)
+                val wb_owner: text = wb_owner_opt ?? ""
+                if wb_owner != "":
+                    val wb_bare_tp = self.generic_field_param_name(wb_owner, wb_field_idx)
+                    if wb_bare_tp != "" or self.generic_field_is_over_param(wb_owner, wb_field_idx):
+                        var wb_gen_resolved = false
+                        if val sub_h = self.generic_instance_field_substituted(wb_owner, wb_base, wb_field_idx):
+                            val (sm, sn) = self.instance_field_mir_type(sub_h)
+                            wb_gen_resolved = true
+                            gen_wb_hir = Some(sub_h)
+                            gen_wb_mir = sm
+                            gen_wb_nested = sn
+                        if not wb_gen_resolved and wb_bare_tp != "":
+                            val (gfr, gft, gfn) = self.generic_instance_field_type(wb_owner, wb_base, wb_field_idx)
+                            if gfr:
+                                wb_gen_resolved = true
+                                gen_wb_mir = gft
+                                gen_wb_nested = gfn
+                                gen_wb_hir = self.generic_instance_field_hir_arg(wb_owner, wb_base, wb_field_idx)
+                        if not wb_gen_resolved:
+                            val st_h: HirType? = if self.generic_instance_field_is_open_v1(wb_owner, wb_base, wb_field_idx): None else: self.instance_field_stamp(receiver)
+                            if val st_t = st_h:
+                                val (stm, stn) = self.instance_field_mir_type(st_t)
+                                wb_gen_resolved = true
+                                gen_wb_hir = Some(st_t)
+                                gen_wb_mir = stm
+                                gen_wb_nested = stn
                 if defer_read:
                     var wb_b = self.builder
-                    wb_receiver = wb_b.new_temp(receiver_type)
+                    wb_receiver = wb_b.new_temp(gen_wb_mir)
                     self.builder = wb_b
                     self.remember_field_projection_provenance(base, wb_base, wb_field_idx, wb_receiver)
+                    if gen_wb_nested != "":
+                        val rgn = self.declared_struct_layout_key(gen_wb_nested)
+                        self.struct_value_syms[wb_receiver.id] = if rgn != "" and self.struct_field_order.has(rgn): rgn else: gen_wb_nested
+                    if val gh = gen_wb_hir:
+                        self.remember_local_hir_type(wb_receiver.id, gh, 0, 0)
+                        self.mark_instance_field_local(wb_receiver, gh)
+                    else:
+                        match gen_wb_mir.kind:
+                            case MirTypeKind.Array(gwe, _) | MirTypeKind.Slice(gwe):
+                                self.runtime_array_locals[wb_receiver.id] = true
+                                self.mark_runtime_value_local(wb_receiver.id)
+                                match gwe.kind:
+                                    case MirTypeKind.Array(_, _) | MirTypeKind.Slice(_):
+                                        self.array_element_struct_syms[wb_receiver.id] = "__runtime_array__"
+                                    case _: ()
+                            case MirTypeKind.Dict(_, _):
+                                self.runtime_dict_locals[wb_receiver.id] = true
+                                self.mark_runtime_value_local(wb_receiver.id)
+                            case _: ()
+                    self.path_cow_mark_wb_base_v1(wb_receiver.id, base_cow_f.was_cloned, base_cow_f.container_depth)
                     wb_deferred = true
                 else:
                     var wb_b = self.builder
-                    wb_receiver = wb_b.emit_get_field(mir_operand_copy(wb_base), wb_field_idx, receiver_type)
+                    wb_receiver = wb_b.emit_get_field(mir_operand_copy(wb_base), wb_field_idx, gen_wb_mir)
                     self.builder = wb_b
                     self.remember_field_projection_provenance(base, wb_base, wb_field_idx, wb_receiver)
+                    if gen_wb_nested != "":
+                        val rgn = self.declared_struct_layout_key(gen_wb_nested)
+                        self.struct_value_syms[wb_receiver.id] = if rgn != "" and self.struct_field_order.has(rgn): rgn else: gen_wb_nested
+                    if val gh = gen_wb_hir:
+                        self.remember_local_hir_type(wb_receiver.id, gh, 0, 0)
+                        self.mark_instance_field_local(wb_receiver, gh)
+                    else:
+                        match gen_wb_mir.kind:
+                            case MirTypeKind.Array(gwe2, _) | MirTypeKind.Slice(gwe2):
+                                self.runtime_array_locals[wb_receiver.id] = true
+                                self.mark_runtime_value_local(wb_receiver.id)
+                                match gwe2.kind:
+                                    case MirTypeKind.Array(_, _) | MirTypeKind.Slice(_):
+                                        self.array_element_struct_syms[wb_receiver.id] = "__runtime_array__"
+                                    case _: ()
+                            case MirTypeKind.Dict(_, _):
+                                self.runtime_dict_locals[wb_receiver.id] = true
+                                self.mark_runtime_value_local(wb_receiver.id)
+                            case _: ()
+                    val cow_f_wb = self.path_cow_unshare_value_v1(wb_receiver, base_cow_f.was_cloned, base_cow_f.container_depth, false)
+                    if cow_f_wb.was_cloned and wb_field_idx >= 0:
+                        self.path_cow_writeback_step_v1(2, wb_base, LocalId(id: 0), wb_field_idx, cow_f_wb.local)
+                        wb_receiver = cow_f_wb.local
+            case TupleIndex(base, tup_idx):
+                val base_cow_ti = self.lower_and_unshare_place_info_v1(base)
+                wb_base = base_cow_ti.local
+                var wb_bi = self.builder
+                wb_index = wb_bi.emit_const_int(tup_idx)
+                self.builder = wb_bi
+                wb_kind = 4
+                val ti_elem_ty = self.path_cow_tuple_member_mir_type_v1(wb_base, tup_idx, receiver)
+                if defer_read:
+                    var wb_b = self.builder
+                    wb_receiver = wb_b.new_temp(ti_elem_ty)
+                    self.builder = wb_b
+                    self.mark_native_tuple_projection(wb_receiver, ti_elem_ty)
+                    self.remember_native_tuple_member_hir_type(wb_base, tup_idx, wb_receiver)
+                    self.path_cow_mark_wb_base_v1(wb_receiver.id, base_cow_ti.was_cloned, base_cow_ti.container_depth)
+                    wb_deferred = true
+                else:
+                    if self.any_tuple_views.contains(wb_base.id):
+                        wb_receiver = self.tuple_view_member_v1(wb_base, tup_idx, ti_elem_ty)
+                    else:
+                        var wb_b = self.builder
+                        wb_receiver = wb_b.emit_get_field(mir_operand_copy(wb_base), tup_idx, ti_elem_ty)
+                        self.builder = wb_b
+                    self.mark_native_tuple_projection(wb_receiver, ti_elem_ty)
+                    self.remember_native_tuple_member_hir_type(wb_base, tup_idx, wb_receiver)
+                    val cow_ti_wb = self.path_cow_unshare_value_v1(wb_receiver, base_cow_ti.was_cloned, base_cow_ti.container_depth, false)
+                    if cow_ti_wb.was_cloned:
+                        self.path_cow_writeback_step_v1(2, wb_base, LocalId(id: 0), tup_idx, cow_ti_wb.local)
+                        wb_receiver = cow_ti_wb.local
             case _: ()
         MirWbPreparedV1(kind: wb_kind, base: wb_base, index: wb_index, field_idx: wb_field_idx, recv: wb_receiver, deferred: wb_deferred)
 
@@ -343,11 +484,12 @@ impl MirLowering:
         AFTER arguments have run, performing bounds checks on array indices."""
         if not wb_deferred or wb_kind == 0:
             return MirWbLoadedV1(base: wb_base, recv: template_recv)
+        val (base_was_cloned, base_depth) = self.path_cow_take_wb_base_v1(template_recv.id)
         val recv_ty = self.local_mir_type_of(template_recv) ?? MirType.i64()
         if wb_kind == 1:
             match receiver.kind:
                 case Index(base, _):
-                    val fresh_base = if _mir_wb_base_is_pure_place_v1(base): self.lower_expr(base) else: wb_base
+                    val fresh_base = if not base_was_cloned and _mir_wb_base_is_pure_place_v1(base): self.lower_expr(base) else: wb_base
                     if self.local_is_runtime_array(fresh_base):
                         val base_hir = if base.has_type_ and base.type_ != None: Some(base.type_) else: self.find_local_hir_type(fresh_base.id)
                         self.emit_bounds_check_for_index(base_hir, fresh_base, wb_index, true)
@@ -368,6 +510,10 @@ impl MirLowering:
                             self.mark_runtime_value_local(loaded.id)
                         self.remember_array_index_projection_provenance(fresh_base, loaded)
                         self.copy_wb_template_provenance_v1(template_recv, loaded)
+                        val cow_a_def = self.path_cow_unshare_value_v1(loaded, base_was_cloned, base_depth, false)
+                        if cow_a_def.was_cloned:
+                            self.path_cow_writeback_step_v1(1, fresh_base, wb_index, 0, cow_a_def.local)
+                            loaded = cow_a_def.local
                         return MirWbLoadedV1(base: fresh_base, recv: loaded)
                     else:
                         var wb_b = self.builder
@@ -385,30 +531,65 @@ impl MirLowering:
             match receiver.kind:
                 case Field(base, _, _):
                     var wb_b = self.builder
-                    val loaded = wb_b.emit_get_field(mir_operand_copy(wb_base), wb_field_idx, recv_ty)
+                    var loaded = wb_b.emit_get_field(mir_operand_copy(wb_base), wb_field_idx, recv_ty)
                     self.builder = wb_b
                     self.remember_field_projection_provenance(base, wb_base, wb_field_idx, loaded)
                     self.copy_wb_template_provenance_v1(template_recv, loaded)
+                    val cow_f_def = self.path_cow_unshare_value_v1(loaded, base_was_cloned, base_depth, false)
+                    if cow_f_def.was_cloned and wb_field_idx >= 0:
+                        self.path_cow_writeback_step_v1(2, wb_base, LocalId(id: 0), wb_field_idx, cow_f_def.local)
+                        loaded = cow_f_def.local
                     return MirWbLoadedV1(base: wb_base, recv: loaded)
                 case _: ()
         elif wb_kind == 3:
             match receiver.kind:
                 case Index(base, _):
-                    val fresh_base = if _mir_wb_base_is_pure_place_v1(base): self.lower_expr(base) else: wb_base
-                    val loaded = self.lower_dict_runtime_get(base, fresh_base, wb_index)
+                    val fresh_base = if not base_was_cloned and _mir_wb_base_is_pure_place_v1(base): self.lower_expr(base) else: wb_base
+                    var loaded = self.lower_dict_runtime_get(base, fresh_base, wb_index)
                     self.copy_wb_template_provenance_v1(template_recv, loaded)
+                    val cow_d_def = self.path_cow_unshare_value_v1(loaded, base_was_cloned, base_depth, true)
+                    if cow_d_def.was_cloned:
+                        self.path_cow_writeback_step_v1(3, fresh_base, wb_index, 0, cow_d_def.local)
+                        loaded = cow_d_def.local
                     return MirWbLoadedV1(base: fresh_base, recv: loaded)
                 case _: ()
         elif wb_kind == 4:
+            var wb_tup_lit: i64 = -1
+            match receiver.kind:
+                case Index(_, idx_e):
+                    wb_tup_lit = self.tuple_index_literal(idx_e)
+                case TupleIndex(_, lit_i):
+                    wb_tup_lit = lit_i
+                case _: ()
+            if wb_tup_lit >= 0:
+                var loaded = if self.any_tuple_views.contains(wb_base.id):
+                    self.tuple_view_member_v1(wb_base, wb_tup_lit, recv_ty)
+                else:
+                    var wb_b = self.builder
+                    val got_tl = wb_b.emit_get_field(mir_operand_copy(wb_base), wb_tup_lit, recv_ty)
+                    self.builder = wb_b
+                    got_tl
+                self.mark_native_tuple_projection(loaded, recv_ty)
+                self.remember_native_tuple_member_hir_type(wb_base, wb_tup_lit, loaded)
+                self.copy_wb_template_provenance_v1(template_recv, loaded)
+                val cow_tl_def = self.path_cow_unshare_value_v1(loaded, base_was_cloned, base_depth, false)
+                if cow_tl_def.was_cloned:
+                    self.path_cow_writeback_step_v1(2, wb_base, LocalId(id: 0), wb_tup_lit, cow_tl_def.local)
+                    loaded = cow_tl_def.local
+                return MirWbLoadedV1(base: wb_base, recv: loaded)
             var wb_b = self.builder
             val wb_ptr = wb_b.emit_gep(
                 mir_operand_copy(wb_base),
                 [mir_operand_copy(wb_index)],
                 MirType.ptr(recv_ty, false)
             )
-            val loaded = wb_b.emit_load(mir_operand_copy(wb_ptr), recv_ty)
+            var loaded = wb_b.emit_load(mir_operand_copy(wb_ptr), recv_ty)
             self.builder = wb_b
             self.copy_wb_template_provenance_v1(template_recv, loaded)
+            val cow_t_def = self.path_cow_unshare_value_v1(loaded, base_was_cloned, base_depth, false)
+            if cow_t_def.was_cloned:
+                self.path_cow_writeback_step_v1(4, wb_base, wb_index, 0, cow_t_def.local)
+                loaded = cow_t_def.local
             return MirWbLoadedV1(base: wb_base, recv: loaded)
         elif wb_kind == 5:
             val loaded = self.lower_expr(receiver)
@@ -486,6 +667,11 @@ impl MirLowering:
         """
         if base_hir.has_type_ == true and base_hir.type_ != None:
             match base_hir.type_.kind:
+                case HirTypeKind.Tuple(_):
+                    return true
+                case _: ()
+        if val wb_base_hir = self.find_local_hir_type(wb_base.id):
+            match wb_base_hir.kind:
                 case HirTypeKind.Tuple(_):
                     return true
                 case _: ()
@@ -792,7 +978,7 @@ impl MirLowering:
                                 adapted_elem_fn = self.adapt_erased_typeparam_callable_local_v1(elem, slot_elem_check)
                             local = if adapted_elem_fn.?:
                                 adapted_elem_fn ?? LocalId(id: 0)
-                            elif slot_elem_is_result:
+                            elif slot_elem_is_result or self.tuple_needs_slot_types_v1(slot_elem_check):
                                 self.lower_expr_for_slot(elem, slot_elem_check)
                             else:
                                 self.lower_expr(elem)
@@ -834,17 +1020,15 @@ impl MirLowering:
                 # #14249 twin: a value struct place the literal REPEATS is snapshotted (a single-mention place
                 # aliases the original and is not owned); the parameter entry copy moves on its last mention
                 # in a returned literal.
-                val elem_before_copy = local
                 val elem_moves_entry = self.array_literal_elem_moves_v1(elements, elem_index)
                 val elem_is_dup = self.array_literal_elem_is_dup_v1(elements, elem_index)
-                local = self.copy_array_literal_place_element_v1(elem, local, elem_moves_entry, elem_is_dup)
-                if not elem_moves_entry and local.id != elem_before_copy.id:
-                    self.rsf_refill_confirm_source_copy_v2(elem.kind)
+                val (ensured_elem, elem_owned_v3) = self.ensure_owned_array_lit_struct_v3(elem, local, elem_moves_entry, elem_is_dup)
+                local = ensured_elem
                 if not elem_moves_entry and self.m6_value_ownership_enabled_v1() and self.local_is_runtime_array(local):
                     local = self.m6_materialize_stored_array_v1(elem, local, None)
                 # The array alone holds the block when it is a snapshot, a moved entry copy, a struct literal or a
                 # plain fresh-struct call result (`array_lit_owned`, read by the fresh-array release).
-                if not (trait_elem_owned or elem_moves_entry or local.id != elem_before_copy.id or self.rsf_fresh_ctor_layout_key_v1(elem) != "" or self.is_plain_fresh_struct_call_v1(elem, local)):
+                if not (trait_elem_owned or elem_owned_v3):
                     all_elements_owned = false
                 if operands.len() == 0:
                     # Bug (array_index_rw native-build failure): `local_mir_type_of`
@@ -1018,7 +1202,7 @@ impl MirLowering:
                 inferred_element_hir = slot
                 observed_element_hir = true
                 complete_element_hir = true
-            elif self.slot_holds_trait_array_v1(slot):
+            elif self.slot_holds_trait_array_v1(slot) or self.tuple_needs_slot_types_v1(slot):
                 inferred_element_hir = slot
                 observed_element_hir = true
                 complete_element_hir = true
@@ -1100,6 +1284,7 @@ impl MirLowering:
         """
         var key_is_char_dict = false
         var key_is_any_dict = false
+        var key_tuple_slot: HirType? = None
         if val dict_expr = receiver:
             if val dict_hir = self.receiver_declared_type(dict_expr):
                 var unwrapped_dict_hir = dict_hir
@@ -1111,12 +1296,16 @@ impl MirLowering:
                     case HirTypeKind.Dict(dk_hir, _):
                         key_is_char_dict = dk_hir.kind == HirTypeKind.Char
                         key_is_any_dict = dk_hir.kind == HirTypeKind.Any or (self.hir_type_is_bare_type_param(dk_hir) and not self.current_fn_is_class_erased_container_method_v1())
+                        if self.tuple_needs_slot_types_v1(dk_hir):
+                            key_tuple_slot = Some(dk_hir)
                     case _: ()
         val key_is_char_lit_expr = match key_expr.kind:
             case HirExprKind.CharLit(_) | HirExprKind.StringLit(_, _): true
             case _: false
         var key_local = if key_is_char_dict and key_is_char_lit_expr:
             self.lower_expr_for_char_slot_v1(key_expr)
+        elif val kt_slot = key_tuple_slot:
+            self.lower_expr_for_slot(key_expr, kt_slot)
         else:
             self.lower_expr(key_expr)
         if val dict_expr = receiver:
@@ -1179,6 +1368,25 @@ impl MirLowering:
         if val dict_local = new_res:
             var collection_operands: [(LocalId, LocalId)] = []
             val retain_collection_operands = collection_literal_keys(entries)
+            var joined_option: HirType? = None
+            var options_as_words = false
+            if not value_context.? and not slot_value.?:
+                if val payload = self.dict_option_payload_v1(entries):
+                    if self.dict_values_join_option_v1(entries, payload):
+                        val opt_hir = HirType(kind: HirTypeKind.Optional(payload), span: payload.span)
+                        joined_option = Some(opt_hir)
+                        value_type = MirType.i64()
+                        inferred_value_hir = opt_hir
+                        observed_value_hir = true
+                        complete_value_hir = true
+                        first_entry = false
+                    else:
+                        options_as_words = true
+                        complete_value_hir = false
+            val effective_opt_slot: HirType? = if val sv_opt = slot_value:
+                if self.is_scalar_optional_type(sv_opt): Some(sv_opt) else: None
+            else:
+                joined_option
             for entry in entries:
                 val (key_expr, value_expr) = entry
                 # Bug (native_dict_keys_iter_index): capture the key's type
@@ -1269,67 +1477,117 @@ impl MirLowering:
                 if effective_any_key:
                     key_for_box = self.box_unit_for_any_v1(key_for_box)
                 val key_local = self.box_struct_or_runtime_value_key_v1(key_for_box, hir_expr_is_tuple_literal_v1(key_expr))
+                var entry_val_expr = value_expr
+                if val opt_slot = effective_opt_slot:
+                    match opt_slot.kind:
+                        case HirTypeKind.Optional(opt_payload):
+                            match opt_payload.kind:
+                                case HirTypeKind.Float(_):
+                                    if self.dict_value_option_payload_v1(entry_val_expr).is_none():
+                                        if val given_num = self.list_element_payload_v1(entry_val_expr):
+                                            match given_num.kind:
+                                                case HirTypeKind.Int(_, _):
+                                                    entry_val_expr = HirExpr(kind: HirExprKind.Cast(entry_val_expr, opt_payload), has_type_: true, type_: opt_payload, span: entry_val_expr.span)
+                                                case _: ()
+                                case _: ()
+                        case _: ()
                 var value_local: LocalId = LocalId(id: 0)
                 if val expected = value_context:
-                    value_local = self.lower_payload_element_v1(expected, value_expr, "enum payload dictionary value type mismatch")
+                    value_local = self.lower_payload_element_v1(expected, entry_val_expr, "enum payload dictionary value type mismatch")
                 elif slot_value.?:
                     val sv: HirType = slot_value.unwrap()
                     if sv.kind == HirTypeKind.Char:
-                        value_local = self.lower_expr_for_char_slot_v1(value_expr)
+                        value_local = self.lower_expr_for_char_slot_v1(entry_val_expr)
                     else:
                         val sv_is_result = match sv.kind:
                             case HirTypeKind.Result(_, _): true
                             case _: false
-                        value_local = if sv_is_result: self.lower_expr_for_slot(value_expr, sv) else: self.lower_expr(value_expr)
+                        value_local = if sv_is_result or self.slot_holds_function_v1(sv) or self.tuple_needs_slot_types_v1(sv): self.lower_expr_for_slot(entry_val_expr, sv) else: self.lower_expr(entry_val_expr)
                 else:
-                    value_local = self.lower_expr(value_expr)
+                    value_local = self.lower_expr(entry_val_expr)
                 if self.fatal_errors_since_v1(errors_before):
                     return self.builder.emit_const_int(0)
                 if val slot = slot_value:
-                    self.check_result_slot_payload_records(value_local, slot, "Result dict value", value_expr.span)
+                    self.check_result_slot_payload_records(value_local, slot, "Result dict value", entry_val_expr.span)
                     value_local = self.tuple_of_any_v1(value_local, slot)
-                    val slot_is_float = match slot.kind:
-                        case HirTypeKind.Float(_): true
-                        case _: false
-                    if self.native_trait_value_type(slot) or slot_is_float:
-                        value_local = self.option_payload_for_slot_v1(value_expr, value_local, slot)
-                        if slot_is_float:
-                            value_local = self.f32_slot_local_v1(value_local, slot)
+                    if slot.kind == HirTypeKind.Any:
+                        if self.scalar_option_handle_type_v1(value_local).is_some():
+                            value_local = self.scalar_option_word_v1(value_local, false)
+                        else:
+                            value_local = self.box_value_for_any_v1(value_local, entry_val_expr)
+                    elif self.is_scalar_optional_type(slot):
+                        value_local = self.scalar_option_slot_word_v1(value_local, slot)
+                    elif self.is_text_optional_type_v1(slot):
+                        value_local = self.scalar_option_word_v1(value_local, false)
+                    else:
+                        val slot_is_float = match slot.kind:
+                            case HirTypeKind.Float(_): true
+                            case _: false
+                        if self.native_trait_value_type(slot) or slot_is_float or hir_type_is_plain_scalar(slot) or slot.kind == HirTypeKind.Str:
+                            value_local = self.option_payload_for_slot_v1(entry_val_expr, value_local, slot, slot_is_float)
+                            if slot_is_float:
+                                value_local = self.f32_slot_local_v1(value_local, slot)
+                elif val j_opt = joined_option:
+                    if self.option_none_locals.contains(value_local.id):
+                        var b_none_dict = self.builder
+                        val nil_word = b_none_dict.emit_const_int(3)
+                        self.builder = b_none_dict
+                        self.nil_locals[nil_word.id] = true
+                        self.mark_runtime_value_local(nil_word.id)
+                        value_local = nil_word
+                    else:
+                        value_local = self.scalar_option_slot_word_v1(value_local, j_opt)
+                elif options_as_words:
+                    if val opt_before = self.scalar_option_handle_type_v1(value_local):
+                        if first_entry and not value_context.?:
+                            match opt_before.kind:
+                                case HirTypeKind.Optional(opt_inner):
+                                    value_type = self.lower_type(opt_inner)
+                                case _: ()
+                            first_entry = false
+                    value_local = self.scalar_option_word_v1(value_local, false)
+                elif not value_context.?:
+                    if val inferred_opt_val = self.scalar_option_handle_type_v1(value_local):
+                        value_local = self.scalar_option_slot_word_v1(value_local, inferred_opt_val)
+                        self.remember_local_hir_type(value_local.id, inferred_opt_val, 0, 0)
+                    elif slot_value.is_none():
+                        value_local = self.scalar_option_word_v1(value_local, false)
+                val dict_val_for_hir = value_local
                 if first_entry:
                     if not value_context.?:
                         value_type = self.local_mir_type_of(value_local) ?? value_type
                     first_entry = false
-                if not value_context.?:
-                    var current_val_hir = self.aggregate_literal_source_type(value_expr, value_local)
+                if not value_context.? and not joined_option.? and not options_as_words:
+                    var current_val_hir = self.aggregate_literal_source_type(entry_val_expr, dict_val_for_hir)
                     match current_val_hir.kind:
                         case HirTypeKind.Infer(_, _) | HirTypeKind.Error:
                             if self.local_is_str(value_local):
                                 current_val_hir = HirType(kind: HirTypeKind.Str, span: Span.empty())
-                            elif val enum_val_hir = self.enum_match_expr_type(value_expr):
+                            elif val enum_val_hir = self.enum_match_expr_type(entry_val_expr):
                                 current_val_hir = enum_val_hir
-                            elif val arr_val_hir = self.array_literal_type_v1(value_expr):
+                            elif val arr_val_hir = self.array_literal_type_v1(entry_val_expr):
                                 current_val_hir = arr_val_hir
                             else:
-                                match value_expr.kind:
+                                match entry_val_expr.kind:
                                     case HirExprKind.IntLit(_, suffix):
                                         if val suffix_name = suffix:
                                             if val suffix_kind = mir_scalar_suffix_type_kind_v1(suffix_name):
-                                                current_val_hir = HirType(kind: suffix_kind, span: value_expr.span)
+                                                current_val_hir = HirType(kind: suffix_kind, span: entry_val_expr.span)
                                         else:
-                                            current_val_hir = HirType(kind: HirTypeKind.Int(64, true), span: value_expr.span)
+                                            current_val_hir = HirType(kind: HirTypeKind.Int(64, true), span: entry_val_expr.span)
                                     case HirExprKind.FloatLit(_, suffix):
                                         if val suffix_name = suffix:
                                             if val suffix_kind = mir_scalar_suffix_type_kind_v1(suffix_name):
-                                                current_val_hir = HirType(kind: suffix_kind, span: value_expr.span)
+                                                current_val_hir = HirType(kind: suffix_kind, span: entry_val_expr.span)
                                         else:
-                                            current_val_hir = HirType(kind: HirTypeKind.Float(64), span: value_expr.span)
+                                            current_val_hir = HirType(kind: HirTypeKind.Float(64), span: entry_val_expr.span)
                                     case HirExprKind.BoolLit(_):
-                                        current_val_hir = HirType(kind: HirTypeKind.Bool, span: value_expr.span)
+                                        current_val_hir = HirType(kind: HirTypeKind.Bool, span: entry_val_expr.span)
                                     case _:
-                                        if self.builtin_numeric_expr_kind(value_expr) == 1:
-                                            current_val_hir = HirType(kind: HirTypeKind.Int(64, true), span: value_expr.span)
-                                        elif self.builtin_numeric_expr_kind(value_expr) == 3:
-                                            current_val_hir = HirType(kind: HirTypeKind.Float(64), span: value_expr.span)
+                                        if self.builtin_numeric_expr_kind(entry_val_expr) == 1:
+                                            current_val_hir = HirType(kind: HirTypeKind.Int(64, true), span: entry_val_expr.span)
+                                        elif self.builtin_numeric_expr_kind(entry_val_expr) == 3:
+                                            current_val_hir = HirType(kind: HirTypeKind.Float(64), span: entry_val_expr.span)
                         case _: ()
                     match current_val_hir.kind:
                         case HirTypeKind.Infer(_, _) | HirTypeKind.Error:
@@ -1357,7 +1615,7 @@ impl MirLowering:
                     if self.local_is_runtime_array(value_local):
                         value_local = self.m6_materialize_stored_array_v1(value_expr, value_local, None)
                     else:
-                        value_local = self.m6_materialize_stored_record_v1(value_expr, value_local)
+                        value_local = self.ensure_owned_dict_lit_struct_v3(value_expr, value_local)
                 val value_for_box = if val_is_any_slot: self.box_value_for_any_v1(value_local, value_expr) else: value_local
                 val boxed_value = self.box_runtime_value(value_for_box)
                 val set_op = MirOperand(kind: MirOperandKind.Const(
@@ -1375,11 +1633,14 @@ impl MirLowering:
             if not key_context.? and not complete_key_hir and first_word_struct_key != "":
                 self.error_fatal("E-MIR-STRUCT-DICT-KEY: struct type '{first_word_struct_key}' keys a dict literal with mixed (inferred 'any') key types; native code keys a single-field record or unit by its field word and loses its type (key the dict by that field or use a typed Dict key instead; module: {self.current_module_id})", Some(first_word_struct_span))
                 return self.builder.emit_const_int(0)
-            if val any_value = slot_value:
-                if any_value.kind == HirTypeKind.Any:
-                    match value_type.kind:
-                        case MirTypeKind.Tuple(_): value_type = MirType.i64()
-                        case _: ()
+            if not value_context.? and not slot_value.? and complete_value_hir and observed_value_hir:
+                if self.is_scalar_optional_type(inferred_value_hir):
+                    value_type = MirType.i64()
+            if val declared_value_pre = slot_value:
+                if self.is_scalar_optional_type(declared_value_pre) or declared_value_pre.kind == HirTypeKind.Any:
+                    value_type = MirType.i64()
+                elif hir_type_is_plain_scalar(declared_value_pre):
+                    value_type = self.lower_type(declared_value_pre)
             val dict_type = MirType(kind: MirTypeKind.Dict(key_type, value_type))
             var b_typed = self.builder
             val typed = b_typed.new_temp(dict_type)
@@ -1407,7 +1668,7 @@ impl MirLowering:
                 val slot_is_float_dict = match declared_value.kind:
                     case HirTypeKind.Float(_): true
                     case _: false
-                if self.is_scalar_optional_type(declared_value) or slot_is_float_dict:
+                if self.is_scalar_optional_type(declared_value) or hir_type_is_plain_scalar(declared_value) or declared_value.kind == HirTypeKind.Any:
                     resolved_val_hir = slot_value
                     if slot_is_float_dict:
                         self.runtime_elem_value_type[typed.id] = self.lower_type(declared_value)
@@ -1425,6 +1686,37 @@ impl MirLowering:
         b_fb.emit_const(fb, MirConstValue.Int(0), MirType.i64())
         self.builder = b_fb
         fb
+
+    me dict_value_option_payload_v1(value: HirExpr) -> HirType?:
+        """The `T` of a dictionary value known to be a `T?` of a scalar `T`, also a tuple member."""
+        if val payload = self.scalar_option_payload_v1(value): return Some(payload)
+        if val declared = self.receiver_declared_type(value):
+            match declared.kind:
+                case HirTypeKind.Optional(inner): return if hir_type_is_plain_scalar(inner): Some(inner) else: None
+                case _: ()
+        None
+
+    me dict_option_payload_v1(entries: [(HirExpr, HirExpr)]) -> HirType?:
+        for entry in entries:
+            if val payload = self.dict_value_option_payload_v1(entry.1): return Some(payload)
+        None
+
+    me dict_values_join_option_v1(entries: [(HirExpr, HirExpr)], payload: HirType) -> bool:
+        """Every value is a `T`, a `T?` or nil (an integer fits an `f64?` or `f32?`, as in a list)."""
+        for entry in entries:
+            if val opt_p = self.dict_value_option_payload_v1(entry.1):
+                if not hir_types_equal(payload, opt_p): return false
+                continue
+            if self.expr_is_nil_or_none_v1(entry.1):
+                continue
+            if val given = self.list_element_payload_v1(entry.1):
+                val fits = match (payload.kind, given.kind):
+                    case (HirTypeKind.Float(_), HirTypeKind.Int(_, _)): true
+                    case _: hir_types_equal(payload, given)
+                if not fits: return false
+                continue
+            return false
+        true
 
     fn repeat_literal_is_plain_v1(value: HirExpr) -> bool:
         """Evaluating `value` again gives an equal new value and has no other effect."""
@@ -1730,7 +2022,8 @@ impl MirLowering:
             elif self.is_scalar_optional_type(slot):
                 value_local = self.scalar_option_slot_word_v1(value_local, slot)
                 elem_type = MirType.i64()
-        val count_local = self.lower_expr(count)
+        val count_local = self.option_payload_for_int_sink(
+            self.lower_expr(count), HirType(kind: HirTypeKind.Int(64, true), span: count.span))
         var cb = self.builder
         val count_i64 = cb.emit_cast(mir_operand_copy(count_local), MirType.i64())
         self.builder = cb
@@ -2053,17 +2346,32 @@ impl MirLowering:
                     self.coerce_native_trait_assignment(lowered_elem, elem.kind, slot_type, elem.span)
                 elif self.tuple_needs_slot_types_v1(slot_type):
                     self.lower_expr_for_slot(elem, slot_type)
+                elif self.slot_holds_function_v1(slot_type):
+                    self.presence_optional_value_handle(self.lower_expr_for_slot(elem, slot_type))
                 else:
+                    val tuple_slot_is_opt = match slot_type.kind:
+                        case HirTypeKind.Optional(_): true
+                        case _: false
                     val tuple_slot_is_float = match slot_type.kind:
                         case HirTypeKind.Float(_): true
                         case _: false
-                    if tuple_slot_is_float:
+                    if tuple_slot_is_opt:
+                        var before_opt_elem = self.lower_expr_for_slot(elem, slot_type)
+                        val opt_src_hir = self.find_local_hir_type(before_opt_elem.id)
+                        if self.copies_stored_structs_v1():
+                            if self.local_is_runtime_array(before_opt_elem):
+                                before_opt_elem = self.m6_materialize_stored_array_v1(elem, before_opt_elem, None)
+                            else:
+                                before_opt_elem = self.m6_materialize_stored_record_v1(elem, before_opt_elem)
+                        val opt_elem = self.ensure_option_handle(before_opt_elem, slot_type)
+                        self.coerce_int_option_to_float_option_v1(before_opt_elem, opt_elem, slot_type, opt_src_hir)
+                    elif tuple_slot_is_float:
                         val lowered_elem = self.lower_expr_for_slot(elem, slot_type)
                         val decoded_elem = self.option_payload_for_slot_v1(elem, lowered_elem, slot_type)
                         self.f32_slot_local_v1(decoded_elem, slot_type)
-                    elif hir_type_is_plain_scalar(slot_type):
+                    elif hir_type_is_plain_scalar(slot_type) or slot_type.kind == HirTypeKind.Str:
                         val lowered_elem = self.presence_optional_value_handle(self.lower_expr(elem))
-                        self.decode_erased_word_v1(lowered_elem, self.lower_type(slot_type), true)
+                        self.option_payload_for_slot_v1(elem, lowered_elem, slot_type)
                     else:
                         self.presence_optional_value_handle(self.lower_expr(elem))
             else:
@@ -2167,9 +2475,8 @@ impl MirLowering:
 
         val tuple_type = MirType(kind: MirTypeKind.Tuple(types))
         val tuple_local = self.builder.emit_aggregate(AggregateKind.Tuple, operands, tuple_type)
-        val keep_inferred_optional_tuple = hir_elements_have_optional and not hir_elements_inferred_unsafe
-        val keep_inferred_decoded_tuple = hir_elements_have_decoded_erased and not hir_elements_inferred_unsafe
-        if hir_elements_complete and elements.len() > 0 and (hir_elements_have_word or not hir_elements_inferred or keep_inferred_optional_tuple or keep_inferred_decoded_tuple):
+        val keep_inferred_safe_tuple = not hir_elements_inferred_unsafe
+        if hir_elements_complete and elements.len() > 0 and (hir_elements_have_word or keep_inferred_safe_tuple):
             self.remember_local_hir_type(tuple_local.id, HirType(kind: HirTypeKind.Tuple(hir_elements), span: elements[0].span), 0, 0)
         tuple_local
 

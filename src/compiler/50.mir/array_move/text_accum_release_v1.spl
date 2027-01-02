@@ -730,8 +730,16 @@ val TEXT_LOCAL_EXTRA_BORROWERS: [text] = [
     "rt_strlen", "rt_string_new"
 ]
 
+# These give back a fresh text or, when nothing changes (`repeat(1)`, no match),
+# the receiver itself. The result is only ours when its bytes are not the receiver's.
+val TEXT_LOCAL_MAYBE_RECEIVER: [text] = [
+    "rt_string_repeat", "rt_string_replace",
+    "rt_string_trim_start_matches", "rt_string_trim_end_matches"
+]
+
 fn text_local_producer_v1(name: text, arg_count: i64) -> bool:
     if name == "rt_slice_text_bytes": return arg_count == 4
+    if TEXT_LOCAL_MAYBE_RECEIVER.contains(name): return arg_count >= 2
     TEXT_LOCAL_PRODUCERS.contains(name)
 
 fn text_local_replace_borrows_v1(inst: MirInst, local: i64) -> bool:
@@ -896,7 +904,30 @@ fn text_local_release_v1(func: MirFunction) -> MirFunction:
                         locals.push(MirLocal(id: owned, name: None, type_: MirType.i64(),
                             kind: LocalKind.Temp, is_ghost: false))
                         val value = mir_operand_copy(LocalId(id: root))
-                        instructions.push(text_local_runtime_inst_v1("rt_string_unscoped", Some(owned), [value], inst.span))
+                        if TEXT_LOCAL_MAYBE_RECEIVER.contains(name):
+                            # Compare the byte addresses, not the words: a raw data
+                            # pointer receiver comes back as its tagged owner.
+                            val unscoped = LocalId(id: next_id)
+                            val result_bytes = LocalId(id: next_id + 1)
+                            val receiver_bytes = LocalId(id: next_id + 2)
+                            val distinct = LocalId(id: next_id + 3)
+                            val distinct_word = LocalId(id: next_id + 4)
+                            next_id = next_id + 5
+                            for word in [unscoped, result_bytes, receiver_bytes, distinct_word]:
+                                locals.push(MirLocal(id: word, name: None, type_: MirType.i64(),
+                                    kind: LocalKind.Temp, is_ghost: false))
+                            locals.push(MirLocal(id: distinct, name: None, type_: MirType.bool(),
+                                kind: LocalKind.Temp, is_ghost: false))
+                            instructions.push(text_local_runtime_inst_v1("rt_string_unscoped", Some(unscoped), [value], inst.span))
+                            instructions.push(text_local_runtime_inst_v1("rt_string_data", Some(result_bytes), [value], inst.span))
+                            instructions.push(text_local_runtime_inst_v1("rt_string_data", Some(receiver_bytes), [args[0]], inst.span))
+                            instructions.push(MirInst(kind: MirInstKind.BinOp(distinct, MirBinOp.Ne,
+                                mir_operand_copy(result_bytes), mir_operand_copy(receiver_bytes)), span: inst.span))
+                            instructions.push(MirInst(kind: MirInstKind.Cast(distinct_word, mir_operand_copy(distinct), MirType.i64()), span: inst.span))
+                            instructions.push(MirInst(kind: MirInstKind.BinOp(owned, MirBinOp.BitAnd,
+                                mir_operand_copy(unscoped), mir_operand_copy(distinct_word)), span: inst.span))
+                        else:
+                            instructions.push(text_local_runtime_inst_v1("rt_string_unscoped", Some(owned), [value], inst.span))
                         val last = last_reads[root]
                         var pending = releases.get(last) ?? []
                         pending.push(text_local_runtime_inst_v1("rt_string_release_fresh", None,

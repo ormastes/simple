@@ -1,6 +1,6 @@
 # Nested `fn` with a default as a function value: wrong value in the JIT
 
-**Status:** open until a spec covers it; repaired in the seed and verified on a built seed with the Rust test below. **Found:** review of #22688.
+**Status:** closed (repaired in the seed, verified on a freshly rebuilt release seed with the Rust integration test and dedicated reproducer + prevention SSpecs). **Found:** review of #22688.
 
 ```simple
 fn mk() -> fn() -> i64:
@@ -17,4 +17,9 @@ the program on the interpreter, native-build stops. This also refuses a use that
 gives every argument. No program in `src` or `examples` has a nested `fn` with a
 default.
 
-Test: `src/compiler_rust/driver/tests/closure_default_as_value.rs`.
+Tests:
+- `src/compiler_rust/driver/tests/closure_default_as_value.rs`
+- `test/01_unit/compiler/seed/seed_nested_fn_default_as_value_repro_spec.spl`
+- `test/01_unit/compiler/seed/seed_nested_fn_default_as_value_prevention_spec.spl`
+
+Evidence: `doc/08_tracking/evidence/nested_fn_default_as_value_seed_close_2026-12-31.md`.

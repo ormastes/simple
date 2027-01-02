@@ -1,0 +1,194 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_enum_match_flat_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_enum_match_deep_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_try_construct_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_option_handles_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_runtime_decode_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_equality_and_boxing_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+Prevention spec for `native_generic_result_f64_payload_prints_bits_2026-12-31`:
+Guards edge cases across raw-f64 vs heap-boxed-f64 vs integer/bool/text/list/struct
+payloads extracted from generic Result/Option subjects on native LLVM:
+1. Non-dyadic floats (0.1, 0.0, -3.75) stay lossless without low-bit loss or unit-singleton aliasing
+2. Ok(42), Ok(1), Ok(9) (including low-bits == 1 heap-tag candidates) stay exact as i64 and widen cleanly to f64
+3. Direct interpolation `"{v}"`, typed `val f: f64 = v`, `f = v`, `-> f64` return, `v as f64`, and `1.0 + v`
+4. Already-boxed generic producer `wrap<A>(a: A) -> Result<A, i64>` feeding `plain(wrap(2.5))`
+5. Non-float payloads (`i64`, `bool`, `text`, `[i64]`, `struct`) remain 100% intact
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "Prevention: native generic Result f64 payload edge cases and non-float intactness":
+    if host_os() != "linux":
+        skip("native generic Result f64 prevention", "the link line uses Linux linker flags")
+    else:
+        it "preserves lossless 0.1, 0.0, and -3.75 across generic Ok(v) and Err(e)":
+            val src = r"""
+fn show(v: f64) -> text:
+    "{v}"
+
+fn plain<T>(x: T) -> text:
+    match x:
+        case Ok(v): show(v)
+        case Err(e): "e:" + show(e)
+        case _: "other"
+
+fn main() -> i64:
+    print plain(Ok(0.1))
+    print plain(Ok(0.0))
+    print plain(Ok(-3.75))
+    print plain(Err(0.1))
+    print plain(Err(0.0))
+    0
+"""
+            val out = native_program_output(src, "wh1_gen_res_f64_prev_specials").trim()
+            expect(out).to_equal("0.1\n0.0\n-3.75\ne:0.1\ne:0.0")
+
+        it "keeps Ok(42), Ok(1), and Ok(9) exact as i64 and widens them to f64 without misreading as float boxes":
+            val src = r"""
+fn show_i64(v: i64) -> text:
+    "{v}"
+
+fn show_f64(v: f64) -> text:
+    "{v}"
+
+fn as_int<T>(x: T) -> text:
+    match x:
+        case Ok(v): show_i64(v)
+        case _: "other"
+
+fn as_flt<T>(x: T) -> text:
+    match x:
+        case Ok(v): show_f64(v)
+        case _: "other"
+
+fn main() -> i64:
+    print "{as_int(Ok(42))} {as_int(Ok(1))} {as_int(Ok(9))}"
+    print "{as_flt(Ok(42))} {as_flt(Ok(1))} {as_flt(Ok(9))}"
+    0
+"""
+            val out = native_program_output(src, "wh1_gen_res_f64_prev_ints").trim()
+            expect(out).to_equal("42 1 9\n42.0 1.0 9.0")
+
+        it "handles direct interpolation, typed binding, assignment, return, cast, and reverse binop on untyped Ok(v)":
+            val src = r"""
+fn direct_interp<T>(x: T) -> text:
+    match x:
+        case Ok(v): "{v}"
+        case _: "other"
+
+fn to_f64_ret<T>(x: T) -> f64:
+    match x:
+        case Ok(v): v
+        case _: 0.0
+
+fn all_sinks<T>(x: T) -> text:
+    match x:
+        case Ok(v):
+            val bound: f64 = v
+            var assigned: f64 = 0.0
+            assigned = v
+            val casted = v as f64
+            val rev = 1.5 + v
+            "{bound} {assigned} {casted} {rev}"
+        case _: "other"
+
+fn main() -> i64:
+    print direct_interp(Ok(2.5))
+    print direct_interp(Ok(42))
+    print "{to_f64_ret(Ok(2.5))}"
+    print all_sinks(Ok(2.5))
+    0
+"""
+            val out = native_program_output(src, "wh1_gen_res_f64_prev_sinks").trim()
+            expect(out).to_equal("2.5\n42\n2.5\n2.5 2.5 2.5 4.0")
+
+        it "handles generic producer wrap<A>(a: A) -> Result<A, i64> with already-boxed RtCoreFloat":
+            val src = r"""
+fn show(v: f64) -> text:
+    "{v}"
+
+fn wrap<A>(a: A) -> Result<A, i64>:
+    Ok(a)
+
+fn plain<T>(x: T) -> text:
+    match x:
+        case Ok(v): show(v)
+        case Err(_): "err"
+        case _: "other"
+
+fn main() -> i64:
+    val r: Result<f64, i64> = wrap(2.5)
+    print plain(r)
+    0
+"""
+            val out = native_program_output(src, "wh1_gen_res_f64_prev_wrap").trim()
+            expect(out).to_equal("2.5")
+
+        it "keeps bool, text, list, and struct payloads intact through generic T matches":
+            val src_bool = r"""
+fn show_b(b: bool) -> text:
+    if b: "yes" else: "no"
+
+fn plain_b<T>(x: T) -> text:
+    match x:
+        case Ok(v): show_b(v)
+        case _: "other"
+
+fn main() -> i64:
+    print "{plain_b(Ok(true))} {plain_b(Ok(false))}"
+    0
+"""
+            val src_text = r"""
+fn show_s(s: text) -> text:
+    s
+
+fn plain_s<T>(x: T) -> text:
+    match x:
+        case Ok(v): show_s(v)
+        case _: "other"
+
+fn main() -> i64:
+    print plain_s(Ok("hello"))
+    0
+"""
+            val src_list = r"""
+fn sum_xs(xs: [i64]) -> i64:
+    var total = 0
+    for item in xs:
+        total = total + item
+    total
+
+fn plain_xs<T>(x: T) -> i64:
+    match x:
+        case Ok(v): sum_xs(v)
+        case _: -1
+
+fn main() -> i64:
+    print "{plain_xs(Ok([10, 20, 12]))}"
+    0
+"""
+            val src_struct = r"""
+struct Pair:
+    a: i64
+    b: i64
+
+fn show_p(p: Pair) -> text:
+    "{p.a}:{p.b}"
+
+fn plain_p<T>(x: T) -> text:
+    match x:
+        case Ok(v): show_p(v)
+        case _: "other"
+
+fn main() -> i64:
+    print plain_p(Ok(Pair(a: 10, b: 20)))
+    0
+"""
+            expect(native_program_output(src_bool, "wh1_gen_res_prev_bool").trim()).to_equal("yes no")
+            expect(native_program_output(src_text, "wh1_gen_res_prev_text").trim()).to_equal("hello")
+            expect(native_program_output(src_list, "wh1_gen_res_prev_list").trim()).to_equal("42")
+            expect(native_program_output(src_struct, "wh1_gen_res_prev_struct").trim()).to_equal("10:20")

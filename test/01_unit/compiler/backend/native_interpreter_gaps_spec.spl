@@ -53,6 +53,12 @@ fn io_run(decls: text, ret: text, body: text) -> text:
 
 val FS = "src/lib/nogc_sync_mut/sffi/fs.spl"
 val BYTES = "src/lib/nogc_sync_mut/sffi/bounded_bytes.spl"
+# Files of the core interpreter and its parser that declare runtime externs.
+val CORE_INTERPRETER_EXTERN_OWNERS: [text] = [
+    "src/compiler/10.frontend/core/parser.spl", "src/compiler/10.frontend/core/parser_stmts.spl",
+    "src/compiler/10.frontend/core/types.spl", "src/compiler/10.frontend/core/lexer.spl",
+    "src/compiler/10.frontend/core/interpreter/module_loader_resolve.spl",
+    "src/compiler/10.frontend/core/interpreter/_EvalOps/access_literal_assign_eval.spl"]
 
 # One runtime call as the owner module makes it; errors come back as text.
 fn abi_call(owner: text, name: text, args: [Value]) -> text:
@@ -287,6 +293,30 @@ describe "native interpreter: io_runtime extern pass-through":
         val refused = [Value.String("build"), Value.String("abc"), Value.Int(0o600)]
         expect(abi_call(FS, "rt_file_atomic_write_mode", refused)).to_equal("false")
         expect(abi_int(FS, "rt_file_atomic_write_last_error", []) != 0).to_equal(true)
+
+    it "binds rt_path_dirname, which the module resolver of the core interpreter calls":
+        val decls = "extern fn rt_path_dirname(path: text) -> text\n"
+        val body = "        rt_path_dirname(\"a/b.spl\") + \"|\" + rt_path_dirname(\"b.spl\") + \"|\" + rt_path_dirname(\"/b.spl\")\n"
+        expect(io_run(decls, "text", body)).to_equal("string:a||/")
+
+    it "binds every runtime call of the core interpreter and its parser":
+        # `run` of a program that uses the core interpreter stopped at the first
+        # of these with: unbound extern function.
+        val owner = "src/compiler/10.frontend/core/types.spl"
+        expect(abi_call(owner, "rt_is_debug_mode_enabled", [])).to_equal("false")
+        val index = [Value.String("aé"), Value.Int(1)]
+        expect(abi_int(owner, "rt_string_byte_at", index)).to_equal(195)
+        for at in [-1, 3]:
+            expect(abi_int(owner, "rt_string_byte_at", [Value.String("aé"), Value.Int(at)])).to_equal(0)
+        var unbound: [text] = []
+        for path in CORE_INTERPRETER_EXTERN_OWNERS:
+            for piece in file_read(path).split("extern fn rt_").slice(1, 1000):
+                val name = "rt_" + piece.split("(")[0]
+                val uses = file_read(path).split(name + "(").len() - 1
+                # A name that is only declared cannot stop a run.
+                if uses > 1 and abi_call(path, name, []) == "unbound":
+                    unbound.push(name)
+        expect(unbound).to_equal([])
 
     it "binds rt_file_read_under_root_bytes, and refuses a path that leaves the root":
         val decls = "extern fn rt_file_read_under_root_bytes(root: text, rel: text, max_bytes: i64) -> [u8]?\n"

@@ -1,0 +1,529 @@
+# @cover src/compiler/20.hir/hir_lowering/module_surface_tail_return_v1.spl
+# @cover src/compiler/20.hir/hir_lowering/module_surface_declarations.spl
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_callable_types.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Which declaration a name means in a function without a return type
+
+Whole programs, as in `undeclared_return_programs_spec.spl`: a name that several
+modules give, a name that a pattern binds, and a value of an unknown type that
+is bound but never read. Each program is lowered, linked and run; it prints the
+right value, or the build stops with an error.
+"""
+
+use std.spec.{describe, it, expect}
+use test.helpers.native_modules_run.{native_modules_output}
+
+fn ran(name: text, names: [text], sources: [text]) -> text:
+    native_modules_output(names, sources, "undeclared_return_names/" + name)
+
+describe "a name that two modules give":
+    it "is the class that is imported by name":
+        val got = ran("z_gn_meth_multi", ["a", "b", "m", "app"], [r"""pub class C:
+    t: text
+    fn get() -> text: self.t
+""", r"""pub class C:
+    n: i64
+    fn get() -> i64: self.n
+""", r"""use a.*
+use b.{C}
+pub fn w(c: C): c.get()
+""", r"""use m.{w}
+use b.{C}
+fn main():
+    print "{w(C(n: 7))}"
+"""])
+        expect(got).to_equal("7\n")
+
+    it "is the type alias that is imported by name":
+        val got = ran("i_alias_type_glob_multi", ["a", "b", "m", "app"], [r"""pub type N = text
+""", r"""pub type N = i64
+""", r"""use a.*
+use b.{N}
+pub fn w(n: N): n
+pub fn y(n: N): n + n
+""", r"""use m.{w, y}
+fn main():
+    print "{w(81985529216486896)} {y(4)}"
+"""])
+        expect(got).to_equal("81985529216486896 8\n")
+
+    it "is that type alias in a list":
+        val got = ran("alias_list", ["a", "b", "m", "app"], [r"""pub type N = text
+""", r"""pub type N = i64
+""", r"""use a.*
+use b.{N}
+pub fn w(n: N): [n, n]
+""", r"""use m.{w}
+fn main():
+    val l = w(7)
+    print "{l[1]} {l.len()}"
+"""])
+        expect(got).to_equal("7 2\n")
+
+    it "is that type alias in an optional":
+        val got = ran("alias_optional", ["a", "b", "m", "app"], [r"""pub type N = text
+""", r"""pub type N = i64
+""", r"""use a.*
+use b.{N}
+pub fn w(n: N):
+    if n > 3: n else: nil
+""", r"""use m.{w}
+fn main():
+    print "{w(7) ?? 1} {w(2) ?? 1}"
+"""])
+        expect(got).to_equal("7 1\n")
+
+    it "is that type alias in a list of a parameter":
+        val got = ran("alias_param_list", ["a", "b", "m", "app"], [r"""pub type N = text
+""", r"""pub type N = i64
+""", r"""use a.*
+use b.{N}
+pub fn w(l: [N]): l
+""", r"""use m.{w}
+fn main():
+    print "{w([7, 8])[1]}"
+"""])
+        expect(got).to_equal("8\n")
+
+    it "is the function imported by name through a second module":
+        val got = ran("z_gn_far_multi", ["c", "b", "a", "m", "app"], [r"""pub fn mk() -> i64: 7
+""", r"""export use c.{mk}
+""", r"""pub fn mk() -> text: "tee"
+""", r"""use b.{mk}
+use a.*
+pub fn w(): mk()
+""", r"""use m.{w}
+fn main():
+    print "{w()}"
+"""])
+        expect(got).to_equal("7\n")
+
+    it "is the function imported by name through two whole-module exports":
+        val got = ran("i_reexp2_glob_multi", ["c", "d", "b", "a", "m", "app"], [r"""pub fn mk() -> i64: 81985529216486896
+""", r"""export use c.*
+""", r"""export use d.*
+""", r"""pub fn mk() -> text: "tee"
+""", r"""use b.{mk}
+use a.*
+pub fn w(): mk()
+""", r"""use m.{w}
+fn main():
+    print "{w()}"
+"""])
+        expect(got).to_equal("81985529216486896\n")
+
+    it "is what a module exports, not what it only imports":
+        val got = ran("i_reexp_hub_own_multi", ["c", "a", "b", "m", "app"], [r"""pub fn mk() -> i64: 81985529216486896
+""", r"""pub fn mk() -> text: "tee"
+""", r"""use a.*
+export use c.{mk}
+""", r"""use b.{mk}
+pub fn w(): mk()
+""", r"""use m.{w}
+fn main():
+    print "{w()}"
+"""])
+        expect(got).to_equal("81985529216486896\n")
+
+    it "is the name exported by itself, not the one of a whole module":
+        val got = ran("i_reexp_two_hub_multi", ["c", "a", "b", "m", "app"], [r"""pub fn mk() -> i64: 81985529216486896
+""", r"""pub fn mk() -> text: "tee"
+""", r"""export use a.*
+export use c.{mk}
+""", r"""use b.{mk}
+pub fn w(): mk()
+""", r"""use m.{w}
+fn main():
+    print "{w()}"
+"""])
+        expect(got).to_equal("81985529216486896\n")
+
+    it "is the one of a `use` inside the function":
+        val got = ran("h_local_use_multi", ["a", "b", "m", "app"], [r"""pub fn mk() -> text: "tee"
+""", r"""pub fn mk() -> i64: 81985529216486896
+""", r"""use a.{mk}
+pub fn w():
+    use b.{mk}
+    mk()
+""", r"""use m.{w}
+fn main():
+    print "{w()}"
+"""])
+        expect(got).to_equal("81985529216486896\n")
+
+    it "is the one imported by name, whichever `use` comes first":
+        val got = ran("order_first", ["a", "b", "m", "app"], [r"""pub fn mk() -> text: "tee"
+""", r"""pub fn mk() -> i64: 81985529216486896
+""", r"""use b.{mk}
+use a.*
+pub fn w(): mk()
+""", r"""use m.{w}
+fn main():
+    print "{w()}"
+"""])
+        expect(got).to_equal("81985529216486896\n")
+
+    it "is the one imported by name, also when that `use` comes last":
+        val got = ran("order_last", ["a", "b", "m", "app"], [r"""pub fn mk() -> text: "tee"
+""", r"""pub fn mk() -> i64: 81985529216486896
+""", r"""use a.*
+use b.{mk}
+pub fn w(): mk()
+""", r"""use m.{w}
+fn main():
+    print "{w()}"
+"""])
+        expect(got).to_equal("81985529216486896\n")
+
+    it "has a type under an `as` name in a `use` inside the function":
+        val got = ran("local_as", ["a", "b", "m", "app"], [r"""pub fn mk() -> text: "tee"
+""", r"""pub fn mk() -> i64: 81985529216486896
+""", r"""use a.{mk}
+pub fn w():
+    use b.{mk as other}
+    other()
+""", r"""use m.{w}
+fn main():
+    print "{w()}"
+"""])
+        expect(got).to_equal("81985529216486896\n")
+
+    it "is the public one when a whole module also has a private one":
+        val got = ran("glob_private", ["a", "b", "m", "app"], [r"""fn mk() -> text: "tee"
+pub fn other() -> i64: 1
+""", r"""pub fn mk() -> i64: 81985529216486896
+""", r"""use a.*
+use b.*
+pub fn w(): mk()
+""", r"""use m.{w}
+fn main():
+    print "{w()}"
+"""])
+        expect(got).to_equal("81985529216486896\n")
+
+    it "never takes the type of either when two whole modules give it":
+        for order in ["use a.*\nuse b.*\n", "use b.*\nuse a.*\n"]:
+            val got = ran("two_globs", ["a", "b", "m", "app"], ["pub fn mk() -> text: \"tee\"\n", "pub fn mk() -> i64: 7\n", order + "pub fn w(): mk()\n", "use m.\{w\}\nfn main():\n    print \"\{w()\}\"\n"])
+            expect(got).to_contain("E-")
+
+    it "is not taken from a whole module when the module named in `use` lacks it":
+        val got = ran("missing_named", ["a", "b", "m", "app"], [r"""pub fn mk() -> text: "tee"
+""", r"""pub fn other() -> i64: 1
+""", r"""use a.*
+use b.{mk}
+pub fn w(): mk()
+""", r"""use m.{w}
+fn main():
+    print "{w()}"
+"""])
+        expect(got).to_contain("undeclared import from `b.mk`")
+
+# A name that a pattern binds hides a parameter, a local and a module name.
+describe "a name that a pattern binds":
+    it "is not the parameter of that name, in every arm":
+        val got = ran("h_match_local3", ["a", "app"], [r"""pub enum E:
+    A(v: i64)
+    B(v: i64)
+pub fn f(v: text, o: E):
+    match o:
+        case E.A(v):
+            val w = v
+            w
+        case E.B(v):
+            val w = v
+            w
+""", r"""use a.{f, E}
+fn main():
+    print "{f("abc", E.A(81985529216486896))}"
+"""])
+        expect(got).to_contain("E-RET-INFER-002")
+
+    it "is not the parameter of that name when it takes everything":
+        val got = ran("h_match_bind_ifin", ["a", "app"], [r"""pub fn f(v: text, o: i64):
+    match o:
+        case v:
+            val w = v
+            w
+""", r"""use a.{f}
+fn main():
+    print "{f("abc", 81985529216486896)}"
+"""])
+        expect(got).to_contain("E-RET-INFER-002")
+
+    it "is not the record of that name":
+        val got = ran("h_match_scrut_shadow", ["a", "app"], [r"""pub struct P:
+    q: text
+pub struct Q:
+    q: i64
+pub fn f(v: P, o: Q?):
+    match o:
+        case Some(v):
+            val w = v.q
+            w
+        case None:
+            panic("none")
+""", r"""use a.{f, P, Q}
+fn main():
+    print "{f(P(q: "abc"), Some(Q(q: 81985529216486896)))}"
+"""])
+        expect(got).to_contain("E-RET-INFER-002")
+
+    it "is not the local of that name":
+        val got = ran("l_arm_static", ["a", "app"], [r"""pub fn mk() -> text: "x"
+pub fn g(n: i64) -> i64: n
+pub fn f(o: i64?):
+    val w = "abc"
+    match o:
+        case Some(w):
+            val z = w
+            z
+        case None: panic("n")
+""", r"""use a.{f}
+fn main():
+    print "{f(Some(81985529216486896))}"
+"""])
+        expect(got).to_contain("E-RET-INFER-002")
+
+    it "is not the parameter of that name in an operator":
+        val got = ran("bind_operator", ["a", "app"], [r"""pub fn f(v: text, o: i64):
+    match o:
+        case v: v + v
+""", r"""use a.{f}
+fn main():
+    print "{f("abc", 4)}"
+"""])
+        expect(got).to_contain("E-RET-INFER-002")
+
+    it "leaves an arm alone that does not use it":
+        val got = ran("bind_unused", ["a", "app"], [r"""pub fn f(n: text, o: i64?):
+    match o:
+        case Some(v): n + "4"
+        case None: n
+""", r"""use a.{f}
+fn main():
+    print f("n", Some(1))
+"""])
+        expect(got).to_equal("n4\n")
+
+    it "is not the parameter of that name in `if val`":
+        val got = ran("bind_ifval", ["a", "app"], [r"""pub fn f(v: text, o: i64?):
+    if val v = o:
+        val w = v
+        w
+    else: 0
+""", r"""use a.{f}
+fn main():
+    print "{f("abc", Some(81985529216486896))}"
+"""])
+        expect(["81985529216486896\n", "refused"]).to_contain(if got.contains("E-RET-INFER-002"): "refused" else: got)
+
+    it "is the parameter again after a loop with that name":
+        val got = ran("bind_loops", ["a", "app"], [r"""pub fn f(v: text, o: i64?):
+    for v in [1, 2]:
+        val _u = v
+    val g = \v: v + 1
+    val l = [v for v in [1, 2]]
+    v
+""", r"""use a.{f}
+fn main():
+    print f("abc", None)
+"""])
+        expect(got).to_equal("abc\n")
+
+describe "a list literal of a float and an integer":
+    it "gives its elements in the module itself":
+        val got = ran("mixlist_own", ["z", "app"], [r"""pub fn z() -> i64: 1
+""", r"""fn m(x: f64): [x, 2]
+fn d(x: i64): [x, nil]
+fn main():
+    print "{m(1.5)[1]}"
+    print "{d(4).len()}"
+"""])
+        expect(got).to_equal("2.0\n2\n")
+
+# The type is unknown in these, but nobody reads the value.
+describe "a value of an unknown type that nobody uses":
+    it "may be bound with `val`":
+        val got = ran("un_bound", ["a", "app"], [r"""pub fn pr(d: Dict<text, i64>, k: text): d.remove(k)
+""", r"""use a.{pr}
+fn main():
+    var d = {"a": 1}
+    val r = pr(d, "a")
+    print "done"
+"""])
+        expect(got).to_equal("done\n")
+
+    it "may be bound with `var`":
+        val got = ran("y_discard_var", ["a", "app"], [r"""pub fn run(d: Dict<text, i64>, k: text): d.remove(k)
+""", r"""use a.{run}
+fn main():
+    var _r = run({"b": 1}, "b")
+    print "ok"
+"""])
+        expect(got).to_equal("ok\n")
+
+    it "may be bound in a function that returns something else":
+        val got = ran("y_result_ok_proc", ["a", "app"], [r"""pub fn run(l: [text], k: text):
+    if l.len() > 0: l.index_of(k) else: 3
+pub fn go(n: i64) -> Result<bool, text>:
+    val r = run(["a"], "a")
+    Ok(true)
+""", r"""use a.{go}
+fn main():
+    print "{go(1).is_ok()}"
+"""])
+        expect(got).to_equal("true\n")
+
+    it "may come from a function that calls itself":
+        val got = ran("un_unused", ["a", "app"], [r"""pub fn id<T>(x: T): x
+pub fn rec(n: i64):
+    if n < 2: 1 else: 0.5 * rec(n - 1)
+""", r"""use a.{id, rec}
+fn main():
+    val a = 1
+    id(4)
+    rec(3)
+    print "done"
+"""])
+        expect(got).to_equal("done\n")
+
+    it "is still an error when the binding is read":
+        val got = ran("bound_read", ["a", "app"], [r"""pub fn pr(d: Dict<text, i64>, k: text): d.remove(k)
+""", r"""use a.{pr}
+fn main():
+    var d = {"a": 1}
+    val r = pr(d, "a")
+    print "{r}"
+"""])
+        expect(got).to_contain("E-RET-INFER-002")
+
+    it "is still an error when a second binding is read":
+        val got = ran("bound_twice", ["a", "app"], [r"""pub fn pr(d: Dict<text, i64>, k: text): d.remove(k)
+""", r"""use a.{pr}
+fn main():
+    var d = {"a": 1}
+    val _r = pr(d, "a")
+    val s = _r
+    print "{s}"
+"""])
+        expect(got).to_contain("E-RET-INFER-002")
+
+    it "is still an error when the branches of a function that calls itself differ":
+        val got = ran("rec_used", ["a", "app"], [r"""pub fn rec(n: i64):
+    if n < 2: 1 else: 0.5 * rec(n - 1)
+""", r"""use a.{rec}
+fn main():
+    print "{rec(3)}"
+"""])
+        expect(got).to_contain("E-RET-INFER-002")
+
+    it "is still an error in a call inside such a function":
+        val got = ran("rec_printed", ["a", "app"], [r"""pub fn rec(n: i64):
+    if n < 2:
+        1
+    else:
+        print "{rec(n - 1)}"
+        0.5 * rec(n - 1)
+""", r"""use a.{rec}
+fn main():
+    rec(3)
+    print "done"
+"""])
+        expect(got).to_contain("E-RET-INFER-002")
+
+describe "a power in the last expression":
+    it "has the type of its operands, in an importer too":
+        val got = ran("pow", ["a", "app"], [r"""pub fn sq(n: i64):
+    if n > 0:
+        n ** 2
+    else:
+        n ** 3
+pub fn or_zero(b: i64, c: bool):
+    if c: b ** 2 else: 0
+pub fn fl(x: f64): x ** 2.0
+""", r"""use a.{sq, or_zero, fl}
+fn main():
+    val r = sq(7)
+    print "{r} {or_zero(3, true)} {or_zero(3, false)} {fl(1.5)}"
+"""])
+        expect(got).to_equal("49 9 0 2.25\n")
+
+describe "a function without a return type that calls itself":
+    it "has the type of the branch that ends":
+        val got = ran("self_num", ["a", "app"], [r"""pub fn fib(n: i64):
+    if n < 2: n else: fib(n - 1) + fib(n - 2)
+pub fn fact(n: i64):
+    if n < 2: return 1
+    n * fact(n - 1)
+pub fn half(x: f64, n: i64):
+    if n > 0: half(x / 2.0, n - 1) else: x
+pub fn stars(n: i64):
+    if n == 0: "" else: "*" + stars(n - 1)
+""", r"""use a.{fib, fact, half, stars}
+fn main():
+    val f = fib(20)
+    print "{f} {fact(10)} {half(10.0, 2)} {stars(3)}"
+"""])
+        expect(got).to_equal("6765 3628800 2.5 ***\n")
+
+    it "has it in the module itself":
+        val got = ran("self_own", ["app"], [r"""fn main():
+    print "{fib(20) + 1} {stars(3).len()}"
+fn fib(n: i64):
+    if n < 2: n else: fib(n - 1) + fib(n - 2)
+fn stars(n: i64):
+    if n == 0: "" else: "*" + stars(n - 1)
+"""])
+        expect(got).to_equal("6766 3\n")
+
+    it "may be a method or call another one that calls it":
+        val got = ran("self_two", ["a", "app"], [r"""pub class C:
+    k: i64
+    fn m(n: i64):
+        if n == 0: self.k else: self.q(n - 1)
+    fn q(n: i64):
+        self.m(n)
+pub fn ev(n: i64):
+    if n == 0: true else: od(n - 1)
+pub fn od(n: i64):
+    if n == 0: false else: ev(n - 1)
+""", r"""use a.{C, ev, od}
+fn main():
+    print "{C(k: 2).m(3)} {C(k: 5).q(1)} {ev(4)} {ev(3)} {od(3)}"
+"""])
+        expect(got).to_equal("2 5 true false true\n")
+
+    it "may call one of another module that calls it":
+        val got = ran("self_far", ["b", "a", "app"], [r"""use a.{down}
+pub fn step(n: i64, s: text): down(n - 1, s + "x")
+""", r"""use b.{step}
+pub fn down(n: i64, s: text):
+    if n <= 0: s else: step(n, s)
+""", r"""use a.{down}
+use b.{step}
+fn main():
+    print "{down(3, "a")} {step(1, "b")}"
+"""])
+        expect(got).to_equal("axxx bx\n")
+
+    it "is optional when a branch ends in nil":
+        val got = ran("self_opt", ["a", "app"], [r"""pub fn find(l: [i64], v: i64, at: i64):
+    if at >= l.len(): nil
+    elif l[at] == v: at
+    else: find(l, v, at + 1)
+""", r"""use a.{find}
+fn main():
+    print "{find([4, 5, 6], 6, 0) ?? -1} {find([4, 5, 6], 9, 0) ?? -1}"
+"""])
+        expect(got).to_equal("2 -1\n")
+
+    it "is an error when it never ends or its branches disagree":
+        for body in ["f(n + 1)", "if n > 3: 1 else: \"a\" + f(n + 1)", "if n > 3: 1 else: [f(n + 1)]", "if n > 3: nil else: f(n + 1)"]:
+            val got = ran("self_none", ["a", "app"], ["pub fn f(n: i64):\n    " + body + "\n", r"""use a.{f}
+fn main():
+    val r = f(1)
+    print "{r}"
+"""])
+            expect(got).to_contain("E-RET-INFER-002")
+            expect(got).to_contain("fn f(..) -> T")

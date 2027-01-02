@@ -1,0 +1,72 @@
+# @cover src/lib/nogc_sync_mut/js/engine/parser.spl
+# @cover src/lib/nogc_sync_mut/js/engine/interpreter_exec.spl
+# @req REQ-JSLIB-UI-105
+"""Scripts written without semicolons, and the `with` statement that compiled Vue
+templates use, and arrow rest parameters. Expected values follow ECMA-262 (automatic semicolon insertion,
+WithStatement evaluation, arrow functions have no `arguments`).
+"""
+
+use std.spec.{describe, it, expect}
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.runtime.{JsRuntime}
+
+fn run_js(source: text) -> text:
+    var rt = JsRuntime.new_browser(JsLogger.new("js-asi-with-spec", LogLevel.Error))
+    match rt.eval(source):
+        Ok(JsValue.String(s)): s
+        Ok(other): "not a string: {other}"
+        Err(e): "Error: {e}"
+
+describe "automatic semicolon insertion":
+    it "ends declarations, brace-less bodies and postfix operators at the line":
+        expect(run_js("(function()\{\nvar a = 1\nvar b = 2\na = a + b\nif (a > 2)\n  b = 10\nelse\n  b = 20\nfor (var i = 0; i < 3; i++)\n  a += i\nlet f = function () \{ return 7 \}\nlet s = [1, 2]\n  .map(x => x * 2)\n  .join('-')\nlet t = a\n  ? 'yes'\n  : 'no'\na++\nb--\ndo \{\n  a++\n\} while (a < 9)\nlet o = \{ k: 1 \}\nif (b) return [a, b, f(), s, t, o.k].join()\nreturn 'BAD'\n\})()")).to_equal("9,9,7,2-4,yes,1")
+
+    it "ends return at the line and continues unfinished expressions":
+        expect(run_js("(function()\{\nfunction g() \{\n  return\n  5\n\}\nlet n = 1\n++n\nlet w = typeof\n  n\nlet q = n +\n  1\nconst add = (x, y) =>\n  x + y\ntry \{\n  throw new Error('e')\n\}\ncatch (e) \{\n  n = e.message\n\}\nfinally \{\n  q = q * 2\n\}\nlabel:\nfor (;;) \{\n  break label\n\}\nreturn [String(g()), n, w, q, add(1, 2)].join()\n\})()")).to_equal("undefined,e,number,6,3")
+
+    it "keeps do ... while together when the while is on the next line":
+        expect(run_js("(function()\{\nvar x = 0, z = 1\nif (z) do \{ x++; \}\nwhile (x < 5)\nif (!z) x = 99\nelse do \{ x++ \}\nwhile (x < 8)\nouter: do \{ x++; if (x > 9) break outer \}\nwhile (x < 50)\nfor (var i = 0; i < 2; i++) do \{ x++ \}\nwhile (x < 12)\ndo x++\nwhile (x < 20)\ndo \{ x++ \} while (x < 25)\nwhile (x < 30) x++\nreturn 'x' + x\n\})()")).to_equal("x30")
+
+    it "takes only a do keyword of the same statement for the loop":
+        expect(run_js("(function()\{\nvar x = 0, q = 0, o = \{ do: function () \{\} \}\nfunction f() \{ do \{ q++ \} while (q < 3) \}\nwhile (x < 5)\n  x++\nif (x) \{ do \{ x++ \} while (x < 8) \}\nwhile (x < 10)\n  x++\nx = x + 'do it'.length\nwhile (x < 20)\n  x++\no.do()\nwhile (x < 25) x++\ndo x++\nwhile (x < 30)\nwhile (x < 35)\n  x++\ndo while (x < 40) x++\nwhile (x < 0)\ndo x++; while (x < 45)\ndo if (x) while (x < 46)\n x++; while (x < 0)\nf()\nreturn [x, q].join()\n\})()")).to_equal("46,3")
+
+    it "stays linear over blank lines":
+        # Timing out is the failure: 20,000 blank lines took minutes when each one rescanned the run.
+        expect(run_js("(function()\{\nvar a = 1" + "\n".repeat(20000) + "return 'a' + a\n\})()")).to_equal("a1")
+
+    it "continues before instanceof, && and extends":
+        expect(run_js("(function()\{\nclass A \{\n  m() \{ return 1 \}\n\}\nclass B\n  extends A \{\n\}\nlet x = 'k'\nlet y = 'k' in \{ k: 1 \}\n  && new B() instanceof\n  A\nif (x)\n  while (x)\n    x = ''\nreturn [y, x === ''].join()\n\})()")).to_equal("true,true")
+
+describe "the with statement":
+    it "reads, writes and calls through the object":
+        expect(run_js("(function()\{ var o = \{a: 1, f: function()\{ return this.a; \}\}; var b = 'outer', a = 'outer'; with (o) \{ a = a + 1; var c = f(); b = b + a; \} return [o.a, c, a, b, typeof o.b].join(); \})()")).to_equal("2,2,outer,outer2,undefined")
+
+    it "keeps the scope for closures made in it":
+        expect(run_js("(function()\{ var g; with (\{x: 1\}) \{ let x = 2; g = function(y)\{ return x + y; \}; \} with (\{x: 5\}) g = [g(1), (function()\{ return x; \})()]; return g.join(); \})()")).to_equal("3,5")
+
+    it "asks the has trap of a proxy":
+        expect(run_js("(function()\{ var p = new Proxy(\{_: \{m: 'v'\}\}, \{ has: function(o, k)\{ return k !== 'String'; \}, get: function(o, k)\{ return o._[k]; \} \}); with (p) \{ return String(m) + typeof zz; \} \})()")).to_equal("vundefined")
+
+    it "throws a TypeError for null":
+        expect(run_js("(function()\{ try \{ with (null) \{ \} \} catch (e) \{ return e instanceof TypeError ? 'TypeError' : String(e); \} \})()")).to_equal("TypeError")
+
+describe "own properties the library loaders test":
+    it "asks a proxy for hasOwnProperty":
+        expect(run_js("(function()\{ var hop = Object.prototype.hasOwnProperty; var q = new Proxy(\{m: 'v'\}, \{\}); var d = new Proxy(\{\}, \{ getOwnPropertyDescriptor: function(t, k)\{ return k === 'z' ? \{value: 1, configurable: true\} : undefined; \} \}); return [hop.call(q, 'm'), hop.call(q, 'n'), q.hasOwnProperty('m'), hop.call(d, 'z')].join(); \})()")).to_equal("true,false,true,true")
+
+    it "reads an own undefined slot named like an array method":
+        expect(run_js("(function()\{ var o = \{map: void 0, filter: 1\}; return [typeof o.map, o.filter, typeof [].map].join(); \})()")).to_equal("undefined,1,function")
+
+describe "an arrow rest parameter":
+    it "holds the arrow call values, not those of the enclosing function":
+        expect(run_js("(function()\{ let f = (a, ...r) => [a, r.length, r.join('-'), arguments.length].join(); return f(1, 2, 3) + '|' + f() + '|' + f.length; \})(7, 8, 9, 10)")).to_equal("1,2,2-3,4|,0,,4|1")
+
+    it "leaves arguments in a default to the enclosing function":
+        expect(run_js("(function()\{ let f = (a = arguments[0], ...r) => a + ':' + r.length; return f() + '|' + f(undefined, 4); \})('outer')")).to_equal("outer:0|outer:1")
+
+    it "works in nested arrows and callbacks":
+        expect(run_js("(function()\{ let mk = (...x) => (...y) => x.concat(y).join(); return mk(1, 2)(3, 4) + '|' + [5, 6].map((...z) => z.length).join(); \})(0)")).to_equal("1,2,3,4|3,3")
+
+    it "works in a hot loop":
+        expect(run_js("let top = (...e) => e.join(); let s = 0; for (let i = 0; i < 300; i++) \{ s += ((...e) => e[1])(1, i); \} String(top(1, 2, 3)) + '|' + s")).to_equal("1,2,3|44850")

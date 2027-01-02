@@ -148,6 +148,15 @@ impl<'a> Lexer<'a> {
             .any(|&depth| self.bracket_depth <= depth)
     }
 
+    /// True when forced indentation was entered inside at least one enclosing
+    /// bracket (`(`, `[`, `{`), e.g. a block-bodied anonymous `fn(...) -> T:`
+    /// or `match` inside a call argument or collection literal. Top-level
+    /// blocks and top-level lambdas (recorded depth 0) return false, so stray
+    /// top-level closing brackets are still rejected.
+    pub fn has_enclosing_forced_brackets(&self) -> bool {
+        self.force_indent_bracket_depths.iter().any(|&depth| depth > 0)
+    }
+
     /// Pop the topmost indent level from the indent stack.
     /// Used to keep the indent stack in sync when a lambda body ends at
     /// a closing bracket without a matching Dedent token.

@@ -767,6 +767,7 @@ impl Lowerer {
         match item {
             Node::Struct(s) => {
                 self.register_unit_shape(&s.name, Some(&s.fields), &s.methods);
+                self.register_generic_identity_methods(&s.name, &s.generic_params, &s.methods);
                 let struct_type_id = self.register_struct(s)?;
                 // Register struct constructor in globals so it can be used as a value
                 self.globals.insert(s.name.clone(), struct_type_id);
@@ -835,6 +836,7 @@ impl Lowerer {
             }
             Node::Class(c) => {
                 self.register_unit_shape(&c.name, Some(&c.fields), &c.methods);
+                self.register_generic_identity_methods(&c.name, &c.generic_params, &c.methods);
                 let class_type_id = self.register_class(c)?;
                 // Register class constructor in globals so it can be used as a value
                 self.globals.insert(c.name.clone(), class_type_id);
@@ -900,6 +902,7 @@ impl Lowerer {
             Node::Impl(impl_block) => {
                 if let Some(type_name) = Self::impl_target_type_name(&impl_block.target_type) {
                     self.register_unit_shape(&type_name, None, &impl_block.methods);
+                    self.register_generic_identity_methods(&type_name, &[], &impl_block.methods);
                     for method in &impl_block.methods {
                         let ret_ty = self.resolve_type_opt(&method.return_type).unwrap_or(TypeId::ANY);
                         let qualified = format!("{}.{}", type_name, method.name);
@@ -2818,6 +2821,67 @@ impl Lowerer {
         }
     }
 
+    /// Seed static or dynamic initializer metadata for an unflattened module
+    /// global materialized under an owner-mangled symbol for a function-body
+    /// `use` in `jit_single_unit` mode.
+    pub(crate) fn seed_local_use_unflattened_global_init(
+        &mut self,
+        mangled: &str,
+        ty: TypeId,
+        item: &Node,
+        owner_str: &str,
+    ) {
+        let init_expr = match item {
+            Node::Static(s) => Some(&s.value),
+            Node::Const(c) => Some(&c.value),
+            Node::Let(l) => l.value.as_ref(),
+            _ => None,
+        };
+        let Some(value) = init_expr else {
+            return;
+        };
+        let mut has_static_init = false;
+        if matches!(ty, TypeId::F64 | TypeId::F32) {
+            if let Some(fval) = try_const_float_eval(value) {
+                let bits = if ty == TypeId::F32 {
+                    (fval as f32).to_bits() as i64
+                } else {
+                    fval.to_bits() as i64
+                };
+                self.global_init_values.insert(mangled.to_string(), bits);
+                has_static_init = true;
+            }
+        } else if let Some(val) = const_slot_word(&self.module.types, ty, value) {
+            self.global_init_values.insert(mangled.to_string(), val);
+            has_static_init = true;
+        } else if let Expr::String(val) = value {
+            self.global_init_strings.insert(mangled.to_string(), val.clone());
+            has_static_init = true;
+        } else if let Expr::FString { parts, .. } = value {
+            if parts.is_empty() {
+                self.global_init_strings.insert(mangled.to_string(), String::new());
+                has_static_init = true;
+            } else if parts.len() == 1 {
+                if let ast::FStringPart::Literal(val) = &parts[0] {
+                    self.global_init_strings.insert(mangled.to_string(), val.clone());
+                    has_static_init = true;
+                }
+            }
+        }
+        if !has_static_init {
+            record_const_array_init(&mut self.global_init_arrays, mangled, ty, &self.module.types, Some(value));
+            record_function_init(&mut self.global_init_functions, mangled, ty, &self.module.types, Some(value));
+            record_struct_literal_init(&mut self.global_init_structs, mangled, ty, &self.module.types, value);
+            has_static_init = self.global_init_arrays.contains_key(mangled)
+                || self.global_init_functions.contains_key(mangled)
+                || self.global_init_structs.contains_key(mangled);
+        }
+        if !has_static_init {
+            self.local_use_dynamic_inits
+                .push((mangled.to_string(), ty, owner_str.to_string(), value.clone()));
+        }
+    }
+
     fn lower_dynamic_module_init(&mut self, ast_module: &Module) -> LowerResult<()> {
         let mut chunks: Vec<(FunctionContext, Vec<HirStmt>)> = Vec::new();
         let mut dyn_ctx = FunctionContext::new(TypeId::VOID);
@@ -2934,6 +2998,44 @@ impl Lowerer {
             dyn_body.push(HirStmt::Assign {
                 target: HirExpr {
                     kind: HirExprKind::Global(name),
+                    ty: global_ty,
+                },
+                value: hir_val,
+            });
+            if dyn_body.len() >= Self::DYNAMIC_INIT_CHUNK {
+                let full_ctx = std::mem::replace(&mut dyn_ctx, FunctionContext::new(TypeId::VOID));
+                chunks.push((full_ctx, std::mem::take(&mut dyn_body)));
+            }
+        }
+        if !self.local_use_unflattened_functions.is_empty() || !self.local_use_dynamic_inits.is_empty() {
+            for (name, ty) in &self.local_fn_emitted_globals {
+                self.globals.entry(name.clone()).or_insert(*ty);
+            }
+            while !self.local_use_unflattened_functions.is_empty() {
+                let queued = std::mem::take(&mut self.local_use_unflattened_functions);
+                for (owner_str, func_def) in queued {
+                    let previous_owner = std::mem::replace(&mut self.current_function_owner, Some(owner_str));
+                    let previous_type_scope = self.enter_flatten_struct_scope();
+                    let lowered = self.lower_function(&func_def, None);
+                    self.module.types.replace_scope_aliases(previous_type_scope);
+                    self.current_function_owner = previous_owner;
+                    let hir_func = lowered?;
+                    self.module.functions.push(hir_func);
+                }
+            }
+        }
+        let local_use_dynamic_inits = std::mem::take(&mut self.local_use_dynamic_inits);
+        for (mangled, global_ty, owner_str, value) in local_use_dynamic_inits {
+            let previous_owner = std::mem::replace(&mut self.current_function_owner, Some(owner_str));
+            let previous_type_scope = self.enter_flatten_struct_scope();
+            let hir_val = self.lower_expr(&value, &mut dyn_ctx);
+            self.module.types.replace_scope_aliases(previous_type_scope);
+            self.current_function_owner = previous_owner;
+            let hir_val = hir_val?;
+            self.module.dynamic_init_globals.insert(mangled.clone());
+            dyn_body.push(HirStmt::Assign {
+                target: HirExpr {
+                    kind: HirExprKind::Global(mangled),
                     ty: global_ty,
                 },
                 value: hir_val,
@@ -3701,7 +3803,11 @@ impl Lowerer {
 
         // Copy global variables from HashMap to module's globals Vec.
         // Sort by name for deterministic output regardless of HashMap iteration order.
-        let mut sorted_globals: Vec<_> = self.globals.iter().collect();
+        let mut all_globals = self.globals.clone();
+        for (name, ty) in &self.local_fn_emitted_globals {
+            all_globals.entry(name.clone()).or_insert(*ty);
+        }
+        let mut sorted_globals: Vec<_> = all_globals.iter().collect();
         sorted_globals.sort_by_key(|(name, _)| *name);
         for (name, ty) in sorted_globals {
             self.module.globals.push((name.clone(), *ty));
@@ -4022,7 +4128,11 @@ impl Lowerer {
         }
 
         // Copy globals and init values to HirModule
-        let mut sorted_globals: Vec<_> = self.globals.iter().collect();
+        let mut all_globals = self.globals.clone();
+        for (name, ty) in &self.local_fn_emitted_globals {
+            all_globals.entry(name.clone()).or_insert(*ty);
+        }
+        let mut sorted_globals: Vec<_> = all_globals.iter().collect();
         sorted_globals.sort_by_key(|(name, _)| *name);
         for (name, ty) in sorted_globals {
             self.module.globals.push((name.clone(), *ty));

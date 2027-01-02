@@ -28,6 +28,7 @@ use compiler.hir.hir_definitions.*
 use compiler.mir.mir.*
 use compiler.mir.mir_lowering.{MirLowering}
 use compiler.mir.mir_lowering_types.{MirBuildSettings}
+use compiler.mir.mir_data.{bootstrap_fn_registries_reset_after_session_v1}
 use compiler.mir._MirLowering.module_lowering.*
 use compiler.mir_opt.mod.{OptLevel, optimize_module_for_backend}
 use compiler.backend.mir_to_llvm.{MirToLlvm}
@@ -82,6 +83,8 @@ pub fn native_module_ir(hir: HirModule, providers: [HirModule], closure: Dict<te
     """The LLVM IR of one module of the program `closure`, or the step that
     failed and its message. Both helpers get their code only from here, so a
     check of one helper's code covers the settings and pre-passes of the other."""
+    # A program starts without the functions of the program before it.
+    if name == names[0]: bootstrap_fn_registries_reset_after_session_v1()
     var lowering = MirLowering.new(hir.symbols)
     lowering.use_build_settings(native_program_settings(advice_follows))
     for module in names:
@@ -143,7 +146,8 @@ fn native_ir_build(irs: [text], name: text) -> text:
     var init_calls = ""
     for init in module_init_names(irs):
         val at = init_calls.split(";").len()
-        init_declarations = init_declarations + "void init{at}(void) __asm__(\"{init}\");\n"
+        val asm_init = if host_os() == "macos": "_" + init else: init
+        init_declarations = init_declarations + "void init{at}(void) __asm__(\"{asm_init}\");\n"
         init_calls = init_calls + "init{at}(); "
     val shim = "#include <stdlib.h>\n#ifdef __GLIBC__\n#include <malloc.h>\n#endif\nlong long __simple_main(void);\n" + init_declarations + "long long __simple_intrinsic_bounds_check(long long i, long long n) \{ (void)i; (void)n; exit(97); \}\nstatic long long run_case;\nlong long native_program_case(void) \{ return run_case; \}\nint main(int argc, char **argv) \{\n#ifdef __GLIBC__\nmallopt(M_PERTURB, 165);\n#endif\nrun_case = argc > 1 ? atoll(argv[1]) : 0; " + init_calls + "return (int)__simple_main(); \}\n"
     if not file_write(dir + "/shim.c", shim):

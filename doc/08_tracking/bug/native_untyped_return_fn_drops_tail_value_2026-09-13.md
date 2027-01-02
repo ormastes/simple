@@ -139,6 +139,30 @@ is a compile error.
 - **Pending:** pure-Simple native end-to-end on a deployed self-hosted binary,
   and the differential harness run requested above.
 
+## Decision (2026-12-30, owner decision)
+
+This replaces one rule of the decision of 2026-11-06, which reads: "Calls,
+method calls, `if`/`match` and blocks keep the Unit default (they may be
+procedures); a sole string literal is a docstring."
+
+New: `fn a(): b()` without a declared type returns what `b` returns. The same
+holds for a method call at the end, and for `if` and `match` with a value in
+every branch. A last expression that returns nothing keeps Unit. Recursion, or a
+type that cannot be found, is an error that asks for a declared type where the
+value is used, never a silent 0. A sole string literal is still a docstring.
+
+- The type is found when the module surfaces are frozen
+  (`src/compiler/20.hir/hir_lowering/module_surface_tail_return_v1.spl`), so the
+  declaring module and every importer read the same type.
+- The error is `[E-RET-INFER-002]`. A call that only runs is not reported. For a
+  method whose type cannot be found the use is still only the advisory
+  W-UNIT-VALUE-USED.
+- Unchanged: `main`, async and generic functions, methods of a trait
+  implementation, and lowering with `SIMPLE_BOOTSTRAP=1`, which infers nothing.
+- Evidence: `test/01_unit/compiler/50.mir/undeclared_call_return_spec.spl`. The
+  programs are built from the LLVM IR and run with a C stand-in for the runtime;
+  no self-hosted compiler was built.
+
 ## Addendum 2026-11-11 (lane ne17) — FIXED verified on fresh seed; one
 ## unrelated example masked by a distinct seed defect
 
