@@ -1,0 +1,321 @@
+use std.spec.*
+use compiler.backend.runtime_object_cache_posix.{
+    RuntimePosixClosureModeV1,
+    runtime_posix_collect_scoped_files_v1,
+    runtime_posix_cache_fingerprint_command_scoped_v1,
+    runtime_posix_cache_fingerprint_scoped_v1
+}
+use compiler.backend.runtime_c_source_manifest_v1.{
+    RuntimeCSourceResolveRequestV1,
+    runtime_c_manifest_parse_sdn_v1,
+    runtime_c_manifest_select_sources_v1
+}
+use std.io_runtime.{
+    host_os, file_read, file_write, file_size_raw, dir_create_all, process_run
+}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+val SCOPED_TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+
+fn is_posix_host() -> bool:
+    val os = host_os()
+    os == "macos" or os == "darwin" or os == "linux" or os == "freebsd"
+
+fn run_stock_sh(command: text) -> (text, text, i64):
+    process_run("/usr/bin/env", ["PATH=/usr/bin:/bin", "/bin/sh", "-c", command])
+
+fn mode_is_scoped(mode: RuntimePosixClosureModeV1) -> bool:
+    match mode:
+        case RuntimePosixClosureModeV1.Scoped: true
+        case RuntimePosixClosureModeV1.FallbackFullDir: false
+
+fn create_scoped_fixture() -> text:
+    val root = secure_temp_dir(SCOPED_TMP_ROOT, "rt-scoped-hash-").unwrap()
+    val rt_dir = root + "/src/runtime's tree"
+    val plat_dir = rt_dir + "/platform"
+    val extra_inc = rt_dir + "/vendor/liburing/include"
+    val vendor_unused = rt_dir + "/vendor/unused"
+    val test_dir = rt_dir + "/test"
+    val abi_dir = root + "/src/abi"
+    for d in [rt_dir, plat_dir, extra_inc, vendor_unused, test_dir, abi_dir]:
+        expect(dir_create_all(d)).to_be(true)
+
+    expect(file_write(rt_dir + "/core_main.c",
+        "/*\n#include \"miniaudio.h\"\n#include ...\n*/\n// #include \"stb_image.h\"\n#include <stdint.h>\n#include \"core_shared.h\"\n#include \"unity_part.c\"\n#include \"../abi/ext_abi.h\"\n#include <ext_uring.h>\nint core_main_val = 1;\n"
+    )).to_be(true)
+    expect(file_write(rt_dir + "/core_shared.h",
+        "#ifndef CORE_SHARED_H\n#define CORE_SHARED_H\n#include \"plat_dep.h\"\n#define CORE_VAL 1\n#endif\n"
+    )).to_be(true)
+    expect(file_write(plat_dir + "/plat_dep.h",
+        "#define PLAT_VAL 1\n"
+    )).to_be(true)
+    expect(file_write(rt_dir + "/unity_part.c",
+        "static int unity_helper_val = 7;\n"
+    )).to_be(true)
+    expect(file_write(abi_dir + "/ext_abi.h",
+        "#define EXT_ABI_VER 1\n"
+    )).to_be(true)
+    expect(file_write(extra_inc + "/ext_uring.h",
+        "#define EXT_URING_VER 1\n"
+    )).to_be(true)
+
+    # Unreferenced heavy / optional / test files that must not affect scoped core-c hash.
+    expect(file_write(rt_dir + "/miniaudio.h", "/* heavy audio header v1 */\n")).to_be(true)
+    expect(file_write(rt_dir + "/stb_image.h", "/* heavy image header v1 */\n")).to_be(true)
+    expect(file_write(rt_dir + "/stb_truetype.h", "/* heavy font header v1 */\n")).to_be(true)
+    expect(file_write(rt_dir + "/runtime_audio.c", "#include \"miniaudio.h\"\nint audio_v1 = 1;\n")).to_be(true)
+    expect(file_write(vendor_unused + "/heavy.c", "int unused_vendor = 1;\n")).to_be(true)
+    expect(file_write(test_dir + "/unit_selfcheck.c", "int selfcheck = 1;\n")).to_be(true)
+    root
+
+describe "POSIX profile-scoped runtime object cache hashing":
+    it "is deterministic and matches the scoped shell command bit-for-bit":
+        if not is_posix_host():
+            return
+        val root = create_scoped_fixture()
+        val rt_dir = root + "/src/runtime's tree"
+        val extra_inc = [rt_dir + "/vendor/liburing/include"]
+        val sources = ["core_main"]
+        val flags = "profile=core-c-bootstrap;opt=2"
+
+        val closure = runtime_posix_collect_scoped_files_v1(rt_dir, "core-c-bootstrap", sources, extra_inc)
+        expect(mode_is_scoped(closure.mode)).to_be(true)
+        expect(closure.fallback_reason).to_equal("")
+        expect(closure.files.len()).to_equal(6)
+
+        val h1 = runtime_posix_cache_fingerprint_scoped_v1(rt_dir, "/usr/bin/cc", flags, host_os(), "core-c-bootstrap", sources, extra_inc)
+        val h2 = runtime_posix_cache_fingerprint_scoped_v1(rt_dir, "/usr/bin/cc", flags, host_os(), "core-c-bootstrap", sources, extra_inc)
+        expect(h1.byte_len()).to_equal(40)
+        expect(h2).to_equal(h1)
+
+        val cmd = runtime_posix_cache_fingerprint_command_scoped_v1(rt_dir, "/usr/bin/cc", flags, host_os(), "core-c-bootstrap", sources, extra_inc)
+        val (sh_out, sh_err, sh_code) = run_stock_sh(cmd)
+        expect(sh_code).to_equal(0)
+        expect(sh_err).to_equal("")
+        expect(sh_out).to_equal(h1)
+        expect(dir_remove(root, true)).to_be(true)
+
+    it "invalidates on every compiled C, transitive header, unity C, external ABI, and angled -I change":
+        if not is_posix_host():
+            return
+        val root = create_scoped_fixture()
+        val rt_dir = root + "/src/runtime's tree"
+        val extra_inc = [rt_dir + "/vendor/liburing/include"]
+        val sources = ["core_main"]
+        val flags = "profile=core-c-bootstrap"
+
+        var prev = runtime_posix_cache_fingerprint_scoped_v1(rt_dir, "/usr/bin/cc", flags, host_os(), "core-c-bootstrap", sources, extra_inc)
+        expect(prev.byte_len()).to_equal(40)
+
+        val tracked_mutations = [
+            (rt_dir + "/core_main.c", "#include \"core_shared.h\"\n#include \"unity_part.c\"\n#include \"../abi/ext_abi.h\"\n#include <ext_uring.h>\nint core_main_val = 2;\n"),
+            (rt_dir + "/core_shared.h", "#include \"plat_dep.h\"\n#define CORE_VAL 2\n"),
+            (rt_dir + "/platform/plat_dep.h", "#define PLAT_VAL 2\n"),
+            (rt_dir + "/unity_part.c", "static int unity_helper_val = 8;\n"),
+            (root + "/src/abi/ext_abi.h", "#define EXT_ABI_VER 2\n"),
+            (rt_dir + "/vendor/liburing/include/ext_uring.h", "#define EXT_URING_VER 2\n")
+        ]
+        for pair in tracked_mutations:
+            expect(file_write(pair.0, pair.1)).to_be(true)
+            val next_hash = runtime_posix_cache_fingerprint_scoped_v1(rt_dir, "/usr/bin/cc", flags, host_os(), "core-c-bootstrap", sources, extra_inc)
+            expect(next_hash.byte_len()).to_equal(40)
+            expect(next_hash == prev).to_be(false)
+            prev = next_hash
+
+        val flag_hash = runtime_posix_cache_fingerprint_scoped_v1(rt_dir, "/usr/bin/cc", "profile=core-c-bootstrap;opt=3", host_os(), "core-c-bootstrap", sources, extra_inc)
+        expect(flag_hash == prev).to_be(false)
+        expect(dir_remove(root, true)).to_be(true)
+
+    it "ignores mutations to unreferenced optional heavy headers, vendor files, and runtime tests":
+        if not is_posix_host():
+            return
+        val root = create_scoped_fixture()
+        val rt_dir = root + "/src/runtime's tree"
+        val extra_inc = [rt_dir + "/vendor/liburing/include"]
+        val sources = ["core_main"]
+        val flags = "profile=core-c-bootstrap"
+
+        val before = runtime_posix_cache_fingerprint_scoped_v1(rt_dir, "/usr/bin/cc", flags, host_os(), "core-c-bootstrap", sources, extra_inc)
+        expect(before.byte_len()).to_equal(40)
+
+        expect(file_write(rt_dir + "/miniaudio.h", "/* mutated heavy audio header v2 */\n")).to_be(true)
+        expect(file_write(rt_dir + "/stb_image.h", "/* mutated heavy image header v2 */\n")).to_be(true)
+        expect(file_write(rt_dir + "/stb_truetype.h", "/* mutated heavy font header v2 */\n")).to_be(true)
+        expect(file_write(rt_dir + "/runtime_audio.c", "#include \"miniaudio.h\"\nint audio_v2 = 2;\n")).to_be(true)
+        expect(file_write(rt_dir + "/vendor/unused/heavy.c", "int unused_vendor = 99;\n")).to_be(true)
+        expect(file_write(rt_dir + "/test/unit_selfcheck.c", "int selfcheck = 99;\n")).to_be(true)
+
+        val after = runtime_posix_cache_fingerprint_scoped_v1(rt_dir, "/usr/bin/cc", flags, host_os(), "core-c-bootstrap", sources, extra_inc)
+        expect(after).to_equal(before)
+
+        # Including runtime_audio in the active bundle MUST track miniaudio.h again.
+        val audio_before = runtime_posix_cache_fingerprint_scoped_v1(rt_dir, "/usr/bin/cc", flags, host_os(), "core-c-bootstrap", ["core_main", "runtime_audio"], extra_inc)
+        expect(file_write(rt_dir + "/miniaudio.h", "/* mutated heavy audio header v3 */\n")).to_be(true)
+        val audio_after = runtime_posix_cache_fingerprint_scoped_v1(rt_dir, "/usr/bin/cc", flags, host_os(), "core-c-bootstrap", ["core_main", "runtime_audio"], extra_inc)
+        expect(audio_after == audio_before).to_be(false)
+        expect(dir_remove(root, true)).to_be(true)
+
+    it "handles include cycles safely and fails closed on unknown bundles or unresolved/dynamic includes":
+        if not is_posix_host():
+            return
+        val root = secure_temp_dir(SCOPED_TMP_ROOT, "rt-scoped-failclosed-").unwrap()
+        val rt_dir = root + "/rt"
+        expect(dir_create_all(rt_dir)).to_be(true)
+
+        # Cyclic header graph: cycle.c -> a.h -> b.h -> a.h
+        expect(file_write(rt_dir + "/cycle.c", "#include \"a.h\"\nint c = 1;\n")).to_be(true)
+        expect(file_write(rt_dir + "/a.h", "#include \"b.h\"\n#define A 1\n")).to_be(true)
+        expect(file_write(rt_dir + "/b.h", "#include \"a.h\"\n#define B 1\n")).to_be(true)
+        val cyc = runtime_posix_collect_scoped_files_v1(rt_dir, "core-c-bootstrap", ["cycle"], [])
+        expect(mode_is_scoped(cyc.mode)).to_be(true)
+        expect(cyc.files.len()).to_equal(3)
+        val cyc_h1 = runtime_posix_cache_fingerprint_scoped_v1(rt_dir, "/usr/bin/cc", "cyc", host_os(), "core-c-bootstrap", ["cycle"], [])
+        expect(file_write(rt_dir + "/b.h", "#include \"a.h\"\n#define B 2\n")).to_be(true)
+        val cyc_h2 = runtime_posix_cache_fingerprint_scoped_v1(rt_dir, "/usr/bin/cc", "cyc", host_os(), "core-c-bootstrap", ["cycle"], [])
+        expect(cyc_h1.byte_len()).to_equal(40)
+        expect(cyc_h2 == cyc_h1).to_be(false)
+
+        # Unknown profile fails closed to FallbackFullDir and still computes a valid fallback hash.
+        val unknown = runtime_posix_collect_scoped_files_v1(rt_dir, "custom-unknown-bundle", ["cycle"], [])
+        expect(mode_is_scoped(unknown.mode)).to_be(false)
+        expect(unknown.fallback_reason).to_start_with("unknown_profile:")
+        val unknown_h = runtime_posix_cache_fingerprint_scoped_v1(rt_dir, "/usr/bin/cc", "cyc", host_os(), "custom-unknown-bundle", ["cycle"], [])
+        expect(unknown_h.byte_len()).to_equal(40)
+
+        # Empty source list fails closed.
+        val empty = runtime_posix_collect_scoped_files_v1(rt_dir, "core-c-bootstrap", [], [])
+        expect(mode_is_scoped(empty.mode)).to_be(false)
+        expect(empty.fallback_reason).to_equal("empty_sources")
+
+        # Unresolved local quoted include fails closed.
+        expect(file_write(rt_dir + "/unresolved.c", "#include \"no_such_header.h\"\nint u = 1;\n")).to_be(true)
+        val unres = runtime_posix_collect_scoped_files_v1(rt_dir, "core-c-bootstrap", ["unresolved"], [])
+        expect(mode_is_scoped(unres.mode)).to_be(false)
+        expect(unres.fallback_reason).to_equal("unresolved_include:no_such_header.h")
+
+        # Computed macro include fails closed.
+        expect(file_write(rt_dir + "/dynamic.c", "#include COMPUTED_HDR\nint d = 1;\n")).to_be(true)
+        val dyn_res = runtime_posix_collect_scoped_files_v1(rt_dir, "core-c-bootstrap", ["dynamic"], [])
+        expect(mode_is_scoped(dyn_res.mode)).to_be(false)
+        expect(dyn_res.fallback_reason).to_start_with("dynamic_include:")
+
+        # include_next directive fails closed.
+        expect(file_write(rt_dir + "/incnext.c", "#include_next \"a.h\"\nint n = 1;\n")).to_be(true)
+        val next_res = runtime_posix_collect_scoped_files_v1(rt_dir, "core-c-bootstrap", ["incnext"], [])
+        expect(mode_is_scoped(next_res.mode)).to_be(false)
+        expect(next_res.fallback_reason).to_start_with("include_next_directive:")
+
+        # Directory substituted for a header fails closed.
+        expect(dir_create_all(rt_dir + "/dir_hdr.h")).to_be(true)
+        expect(file_write(rt_dir + "/dirinc.c", "#include \"dir_hdr.h\"\nint x = 1;\n")).to_be(true)
+        val dir_res = runtime_posix_collect_scoped_files_v1(rt_dir, "core-c-bootstrap", ["dirinc"], [])
+        expect(mode_is_scoped(dir_res.mode)).to_be(false)
+        expect(dir_res.fallback_reason).to_equal("non_regular_include:dir_hdr.h")
+
+        expect(dir_remove(root, true)).to_be(true)
+
+    it "scopes the real src/runtime core-c-bootstrap closure and excludes heavy unreferenced assets":
+        if not is_posix_host():
+            return
+        val manifest_text = file_read("src/runtime/runtime_c_sources.sdn")
+        val manifest = runtime_c_manifest_parse_sdn_v1(manifest_text).unwrap()
+        val target_os = if host_os() == "darwin": "macos" else: host_os()
+        val req_core = RuntimeCSourceResolveRequestV1(
+            profile: "core-c-bootstrap",
+            target_os: target_os,
+            host_os_name: target_os,
+            dynload_mode: "dynload",
+            stage4_mode: "standard",
+            rt_split_profile: "rt_core"
+        )
+        val core_sources = runtime_c_manifest_select_sources_v1(manifest, req_core).unwrap()
+        val core_closure = runtime_posix_collect_scoped_files_v1("src/runtime", "core-c-bootstrap", core_sources, [])
+        expect(mode_is_scoped(core_closure.mode)).to_be(true)
+        expect(core_closure.fallback_reason).to_equal("")
+
+        var has_runtime_h = false
+        var has_nonnull_h = false
+        var has_unity_any_ops = false
+        var has_parent_watch = false
+        var has_backend_abi = false
+        var has_timestamp_oracle = false
+        var has_miniaudio = false
+        var has_stb_image = false
+        var has_stb_truetype = false
+        var has_unreferenced_test = false
+        var core_test_dir_count: i64 = 0
+        var core_bytes: i64 = 0
+        for p in core_closure.files:
+            core_bytes = core_bytes + file_size_raw(p)
+            if p.ends_with("/runtime.h"):
+                has_runtime_h = true
+            if p.ends_with("/runtime_nonnull.h"):
+                has_nonnull_h = true
+            if p.ends_with("/runtime_any_ops.c"):
+                has_unity_any_ops = true
+            if p.ends_with("/platform/runtime_parent_watch.h"):
+                has_parent_watch = true
+            if p.ends_with("/simple_backend_plugin_v1.h"):
+                has_backend_abi = true
+            if p.ends_with("/test/runtime_timestamp_calendar_oracle.c"):
+                has_timestamp_oracle = true
+            if p.ends_with("/miniaudio.h"):
+                has_miniaudio = true
+            if p.ends_with("/stb_image.h"):
+                has_stb_image = true
+            if p.ends_with("/stb_truetype.h"):
+                has_stb_truetype = true
+            if p.ends_with("/test/runtime_audio_pcm_selfcheck.c"):
+                has_unreferenced_test = true
+            if p.contains("/runtime/test/"):
+                core_test_dir_count = core_test_dir_count + 1
+
+        expect(has_runtime_h).to_be(true)
+        expect(has_nonnull_h).to_be(true)
+        expect(has_unity_any_ops).to_be(true)
+        expect(has_parent_watch).to_be(true)
+        expect(has_backend_abi).to_be(true)
+        # Soundness: runtime_timestamp.c includes test/runtime_timestamp_calendar_oracle.c,
+        # while the other ~384 test files under src/runtime/test/ stay excluded.
+        expect(has_timestamp_oracle).to_be(true)
+        expect(has_unreferenced_test).to_be(false)
+        expect(core_test_dir_count).to_equal(1)
+        expect(has_miniaudio).to_be(false)
+        expect(has_stb_image).to_be(false)
+        expect(has_stb_truetype).to_be(false)
+        # Dramatic drop vs full src/runtime scan (~753 files, ~15.18 MiB).
+        expect(core_closure.files.len()).to_be_less_than(220)
+        expect(core_bytes).to_be_less_than(6291456)
+
+        # Full profile soundly includes miniaudio.h / stb_image.h / stb_truetype.h while still excluding unreferenced tests.
+        val req_full = RuntimeCSourceResolveRequestV1(
+            profile: "core-c-bootstrap",
+            target_os: target_os,
+            host_os_name: target_os,
+            dynload_mode: "dynload",
+            stage4_mode: "standard",
+            rt_split_profile: "rt_full"
+        )
+        val full_sources = runtime_c_manifest_select_sources_v1(manifest, req_full).unwrap()
+        val full_closure = runtime_posix_collect_scoped_files_v1("src/runtime", "core-c-bootstrap", full_sources, [])
+        expect(mode_is_scoped(full_closure.mode)).to_be(true)
+        var full_has_miniaudio = false
+        var full_has_stb_image = false
+        var full_has_stb_truetype = false
+        var full_test_dir_count: i64 = 0
+        for p in full_closure.files:
+            if p.ends_with("/miniaudio.h"):
+                full_has_miniaudio = true
+            if p.ends_with("/stb_image.h"):
+                full_has_stb_image = true
+            if p.ends_with("/stb_truetype.h"):
+                full_has_stb_truetype = true
+            if p.contains("/runtime/test/"):
+                full_test_dir_count = full_test_dir_count + 1
+        expect(full_has_miniaudio).to_be(true)
+        expect(full_has_stb_image).to_be(true)
+        expect(full_has_stb_truetype).to_be(true)
+        expect(full_test_dir_count).to_equal(1)
+        expect(full_closure.files.len()).to_be_less_than(240)
