@@ -1,8 +1,347 @@
-# POSIX runtime-cache fingerprint command. This is an optional memo; inability
-# to identify a compiler or hash every runtime source must leave it uncached.
+# POSIX runtime-cache fingerprint helpers. This is an optional memo; inability
+# to identify a compiler or hash every active runtime input must leave it
+# uncached or fail closed to the full directory fingerprint.
+use compiler.backend.io_compat.{backend_shell_tuple}
+use compiler.backend.runtime_object_cache.{runtime_object_cache_digest_valid_v1}
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{dir_exists, file_exists, file_hash_sha256_or_empty, process_run}
+use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow, file_read_regular_no_follow_bounded}
+
+val _RT_POSIX_MAX_SCOPED_FILES_V1: i64 = 1024
+val _RT_POSIX_MAX_FILE_BYTES_V1: i64 = 16777216
+val _RT_POSIX_MAX_CMD_BYTES_V1: i64 = 131072
+
+pub enum RuntimePosixClosureModeV1:
+    Scoped
+    FallbackFullDir
+
+pub struct RuntimePosixScopedClosureV1:
+    mode: RuntimePosixClosureModeV1
+    files: [text]
+    fallback_reason: text
+
+struct _RtPosixIncludeScanV1:
+    ok: bool
+    quoted: [text]
+    angled: [text]
+    error: text
 
 fn runtime_cache_shell_quote_v1(value: text) -> text:
     "'" + value.replace("'", "'\"'\"'") + "'"
+
+fn _rt_posix_fallback_closure_v1(reason: text) -> RuntimePosixScopedClosureV1:
+    RuntimePosixScopedClosureV1(
+        mode: RuntimePosixClosureModeV1.FallbackFullDir,
+        files: [],
+        fallback_reason: reason
+    )
+
+fn _rt_posix_profile_supports_scoped_v1(runtime_profile: text) -> bool:
+    (runtime_profile == "core-c-bootstrap" or
+        runtime_profile == "core_c_bootstrap" or
+        runtime_profile == "core-c" or
+        runtime_profile == "core_c" or
+        runtime_profile == "core-c-alloc-observer-v1" or
+        runtime_profile == "stage4-legacy" or
+        runtime_profile == "ordinary")
+
+fn _rt_posix_normalize_path_v1(raw_path: text) -> text:
+    if raw_path == "" or raw_path.contains("\n") or raw_path.contains("\r") or raw_path.contains("\\"):
+        return ""
+    val is_abs = raw_path.starts_with("/")
+    var parts: [text] = []
+    for seg in raw_path.split("/"):
+        if seg == "" or seg == ".":
+            continue
+        if seg == "..":
+            if parts.len() > 0 and parts[parts.len() - 1] != "..":
+                var popped: [text] = []
+                var pi = 0
+                val keep = parts.len() - 1
+                while pi < keep:
+                    popped.push(parts[pi])
+                    pi = pi + 1
+                parts = popped
+            elif is_abs:
+                return ""
+            else:
+                parts.push("..")
+        else:
+            parts.push(seg)
+    if is_abs:
+        if parts.len() == 0:
+            return "/"
+        return "/" + parts.join("/")
+    if parts.len() == 0:
+        return "."
+    parts.join("/")
+
+fn _rt_posix_dirname_v1(path: text) -> text:
+    val n = path.byte_len()
+    var i = n - 1
+    while i >= 0:
+        if path.byte_at(i) == 47:
+            if i == 0:
+                return "/"
+            return path.substring(0, i)
+        i = i - 1
+    "."
+
+fn _rt_posix_is_ident_byte_v1(b: i64) -> bool:
+    (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95
+
+fn _rt_posix_has_keyword_prefix_v1(text_val: text, keyword: text) -> bool:
+    val kw_len = keyword.byte_len()
+    if text_val.byte_len() < kw_len:
+        return false
+    if not text_val.starts_with(keyword):
+        return false
+    if text_val.byte_len() == kw_len:
+        return true
+    not _rt_posix_is_ident_byte_v1(text_val.byte_at(kw_len))
+
+fn _rt_posix_is_known_non_include_directive_v1(after_hash: text) -> bool:
+    (_rt_posix_has_keyword_prefix_v1(after_hash, "define") or
+        _rt_posix_has_keyword_prefix_v1(after_hash, "if") or
+        _rt_posix_has_keyword_prefix_v1(after_hash, "ifdef") or
+        _rt_posix_has_keyword_prefix_v1(after_hash, "ifndef") or
+        _rt_posix_has_keyword_prefix_v1(after_hash, "elif") or
+        _rt_posix_has_keyword_prefix_v1(after_hash, "else") or
+        _rt_posix_has_keyword_prefix_v1(after_hash, "endif") or
+        _rt_posix_has_keyword_prefix_v1(after_hash, "undef") or
+        _rt_posix_has_keyword_prefix_v1(after_hash, "pragma") or
+        _rt_posix_has_keyword_prefix_v1(after_hash, "error") or
+        _rt_posix_has_keyword_prefix_v1(after_hash, "warning") or
+        _rt_posix_has_keyword_prefix_v1(after_hash, "line"))
+
+fn _rt_posix_find_byte_from_v1(text_val: text, target_byte: i64, start_pos: i64) -> i64:
+    val n = text_val.byte_len()
+    var i = start_pos
+    while i < n:
+        if text_val.byte_at(i) == target_byte:
+            return i
+        i = i + 1
+    -1
+
+fn _rt_posix_strip_trailing_newlines_v1(value: text) -> text:
+    var end = value.byte_len()
+    while end > 0 and value.byte_at(end - 1) == 10:
+        end = end - 1
+    if end == value.byte_len():
+        return value
+    value.substring(0, end)
+
+fn _rt_posix_scan_c_includes_v1(content: text) -> _RtPosixIncludeScanV1:
+    """Scan C source or header text for local and angled preprocessor includes.
+
+    Tracks C block comments, line comments, string literals, and character
+    literals so commented-out examples do not trigger false positives while
+    computed or multi-line include directives fail closed.
+    """
+    var quoted: [text] = []
+    var angled: [text] = []
+    var in_block_comment = false
+    for raw_line in content.split("\n"):
+        if in_block_comment:
+            if not raw_line.contains("*/"):
+                continue
+        else:
+            if not raw_line.contains("/*") and not raw_line.contains("#"):
+                continue
+            if not raw_line.contains("/*") and not raw_line.contains("include") and not raw_line.contains("\\"):
+                continue
+        val n = raw_line.byte_len()
+        var parts: [text] = []
+        var i = 0
+        var run_start = 0
+        var in_str = false
+        var in_char = false
+        while i < n:
+            val b = raw_line.byte_at(i)
+            if in_block_comment:
+                if b == 42 and i + 1 < n and raw_line.byte_at(i + 1) == 47:
+                    in_block_comment = false
+                    parts.push(" ")
+                    i = i + 2
+                    run_start = i
+                else:
+                    i = i + 1
+            elif in_str:
+                if b == 92 and i + 1 < n:
+                    i = i + 2
+                elif b == 34:
+                    in_str = false
+                    i = i + 1
+                else:
+                    i = i + 1
+            elif in_char:
+                if b == 92 and i + 1 < n:
+                    i = i + 2
+                elif b == 39:
+                    in_char = false
+                    i = i + 1
+                else:
+                    i = i + 1
+            else:
+                if b == 47 and i + 1 < n and raw_line.byte_at(i + 1) == 42:
+                    if i > run_start:
+                        parts.push(raw_line.substring(run_start, i))
+                    in_block_comment = true
+                    i = i + 2
+                elif b == 47 and i + 1 < n and raw_line.byte_at(i + 1) == 47:
+                    if i > run_start:
+                        parts.push(raw_line.substring(run_start, i))
+                    run_start = n
+                    break
+                elif b == 34:
+                    in_str = true
+                    i = i + 1
+                elif b == 39:
+                    in_char = true
+                    i = i + 1
+                else:
+                    i = i + 1
+        if not in_block_comment and run_start < n:
+            parts.push(raw_line.substring(run_start, n))
+        val clean = parts.join("").trim()
+        if not clean.starts_with("#"):
+            continue
+        val after_hash = clean.substring(1, clean.byte_len()).trim()
+        if after_hash == "":
+            continue
+        if after_hash.starts_with("\\"):
+            return _RtPosixIncludeScanV1(ok: false, quoted: [], angled: [], error: "multiline_hash_directive")
+        if _rt_posix_has_keyword_prefix_v1(after_hash, "include_next"):
+            return _RtPosixIncludeScanV1(ok: false, quoted: [], angled: [], error: "include_next_directive")
+        if _rt_posix_has_keyword_prefix_v1(after_hash, "include"):
+            if after_hash.ends_with("\\"):
+                return _RtPosixIncludeScanV1(ok: false, quoted: [], angled: [], error: "multiline_include_directive")
+            val arg = after_hash.substring(7, after_hash.byte_len()).trim()
+            if arg.starts_with("\""):
+                val close_q = _rt_posix_find_byte_from_v1(arg, 34, 1)
+                if close_q < 2:
+                    return _RtPosixIncludeScanV1(ok: false, quoted: [], angled: [], error: "malformed_quoted_include")
+                val target = arg.substring(1, close_q)
+                if target.contains("\\") or target.contains("\n") or target.contains("\r"):
+                    return _RtPosixIncludeScanV1(ok: false, quoted: [], angled: [], error: "unsafe_include_path")
+                quoted.push(target)
+            elif arg.starts_with("<"):
+                val close_a = _rt_posix_find_byte_from_v1(arg, 62, 1)
+                if close_a < 2:
+                    return _RtPosixIncludeScanV1(ok: false, quoted: [], angled: [], error: "malformed_angled_include")
+                val target = arg.substring(1, close_a)
+                if target.contains("\\") or target.contains("\n") or target.contains("\r"):
+                    return _RtPosixIncludeScanV1(ok: false, quoted: [], angled: [], error: "unsafe_include_path")
+                angled.push(target)
+            else:
+                return _RtPosixIncludeScanV1(ok: false, quoted: [], angled: [], error: "dynamic_include")
+        elif after_hash.ends_with("\\") and not _rt_posix_is_known_non_include_directive_v1(after_hash):
+            return _RtPosixIncludeScanV1(ok: false, quoted: [], angled: [], error: "multiline_unknown_directive")
+    _RtPosixIncludeScanV1(ok: true, quoted: quoted, angled: angled, error: "")
+
+pub fn runtime_posix_collect_scoped_files_v1(rt_dir: text, runtime_profile: text, sources: [text], extra_include_dirs: [text]) -> RuntimePosixScopedClosureV1:
+    """Resolve the exact, cycle-safe, sorted transitive C/H closure for `sources`.
+
+    Includes every active translation unit in `sources`, every transitively
+    referenced local quoted header or unity-included C file, and any angled
+    include resolved inside the configured `-I` runtime include directories.
+    Fails closed to `FallbackFullDir` on unknown profiles, missing or
+    non-regular files, unresolved quoted includes, or computed/multi-line
+    include directives so stale cache reuse is impossible.
+    """
+    if not _rt_posix_profile_supports_scoped_v1(runtime_profile):
+        return _rt_posix_fallback_closure_v1("unknown_profile:" + runtime_profile)
+    if sources.len() == 0:
+        return _rt_posix_fallback_closure_v1("empty_sources")
+    val norm_rt_dir = _rt_posix_normalize_path_v1(rt_dir)
+    if norm_rt_dir == "":
+        return _rt_posix_fallback_closure_v1("invalid_rt_dir")
+    var search_dirs: [text] = [norm_rt_dir, _rt_posix_normalize_path_v1(norm_rt_dir + "/platform")]
+    for extra in extra_include_dirs:
+        if extra == "":
+            continue
+        val norm_extra = _rt_posix_normalize_path_v1(extra)
+        if norm_extra == "":
+            return _rt_posix_fallback_closure_v1("invalid_include_dir")
+        if not search_dirs.contains(norm_extra):
+            search_dirs.push(norm_extra)
+
+    var visited: Dict<text, bool> = {}
+    var queue: [text] = []
+    var files: [text] = []
+    for stem in sources:
+        if stem == "" or stem.starts_with("/") or stem.contains("..") or stem.contains("\\") or stem.contains("\n"):
+            return _rt_posix_fallback_closure_v1("invalid_source_stem:" + stem)
+        val src_path = _rt_posix_normalize_path_v1(norm_rt_dir + "/" + stem + ".c")
+        if src_path == "":
+            return _rt_posix_fallback_closure_v1("invalid_source_path:" + stem)
+        if not file_is_regular_no_follow(src_path):
+            return _rt_posix_fallback_closure_v1("missing_or_non_regular_source:" + stem)
+        if not visited.contains_key(src_path):
+            visited[src_path] = true
+            queue.push(src_path)
+
+    var q_idx = 0
+    while q_idx < queue.len():
+        if files.len() >= _RT_POSIX_MAX_SCOPED_FILES_V1:
+            return _rt_posix_fallback_closure_v1("scoped_file_limit_exceeded")
+        val current = queue[q_idx]
+        q_idx = q_idx + 1
+        val read_res = file_read_regular_no_follow_bounded(current, _RT_POSIX_MAX_FILE_BYTES_V1)
+        val content = match read_res:
+            case Ok(text_body): text_body
+            case Err(_): return _rt_posix_fallback_closure_v1("unreadable_file:" + current)
+        files.push(current)
+        val scan = _rt_posix_scan_c_includes_v1(content)
+        if not scan.ok:
+            return _rt_posix_fallback_closure_v1(scan.error + ":" + current)
+        val current_dir = _rt_posix_dirname_v1(current)
+        for inc in scan.quoted:
+            var resolved = ""
+            val direct_cand = if inc.starts_with("/"): _rt_posix_normalize_path_v1(inc) else: _rt_posix_normalize_path_v1(current_dir + "/" + inc)
+            if direct_cand != "":
+                if file_is_regular_no_follow(direct_cand):
+                    resolved = direct_cand
+                elif dir_exists(direct_cand) or file_exists(direct_cand):
+                    return _rt_posix_fallback_closure_v1("non_regular_include:" + inc)
+            if resolved == "" and not inc.starts_with("/"):
+                for base in search_dirs:
+                    val cand = _rt_posix_normalize_path_v1(base + "/" + inc)
+                    if cand == "":
+                        continue
+                    if file_is_regular_no_follow(cand):
+                        resolved = cand
+                        break
+                    if dir_exists(cand) or file_exists(cand):
+                        return _rt_posix_fallback_closure_v1("non_regular_include:" + inc)
+            if resolved == "":
+                return _rt_posix_fallback_closure_v1("unresolved_include:" + inc)
+            if not visited.contains_key(resolved):
+                visited[resolved] = true
+                queue.push(resolved)
+        for inc in scan.angled:
+            if inc.starts_with("/"):
+                continue
+            for base in search_dirs:
+                val cand = _rt_posix_normalize_path_v1(base + "/" + inc)
+                if cand == "":
+                    continue
+                if file_is_regular_no_follow(cand):
+                    if not visited.contains_key(cand):
+                        visited[cand] = true
+                        queue.push(cand)
+                    break
+                if dir_exists(cand) or file_exists(cand):
+                    return _rt_posix_fallback_closure_v1("non_regular_angled_include:" + inc)
+
+    if files.len() == 0:
+        return _rt_posix_fallback_closure_v1("empty_closure")
+    files.sort()
+    RuntimePosixScopedClosureV1(
+        mode: RuntimePosixClosureModeV1.Scoped,
+        files: files,
+        fallback_reason: ""
+    )
 
 pub fn runtime_posix_cache_fingerprint_command_v1(rt_dir: text, cc: text, flags: text, os: text) -> text:
     """Build ordered SHA-256 material with the host's native tool.
@@ -33,3 +372,83 @@ pub fn runtime_posix_cache_fingerprint_command_v1(rt_dir: text, cc: text, flags:
     cmd = cmd + "ordered=$(printf '%s\\n' \"$hashes\" \"$abi\" | LC_ALL=C sort) || exit 1; "
     cmd = cmd + "digest=$(printf '%s\\n%s\\n%s\\n' " + runtime_cache_shell_quote_v1(flags) + " \"$version\" \"$ordered\" | " + sha + ") || exit 1; "
     cmd + "printf '%.40s' \"$digest\""
+
+pub fn runtime_posix_cache_fingerprint_command_scoped_v1(rt_dir: text, cc: text, flags: text, os: text, runtime_profile: text, sources: [text], extra_include_dirs: [text]) -> text:
+    """Build a profile-scoped POSIX fingerprint shell command over the active closure.
+
+    Hashes only the active bundle's compiled C sources and transitive local
+    headers. Fails closed to `runtime_posix_cache_fingerprint_command_v1` if
+    the bundle is unknown, any local include cannot be resolved safely, or the
+    command size exceeds the argv budget.
+    """
+    if rt_dir.contains("\n") or cc.contains("\n"):
+        return "exit 1"
+    val closure = runtime_posix_collect_scoped_files_v1(rt_dir, runtime_profile, sources, extra_include_dirs)
+    match closure.mode:
+        case RuntimePosixClosureModeV1.FallbackFullDir:
+            return runtime_posix_cache_fingerprint_command_v1(rt_dir, cc, flags, os)
+        case RuntimePosixClosureModeV1.Scoped: ()
+    if closure.files.len() == 0:
+        return runtime_posix_cache_fingerprint_command_v1(rt_dir, cc, flags, os)
+    var quoted_parts: [text] = []
+    for path in closure.files:
+        quoted_parts.push(runtime_cache_shell_quote_v1(path))
+    val joined_files = quoted_parts.join(" ")
+    val sha = if os == "macos" or os == "darwin": "shasum -a 256" else: "sha256sum"
+    var cmd = "version=$(" + runtime_cache_shell_quote_v1(cc) + " --version 2>/dev/null) || exit 1; "
+    cmd = cmd + "test -n \"$version\" || exit 1; "
+    cmd = cmd + "for f in " + joined_files + "; do test -f \"$f\" || exit 1; done; "
+    cmd = cmd + "hashes=$(" + sha + " -- " + joined_files + " 2>/dev/null) || exit 1; "
+    cmd = cmd + "test -n \"$hashes\" || exit 1; "
+    cmd = cmd + "ordered=$(printf '%s\\n' \"$hashes\" | LC_ALL=C sort) || exit 1; "
+    cmd = cmd + "digest=$(printf '%s\\n%s\\n%s\\n' " + runtime_cache_shell_quote_v1(flags) + " \"$version\" \"$ordered\" | " + sha + ") || exit 1; "
+    cmd = cmd + "printf '%.40s' \"$digest\""
+    if cmd.byte_len() > _RT_POSIX_MAX_CMD_BYTES_V1:
+        return runtime_posix_cache_fingerprint_command_v1(rt_dir, cc, flags, os)
+    cmd
+
+pub fn runtime_posix_cache_fingerprint_scoped_v1(rt_dir: text, cc: text, flags: text, os: text, runtime_profile: text, sources: [text], extra_include_dirs: [text]) -> text:
+    """Compute the 40-char POSIX runtime object cache key for the active bundle.
+
+    On a resolved scoped closure, hashes each regular file in-process via
+    native SHA-256 and avoids spawning find/shasum/sort pipelines while
+    matching `runtime_posix_cache_fingerprint_command_scoped_v1` bit-for-bit.
+    Fails closed to the full directory command on any unresolved closure, or
+    returns empty text if compiler identification or any file digest fails.
+    """
+    if rt_dir == "" or cc == "" or rt_dir.contains("\n") or cc.contains("\n"):
+        return ""
+    val closure = runtime_posix_collect_scoped_files_v1(rt_dir, runtime_profile, sources, extra_include_dirs)
+    match closure.mode:
+        case RuntimePosixClosureModeV1.Scoped:
+            val (ver_out, _ver_err, ver_code) = process_run(cc, ["--version"])
+            if ver_code != 0:
+                return ""
+            val version = _rt_posix_strip_trailing_newlines_v1(ver_out)
+            if version == "":
+                return ""
+            var rows: [text] = []
+            for path in closure.files:
+                if not file_is_regular_no_follow(path):
+                    return ""
+                val digest = file_hash_sha256_or_empty(path)
+                if not runtime_object_cache_digest_valid_v1(digest):
+                    return ""
+                rows.push(digest + "  " + path)
+            if rows.len() == 0:
+                return ""
+            rows.sort()
+            val payload = flags + "\n" + version + "\n" + rows.join("\n") + "\n"
+            val final_digest = sha256_text(payload)
+            if not runtime_object_cache_digest_valid_v1(final_digest):
+                return ""
+            return final_digest.substring(0, 40)
+        case RuntimePosixClosureModeV1.FallbackFullDir:
+            val cmd = runtime_posix_cache_fingerprint_command_v1(rt_dir, cc, flags, os)
+            val (out, _err, code) = backend_shell_tuple(cmd)
+            if code != 0:
+                return ""
+            val key = out.trim()
+            if key.byte_len() < 16:
+                return ""
+            return key
