@@ -3,15 +3,16 @@
 
 use std.common.string_core.{text_to_bytes}
 use std.io_runtime.{file_read, get_args}
-use std.io.quic.h3_stream.{H3_FRAME_DATA, H3_FRAME_HEADERS, h3_encode_frame, H3Stream, QpackCodec}
+use std.io.quic.h3_stream.{H3_FRAME_DATA, H3_FRAME_HEADERS, h3_encode_frame, H3Response, H3Stream, QpackCodec}
 use std.io.quic.quic_cert_verify.{QuicUnixTime, quic_build_ed25519_cert_fixture}
 use std.io.quic.quic_crypto.{derive_initial_secrets}
 use std.io.quic.quic_frames.{quic_wire_frame}
 use std.io.quic.quic_packet.{QuicPacketType, QuicUnprotectResult, protect_quic_long_packet, protect_quic_short_packet, unprotect_quic_packet}
 use std.io.quic.quic_udp_socket.{QuicUdpSocket, UdpResult}
+use std.nogc_sync_mut.sffi.host_heap.{heap_aux_live_bytes, heap_live_bytes, heap_release_sole_u8_array}
 use std.nogc_sync_mut.time_prim.{thread_sleep, time_now_monotonic_ms}
 use nogc_async_mut.quic.quic_connection.{
-    _QSESS, QuicConnection, quic_config_client_tls, quic_config_server_tls, quic_connect,
+    _QSESS, QuicConnection, quic_config_client_tls, quic_config_server_tls, quic_close, quic_connect,
     quic_feed_udp_bytes, quic_get_outgoing_bytes, quic_stream_send_bytes, quic_take_stream_events
 }
 use nogc_async_mut.quic.h3_server.{_H3_LIVE, H3Server, H3ServerEvent, h3_server_new, h3_server_process, h3_server_respond, h3_server_close}
@@ -462,6 +463,132 @@ fn flood(certs: [[u8]]):
     pull(client)
     print "a client: {client.got.map(\b: "{b.to_i64()}").join(" ")}, {live.opened} of an unproven address"
 
+# What the calls of the server have kept: arrays, text, tuples and enums, not the
+# objects of a class, which the runtime does not count. The clients are in this process
+# and keep far more.
+var kept: i64 = 0
+var chance: i64 = 1
+# Bodies that the application does not give back.
+var held: [[u8]] = []
+var is_holding: bool = false
+
+fn heap() -> i64: heap_live_bytes() + heap_aux_live_bytes()
+
+fn counted(size: i64) -> [u8]:
+    var out: [u8] = []
+    for i in 0..size: out.push((i % 251) as u8)
+    out
+
+fn is_lost(one_in: i64) -> bool:
+    chance = (chance * 1103515245 + 12345) % 2147483648
+    one_in > 0 and (chance / 65536) % one_in == 0
+
+# A call of the server. It answers each request with these bytes, or with 400 when the
+# body is not this one.
+fn turn(start: H3Server, body: [u8], answer: [u8]) -> H3Server:
+    var before = heap()
+    val (server, events) = h3_server_process(start)
+    kept = kept + heap() - before
+    for event in events:
+        match event:
+            case Data(got):
+                if got.data != body: print "a wrong body"
+                before = heap()
+                if is_holding: held.push(got.data) else: heap_release_sole_u8_array(got.data)
+                kept = kept + heap() - before
+            case _: pass
+    for event in events:
+        match event:
+            case Request(asking):
+                before = heap()
+                h3_server_respond(server, asking.connection, asking.stream_id, 200, [("x-name", "value")], answer)
+                kept = kept + heap() - before
+            case _: pass
+    server
+
+# A client comes, asks, gets its answer and leaves. Whether the answer is right.
+fn visit(start: H3Server, certs: [[u8]], body: [u8], answer: [u8], one_in: i64) -> (H3Server, bool):
+    var server = start
+    val client = new_client(certs, 1)
+    var asked = false
+    val began = time_now_monotonic_ms()
+    while not client.ended and time_now_monotonic_ms() - began < 30000:
+        for packet in quic_get_outgoing_bytes(client.quic).packets:
+            if not is_lost(one_in): client.socket.send_to(packet, "127.0.0.1:{server.port}")
+        server = turn(server, body, answer)
+        if is_lost(one_in): client.socket.recv_from(65535)
+        pull(client)
+        if is_there(client) and not asked:
+            asked = true
+            quic_stream_send_bytes(client.quic, 0, request(body), true)
+    quic_close(client.quic, "")
+    push(client, server)
+    for _ in 0..3: server = turn(server, body, answer)
+    client.socket.close()
+    (server, client.got == H3Stream.create(0, "h3").encode_response(H3Response(status: 200, headers: [("x-name", "value")], body: answer)))
+
+fn visits(start: H3Server, certs: [[u8]], what: text, count: i64, body: [u8], answer: [u8], one_in: i64, most: i64) -> H3Server:
+    var server = start
+    var right: i64 = 0
+    kept = 0
+    for _ in 0..count:
+        val (next, is_right) = visit(server, certs, body, answer, one_in)
+        server = next
+        if is_right: right = right + 1
+    eprint "{what}: {kept / count / 1024} KB each"
+    print "{what}: {right} of {count} right, {server.connections} connections, little kept {kept / count < most * 1024}"
+    server
+
+# What a client leaves behind is given back, and what is still needed is not.
+fn released(certs: [[u8]]):
+    val small = counted(5)
+    val large = counted(200000)
+    var server = new_server(certs)
+    val live = _H3_LIVE[server.udp_fd]
+    is_holding = true
+    server = visits(server, certs, "bodies that the application keeps", 2, large, small, 0, 4096)
+    is_holding = false
+    server = visits(server, certs, "short visits", 30, [], small, 0, 24)
+    server = visits(server, certs, "200 KB for the server", 6, large, small, 0, 48)
+    server = visits(server, certs, "200 KB for the client", 6, [], large, 0, 96)
+    server = visits(server, certs, "one packet in 8 is lost", 6, counted(30000), counted(30000), 8, 60)
+    # It asks and does not read: most of the answer waits when it is left.
+    for ending in ["idle", "wrong frame", "gives up", "closes", "server closes"]:
+        val client = new_client(certs, 1)
+        server = join(server, [client])
+        quic_stream_send_bytes(client.quic, 0, request([]), true)
+        val (next, asked) = until_asked(server, [client], 1)
+        server = next
+        val (handle, id) = asked[0]
+        val error = match h3_server_respond(server, handle, id, 200, [], filled(1, 4300000)):
+            case Ok(_): "sent"
+            case Err(why): why
+        h3_server_respond(server, handle, id, 200, [], filled(1, 4000000))
+        val waits = _QSESS[handle].waiting > 3900000
+        if ending == "idle": _QSESS[handle].idle_deadline_ms = 1
+        elif ending == "wrong frame": _QSESS[client.quic.handle].app.unsent.push([0x1eu8])
+        elif ending == "gives up": _QSESS[client.quic.handle].app.unsent.push([5u8, 0u8, 1u8])
+        elif ending == "closes": quic_close(client.quic, "")
+        kept = 0
+        if ending == "server closes":
+            val before = heap()
+            server = h3_server_close(server)
+            kept = heap() - before
+        else:
+            live.conns[handle].due_ms = 0
+            push(client, server)
+            for _ in 0..3: server = turn(server, [], small)
+        eprint "{ending}: {kept / 1024} KB"
+        if ending == "idle": print error
+        print "{ending}: most waits {waits}, then {server.connections} connections, {if live.conns.contains(handle): _QSESS[handle].waiting else: 0} bytes wait, given back {kept < -3900000}"
+        if ending == "gives up":
+            quic_close(client.quic, "")
+            push(client, server)
+            for _ in 0..3: server = turn(server, [], small)
+    print "bodies that the application kept: {held.len()}, all right {held.all(\body: body == large)}"
+    server = new_server(certs)
+    server = visits(server, certs, "another server", 1, large, large, 0, 1024)
+
 fn main():
     val certs = chain()
     val name = get_args().last() ?? ""
@@ -471,6 +598,7 @@ fn main():
     elif name == "steady": steady(certs)
     elif name == "frames": frames(certs)
     elif name == "flood": flood(certs)
+    elif name == "released": released(certs)
     else: full(certs)
 
 main()
