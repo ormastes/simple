@@ -961,6 +961,64 @@ impl MirLowering:
                 case _: false
         false
 
+    me m6_opt_record_parts_v1(value: HirExpr, layout: text, path: text) -> [text]:
+        """Blocks that the constructor `value` makes for the fields of its record, written in the source:
+        `"1:rec"` is a nested record in field 1, `"1.0:num"` a list of numbers in field 0 of that one. A
+        field filled from anything else (a name, a call, a place) is not listed, it may be shared."""
+        var parts: [text] = []
+        if not self.rsf_is_fresh_struct_ctor_v1(value, layout) or not self.struct_field_hir_type.has(layout):
+            return parts
+        val types = self.struct_field_hir_type[layout]
+        for slot in self.rsf_ctor_field_slots_v1(value, layout) ?? []:
+            if slot.0 < 0 or slot.0 >= types.len():
+                return []
+            val here = if path == "": slot.0.to_text() else: path + "." + slot.0.to_text()
+            val field_type = self.rsf_rebound_field_type_v1(layout, slot.0, types[slot.0])
+            match field_type.kind:
+                case HirTypeKind.Array(elem, _):
+                    if (rsf_type_is_primitive_scalar_v1(elem) or elem.kind == HirTypeKind.Char) and m6_expr_is_fresh_prim_array_v1(slot.1, 0):
+                        parts.push(here + ":num")
+                case _:
+                    val sub = self.rsf_value_struct_layout_key_v1(field_type)
+                    if sub != "" and self.rsf_is_fresh_struct_ctor_v1(slot.1, sub):
+                        parts.push(here + ":rec")
+                        for part in self.m6_opt_record_parts_v1(slot.1, sub, here):
+                            parts.push(part)
+        parts
+
+    me compute_m6_fresh_opt_parts_v1(module: HirModule):
+        """Parts that every `Some(..)` result of a fresh optional function makes."""
+        if (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3":
+            return
+        for fn_def in module.functions.values():
+            val link = self.provider_callable_symbol_name(fn_def.symbol, fn_def.name)
+            if not self.fresh_wrapped_returns.has(link) or self.fresh_wrapped_enum[link] != "Option":
+                continue
+            val leaves = rsf_collect_return_leaves_v1(fn_def.body) ?? []
+            var common: [text] = []
+            var first = true
+            for leaf in leaves:
+                if self.rsf_wrapper_ctor_name_v1(leaf) != "Some":
+                    continue
+                var made: [text] = []
+                match leaf.kind:
+                    case HirExprKind.Call(_, args, _):
+                        var value = args[0].value
+                        val sid = rsf_bare_symbol_v1(value)
+                        if sid >= 0:
+                            if val init = m6_find_single_fresh_local_init_v1(fn_def, sid, leaves): value = init
+                        made = self.m6_opt_record_parts_v1(value, self.fresh_wrapped_returns[link], "")
+                    case _: ()
+                common = if first: made else: common.filter(\part: made.contains(part))
+                first = false
+            if common.len() > 0:
+                self.m6_fresh_opt_parts[link.replace("::", ".")] = common
+
+    # reason: a yes/no answer about one function
+    @allow(primitive_api)
+    fn m6_opt_result_owns_list_v1(link: text) -> bool:
+        (self.m6_fresh_opt_parts.get(link.replace("::", ".")) ?? []).any(\part: part.ends_with(":num"))
+
     fn m6_def_returns_fresh_record_v1(fn_def: HirFunction, target_sym: i64, fresh_map: Dict<text, bool>) -> bool:
         val body_ix = rsf_body_index_new_v1()
         self.m6_def_returns_fresh_record_ix_v1(fn_def, body_ix, target_sym, fresh_map)
@@ -1449,6 +1507,7 @@ impl MirLowering:
     me compute_m6_extra_summaries_body_v1(module: HirModule):
         self.m6_fresh_class_returns = {}
         self.m6_fresh_unit_returns = {}
+        self.m6_fresh_opt_parts = {}
         self.m6_fresh_option_returns = {}
         self.m6_fresh_dict_returns = {}
         self.m6_borrowing_params = {}
@@ -1752,6 +1811,8 @@ impl MirLowering:
                     self.m6_fresh_unit_returns[link_name] = true
                     grew_su = true
                 eligible_ixs[cur_ei] = fn_ix
+
+        self.compute_m6_fresh_opt_parts_v1(module)
 
         # 3. Fresh class returns (2-pass fixpoint).
         var fresh_cl: Dict<text, bool> = {}

@@ -2441,3 +2441,11 @@ write a record or the list. `call_writes.rs` (`src/compiler_rust/compiler/src/mi
 - The copy cannot move from loop entry to the element: the loop reads the list as it was at entry, for all later rounds.
 - Types are compared by spelling: the type registry gives one type several ids.
 - A body that writes an element itself (`ys[0].g = 1`) still copies, because `ys` may be the list that is walked.
+
+## Nested blocks of a returned optional record (2027-01-02)
+
+- `m6_opt_record_parts_v1` lists the blocks a `Some(S(..))` constructor makes: nested records (`"1:rec"`) and lists of scalars (`"1.0:num"`). Only values written in the constructor count, and only parts that every `Some` leaf makes. A name, call or place may be shared and is not listed. There is no depth cap: the written constructor is the limit.
+- The drop pass frees a part only if `m6_opt_parts_kept_v1` finds nothing but reads of it. Any other use keeps it and everything inside it.
+- A store, a list push and a return copy at once, so a program that stores `x.v` directly does not test that rule. Bind first (`val v = f().unwrap().v`), make other calls, then store or return `v`.
+- A record with a listed list goes to the drop pass, not to the let lane (`m6_opt_result_owns_list_v1`).
+- Not freed: texts, lists of texts or records, lists of a plain `-> S` result, and any part when the optional is an argument (direct or bound first), a statement, the left side of `??`, or bound and then matched (row `native_returned_record_texts_and_lists_grow_2027-01-02`).
