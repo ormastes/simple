@@ -33,6 +33,7 @@ use compiler.hir.hir_lowering.types.{hirlowering_for_module}
 use compiler.hir.hir_lowering.items.*
 use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
 use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface, ModuleSurfaceCallable}
+use compiler.hir.hir_types.{HirTypeKind}
 use compiler.mir.mir_lowering.{MirLowering}
 use compiler.mir._MirLowering.module_lowering.*
 
@@ -105,6 +106,26 @@ describe "File->obj worker boundary: imported untyped methods (B12 prevention)":
                     hir_fatals.push(err.message)
             expect(hir_fatals).to_equal([])
             full_hirs.push(hir)
+        # Skeleton blanking of `helper_num` shifts byte offsets (`span.start`)
+        # of every subsequent declaration while preserving `(line, col)`.
+        # Both provider HIR lowering and the importer surface must agree on
+        # `i64` for `Buf.read` / `Buf.give` / `Buf.tail_call` (never `Any` on
+        # the provider vs `i64` on the importer, which leaked tagged 5<<3=40
+        # and 7<<3=56 words across separate file->obj units).
+        var lib_fn_ret_kinds: Dict<text, text> = {}
+        for fn_key in full_hirs[0].functions.keys():
+            val hfn = full_hirs[0].functions[fn_key]
+            val ktext = match hfn.return_type.kind:
+                case HirTypeKind.Int(64, true): "i64"
+                case HirTypeKind.Unit: "unit"
+                case HirTypeKind.Any: "any"
+                case _: "other"
+            lib_fn_ret_kinds[hfn.name] = ktext
+        expect(lib_fn_ret_kinds["plain"]).to_equal("unit")
+        expect(lib_fn_ret_kinds["bare_ret"]).to_equal("unit")
+        expect(lib_fn_ret_kinds["read"]).to_equal("i64")
+        expect(lib_fn_ret_kinds["give"]).to_equal("i64")
+        expect(lib_fn_ret_kinds["tail_call"]).to_equal("i64")
         val (iface_lib_hir, dropped) = hir_module_interface_only_v1(full_hirs[0], true)
         expect(dropped).to_be_greater_than(0)
         val worker_providers = [iface_lib_hir, full_hirs[1]]
