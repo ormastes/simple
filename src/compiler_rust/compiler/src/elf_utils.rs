@@ -756,6 +756,9 @@ pub(crate) fn resolve_runtime_symbol(name: &str) -> Option<usize> {
         "rt_enum_register_name" => simple_runtime::rt_enum_register_name as *const () as usize,
         "rt_enum_register_raw_f64_payload" => simple_runtime::rt_enum_register_raw_f64_payload as *const () as usize,
         "rt_enum_register_renderer" => simple_runtime::rt_enum_register_renderer as *const () as usize,
+        "rt_struct_register_any_renderer" => {
+            simple_runtime::rt_struct_register_any_renderer as *const () as usize
+        }
         "rt_enum_check_discriminant" => simple_runtime::rt_enum_check_discriminant as *const () as usize,
         "rt_enum_check_variant" => simple_runtime::rt_enum_check_variant as *const () as usize,
         "rt_try_is_absent" => simple_runtime::rt_try_is_absent as *const () as usize,

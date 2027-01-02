@@ -1163,6 +1163,7 @@ pub use value::{
     rt_enum_register_name,
     rt_enum_register_raw_f64_payload,
     rt_enum_register_renderer,
+    rt_struct_register_any_renderer,
     rt_enum_payload,
     rt_enum_payload_tagged,
     rt_enum_box_free,

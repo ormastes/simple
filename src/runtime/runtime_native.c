@@ -7496,7 +7496,7 @@ static RtEnumRenderFn rt_enum_renderer_of(int64_t enum_id) {
 /* Record/struct/class render functions for values crossing into `any`
  * (parameters, global `[any]`, `Dict<K, any>`). Mirrors `rt_enum_render_slots`:
  * lockless write-once table keyed by 56-bit nominal type id, paired with the
- * active memory owner's `rt_struct_type_table` via `rt_struct_type_ensure_nominal`
+ * active memory owner's `rt_struct_type_table` via `spl_struct_type_ensure_nominal_v1`
  * and `rt_struct_type_id` (so both SIMPLE_RUNTIME_MEMORY_OWNER=1 and standalone
  * builds share one registry, and `rt_free` unregisters freed pointers automatically). */
 #define RT_STRUCT_RENDER_SLOTS 1024
@@ -7508,7 +7508,7 @@ typedef struct RtStructRenderSlot {
 SPL_BSS_SECTION("spl_struct_renderers") static RtStructRenderSlot rt_struct_render_slots[RT_STRUCT_RENDER_SLOTS];
 static _Atomic int rt_struct_renderer_ever_used = 0;
 static _Thread_local int rt_struct_render_depth = 0;
-int64_t rt_struct_type_ensure_nominal(int64_t value, int64_t type_id);
+int64_t spl_struct_type_ensure_nominal_v1(int64_t value, int64_t type_id);
 
 static RtStructRenderSlot* rt_struct_render_find(uint64_t key, int claim) {
     uint64_t h = key * 0x9E3779B97F4A7C15ull;
@@ -7537,7 +7537,7 @@ static RtStructRenderFn rt_struct_renderer_of(uint64_t nom_id) {
 
 void rt_struct_register_any_renderer(int64_t value, int64_t type_id, RtStructRenderFn render) {
     if (!render || type_id == 0) return;
-    int64_t nom = rt_struct_type_ensure_nominal(value, type_id);
+    int64_t nom = spl_struct_type_ensure_nominal_v1(value, type_id);
     if (nom == 0) return;
     uint64_t key = (uint64_t)nom + 1;
     RtStructRenderSlot* slot = rt_struct_render_find(key, 0);
@@ -12405,7 +12405,11 @@ int64_t rt_struct_type_id(int64_t value) {
     return (int64_t)RT_BASIC_NOMINAL_ID(flags);
 }
 
-int64_t rt_struct_type_ensure_nominal(int64_t value, int64_t type_id) {
+/* Nominal id of the record block `value` points to, recording `type_id` when
+ * the block has none yet; 0 when `value` cannot be a record. Internal to the
+ * runtimes (never emitted by codegen): the C and the Rust
+ * `rt_struct_register_any_renderer` both call it. */
+int64_t spl_struct_type_ensure_nominal_v1(int64_t value, int64_t type_id) {
     uintptr_t raw = (uintptr_t)value;
     uintptr_t tag = raw & (uintptr_t)RT_VALUE_TAG_MASK;
     uintptr_t ptr = raw & ~(uintptr_t)RT_VALUE_TAG_MASK;

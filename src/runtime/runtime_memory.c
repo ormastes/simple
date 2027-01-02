@@ -1019,7 +1019,11 @@ int64_t rt_struct_type_id(int64_t value) {
     return (int64_t)RT_BASIC_NOMINAL_ID(flags);
 }
 
-int64_t rt_struct_type_ensure_nominal(int64_t value, int64_t type_id) {
+/* Nominal id of the record block `value` points to, recording `type_id` when
+ * the block has none yet; 0 when `value` cannot be a record. Internal to the
+ * runtimes (never emitted by codegen): the C and the Rust
+ * `rt_struct_register_any_renderer` both call it. */
+int64_t spl_struct_type_ensure_nominal_v1(int64_t value, int64_t type_id) {
     uintptr_t raw = (uintptr_t)value;
     uintptr_t tag = raw & (uintptr_t)7;
     uintptr_t ptr = raw & ~(uintptr_t)7;

@@ -799,6 +799,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_enum_register_name",
     "rt_enum_register_raw_f64_payload",
     "rt_enum_register_renderer",
+    "rt_struct_register_any_renderer",
     "rt_enum_id",
     "rt_enum_discriminant",
     "rt_enum_payload",
