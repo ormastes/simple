@@ -4512,6 +4512,8 @@ fn mir_m6_drop_insertion_v1(
         var ov_writes: [(i64, i64)] = []
         var ov_claimed: [i64] = []
         var ov_xblk_cands: [(i64, i64, i64, i64, i64)] = []
+        # Every holder whose record moves into `vid`: (holder, def block, def index, write block, write index).
+        var ov_holders: [(i64, i64, i64, i64, i64)] = []
         var ov_clone_slots: Dict<i64, bool> = {}
         var ov_rec_sym: i64 = -1
         if val v_mir_ty = local_types.get(vid):
@@ -4697,6 +4699,7 @@ fn mir_m6_drop_insertion_v1(
                     ov_claimed.push(xblk_origin)
                     if xblk_holder != xblk_origin:
                         ov_claimed.push(xblk_holder)
+                    ov_holders.push((xblk_holder, xblk_dbid, xblk_didx, d.block_id, d.index))
                     if xblk_dbid != d.block_id:
                         ov_xblk_cands.push((xblk_holder, xblk_dbid, xblk_didx, d.block_id, d.index))
                     if ov_rec_sym < 0:
@@ -4888,22 +4891,6 @@ fn mir_m6_drop_insertion_v1(
             continue
         if rc3_mode and ov_kind == M6_DROP_OPTION_BOX:
             continue
-        # Ensure we can also safely place the final exit drop of `vid`.
-        var ov_loop_dbid: i64 = -1
-        var ov_loop_dafter: i64 = -1
-        if in_cycle.contains(init_bid):
-            # Include all overwrite blocks in `ov_use_max` so final drop is after the last overwrite.
-            for ws in ov_writes:
-                val pm = ov_use_max.get(ws.0) ?? -1
-                if ws.1 > pm:
-                    ov_use_max[ws.0] = ws.1
-            val (dbid, dafter) = m6_find_loop_safe_drop_point(
-                init_bid, init_idx, ov_use_max, ov_term_blocks, ov_use_before_init,
-                block_ids, reachable, dom, succ_of, in_cycle, ret_blocks)
-            if dbid < 0:
-                continue
-            ov_loop_dbid = dbid
-            ov_loop_dafter = dafter
         # Check if `vid` (and its claimed transfer sources) own private
         # scalar-element array fields that never escape and can be `rt_array_free`d
         # on overwrite and final/early exit.
@@ -4936,6 +4923,59 @@ fn mir_m6_drop_insertion_v1(
                     break
             if all_pf_private:
                 verified_prim_fields = cand_pf
+        # A list handle read from the record is used after the free of the record: keep the lists.
+        # Overwrites come first, and then the final drop goes after the last of these uses.
+        var list_use_max: Dict<i64, i64> = {}
+        if verified_prim_fields.len() > 0:
+            var lists_outlive = false
+            for rd in m6_record_list_reads_v1(vid, verified_prim_fields, uses, def_count, get_field_idx):
+                for ws in ov_writes:
+                    if not lists_outlive and m6_reaches_before_v1(succ_of, ws, (rd.2, rd.3), (rd.0, rd.1)):
+                        lists_outlive = true
+                if rd.3 > (list_use_max.get(rd.2) ?? -1):
+                    list_use_max[rd.2] = rd.3
+            for hd in ov_holders:
+                val h_def = (hd.1, hd.2)
+                val h_moved = (hd.3, hd.4)
+                for rd in m6_record_list_reads_v1(hd.0, verified_prim_fields, uses, def_count, get_field_idx):
+                    val h_use = (rd.2, rd.3)
+                    if not m6_reaches_before_v1(succ_of, h_moved, h_use, h_def):
+                        continue
+                    for ws in ov_writes:
+                        if not lists_outlive and m6_reaches_before_v1(succ_of, h_moved, ws, h_def) and m6_reaches_before_v1(succ_of, ws, h_use, h_def):
+                            lists_outlive = true
+                    if rd.3 > (list_use_max.get(rd.2) ?? -1):
+                        list_use_max[rd.2] = rd.3
+            if lists_outlive:
+                verified_prim_fields = []
+        # Ensure we can also safely place the final exit drop of `vid`.
+        var ov_loop_dbid: i64 = -1
+        var ov_loop_dafter: i64 = -1
+        if in_cycle.contains(init_bid):
+            # Include all overwrite blocks in `ov_use_max` so final drop is after the last overwrite.
+            for ws in ov_writes:
+                val pm = ov_use_max.get(ws.0) ?? -1
+                if ws.1 > pm:
+                    ov_use_max[ws.0] = ws.1
+            if verified_prim_fields.len() > 0:
+                for ub in ov_use_max.keys():
+                    if ov_use_max[ub] > (list_use_max.get(ub) ?? -1):
+                        list_use_max[ub] = ov_use_max[ub]
+                val (ldbid, ldafter) = m6_find_loop_safe_drop_point(
+                    init_bid, init_idx, list_use_max, ov_term_blocks, ov_use_before_init,
+                    block_ids, reachable, dom, succ_of, in_cycle, ret_blocks)
+                ov_loop_dbid = ldbid
+                ov_loop_dafter = ldafter
+                if ldbid < 0:
+                    verified_prim_fields = []
+            if ov_loop_dbid < 0:
+                val (dbid, dafter) = m6_find_loop_safe_drop_point(
+                    init_bid, init_idx, ov_use_max, ov_term_blocks, ov_use_before_init,
+                    block_ids, reachable, dom, succ_of, in_cycle, ret_blocks)
+                if dbid < 0:
+                    continue
+                ov_loop_dbid = dbid
+                ov_loop_dafter = dafter
         for cl in ov_claimed:
             claimed_by_deep_parent[cl] = true
         for xc in ov_xblk_cands:
@@ -5693,6 +5733,64 @@ fn m6_record_array_field_private(
             else:
                 return false
     true
+
+fn m6_reaches_before_v1(succ_of: Dict<i64, [i64]>, from_at: (i64, i64), to_at: (i64, i64), stop_at: (i64, i64)) -> bool:
+    """True when a path that starts right after instruction `from_at` executes `to_at`
+    before it executes `stop_at`. Each position is `(block_id, index)`."""
+    val (from_bid, from_idx) = from_at
+    val (to_bid, to_idx) = to_at
+    val (stop_bid, stop_idx) = stop_at
+    val stops_here = stop_bid == from_bid and stop_idx > from_idx
+    if to_bid == from_bid and to_idx > from_idx:
+        if not stops_here or to_idx <= stop_idx:
+            return true
+    if stops_here:
+        return false
+    val before = m6_reachable_without(succ_of, from_bid, stop_bid)
+    if to_bid != stop_bid:
+        return before.contains(to_bid)
+    # The block of `stop_at` itself: only what stands before it is reached.
+    if to_idx > stop_idx:
+        return false
+    if (succ_of.get(from_bid) ?? []).contains(stop_bid):
+        return true
+    for b in before.keys():
+        if (succ_of.get(b) ?? []).contains(stop_bid):
+            return true
+    false
+
+fn m6_record_list_reads_v1(
+    root_id: i64,
+    fields: [i64],
+    uses: Dict<i64, [M6MirUse]>,
+    def_count: Dict<i64, i64>,
+    get_field_idx: Dict<i64, i64>
+) -> [(i64, i64, i64, i64)]:
+    """Every use of a list handle read out of `root_id` (a field in `fields`), also through
+    single-def copies and casts: `(read block, read index, use block, use index)`. The record
+    owns the list, so each of them is a use of the record. Anything that lets the handle out
+    of this chain was already refused by `m6_record_array_field_private`."""
+    var out: [(i64, i64, i64, i64)] = []
+    # (local, block and index of the field read it comes from; -1 = an alias of the record itself)
+    var work: [(i64, i64, i64)] = [(root_id, -1, -1)]
+    var seen: Dict<i64, bool> = {}
+    var wi = 0
+    while wi < work.len():
+        val (cur, read_bid, read_idx) = work[wi]
+        wi = wi + 1
+        if seen.contains(cur):
+            continue
+        seen[cur] = true
+        for u in uses.get(cur) ?? []:
+            if read_bid >= 0:
+                out.push((read_bid, read_idx, u.block_id, u.index))
+            if u.def_id < 0 or (def_count.get(u.def_id) ?? 0) != 1:
+                continue
+            if u.is_copy or u.is_cast:
+                work.push((u.def_id, read_bid, read_idx))
+            elif read_bid < 0 and u.is_get_field and fields.contains(get_field_idx.get(u.def_id) ?? -1):
+                work.push((u.def_id, u.block_id, u.index))
+    out
 
 fn m6_append_guarded_array_free(
     arr_local: LocalId,
