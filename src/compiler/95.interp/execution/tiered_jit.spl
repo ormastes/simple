@@ -39,6 +39,7 @@ use std.common.exec_contract.function_unit.{
     ExecLanguage, ExecTier, GcContract, CompileBudget, IrHandle, FunctionUnit,
     RecoveryCapability, TierEligibility, function_unit_eligibility
 }
+use std.common.rt_base.checked_ops_v1.{fnv1a_hash64_text_v1}
 use std.common.exec_contract.profile_key.{
     ProfileKey, ProfileInstrumentation, ProfileCounterKind, profile_key_for_unit
 }
@@ -72,7 +73,6 @@ struct FunctionProfile:
     compile_time_ms: f64
     source: text
     typed_mir: bool
-    safe_deopt: bool
     hotspot_specialized_source: text
     hotspot_semantic_proof: bool
     var_facts: JitVarOptimizationFacts
@@ -137,23 +137,19 @@ struct JitHotspotOptimizationPlan:
 fn jit_hotspot_profile_facts(
     profile: FunctionProfile,
     config: TieredJitConfig,
-    typed_mir: bool,
-    safe_deopt: bool
+    typed_mir: bool
 ) -> [text]:
     var facts: [text] = []
     if profile.call_count >= config.tier1_threshold:
         facts = facts.push("profile.hot_count")
     if typed_mir:
         facts = facts.push("typed_mir")
-    if safe_deopt:
-        facts = facts.push("safe_deopt")
     facts
 
 fn jit_hotspot_plan_reason(
     profile: FunctionProfile,
     config: TieredJitConfig,
-    typed_mir: bool,
-    safe_deopt: bool
+    typed_mir: bool
 ) -> text:
     if profile.source == "":
         return "missing source"
@@ -161,18 +157,15 @@ fn jit_hotspot_plan_reason(
         return "missing profile.hot_count"
     if not typed_mir:
         return "missing typed_mir"
-    if not safe_deopt:
-        return "missing safe_deopt"
     "ready"
 
 fn jit_hotspot_plan_from_profile(
     profile: FunctionProfile,
     config: TieredJitConfig,
-    typed_mir: bool,
-    safe_deopt: bool
+    typed_mir: bool
 ) -> JitHotspotPlan:
-    val facts = jit_hotspot_profile_facts(profile, config, typed_mir, safe_deopt)
-    val reason = jit_hotspot_plan_reason(profile, config, typed_mir, safe_deopt)
+    val facts = jit_hotspot_profile_facts(profile, config, typed_mir)
+    val reason = jit_hotspot_plan_reason(profile, config, typed_mir)
     JitHotspotPlan(
         function_name: profile.name,
         call_count: profile.call_count,
@@ -189,10 +182,9 @@ fn jit_hotspot_plan_with_var_facts(
     profile: FunctionProfile,
     config: TieredJitConfig,
     typed_mir: bool,
-    safe_deopt: bool,
     var_facts: JitVarOptimizationFacts
 ) -> JitHotspotPlan:
-    val base = jit_hotspot_plan_from_profile(profile, config, typed_mir, safe_deopt)
+    val base = jit_hotspot_plan_from_profile(profile, config, typed_mir)
     val var_reason = jit_var_optimization_reason(var_facts)
     val merged_facts = _jit_append_var_optimization_facts(base.facts, var_facts)
     if not base.eligible:
@@ -228,10 +220,9 @@ fn jit_hotspot_plan_with_var_facts(
 fn jit_hotspot_plan_from_profile_var_facts(
     profile: FunctionProfile,
     config: TieredJitConfig,
-    typed_mir: bool,
-    safe_deopt: bool
+    typed_mir: bool
 ) -> JitHotspotPlan:
-    jit_hotspot_plan_with_var_facts(profile, config, typed_mir, safe_deopt, profile.var_facts)
+    jit_hotspot_plan_with_var_facts(profile, config, typed_mir, profile.var_facts)
 
 fn jit_hotspot_rebuild_backend_name(backend: text) -> text:
     if backend == "cranlift":
@@ -676,12 +667,12 @@ fn _jit_hotspot_source_scan(source: text) -> JitHotspotSourceScan:
 
 fn _jit_hotspot_backend_plugin_fact_build(profile: FunctionProfile, config: TieredJitConfig, backend_name: text) -> JitHotspotFactBuild:
     var facts = _jit_append_var_optimization_facts(
-        jit_hotspot_profile_facts(profile, config, profile.typed_mir, profile.safe_deopt), profile.var_facts)
-    if profile.typed_mir and profile.safe_deopt and jit_var_optimization_implies_scalar_cleanup(profile.var_facts):
+        jit_hotspot_profile_facts(profile, config, profile.typed_mir), profile.var_facts)
+    if profile.typed_mir and jit_var_optimization_implies_scalar_cleanup(profile.var_facts):
         facts = facts.push("ssa.canonical")
         facts = facts.push("alias_stable")
     var counters = _jit_zero_source_scan_counters()
-    if profile.typed_mir and profile.safe_deopt:
+    if profile.typed_mir:
         val scan = _jit_hotspot_source_scan(profile.source)
         counters = scan.counters
         if scan.has_loop:
@@ -955,10 +946,9 @@ fn jit_hotspot_specialization_provider_from_profile_analysis(
     name: text,
     profile: FunctionProfile,
     config: TieredJitConfig,
-    typed_mir: bool,
-    safe_deopt: bool
+    typed_mir: bool
 ) -> JitHotspotSpecializationProvider:
-    val plan = jit_hotspot_plan_from_profile_var_facts(profile, config, typed_mir, safe_deopt)
+    val plan = jit_hotspot_plan_from_profile_var_facts(profile, config, typed_mir)
     jit_hotspot_specialization_provider_from_analysis(name, profile.hotspot_specialized_source, plan.facts)
 
 fn jit_hotspot_provider_get_eligible_rules(provider: JitHotspotSpecializationProvider) -> [CLibParityRule]:
@@ -1025,10 +1015,14 @@ fn jit_hotspot_shared_service_create(config: TieredJitConfig) -> HotspotService:
     var svc_cfg = hotspot_service_config(bc, config.tier1_threshold)
     HotspotService.create(svc_cfg)
 
+# Content identity of a function registered by name (design section 5.1).
+fn jit_hotspot_module_id(source: text) -> u64:
+    fnv1a_hash64_text_v1(source)
+
 fn jit_hotspot_profile_to_unit(profile: FunctionProfile, function_index: i64) -> FunctionUnit:
     val validated = profile.source != ""
     FunctionUnit(
-        module_id: 1u64,
+        module_id: jit_hotspot_module_id(profile.source),
         language: ExecLanguage.Simple,
         semantic_version: 1u32,
         function_index: function_index as u32,
@@ -1049,28 +1043,7 @@ fn jit_hotspot_profile_to_unit(profile: FunctionProfile, function_index: i64) ->
         source_map: 0u64
     )
 
-fn jit_hotspot_profile_key(profile: FunctionProfile, function_index: i64, language: ExecLanguage, epoch: u64) -> ProfileKey:
-    val unit = FunctionUnit(
-        module_id: 1u64,
-        language: language,
-        semantic_version: 1u32,
-        function_index: function_index as u32,
-        site_count: 1u32,
-        ir: IrHandle(id: (function_index + 1) as u64, validated: profile.source != ""),
-        abi: AbiDescriptor(
-            params: [AbiValueKind.I64],
-            result: AbiValueKind.I64,
-            environment: AbiEnvironmentKind.NoEnvironment,
-            traps: AbiTrapBehavior.NoTrap
-        ),
-        gc: GcContract.NoManagedRefs,
-        required_features: 0u64,
-        host_imports: [],
-        dependencies: [],
-        budget_hint: CompileBudget(compile_ns: 50_000_000, code_bytes: 262_144, transient_bytes: 2_097_152),
-        debug_name: profile.name,
-        source_map: 0u64
-    )
+fn jit_hotspot_profile_key(unit: FunctionUnit, epoch: u64) -> ProfileKey:
     profile_key_for_unit(unit, 1u64, 1u32, 1u64, ProfileInstrumentation.Counter, 1u32, epoch)
 
 fn jit_hotspot_unit_eligibility(unit: FunctionUnit, recovery: RecoveryCapability) -> TierEligibility:

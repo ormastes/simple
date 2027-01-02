@@ -644,7 +644,7 @@ existing TODO 584 (§2.7). Row 584 stays open for its guard-exit half until
 | Id | Item | Blocked on |
 |---|---|---|
 | 660 | `src/lib/common/exec_contract` contracts + pure policy + specs | this doc landing |
-| 661 | `TieredJitManager` registers/plans/publishes through the contracts; `ProfileKey`-keyed counters; `safe_deopt` removed from eligibility | 660 |
+| 661 | `TieredJitManager` registers/plans/publishes through the contracts; `ProfileKey`-keyed counters; `safe_deopt` removed from eligibility | done 2027-01-02, see §14; replacing published code of the same name waits for 662 |
 | 662 | `EntryCell` on `joinpoint_slots`/`hot_swap_pin`; version states and retirement | 661; hot-swap segment wiring (existing remaining work) |
 | 663 | Seed JIR v1 decode + validate + lower + `rt_jit_compile_ir` (the "584" item), phase A | seed sandbox lane PR; `rotl`/`rotr`/`clz`/`ctz`/`popcnt` lowered in `jit_jir.rs` (2026-12-09), `OP_CONST_F32` lowered for f32 registers (2026-12-18); f32 signature parameters/results and phase-B linear memory remain `E-JIR-900` |
 | 664 | Typed call descriptor extern + E2/E3 evidence | 663 |
@@ -712,3 +712,45 @@ closing the row-663 phase-A slice together with the 2026-12-09 bitops PR #15775:
 Unit coverage lives in the existing `jit_jir_tests.rs` module
 (`const_f32_decodes_validates_and_lowers_to_f32_mir`,
 `const_f32_reject_paths_keep_stable_codes`, updated frozen-type fixtures).
+
+### 2027-01-02 — TODO 661: one counter per `ProfileKey`, no `safe_deopt`
+
+`TieredJitManager` (`compiler/95.interp/execution`) keeps no count and no tier of
+its own. Both live in `HotspotService` slots; a name is only an entry in
+`profile_keys`/`profile_slots`.
+
+- **Identity.** The module id of a function registered by name is the digest of
+  its source. `register_function` with a changed source invalidates the native
+  code, clears the cached failure and starts a new key at zero; the same source
+  again changes nothing. The advisory `register_function_with_*` forms still
+  never replace a registered source. An exec unit is reached by its key only;
+  its `debug_name` no longer redirects a name.
+- **Functions without source** get a slot through `observe_unit`: they are
+  counted, and eligibility (`unit-ir-not-validated`) keeps them interpreted. The
+  service holds 16384 units (was 1024), because the name-keyed counters that
+  took the overflow are gone. Past that a function stays interpreted, uncounted.
+- **Planning.** `plan_promotion` decides before anything is compiled. A refusal
+  is cached as `E-JIT-PLAN-REFUSED: <reason>`. Publication is
+  `HotspotService.publish`; the name-level tier is read back from it, so
+  invalidating a key also closes the native entry by name.
+- **`safe_deopt`** is removed: the profile field, the plan fact and reason, the
+  parameters, and the check in `jit_hotspot_analysis_has_semantic_proof`.
+
+Nothing that is compiled now can need a deopt exit it does not have. The manager
+compiles the unmodified source at the baseline tier; it accepts no specialized
+source, so the code rests on no assumption that can break. Its units therefore
+register with `NoRecovery` and no dependencies. A unit that does name a
+dependency is refused under `NoRecovery` (`dependency-needs-recovery`), and no
+unit passes the baseline tier, because no optimizing compiler exists.
+
+Guest input has no path to the raw IR entry: the manager has no IR entry, the
+library manager and the web coordinator compile JIR through
+`SandboxedJitModule` (fuelled handles), and the seed answers `E-JIR-060` on a raw
+handle. `SIMPLE_JIT_IR_UNFUELLED` remains a switch for seed tests.
+
+**Remaining.** The seed refuses a second definition of a name on one handle, so
+a function that was native and then changed, or was invalidated, fails its next
+compile and stays interpreted. That is safe, not fast; the entry cell of item 662
+is the fix. Name-level APIs cannot tell two modules apart; callers that have
+both use the key-level ones. Item 666 still owns the library manager's per-name
+list.

@@ -126,7 +126,7 @@ pub struct BenefitInput:
     margin_ns: i64
 
 val _HOTSPOT_I64_MAX: i64 = 0x7FFFFFFFFFFFFFFFi64
-val _HOTSPOT_MAX_UNITS: i64 = 1024
+val _HOTSPOT_MAX_UNITS: i64 = 16384
 val _HOTSPOT_MAX_VERSIONS: i64 = 1024
 val _HOTSPOT_MAX_FAILURES: i64 = 512
 
@@ -351,9 +351,6 @@ pub class HotspotService:
             val idx = self.slot_by_key_tag[tag]
             if idx >= 0 and idx < self.keys.len() and profile_key_equal(self.keys[idx], key):
                 return idx
-        for index in 0..self.keys.len():
-            if profile_key_equal(self.keys[index], key):
-                return index
         -1
 
     fn _find_failure(key: ProfileKey) -> i64:
@@ -361,6 +358,26 @@ pub class HotspotService:
             if profile_key_equal(self.failures[index].key, key):
                 return index
         -1
+
+    # Counter slot of `key`, adding one that only counts when there is none:
+    # a unit admission refused stays interpreted, because eligibility refuses it
+    # too. -1 when the service is full.
+    me observe_unit(unit: FunctionUnit, key: ProfileKey, recovery: RecoveryCapability) -> i64:
+        val tag = _hotspot_key_tag(key)
+        if self.slot_by_key_tag.has(tag):
+            return self.slot_by_key_tag[tag]
+        val slot = self.keys.len()
+        if slot >= _HOTSPOT_MAX_UNITS:
+            return -1
+        self.units.push(unit)
+        self.recoveries.push(recovery)
+        self.keys.push(key)
+        self.calls_by_slot.push(0)
+        self.backedges_by_slot.push(0)
+        self.native_entries_by_slot.push(0)
+        self.tiers.push(SharedExecTier.Interpreted)
+        self.slot_by_key_tag[tag] = slot
+        slot
 
     # Register an execution unit + bind-time host imports + recovery mechanism.
     # Eligibility is computed strictly via `function_unit_eligibility(unit, recovery)`
@@ -370,25 +387,17 @@ pub class HotspotService:
         if admission != "":
             self.e3_rejected_count = self.e3_rejected_count + 1
             return admission
-        val existing = self._find_slot(key)
-        if existing >= 0:
-            self.invalidate(key, "unit-reregistered")
-            self.units[existing] = unit
-            self.recoveries[existing] = recovery
-            self.tiers[existing] = SharedExecTier.Interpreted
-            return ""
-        if self.keys.len() >= _HOTSPOT_MAX_UNITS:
+        val before = self.keys.len()
+        val slot = self.observe_unit(unit, key, recovery)
+        if slot < 0:
             self.e3_rejected_count = self.e3_rejected_count + 1
             return "hotspot-unit-capacity-reached"
-        val slot = self.keys.len()
-        self.units.push(unit)
-        self.recoveries.push(recovery)
-        self.keys.push(key)
-        self.calls_by_slot.push(0)
-        self.backedges_by_slot.push(0)
-        self.native_entries_by_slot.push(0)
-        self.tiers.push(SharedExecTier.Interpreted)
-        self.slot_by_key_tag[_hotspot_key_tag(key)] = slot
+        if slot < before:
+            self.invalidate(key, "unit-reregistered")
+            self.units[slot] = unit
+            self.recoveries[slot] = recovery
+            self.tiers[slot] = SharedExecTier.Interpreted
+            return ""
         self.e0_unit_count = self.e0_unit_count + 1
         ""
 

@@ -23,7 +23,7 @@ use std.common.exec_contract.jir_v1.{
     jir_import, jir_ret, jir_call_descriptor
 }
 use std.jit.tiered_jit.{TieredJitManager as LibTieredJitManager, std_tiered_jit_manager_create}
-use compiler.interp.execution.tiered_jit.{default_config, jit_hotspot_unit_eligibility}
+use compiler.interp.execution.tiered_jit.{TieredJitConfig, JitTier, default_config, jit_hotspot_unit_eligibility}
 use compiler.interp.execution.tiered_jit_manager.{TieredJitManager as InterpTieredJitManager}
 
 fn sample_js_unit(mod_id: u64, deps: [u64]) -> FunctionUnit:
@@ -102,4 +102,114 @@ describe "Converged Shared TieredJitManager":
 
         val elig = jit_hotspot_unit_eligibility(js_unit, RecoveryCapability.FrameState)
         expect(elig.reason).to_equal("no-optimizing-compiler")
+        mgr.cleanup()
+
+fn quiet_manager(threshold: i64) -> InterpTieredJitManager:
+    InterpTieredJitManager.create(TieredJitConfig(tier1_threshold: threshold, tier2_threshold: 1000, debug_mode: false))
+
+fn body_adding(step_size: i64) -> text:
+    "fn same_name(x: i64) -> i64:\n    x + {step_size}\n"
+
+describe "ProfileKey is the only identity of a counter":
+    it "starts a changed function at zero under a new key and never enters its old code":
+        var mgr = quiet_manager(3)
+        mgr.register_function("same_name", body_adding(1))
+        val old_key = mgr.profile_keys["same_name"]
+        for _ in 0..5:
+            mgr.record_call("same_name")
+        expect(mgr.call_i64("same_name", 41)).to_equal(42)
+
+        # The same body again is the same function.
+        mgr.register_function("same_name", body_adding(1))
+        expect(mgr.get_call_count("same_name")).to_equal(5)
+        expect(mgr.is_native("same_name")).to_equal(true)
+
+        mgr.register_function("same_name", body_adding(2))
+        expect(mgr.get_call_count("same_name")).to_equal(0)
+        expect(mgr.get_tier("same_name")).to_equal(JitTier.Interpreted)
+        expect(mgr.call_i64_checked("same_name", 41).is_err()).to_equal(true)
+        mgr.record_call("same_name")
+        expect(mgr.get_call_count("same_name")).to_equal(1)
+        expect(mgr.hotspot_service.get_calls(old_key)).to_equal(5)
+        expect(mgr.hotspot_service.get_calls(mgr.profile_keys["same_name"])).to_equal(1)
+
+        # Hot again: the old body is never what a caller reaches.
+        for _ in 0..5:
+            mgr.record_call("same_name")
+        match mgr.call_i64_checked("same_name", 41):
+            case Ok(v): expect(v).to_equal(43)
+            case Err(reason): expect(reason).to_contain("E-JIT-COMPILE-FAILED")
+        mgr.cleanup()
+
+    it "gives a changed function that failed before a compile attempt of its own":
+        var mgr = quiet_manager(2)
+        mgr.register_function("same_name", "fn same_name(x: i64) -> i64:\n    @@@\n")
+        for _ in 0..4:
+            mgr.record_call("same_name")
+        expect(mgr.has_compile_failed("same_name")).to_equal(true)
+        mgr.register_function("same_name", "fn same_name(x: i64) -> i64:\n    @@@\n")
+        expect(mgr.has_compile_failed("same_name")).to_equal(true)
+        mgr.register_function("same_name", body_adding(1))
+        expect(mgr.has_compile_failed("same_name")).to_equal(false)
+        mgr.record_call("same_name")
+        expect(mgr.record_call("same_name")).to_equal(JitTier.Fast)
+        expect(mgr.call_i64("same_name", 41)).to_equal(42)
+        mgr.cleanup()
+
+    it "keeps an exec unit and a named function apart when the unit's debug name is the same":
+        var mgr = quiet_manager(100)
+        mgr.register_function("js_hot_loop", body_adding(1))
+        mgr.record_call("js_hot_loop")
+        val unit = sample_js_unit(78u64, [])
+        val key = profile_key_for_unit(unit, 1u64, 1u32, 1u64, ProfileInstrumentation.Counter, 1u32, 1u64)
+        expect(mgr.register_exec_unit(unit, key, RecoveryCapability.NoRecovery, [])).to_equal("")
+        for _ in 0..3:
+            mgr.record_key_call(key)
+        for _ in 0..4:
+            mgr.record_call("js_hot_loop")
+        expect(mgr.get_call_count("js_hot_loop")).to_equal(5)
+        expect(mgr.hotspot_service.get_calls(key)).to_equal(3)
+        mgr.cleanup()
+
+    it "counts a backedge of an unknown name against that name only":
+        var mgr = quiet_manager(100)
+        mgr.register_function("same_name", body_adding(1))
+        expect(mgr.record_backedge("discovered", 7).total_hotness).to_equal(7)
+        expect(mgr.record_call("discovered")).to_equal(JitTier.Interpreted)
+        expect(mgr.get_call_count("discovered")).to_equal(8)
+        expect(mgr.get_call_count("same_name")).to_equal(0)
+        mgr.cleanup()
+
+describe "promotion is planned by the shared service":
+    it "compiles nothing the service refuses, asks once and says why":
+        var mgr = quiet_manager(2)
+        mgr.hotspot_service.config.allow_jit = false
+        mgr.register_function("same_name", body_adding(1))
+        for _ in 0..6:
+            expect(mgr.record_call("same_name")).to_equal(JitTier.Interpreted)
+        expect(mgr.jit_created()).to_equal(false)
+        expect(mgr.compile_failure_count()).to_equal(1)
+        expect(mgr.compile_failure_error("same_name")).to_equal("E-JIT-PLAN-REFUSED: jit-disabled")
+        mgr.cleanup()
+
+    it "refuses a unit that would need a deopt exit by its recovery capability":
+        var mgr = quiet_manager(2)
+        val unit = sample_js_unit(79u64, [7u64])
+        val key = profile_key_for_unit(unit, 1u64, 1u32, 1u64, ProfileInstrumentation.Counter, 1u32, 1u64)
+        expect(mgr.register_exec_unit(unit, key, RecoveryCapability.NoRecovery, [])).to_equal("")
+        for _ in 0..4:
+            val decision = mgr.record_key_call(key)
+            expect(decision.should_compile).to_equal(false)
+        expect(mgr.record_key_call(key).reason).to_equal("dependency-needs-recovery")
+        mgr.cleanup()
+
+    it "invalidating the key also closes the native entry by name":
+        var mgr = quiet_manager(2)
+        mgr.register_function("same_name", body_adding(1))
+        for _ in 0..3:
+            mgr.record_call("same_name")
+        expect(mgr.is_native("same_name")).to_equal(true)
+        mgr.invalidate_key(mgr.profile_keys["same_name"], "dependency broken")
+        expect(mgr.get_tier("same_name")).to_equal(JitTier.Interpreted)
+        expect(mgr.is_native("same_name")).to_equal(false)
         mgr.cleanup()
