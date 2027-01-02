@@ -1105,7 +1105,7 @@ int64_t  rt_enum_payload_tagged(int64_t value);
 void     rt_enum_register_renderer(int32_t enum_id, int64_t (*render)(int64_t));
 /* Register a record/struct/class pointer and its compiler-generated render
  * function (`__record_to_text_*`: (word, depth) -> text) when crossing into
- * dynamic `any`; first registration for a nominal type id wins. */
+ * dynamic `any`; the first function of a type id wins. */
 void     rt_struct_register_any_renderer(int64_t value, int64_t type_id, int64_t (*render)(int64_t, int64_t));
 /* Free a compiler-proven dropped enum box; refuses (0) shared/scoped boxes. */
 int64_t  rt_enum_release_fresh(int64_t value);

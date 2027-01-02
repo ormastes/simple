@@ -393,6 +393,7 @@ pub use sffi::{
     rt_value_nil, rt_value_not_callable, rt_value_to_ptr, rt_value_truthy, rt_value_unbox_int,
 };
 pub use objects::{enum_payload_is_raw_f64, rt_enum_register_raw_f64_payload, RT_ENUM_FLAG_RAW_F64_PAYLOAD};
+pub use objects::rt_struct_register_any_renderer;
 
 // Re-export interpreter bridge handler setters (for compiler crate)
 pub use sffi::{set_interp_call_handler, set_interp_eval_handler, InterpCallFn, InterpEvalFn};

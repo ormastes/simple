@@ -563,6 +563,9 @@ fn format_i64_to_runtime_string(n: i64) -> RuntimeValue {
 #[no_mangle]
 #[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_value_to_string(v: RuntimeValue) -> RuntimeValue {
+    if let Some(text) = crate::value::objects::render_registered_struct(v) {
+        return unsafe { crate::value::collections::rt_string_new(text.as_ptr(), text.len() as u64) };
+    }
     if v.tag() == tags::TAG_INT {
         return format_i64_to_runtime_string(v.as_int());
     }
@@ -912,6 +915,9 @@ fn display_value_struct_inner(v: RuntimeValue) -> Option<String> {
 }
 
 fn value_to_display_string_inner(v: RuntimeValue) -> String {
+    if let Some(rendered) = crate::value::objects::render_registered_struct(v) {
+        return rendered;
+    }
     match v.tag() {
         tags::TAG_SPECIAL => match v.payload() {
             tags::SPECIAL_NIL => "nil".to_string(),
@@ -1515,6 +1521,89 @@ mod tests {
         register_enum_display_name(910_102, 0, "Mark", "On", 0);
         rt_enum_register_renderer(910_102, 0);
         assert_eq!(value_to_display_string(rt_enum_new(910_102, 0, RuntimeValue::NIL)), "Mark::On");
+    }
+
+    extern "C" {
+        fn rt_alloc(size: i64) -> *mut u8;
+        fn rt_free(ptr: *mut u8);
+        fn rt_struct_alloc_typed(size: i64, type_id: i64) -> *mut u8;
+    }
+
+    extern "C" fn render_record_for_test(word: i64, _depth: i64) -> i64 {
+        // SAFETY: the test registers blocks of two words.
+        let fields = unsafe { std::slice::from_raw_parts(word as *const i64, 2) };
+        let text = format!("R(id: {}, w: {})", fields[0], fields[1]);
+        unsafe { crate::value::collections::rt_string_new(text.as_ptr(), text.len() as u64) }.to_raw() as i64
+    }
+
+    extern "C" fn render_cycle_for_test(word: i64, _depth: i64) -> i64 {
+        let inner = value_to_display_string(RuntimeValue::from_raw(word as u64));
+        let text = format!("C({inner})");
+        unsafe { crate::value::collections::rt_string_new(text.as_ptr(), text.len() as u64) }.to_raw() as i64
+    }
+
+    extern "C" fn render_non_text_for_test(_word: i64, _depth: i64) -> i64 {
+        0
+    }
+
+    extern "C" fn render_wrong_record_for_test(word: i64, _depth: i64) -> i64 {
+        render_wrong_for_test(word)
+    }
+
+    /// Rust twin of src/runtime/test/struct_any_renderer_selfcheck.c.
+    #[test]
+    fn records_display_through_registered_renderer() {
+        use crate::value::objects::rt_struct_register_any_renderer;
+        let block = unsafe { rt_alloc(16) } as *mut i64;
+        unsafe {
+            *block = 1;
+            *block.add(1) = 10;
+        }
+        let raw = RuntimeValue::from_raw(block as u64);
+        let tagged = RuntimeValue::from_raw(block as u64 | tags::TAG_HEAP);
+        let want = "R(id: 1, w: 10)";
+        assert_ne!(value_to_display_string(raw), want);
+        rt_struct_register_any_renderer(block as i64, 0x1234_5678_9ABC, 0);
+        assert_ne!(value_to_display_string(raw), want);
+        rt_struct_register_any_renderer(block as i64, 0x1234_5678_9ABC, render_record_for_test as usize as i64);
+        assert_eq!(value_to_display_string(raw), want);
+        assert_eq!(value_to_display_string(tagged), want);
+        assert_eq!(value_to_display_string(rt_value_to_string(raw)), want);
+        // Write-once: the first registration wins.
+        rt_struct_register_any_renderer(block as i64, 0x1234_5678_9ABC, render_wrong_record_for_test as usize as i64);
+        assert_eq!(value_to_display_string(raw), want);
+        assert_eq!(value_to_display_string(RuntimeValue::from_int(1_000_000)), "1000000");
+        unsafe { rt_free(block as *mut u8) };
+        assert_ne!(value_to_display_string(raw), want);
+
+        // One type number, two render ids: each block keeps its own function,
+        // and a block that was not registered is not guessed.
+        let flags = 0x9100_0000_0000_0777u64 as i64;
+        let blocks = [0, 1, 2].map(|_| unsafe { rt_struct_alloc_typed(16, flags) } as *mut i64);
+        unsafe {
+            *blocks[0] = 3;
+            *blocks[0].add(1) = 4;
+        }
+        rt_struct_register_any_renderer(blocks[0] as i64, 0xA001, render_record_for_test as usize as i64);
+        rt_struct_register_any_renderer(blocks[1] as i64, 0xA002, render_wrong_record_for_test as usize as i64);
+        let shown = blocks.map(|b| value_to_display_string(RuntimeValue::from_raw(b as u64)));
+        assert_eq!(shown[0], "R(id: 3, w: 4)");
+        assert_eq!(shown[1], "WRONG");
+        assert!(!shown[2].starts_with("R(") && shown[2] != "WRONG", "{}", shown[2]);
+        for block in blocks {
+            unsafe { rt_free(block as *mut u8) };
+        }
+
+        let cycle = unsafe { rt_alloc(16) };
+        rt_struct_register_any_renderer(cycle as i64, 0x77_7777, render_cycle_for_test as usize as i64);
+        let text = value_to_display_string(RuntimeValue::from_raw(cycle as u64));
+        assert!(text.contains("<record>"), "{text}");
+        unsafe { rt_free(cycle) };
+
+        let bad = unsafe { rt_alloc(16) };
+        rt_struct_register_any_renderer(bad as i64, 0x88_8888, render_non_text_for_test as usize as i64);
+        assert_eq!(value_to_display_string(RuntimeValue::from_raw(bad as u64)), (bad as i64 >> 3).to_string());
+        unsafe { rt_free(bad) };
     }
     use crate::value::sffi::io_capture::{
         rt_capture_stdout_start, rt_capture_stdout_stop, rt_capture_stderr_start, rt_capture_stderr_stop, rt_set_stdin,
