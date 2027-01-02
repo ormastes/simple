@@ -55,6 +55,20 @@ that knows the Zvfbfmin bit (qemu-system will do), with the extensions on and of
 Not run: that, the Rust copy on RISC-V (its instruction was assembled for riscv64gc and decodes to
 `csrr a0, vlenb`), and a real RISC-V kernel or board.
 
+## 713 GUI effects: stays open
+
+| Spec | Passed | Time | Source |
+|---|---|---|---|
+| css_effects_sanity_spec: transition, keyframes, transform, CSS variable, sticky, flex, grid, fade | 8/8 | 1328 s | 69818d00668 |
+| interaction_effects_sanity_spec: focus, drag, classList, DOM, delegation, rAF, smooth scroll, tooltip | 12/12 | 813 s | 69818d00668 |
+| widget_effects_sanity_spec: details, tabs, dialog, carousel, dropdown | 9/9 | 1975 s | 69818d00668 |
+| css_interaction_session_spec, _host_style_spec, _pseudo_spec: :hover, :active, :focus and the transitions they start | 12/12, 4/4, 15/15 | | d8b637543de |
+
+Missing: smooth scroll. `window.scrollTo` ignores `behavior` and jumps; its case reads only the end position. The
+carousel and dropdown cases read back their own inline style or class, and the tooltip case sends a synthetic event.
+Most effects cases carry the value that Chrome returned; the pseudo spec compares with rows recorded in Chromium 148
+and 156. All ran in the interpreter. The tree of d8b637543de also had an unrelated change of the driver (TODO 1213).
+
 ## Still open
 
 Each row names what landed and what is missing in its own note.
