@@ -1077,6 +1077,75 @@ fn m6_option_struct_payload_uses_ok(
                 return (false, [])
     (true, use_sites)
 
+fn m6_opt_parts_kept_v1(
+    payload: i64,
+    parts: [text],
+    owner_home: i64,
+    get_field_idx: Dict<i64, i64>,
+    def_count: Dict<i64, i64>,
+    def_sites_of: Dict<i64, [M6MirDef]>,
+    uses: Dict<i64, [M6MirUse]>,
+    dom: Dict<i64, Dict<i64, bool>>,
+    succ_of: Dict<i64, [i64]>,
+    borrowing_params: Dict<text, [bool]>
+) -> ([text], [(i64, i64)]):
+    """`parts` (see `m6_opt_record_parts_v1`) that are only read through the record `payload`, and the
+    sites of those reads. A part that is used in any other way stays, with everything inside it: its
+    block outlives the record. `m6_option_struct_payload_uses_ok` has accepted the uses of `payload`."""
+    var kept = parts
+    var sites: [(i64, i64)] = []
+    var work: [(i64, text)] = [(payload, "")]
+    var seen: Dict<i64, bool> = {}
+    var wi = 0
+    while wi < work.len() and kept.len() > 0:
+        val (cur, path) = work[wi]
+        wi = wi + 1
+        if seen.contains(cur):
+            continue
+        seen[cur] = true
+        for u in uses.get(cur) ?? []:
+            sites.push((u.block_id, u.index))
+            var only_read = true
+            if u.is_term:
+                only_read = false
+            elif u.is_copy or u.is_cast:
+                if path == "" or (def_count.get(u.def_id) ?? 0) == 1:
+                    work.push((u.def_id, path))
+                else:
+                    only_read = false
+            elif u.is_get_field:
+                val fidx = get_field_idx.get(u.def_id) ?? -1
+                val child = if path == "": fidx.to_text() else: path + "." + fidx.to_text()
+                if fidx < 0:
+                    only_read = false
+                elif kept.contains(child + ":rec"):
+                    if (def_count.get(u.def_id) ?? 0) == 1:
+                        work.push((u.def_id, child))
+                    else:
+                        kept = m6_opt_parts_without_v1(kept, child)
+                elif kept.contains(child + ":num"):
+                    val (read, read_sites) = m6_borrowed_projection_ok(u.def_id, owner_home, def_count, def_sites_of, uses, dom, succ_of, true)
+                    if not read:
+                        kept = m6_opt_parts_without_v1(kept, child)
+                    for site in read_sites: sites.push(site)
+            elif u.is_bounds_check or u.is_pure_scalar_op:
+                ()
+            elif path == "" and u.is_runtime and (M6_SCALAR_UNBOX_FNS.contains(u.callee) or M6_TEXT_BORROW_FNS.contains(u.callee)):
+                # These only read. A call that copies or stores the record, or registers it for `any`, would
+                # leave a second holder of the parts, so every other call drops them.
+                ()
+            else:
+                only_read = false
+            if not only_read:
+                kept = m6_opt_parts_without_v1(kept, path)
+    (kept, sites)
+
+fn m6_opt_parts_without_v1(parts: [text], path: text) -> [text]:
+    """`parts` less the part at `path` and everything in it (all of them for the record itself)."""
+    if path == "":
+        return []
+    parts.filter(\part: not part.starts_with(path + ":") and not part.starts_with(path + "."))
+
 fn m6_non_inplace_prim_use_count(lid: i64, uses: Dict<i64, [M6MirUse]>) -> i64:
     var count: i64 = 0
     for u in uses.get(lid) ?? []:
@@ -2154,7 +2223,8 @@ fn mir_m6_drop_insertion_v1(
     struct_ctor_copy_params: Dict<text, bool> = {},
     fresh_dict_links: Dict<text, bool> = {},
     fresh_text_array_links: Dict<text, bool> = {},
-    fresh_tuple_links: Dict<text, text> = {}
+    fresh_tuple_links: Dict<text, text> = {},
+    fresh_opt_parts: Dict<text, [text]> = {}
 ) -> MirFunction:
     """Insert deterministic drops for sole-holder dicts, fresh arrays, closures,
     class object literals/factories, records/units (single-def, if/match joins,
@@ -2227,6 +2297,7 @@ fn mir_m6_drop_insertion_v1(
     var cand_res_ok_kind: Dict<i64, i64> = {}
     var cand_res_err_kind: Dict<i64, i64> = {}
     var cand_res_ok_rec_arr: Dict<i64, [i64]> = {}
+    var cand_opt_parts: Dict<i64, [text]> = {}
     var cand_res_ok_rec_txt: Dict<i64, [i64]> = {}
     var cand_res_err_rec_arr: Dict<i64, [i64]> = {}
     var cand_res_err_rec_txt: Dict<i64, [i64]> = {}
@@ -2746,6 +2817,7 @@ fn mir_m6_drop_insertion_v1(
                         elif not is_rt and m6_op_local(callee_op) < 0 and fresh_option_struct_links.contains(norm_cname):
                             cand_kind[did] = M6_DROP_OPTION_STRUCT
                             cand_order.push(did)
+                            if fresh_opt_parts.contains(norm_cname): cand_opt_parts[did] = fresh_opt_parts[norm_cname]
                         elif not is_rt and m6_op_local(callee_op) < 0 and fresh_result_struct_links.contains(norm_cname):
                             val r_err_k = m6_result_link_pay_kind_v1(fresh_option_links, norm_cname, false)
                             val (r_ok_arrs, r_ok_txts) = m6_result_link_rec_fields_v1(fresh_option_links, norm_cname, true)
@@ -2929,6 +3001,7 @@ fn mir_m6_drop_insertion_v1(
     var approved_res_ok_kind: Dict<i64, i64> = {}
     var approved_res_err_kind: Dict<i64, i64> = {}
     var approved_res_ok_rec_arr: Dict<i64, [i64]> = {}
+    var approved_opt_parts: Dict<i64, [text]> = {}
     var approved_res_ok_rec_txt: Dict<i64, [i64]> = {}
     var approved_res_err_rec_arr: Dict<i64, [i64]> = {}
     var approved_res_err_rec_txt: Dict<i64, [i64]> = {}
@@ -3047,6 +3120,7 @@ fn mir_m6_drop_insertion_v1(
             var class_fields_all_borrowed = true
             var opt_payload_borrowed_all = true
             var opt_struct_payload_ok = true
+            var opt_parts: [text] = cand_opt_parts.get(root) ?? []
             var res_ok_pay_safe = true
             var res_err_pay_safe = true
             var res_ok_esc_fields: Dict<i64, bool> = {}
@@ -3211,14 +3285,20 @@ fn mir_m6_drop_insertion_v1(
                                     aliases.push(npv)
                                     peel_vars_reached.push(npv)
                         elif not u.is_runtime and m6_is_borrowing_arg(borrowing_params, u.callee, u.arg_pos):
-                            ()
+                            # The callee may keep or return a field.
+                            opt_parts = []
                         elif not u.is_runtime and m6_is_borrowing_arg(borrowing_params, "#box_only#" + u.callee, u.arg_pos):
                             opt_struct_payload_ok = false
                         elif u.is_runtime and (u.callee == "rt_enum_payload" or u.callee == "rt_enum_payload_tagged" or u.callee == "rt_unwrap_or_self"):
-                            val (pok, psites) = m6_option_struct_payload_uses_ok(u.def_id, home, def_count, def_sites_of, uses, dom, succ_of, borrowing_params)
+                            val (pok, record_sites) = m6_option_struct_payload_uses_ok(u.def_id, home, def_count, def_sites_of, uses, dom, succ_of, borrowing_params)
                             if not pok:
                                 opt_struct_payload_ok = false
                             else:
+                                var psites = record_sites
+                                if opt_parts.len() > 0:
+                                    val (kept_parts, part_sites) = m6_opt_parts_kept_v1(u.def_id, opt_parts, home, get_field_idx, def_count, def_sites_of, uses, dom, succ_of, borrowing_params)
+                                    opt_parts = kept_parts
+                                    for site in part_sites: psites.push(site)
                                 for ps in psites:
                                     val pb = ps.0
                                     val pi = ps.1
@@ -3367,6 +3447,7 @@ fn mir_m6_drop_insertion_v1(
                             approved_home[root] = home
                             placed_1a = true
                     if placed_1a:
+                        if final_kind == M6_DROP_OPTION_STRUCT and opt_parts.len() > 0: approved_opt_parts[root] = opt_parts
                         if final_kind == M6_DROP_CLASS_OBJ and class_fields_all_borrowed: non_escaping_class_objs[root] = true
                         if final_kind == M6_DROP_OPTION_BOX and opt_payload_borrowed_all and opt_box_is_option: non_escaping_option_boxes[root] = true
                         if final_kind == M6_DROP_OPTION_BOX and opt_box_is_option and peel_vars_reached.len() > 0:
@@ -5156,7 +5237,7 @@ fn mir_m6_drop_insertion_v1(
                 broot, approved_kind[broot], token_of, approved_opt_orig, approved_trait_mode, cur_bid, cur_label, cur_insts,
                 next_local_id, max_block_id, locals, start_span, rc3_mode,
                 approved_res_ok_kind, approved_res_err_kind, approved_res_ok_rec_arr, approved_res_ok_rec_txt,
-                approved_res_err_rec_arr, approved_res_err_rec_txt, approved_opt_ifne_num_pay, approved_tup_drop_slots, lent_of)
+                approved_res_err_rec_arr, approved_res_err_rec_txt, approved_opt_ifne_num_pay, approved_tup_drop_slots, lent_of, approved_opt_parts)
             cur_bid = next_b
             cur_label = next_l
             cur_insts = next_is
@@ -5373,7 +5454,7 @@ fn mir_m6_drop_insertion_v1(
                     sroot, approved_kind[sroot], token_of, approved_opt_orig, approved_trait_mode, cur_bid, cur_label, cur_insts,
                     next_local_id, max_block_id, locals, inst.span, rc3_mode,
                     approved_res_ok_kind, approved_res_err_kind, approved_res_ok_rec_arr, approved_res_ok_rec_txt,
-                    approved_res_err_rec_arr, approved_res_err_rec_txt, approved_opt_ifne_num_pay, approved_tup_drop_slots, lent_of)
+                    approved_res_err_rec_arr, approved_res_err_rec_txt, approved_opt_ifne_num_pay, approved_tup_drop_slots, lent_of, approved_opt_parts)
                 cur_bid = next_b
                 cur_label = next_l
                 cur_insts = next_is
@@ -5572,7 +5653,7 @@ fn mir_m6_drop_insertion_v1(
                         eroot, approved_kind[eroot], token_of, approved_opt_orig, approved_trait_mode, cur_bid, cur_label, cur_insts,
                         next_local_id, max_block_id, locals, end_span, rc3_mode,
                         approved_res_ok_kind, approved_res_err_kind, approved_res_ok_rec_arr, approved_res_ok_rec_txt,
-                        approved_res_err_rec_arr, approved_res_err_rec_txt, approved_opt_ifne_num_pay, approved_tup_drop_slots, lent_of)
+                        approved_res_err_rec_arr, approved_res_err_rec_txt, approved_opt_ifne_num_pay, approved_tup_drop_slots, lent_of, approved_opt_parts)
                     cur_bid = next_b
                     cur_label = next_l
                     cur_insts = next_is
@@ -6387,7 +6468,8 @@ fn m6_append_drop_for_root(
     res_err_rec_txt_of: Dict<i64, [i64]> = {},
     opt_ifne_num_pay_of: Dict<i64, bool> = {},
     tup_drop_slots_of: Dict<i64, [(i64, i64)]> = {},
-    lent_of: Dict<i64, LocalId> = {}
+    lent_of: Dict<i64, LocalId> = {},
+    opt_parts_of: Dict<i64, [text]> = {}
 ) -> (BlockId, text?, [MirInst], i64, i64, [MirBlock], [MirLocal]):
     var insts = cur_insts
     var next_lid = next_local_id_in
@@ -6770,8 +6852,38 @@ fn m6_append_drop_for_root(
         next_bid = next_bid + 2
         added.push(MirBlock(id: cur_bid, label: cur_label, instructions: insts,
             terminator: MirTerminator.If(mir_operand_copy(has_pay), pay_free_bid, cont_bid)))
+        # Read every owned part before the first block goes, then free the parts and the record.
+        var part_bid = pay_free_bid
+        var part_lbl = Some(pay_lbl)
+        var part_insts: [MirInst] = []
+        var part_word: Dict<text, LocalId> = {}
+        val parts: [text] = if lent_of.contains(root): [] else: opt_parts_of.get(root) ?? []
+        for part in parts:
+            val path = part.split(":")[0]
+            val dot = path.rfind(".")
+            val holder = if dot < 0: pay_loc else: part_word[path.substring(0, dot)]
+            val at = if dot < 0: path else: path.substring(dot + 1)
+            val word_loc = LocalId(id: next_lid)
+            next_lid = next_lid + 1
+            locals.push(MirLocal(id: word_loc, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+            part_insts.push(MirInst(kind: MirInstKind.GetField(word_loc, mir_operand_copy(holder), at.to_int() ?? -1), span: span))
+            part_word[path] = word_loc
+        for part in parts:
+            val word_loc = part_word[part.split(":")[0]]
+            if part.ends_with(":num"):
+                part_insts.push(m6_rt_call_i64("rt_array_free_deep_numbers", no_dest, [mir_operand_copy(word_loc)], span))
+            else:
+                val (nb, nl, nis, nlid, nbid, nadded, nlocs) = m6_append_guarded_rt_free(
+                    word_loc, part_bid, part_lbl, part_insts, next_lid, next_bid, locals, span, "m6_opt_part")
+                part_bid = nb
+                part_lbl = nl
+                part_insts = nis
+                next_lid = nlid
+                next_bid = nbid
+                locals = nlocs
+                for ab in nadded: added.push(ab)
         val (pb, pl, pis, plid, pbid, padded, plocs) = m6_append_guarded_rt_free(
-            pay_loc, pay_free_bid, Some(pay_lbl), [],
+            pay_loc, part_bid, part_lbl, part_insts,
             next_lid, next_bid, locals, span, rec_lbl, lent_of.get(root))
         next_lid = plid
         next_bid = pbid
