@@ -1,0 +1,831 @@
+# @cover src/compiler/10.frontend/desugar/suspension_analysis.spl
+# @cover src/compiler/10.frontend/desugar/state_enum.spl
+# @cover src/compiler/10.frontend/desugar/poll_generator.spl
+# @cover src/compiler/10.frontend/desugar/desugar_async.spl
+# @cover src/lib/nogc_async_mut/async/future.spl
+# @cover src/lib/nogc_async_mut/async/poll.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Adversarial Regression Suite: Async state machine edge cases and resource safety
+
+Covers all 12 findings from exact-SHA adversarial review of Wave 5F-91:
+- P0-1: Short-circuit semantics preserved for `and`, `or`, and `??` with RHS `await`.
+- P0-2: 1-to-1 suspension point indexing with control-flow `await` and zero escaped `ExprKind.Await`.
+- P1-1 / P2-1 / P2-2: Bounded `_future_gen_cells` recycling on `drop()`, closure/state release on Ready,
+  and 24-byte magic-tagged `Future.state` preventing aliasing with non-generator futures.
+- P1-2 / P2-4: `Future.map`, `Future.then`, and `Future.timeout` on generator futures, plus `Future<any>` fallback.
+- P1-3: Generic `async fn` type-param preservation and non-generic `async fn` calling generic helpers.
+- P1-4: Left-to-right side-effect evaluation order when hoisting sub-expression `await`s.
+- P1-5: Variable shadowing with distinct types across `await` and parameter shadowing.
+- P1-6: Early returns nested inside `val`/`var`/`assign` initializers and `ExprKind.Return` coercion.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.env.variables.{env_set}
+use std.io_runtime.{env_get_nullable}
+use std.async.future.{Future}
+use std.async.poll.{Poll, poll_is_ready, poll_unwrap}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.*
+use compiler.frontend.parser_types_expr.{expr_kind, stmt_kind}
+use compiler.frontend.desugar.suspension_analysis.{has_await_expressions}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use test.fixtures.compiler.array_accessor_absent.native_program.{aa_build_runtime, aa_run}
+
+val ADV_STD_PRELUDE = """
+enum Poll<T>:
+    Ready(T)
+    Pending
+
+fn poll_is_ready<T>(poll: Poll<T>) -> bool:
+    match poll:
+        case Poll.Ready(_): true
+        case Poll.Pending: false
+
+fn poll_unwrap<T>(poll: Poll<T>) -> T:
+    match poll:
+        case Poll.Ready(value): value
+        case Poll.Pending: panic("Poll is pending")
+
+impl Poll<T>:
+    fn is_ready() -> bool:
+        poll_is_ready(self)
+    fn is_pending() -> bool:
+        not poll_is_ready(self)
+    fn unwrap_ready() -> T:
+        poll_unwrap(self)
+
+fn _future_gen_noop() -> any:
+    Poll.Pending
+
+class _FutureThenCell:
+    stage: i64
+    src_state: [u8]
+    next_state: [u8]
+    next_fut: any
+
+class _FutureGenCell:
+    active: bool
+    done: bool
+    epoch: i64
+    result: any
+    step: fn() -> any
+    drop_src_state: [u8]
+    drop_then_cell: _FutureThenCell?
+
+var _future_gen_inited: bool = false
+var _future_gen_cells: [_FutureGenCell] = []
+var _future_gen_free_ids: [i64] = []
+var _future_gen_next_epoch: i64 = 1
+
+fn _future_gen_ensure_init():
+    if not _future_gen_inited:
+        _future_gen_cells = []
+        _future_gen_free_ids = []
+        _future_gen_next_epoch = 1
+        _future_gen_inited = true
+
+fn _future_gen_read_i64(bytes: [u8], offset: i64) -> i64:
+    var out: i64 = 0
+    var shift: i64 = 0
+    var i = 0
+    while i < 8:
+        val b: i64 = bytes[offset + i] as i64
+        out = out + ((b & 255) << shift)
+        shift = shift + 8
+        i = i + 1
+    out
+
+fn _future_gen_encode_token(id: i64, epoch: i64) -> [u8]:
+    var out: [u8] = [83 as u8, 71 as u8, 69 as u8, 78 as u8, 70 as u8, 85 as u8, 84 as u8, 1 as u8]
+    var v = id
+    var i = 0
+    while i < 8:
+        out.push((v & 255) as u8)
+        v = v >> 8
+        i = i + 1
+    var e = epoch
+    var j = 0
+    while j < 8:
+        out.push((e & 255) as u8)
+        e = e >> 8
+        j = j + 1
+    out
+
+fn _future_gen_has_magic(bytes: [u8]) -> bool:
+    if bytes.len() != 24:
+        return false
+    (bytes[0] as i64) == 83 and
+    (bytes[1] as i64) == 71 and
+    (bytes[2] as i64) == 69 and
+    (bytes[3] as i64) == 78 and
+    (bytes[4] as i64) == 70 and
+    (bytes[5] as i64) == 85 and
+    (bytes[6] as i64) == 84 and
+    (bytes[7] as i64) == 1
+
+fn _future_gen_lookup_cell(bytes: [u8]) -> _FutureGenCell?:
+    if not _future_gen_inited or not _future_gen_has_magic(bytes):
+        return None
+    val id = _future_gen_read_i64(bytes, 8)
+    val epoch = _future_gen_read_i64(bytes, 16)
+    if id < 0 or id >= _future_gen_cells.len():
+        return None
+    val cell = _future_gen_cells[id]
+    if not cell.active or cell.epoch != epoch:
+        return None
+    Some(cell)
+
+fn _future_gen_set_drop_src(bytes: [u8], src_state: [u8]):
+    if val cell = _future_gen_lookup_cell(bytes):
+        cell.drop_src_state = src_state
+
+fn _future_gen_set_drop_then(bytes: [u8], chain: _FutureThenCell):
+    if val cell = _future_gen_lookup_cell(bytes):
+        cell.drop_then_cell = Some(chain)
+
+fn _future_gen_release_token(bytes: [u8]):
+    if not _future_gen_inited or not _future_gen_has_magic(bytes):
+        return
+    val id = _future_gen_read_i64(bytes, 8)
+    val epoch = _future_gen_read_i64(bytes, 16)
+    if id < 0 or id >= _future_gen_cells.len():
+        return
+    val cell = _future_gen_cells[id]
+    if not cell.active or cell.epoch != epoch:
+        return
+    val saved_src = cell.drop_src_state
+    val saved_then = cell.drop_then_cell
+    cell.active = false
+    cell.done = false
+    cell.result = Poll.Pending
+    cell.step = _future_gen_noop
+    cell.drop_src_state = []
+    cell.drop_then_cell = None
+    _future_gen_free_ids.push(id)
+    if saved_src.len() == 24:
+        _future_gen_release_token(saved_src)
+    if val chain = saved_then:
+        if chain.stage == 0 and chain.src_state.len() == 24:
+            val st = chain.src_state
+            chain.src_state = []
+            chain.stage = 2
+            _future_gen_release_token(st)
+        elif chain.stage == 1 and chain.next_state.len() == 24:
+            val nt = chain.next_state
+            chain.next_state = []
+            chain.next_fut = Poll.Pending
+            chain.stage = 2
+            _future_gen_release_token(nt)
+
+class Future<T>:
+    state: [u8]
+    poll_result: Poll<T>
+
+    static fn from_value(value: T) -> Future<T>:
+        Future(state: [], poll_result: Poll.Ready(value))
+
+    static fn pending() -> Future<T>:
+        Future(state: [], poll_result: Poll.Pending)
+
+    static fn from_generator(step: fn() -> Poll<T>) -> Future<T>:
+        _future_gen_ensure_init()
+        val epoch = _future_gen_next_epoch
+        _future_gen_next_epoch = _future_gen_next_epoch + 1
+        var id: i64 = 0
+        if _future_gen_free_ids.len() > 0:
+            val last_idx = _future_gen_free_ids.len() - 1
+            id = _future_gen_free_ids[last_idx]
+            _future_gen_free_ids = _future_gen_free_ids[0..last_idx]
+            val recycled = _future_gen_cells[id]
+            recycled.active = true
+            recycled.done = false
+            recycled.epoch = epoch
+            recycled.result = Poll.Pending
+            recycled.step = step
+            recycled.drop_src_state = []
+            recycled.drop_then_cell = None
+        else:
+            id = _future_gen_cells.len()
+            _future_gen_cells.push(_FutureGenCell(
+                active: true,
+                done: false,
+                epoch: epoch,
+                result: Poll.Pending,
+                step: step,
+                drop_src_state: [],
+                drop_then_cell: None
+            ))
+        Future(state: _future_gen_encode_token(id, epoch), poll_result: Poll.Pending)
+
+    fn poll() -> Poll<T>:
+        if val cell = _future_gen_lookup_cell(self.state):
+            if cell.done:
+                val cached: Poll<T> = cell.result
+                return cached
+            val step_fn: fn() -> any = cell.step
+            val p: Poll<T> = step_fn()
+            match p:
+                case Poll.Ready(_):
+                    cell.done = true
+                    cell.result = p
+                    cell.step = _future_gen_noop
+                    cell.drop_src_state = []
+                    cell.drop_then_cell = None
+                case Poll.Pending:
+                    ()
+            return p
+        self.poll_result
+
+    fn is_ready() -> bool:
+        if val cell = _future_gen_lookup_cell(self.state):
+            return cell.done
+        poll_is_ready(self.poll_result)
+
+    fn map<U>(f: fn(T) -> U) -> Future<U>:
+        if _future_gen_has_magic(self.state):
+            val src: Future<T> = self
+            val out_fut = Future.from_generator(\:
+                val sp: Poll<T> = src.poll()
+                match sp:
+                    case Poll.Ready(value):
+                        var src_drop: Future<T> = src
+                        src_drop.drop()
+                        Poll.Ready(f(value))
+                    case Poll.Pending:
+                        Poll.Pending
+            )
+            _future_gen_set_drop_src(out_fut.state, src.state)
+            return out_fut
+        val current: Poll<T> = self.poll_result
+        match current:
+            case Poll.Ready(value):
+                Future.from_value(f(value))
+            case Poll.Pending:
+                Future.pending<U>()
+
+    fn then<U>(f: fn(T) -> Future<U>) -> Future<U>:
+        if _future_gen_has_magic(self.state):
+            val src: Future<T> = self
+            val chain = _FutureThenCell(stage: 0, src_state: src.state, next_state: [], next_fut: Future.pending<U>())
+            val out_fut = Future.from_generator(\:
+                if chain.stage == 0:
+                    val sp: Poll<T> = src.poll()
+                    match sp:
+                        case Poll.Ready(value):
+                            var src_drop: Future<T> = src
+                            src_drop.drop()
+                            chain.src_state = []
+                            var next: Future<U> = f(value)
+                            chain.next_fut = next
+                            chain.next_state = next.state
+                            chain.stage = 1
+                            val res: Poll<U> = next.poll()
+                            match res:
+                                case Poll.Ready(_):
+                                    next.drop()
+                                    chain.next_state = []
+                                    chain.next_fut = Future.pending<U>()
+                                    chain.stage = 2
+                                case Poll.Pending:
+                                    ()
+                            res
+                        case Poll.Pending:
+                            Poll.Pending
+                else:
+                    var next: Future<U> = chain.next_fut
+                    val res: Poll<U> = next.poll()
+                    match res:
+                        case Poll.Ready(_):
+                            next.drop()
+                            chain.next_state = []
+                            chain.next_fut = Future.pending<U>()
+                            chain.stage = 2
+                        case Poll.Pending:
+                            ()
+                    res
+            )
+            _future_gen_set_drop_then(out_fut.state, chain)
+            return out_fut
+        val current: Poll<T> = self.poll_result
+        match current:
+            case Poll.Ready(value):
+                f(value)
+            case Poll.Pending:
+                Future.pending<U>()
+
+    me drop():
+        if _future_gen_has_magic(self.state):
+            _future_gen_release_token(self.state)
+            self.state = []
+"""
+
+fn adv_interp(body_src: text) -> text:
+    val full = ADV_STD_PRELUDE + "\n" + body_src + "\nfn main() -> text:\n    run_all()\n"
+    val ast = parse_full_frontend(full, "async_adv.spl", "async_adv", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hl = HirLowering.with_filename("async_adv.spl")
+    val hir = hl.lower_module(ast)
+    if hl.errors.len() > 0:
+        return "hir: " + hl.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(BackendResult.Value(Value.Int(n))): "int:{n}"
+        case Ok(_): "other"
+        case Err(e): "interp: " + e.message
+
+fn adv_native(body_src: text) -> text:
+    val full = ADV_STD_PRELUDE + "\n" + body_src + "\nfn main() -> i64:\n    print run_all()\n    0\n"
+    val prev_harden = env_get_nullable("SIMPLE_MEM_HARDEN") ?? ""
+    val prev_perturb = env_get_nullable("MALLOC_PERTURB_") ?? ""
+    env_set("SIMPLE_MEM_HARDEN", "1")
+    env_set("MALLOC_PERTURB_", "165")
+    val out = aa_run(full)
+    env_set("SIMPLE_MEM_HARDEN", prev_harden)
+    env_set("MALLOC_PERTURB_", prev_perturb)
+    out.trim()
+
+val SHORT_CIRCUIT_AND_CONTROL_FLOW_PROG = """
+var LOG: [text] = []
+
+async fn rhs_bool(tag: text, v: bool) -> bool:
+    LOG.push("rhs:{tag}")
+    v
+
+async fn rhs_num(tag: text, v: i64) -> i64:
+    LOG.push("rhs:{tag}")
+    v
+
+async fn check_short_circuit(opt_some: i64?, opt_none: i64?) -> text:
+    val a1 = false and (await rhs_bool("and_skip", true))
+    val a2 = true and (await rhs_bool("and_run", true))
+    val o1 = true or (await rhs_bool("or_skip", false))
+    val o2 = false or (await rhs_bool("or_run", true))
+    val c1 = opt_some ?? (await rhs_num("coal_skip", 99))
+    val c2 = opt_none ?? (await rhs_num("coal_run", 77))
+    "{a1}|{a2}|{o1}|{o2}|{c1}|{c2}"
+
+async fn one(x: i64) -> i64:
+    LOG.push("one:{x}")
+    x * 10
+
+async fn cond_check(flag: bool) -> bool:
+    LOG.push("cond:{flag}")
+    flag
+
+async fn cf_before_top_await(flag: bool) -> i64:
+    LOG.push("cf:start")
+    var acc = 1
+    if flag:
+        acc = await one(4)
+    LOG.push("cf:mid")
+    val second = await one(5)
+    LOG.push("cf:end")
+    acc + second
+
+async fn only_branch_await(flag: bool) -> i64:
+    if flag:
+        return await one(6)
+    else:
+        return 99
+
+class StepCounter:
+    polls: i64
+
+fn delayed_branch_fut(x: i64) -> Future<i64>:
+    val sc = StepCounter(polls: 0)
+    Future.from_generator(\:
+        sc.polls = sc.polls + 1
+        if sc.polls < 3:
+            Poll.Pending
+        else:
+            Poll.Ready(x * 7)
+    )
+
+async fn multi_step_branch_await(flag: bool) -> i64:
+    if flag:
+        return await delayed_branch_fut(6)
+    0
+
+async fn if_cond_await(flag: bool) -> i64:
+    if await cond_check(flag):
+        return 111
+    222
+
+fn run_all() -> text:
+    LOG = []
+    val sc = match check_short_circuit(Some(7), None).poll():
+        case Poll.Ready(s): s
+        case Poll.Pending: "P"
+    val r1 = match cf_before_top_await(true).poll():
+        case Poll.Ready(v): v
+        case Poll.Pending: -1
+    val r2 = match cf_before_top_await(false).poll():
+        case Poll.Ready(v): v
+        case Poll.Pending: -1
+    val r3 = match only_branch_await(true).poll():
+        case Poll.Ready(v): v
+        case Poll.Pending: -1
+    val r4 = match only_branch_await(false).poll():
+        case Poll.Ready(v): v
+        case Poll.Pending: -1
+    val r5 = match if_cond_await(true).poll():
+        case Poll.Ready(v): v
+        case Poll.Pending: -1
+    val r6 = match if_cond_await(false).poll():
+        case Poll.Ready(v): v
+        case Poll.Pending: -1
+    val r7 = match multi_step_branch_await(true).poll():
+        case Poll.Ready(v): v
+        case Poll.Pending: -1
+    "{sc}#{r1}|{r2}|{r3}|{r4}|{r5}|{r6}|{r7}#" + LOG.join(",")
+"""
+
+val EVAL_ORDER_SHADOW_EARLY_RET_PROG = """
+var ORD: [text] = []
+
+fn log_num(tag: text, v: i64) -> i64:
+    ORD.push(tag)
+    v
+
+async fn delayed_num(tag: text, v: i64) -> i64:
+    ORD.push(tag)
+    v
+
+fn combine(a: i64, b: i64) -> i64:
+    a * 100 + b
+
+class Adder:
+    base: i64
+    fn add(x: i64) -> i64:
+        self.base + x
+
+fn make_adder(tag: text, base: i64) -> Adder:
+    ORD.push(tag)
+    Adder(base: base)
+
+fn make_arr(tag: text) -> [i64]:
+    ORD.push(tag)
+    [10, 20, 30]
+
+async fn eval_order_test() -> i64:
+    val c = combine(log_num("C1", 1), await delayed_num("C2", 2))
+    val b = log_num("B1", 3) + (await delayed_num("B2", 4))
+    val m = make_adder("M1", 50).add(await delayed_num("M2", 5))
+    val k = make_arr("I1")[await delayed_num("I2", 2)]
+    c + b + m + k
+
+async fn shadow_types_and_param(x: i64) -> text:
+    var x = x + 1
+    val s: text = "pre"
+    val r1 = await delayed_num("S1", x)
+    x = x + r1
+    val s: i64 = x + 100
+    val r2 = await delayed_num("S2", s)
+    "{s}:{r2}"
+
+async fn early_ret_nested(a: i64, b: i64, c: i64) -> i64:
+    val v = if a < 0: return -9 else: a + 1
+    val r1 = await delayed_num("E1", v)
+    var w = if b < 0: return -11 else: r1 + b
+    w = if c < 0: return -13 else: w + c
+    val r2 = await delayed_num("E2", w)
+    r2
+
+struct MutCounter:
+    total: i64
+
+    me inc(d: i64):
+        self.total = self.total + d
+
+async fn field_index_method_mut_across_await(seed: i64) -> i64:
+    var c = MutCounter(total: seed)
+    var nums: [i64] = [seed, 2]
+    val r1 = await delayed_num("F1", 5)
+    c.total = c.total + r1
+    nums[0] = nums[0] + r1
+    val r2 = await delayed_num("F2", 7)
+    c.inc(r2)
+    nums.push(r2)
+    c.total + nums[0] + nums[2]
+
+async fn direct_field_index_await_assign(seed: i64) -> i64:
+    var c = MutCounter(total: seed)
+    var nums: [i64] = [seed, 2]
+    c.total = await delayed_num("FA1", seed + 3)
+    nums[0] = await delayed_num("FA2", seed + 8)
+    c.total + nums[0] + nums[1]
+
+fn run_all() -> text:
+    ORD = []
+    val eo = match eval_order_test().poll():
+        case Poll.Ready(v): v
+        case Poll.Pending: -1
+    val sh = match shadow_types_and_param(4).poll():
+        case Poll.Ready(v): v
+        case Poll.Pending: "P"
+    val e1 = match early_ret_nested(-1, 2, 3).poll():
+        case Poll.Ready(v): v
+        case Poll.Pending: -99
+    val e2 = match early_ret_nested(2, -1, 3).poll():
+        case Poll.Ready(v): v
+        case Poll.Pending: -99
+    val e3 = match early_ret_nested(2, 3, -1).poll():
+        case Poll.Ready(v): v
+        case Poll.Pending: -99
+    val e4 = match early_ret_nested(2, 3, 4).poll():
+        case Poll.Ready(v): v
+        case Poll.Pending: -99
+    val fm = match field_index_method_mut_across_await(10).poll():
+        case Poll.Ready(v): v
+        case Poll.Pending: -99
+    val dfa = match direct_field_index_await_assign(10).poll():
+        case Poll.Ready(v): v
+        case Poll.Pending: -99
+    "{eo}|{sh}|{e1}|{e2}|{e3}|{e4}|{fm}|{dfa}|" + ORD.join(",")
+"""
+
+val GENERIC_AND_SLOT_RECYCLE_PROG = """
+fn make_gen_fut<T>(v: T) -> Future<T>:
+    Future.from_value(v)
+
+fn make_opaque_fut(n: i64) -> Future<any>:
+    val boxed: any = n + 100
+    Future.from_value(boxed)
+
+async fn call_generic_helper(n: i64) -> i64:
+    val a = await make_gen_fut<i64>(n + 1)
+    val b = await make_gen_fut<i64>(a * 2)
+    b + 3
+
+async fn call_opaque_fallback(n: i64) -> i64:
+    val a = await make_opaque_fut(n)
+    a + 5
+
+async fn wrap_generic_async<T>(x: T) -> T:
+    val y = await make_gen_fut<T>(x)
+    y
+
+async fn inner_step(x: i64) -> i64:
+    val k = await Future.from_value(x + 1)
+    k * 2
+
+async fn text_step(s: text) -> text:
+    val k = await Future.from_value(s + "a")
+    k + "b"
+
+async fn outer_step(x: i64) -> i64:
+    val a = await inner_step(x)
+    val b = await inner_step(a)
+    b
+
+fn run_all() -> text:
+    var fg1 = call_generic_helper(5)
+    val g1 = match fg1.poll():
+        case Poll.Ready(v): v
+        case Poll.Pending: -1
+    fg1.drop()
+    var fg2 = wrap_generic_async<text>("hello")
+    val g2 = match fg2.poll():
+        case Poll.Ready(v): v
+        case Poll.Pending: "P"
+    fg2.drop()
+    var fg3 = call_opaque_fallback(7)
+    val g3 = match fg3.poll():
+        case Poll.Ready(v): v
+        case Poll.Pending: -1
+    fg3.drop()
+
+    # Recycle 40 sequential nested async calls (120 generator futures total) with drop():
+    # table must stay O(1) bounded (<= 4 cells total).
+    var sum: i64 = 0
+    var i: i64 = 0
+    while i < 40:
+        var f = outer_step(i)
+        match f.poll():
+            case Poll.Ready(v): sum = sum + v
+            case Poll.Pending: sum = -999999
+        f.drop()
+        i = i + 1
+    val max_cells = _future_gen_cells.len()
+    val bounded = max_cells <= 4
+
+    # Recycle 40 repeated map()+then() chains dropping ONLY the outer future:
+    # src.drop() in map/then must recycle intermediate generator slots too!
+    var chain_ok: i64 = 0
+    var j: i64 = 0
+    while j < 40:
+        var cf: Future<text> = text_step("x").map(\s: s + "!").then(\s: text_step(s))
+        val cp: Poll<text> = cf.poll()
+        match cp:
+            case Poll.Ready(v):
+                if v == "xab!ab":
+                    chain_ok = chain_ok + 1
+            case Poll.Pending: ()
+        cf.drop()
+        j = j + 1
+    val chain_bounded = _future_gen_cells.len() <= 6
+
+    # Magic-tag non-aliasing check: non-magic 8-byte and 24-byte states never alias slot 0.
+    var live_gen = outer_step(1)
+    val fake8 = Future<i64>(state: [0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8], poll_result: Poll.Ready(77))
+    val fake24 = Future<i64>(state: [1 as u8, 2 as u8, 3 as u8, 4 as u8, 5 as u8, 6 as u8, 7 as u8, 8 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 1 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8], poll_result: Poll.Ready(88))
+    val f8v = match fake8.poll():
+        case Poll.Ready(v): v
+        case Poll.Pending: -1
+    val f24v = match fake24.poll():
+        case Poll.Ready(v): v
+        case Poll.Pending: -1
+    live_gen.drop()
+
+    "{g1}|{g2}|{g3}|{sum}|{bounded}|{chain_ok}|{chain_bounded}|{f8v}|{f24v}"
+"""
+
+class AdvSeedBox:
+    polls: i64
+
+fn block_has_bounded_cf_poll(b: Block) -> bool:
+    for s in b.stmts:
+        if stmt_has_bounded_cf_poll(s):
+            return true
+    false
+
+fn stmt_has_bounded_cf_poll(s: Stmt) -> bool:
+    match stmt_kind(s):
+        case StmtKind.Var(name, _, _):
+            name == "__cf_polls"
+        case StmtKind.Expr(e):
+            expr_has_bounded_cf_poll(e)
+        case StmtKind.Return(val_opt):
+            if val v = val_opt: expr_has_bounded_cf_poll(v) else: false
+        case StmtKind.Val(_, _, e):
+            expr_has_bounded_cf_poll(e)
+        case StmtKind.Assign(_, _, e):
+            expr_has_bounded_cf_poll(e)
+        case StmtKind.While(_, body):
+            block_has_bounded_cf_poll(body)
+        case _:
+            false
+
+fn expr_has_bounded_cf_poll(e: Expr) -> bool:
+    match expr_kind(e):
+        case ExprKind.Block(b):
+            block_has_bounded_cf_poll(b)
+        case ExprKind.Return(val_opt):
+            if val v = val_opt: expr_has_bounded_cf_poll(v) else: false
+        case ExprKind.If(_, tb, eb_opt):
+            if block_has_bounded_cf_poll(tb):
+                return true
+            if val eb = eb_opt:
+                return block_has_bounded_cf_poll(eb)
+            false
+        case ExprKind.IfChain(arms, eb_opt):
+            for arm in arms:
+                if block_has_bounded_cf_poll(arm.then_):
+                    return true
+            if val eb = eb_opt:
+                return block_has_bounded_cf_poll(eb)
+            false
+        case ExprKind.MatchCase(_, arms):
+            for arm in arms:
+                if block_has_bounded_cf_poll(arm.body):
+                    return true
+            false
+        case _:
+            false
+
+describe "Adversarial regression suite: Wave 5F-91 async state machine":
+    it "preserves short-circuit semantics (P0-1) and control-flow await consistency with bounded inline polling (P0-2, P1-1)":
+        step("Verify zero raw ExprKind.Await remains and residual inline poll loop has explicit __cf_polls bound")
+        val parsed = parse_full_frontend(ADV_STD_PRELUDE + "\n" + SHORT_CIRCUIT_AND_CONTROL_FLOW_PROG, "cf_check.spl", "cf_check", Logger(level: 0))
+        expect(parser_has_errors()).to_equal(false)
+        for fname in parsed.functions.keys():
+            val f = parsed.functions[fname]
+            expect(has_await_expressions(f.body)).to_equal(false)
+        expect(block_has_bounded_cf_poll(parsed.functions["__async_ready_body_multi_step_branch_await"].body)).to_equal(true)
+
+        step("Verify identical short-circuit, control-flow await, and multi-step residual await execution in HIR interpreter and hardened native LLVM")
+        val expected = "false|true|true|true|7|77#90|51|60|99|111|222|42#rhs:and_run,rhs:or_run,rhs:coal_run,cf:start,one:4,cf:mid,one:5,cf:end,cf:start,cf:mid,one:5,cf:end,one:6,cond:true,cond:false"
+        expect(adv_interp(SHORT_CIRCUIT_AND_CONTROL_FLOW_PROG)).to_equal(expected)
+
+        val rt_err = aa_build_runtime("async_sm_adv")
+        expect(rt_err).to_equal("")
+        expect(adv_native(SHORT_CIRCUIT_AND_CONTROL_FLOW_PROG)).to_equal(expected)
+
+    it "preserves left-to-right eval order (P1-4), type-changing shadowing (P1-5), nested early returns (P1-6), and field/index/method mutations (P2-1)":
+        step("Verify eval order, shadowing, early returns, and mutable struct/array updates across HIR interpreter and hardened native LLVM")
+        # eval_order_test: 102 + 7 + 55 + 30 = 194
+        # shadow_types_and_param(4): x=5, r1=5, x=10, s=110, r2=110 -> "110:110"
+        # early_ret_nested: -9, -11, -13, 10
+        # field_index_method_mut_across_await(10): c.total=10+5+7=22, nums[0]=15, nums[2]=7 -> 22+15+7 = 44
+        # direct_field_index_await_assign(10): c.total=13, nums[0]=18, nums[1]=2 -> 13+18+2 = 33
+        val expected = "194|110:110|-9|-11|-13|10|44|33|C1,C2,B1,B2,M1,M2,I1,I2,S1,S2,E1,E1,E1,E2,F1,F2,FA1,FA2"
+        expect(adv_interp(EVAL_ORDER_SHADOW_EARLY_RET_PROG)).to_equal(expected)
+        expect(adv_native(EVAL_ORDER_SHADOW_EARLY_RET_PROG)).to_equal(expected)
+
+    it "supports generic async fn and generic helpers (P1-3), bounded slot recycling for async and map/then chains (P1-1, P1-2), and magic-tagged state (P2-1)":
+        step("Verify generic async fn, opaque Future<any> fallback, O(1) slot recycling across nested calls and map/then chains, and non-magic state isolation")
+        val parsed_gen = parse_full_frontend(ADV_STD_PRELUDE + "\n" + GENERIC_AND_SLOT_RECYCLE_PROG, "gen_check.spl", "gen_check", Logger(level: 0))
+        expect(parser_has_errors()).to_equal(false)
+        expect(parsed_gen.enums["wrap_generic_asyncState"].type_params.len()).to_equal(1)
+        expect(parsed_gen.functions["poll_wrap_generic_async"].type_params.len()).to_equal(1)
+        # call_generic_helper(5): a=6, b=12, ret=15
+        # wrap_generic_async<text>("hello"): "hello"
+        # call_opaque_fallback(7): 107 + 5 = 112
+        # outer_step(i) = 4*i + 6; sum_{i=0..39} = 3360
+        # 40 repeated text_step("x").map(+"!").then(text_step) == "xab!ab" -> chain_ok=40, cells <= 6
+        val expected = "15|hello|112|3360|true|40|true|77|88"
+        expect(adv_interp(GENERIC_AND_SLOT_RECYCLE_PROG)).to_equal(expected)
+        expect(adv_native(GENERIC_AND_SLOT_RECYCLE_PROG)).to_equal(expected)
+
+    it "supports Future.map, Future.then, Future.timeout, and drop/complete on generator futures (P1-2, P1-1, P2-4)":
+        step("Verify map, then, and timeout on pending-then-ready and already-ready generator futures")
+        val box1 = AdvSeedBox(polls: 0)
+        var base1 = Future.from_generator(\:
+            box1.polls = box1.polls + 1
+            if box1.polls < 2:
+                Poll.Pending
+            else:
+                Poll.Ready(20)
+        )
+        var mapped = base1.map(\x: x + 1)
+        expect(poll_is_ready(mapped.poll())).to_equal(false)
+        val m_res = mapped.poll()
+        expect(poll_is_ready(m_res)).to_equal(true)
+        expect(poll_unwrap(m_res)).to_equal(21)
+        mapped.drop()
+        base1.drop()
+
+        val box2 = AdvSeedBox(polls: 0)
+        val box3 = AdvSeedBox(polls: 0)
+        var base2 = Future.from_generator(\:
+            box2.polls = box2.polls + 1
+            if box2.polls < 2:
+                Poll.Pending
+            else:
+                Poll.Ready(10)
+        )
+        var chained = base2.then(\x:
+            Future.from_generator(\:
+                box3.polls = box3.polls + 1
+                if box3.polls < 2:
+                    Poll.Pending
+                else:
+                    Poll.Ready(x * 3)
+            )
+        )
+        expect(poll_is_ready(chained.poll())).to_equal(false)
+        expect(poll_is_ready(chained.poll())).to_equal(false)
+        val c_res = chained.poll()
+        expect(poll_is_ready(c_res)).to_equal(true)
+        expect(poll_unwrap(c_res)).to_equal(30)
+        chained.drop()
+        base2.drop()
+
+        # timeout on generator future returns Ok(value) within deadline
+        val box4 = AdvSeedBox(polls: 0)
+        var base4 = Future.from_generator(\:
+            box4.polls = box4.polls + 1
+            if box4.polls < 2:
+                Poll.Pending
+            else:
+                Poll.Ready(55)
+        )
+        var timed = base4.timeout(60000)
+        expect(poll_is_ready(timed.poll())).to_equal(false)
+        val t_res = timed.poll()
+        expect(poll_is_ready(t_res)).to_equal(true)
+        val t_ok = match poll_unwrap(t_res):
+            case Ok(v): v
+            case Err(_): -1
+        expect(t_ok).to_equal(55)
+        timed.drop()
+        base4.drop()
+
+        # Dropping an in-flight then() future at stage 1 must release next_fut cleanly via on_drop.
+        val box5 = AdvSeedBox(polls: 0)
+        var in_flight = Future.from_generator(\: Poll.Ready(7)).then(\x:
+            Future.from_generator(\:
+                box5.polls = box5.polls + 1
+                Poll.Pending
+            )
+        )
+        expect(poll_is_ready(in_flight.poll())).to_equal(false)
+        expect(box5.polls).to_equal(1)
+        in_flight.drop()
+        expect(poll_is_ready(in_flight.poll())).to_equal(false)
+        expect(box5.polls).to_equal(1)
+
+        # Poll.Pending / Poll.Ready helper checks
+        val p_pend: Poll<i64> = Poll.Pending
+        expect(p_pend.is_pending()).to_equal(true)
+        expect(p_pend.is_ready()).to_equal(false)
+        val p_ready: Poll<i64> = Poll.Ready(99)
+        expect(p_ready.unwrap_ready()).to_equal(99)
