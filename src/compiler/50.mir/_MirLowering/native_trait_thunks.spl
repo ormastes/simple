@@ -140,6 +140,38 @@ impl MirLowering:
                 case LocalKind.Arg(0): data = local.id
                 case _: ()
         if self.native_trait_impl_copies_heap_struct_v1(implementation):
+            # Per-thunk re-entrancy guard breaks cross-module cyclic trait-object
+            # copy chains in O(1) even under separate file->obj compilation where
+            # no single module sees all impls in the cycle (e.g. mod_b -> Tr2,
+            # mod_c -> Tr3, mod_d -> A -> Tr1). Non-cyclic copies see guard == 0
+            # and deep-copy as usual; a re-entrant call returns `data` unchanged.
+            val guard_name = "__simple_trait_copy_guard_" + sha256_text(self.current_module_id + "\n" + implementation.trait_owner + "\n" + implementation.concrete_owner)
+            val guard_symbol = self.symbols.define(guard_name, SymbolKind.Const, None,
+                Span.empty(), Visibility.Private, true, None)
+            self.symbol_write_ledger = mir_symbol_write_record(self.symbol_write_ledger, "trait_thunk_writes", guard_name, guard_symbol.id)
+            val guard_init = MirConstant(symbol: guard_symbol, name: guard_name,
+                type_: MirType.i64(), value: MirConstValue.Int(0))
+            val guard_static = MirStatic(symbol: guard_symbol, name: guard_name,
+                type_: MirType.i64(), init: Some(guard_init), is_mutable: true,
+                alignment: 8, visibility: Visibility.Private, is_external: false)
+            self.native_trait_tables.push(guard_static)
+            self.global_statics_by_id[guard_symbol.id] = guard_static
+
+            val active_cur = builder.new_temp(MirType.i64())
+            builder.emit(MirInst(kind: MirInstKind.LoadGlobal(active_cur, guard_symbol), span: None))
+            val zero_local = builder.emit_const_int(0)
+            val is_reentry = builder.emit_binop(MirBinOp.Ne, mir_operand_copy(active_cur), mir_operand_copy(zero_local), MirType.bool())
+            val reentry_block = builder.new_block(Some("trait_copy_reentry"))
+            val copy_block = builder.new_block(Some("trait_copy_body"))
+            builder.terminate_if(mir_operand_copy(is_reentry), reentry_block, copy_block)
+
+            builder.switch_to_block(reentry_block)
+            builder.set_terminator(MirTerminator.Ret(Some(mir_operand_copy(data))))
+
+            builder.switch_to_block(copy_block)
+            val one_local = builder.emit_const_int(1)
+            builder.emit(MirInst(kind: MirInstKind.StoreGlobal(guard_symbol, mir_operand_copy(one_local)), span: None))
+
             val concrete_id = match implementation.concrete_type.kind:
                 case HirTypeKind.Named(id, _): id
                 case _: SymbolId(id: -1)
@@ -156,6 +188,8 @@ impl MirLowering:
             val copied = self.copy_struct_value_recursive(concrete, concrete_layout,
                 concrete_id, thunk_chain)
             builder = self.builder
+            val clear_zero = builder.emit_const_int(0)
+            builder.emit(MirInst(kind: MirInstKind.StoreGlobal(guard_symbol, mir_operand_copy(clear_zero)), span: None))
             data = builder.emit_bitcast(mir_operand_copy(copied), native_trait_data_pointer_type())
         builder.set_terminator(MirTerminator.Ret(Some(mir_operand_copy(data))))
         self.native_trait_thunks.push(builder.end_function())

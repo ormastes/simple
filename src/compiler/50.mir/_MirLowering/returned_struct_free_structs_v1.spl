@@ -932,6 +932,67 @@ impl MirLowering:
             idx = idx + 1
         added
 
+    me _record_surface_rsf_harmless_key_v1(key: text, state: i64) -> bool:
+        if key == "" or state <= 0 or self.surface_rsf_harmless_bad_v1.has(key):
+            return false
+        if self.surface_rsf_harmless_callees_v1.has(key):
+            if self.surface_rsf_harmless_callees_v1[key] != state:
+                self.surface_rsf_harmless_bad_v1[key] = true
+                self.surface_rsf_harmless_callees_v1.remove(key)
+            return false
+        self.surface_rsf_harmless_callees_v1[key] = state
+        true
+
+    me register_surface_rsf_harmless_rows_v1(
+        owners: [text],
+        names: [text],
+        is_methods: [bool],
+        flags: [i64]
+    ) -> i64:
+        """Consume digest-covered ModuleSurface RSF harmlessness rows captured
+        before HIR released the surfaces so unit-scoped file->obj workers can
+        elide read-only struct-param entry copies across imported callees
+        without inspecting foreign HirFunction.body."""
+        if not self.free_returned_structs or self.verification_capture_enabled or self.advice_follows:
+            return 0
+        var added = 0
+        var idx = 0
+        while idx < names.len() and idx < owners.len() and idx < is_methods.len() and idx < flags.len():
+            val owner_raw = owners[idx]
+            val name = names[idx]
+            val is_method = is_methods[idx]
+            val flag = flags[idx]
+            idx = idx + 1
+            if owner_raw == "" or name == "" or (flag & 4) == 0:
+                continue
+            val state = if (flag & 8) != 0: 2 else: 1
+            val canon_owner = self.canonical_module_owner_v1(owner_raw)
+            val layout_owner = mir_layout_canonical_module_name(owner_raw)
+            var did_add = false
+            if canon_owner != "":
+                val qkey = canon_owner + "::" + name
+                if self._record_surface_rsf_harmless_key_v1(qkey, state):
+                    did_add = true
+                val key = mir_provider_callable_key(canon_owner, name)
+                val link = if self.callable_link_names.has(key):
+                    self.callable_link_names[key]
+                else:
+                    mir_provider_callable_identity_for_mode(canon_owner, name, mir_no_mangle_requested())
+                val norm = link.replace("::", ".")
+                if self._record_surface_rsf_harmless_key_v1(norm, state):
+                    did_add = true
+                val norm_u = norm.replace("-", "_")
+                if norm_u != norm:
+                    val _ = self._record_surface_rsf_harmless_key_v1(norm_u, state)
+            if layout_owner != "" and layout_owner != canon_owner:
+                val lkey = layout_owner + "::" + name
+                if self._record_surface_rsf_harmless_key_v1(lkey, state):
+                    did_add = true
+            val _ = is_method
+            if did_add:
+                added = added + 1
+        added
+
     me prescan_fresh_rc_tuple_returns_v1(modules: Dict<text, HirModule>, module_key: text, module_id: text):
         """Struct-prescan half of compute_fresh_rc_tuple_returns_v1: record this
         module's fresh-tuple-literal callees in xmod_fresh_rc_tuple_returns, so a

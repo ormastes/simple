@@ -2162,6 +2162,9 @@ impl HmInferContext:
     fn _type_field_known_v1(key: text) -> bool:
         self.declared_type_fields.contains_key(key) or self.project_layer.declared_type_fields.contains_key(key)
 
+    fn _type_method_return_known_v1(key: text) -> bool:
+        self.declared_type_method_returns.contains_key(key) or self.project_layer.declared_type_method_returns.contains_key(key)
+
     fn _foreign_field_sym_name_v1(lookup_key: text) -> text:
         if self.declared_type_field_sym_names.contains_key(lookup_key):
             return self.declared_type_field_sym_names[lookup_key]
@@ -2265,6 +2268,20 @@ impl HmInferContext:
             val owner = if parts.len() >= 1: parts[0] else: ""
             return self._rebase_foreign_type_v1(owner, raw_local)
         val raw_ty = self.project_layer.declared_type_fields[key]
+        val parts = key.split("::")
+        val owner = if parts.len() >= 1: parts[0] else: ""
+        self._rebase_foreign_type_v1(owner, raw_ty)
+
+    me _type_method_return_at_v1(key: text) -> HirType:
+        if self.declared_type_method_returns.contains_key(key):
+            val is_foreign = self.declared_type_method_return_foreign.contains_key(key) and self.declared_type_method_return_foreign[key]
+            val raw_local = self.declared_type_method_returns[key]
+            if not is_foreign:
+                return raw_local
+            val parts = key.split("::")
+            val owner = if parts.len() >= 1: parts[0] else: ""
+            return self._rebase_foreign_type_v1(owner, raw_local)
+        val raw_ty = self.project_layer.declared_type_method_returns[key]
         val parts = key.split("::")
         val owner = if parts.len() >= 1: parts[0] else: ""
         self._rebase_foreign_type_v1(owner, raw_ty)
@@ -2430,6 +2447,49 @@ impl HmInferContext:
         if not include_local_sym_ids:
             self._record_foreign_field_type_syms_v1(module, mod_owner, owner, alias_path, field_ty)
 
+    me _register_owner_method_return_aliases(module: HirModule, sym_id: i64, type_name: text, method_name: text, method_sym_id: i64, include_local_sym_ids: bool = true):
+        if type_name == "" or method_name == "" or method_sym_id < 0:
+            return
+        var ret_ty_opt: HirType? = None
+        val msid = SymbolId(id: method_sym_id)
+        if module.functions.has(msid):
+            val f: HirFunction = module.functions[msid]
+            if f.type_params.len() == 0:
+                ret_ty_opt = Some(f.return_type)
+        elif val msym = module.symbols.get_symbol_raw(method_sym_id):
+            if msym.generic_param_count == 0:
+                if val Some(fn_ty) = msym.type_:
+                    match fn_ty.kind:
+                        case HirTypeKind.Function(_, ret_ty, _):
+                            ret_ty_opt = Some(ret_ty)
+                        case _: pass
+        if not ret_ty_opt.?:
+            return
+        val ret_ty = ret_ty_opt.unwrap()
+        match ret_ty.kind:
+            case HirTypeKind.Infer(_, _) | HirTypeKind.Error: return
+            case _: pass
+        if include_local_sym_ids:
+            self.declared_type_method_returns["{sym_id}::{method_name}"] = ret_ty
+        val mod_owner = hm_module_owner_name(module)
+        val owner = hm_module_symbol_owner(module.symbols, sym_id, mod_owner)
+        val owner_key = "{owner}::{type_name}::{method_name}"
+        self.declared_type_method_returns[owner_key] = ret_ty
+        self.declared_type_method_return_foreign[owner_key] = not include_local_sym_ids
+        val by_path = hm_canonical_owner_text(module.path)
+        var alias_path = ""
+        if by_path != "" and by_path != owner:
+            var explicit_owner = ""
+            if val sym = module.symbols.get_symbol_raw(sym_id):
+                explicit_owner = hm_symbol_explicit_owner(sym)
+            if explicit_owner == "":
+                alias_path = by_path
+                val path_key = "{by_path}::{type_name}::{method_name}"
+                self.declared_type_method_returns[path_key] = ret_ty
+                self.declared_type_method_return_foreign[path_key] = not include_local_sym_ids
+        if not include_local_sym_ids:
+            self._record_foreign_field_type_syms_v1(module, mod_owner, owner, alias_path, ret_ty)
+
     me register_module_type_methods_with_traits(module: HirModule, project_trait_methods: Dict<text, [text]>):
         val _pending = self._register_module_type_methods_pending_impl_v1(module, project_trait_methods, true)
 
@@ -2463,6 +2523,8 @@ impl HmInferContext:
             for method_name in cls.methods.keys():
                 val method_sym: SymbolId = cls.methods[method_name]
                 self._register_owner_method_aliases(module, cls.symbol.id, cls.name, method_name, method_sym.id, include_local_sym_ids)
+                if cls.type_params.len() == 0:
+                    self._register_owner_method_return_aliases(module, cls.symbol.id, cls.name, method_name, method_sym.id, include_local_sym_ids)
             if cls.type_params.len() == 0:
                 for raw_f in cls.fields:
                     val f: HirField = raw_f
@@ -2484,6 +2546,8 @@ impl HmInferContext:
                         for method_name in hir_impl.methods.keys():
                             val m_id = if impl_type_args.len() == 0: hir_impl.methods[method_name].id else: -1
                             self._register_owner_method_aliases(module, sym_id.id, target_name, method_name, m_id, include_local_sym_ids)
+                            if impl_type_args.len() == 0 and m_id >= 0:
+                                self._register_owner_method_return_aliases(module, sym_id.id, target_name, method_name, m_id, include_local_sym_ids)
                         if hir_impl.has_trait_:
                             match hir_impl.trait_.kind:
                                 case Named(trait_sym_id, _):
