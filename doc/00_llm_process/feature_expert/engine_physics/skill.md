@@ -123,6 +123,22 @@ hardening — physics items in the phased plan below.
 - `physics/simple/joints3d.spl` belongs to the Gen-1 world and is unrelated.
 - Spec: `test/01_unit/lib/engine/physics/physics2/joints3d_spec.spl`.
 
+## Sleep (3D)
+
+- `graph/sleep3d.spl`, `SleepIslands3D`, used with `config.sleep_enabled` (off by default):
+  dynamic bodies that touch form a group, which falls asleep when all have stayed within
+  1 mm and 2 mrad and under `sleep_threshold` for `sleep_time_required` s, and wakes as a
+  whole. `is_sleeping(node)` tells. Speed alone is no test: it stops slow starters.
+- `begin` compares places, speeds and forces with the last step, so direct writes into
+  `world.bodies` wake a group too. Direct writes of mass or gravity scale do not. A change
+  that no place shows needs `sleep.touch_body(body)`.
+- `world.constraints` holds the contacts of awake bodies only; events go on for all.
+- No sleep without the support of a static body, with a joint, under an applied force or on a moving static
+  body. A 20 crate tower sways by more than 1 mm and stays awake.
+- Spec: `test/01_unit/lib/engine/physics/physics2/sleep3d_spec.spl`,
+  `sleep3d_wake_spec.spl`. The dry rig of
+  `simple_simulation_reference_kit.zip` against exact solutions: `test/03_system/engine/physics_3d/reference_rig_manual_spec.spl`.
+
 ## Performance (3D)
 
 - One substep without joints: `broadphase` (`broadphase/sweep3d.spl`), narrow phase
@@ -151,8 +167,7 @@ hardening — physics items in the phased plan below.
   1,025 boxes at rest with 4,096 contact points take 15 to 24 ms per 1/120 s step
   (975 to 1,438 ms before). A native run still grows, about
   16 kB per step with 257 resting boxes (the per-step events are the likely cause, not
-  profiled). Not there yet: sleeping (`sleep_enabled` is ignored in 3D),
-  SIMD, threads, and joints, see `physics_joints3d_allocates_per_row_2026_12_31`.
+  profiled). Not there yet: SIMD, threads, and joints, see `physics_joints3d_allocates_per_row_2026_12_31`.
 - Manual specs: `test/03_system/engine/physics_3d/` (use of the world, scene budgets),
   generated pages in `doc/06_spec/03_system/engine/physics_3d/`.
 
