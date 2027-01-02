@@ -1,6 +1,6 @@
 # TODO — Build real live-capture infrastructure for E7 domain evidence profiles
 
-- Status: open. Landed: terminal output, interactive terminal, widget scene, audio samples, ML run. Distinct from the untyped-evidence
+- Status: open. Landed: terminal output, interactive terminal, widget scene, 2D readback, audio samples, ML run. Distinct from the untyped-evidence
   migration backlog (that is a search-and-triage problem over existing specs; this is new
   engineering to build capture drivers that don't exist yet).
 - Landed foundation these lanes build on: `src/lib/common/spec/evidence/format/{terminal_grid,
@@ -40,6 +40,11 @@
     not a hand-built `DrawScene`/`Scene3D`. See `doc/07_guide/ui/rendering/backend_isolation_guide.md`
     for the facade rules this MUST go through (never touch backend/`rt_*` calls directly
     from a typed-evidence adapter).
+    **2D readback LANDED 2027-01-02** (software backend, rectangles):
+    `test/03_system/tools/spipe/examples/live_engine2d_readback_capture_spec.spl` measures the
+    visible bounds and pixel count of each colour from `Engine2D.read_pixels`. Still missing: a
+    Draw IR scene, text and images, a GPU backend, and every 3D readback. `scene_profile.spl` has
+    no pixel model, so the spec does the measuring itself.
   - Simulation: a real running simulation harness feeding `simulation_profile.spl`'s
     `TimelineEvent` stream.
   - Audio: real captured samples (file or live) feeding `audio_profile.spl`, likely via

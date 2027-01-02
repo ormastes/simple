@@ -122,6 +122,8 @@ violating this file's own Update Rule. Corrected, verified status:
   screens over several turns, via
   `nogc_sync_mut/spec/evidence/format/terminal_session_capture.spl`; a turn ends on a
   named text plus quiet, never on silence alone; seed only, 2027-01-02).
+  `live_engine2d_readback_capture_spec` (visible colours measured in software
+  Engine2D pixels; seed only, 2027-01-02).
   STILL FIXTURE-ONLY: 3D scene readback,
   and the three E8 reference manuals (which carry explicit honesty notes).
 - **Open work:** (a) untyped-evidence migration backlog — 37 migrated + 159
