@@ -955,6 +955,7 @@ pub(super) fn eval_op_expr(
                                     )?;
                                     let result = crate::interpreter::interpreter_helpers::eval_lambda_body(
                                         &body,
+                                        params.return_type(),
                                         &mut local_env,
                                         functions,
                                         classes,
@@ -1023,6 +1024,7 @@ pub(super) fn eval_op_expr(
                                     )?;
                                     let result = crate::interpreter::interpreter_helpers::eval_lambda_body(
                                         &body,
+                                        params.return_type(),
                                         &mut local_env,
                                         functions,
                                         classes,

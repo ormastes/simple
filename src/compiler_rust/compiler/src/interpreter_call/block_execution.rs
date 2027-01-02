@@ -525,6 +525,19 @@ pub(super) fn exec_block_closure_into(
     enums: &Enums,
     impl_methods: &ImplMethods,
 ) -> Result<Value, CompileError> {
+    exec_block_closure_into_with_return_type(nodes, out_env, functions, classes, enums, impl_methods, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn exec_block_closure_into_with_return_type(
+    nodes: &[Node],
+    out_env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+    return_type: Option<simple_parser::ast::Type>,
+) -> Result<Value, CompileError> {
     use super::bdd::exec_block_value;
 
     // Save current CONST_NAMES and IMMUTABLE_VARS, clear for block closure scope
@@ -547,8 +560,8 @@ pub(super) fn exec_block_closure_into(
     // Advice declared by an `on pc{...}` statement in this block is scoped to
     // the block, like the const/immutable name sets this executor restores.
     let _aop_scope = super::core::aop_runtime::AdviceScope::enter();
-    let _closure_fn_return_guard = crate::interpreter::push_current_fn_return_type(None);
-    let _closure_expected_guard = crate::interpreter::push_expected_target_type(None);
+    let _closure_fn_return_guard = crate::interpreter::push_current_fn_return_type(return_type.clone());
+    let _closure_expected_guard = crate::interpreter::push_expected_target_type(return_type);
     let mut deferred = Vec::new();
     let result = (|| -> Result<Value, CompileError> {
     let mut last_value = Value::Nil;
@@ -1592,8 +1605,10 @@ fn exec_block_closure_mut_inner<'a>(
 ) -> Result<Value, CompileError> {
     // Advice declared by an `on pc{...}` statement in this block is scoped to
     // the block, like the const/immutable name sets this executor restores.
+    // Nested control blocks (`if`/`match`/`for`/`while`) inside a lambda body
+    // belong to the same lambda, so keep `current_fn_return_type` intact for
+    // `return` statements inside them.
     let _aop_scope = super::core::aop_runtime::AdviceScope::enter();
-    let _closure_fn_return_guard = crate::interpreter::push_current_fn_return_type(None);
     let _closure_expected_guard = crate::interpreter::push_expected_target_type(None);
     let mut last_value = Value::Nil;
 
