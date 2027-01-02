@@ -7770,8 +7770,14 @@ static bool owned_win_run_bounded_v2_impl(const char* cmd, const char* const* ar
             obs_v2->io_write_bytes = (int64_t)acct.IoInfo.WriteTransferCount;
             obs_v2->total_processes = (int64_t)acct.BasicInfo.TotalProcesses;
             obs_v2->active_processes_at_exit = (int64_t)acct.BasicInfo.ActiveProcesses;
-            obs_v2->pids_peak = obs_v2->total_processes > peak_live_procs
-                ? obs_v2->total_processes : peak_live_procs;
+            int64_t concurrent_peak = peak_live_procs;
+            if (obs_v2->active_processes_at_exit > concurrent_peak) {
+                concurrent_peak = obs_v2->active_processes_at_exit;
+            }
+            if (concurrent_peak == 0 && obs_v2->total_processes > 0) {
+                concurrent_peak = 1;
+            }
+            obs_v2->pids_peak = concurrent_peak;
             obs_v2->evidence_flags |= RT_PROCESS_EVIDENCE_DIRECT_CHILD_RUSAGE |
                                       RT_PROCESS_EVIDENCE_TREE_PIDS;
         }

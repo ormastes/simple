@@ -1,0 +1,119 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/70.backend/backend/_MirToLlvm/asm_constraints_helpers.spl
+# @cover src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl
+"""
+Reproducer spec for native_i64_array_field_read_is_not_inlined_2027_01_02:
+Verifies that reading an `[i64]` field (`self.i[k]`) in a loop routes through
+the private `alwaysinline` dense LLVM fast paths (`@simple.dense.array_get` and
+`@simple.dense.value_as_int_wide`) symmetrically with `[f64]` reads
+(`@simple.dense.f64_at`), keeping `@rt_array_get` / `@rt_value_as_int_wide`
+strictly as `cold` fallback calls rather than hot direct calls.
+"""
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirModule}
+use compiler.mir.mir.*
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+
+val FIELD_SUM_SRC = r"""class FieldArrays:
+    i: [i64]
+    f: [f64]
+
+    fn sum_i() -> i64:
+        var total = 0
+        var k = 0
+        while k < self.i.len():
+            total = total + self.i[k]
+            k = k + 1
+        total
+
+    fn sum_f() -> f64:
+        var total = 0.0
+        var k = 0
+        while k < self.f.len():
+            total = total + self.f[k]
+            k = k + 1
+        total
+"""
+
+fn lower_to_llvm_ir(src: text, target: CodegenTarget) -> text:
+    val file = "testdata/i64_field_read_repro.spl"
+    var hl = HirLowering.with_filename(file)
+    val hir = hl.lower_module(parse_full_frontend(src, file, "testdata.i64_field_read_repro", Logger(level: 0)))
+    val m: HirModule = hir
+    var lowering = MirLowering.new_for_target(m.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = lowering.lower_module(m)
+    MirToLlvm.create("testdata.i64_field_read_repro", target, None).translate_module(mir)
+
+fn fn_body_lines(ir: text, suffix: text) -> [text]:
+    var out: [text] = []
+    var inside = false
+    for line in ir.split("\n"):
+        val l: text = line
+        if l.starts_with("define ") and l.contains(suffix + "("):
+            inside = true
+        if inside:
+            out.push(l)
+            if l == "}":
+                inside = false
+    out
+
+fn body_calls_symbol(lines: [text], sym: text) -> bool:
+    for line in lines:
+        if line.contains("call ") and line.contains("@" + sym + "("):
+            return true
+    false
+
+struct LiveI64Holder:
+    nums: [i64]
+
+    fn sum_all() -> i64:
+        var acc = 0
+        var k = 0
+        while k < self.nums.len():
+            acc = acc + self.nums[k]
+            k = k + 1
+        acc
+
+describe "native [i64] field read inline fast path (repro)":
+    it "routes self.i[k] through alwaysinline dense helpers on x86_64 and aarch64":
+        for target in [CodegenTarget.X86_64, CodegenTarget.AArch64]:
+            val ir = lower_to_llvm_ir(FIELD_SUM_SRC, target)
+            expect(ir).to_contain("define private i64 @simple.dense.array_get(ptr %arr, i64 %idx) alwaysinline nounwind willreturn")
+            expect(ir).to_contain("define private i64 @simple.dense.value_as_int_wide(i64 %val) alwaysinline nounwind willreturn")
+            expect(ir).to_contain("define private i64 @simple.dense.i64_at(ptr %arr, i64 %idx) alwaysinline nounwind willreturn")
+            expect(ir).to_contain("define private double @simple.dense.f64_at(ptr %arr, i64 %idx) alwaysinline nounwind willreturn")
+
+            val sum_i_body = fn_body_lines(ir, "sum_i")
+            expect(sum_i_body.len() > 0).to_equal(true)
+            expect(body_calls_symbol(sum_i_body, "simple.dense.array_get")).to_equal(true)
+            expect(body_calls_symbol(sum_i_body, "simple.dense.value_as_int_wide")).to_equal(true)
+            expect(body_calls_symbol(sum_i_body, "simple.dense.array_len")).to_equal(true)
+            # Hot loop must not directly invoke the out-of-line runtime calls.
+            expect(body_calls_symbol(sum_i_body, "rt_array_get")).to_equal(false)
+            expect(body_calls_symbol(sum_i_body, "rt_value_as_int_wide")).to_equal(false)
+
+            # Symmetric with [f64] field reads.
+            val sum_f_body = fn_body_lines(ir, "sum_f")
+            expect(sum_f_body.len() > 0).to_equal(true)
+            expect(body_calls_symbol(sum_f_body, "simple.dense.f64_at")).to_equal(true)
+            expect(body_calls_symbol(sum_f_body, "rt_typed_f64_at")).to_equal(false)
+
+    it "preserves exact i64 values across positive, negative, zero, wide, and negative-index reads":
+        val wide_pos = 1152921504606846976
+        val wide_neg = -1152921504606846977
+        val h = LiveI64Holder(nums: [0, 1, -1, 42, -999999, wide_pos, wide_neg])
+        expect(h.sum_all()).to_equal(42 - 999999 - 1)
+        expect(h.nums[0]).to_equal(0)
+        expect(h.nums[-1]).to_equal(wide_neg)
+        expect(h.nums[-2]).to_equal(wide_pos)
+        expect(h.nums[-7]).to_equal(0)
+
+        val empty_h = LiveI64Holder(nums: [])
+        expect(empty_h.sum_all()).to_equal(0)

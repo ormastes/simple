@@ -22,6 +22,7 @@ typedef struct OwnedWinLease {
     int reaped, terminal, cancel_requested, timed_out, kill_sent, op_refs;
     int runtime_error;
     int64_t exit_code;
+    int64_t peak_active_processes;
     HANDLE input_pipe;
     OVERLAPPED input_io;
     uint8_t* input;
@@ -144,6 +145,8 @@ static void owned_win_lease_advance(OwnedWinLease* slot) {
     memset(&accounting, 0, sizeof(accounting));
     int accounting_ok = QueryInformationJobObject(slot->job, JobObjectBasicAccountingInformation,
         &accounting, sizeof(accounting), NULL) != 0;
+    if (accounting_ok && (int64_t)accounting.ActiveProcesses > slot->peak_active_processes)
+        slot->peak_active_processes = (int64_t)accounting.ActiveProcesses;
     if (!accounting_ok) owned_win_lease_error(slot, EIO);
     if (!slot->reaped && !slot->kill_sent &&
         (slot->cancel_requested || (slot->timeout_ms > 0 && now - slot->started >= (ULONGLONG)slot->timeout_ms))) {
@@ -479,7 +482,12 @@ bool rt_process_owned_observation_v1(RtOwnedProcessTokenV2 token,
             if (job_sys_ms > observation->system_cpu_ms) observation->system_cpu_ms = job_sys_ms;
             observation->io_read_bytes = (int64_t)acct.IoInfo.ReadTransferCount;
             observation->io_write_bytes = (int64_t)acct.IoInfo.WriteTransferCount;
-            observation->pids_peak = (int64_t)acct.BasicInfo.TotalProcesses;
+            int64_t concurrent_peak = slot->peak_active_processes;
+            if ((int64_t)acct.BasicInfo.ActiveProcesses > concurrent_peak)
+                concurrent_peak = (int64_t)acct.BasicInfo.ActiveProcesses;
+            if (concurrent_peak == 0 && acct.BasicInfo.TotalProcesses > 0)
+                concurrent_peak = 1;
+            observation->pids_peak = concurrent_peak;
             observation->evidence_flags |= RT_PROCESS_EVIDENCE_DIRECT_CHILD_RUSAGE |
                                            RT_PROCESS_EVIDENCE_TREE_PIDS;
         }
