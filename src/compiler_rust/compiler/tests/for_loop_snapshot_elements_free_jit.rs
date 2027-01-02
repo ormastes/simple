@@ -2,8 +2,8 @@
 //!
 //! Bug: doc/08_tracking/bug/db/seed_for_loop_entry_snapshot_elements_never_freed_2026-12-31.sdn
 //!
-//! `for m in h.l` with a body that may mutate `h.l` (or runs hidden code such
-//! as `xs.map(f)`) snapshots both the array (`rt_array_copy`) and each value-
+//! `for m in h.l` with a body that may mutate `h.l` (or runs code that
+//! writes, or that is unknown, such as `xs.map(f)`) snapshots both the array (`rt_array_copy`) and each value-
 //! struct element (`emit_snapshot_struct_elements`). When `m` does not escape
 //! the loop body (`mentions_are_scalar_or_text_field_reads` and no capture in
 //! any outlined body), every copied element (and its deep-copied nested value-
@@ -27,10 +27,13 @@ struct Item:
 class Holder:
     items: [Item]
 
+var hits = 0
+
 fn inc(n: i64) -> i64:
+    hits = hits + 1
     n + 1
 
-# Case 1: body runs hidden code (`xs.map(inc)`), only scalar/text field reads on `m` -> MUST free copies
+# Case 1: body runs code that writes (`xs.map(inc)`), only scalar/text field reads on `m` -> MUST free copies
 fn sum_with_hidden_call(h: Holder, xs: [i64]) -> i64:
     var total = 0
     for m in h.items:
@@ -295,7 +298,10 @@ struct Node:
 class Holder:
     l: [Node]
 
+var hits = 0
+
 fn inc(x: i64) -> i64:
+    hits = hits + 1
     x + 1
 
 fn work(h: Holder, xs: [i64]) -> i64:

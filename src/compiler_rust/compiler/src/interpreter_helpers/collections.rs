@@ -113,7 +113,7 @@ pub(crate) fn eval_array_filter(
             for item in arr {
                 crate::interpreter::check_execution_limit()?;
                 let mut local_env = bind_lambda_param(captured, params, item, functions, classes, enums, impl_methods)?;
-                let pred_val = eval_lambda_body(body, &mut local_env, functions, classes, enums, impl_methods)?;
+                let pred_val = eval_lambda_body(body, params.return_type(), &mut local_env, functions, classes, enums, impl_methods)?;
                 if is_condition_present(body, &pred_val) {
                     results.push(item.clone());
                 }
@@ -185,7 +185,7 @@ pub(crate) fn eval_array_reduce(
                         impl_methods,
                     )?
                 };
-                acc = eval_lambda_body(&body, &mut local_env, functions, classes, enums, impl_methods)?;
+                acc = eval_lambda_body(&body, params.return_type(), &mut local_env, functions, classes, enums, impl_methods)?;
             }
             Ok(acc)
         }
@@ -238,7 +238,7 @@ pub(crate) fn eval_array_find(
             for item in arr {
                 crate::interpreter::check_execution_limit()?;
                 let mut local_env = bind_lambda_param(captured, params, item, functions, classes, enums, impl_methods)?;
-                let pred_val = eval_lambda_body(body, &mut local_env, functions, classes, enums, impl_methods)?;
+                let pred_val = eval_lambda_body(body, params.return_type(), &mut local_env, functions, classes, enums, impl_methods)?;
                 if is_condition_present(body, &pred_val) {
                     return Ok(item.clone());
                 }
@@ -285,7 +285,7 @@ pub(crate) fn eval_array_any(
             for item in arr {
                 crate::interpreter::check_execution_limit()?;
                 let mut local_env = bind_lambda_param(captured, params, item, functions, classes, enums, impl_methods)?;
-                let pred_val = eval_lambda_body(body, &mut local_env, functions, classes, enums, impl_methods)?;
+                let pred_val = eval_lambda_body(body, params.return_type(), &mut local_env, functions, classes, enums, impl_methods)?;
                 if is_condition_present(body, &pred_val) {
                     return Ok(Value::Bool(true));
                 }
@@ -332,7 +332,7 @@ pub(crate) fn eval_array_all(
             for item in arr {
                 crate::interpreter::check_execution_limit()?;
                 let mut local_env = bind_lambda_param(captured, params, item, functions, classes, enums, impl_methods)?;
-                let pred_val = eval_lambda_body(body, &mut local_env, functions, classes, enums, impl_methods)?;
+                let pred_val = eval_lambda_body(body, params.return_type(), &mut local_env, functions, classes, enums, impl_methods)?;
                 if !is_condition_present(body, &pred_val) {
                     return Ok(Value::Bool(false));
                 }
@@ -382,7 +382,7 @@ pub(crate) fn eval_dict_map_values(
                 enums,
                 impl_methods,
             )?;
-            let new_val = eval_lambda_body(body, &mut local_env, functions, classes, enums, impl_methods)?;
+            let new_val = eval_lambda_body(body, params.return_type(), &mut local_env, functions, classes, enums, impl_methods)?;
             new_map.insert(k.clone(), Value::rewrap_dict_entry(v, new_val));
         }
         Ok(Value::Dict(Arc::new(new_map)))
@@ -423,7 +423,7 @@ pub(crate) fn eval_dict_filter(
                     impl_methods,
                 )?
             };
-            let pred_val = eval_lambda_body(body, &mut local_env, functions, classes, enums, impl_methods)?;
+            let pred_val = eval_lambda_body(body, params.return_type(), &mut local_env, functions, classes, enums, impl_methods)?;
             if is_condition_present(body, &pred_val) {
                 new_map.insert(k.clone(), v.clone());
             }
@@ -499,7 +499,7 @@ pub(crate) fn eval_dict_for_each(
                 env.insert(params[1].clone(), Value::dict_entry_value_for_iteration(stored));
                 for (i, extra) in params.iter().enumerate().skip(2) {
                     let val = match params.default_of(i) {
-                        Some(default) => eval_lambda_body(default, env, functions, classes, enums, impl_methods)?,
+                        Some(default) => eval_lambda_body(default, None, env, functions, classes, enums, impl_methods)?,
                         None => Value::Nil,
                     };
                     env.insert(extra.clone(), val);

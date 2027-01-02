@@ -2240,6 +2240,7 @@ fn evaluate_method_call_inner(
                         )?;
                         return crate::interpreter::interpreter_helpers::eval_lambda_body(
                             &body,
+                            params.return_type(),
                             &mut local_env,
                             functions,
                             classes,
@@ -2283,6 +2284,7 @@ fn evaluate_method_call_inner(
                         )?;
                         return crate::interpreter::interpreter_helpers::eval_lambda_body(
                             &body,
+                            params.return_type(),
                             &mut local_env,
                             functions,
                             classes,
