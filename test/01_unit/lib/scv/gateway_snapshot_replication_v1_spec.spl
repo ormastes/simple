@@ -88,6 +88,29 @@ describe "SCV compile snapshot replication manifest v1":
             expect(scv_gateway_snapshot_manifest_validate_v1(manifest,
                 "repo-alpha", "principal-1").is_err()).to_equal(true)
 
+    it "refuses two paths that differ only by case, also when other rows lie between them":
+        val digest = sha256_u8_hex([0u8, 255u8, 65u8])
+        for paths in [["src/Main.spl", "src/main.spl"], ["SRC/main.spl", "src/main.spl"],
+                ["src/Main.spl", "src/a.spl", "src/main.spl"]]:
+            val manifest = snapshot_replication_inventory_v1(paths.map(\path: "{path}|sha256_{digest}|3").join("\n"))
+            expect(scv_gateway_snapshot_manifest_validate_v1(manifest,
+                "repo-alpha", "principal-1").unwrap_err()).to_equal("snapshot_inventory_path_case")
+        for paths in [["src/Main.spl", "src/main2.spl"], ["Src/a.spl", "src/b.spl"]]:
+            val manifest = snapshot_replication_inventory_v1(paths.map(\path: "{path}|sha256_{digest}|3").join("\n"))
+            expect(scv_gateway_snapshot_manifest_validate_v1(manifest,
+                "repo-alpha", "principal-1").unwrap().source_paths).to_equal(paths)
+
+    it "keeps CRLF and LF sources apart by content and refuses a CRLF inventory":
+        val crlf = sha256_u8_hex("a\r\nb\r\n".bytes())
+        val lf = sha256_u8_hex("a\nb\n".bytes())
+        var manifest = snapshot_replication_inventory_v1("src/crlf.spl|sha256_{crlf}|6\nsrc/lf.spl|sha256_{lf}|4")
+        if crlf > lf: manifest.objects = [manifest.objects[1], manifest.objects[0]]
+        val checked = scv_gateway_snapshot_manifest_validate_v1(manifest, "repo-alpha", "principal-1").unwrap()
+        expect(checked.source_digests).to_equal([crlf, lf])
+        val refused = snapshot_replication_inventory_v1("src/crlf.spl|sha256_{crlf}|6\r\nsrc/lf.spl|sha256_{lf}|4")
+        expect(scv_gateway_snapshot_manifest_validate_v1(refused,
+            "repo-alpha", "principal-1").unwrap_err()).to_equal("snapshot_inventory_digest")
+
     it "accepts an explicitly empty inventory without inventing source objects":
         var manifest = snapshot_replication_inventory_v1("")
         val checked = scv_gateway_snapshot_manifest_validate_v1(manifest,
