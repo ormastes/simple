@@ -2389,6 +2389,10 @@ it at every `char`-typed sink via `mir_single_scalar_code_point` / `lower_expr_f
 - Growth in steps of exactly 256 or 512 MB is the allocation table doubling. Compare allocation and release calls in the IR first.
 - A probe that writes `h.s = f` measures the unplanned path for `f`.
 - Row: `native_struct_store_leaks_old_block_2026-12-30` (nested structs, per-call blocks and dead-source writes are open).
+- A function never stores in place through a `mut` list or dict parameter (2027-01-02): the results of `slice`, `filter`, `+`,
+  `map`, `first`, `get` and `values` share the element blocks, and only the caller knows that it holds one. The old block stays
+  allocated: row `native_mut_param_element_store_grows_2027-01-02`.
+- A borrow summary that counts `p[k]` as safe must look at its parent: `return p[k]` as `S?` hands the block itself to the caller.
 
 ### Struct slots of builtin-made tuples (2026-12-31)
 
