@@ -1,0 +1,100 @@
+# @timeout_secs 300
+# One HTTP/3 server, many clients and many strangers on the loopback interface.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, process_run_timeout}
+use nogc_async_mut.quic.h3_server.{_h3_share, _h3_source}
+
+# What a case of test/fixtures/http3/many_clients.spl prints, run as compiled code.
+fn printed(name: text) -> [text]:
+    val compiler = env_get("SIMPLE_BINARY") ?? "bin/simple"
+    val (out, err, code) = process_run_timeout("env", ["SIMPLE_EXECUTION_MODE=jit", compiler, "run", "test/fixtures/http3/many_clients.spl", name], 200000)
+    (if code != 0: "{code} {out}{err}" else: out.trim()).split("\n")
+
+describe "H3Server with many clients":
+    it "answers a client while strangers keep sending":
+        expect(printed("strangers")).to_equal([
+            # 20 are tried in a second, the others get a Retry packet.
+            "25 unreadable packets: 0 connections, 0 sessions, 5 Retry packets",
+            "30 strangers: 8 connections, 22 Retry packets, little memory true",
+            # HEADERS with ":status 200", DATA with "hello"
+            "a client among them: with a token true, answer 1 3 0 0 217 0 5 104 101 108 108 111, in time true, 9 connections"
+        ])
+
+    it "serves two clients at once and keeps them apart":
+        expect(printed("together")).to_equal([
+            "body 100000 of 200, all right true",
+            "body 100000 of 201, all right true",
+            "client 0: 200010 bytes, all right true",
+            "client 1: 200010 bytes, all right true",
+            "both at once true, two connections true, 0 bytes wait",
+            # The second client has its turn while packets of the first one wait.
+            "40 packets and a request: 1 event, 1 packets wait",
+            "another client's request: true"
+        ])
+
+    it "refuses the 17th client of an address and the 65th of all":
+        expect(printed("full")).to_equal([
+            # 20 came; 28/2 is CONNECTION_CLOSE with CONNECTION_REFUSED.
+            "address 1: 16 there, refused [28/2, 28/2, 28/2, 28/2]",
+            "address 2: 16 there, refused []",
+            "address 3: 16 there, refused []",
+            "address 4: 16 there, refused []",
+            "64 connections",
+            "one more from address 1: 28/2, 64 connections",
+            "one more from address 5: 28/2, 64 connections",
+            "idle: 64 connections, little memory true",
+            "the first one: 1 3 0 0 217 0 5 104 101 108 108 111",
+            "it leaves: 63 connections, 63 sessions",
+            "one more from address 5: connected, 64 connections"
+        ])
+
+    it "gives each connection its part of the memory":
+        # 4 MiB while its address has less than 8 MiB and all less than 32, then 512 KiB.
+        expect([_h3_share(0, 0, 0), _h3_share(4194304, 8388607, 33554431), _h3_share(1000, 1000, 1000)]).to_equal([4194304, 0, 4193304])
+        expect([_h3_share(0, 0, 33554432), _h3_share(0, 8388608, 8388608), _h3_share(524289, 524289, 33554432)]).to_equal([524288, 524288, -1])
+
+    it "keeps little for clients that do not take their answers":
+        expect(printed("greedy")).to_equal([
+            "a whole request: 100023 bytes wait",
+            "unwanted: the client does not want the answer, 0 requests, 0 bytes wait",
+            "3 requests: 54 bytes wait",
+            "full socket: true, 1 packet waits",
+            "then: 1 3 0 0 217 0 5 104 101 108 108 111, 0 packets wait",
+            "600000 bytes for address 1: the answer is too long: 600010 bytes, and the connection takes 524288 now",
+            "600000 bytes for address 2: sent",
+            "not taken: 3 connections",
+            # CONNECTION_CLOSE with H3_EXCESSIVE_LOAD.
+            "30 seconds: 2 connections, 29/263"
+        ])
+
+    it "leaves a client that takes nothing, not one that always waits for a small answer":
+        expect(printed("steady")).to_equal([
+            "60 seconds of small answers: 1 connection, something always waits true",
+            "it does not read any more: 0 connections after 30 or 31 seconds true",
+            "nothing waits: since 0",
+            "29 seconds without the socket: 1 connection, 1 packet waits",
+            "30 seconds: 0 connections, false"
+        ])
+
+    it "reads many small frames at once in little time and memory":
+        expect(printed("frames")).to_equal([
+            "32000 frames at once: settings true, 1 byte left, in time true, little memory true",
+            # CONNECTION_CLOSE with H3_FRAME_UNEXPECTED.
+            "then DATA: 29/261, 0 connections",
+            "524278 empty DATA frames: taken true, body 0, in time true, little memory true",
+            "a long string: qpack string is too long"
+        ])
+
+    it "keeps nothing for strangers":
+        expect(printed("flood")).to_equal([
+            # An unreadable datagram, 8 connections that prove no address, and one too many.
+            "the first ten: 8 connections, 1 Retry packet",
+            "one 30 times: 24 taken",
+            "10 seconds gave up 0 more; 6000 strangers: 6000 Retry packets, little memory true",
+            "unreadable: 0 connections, 20 tried",
+            "a client: 1 3 0 0 217 0 5 104 101 108 108 111, 0 of an unproven address"
+        ])
+
+    it "counts an address without its port":
+        expect([_h3_source("127.0.0.1:5000"), _h3_source("[::1]:5000")]).to_equal(["127.0.0.1", "[::1]"])

@@ -118,19 +118,9 @@ fn _aes_sbox(tbl: [u8], index: i64) -> u8:
     """Look up a byte in a prebuilt AES S-box table (build once per operation)."""
     _u8_at(tbl, (index & 0xFF).to_u64())
 
-# AES Round Constants (RCON)
-fn _aes_gcm_aes_rcon_table() -> [u8]:
-    """AES RCON byte values for rounds 1..10."""
-    var t: [u8] = []
-    t.push(0x01); t.push(0x02); t.push(0x04); t.push(0x08)
-    t.push(0x10); t.push(0x20); t.push(0x40); t.push(0x80)
-    t.push(0x1b); t.push(0x36)
-    t
-
 fn _aes_rcon_byte(index: i64) -> i64:
     """Return RCON byte for round (index+1) as i64 (the top byte of the Rcon word)."""
-    val tbl = _aes_gcm_aes_rcon_table()
-    _u8_at(tbl, index.to_u64()).to_i64() & 0xFF
+    if index < 8: 1 << index elif index == 8: 0x1b elif index == 9: 0x36 else: 0
 
 # ============================================================================
 # Result Type for Decryption (shared for both AES-128 and AES-256)
@@ -853,17 +843,25 @@ fn aes128_gcm_encrypt(key: [u8], nonce: [u8], plaintext: [u8], aad: [u8]) -> [u8
 
     Returns ciphertext || 16-byte authentication tag.
     """
-    # Fail closed before any key/nonce byte is read: rt_bytes_u8_at reads an
-    # out-of-range index as 0, which would silently zero-extend a short input.
     if key.len() != 16:
         panic("AES-128 key must be 16 bytes")
+    if nonce.len() != 12:
+        panic("GCM nonce must be 12 bytes")
+    aes128_gcm_encrypt_expanded(aes128_key_expansion(key), nonce, plaintext, aad)
+
+fn aes128_gcm_encrypt_expanded(round_keys: [u8], nonce: [u8], plaintext: [u8], aad: [u8]) -> [u8]:
+    """aes128_gcm_encrypt with what aes128_key_expansion made of the key, for a
+    key that is used again and again."""
+    # Fail closed before any key/nonce byte is read: rt_bytes_u8_at reads an
+    # out-of-range index as 0, which would silently zero-extend a short input.
+    if round_keys.len() != 176:
+        panic("AES-128 key schedule must be 176 bytes")
     if nonce.len() != 12:
         panic("GCM nonce must be 12 bytes")
     if (plaintext.len() as i64) > _AES_GCM_MAX_PAYLOAD_BYTES:
         panic("GCM plaintext too long")
     if (aad.len() as i64) > _AES_GCM_MAX_AAD_BYTES:
         panic("GCM AAD too long")
-    val round_keys = aes128_key_expansion(key)
 
     var zero_block: [u8] = []
     var i: u64 = 0
@@ -1082,7 +1080,7 @@ export ghash
 export gf128_mul
 export aes128_key_expansion
 export aes128_encrypt_block
-export aes128_gcm_encrypt
+export aes128_gcm_encrypt, aes128_gcm_encrypt_expanded
 export aes128_gcm_decrypt
 export aes256_key_expansion
 export aes256_encrypt_block

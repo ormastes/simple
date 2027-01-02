@@ -628,9 +628,10 @@ impl MirLowering:
         var is_scalar = false
         var is_float = false
         var is_bool = false
-        var is_str = false
+        var keeps_word = false
         match dst_inner.kind:
-            case HirTypeKind.Int(_, _):
+            case HirTypeKind.Int(bits, signed):
+                keeps_word = bits == 64 and not signed
                 decode_type = self.lower_type(dst_inner)
                 is_scalar = true
             case HirTypeKind.Float(_):
@@ -645,10 +646,14 @@ impl MirLowering:
                 decode_type = MirType(kind: MirTypeKind.Char)
                 is_scalar = true
             case HirTypeKind.Str:
-                decode_type = self.bootstrap_text_type()
-                is_str = true
-                is_scalar = true
+                keeps_word = true
             case _: ()
+        if keeps_word:
+            # A `u64?` and a `text?` hold the tagged word; their readers unbox it.
+            self.option_value_locals[local.id] = true
+            self.mark_runtime_value_local(local.id)
+            self.remember_local_hir_type(local.id, option_type, 2, 0)
+            return local
         if not is_scalar:
             return local
         val is_some_op = MirOperand(kind: MirOperandKind.Const(
@@ -694,8 +699,6 @@ impl MirLowering:
         var d = self.builder
         if is_float:
             decoded = d.emit_bitcast(mir_operand_copy(decoded), MirType.i64())
-        elif is_str:
-            decoded = d.emit_bitcast(mir_operand_copy(decoded), MirType.i64())
         elif decode_type.kind != MirTypeKind.I64 and decode_type.kind != MirTypeKind.U64:
             decoded = d.emit_cast(mir_operand_copy(decoded), MirType.i64())
         val enum_id_i32 = d.new_temp(MirType(kind: MirTypeKind.I32))
@@ -718,6 +721,15 @@ impl MirLowering:
         self.mark_runtime_value_local(merged.id)
         self.remember_local_hir_type(merged.id, option_type, 2, 0)
         merged
+
+    fn field_holds_tagged_option_v1(owner: text, field_index: i64) -> bool:
+        """The field is declared `T?` and holds an Option of the tagged word."""
+        if self.is_class_erased_container_owner_v1(owner): return false
+        val fields = self.struct_field_hir_type.get(owner) ?? []
+        if field_index < 0 or field_index >= fields.len(): return false
+        match fields[field_index].kind:
+            case HirTypeKind.Optional(inner): self.hir_type_is_bare_type_param(inner)
+            case _: false
 
     me encode_option_handle_for_erased_param_field_v1(local: LocalId, source_inner_opt: HirType?, field_option_type: HirType) -> LocalId:
         """Encode a concrete `Optional(S)` handle into an erased `Optional(T)`
@@ -742,7 +754,6 @@ impl MirLowering:
         var needs_encode = false
         var is_float = false
         var is_u64 = false
-        var is_str = false
         match concrete_inner.kind:
             case HirTypeKind.Int(bits, signed):
                 payload_mir = self.lower_type(concrete_inner)
@@ -758,10 +769,6 @@ impl MirLowering:
             case HirTypeKind.Char:
                 payload_mir = MirType(kind: MirTypeKind.Char)
                 needs_encode = true
-            case HirTypeKind.Str:
-                payload_mir = self.bootstrap_text_type()
-                is_str = true
-                needs_encode = true
             case _: ()
         if not needs_encode:
             return local
@@ -773,8 +780,10 @@ impl MirLowering:
             MirConstValue.Str("rt_unwrap_or_self"),
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
         ), call_origin: MirCallOrigin.Runtime)
+        # The payload is a boxed float here, not raw f64 bits: with the raw mark
+        # two equal fields compare by the address of the box.
         val ctor_op = MirOperand(kind: MirOperandKind.Const(
-            MirConstValue.Str(if is_float: "rt_enum_new_raw_f64" else: "rt_enum_new"),
+            MirConstValue.Str("rt_enum_new"),
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType(kind: MirTypeKind.I32), MirType(kind: MirTypeKind.I32), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
         ), call_origin: MirCallOrigin.Runtime)
         var b = self.builder
@@ -806,11 +815,6 @@ impl MirLowering:
             val fval = bf.emit_bitcast(mir_operand_copy(raw_val), MirType.f64())
             self.builder = bf
             tagged_val = self.box_runtime_value(fval)
-        elif is_str:
-            var bs = self.builder
-            val sval = bs.emit_bitcast(mir_operand_copy(raw_val), payload_mir)
-            self.builder = bs
-            tagged_val = self.box_runtime_value(sval)
         else:
             if payload_mir.kind != MirTypeKind.I64:
                 var bi = self.builder

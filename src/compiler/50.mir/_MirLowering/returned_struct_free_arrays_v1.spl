@@ -331,6 +331,12 @@ fn rsf_rest_may_change_place_v1(blk: HirBlock, stmt_index: i64, place: HirExpr, 
             return true
     false
 
+fn rsf_ix_later_mentions_v1(ix: RsfBodyIndexV1, fn_: HirFunction, blk: HirBlock, stmt_index: i64, sid: i64) -> i64:
+    """Mentions of `sid` after statement `stmt_index` of `blk`."""
+    var ix_ref = ix
+    ix_ref.ensure_v1(fn_.body)
+    rsf_ix_tail_mentions_v1(ix, blk, stmt_index, sid)
+
 fn rsf_ix_captured_locals_v1(ix: RsfBodyIndexV1) -> Dict<i64, bool>:
     var out: Dict<i64, bool> = {}
     var i = 0
@@ -2102,7 +2108,7 @@ impl MirLowering:
                     val declared_layout = self.rsf_array_value_elem_layout_v1(declared_call)
                     if declared_layout != "" and declared_layout != elem_layout:
                         return
-            case HirExprKind.MethodCall(mc_recv, _, _, _):
+            case HirExprKind.MethodCall(mc_recv, mc_method, mc_args, _):
                 if rsf_expr_is_fresh_fold_array_v1(init_expr) and self.rsf_receiver_is_array_v1(fn_, mc_recv):
                     elem_layout = RSF_TEXT_LAYOUT_V1
                     if rsf_let_type_present_v1(stmt.kind):
@@ -2110,6 +2116,15 @@ impl MirLowering:
                         if self.rsf_array_prim_elem_v1(declared_fold):
                             elem_layout = RSF_PRIM_LAYOUT_V1
                     mode = 8
+                elif ((mc_method == "zip" and mc_args.len() == 1) or (mc_method == "enumerate" and mc_args.len() == 0)):
+                    # A pair list has its own, stricter rule: only `pairs.len()` and `for p in pairs` with `p.N`.
+                    val holds_list = match rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1()).kind:
+                        case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Array(_, _): true
+                        case _: false
+                    if holds_list and rsf_pairs_stay_v1(fn_.body, -1, sid) and
+                        rsf_count_symbol_mentions_block_v1(fn_.body, sid) == 1 + rsf_ix_later_mentions_v1(ix, fn_, blk, stmt_index, sid):
+                        self.array_release_syms[sid] = 9
+                    return
                 else:
                     val chain_depth = self.rsf_pushed_chain_depth_v1(init_expr)
                     val push_place_opt = if chain_depth >= 2: rsf_pushed_chain_root_v1(init_expr) else: rsf_pushed_array_place_v1(init_expr)
@@ -2190,7 +2205,7 @@ impl MirLowering:
             sarr_clears = extra_sarr.0
             overwrites = extra_sarr.1
             sarr_idx_stores = extra_sarr.2
-            val s4_sarr = self.rsf_ix_struct_array_step4_uses_v4(ix, sid, elem_layout)
+            val s4_sarr = self.rsf_ix_struct_array_step4_uses_v4(fn_, ix, sid, elem_layout)
             sarr_s4_reads = s4_sarr.0
             sarr_s4_calls = s4_sarr.1
         val bare = rsf_ix_escape_scan_v1(ix, sid, sid, false, overwrites > 0)
@@ -2258,6 +2273,10 @@ impl MirLowering:
             if not self.fresh_fold_array_locals.has(init_local.id) or not self.local_is_runtime_array(bound_local):
                 return
             owned = false
+        elif mode == 9:
+            if self.last_pair_list != init_local.id or not self.local_is_runtime_array(bound_local):
+                return
+            owned = true
         elif mode == 6:
             val effective_array_copy = if array_copy_dest >= 0: array_copy_dest else: self.last_array_value_copy_local
             if self.nogc_strict or bound_local.id != effective_array_copy or bound_local.id == init_local.id or not self.local_is_runtime_array(bound_local):

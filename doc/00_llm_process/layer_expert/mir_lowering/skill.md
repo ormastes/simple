@@ -2389,6 +2389,10 @@ it at every `char`-typed sink via `mir_single_scalar_code_point` / `lower_expr_f
 - Growth in steps of exactly 256 or 512 MB is the allocation table doubling. Compare allocation and release calls in the IR first.
 - A probe that writes `h.s = f` measures the unplanned path for `f`.
 - Row: `native_struct_store_leaks_old_block_2026-12-30` (nested structs, per-call blocks and dead-source writes are open).
+- A function never stores in place through a `mut` list or dict parameter (2027-01-02): the results of `slice`, `filter`, `+`,
+  `map`, `first`, `get` and `values` share the element blocks, and only the caller knows that it holds one. The old block stays
+  allocated: row `native_mut_param_element_store_grows_2027-01-02`.
+- A borrow summary that counts `p[k]` as safe must look at its parent: `return p[k]` as `S?` hands the block itself to the caller.
 
 ### Struct slots of builtin-made tuples (2026-12-31)
 
@@ -2410,3 +2414,24 @@ generic call with one of each (a wrong f64) and refused `push` on a copy. It can
 `returned_struct_free_v1.spl`) decides whether the entry copy of its lists and dictionaries is made. Pushed call results,
 recursion and method calls still copy: `struct_param_still_copied_in_common_readers_2026-12-31`. A program with advice
 always copies (`advice_follows`), because advice is woven in after lowering.
+
+## When `val m = xs[i]` needs no copy (2027-01-02)
+
+Since #22920 `val m = xs[i]` and `d[k]` copy the record, so that the container can refill and free its records in place.
+`rsf_reads_end_before_writes_v1` (`_MirLowering/struct_refill_v2.spl`) skips the copy when every mention of `m` reads a
+number and all of them run before anything that may write or release a record. What the last read is followed by does not
+matter, so no callee has to be judged. It passes only the node kinds it names. Two traps: a call may sit under a field
+(`h.give().g`) or be a field name without parentheses, and a call evaluates its arguments in an order of its own.
+Spec: `val_record_read_before_write_spec`.
+
+## Seed: does a call make the loop copy its list (2026-12-31)
+
+A `for` over a list in a field, and `val m = xs[i]`, must keep the values they started with, so they copy when the body can
+write a record or the list. `call_writes.rs` (`src/compiler_rust/compiler/src/mir/lower/`) decides for calls:
+`call_leaves_alone` is true only when the callee and everything it calls store into no watched type.
+- `known_call_body` gives the body only for a name defined once in the program. `hir_functions_by_name` keeps the LAST
+  definition, so a harmless `touch` in one module would answer for a writing `touch` in another.
+- Trait calls, function values, externs, generics, `any`, `&mut` parameters and loops with invariants are unknown: copy.
+- The copy cannot move from loop entry to the element: the loop reads the list as it was at entry, for all later rounds.
+- Types are compared by spelling: the type registry gives one type several ids.
+- A body that writes an element itself (`ys[0].g = 1`) still copies, because `ys` may be the list that is walked.

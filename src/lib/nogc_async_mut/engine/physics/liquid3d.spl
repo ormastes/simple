@@ -1,0 +1,646 @@
+# Liquid with a free surface, as particles (weakly compressible SPH).
+#
+# Every particle carries the mass of one cell of `spacing`, so mass is conserved exactly.
+# Pressure follows from the density: the liquid is as stiff as makes it vary by about 1%
+# at `top_speed`, the fastest flow expected. Walls are particles too; a wall body can move
+# and tells the force on it. A flat liquid lives in the x-y plane, one metre thick.
+#
+# Methods: Wendland C2 kernel; wall pressure from the liquid next to it (Adami, Hu and
+# Adams 2012); density diffusion against noise (Molteni and Colagrossi 2009). SI units,
+# gravity along -y. Walls are smooth: the liquid slides along them. No surface tension, no
+# air, no heat.
+
+use std.common.math.{math_sqrt}
+use std.nogc_async_mut.engine.physics.data.float_array.{float_array}
+
+# Smoothing length in particle spacings; the kernel reaches twice as far. With 1.3 a wave
+# lost a fifth of its height per period, with 1.8 a twelfth.
+val SMOOTHING: f64 = 1.8
+# Share of the density difference that spreads, after Molteni and Colagrossi
+val SPREAD: f64 = 0.1
+# Sound runs this many times faster than `top_speed`.
+val STIFFNESS: f64 = 10.0
+# Of a wall against what comes straight at it, in smoothing lengths times the sound speed
+val WALL_DAMPING: f64 = 1.0
+# As far as the kernel reaches
+val WALL_LAYERS: i64 = 4
+# The list of pairs reaches this many smoothing lengths farther than the kernel, so that it
+# serves until a particle has moved half of that.
+val LIST_MARGIN: f64 = 0.3
+val MAX_LIQUID_CELLS: i64 = 4000000
+val MAX_PARTICLES: i64 = 4000000
+# A liquid this many times denser than at rest is lost.
+val MAX_SQUEEZE: f64 = 1.5
+
+fn liquid_finite(v: f64) -> bool: v - v == 0.0
+fn liquid_size(v: f64) -> bool: v > 1.0e-9 and v < 1.0e9
+
+class Liquid3D:
+    spacing: f64
+    rest_density: f64
+    gravity: f64
+    flat: bool
+    # Kinematic viscosity in m^2/s, and the artificial one (no unit) that calms shocks
+    viscosity: f64
+    shock_damping: f64
+    sound: f64
+    time: f64
+    steps: i64
+    # Per particle. `body` is -1 for liquid, else the number of the wall body.
+    count: i64
+    body: [i64]
+    pos_x: [f64]
+    pos_y: [f64]
+    pos_z: [f64]
+    vel_x: [f64]
+    vel_y: [f64]
+    vel_z: [f64]
+    density: [f64]
+    pressure: [f64]
+    acc_x: [f64]
+    acc_y: [f64]
+    acc_z: [f64]
+    rate: [f64]
+    near: [f64]
+    # Away from the wall, length 1, for liquid close to one
+    off_x: [f64]
+    off_y: [f64]
+    off_z: [f64]
+    # Per wall body: its velocity, and the force of the liquid on it in N
+    wall_vx: [f64]
+    wall_vy: [f64]
+    wall_vz: [f64]
+    force_x: [f64]
+    force_y: [f64]
+    force_z: [f64]
+    # Pairs near each other, with at least one liquid particle each, and the kernel and its
+    # slope over r, both 0 beyond its reach
+    pairs: i64
+    pair_a: [i64]
+    pair_b: [i64]
+    pair_w: [f64]
+    pair_g: [f64]
+    cell_start: [i64]
+    cell_of: [i64]
+    order: [i64]
+    # Positions sorted by cell, and by particle as they were when the pairs were listed
+    sorted_x: [f64]
+    sorted_y: [f64]
+    sorted_z: [f64]
+    listed_x: [f64]
+    listed_y: [f64]
+    listed_z: [f64]
+    ready: bool
+    # After this `advance` does nothing any more
+    lost: bool
+
+impl Liquid3D:
+    # `top_speed`: the fastest flow expected in m/s, for a column of height H about
+    # sqrt(2 g H). Too low makes the liquid soft, too high takes more steps. None unless all
+    # three are between 1e-9 and 1e9.
+    static fn create(spacing: f64, density: f64, top_speed: f64, flat: bool) -> Liquid3D?:
+        if not liquid_size(spacing) or not liquid_size(density) or not liquid_size(top_speed): return None
+        Some(Liquid3D(
+            spacing: spacing, rest_density: density, gravity: 9.81, flat: flat,
+            viscosity: 0.0, shock_damping: 0.02, sound: STIFFNESS * top_speed, time: 0.0, steps: 0,
+            count: 0, body: [], pos_x: float_array(), pos_y: float_array(), pos_z: float_array(),
+            vel_x: float_array(), vel_y: float_array(), vel_z: float_array(),
+            density: float_array(), pressure: float_array(),
+            acc_x: float_array(), acc_y: float_array(), acc_z: float_array(), rate: float_array(), near: float_array(),
+            off_x: float_array(), off_y: float_array(), off_z: float_array(),
+            wall_vx: float_array(), wall_vy: float_array(), wall_vz: float_array(),
+            force_x: float_array(), force_y: float_array(), force_z: float_array(),
+            pairs: 0, pair_a: [], pair_b: [], pair_w: float_array(), pair_g: float_array(),
+            cell_start: [], cell_of: [], order: [],
+            sorted_x: float_array(), sorted_y: float_array(), sorted_z: float_array(),
+            listed_x: float_array(), listed_y: float_array(), listed_z: float_array(), ready: false, lost: false
+        ))
+
+    # Volume of a particle; in a flat liquid per metre of thickness
+    fn cell_volume() -> f64:
+        if self.flat: self.spacing * self.spacing else: self.spacing * self.spacing * self.spacing
+
+    me add_particle(body: i64, x: f64, y: f64, z: f64, pressure: f64):
+        self.body.push(body)
+        self.pos_x.push(x)
+        self.pos_y.push(y)
+        self.pos_z.push(z)
+        self.vel_x.push(0.0)
+        self.vel_y.push(0.0)
+        self.vel_z.push(0.0)
+        self.pressure.push(pressure)
+        self.density.push(self.rest_density + pressure / (self.sound * self.sound))
+        self.acc_x.push(0.0)
+        self.acc_y.push(0.0)
+        self.acc_z.push(0.0)
+        self.rate.push(0.0)
+        self.near.push(0.0)
+        self.off_x.push(0.0)
+        self.off_y.push(0.0)
+        self.off_z.push(0.0)
+        self.count = self.count + 1
+        self.ready = false
+
+    # Fills the block from `low` to `high` with liquid at rest under its own weight.
+    # Returns the number of particles; 0, with nothing added, for a block that is thinner than
+    # half a spacing, upside down or too big.
+    me fill(low: [f64], high: [f64]) -> i64: self.add_block(-1, low, high)
+
+    # A block of wall. Returns its body number, for `move_wall` and `force_on`, or -1 with
+    # nothing added for a block that `fill` would refuse or that is less than three spacings
+    # thick, because liquid would leak through.
+    me add_wall(low: [f64], high: [f64]) -> i64:
+        if self.layers(low, high) < 2.5 or self.block_count(low, high) == 0: return -1
+        val body = self.new_body()
+        val _ = self.add_block(body, low, high)
+        body
+
+    # An open tank with the given inside. Its floor and sides are one wall body; -1,
+    # with nothing added, if the inside is not usable or the walls take too many particles.
+    me add_tank(low: [f64], high: [f64]) -> i64:
+        if self.layers(low, high) < 0.5: return -1
+        val t = WALL_LAYERS.to_f64() * self.spacing
+        val front = if self.flat: low[2] else: low[2] - t
+        val back = if self.flat: high[2] else: high[2] + t
+        var lows = [[low[0] - t, low[1] - t, front], [low[0] - t, low[1], front], [high[0], low[1], front]]
+        var highs = [[high[0] + t, low[1], back], [low[0], high[1], back], [high[0] + t, high[1], back]]
+        if not self.flat:
+            lows.push([low[0], low[1], front])
+            highs.push([high[0], high[1], low[2]])
+            lows.push([low[0], low[1], high[2]])
+            highs.push([high[0], high[1], back])
+        var total = self.count
+        for k in 0..lows.len():
+            val n = self.block_count(lows[k], highs[k])
+            if n == 0: return -1
+            total = total + n
+        if total > MAX_PARTICLES: return -1
+        val body = self.new_body()
+        for k in 0..lows.len():
+            val _ = self.add_block(body, lows[k], highs[k])
+        body
+
+    me new_body() -> i64:
+        self.wall_vx.push(0.0)
+        self.wall_vy.push(0.0)
+        self.wall_vz.push(0.0)
+        self.force_x.push(0.0)
+        self.force_y.push(0.0)
+        self.force_z.push(0.0)
+        self.wall_vx.len() - 1
+
+    # Spacings along the shortest side of a block, 0 if it is not usable
+    fn layers(low: [f64], high: [f64]) -> f64:
+        if low.len() < 3 or high.len() < 3: return 0.0
+        var least = 1.0e9
+        for a in 0..3:
+            if not (a == 2 and self.flat):
+                val n = (high[a] - low[a]) / self.spacing
+                if not liquid_finite(low[a]) or not liquid_finite(high[a]) or n < 0.0: return 0.0
+                if n < least: least = n
+        least
+
+    # Particles that a block takes, 0 if it is not usable
+    fn block_count(low: [f64], high: [f64]) -> i64:
+        if self.layers(low, high) == 0.0: return 0
+        var total = 1.0
+        for a in 0..3:
+            if not (a == 2 and self.flat):
+                val n = (high[a] - low[a]) / self.spacing + 0.5
+                if n < 1.0 or n > MAX_PARTICLES.to_f64(): return 0
+                total = total * n.to_i64().to_f64()
+        if total + self.count.to_f64() > MAX_PARTICLES.to_f64(): 0 else: total.to_i64()
+
+    me add_block(body: i64, low: [f64], high: [f64]) -> i64:
+        if self.block_count(low, high) == 0: return 0
+        val s = self.spacing
+        val nx = ((high[0] - low[0]) / s + 0.5).to_i64()
+        val ny = ((high[1] - low[1]) / s + 0.5).to_i64()
+        val nz = if self.flat: 1 else: ((high[2] - low[2]) / s + 0.5).to_i64()
+        for k in 0..nz:
+            val z = if self.flat: 0.0 else: low[2] + (k.to_f64() + 0.5) * s
+            for j in 0..ny:
+                val y = low[1] + (j.to_f64() + 0.5) * s
+                val p = if body < 0: self.rest_density * self.gravity * (high[1] - y) else: 0.0
+                for i in 0..nx: self.add_particle(body, low[0] + (i.to_f64() + 0.5) * s, y, z, p)
+        nx * ny * nz
+
+    # Moves a wall body with this velocity from now on. False, and nothing changed, for a body
+    # that does not exist, a velocity that is not finite, or vz in a flat liquid.
+    me move_wall(body: i64, vx: f64, vy: f64, vz: f64) -> bool:
+        if body < 0 or body >= self.wall_vx.len(): return false
+        if not liquid_finite(vx) or not liquid_finite(vy) or not liquid_finite(vz): return false
+        if self.flat and vz != 0.0: return false
+        self.wall_vx[body] = vx
+        self.wall_vy[body] = vy
+        self.wall_vz[body] = vz
+        true
+
+    # Force of the liquid on a wall body in N, per metre of thickness in a flat liquid; empty
+    # for a body that does not exist
+    fn force_on(body: i64) -> [f64]:
+        if body < 0 or body >= self.force_x.len(): return []
+        [self.force_x[body], self.force_y[body], self.force_z[body]]
+
+    # Longest stable step in s
+    fn longest_step() -> f64:
+        val h = SMOOTHING * self.spacing
+        var fastest = 0.0
+        var hardest = self.gravity * self.gravity
+        for i in 0..self.count:
+            if self.body[i] < 0:
+                val v = self.vel_x[i] * self.vel_x[i] + self.vel_y[i] * self.vel_y[i] + self.vel_z[i] * self.vel_z[i]
+                val a = self.acc_x[i] * self.acc_x[i] + self.acc_y[i] * self.acc_y[i] + self.acc_z[i] * self.acc_z[i]
+                if v > fastest: fastest = v
+                if a > hardest: hardest = a
+        var dt = 0.5 * h / (self.sound + math_sqrt(fastest))
+        val by_force = 0.5 * math_sqrt(h / math_sqrt(hardest))
+        if by_force < dt: dt = by_force
+        # Friction, with the artificial one as its share of it
+        val thick = self.viscosity + 0.125 * self.shock_damping * h * self.sound
+        if thick > 0.0:
+            val by_friction = 0.125 * h * h / thick
+            if by_friction < dt: dt = by_friction
+        dt
+
+    # Advances by `duration` s in as many stable steps as it takes. False, now and for every
+    # later call, when the liquid is lost: a position is not finite, the particles spread too far, or
+    # it is squeezed to 1.5 times its density because `top_speed` is far too low.
+    # Also false, with nothing done, for a time that is not usable or without particles.
+    me advance(duration: f64) -> bool:
+        if self.lost: return false
+        if not (duration > 0.0) or duration - duration != 0.0 or self.count == 0: return duration == 0.0
+        self.lost = not self.run(duration)
+        not self.lost
+
+    me run(duration: f64) -> bool:
+        if not self.ready:
+            if not self.list_pairs(): return false
+            self.find_kernels()
+            self.find_forces()
+            self.ready = true
+        var left = duration
+        while left > 0.0:
+            var dt = self.longest_step()
+            if not (dt > 0.0): return false
+            if dt >= left: dt = left
+            elif dt * 2.0 > left: dt = left * 0.5
+            if not self.step(dt): return false
+            left = if dt == left: 0.0 else: left - dt
+        true
+
+    # Kick, drift, kick; the pairs are found once.
+    me step(dt: f64) -> bool:
+        val half = 0.5 * dt
+        for i in 0..self.count:
+            val b = self.body[i]
+            if b < 0:
+                self.vel_x[i] = self.vel_x[i] + half * self.acc_x[i]
+                self.vel_y[i] = self.vel_y[i] + half * self.acc_y[i]
+                self.vel_z[i] = self.vel_z[i] + half * self.acc_z[i]
+            else:
+                self.vel_x[i] = self.wall_vx[b]
+                self.vel_y[i] = self.wall_vy[b]
+                self.vel_z[i] = self.wall_vz[b]
+            self.pos_x[i] = self.pos_x[i] + dt * self.vel_x[i]
+            self.pos_y[i] = self.pos_y[i] + dt * self.vel_y[i]
+            self.pos_z[i] = self.pos_z[i] + dt * self.vel_z[i]
+        if self.list_is_old() and not self.list_pairs(): return false
+        self.find_kernels()
+        if not self.find_density(dt): return false
+        self.find_forces()
+        for i in 0..self.count:
+            if self.body[i] < 0:
+                self.vel_x[i] = self.vel_x[i] + half * self.acc_x[i]
+                self.vel_y[i] = self.vel_y[i] + half * self.acc_y[i]
+                self.vel_z[i] = self.vel_z[i] + half * self.acc_z[i]
+        self.time = self.time + dt
+        self.steps = self.steps + 1
+        true
+
+    fn list_is_old() -> bool:
+        val move = 0.5 * LIST_MARGIN * SMOOTHING * self.spacing
+        val limit = move * move
+        for i in 0..self.count:
+            val x = self.pos_x[i] - self.listed_x[i]
+            val y = self.pos_y[i] - self.listed_y[i]
+            val z = self.pos_z[i] - self.listed_z[i]
+            # Also when a position is not finite
+            if not (x * x + y * y + z * z < limit): return true
+        false
+
+    # Sorts the particles into cells, in each the liquid before the wall, and lists the pairs.
+    me list_pairs() -> bool:
+        val reach = (2.0 + LIST_MARGIN) * SMOOTHING * self.spacing
+        var lx = self.pos_x[0]
+        var ly = self.pos_y[0]
+        var lz = self.pos_z[0]
+        var hx = lx
+        var hy = ly
+        var hz = lz
+        for i in 0..self.count:
+            val x = self.pos_x[i]
+            val y = self.pos_y[i]
+            val z = self.pos_z[i]
+            if not (x - x == 0.0 and y - y == 0.0 and z - z == 0.0): return false
+            if x < lx: lx = x
+            if y < ly: ly = y
+            if z < lz: lz = z
+            if x > hx: hx = x
+            if y > hy: hy = y
+            if z > hz: hz = z
+        if ((hx - lx) / reach + 1.0) * ((hy - ly) / reach + 1.0) * ((hz - lz) / reach + 1.0) > MAX_LIQUID_CELLS.to_f64(): return false
+        val nx = ((hx - lx) / reach).to_i64() + 1
+        val ny = ((hy - ly) / reach).to_i64() + 1
+        val nz = ((hz - lz) / reach).to_i64() + 1
+        # Two slots per cell: liquid, wall
+        val slots = 2 * nx * ny * nz
+        while self.cell_start.len() < slots + 1: self.cell_start.push(0)
+        while self.cell_of.len() < self.count:
+            self.cell_of.push(0)
+            self.order.push(0)
+            self.sorted_x.push(0.0)
+            self.sorted_y.push(0.0)
+            self.sorted_z.push(0.0)
+            self.listed_x.push(0.0)
+            self.listed_y.push(0.0)
+            self.listed_z.push(0.0)
+        for c in 0..slots + 1: self.cell_start[c] = 0
+        for i in 0..self.count:
+            val c = ((self.pos_x[i] - lx) / reach).to_i64() + nx * (((self.pos_y[i] - ly) / reach).to_i64() + ny * ((self.pos_z[i] - lz) / reach).to_i64())
+            var slot = 2 * c
+            if self.body[i] >= 0: slot = slot + 1
+            self.cell_of[i] = slot
+            self.cell_start[slot] = self.cell_start[slot] + 1
+        var total: i64 = 0
+        for c in 0..slots + 1:
+            total = total + self.cell_start[c]
+            self.cell_start[c] = total
+        var i = self.count - 1
+        while i >= 0:
+            val at = self.cell_start[self.cell_of[i]] - 1
+            self.cell_start[self.cell_of[i]] = at
+            self.order[at] = i
+            self.sorted_x[at] = self.pos_x[i]
+            self.sorted_y[at] = self.pos_y[i]
+            self.sorted_z[at] = self.pos_z[i]
+            self.listed_x[i] = self.pos_x[i]
+            self.listed_y[i] = self.pos_y[i]
+            self.listed_z[i] = self.pos_z[i]
+            i = i - 1
+        self.pairs = 0
+        val limit = reach * reach
+        for cz in 0..nz:
+            for cy in 0..ny:
+                for cx in 0..nx:
+                    val c = 2 * (cx + nx * (cy + ny * cz))
+                    val first = self.cell_start[c]
+                    val middle = self.cell_start[c + 1]
+                    val last = self.cell_start[c + 2]
+                    if first < last:
+                        self.list_cell(first, middle, first, last, limit)
+                        # The half of the neighbours that come after this cell
+                        for dz in 0..2:
+                            for dy in -1..2:
+                                for dx in -1..2:
+                                    val ox = cx + dx
+                                    val oy = cy + dy
+                                    val oz = cz + dz
+                                    if dx + 3 * dy + 9 * dz > 0 and ox >= 0 and ox < nx and oy >= 0 and oy < ny and oz < nz:
+                                        val o = 2 * (ox + nx * (oy + ny * oz))
+                                        val start = self.cell_start[o]
+                                        self.list_cell(first, middle, start, self.cell_start[o + 2], limit)
+                                        self.list_cell(middle, last, start, self.cell_start[o + 1], limit)
+        true
+
+    # Lists the pairs between two runs of sorted particles; in the same run each pair once.
+    me list_cell(first: i64, last: i64, start: i64, stop: i64, limit: f64):
+        for p in first..last:
+            val x = self.sorted_x[p]
+            val y = self.sorted_y[p]
+            val z = self.sorted_z[p]
+            var q = start
+            if start == first: q = p + 1
+            while q < stop:
+                val rx = x - self.sorted_x[q]
+                val ry = y - self.sorted_y[q]
+                val rz = z - self.sorted_z[q]
+                if rx * rx + ry * ry + rz * rz < limit:
+                    if self.pairs == self.pair_a.len():
+                        self.pair_a.push(0)
+                        self.pair_b.push(0)
+                        self.pair_w.push(0.0)
+                        self.pair_g.push(0.0)
+                    self.pair_a[self.pairs] = self.order[p]
+                    self.pair_b[self.pairs] = self.order[q]
+                    self.pairs = self.pairs + 1
+                q = q + 1
+
+    # Wendland C2: W = s (1 - q/2)^4 (1 + 2 q), W'/r = -5 s (1 - q/2)^3 / h^2, q = r/h
+    me find_kernels():
+        val h = SMOOTHING * self.spacing
+        val pi = 3.141592653589793
+        var scale = 21.0 / (16.0 * pi * h * h * h)
+        if self.flat: scale = 7.0 / (4.0 * pi * h * h)
+        val slope = 0.0 - 5.0 * scale / (h * h)
+        val limit = 4.0 * h * h
+        for k in 0..self.pairs:
+            val a = self.pair_a[k]
+            val b = self.pair_b[k]
+            val rx = self.pos_x[a] - self.pos_x[b]
+            val ry = self.pos_y[a] - self.pos_y[b]
+            val rz = self.pos_z[a] - self.pos_z[b]
+            val square = rx * rx + ry * ry + rz * rz
+            if square < limit:
+                val u = math_sqrt(square) / h
+                val t = 1.0 - 0.5 * u
+                val t3 = t * t * t
+                self.pair_w[k] = scale * t3 * t * (1.0 + 2.0 * u)
+                self.pair_g[k] = slope * t3
+            else:
+                self.pair_w[k] = 0.0
+                self.pair_g[k] = 0.0
+
+    me find_density(dt: f64) -> bool:
+        val most = MAX_SQUEEZE * self.rest_density
+        var kept = true
+        for i in 0..self.count: self.rate[i] = 0.0
+        val volume = self.cell_volume()
+        val h = SMOOTHING * self.spacing
+        val spread = 2.0 * SPREAD * h * self.sound * volume
+        # Under gravity the density grows with the depth; only what differs from that spreads.
+        val layer = self.rest_density * self.gravity / (self.sound * self.sound)
+        for k in 0..self.pairs:
+            val g = self.pair_g[k]
+            if g == 0.0: continue
+            val a = self.pair_a[k]
+            val b = self.pair_b[k]
+            val rx = self.pos_x[a] - self.pos_x[b]
+            val ry = self.pos_y[a] - self.pos_y[b]
+            val rz = self.pos_z[a] - self.pos_z[b]
+            val run = ((self.vel_x[a] - self.vel_x[b]) * rx + (self.vel_y[a] - self.vel_y[b]) * ry + (self.vel_z[a] - self.vel_z[b]) * rz) * g * volume
+            self.rate[a] = self.rate[a] + self.density[a] * run
+            self.rate[b] = self.rate[b] + self.density[b] * run
+            if self.body[a] < 0 and self.body[b] < 0:
+                val s = spread * (self.density[a] - self.density[b] + layer * ry) * g
+                self.rate[a] = self.rate[a] + s
+                self.rate[b] = self.rate[b] - s
+        for i in 0..self.count:
+            if self.body[i] < 0:
+                self.density[i] = self.density[i] + dt * self.rate[i]
+                if not (self.density[i] > 0.0 and self.density[i] < most): kept = false
+        kept
+
+    me find_forces():
+        val stiff = self.sound * self.sound
+        for i in 0..self.count:
+            self.acc_x[i] = 0.0
+            self.acc_y[i] = 0.0
+            self.acc_z[i] = 0.0
+            self.near[i] = 0.0
+            self.off_x[i] = 0.0
+            self.off_y[i] = 0.0
+            self.off_z[i] = 0.0
+            if self.body[i] < 0:
+                # No tension: the surface may tear
+                val p = stiff * (self.density[i] - self.rest_density)
+                self.pressure[i] = if p > 0.0: p else: 0.0
+            else: self.pressure[i] = 0.0
+        # A wall particle has the pressure that the liquid near it would have at its place.
+        for k in 0..self.pairs:
+            val w = self.pair_w[k]
+            if w == 0.0: continue
+            val a = self.pair_a[k]
+            val b = self.pair_b[k]
+            if self.body[a] >= 0:
+                self.near[a] = self.near[a] + w
+                self.lean(b, a, k)
+                self.pressure[a] = self.pressure[a] + w * (self.pressure[b] + self.density[b] * self.gravity * (self.pos_y[b] - self.pos_y[a]))
+            elif self.body[b] >= 0:
+                self.near[b] = self.near[b] + w
+                self.lean(a, b, k)
+                self.pressure[b] = self.pressure[b] + w * (self.pressure[a] + self.density[a] * self.gravity * (self.pos_y[a] - self.pos_y[b]))
+        for i in 0..self.count:
+            if self.body[i] >= 0:
+                val p = if self.near[i] > 0.0: self.pressure[i] / self.near[i] else: 0.0
+                self.pressure[i] = if p > 0.0: p else: 0.0
+                self.density[i] = self.rest_density + self.pressure[i] / stiff
+            else:
+                val x = self.off_x[i]
+                val y = self.off_y[i]
+                val z = self.off_z[i]
+                val square = x * x + y * y + z * z
+                if square > 0.0:
+                    val k = 1.0 / math_sqrt(square)
+                    self.off_x[i] = k * x
+                    self.off_y[i] = k * y
+                    self.off_z[i] = k * z
+        for b in 0..self.force_x.len():
+            self.force_x[b] = 0.0
+            self.force_y[b] = 0.0
+            self.force_z[b] = 0.0
+        val volume = self.cell_volume()
+        val mass = self.rest_density * volume
+        val h = SMOOTHING * self.spacing
+        # Laplacian factor 2 (d + 2) of the viscous force of Monaghan
+        val drag = self.viscosity * (if self.flat: 8.0 else: 10.0)
+        val shock = self.shock_damping * h * self.sound
+        for k in 0..self.pairs:
+            if self.pair_g[k] == 0.0: continue
+            val a = self.pair_a[k]
+            val b = self.pair_b[k]
+            val da = self.density[a]
+            val db = self.density[b]
+            val rx = self.pos_x[a] - self.pos_x[b]
+            val ry = self.pos_y[a] - self.pos_y[b]
+            val rz = self.pos_z[a] - self.pos_z[b]
+            # Pressure on the face between them, weighted by density
+            var f = 0.0 - 2.0 * (db * self.pressure[a] + da * self.pressure[b]) / (da + db) / (da * db)
+            if self.body[a] < 0 and self.body[b] < 0:
+                val run = (self.vel_x[a] - self.vel_x[b]) * rx + (self.vel_y[a] - self.vel_y[b]) * ry + (self.vel_z[a] - self.vel_z[b]) * rz
+                var nu = drag
+                if run < 0.0: nu = nu + shock
+                f = f + nu * run / (rx * rx + ry * ry + rz * rz + 0.01 * h * h) / (0.5 * (da + db))
+            val push = mass * f * self.pair_g[k]
+            var fx = push * rx
+            var fy = push * ry
+            var fz = push * rz
+            if self.body[a] >= 0 or self.body[b] >= 0:
+                # A wall also resists what comes straight at it, but not what slides along.
+                var l = a
+                if self.body[a] >= 0: l = b
+                val nx = self.off_x[l]
+                val ny = self.off_y[l]
+                val nz = self.off_z[l]
+                val speed = (self.vel_x[a] - self.vel_x[b]) * nx + (self.vel_y[a] - self.vel_y[b]) * ny + (self.vel_z[a] - self.vel_z[b]) * nz
+                # Towards the wall: against the normal of a, or along that of b
+                if (l == a and speed < 0.0) or (l == b and speed > 0.0):
+                    val away = rx * nx + ry * ny + rz * nz
+                    val stop = mass * self.pair_g[k] * WALL_DAMPING * h * self.sound * speed * away * away / (rx * rx + ry * ry + rz * rz + 0.01 * h * h) / (0.5 * (da + db))
+                    fx = fx + stop * nx
+                    fy = fy + stop * ny
+                    fz = fz + stop * nz
+            self.acc_x[a] = self.acc_x[a] + fx
+            self.acc_y[a] = self.acc_y[a] + fy
+            self.acc_z[a] = self.acc_z[a] + fz
+            self.acc_x[b] = self.acc_x[b] - fx
+            self.acc_y[b] = self.acc_y[b] - fy
+            self.acc_z[b] = self.acc_z[b] - fz
+        for i in 0..self.count:
+            val b = self.body[i]
+            if b < 0: self.acc_y[i] = self.acc_y[i] - self.gravity
+            else:
+                self.force_x[b] = self.force_x[b] + mass * self.acc_x[i]
+                self.force_y[b] = self.force_y[b] + mass * self.acc_y[i]
+                self.force_z[b] = self.force_z[b] + mass * self.acc_z[i]
+
+    # Turns the normal of liquid particle a away from wall particle b of pair k.
+    me lean(a: i64, b: i64, k: i64):
+        val g = self.pair_g[k]
+        self.off_x[a] = self.off_x[a] - g * (self.pos_x[a] - self.pos_x[b])
+        self.off_y[a] = self.off_y[a] - g * (self.pos_y[a] - self.pos_y[b])
+        self.off_z[a] = self.off_z[a] - g * (self.pos_z[a] - self.pos_z[b])
+
+    # Pressure in Pa at a point, from the liquid within reach of it; 0 where there is none
+    fn pressure_at(x: f64, y: f64, z: f64) -> f64:
+        val h = SMOOTHING * self.spacing
+        var sum = 0.0
+        var weight = 0.0
+        for i in 0..self.count:
+            if self.body[i] < 0:
+                val rx = x - self.pos_x[i]
+                val ry = y - self.pos_y[i]
+                val rz = z - self.pos_z[i]
+                val square = rx * rx + ry * ry + rz * rz
+                if square < 4.0 * h * h:
+                    val u = math_sqrt(square) / h
+                    val t = (1.0 - 0.5 * u) * (1.0 - 0.5 * u)
+                    val w = t * t * (1.0 + 2.0 * u)
+                    weight = weight + w
+                    sum = sum + w * (self.pressure[i] + self.density[i] * self.gravity * (self.pos_y[i] - y))
+        if weight > 0.0 and sum > 0.0: sum / weight else: 0.0
+
+    # Height of the liquid surface within one spacing of x (and z); None where there is none
+    fn surface_at(x: f64, z: f64) -> f64?:
+        var top: f64? = None
+        for i in 0..self.count:
+            if self.body[i] < 0:
+                val rx = self.pos_x[i] - x
+                val rz = self.pos_z[i] - z
+                if rx * rx + rz * rz <= self.spacing * self.spacing:
+                    val y = self.pos_y[i] + 0.5 * self.spacing
+                    if top.is_none() or y > top.unwrap(): top = Some(y)
+        top
+
+    # Kinetic and potential energy of the liquid in J
+    fn energy() -> [f64]:
+        val mass = self.rest_density * self.cell_volume()
+        var kinetic = 0.0
+        var potential = 0.0
+        for i in 0..self.count:
+            if self.body[i] < 0:
+                kinetic = kinetic + 0.5 * mass * (self.vel_x[i] * self.vel_x[i] + self.vel_y[i] * self.vel_y[i] + self.vel_z[i] * self.vel_z[i])
+                potential = potential + mass * self.gravity * self.pos_y[i]
+        [kinetic, potential]
+
+export Liquid3D

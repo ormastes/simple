@@ -24,6 +24,17 @@ Use the table before editing legacy product code, product docs, product tests, o
 
 [The freeze manifest](../../../../config/check/frozen_migrated_sources.sdn) is the authority for enforced prefixes and exception IDs. The parent owns compiler and SDK contracts, compiler-side SCV, and release integration, including any tests needed to qualify the SDK. A product fix starts upstream. A release maintenance exception needs an auditable `Allow-Frozen-Legacy-Update: <id>` commit trailer and a link to the upstream fix or forward-port. Keep existing parent records as historical cross-references when work transfers.
 
+## Engineering, CAD and 3D view
+
+No path of Simple is frozen for [`simple-engineering`](https://github.com/ormastes/simple-engineering). That product uses these parts of the SDK, which stay here:
+
+| Part | Owner |
+| --- | --- |
+| Part and assembly text (Partdown), sketches, drawings, CAM, the `sim` scene format and packaging | `simple-engineering` |
+| `std.gpu.scene_view`: scene files, camera, drawing and picking. Moved on 2026-12-30 from `src/app/model3d/` of this repository | Simple |
+| `src/app/model3d/`: the command and window on top of it. Opens Partdown files through the program named in `SIMPLE_PARTDOWN` | Simple |
+| `std.gpu.engine3d`, physics worlds and solvers | Simple |
+
 ## Local tracking and SPM
 
 Run the Simple tracking commands from the product checkout. Use its `doc/08_tracking/bug/bug_db.sdn`, `doc/08_tracking/todo/todo_db.sdn`, and `doc/08_tracking/feature/feature_db.sdn`. A sharded bug tracker loads its base snapshot together with `bug/db/`. Preserve migrated IDs, evidence, and status. An empty schema marks an available local tracker. Migration requires a separate receipt mapping each old ID to its destination and carried-over evidence.

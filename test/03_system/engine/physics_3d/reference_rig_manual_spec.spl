@@ -1,0 +1,87 @@
+"""
+# Manual: a component rig checked against exact solutions
+
+**Category:** Engine | Physics
+**Status:** Active
+
+The dry rig of the simulation reference kit, built in PhysicsWorld3D: a 2 kg carriage
+pushed by a force pulse, a shaft on a torsion spring under a constant torque, and a platen
+that the program moves. Each has a formula to compare with.
+
+| Part | Input | Exact motion |
+|---|---|---|
+| Carriage, 2 kg | 4 N from 0.35 s to 1.25 s | (t - 0.35)^2 - (t - 1.25)^2, each from its time on; 2.16 m at 2 s |
+| Shaft, 0.5 kg m^2 | 2 N m against 8 N m/rad | 0.25 (1 - cos 4t) rad |
+| Platen | moved 0.2 m in 0.8 s | as commanded |
+
+The error halves when the substep is halved. Bodies have a damping of 0.01 unless it is set
+to zero, as here. Forces and torques last for one fixed step, so a pulse is exact when it
+starts and ends on a step.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.math.{math_abs}
+use std.common.math.math.{math_cos}
+use std.common.engine.ids.{NodeId, RawHandle}
+use std.nogc_async_mut.engine.physics.config.{default_physics_config_3d}
+use std.nogc_async_mut.engine.physics.world3d.{PhysicsWorld3D}
+
+fn node(i: i64) -> NodeId: NodeId(raw: RawHandle.new(i, 1))
+
+fn since(t: f64, start: f64) -> f64:
+    if t > start: t - start else: 0.0
+
+# Runs the rig for two seconds. Returns the largest error of the carriage in m, that of the
+# shaft in rad, and the last places of carriage and platen.
+fn run_rig(steps_per_second: i64, substeps: i64) -> [f64]:
+    var config = default_physics_config_3d()
+    config.gravity.y = 0.0
+    config.sub_steps = substeps
+    val world = PhysicsWorld3D.create(config)
+    val _ = world.add_static_body(node(0), 0.0, 0.4, 0.0)
+    val carriage = world.add_dynamic_body(node(1), 0.0, 0.0, 0.0, 2.0)
+    val shaft = world.add_dynamic_body(node(2), 0.0, 0.4, 0.0, 1.0)
+    val _ = world.add_static_body(node(3), 0.0, 0.0, 0.2)
+    world.bodies.set_inverse_inertia(shaft, [2.0, 2.0, 2.0, 0.0, 0.0, 0.0])
+    world.bodies.linear_damping[carriage] = 0.0
+    world.bodies.angular_damping[shaft] = 0.0
+    val hinge = world.add_hinge_joint(node(0), node(2), 0.0, 0.4, 0.0, 1.0, 0.0, 0.0)
+    val _ = world.set_hinge_spring(hinge, 8.0, 0.0, 0.0)
+    val dt = 1.0 / steps_per_second.to_f64()
+    var carriage_error = 0.0
+    var shaft_error = 0.0
+    for i in 0..2 * steps_per_second:
+        # From 0.35 s to 1.25 s, in whole steps
+        if 20 * i >= 7 * steps_per_second and 4 * i < 5 * steps_per_second: world.apply_force(node(1), 4.0, 0.0, 0.0)
+        world.apply_torque(node(2), 2.0, 0.0, 0.0)
+        val t = (i + 1).to_f64() * dt
+        world.set_body_position(node(3), if t < 0.8: 0.25 * t else: 0.2, 0.0, 0.2)
+        world.fixed_step(dt)
+        val a = since(t, 0.35)
+        val b = since(t, 1.25)
+        val off = math_abs(world.get_position(node(1)).x - (a * a - b * b))
+        val turned = math_abs(world.hinge_angle(hinge) - 0.25 * (1.0 - math_cos(4.0 * t)))
+        if off > carriage_error: carriage_error = off
+        if turned > shaft_error: shaft_error = turned
+    [carriage_error, shaft_error, world.get_position(node(1)).x, world.get_position(node(3)).x]
+
+describe "Reference rig":
+    it "follows the exact motion of carriage, shaft and platen":
+        # @req REQ-PHYSICS3D-RIG-001
+        step("Run the rig for 2 s at 200 steps per second with 4 substeps")
+        val result = run_rig(200, 4)
+        # oracle: the formulas in the table above
+        expect(result[0] < 0.0012).to_equal(true)
+        expect(result[1] < 0.0007).to_equal(true)
+        expect(math_abs(result[2] - 2.16) < 0.0012).to_equal(true)
+        expect(result[3]).to_equal(0.2)
+
+    it "halves its error when the substep is halved":
+        # @req REQ-PHYSICS3D-RIG-002
+        step("Run at 100 steps per second with 1, 2 and 4 substeps and compare the errors")
+        val one = run_rig(100, 1)
+        val two = run_rig(100, 2)
+        val four = run_rig(100, 4)
+        for k in 0..2:
+            expect(math_abs(one[k] / two[k] - 2.0) < 0.1).to_equal(true)
+            expect(math_abs(two[k] / four[k] - 2.0) < 0.1).to_equal(true)
