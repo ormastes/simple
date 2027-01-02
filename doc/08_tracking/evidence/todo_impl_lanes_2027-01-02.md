@@ -19,6 +19,18 @@ Both open parts of the row are built (PR #22751). No loader path calls the migra
 
 Not run here, and outside the row: the end-to-end `hot_swap_lazy_wiring_spec` and `hot_swap_autopin_spec`, both tagged in-development.
 
+## 709 UI libraries and 710 Chart.js: closed
+
+Same source. PR #22848 moved the in-development cases into normal specs; each loads the real library in a
+Simple page and compares the result with the value Chrome returned for the same script.
+
+| Spec (test/03_system/feature/js/libs) | Passed | Time |
+|---|---|---|
+| ui_libs_sanity_spec: React, ReactDOM, Preact, jQuery, Vue, Alpine | 8/8 | 1531 s |
+| chart_libs_sanity_spec: Chart.js with a bar chart | 3/3 | 835 s |
+
+The chart case checks the chart object, not the drawn pixels. The times are from a busy machine.
+
 ## Still open
 
 Each row names what landed and what is missing in its own note.
