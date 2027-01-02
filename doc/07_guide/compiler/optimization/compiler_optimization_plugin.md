@@ -350,7 +350,6 @@ This is a valid Simple Optimization Plugin because the rule applies to many prog
 ## Related Docs
 
 - [Compiler Optimization Levels](compiler_optimization_levels.md)
-- [LLVM Optimization Workflow](backend/llvm_optimization_workflow.md)
-- [Dynamic Library API Guide](dynlib_api.md)
-- [Simple Optimization Plugin Architecture](../04_architecture/simple_optimization_plugin.md)
-- [Simple Optimization Plugin Spec](../06_spec/app/compiler/feature/simple_optimization_plugin_spec.md)
+- [LLVM Optimization Workflow](../llvm/llvm_optimization_workflow.md)
+- [Dynamic Library API Guide](../../lib/api/dynlib_api.md)
+- [Simple Optimization Plugin Architecture](../../../04_architecture/compiler/perf/simple_optimization_plugin.md)
