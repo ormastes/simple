@@ -211,3 +211,12 @@ links here BEFORE committing, so the next agent starts from the current
 project state.
 
 Template: `.spipe/spipe/doc/00_llm_process/template/feature_skill.md`
+
+## Elastic parts (`elastic3d.spl`)
+
+- Finite elements on a grid of equal box cells, small strains, one Poisson's ratio, a
+  modulus per cell (0 is a hole). Deflection, stress and lowest natural frequency.
+- The cells have Wilson's bending modes. Without them a beam one cell high is several times
+  too stiff. Keep `elastic_cell` exact for constant stress: the rod and shear cases check it.
+- Gel and rubber under large strain need another material law; this solver does not do them.
+- Manual and cases: `test/03_system/engine/physics_3d/elastic3d_manual_spec.spl`.

@@ -1,0 +1,357 @@
+# Small elastic deformation of a solid block: how far it bends and what it carries.
+#
+# The block is a grid of box cells (finite elements with eight corners). Extra bending
+# modes inside each cell, after Wilson, keep thin parts from being far too stiff. Each
+# cell may have its own stiffness; 0 leaves a hole. All cells share Poisson's ratio.
+#
+# SI units. Strains should stay below about 1%: there is no large rotation, buckling,
+# yielding, damping or contact, and the load does not follow the deformation.
+
+use std.common.math.{math_sqrt}
+use std.nogc_async_mut.engine.physics.data.float_array.{float_array}
+
+val ELASTIC_X_LOW: i64 = 0
+val ELASTIC_X_HIGH: i64 = 1
+val ELASTIC_Y_LOW: i64 = 2
+val ELASTIC_Y_HIGH: i64 = 3
+val ELASTIC_Z_LOW: i64 = 4
+val ELASTIC_Z_HIGH: i64 = 5
+
+val MAX_ELASTIC_CELLS: i64 = 1000000
+
+class ElasticGrid3D:
+    nx: i64
+    ny: i64
+    nz: i64
+    hx: f64
+    hy: f64
+    hz: f64
+    # Per cell at index(i, j, k): Young's modulus in Pa
+    young: [f64]
+    poisson: f64
+    # Three numbers per corner, at 3 * corner(i, j, k) + axis: displacement in m after
+    # `settle`, and load in N
+    shift: [f64]
+    load: [f64]
+    held: [bool]
+    # Largest remaining force of a solve relative to the loads; 1e-12 to 0.001
+    tolerance: f64
+    iterations: i64
+    # Stiffness of one cell for a modulus of 1, 24 x 24
+    cell: [f64]
+    rest: [f64]
+    way: [f64]
+    answer: [f64]
+    scale: [f64]
+
+# None unless the block has 1 to a million cells and every number is usable. Poisson's
+# ratio from 0 to 0.49.
+fn elastic_grid3d(nx: i64, ny: i64, nz: i64, hx: f64, hy: f64, hz: f64, young: f64, poisson: f64) -> ElasticGrid3D?:
+    if nx < 1 or ny < 1 or nz < 1 or nx > MAX_ELASTIC_CELLS or ny > MAX_ELASTIC_CELLS or nz > MAX_ELASTIC_CELLS: return None
+    if nx * ny > MAX_ELASTIC_CELLS or nx * ny * nz > MAX_ELASTIC_CELLS: return None
+    for size in [hx, hy, hz]:
+        if not (size > 1.0e-9 and size < 1.0e9): return None
+    if not (young > 0.0 and young < 1.0e15) or not (poisson >= 0.0 and poisson <= 0.49): return None
+    val grid = ElasticGrid3D(
+        nx: nx, ny: ny, nz: nz, hx: hx, hy: hy, hz: hz, young: float_array(), poisson: poisson,
+        shift: float_array(), load: float_array(), held: [], tolerance: 1.0e-9, iterations: 0,
+        cell: elastic_cell(hx, hy, hz, poisson),
+        rest: float_array(), way: float_array(), answer: float_array(), scale: float_array()
+    )
+    for _c in 0..nx * ny * nz: grid.young.push(young)
+    for _d in 0..3 * (nx + 1) * (ny + 1) * (nz + 1):
+        grid.shift.push(0.0)
+        grid.load.push(0.0)
+        grid.held.push(false)
+        grid.rest.push(0.0)
+        grid.way.push(0.0)
+        grid.answer.push(0.0)
+        grid.scale.push(0.0)
+    Some(grid)
+
+# Stiffness of a box cell with modulus 1: 2 x 2 x 2 Gauss points, eight corners and three
+# bending modes 1 - s^2 per axis, of which the modes are solved out.
+fn elastic_cell(hx: f64, hy: f64, hz: f64, poisson: f64) -> [f64]:
+    val shear = 0.5 / (1.0 + poisson)
+    val lame = poisson / ((1.0 + poisson) * (1.0 - 2.0 * poisson))
+    val size = [hx, hy, hz]
+    val weight = hx * hy * hz / 8.0
+    val g = 0.5773502691896257
+    var full = float_array()
+    for _i in 0..33 * 33: full.push(0.0)
+    var slope = float_array()
+    for _i in 0..33: slope.push(0.0)
+    for point in 0..8:
+        val at = [if point % 2 == 0: 0.0 - g else: g, if point / 2 % 2 == 0: 0.0 - g else: g, if point / 4 == 0: 0.0 - g else: g]
+        # Slope of shape n along axis a, n from 0 to 7 corners and 8 to 10 modes
+        for n in 0..11:
+            for a in 0..3:
+                var v = 0.0
+                if n < 8:
+                    v = 2.0 / size[a] / 8.0
+                    for b in 0..3:
+                        val side = if (if b == 0: n % 2 elif b == 1: n / 2 % 2 else: n / 4) == 0: -1.0 else: 1.0
+                        v = v * (if a == b: side else: 1.0 + side * at[b])
+                elif n - 8 == a: v = 0.0 - 4.0 * at[a] / size[a]
+                slope[3 * n + a] = v
+        for m in 0..11:
+            for n in 0..11:
+                var dot = 0.0
+                for a in 0..3: dot = dot + slope[3 * m + a] * slope[3 * n + a]
+                for a in 0..3:
+                    for b in 0..3:
+                        var k = lame * slope[3 * m + a] * slope[3 * n + b] + shear * slope[3 * m + b] * slope[3 * n + a]
+                        if a == b: k = k + shear * dot
+                        val i = 33 * (3 * m + a) + 3 * n + b
+                        full[i] = full[i] + weight * k
+    # Gauss elimination of the nine mode rows
+    var p = 32
+    while p >= 24:
+        for i in 0..p:
+            val f = full[33 * i + p] / full[33 * p + p]
+            for j in 0..p: full[33 * i + j] = full[33 * i + j] - f * full[33 * p + j]
+        p = p - 1
+    var cell = float_array()
+    for i in 0..24:
+        for j in 0..24: cell.push(0.5 * (full[33 * i + j] + full[33 * j + i]))
+    cell
+
+impl ElasticGrid3D:
+    fn index(i: i64, j: i64, k: i64) -> i64: i + self.nx * (j + self.ny * k)
+
+    fn corner(i: i64, j: i64, k: i64) -> i64: i + (self.nx + 1) * (j + (self.ny + 1) * k)
+
+    # Corner n, 0 to 7, of cell (i, j, k)
+    fn corner_of(i: i64, j: i64, k: i64, n: i64) -> i64: self.corner(i + n % 2, j + n / 2 % 2, k + n / 4)
+
+    # Keeps a corner from moving along an axis, 0 to 2, other than by `distance` m.
+    me hold(corner: i64, axis: i64, distance: f64):
+        self.held[3 * corner + axis] = true
+        self.shift[3 * corner + axis] = distance
+
+    # Corners of a side, with the share of the side's area that each carries
+    fn side_corners(side: i64) -> [(i64, f64)]:
+        val axis = side / 2
+        val counts = [self.nx, self.ny, self.nz]
+        val u = (axis + 1) % 3
+        val v = (axis + 2) % 3
+        var found: [(i64, f64)] = []
+        for q in 0..counts[v] + 1:
+            for p in 0..counts[u] + 1:
+                var at = [0, 0, 0]
+                at[axis] = if side % 2 == 0: 0 else: counts[axis]
+                at[u] = p
+                at[v] = q
+                var share = 1.0 / (counts[u] * counts[v]).to_f64()
+                if p == 0 or p == counts[u]: share = 0.5 * share
+                if q == 0 or q == counts[v]: share = 0.5 * share
+                found.push((self.corner(at[0], at[1], at[2]), share))
+        found
+
+    # Holds a whole side (ELASTIC_X_LOW to ELASTIC_Z_HIGH) along an axis.
+    me hold_side(side: i64, axis: i64, distance: f64):
+        for (corner, _share) in self.side_corners(side): self.hold(corner, axis, distance)
+
+    # Spreads a force in N evenly over a side; adds to what is there.
+    me push_side(side: i64, axis: i64, force: f64):
+        for (corner, share) in self.side_corners(side): self.load[3 * corner + axis] = self.load[3 * corner + axis] + share * force
+
+    # Adds the weight of cells that are not holes. `density` in kg/m3, gravity in m/s2
+    me add_weight(density: f64, gx: f64, gy: f64, gz: f64):
+        val part = density * self.hx * self.hy * self.hz / 8.0
+        for k in 0..self.nz:
+            for j in 0..self.ny:
+                for i in 0..self.nx:
+                    if self.young[self.index(i, j, k)] > 0.0:
+                        for n in 0..8:
+                            val d = 3 * self.corner_of(i, j, k, n)
+                            self.load[d] = self.load[d] + part * gx
+                            self.load[d + 1] = self.load[d + 1] + part * gy
+                            self.load[d + 2] = self.load[d + 2] + part * gz
+
+    # answer = stiffness times `of`
+    me stiffness_times(of: [f64]):
+        for d in 0..self.answer.len(): self.answer[d] = 0.0
+        for k in 0..self.nz:
+            for j in 0..self.ny:
+                for i in 0..self.nx:
+                    val young = self.young[self.index(i, j, k)]
+                    if young > 0.0:
+                        val first = self.corner(i, j, k)
+                        for m in 0..8:
+                            val dm = 3 * (first + m % 2 + (self.nx + 1) * (m / 2 % 2 + (self.ny + 1) * (m / 4)))
+                            var x = 0.0
+                            var y = 0.0
+                            var z = 0.0
+                            for n in 0..8:
+                                val dn = 3 * (first + n % 2 + (self.nx + 1) * (n / 2 % 2 + (self.ny + 1) * (n / 4)))
+                                val at = 72 * m + 3 * n
+                                val ux = of[dn]
+                                val uy = of[dn + 1]
+                                val uz = of[dn + 2]
+                                x = x + self.cell[at] * ux + self.cell[at + 1] * uy + self.cell[at + 2] * uz
+                                y = y + self.cell[at + 24] * ux + self.cell[at + 25] * uy + self.cell[at + 26] * uz
+                                z = z + self.cell[at + 48] * ux + self.cell[at + 49] * uy + self.cell[at + 50] * uz
+                            self.answer[dm] = self.answer[dm] + young * x
+                            self.answer[dm + 1] = self.answer[dm + 1] + young * y
+                            self.answer[dm + 2] = self.answer[dm + 2] + young * z
+
+    # One over the diagonal; 0 for what is held or belongs to holes only
+    me find_scale() -> bool:
+        for d in 0..self.scale.len(): self.scale[d] = 0.0
+        for k in 0..self.nz:
+            for j in 0..self.ny:
+                for i in 0..self.nx:
+                    val young = self.young[self.index(i, j, k)]
+                    if not (young >= 0.0 and young < 1.0e15): return false
+                    for n in 0..8:
+                        val d = 3 * self.corner_of(i, j, k, n)
+                        for a in 0..3: self.scale[d + a] = self.scale[d + a] + young * self.cell[25 * (3 * n + a)]
+        for d in 0..self.scale.len():
+            self.scale[d] = if self.held[d] or self.scale[d] <= 0.0: 0.0 else: 1.0 / self.scale[d]
+        true
+
+    # Finds the displacements that balance the loads. False, with the displacements
+    # unchanged, when a number is not usable, nothing holds the block against the loads, or
+    # the solve does not converge.
+    me settle() -> bool:
+        if not self.find_scale(): return false
+        for d in 0..self.load.len():
+            val sum = self.load[d] + self.shift[d]
+            if sum - sum != 0.0: return false
+            # A load on a hole
+            if self.load[d] != 0.0 and self.scale[d] == 0.0 and not self.held[d]: return false
+        val before = self.shift.map(\v: v)
+        # The forces that the held corners call up set the measure together with the loads.
+        for d in 0..self.shift.len():
+            if not self.held[d]: self.shift[d] = 0.0
+        self.stiffness_times(self.shift)
+        for d in 0..self.load.len(): self.rest[d] = if self.scale[d] > 0.0: self.load[d] - self.answer[d] else: 0.0
+        if self.solve(): return true
+        for d in 0..before.len(): self.shift[d] = before[d]
+        false
+
+    # Conjugate gradients, scaled by the diagonal, from `rest` on; adds to `shift`.
+    me solve() -> bool:
+        var size = 0.0
+        var step_size = 0.0
+        for d in 0..self.rest.len():
+            size = size + self.rest[d] * self.rest[d]
+            self.way[d] = self.scale[d] * self.rest[d]
+            step_size = step_size + self.way[d] * self.rest[d]
+        self.iterations = 0
+        if size == 0.0: return true
+        if size - size != 0.0: return false
+        var limit = self.tolerance
+        if not (limit > 1.0e-12): limit = 1.0e-12
+        if limit > 0.001: limit = 0.001
+        val enough = limit * limit * size
+        val most = 200 + 10 * self.rest.len()
+        while self.iterations < most:
+            self.stiffness_times(self.way)
+            var work = 0.0
+            for d in 0..self.way.len():
+                if self.scale[d] > 0.0: work = work + self.way[d] * self.answer[d]
+            if not (work > 0.0): return false
+            val reach = step_size / work
+            size = 0.0
+            var next = 0.0
+            for d in 0..self.rest.len():
+                if self.scale[d] > 0.0:
+                    self.shift[d] = self.shift[d] + reach * self.way[d]
+                    val r = self.rest[d] - reach * self.answer[d]
+                    self.rest[d] = r
+                    size = size + r * r
+                    next = next + self.scale[d] * r * r
+            self.iterations = self.iterations + 1
+            if size <= enough: return true
+            if size - size != 0.0: return false
+            for d in 0..self.way.len(): self.way[d] = self.scale[d] * self.rest[d] + next / step_size * self.way[d]
+            step_size = next
+        false
+
+    # Force in N along an axis with which whatever holds a side acts on the block
+    me side_force(side: i64, axis: i64) -> f64:
+        self.stiffness_times(self.shift)
+        var sum = 0.0
+        for (corner, _share) in self.side_corners(side):
+            val d = 3 * corner + axis
+            if self.held[d]: sum = sum + self.answer[d] - self.load[d]
+        sum
+
+    # Stress in Pa in the middle of a cell: xx, yy, zz, xy, xz, yz; tension is positive
+    fn stress(i: i64, j: i64, k: i64) -> [f64]:
+        val young = self.young[self.index(i, j, k)]
+        val size = [self.hx, self.hy, self.hz]
+        # slope[3 * a + b]: how displacement a changes along axis b
+        var slope = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        for n in 0..8:
+            val d = 3 * self.corner_of(i, j, k, n)
+            val sides = [n % 2, n / 2 % 2, n / 4]
+            for a in 0..3:
+                for b in 0..3:
+                    val part = 0.25 * self.shift[d + a] / size[b]
+                    slope[3 * a + b] = if sides[b] == 0: slope[3 * a + b] - part else: slope[3 * a + b] + part
+        val shear = 0.5 * young / (1.0 + self.poisson)
+        val spread = young * self.poisson / ((1.0 + self.poisson) * (1.0 - 2.0 * self.poisson)) * (slope[0] + slope[4] + slope[8])
+        [
+            spread + 2.0 * shear * slope[0], spread + 2.0 * shear * slope[4], spread + 2.0 * shear * slope[8],
+            shear * (slope[1] + slope[3]), shear * (slope[2] + slope[6]), shear * (slope[5] + slope[7])
+        ]
+
+    # Von Mises stress in Pa in the middle of a cell, to compare with the yield strength
+    fn mises(i: i64, j: i64, k: i64) -> f64:
+        val s = self.stress(i, j, k)
+        val a = s[0] - s[1]
+        val b = s[1] - s[2]
+        val c = s[2] - s[0]
+        math_sqrt(0.5 * (a * a + b * b + c * c) + 3.0 * (s[3] * s[3] + s[4] * s[4] + s[5] * s[5]))
+
+    # Lowest natural frequency in Hz of the block as it is held, for a density in kg/m3.
+    # `shift` then has the shape of the vibration, largest 1, with the held corners at rest.
+    # None, with `shift` unchanged, when the block is free to move away or a number is not usable.
+    me lowest_frequency(density: f64) -> f64?:
+        if not (density > 0.0 and density < 1.0e9) or not self.find_scale(): return None
+        val before = self.shift.map(\v: v)
+        # Any start will do that holds some of the shape looked for.
+        var mass = float_array()
+        var shape = float_array()
+        for d in 0..self.shift.len():
+            mass.push(0.0)
+            shape.push(if self.scale[d] > 0.0: 1.0 + 0.1 * (d % 7).to_f64() else: 0.0)
+        val part = density * self.hx * self.hy * self.hz / 8.0
+        for k in 0..self.nz:
+            for j in 0..self.ny:
+                for i in 0..self.nx:
+                    if self.young[self.index(i, j, k)] > 0.0:
+                        for n in 0..8:
+                            val d = 3 * self.corner_of(i, j, k, n)
+                            for a in 0..3: mass[d + a] = mass[d + a] + part
+        var last = 0.0
+        for _round in 0..60:
+            # Solves stiffness * new = mass * shape; the ratio tends to one over omega^2.
+            for d in 0..shape.len():
+                self.shift[d] = 0.0
+                self.rest[d] = if self.scale[d] > 0.0: mass[d] * shape[d] else: 0.0
+            if not self.solve(): break
+            var above = 0.0
+            var below = 0.0
+            var largest = 0.0
+            for d in 0..shape.len():
+                val v = self.shift[d]
+                above = above + v * mass[d] * shape[d]
+                below = below + v * mass[d] * v
+                if v > largest: largest = v
+                elif 0.0 - v > largest: largest = 0.0 - v
+            if not (above > 0.0 and below > 0.0): break
+            val square = above / below
+            for d in 0..shape.len(): shape[d] = self.shift[d] / largest
+            val change = square - last
+            if change < 1.0e-8 * square and 0.0 - change < 1.0e-8 * square:
+                for d in 0..shape.len(): self.shift[d] = shape[d]
+                return Some(math_sqrt(square) / 6.283185307179586)
+            last = square
+        for d in 0..before.len(): self.shift[d] = before[d]
+        None
+
+export ElasticGrid3D, elastic_grid3d, ELASTIC_X_LOW, ELASTIC_X_HIGH, ELASTIC_Y_LOW, ELASTIC_Y_HIGH, ELASTIC_Z_LOW, ELASTIC_Z_HIGH
