@@ -1,0 +1,43 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_runtime_decode_v1.spl
+# @cover src/compiler/50.mir/array_move/text_accum_release_v1.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Native `rt_string_free` on `[text]` elements reproducer
+
+Reproducer for `native_string_free_refuses_text_from_list_2026-12-31`:
+builds and runs all 6 cases of
+`test/fixtures/repro/goal_p2/native_string_free_of_list_text.spl` natively under
+glibc `M_PERTURB=165`:
+- case 0 (`for field`): `for source in self.sources: rt_string_free(source.content)` -> `10 of 10`
+- case 1 (`for text`): `for content in self.owner: rt_string_free(content)` -> `10 of 10`
+- case 2 (`index field`): `rt_string_free(self.sources[i].content)` -> `10 of 10`
+- case 3 (`index text`): `rt_string_free(self.owner[i])` -> `10 of 10`
+- case 4 (`local`): `rt_string_free(t)` -> `1 of 1`
+- case 5 (`parameter`): `plain(u)` -> `1 of 1`
+
+Before the fix, cases 1 and 3 printed `0 of 10` because `decode_runtime_value`
+stripped `[text]` slot reads to raw `char*` via `rt_interp_cstr`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os}
+use test.helpers.native_program_run.{native_program_build, native_program_run_case}
+
+describe "native rt_string_free on [text] list elements reproducer":
+    if host_os() != "linux":
+        skip("runs native LLVM fixture across all 6 cases", "the link line uses Linux linker flags")
+    else:
+        it "frees all 10 [text] elements via for-loop and index as well as struct fields, locals, and parameters":
+            step("Build test/fixtures/repro/goal_p2/native_string_free_of_list_text.spl natively")
+            val source = file_read("test/fixtures/repro/goal_p2/native_string_free_of_list_text.spl")
+            val build_err = native_program_build(source, "native_string_free_of_list_text_repro")
+            expect(build_err).to_equal("")
+
+            step("Execute all 6 native_program_case arms (0..5) and verify every freed count")
+            expect(native_program_run_case("native_string_free_of_list_text_repro", 0)).to_equal("for field 10 of 10\n")
+            expect(native_program_run_case("native_string_free_of_list_text_repro", 1)).to_equal("for text 10 of 10\n")
+            expect(native_program_run_case("native_string_free_of_list_text_repro", 2)).to_equal("index field 10 of 10\n")
+            expect(native_program_run_case("native_string_free_of_list_text_repro", 3)).to_equal("index text 10 of 10\n")
+            expect(native_program_run_case("native_string_free_of_list_text_repro", 4)).to_equal("local 1 of 1\n")
+            expect(native_program_run_case("native_string_free_of_list_text_repro", 5)).to_equal("parameter 1 of 1\n")
