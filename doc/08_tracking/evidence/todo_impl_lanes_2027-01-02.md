@@ -34,6 +34,27 @@ the library loads. Missing: an Alpine component, and feature groups L1 to L5 of
 page: Chart.js logs "Failed to create chart: can't acquire context from the given item", `ch.ctx` is null,
 `ch.attached` is false and the dataset has no bars. Chart.js logs this instead of throwing. Nothing is drawn.
 
+## 0 RISC-V feature detection: run on emulated RISC-V Linux
+
+`sh scripts/check/check-riscv-vector-probe-qemu.shs` builds `runtime_native.c` for rv64gc and runs its probes as RISC-V
+Linux programs under qemu-riscv64 10.2.1 (user mode, so qemu answers the hwprobe syscall, not a RISC-V kernel):
+
+| CPU | V | vlenb | Zvfh | Zvfbfmin |
+|---|---|---|---|---|
+| rv64 | 0 | 0 | 0 | 0 |
+| rv64,v | 1 | 16 | 0 | 0 |
+| rv64,v,vlen=256 | 1 | 32 | 0 | 0 |
+| rv64,v,zvfh | 1 | 16 | 1 | 0 |
+| rv64,v,zvfbfmin | 1 | 16 | 0 | 1 |
+| rv64,v,vlen=1024,zvfh,zvfbfmin | 1 | 128 | 1 | 1 |
+
+The run found an error: `rt_riscv_read_vlenb` returned 0 on every CPU with V, because it read the register only in a
+build for V. Both runtimes now read it when Linux reports V. Before the fix 5 of the 6 rows failed.
+The row stays open: `detect_riscv_capabilities` itself has to run, in a compiled Simple program on a RISC-V Linux kernel
+that knows the Zvfbfmin bit (qemu-system will do), with the extensions on and off.
+Not run: that, the Rust copy on RISC-V (its instruction was assembled for riscv64gc and decodes to
+`csrr a0, vlenb`), and a real RISC-V kernel or board.
+
 ## Still open
 
 Each row names what landed and what is missing in its own note.
