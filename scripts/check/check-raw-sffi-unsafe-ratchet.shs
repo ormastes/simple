@@ -1,10 +1,12 @@
 #!/bin/sh
-# Freeze existing untagged raw SFFI declarations without blessing them.
+# Freeze existing untagged raw SFFI declarations under src/ without blessing them.
 #
 # Identity is file + symbol + canonical ABI signature hash. Line numbers are
 # deliberately excluded so unrelated edits do not churn the baseline.
-# New identities fail, and identities that disappear or become tagged fail as
-# stale so reviewed debt reduction must update the baseline explicitly.
+# Under src/, new identities fail and identities that disappear or become tagged
+# fail as stale so reviewed debt reduction must update the baseline explicitly.
+# Under test/, untagged raw declarations are reported as info-only (review
+# decision 2026-12-26: specs declare raw functions on purpose).
 #
 # --base BASE --rev REV compares REV with its merge base with BASE and does not
 # read the baseline: only what the range adds counts. It reads the changed .spl
@@ -69,18 +71,25 @@ read_baseline() {
 compare_sets() {
     current=$1
     frozen=$2
-    LC_ALL=C comm -23 "$current" "$frozen" >"$W/new.tsv"
-    LC_ALL=C comm -13 "$current" "$frozen" >"$W/stale.tsv"
+    grep '^src/' "$current" >"$W/current-src.tsv" || :
+    grep '^test/' "$current" >"$W/current-test.tsv" || :
+    grep '^src/' "$frozen" >"$W/frozen-src.tsv" || :
+    LC_ALL=C comm -23 "$W/current-src.tsv" "$W/frozen-src.tsv" >"$W/new.tsv"
+    LC_ALL=C comm -13 "$W/current-src.tsv" "$W/frozen-src.tsv" >"$W/stale.tsv"
     NEW_COUNT=$(wc -l <"$W/new.tsv" | tr -d ' ')
     STALE_COUNT=$(wc -l <"$W/stale.tsv" | tr -d ' ')
-    CURRENT_COUNT=$(wc -l <"$current" | tr -d ' ')
+    CURRENT_SRC_COUNT=$(wc -l <"$W/current-src.tsv" | tr -d ' ')
+    CURRENT_TEST_COUNT=$(wc -l <"$W/current-test.tsv" | tr -d ' ')
+    if test "$CURRENT_TEST_COUNT" -gt 0; then
+        echo "NOTE — $CURRENT_TEST_COUNT untagged raw SFFI declaration(s) under test/ (info-only; not ratcheted)"
+    fi
     if test "$NEW_COUNT" -gt 0 || test "$STALE_COUNT" -gt 0; then
-        echo "FAIL — untagged raw SFFI baseline drift: current=$CURRENT_COUNT new=$NEW_COUNT stale=$STALE_COUNT"
-        test "$NEW_COUNT" -eq 0 || { echo "new untagged declarations:"; sed -n '1,40p' "$W/new.tsv"; }
-        test "$STALE_COUNT" -eq 0 || { echo "stale baseline declarations:"; sed -n '1,40p' "$W/stale.tsv"; }
+        echo "FAIL — untagged raw SFFI baseline drift under src/: current_src=$CURRENT_SRC_COUNT new=$NEW_COUNT stale=$STALE_COUNT"
+        test "$NEW_COUNT" -eq 0 || { echo "new untagged declarations under src/:"; sed -n '1,40p' "$W/new.tsv"; }
+        test "$STALE_COUNT" -eq 0 || { echo "stale baseline declarations under src/:"; sed -n '1,40p' "$W/stale.tsv"; }
         return 1
     fi
-    echo "PASS — $CURRENT_COUNT untagged raw SFFI declaration identities checked, 0 new, 0 stale"
+    echo "PASS — $CURRENT_SRC_COUNT untagged raw SFFI declaration identities under src/ checked, 0 new, 0 stale ($CURRENT_TEST_COUNT under test/ info-only)"
 }
 
 scan_tree() {
@@ -303,6 +312,22 @@ EOF
     cp "$W/selftest-current.tsv" "$W/selftest-baseline.tsv"
     compare_sets "$W/selftest-current.tsv" "$W/selftest-baseline.tsv" >/dev/null || return 2
 
+    mkdir -p "$fixture/test"
+    printf 'extern fn rt_test_only(value: i64) -> i64\n' >"$fixture/test/spec_probe.spl"
+    inventory "$fixture" "$W/selftest-testonly-inventory.tsv"
+    extract_missing "$W/selftest-testonly-inventory.tsv" "$W/selftest-testonly.tsv"
+    compare_sets "$W/selftest-testonly.tsv" "$W/selftest-baseline.tsv" >"$W/selftest-testonly.out" || {
+        echo 'ERROR — selftest rejected an info-only test/ untagged declaration' >&2
+        cat "$W/selftest-testonly.out" >&2
+        return 2
+    }
+    grep -q '^NOTE — 1 untagged raw SFFI declaration(s) under test/' "$W/selftest-testonly.out" || {
+        echo 'ERROR — selftest did not emit test/ info-only note' >&2
+        cat "$W/selftest-testonly.out" >&2
+        return 2
+    }
+    rm -rf "$fixture/test"
+
     printf 'extern fn rt_new(value: i64) -> i64\n' >>"$fixture/src/boundary.spl"
     inventory "$fixture" "$W/selftest-new-inventory.tsv"
     extract_missing "$W/selftest-new-inventory.tsv" "$W/selftest-new.tsv"
@@ -330,7 +355,7 @@ EOF
         return 2
     fi
     selftest_delta || return 2
-    echo 'PASS — raw SFFI unsafe ratchet selftest: clean/new/stale/multiline/empty cases and 15 delta cases checked'
+    echo 'PASS — raw SFFI unsafe ratchet selftest: clean/test-info/new/stale/multiline/empty cases and 15 delta cases checked'
 }
 
 if test "$MODE" = selftest; then
@@ -351,12 +376,14 @@ inventory "$ROOT" "$W/inventory.tsv" || {
 extract_missing "$W/inventory.tsv" "$W/current.tsv"
 
 if test "$MODE" = generate; then
+    grep '^src/' "$W/current.tsv" >"$W/current-src.tsv" || :
+    grep '^test/' "$W/current.tsv" >"$W/current-test.tsv" || :
     {
         echo '# simple.raw-sffi-unsafe-baseline.v1'
         echo '# file<TAB>symbol<TAB>source_signature_sha256'
-        cat "$W/current.tsv"
+        cat "$W/current-src.tsv"
     } >"$BASELINE"
-    echo "WROTE — $(wc -l <"$W/current.tsv" | tr -d ' ') untagged raw SFFI identities to $BASELINE"
+    echo "WROTE — $(wc -l <"$W/current-src.tsv" | tr -d ' ') untagged raw SFFI identities under src/ to $BASELINE ($(wc -l <"$W/current-test.tsv" | tr -d ' ') under test/ excluded as info-only)"
     exit 0
 fi
 

@@ -5,13 +5,130 @@
 # Design: doc/05_design/simple_web_server_lib_api.md
 
 use std.nogc_sync_mut.io.tcp.{TcpStream}
+use std.nogc_sync_mut.sosix.network.{sosix_tcp_write, sosix_tcp_write_text}
+use std.nogc_sync_mut.sffi.host_heap.{heap_arrays_owned_by_value, heap_release_sole_array}
+use std.nogc_async_mut.sffi.transient.{
+    transient_session_heap_begin_v1, transient_session_heap_end_v1,
+    transient_session_heap_live_v1, transient_array_scope_state_v1
+}
 use std.nogc_sync_mut.http_server.types.{
     HttpResponse, HttpStatus, http_status_code, http_status_reason
 }
-use std.common.string_core.{text_to_utf8_bytes}
+use std.common.string_core.{text_to_utf8_bytes, string_free}
 use std.common.net.http_core.{content_length_from_text, header_field_injects, response_body_framing_decision}
 use std.nogc_sync_mut.io.external_text_io.{io_legacy_utf8}
 use std.common.web.html_escape.{html_escape_core}
+
+val _SEC_CSP_LINE: text = "Content-Security-Policy: default-src 'self'; object-src 'none'; frame-ancestors 'none'\r\n"
+val _SEC_XCTO_LINE: text = "X-Content-Type-Options: nosniff\r\n"
+val _SEC_XFO_LINE: text = "X-Frame-Options: DENY\r\n"
+val _SEC_RP_LINE: text = "Referrer-Policy: no-referrer\r\n"
+val _SEC_HSTS_LINE: text = "Strict-Transport-Security: max-age=31536000; includeSubDomains\r\n"
+val _SEC_ALL_NO_TLS_BLOCK: text = "Content-Security-Policy: default-src 'self'; object-src 'none'; frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n"
+
+fn _static_status_line(status: HttpStatus) -> text:
+    match status:
+        HttpStatus.Ok: "HTTP/1.1 200 OK\r\n"
+        HttpStatus.Created: "HTTP/1.1 201 Created\r\n"
+        HttpStatus.Accepted: "HTTP/1.1 202 Accepted\r\n"
+        HttpStatus.NoContent: "HTTP/1.1 204 No Content\r\n"
+        HttpStatus.MovedPermanently: "HTTP/1.1 301 Moved Permanently\r\n"
+        HttpStatus.Found: "HTTP/1.1 302 Found\r\n"
+        HttpStatus.SeeOther: "HTTP/1.1 303 See Other\r\n"
+        HttpStatus.NotModified: "HTTP/1.1 304 Not Modified\r\n"
+        HttpStatus.TemporaryRedirect: "HTTP/1.1 307 Temporary Redirect\r\n"
+        HttpStatus.BadRequest: "HTTP/1.1 400 Bad Request\r\n"
+        HttpStatus.Unauthorized: "HTTP/1.1 401 Unauthorized\r\n"
+        HttpStatus.Forbidden: "HTTP/1.1 403 Forbidden\r\n"
+        HttpStatus.NotFound: "HTTP/1.1 404 Not Found\r\n"
+        HttpStatus.MethodNotAllowed: "HTTP/1.1 405 Method Not Allowed\r\n"
+        HttpStatus.Conflict: "HTTP/1.1 409 Conflict\r\n"
+        HttpStatus.Gone: "HTTP/1.1 410 Gone\r\n"
+        HttpStatus.PayloadTooLarge: "HTTP/1.1 413 Payload Too Large\r\n"
+        HttpStatus.ExpectationFailed: "HTTP/1.1 417 Expectation Failed\r\n"
+        HttpStatus.TooManyRequests: "HTTP/1.1 429 Too Many Requests\r\n"
+        HttpStatus.RequestHeaderFieldsTooLarge: "HTTP/1.1 431 Request Header Fields Too Large\r\n"
+        HttpStatus.InternalError: "HTTP/1.1 500 Internal Server Error\r\n"
+        HttpStatus.NotImplemented: "HTTP/1.1 501 Not Implemented\r\n"
+        HttpStatus.BadGateway: "HTTP/1.1 502 Bad Gateway\r\n"
+        HttpStatus.ServiceUnavailable: "HTTP/1.1 503 Service Unavailable\r\n"
+        HttpStatus.GatewayTimeout: "HTTP/1.1 504 Gateway Timeout\r\n"
+
+fn _static_header_line(name: text, value: text) -> text:
+    if name == "Content-Type":
+        if value == "text/plain; charset=utf-8":
+            return "Content-Type: text/plain; charset=utf-8\r\n"
+        if value == "application/json; charset=utf-8":
+            return "Content-Type: application/json; charset=utf-8\r\n"
+        if value == "text/html; charset=utf-8":
+            return "Content-Type: text/html; charset=utf-8\r\n"
+        if value == "application/octet-stream":
+            return "Content-Type: application/octet-stream\r\n"
+    ""
+
+fn _framing_lengthless(method: text, status_code: i32) -> bool:
+    val tunnel = method == "CONNECT" and status_code >= 200 and status_code < 300
+    (status_code >= 100 and status_code < 200) or status_code == 204 or tunnel
+
+fn _framing_transfer_body(method: text, status_code: i32) -> bool:
+    val lengthless = _framing_lengthless(method, status_code)
+    not (lengthless or status_code == 205 or status_code == 304 or method == "HEAD")
+
+fn _framing_emit_content_length(method: text, status_code: i32) -> bool:
+    status_code == 205 or not _framing_lengthless(method, status_code)
+
+fn _can_manual_free_in_response() -> bool:
+    if heap_arrays_owned_by_value():
+        return false
+    if transient_session_heap_live_v1():
+        return false
+    if transient_array_scope_state_v1() != 0:
+        return false
+    true
+
+fn _release_response_temp_text(s: text):
+    if s == "" or heap_arrays_owned_by_value():
+        return
+    val _ = string_free(s)
+
+fn _release_response_temp_texts(items: [text]):
+    if heap_arrays_owned_by_value():
+        return
+    for s in items:
+        if s != "":
+            val _ = string_free(s)
+    if items.len() > 0:
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_array(items)
+
+fn _release_response_temp_parts(parts: [text]):
+    if parts.len() == 0 or heap_arrays_owned_by_value():
+        return
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_array(parts)
+
+fn _fd_write_text(fd: i64, wire: text) -> bool:
+    val written = unsafe(capabilities: [ffi]):
+        sosix_tcp_write_text(fd, wire)
+    written >= 0
+
+fn _fd_write_bytes_all(fd: i64, data: [u8]) -> bool:
+    val total = data.len()
+    if total == 0:
+        return true
+    var offset = unsafe(capabilities: [ffi]):
+        sosix_tcp_write(fd, data)
+    if offset <= 0 or offset > total:
+        return false
+    while offset < total:
+        val remaining = total - offset
+        val count = if remaining > 8192: 8192 else: remaining
+        val written = unsafe(capabilities: [ffi]):
+            sosix_tcp_write(fd, data[offset:offset + count])
+        if written <= 0 or written > count:
+            return false
+        offset = offset + written
+    true
 
 # Content-Length counts OCTETS on the wire. `text.len()` counts characters, so
 # a body with any non-ASCII character advertised a length shorter than what was
@@ -236,10 +353,10 @@ fn _application_header_is_safe(name: text, value: text) -> bool:
 # become bytes that the next keep-alive response parses as its status line.
 # This server never sends a transfer coding, hence chunked=false throughout.
 fn _response_transfers_body(method: text, status: HttpStatus) -> bool:
-    response_body_framing_decision(method, http_status_code(status) as i64, false).transfer_body
+    _framing_transfer_body(method, http_status_code(status))
 
 fn response_status_allows_message_body(status: HttpStatus) -> bool:
-    _response_transfers_body("GET", status)
+    _framing_transfer_body("GET", http_status_code(status))
 
 # Length a bodyless answer advertises: the selected representation's own
 # length, or the application's Content-Length when a HEAD/304 handler supplied
@@ -258,21 +375,28 @@ fn _serialize_response_head_with_body_length_and_connection(
     resp: HttpResponse, body_len: i64, close_connection: bool, method: text
 ) -> text:
     val status_code = http_status_code(resp.status)
-    val reason = http_status_reason(resp.status)
-    val framing = response_body_framing_decision(method, status_code as i64, false)
+    val emit_cl = _framing_emit_content_length(method, status_code)
 
-    var parts: [text] = ["HTTP/1.1 {status_code} {reason}\r\n"]
+    var parts: [text] = [_static_status_line(resp.status)]
+    var dyn_strs: [text] = []
     # An empty 304 says nothing about the representation: 0 would be a lie.
-    if framing.emit_content_length and (body_len > 0 or status_code != 304):
-        val wire_len = if framing.content_length_must_be_zero: 0 else: body_len
-        parts.push("Content-Length: {wire_len}\r\n")
-    val connection_value = if close_connection: "close" else: "keep-alive"
-    parts.push("Connection: {connection_value}\r\n")
+    if emit_cl and (body_len > 0 or status_code != 304):
+        val wire_len = if status_code == 205: 0 else: body_len
+        val cl_line = "Content-Length: {wire_len}\r\n"
+        parts.push(cl_line)
+        dyn_strs.push(cl_line)
+    parts.push(if close_connection: "Connection: close\r\n" else: "Connection: keep-alive\r\n")
 
     var has_content_type = false
     for pair in resp.headers:
         if _application_header_is_safe(pair.0, pair.1):
-            parts.push("{pair.0}: {pair.1}\r\n")
+            val static_line = _static_header_line(pair.0, pair.1)
+            if static_line != "":
+                parts.push(static_line)
+            else:
+                val hline = "{pair.0}: {pair.1}\r\n"
+                parts.push(hline)
+                dyn_strs.push(hline)
             if not has_content_type and _ascii_eq_lower(pair.0, "content-type"):
                 has_content_type = true
 
@@ -280,7 +404,225 @@ fn _serialize_response_head_with_body_length_and_connection(
         parts.push("Content-Type: text/plain; charset=utf-8\r\n")
 
     parts.push("\r\n")
-    return parts.join("")
+    val out = parts.join("")
+    if _can_manual_free_in_response():
+        _release_response_temp_texts(dyn_strs)
+        _release_response_temp_parts(parts)
+    return out
+
+fn _write_fixed_fallback_500_fd(
+    fd: i64, message: text, method: text, max_response_bytes: i64, tls_active: bool, manual_free: bool
+) -> bool:
+    val body_len = message.byte_len()
+    var parts: [text] = ["HTTP/1.1 500 Internal Server Error\r\n"]
+    var dyn_strs: [text] = []
+    val cl_line = "Content-Length: {body_len}\r\n"
+    parts.push(cl_line)
+    if manual_free:
+        dyn_strs.push(cl_line)
+    parts.push("Connection: close\r\n")
+    parts.push("Content-Type: text/plain; charset=utf-8\r\n")
+    parts.push(_SEC_ALL_NO_TLS_BLOCK)
+    if tls_active:
+        parts.push(_SEC_HSTS_LINE)
+    parts.push("\r\n")
+    var head_len: i64 = 0
+    for p in parts:
+        head_len = head_len + p.byte_len()
+    val full_len = head_len + body_len
+    if max_response_bytes <= 0 or full_len > max_response_bytes:
+        if manual_free:
+            _release_response_temp_texts(dyn_strs)
+            _release_response_temp_parts(parts)
+        return false
+    if _framing_transfer_body(method, 500) and body_len > 0:
+        parts.push(message)
+    val wire = parts.join("")
+    if manual_free:
+        _release_response_temp_texts(dyn_strs)
+        _release_response_temp_parts(parts)
+    val ok = _fd_write_text(fd, wire)
+    if manual_free:
+        _release_response_temp_text(wire)
+    ok
+
+# Zero-retained-allocation bounded writer for hosted SimpleHttpServer:
+# emits default security headers directly into the wire buffer without mutating
+# `raw_resp.headers`, checks the GET/full-representation size bound before
+# materializing the wire string, writes directly to `fd`, and reclaims strictly
+# internal wire temporaries via a thread-local session heap (or manual frees
+# when outside any active scope).
+fn write_response_limited_for_method_fd(
+    fd: i64,
+    raw_resp: HttpResponse,
+    method: text,
+    max_response_bytes: i64,
+    add_default_security: bool,
+    tls_active: bool
+) -> bool:
+    val native_lane = not heap_arrays_owned_by_value()
+    val session_id = if native_lane: transient_session_heap_begin_v1() else: 0u32
+    val manual_free = if session_id != 0u32: false else: _can_manual_free_in_response()
+    val ok = _write_response_limited_for_method_fd_inner(
+        fd, raw_resp, method, max_response_bytes, add_default_security, tls_active, manual_free)
+    if session_id != 0u32:
+        val _ = transient_session_heap_end_v1(session_id)
+    ok
+
+fn _write_response_limited_for_method_fd_inner(
+    fd: i64,
+    raw_resp: HttpResponse,
+    method: text,
+    max_response_bytes: i64,
+    add_default_security: bool,
+    tls_active: bool,
+    manual_free: bool
+) -> bool:
+    if max_response_bytes <= 0:
+        return false
+    var has_content_type = false
+    var has_csp = false
+    var has_xcto = false
+    var has_xfo = false
+    var has_rp = false
+    var has_hsts = false
+    for pair in raw_resp.headers:
+        if header_field_injects(pair.0, pair.1):
+            return _write_fixed_fallback_500_fd(
+                fd, "response header contains CR, LF or NUL", method, max_response_bytes, tls_active, manual_free)
+        if _application_header_is_safe(pair.0, pair.1):
+            if not has_content_type and _ascii_eq_lower(pair.0, "content-type"):
+                has_content_type = true
+            if add_default_security:
+                if not has_csp and _ascii_eq_lower(pair.0, "content-security-policy"):
+                    has_csp = true
+                elif not has_xcto and _ascii_eq_lower(pair.0, "x-content-type-options"):
+                    has_xcto = true
+                elif not has_xfo and _ascii_eq_lower(pair.0, "x-frame-options"):
+                    has_xfo = true
+                elif not has_rp and _ascii_eq_lower(pair.0, "referrer-policy"):
+                    has_rp = true
+                elif tls_active and not has_hsts and _ascii_eq_lower(pair.0, "strict-transport-security"):
+                    has_hsts = true
+
+    val status_code = http_status_code(raw_resp.status)
+    val get_allows_body = _framing_transfer_body("GET", status_code)
+    val body_octets = response_body_octets(raw_resp)
+    val get_adv_len = _advertised_body_length(raw_resp, "GET")
+    val get_emit_cl = _framing_emit_content_length("GET", status_code)
+
+    # Pre-check full GET representation size bound (matches _bounded_response_with_head).
+    val status_line = _static_status_line(raw_resp.status)
+    var get_head_len: i64 = status_line.byte_len() + 19 # "Connection: close\r\n"
+    var get_cl_line = ""
+    if get_emit_cl and (get_adv_len > 0 or status_code != 304):
+        val wire_len = if status_code == 205: 0 else: get_adv_len
+        get_cl_line = "Content-Length: {wire_len}\r\n"
+        get_head_len = get_head_len + get_cl_line.byte_len()
+    for pair in raw_resp.headers:
+        if _application_header_is_safe(pair.0, pair.1):
+            get_head_len = get_head_len + pair.0.byte_len() + pair.1.byte_len() + 4
+    if add_default_security:
+        if not has_csp and not has_xcto and not has_xfo and not has_rp:
+            get_head_len = get_head_len + _SEC_ALL_NO_TLS_BLOCK.byte_len()
+        else:
+            if not has_csp: get_head_len = get_head_len + _SEC_CSP_LINE.byte_len()
+            if not has_xcto: get_head_len = get_head_len + _SEC_XCTO_LINE.byte_len()
+            if not has_xfo: get_head_len = get_head_len + _SEC_XFO_LINE.byte_len()
+            if not has_rp: get_head_len = get_head_len + _SEC_RP_LINE.byte_len()
+        if tls_active and not has_hsts:
+            get_head_len = get_head_len + _SEC_HSTS_LINE.byte_len()
+    if not has_content_type:
+        get_head_len = get_head_len + 41 # "Content-Type: text/plain; charset=utf-8\r\n"
+    get_head_len = get_head_len + 2 # "\r\n"
+
+    val fits = (get_head_len <= max_response_bytes) and
+        (not get_allows_body or body_octets <= max_response_bytes - get_head_len)
+    if not fits:
+        if manual_free:
+            _release_response_temp_text(get_cl_line)
+        return _write_fixed_fallback_500_fd(
+            fd, "response exceeds configured byte limit", method, max_response_bytes, tls_active, manual_free)
+
+    # Assemble wire response for the actual request method in one pass.
+    var parts: [text] = [status_line]
+    var dyn_strs: [text] = []
+    val matches_get = _head_matches_get_head(raw_resp, method)
+    if matches_get:
+        if get_cl_line != "":
+            parts.push(get_cl_line)
+            if manual_free:
+                dyn_strs.push(get_cl_line)
+    else:
+        if manual_free:
+            _release_response_temp_text(get_cl_line)
+        val m_emit_cl = _framing_emit_content_length(method, status_code)
+        val m_adv_len = _advertised_body_length(raw_resp, method)
+        if m_emit_cl and (m_adv_len > 0 or status_code != 304):
+            val m_wire_len = if status_code == 205: 0 else: m_adv_len
+            val m_cl_line = "Content-Length: {m_wire_len}\r\n"
+            parts.push(m_cl_line)
+            if manual_free:
+                dyn_strs.push(m_cl_line)
+    parts.push("Connection: close\r\n")
+    for pair in raw_resp.headers:
+        if _application_header_is_safe(pair.0, pair.1):
+            val static_line = _static_header_line(pair.0, pair.1)
+            if static_line != "":
+                parts.push(static_line)
+            else:
+                val hline = "{pair.0}: {pair.1}\r\n"
+                parts.push(hline)
+                if manual_free:
+                    dyn_strs.push(hline)
+    if add_default_security:
+        if not has_csp and not has_xcto and not has_xfo and not has_rp:
+            parts.push(_SEC_ALL_NO_TLS_BLOCK)
+        else:
+            if not has_csp: parts.push(_SEC_CSP_LINE)
+            if not has_xcto: parts.push(_SEC_XCTO_LINE)
+            if not has_xfo: parts.push(_SEC_XFO_LINE)
+            if not has_rp: parts.push(_SEC_RP_LINE)
+        if tls_active and not has_hsts:
+            parts.push(_SEC_HSTS_LINE)
+    if not has_content_type:
+        parts.push("Content-Type: text/plain; charset=utf-8\r\n")
+    parts.push("\r\n")
+
+    val transfers_body = _framing_transfer_body(method, status_code)
+    if raw_resp.body_bytes.len() > 0:
+        val head = parts.join("")
+        if manual_free:
+            _release_response_temp_texts(dyn_strs)
+            _release_response_temp_parts(parts)
+        val head_ok = _fd_write_text(fd, head)
+        if manual_free:
+            _release_response_temp_text(head)
+        if not head_ok:
+            return false
+        if not transfers_body:
+            return true
+        return _fd_write_bytes_all(fd, raw_resp.body_bytes)
+
+    if transfers_body and raw_resp.body != "":
+        parts.push(raw_resp.body)
+    val wire = parts.join("")
+    if manual_free:
+        _release_response_temp_texts(dyn_strs)
+        _release_response_temp_parts(parts)
+    val ok = _fd_write_text(fd, wire)
+    if manual_free:
+        _release_response_temp_text(wire)
+    ok
+
+fn write_error_limited_fd(fd: i64, status: HttpStatus, message: text, max_response_bytes: i64) -> bool:
+    val native_lane = not heap_arrays_owned_by_value()
+    val session_id = if native_lane: transient_session_heap_begin_v1() else: 0u32
+    val resp = HttpResponse.error(status, message)
+    val ok = write_response_limited_for_method_fd(fd, resp, "GET", max_response_bytes, true, false)
+    if session_id != 0u32:
+        val _ = transient_session_heap_end_v1(session_id)
+    ok
 
 fn serialize_response_head_for_body_length(resp: HttpResponse, body_len: i64) -> text:
     """Serialize canonical HTTP/1.1 headers for an externally-owned byte body.
@@ -452,6 +794,7 @@ fn html_error_page(status: HttpStatus, message: text) -> HttpResponse:
 
 export write_response, write_response_limited, write_error, write_error_limited
 export write_response_limited_for_method
+export write_response_limited_for_method_fd, write_error_limited_fd
 export serialize_response, serialize_response_connection, serialize_response_for_method_connection
 export response_wire_size, response_wire_fits, bounded_response_wire, response_body_octets
 export serialize_response_head_for_body_length

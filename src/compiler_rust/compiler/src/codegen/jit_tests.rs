@@ -1091,3 +1091,140 @@ fn probe() -> i64:
         + ((1 + 107 + 300) + (1 + 107 + 300));
     assert_eq!(v, expected);
 }
+
+/// Bug `seed_jit_import_resolves_shadows_jit_sandbox_2026-12-24`:
+/// In a seed linked with `--export-dynamic`, all 14 refusing `rt_jit_*` twins
+/// in `simple_runtime::jit_sandbox_twins` are process-exported symbols. Both
+/// `jit_import_resolves` and `dlsym_resolves` / `dlsym_lookup` must refuse all
+/// 14 so JIT-compiled callers route through the interpreter bridge to the live
+/// sandbox instead of silently binding the refusing twins.
+#[test]
+fn jit_import_resolves_and_dlsym_refuse_all_14_jit_sandbox_twins() {
+    simple_runtime::register_static_runtime_symbols();
+    let provider = static_provider();
+    const ALL_14_SANDBOX_TWINS: &[&str] = &[
+        "rt_jit_sandbox_create",
+        "rt_jit_sandbox_set_budget",
+        "rt_jit_sandbox_compile",
+        "rt_jit_sandbox_has_function",
+        "rt_jit_sandbox_arg_i64",
+        "rt_jit_sandbox_invoke",
+        "rt_jit_sandbox_result_i64",
+        "rt_jit_sandbox_error",
+        "rt_jit_sandbox_steps_used",
+        "rt_jit_sandbox_cleanup",
+        "rt_jit_compile_ir",
+        "rt_jit_ir_function_count",
+        "rt_jit_call_desc",
+        "rt_jit_entry_count",
+    ];
+    for sym in ALL_14_SANDBOX_TWINS {
+        assert!(
+            super::is_interpreter_only_jit_sandbox_extern(sym),
+            "{sym} must be classified as interpreter-only JIT sandbox extern"
+        );
+        assert!(
+            !super::jit_import_resolves(provider.as_ref(), sym),
+            "jit_import_resolves must refuse {sym}"
+        );
+        assert!(
+            !super::dlsym_resolves(sym),
+            "dlsym_resolves must refuse {sym}"
+        );
+        assert!(
+            super::dlsym_lookup(sym).is_none(),
+            "dlsym_lookup must return None for {sym}"
+        );
+    }
+}
+
+/// Bug `seed_jit_check_refuses_every_file_with_a_type_name_2026-12-31`:
+/// End-to-end Cranelift JIT regression test reproducing `parser_types_expr.spl`
+/// (`rt_tuple_get<T>(tuple: i64, index: i64) -> T?` called through
+/// `_sffi_tuple_get(tuple: any, index: i64)`) flattened alongside `rt_prims.spl`
+/// (`extern fn rt_tuple_get(pair: (i64, i64), index: i64) -> i64`).
+/// Before the fix, `rt_prims.spl` overwrote `extern_param_types["rt_tuple_get"]`
+/// to `[Tuple(i64, i64), i64]`, causing MIR to skip unboxing `tuple: any` back
+/// to raw `i64` and passing an int-boxed word (`payload << 3`) to `rt_tuple_get`.
+#[test]
+fn flattened_conflicting_rt_tuple_get_param_types_extract_named_type_on_jit() {
+    use simple_parser::ast::{Attribute, Node};
+
+    simple_runtime::register_static_runtime_symbols();
+    let tag_items = |source: &str, owner: &str| -> Vec<Node> {
+        let parsed = Parser::new(source).parse().expect("parse");
+        parsed
+            .items
+            .into_iter()
+            .map(|mut item| {
+                let make_attr = |span| Attribute {
+                    span,
+                    name: format!("{}{owner}", crate::interpreter::FLATTEN_MODULE_OWNER_ATTR_PREFIX),
+                    value: None,
+                    args: None,
+                    named_args: None,
+                };
+                match &mut item {
+                    Node::Function(f) => crate::interpreter::tag_function_module_owner(f, owner),
+                    Node::Extern(e) => e.attributes.push(make_attr(e.span)),
+                    Node::Enum(e) => e.attributes.push(make_attr(e.span)),
+                    _ => {}
+                }
+                item
+            })
+            .collect()
+    };
+
+    let frontend_mod = r#"
+extern fn rt_enum_payload<T>(value: T) -> i64
+extern fn rt_enum_discriminant<T>(value: T) -> i64
+extern fn rt_tuple_get<T>(tuple: i64, index: i64) -> T?
+
+@always_inline
+fn _sffi_tuple_get<T>(tuple: any, index: i64) -> T?:
+    unsafe:
+        rt_tuple_get<T>(tuple, index)
+
+enum ProbeTypeKind:
+    Named(text, [i64])
+    Infer
+
+fn probe_named_name(kind: ProbeTypeKind) -> text:
+    if rt_enum_discriminant(kind) != rt_enum_discriminant(ProbeTypeKind.Named("", [])):
+        return ""
+    val payload = rt_enum_payload(kind)
+    if payload == nil:
+        return ""
+    if val name = _sffi_tuple_get<text>(payload, 0):
+        return name
+    ""
+"#;
+
+    let rt_prims_mod = r#"
+extern fn rt_tuple_get(pair: (i64, i64), index: i64) -> i64
+
+fn prim_first(pair: (i64, i64)) -> i64:
+    rt_tuple_get(pair, 0)
+"#;
+
+    let entry_src = r#"
+fn probe() -> i64:
+    val k = ProbeTypeKind.Named("i64", [])
+    val nm = probe_named_name(k)
+    if nm == "i64":
+        return 1
+    0
+"#;
+
+    let mut entry = Parser::new(entry_src).parse().expect("parse entry");
+    entry.items.extend(tag_items(frontend_mod, "parser_types_expr.spl"));
+    // Loaded LAST: under last-wins extern_param_types this overwrote rt_tuple_get param 0 to (i64, i64).
+    entry.items.extend(tag_items(rt_prims_mod, "rt_prims.spl"));
+
+    let hir_module = hir::lower(&entry).expect("HIR lower flattened unit");
+    let mir_module = lower_to_mir(&hir_module).expect("MIR lower flattened unit");
+    let mut jit = JitCompiler::new_static().expect("create static JIT");
+    jit.compile_module(&mir_module).expect("compile flattened unit on JIT");
+    let ok = unsafe { jit.call_i64_void("probe").expect("execute probe on JIT") };
+    assert_eq!(ok, 1, "probe_named_name(Named(\"i64\", [])) must return \"i64\" on JIT");
+}

@@ -2449,7 +2449,18 @@ impl Lowerer {
         let saved_local_fn_module_namespaces = self.local_fn_module_namespaces.clone();
         let saved_local_fn_global_scope = self.local_fn_saved_global_scope.take();
         let unit_scope = self.enter_lambda_unit_scope(params, ctx);
-        let body_result = self.lower_expr(body, ctx);
+        let body_result = if !matches!(body, Expr::DoBlock(_)) {
+            if let Some(bdd_stmts) = self.try_lower_bdd_assertion_in_lambda(body, ctx)? {
+                Ok(HirExpr {
+                    kind: HirExprKind::Block(bdd_stmts),
+                    ty: TypeId::NIL,
+                })
+            } else {
+                self.lower_expr(body, ctx)
+            }
+        } else {
+            self.lower_expr(body, ctx)
+        };
         Self::leave_lambda_unit_scope(unit_scope, ctx);
         let body_result = body_result.and_then(|expr| match lambda_body_expected {
             Some(expected_ret) => self.lambda_result_value(expr, expected_ret, false, ctx),
@@ -2559,6 +2570,91 @@ impl Lowerer {
             kind: HirExprKind::Lambda {
                 params: param_info,
                 param_local_indices,
+                body: body_hir,
+                captures,
+            },
+            ty,
+        })
+    }
+
+    /// Lower a zero-argument BDD `before_each` / `after_each` hook lambda so its
+    /// body runs through statement-level BDD lowering (`expect`, `fail`, etc.)
+    /// rather than expression-only `lower_do_block`, while keeping full closure
+    /// capture analysis and lexical isolation identical to `lower_lambda`.
+    pub(in crate::hir::lower) fn lower_bdd_hook_lambda(
+        &mut self,
+        body: &Expr,
+        capture_all: bool,
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<HirExpr> {
+        // Capture strictly from live lexical bindings in `ctx.local_map`, NOT
+        // dead/shadowed slots remaining in `ctx.locals` from earlier sibling
+        // `describe`/`it` blocks or lambdas.
+        let mut captures: Vec<usize> = if capture_all {
+            ctx.local_map.values().copied().collect()
+        } else {
+            let used_vars = collect_used_identifiers(body);
+            ctx.local_map
+                .iter()
+                .filter(|(name, _)| used_vars.contains(name.as_str()))
+                .map(|(_, &idx)| idx)
+                .collect()
+        };
+        captures.sort_unstable();
+        captures.dedup();
+
+        let saved_locals_len = ctx.locals.len();
+        let saved_local_map = ctx.local_map.clone();
+        let prev_expected = self.expected_target_type.take();
+        let prev_value_tail = self.value_tail_match.take();
+        let prev_lambda_return_expected = std::mem::replace(&mut ctx.lambda_return_expected, Some(None));
+        let prev_lambda_return_declared = std::mem::replace(&mut ctx.lambda_return_declared, false);
+        let saved_presence_guarded = std::mem::take(&mut ctx.presence_guarded);
+        let saved_presence_guarded_places = std::mem::take(&mut ctx.presence_guarded_places);
+        let saved_local_fn_import_bindings = self.local_fn_import_bindings.clone();
+        let saved_local_fn_glob_sources = self.local_fn_glob_sources.clone();
+        let saved_local_fn_module_namespaces = self.local_fn_module_namespaces.clone();
+
+        let body_result = (|| -> LowerResult<Vec<HirStmt>> {
+            let mut stmts = Vec::new();
+            if let Expr::DoBlock(body_stmts) = body {
+                for stmt in body_stmts {
+                    stmts.extend(self.lower_node(stmt, ctx)?);
+                }
+            } else if let Some(bdd_stmts) = self.try_lower_bdd_statement(body, ctx)? {
+                stmts.extend(bdd_stmts);
+            } else {
+                let expr_hir = self.lower_expr(body, ctx)?;
+                stmts.push(HirStmt::Expr(expr_hir));
+            }
+            Ok(stmts)
+        })();
+
+        self.local_fn_import_bindings = saved_local_fn_import_bindings;
+        self.local_fn_glob_sources = saved_local_fn_glob_sources;
+        self.local_fn_module_namespaces = saved_local_fn_module_namespaces;
+        ctx.presence_guarded = saved_presence_guarded;
+        ctx.presence_guarded_places = saved_presence_guarded_places;
+        ctx.lambda_return_expected = prev_lambda_return_expected;
+        ctx.lambda_return_declared = prev_lambda_return_declared;
+        self.value_tail_match = prev_value_tail;
+        self.expected_target_type = prev_expected;
+        ctx.uninferred_locals.retain(|index, _| *index < saved_locals_len);
+        ctx.local_map = saved_local_map;
+
+        let stmts = body_result?;
+        let body_hir = Box::new(HirExpr {
+            kind: HirExprKind::Block(stmts),
+            ty: TypeId::NIL,
+        });
+        let ty = self.module.types.register(HirType::Function {
+            params: vec![],
+            ret: TypeId::NIL,
+        });
+        Ok(HirExpr {
+            kind: HirExprKind::Lambda {
+                params: vec![],
+                param_local_indices: vec![],
                 body: body_hir,
                 captures,
             },
@@ -5910,6 +6006,12 @@ impl Lowerer {
                         false,
                     );
                 }
+                if let Some(bdd_stmts) = self.try_lower_bdd_assertion_in_lambda(expr, ctx)? {
+                    return Ok(HirExpr {
+                        kind: HirExprKind::Block(bdd_stmts),
+                        ty: TypeId::NIL,
+                    });
+                }
                 return self.lower_expr(expr, ctx);
             }
         }
@@ -5959,9 +6061,14 @@ impl Lowerer {
                         block_stmts.extend(lowered);
                     }
                     simple_parser::ast::Node::Expression(expr) => {
-                        let expr = self.lower_expr(expr, ctx)?;
-                        result_ty = expr.ty;
-                        block_stmts.push(crate::hir::HirStmt::Expr(expr));
+                        if let Some(bdd_stmts) = self.try_lower_bdd_assertion_in_lambda(expr, ctx)? {
+                            result_ty = TypeId::NIL;
+                            block_stmts.extend(bdd_stmts);
+                        } else {
+                            let expr = self.lower_expr(expr, ctx)?;
+                            result_ty = expr.ty;
+                            block_stmts.push(crate::hir::HirStmt::Expr(expr));
+                        }
                     }
                     simple_parser::ast::Node::Return(ret_stmt) => {
                         // S70 root cause (native-smoke-matrix `match_value_position_return`):

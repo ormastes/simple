@@ -19,7 +19,7 @@
 //!   `src/lib/nogc_sync_mut/io/linux_protected_storage_abi_v1.spl` (Linux
 //!   branch): `mkdirat`, `fchmod`, `linkat`, `renameat`, `unlinkat`, `flock`
 //! * `src/lib/nogc_sync_mut/io/darwin_image_owner.spl` (macOS branch):
-//!   `_NSGetExecutablePath`
+//!   `_NSGetExecutablePath`, `proc_listallpids`, `proc_pidinfo`, `proc_pid_rusage`
 //!
 //! This is the POSIX twin of `windows_abi.rs`: the native link path resolves
 //! these names against libc, but the seed interpreter had no implementation
@@ -94,7 +94,7 @@ pub const LINUX_NAMES: &[&str] = &[
 
 /// Externs `darwin_image_owner.spl` declares only in its macOS branch. They
 /// are claimed only there, so non-macOS hosts keep the explicit unknown-extern error.
-pub const MACOS_NAMES: &[&str] = &["_NSGetExecutablePath", "proc_listallpids", "proc_pidinfo"];
+pub const MACOS_NAMES: &[&str] = &["_NSGetExecutablePath", "proc_listallpids", "proc_pidinfo", "proc_pid_rusage"];
 
 #[cfg(target_os = "macos")]
 extern "C" {
@@ -107,6 +107,7 @@ extern "C" {
         buffer: *mut libc::c_void,
         buffersize: libc::c_int,
     ) -> libc::c_int;
+    fn proc_pid_rusage(pid: libc::c_int, flavor: libc::c_int, buffer: *mut libc::c_void) -> libc::c_int;
 }
 
 /// The libc errno-address function of this host, or `None` on a Unix host
@@ -338,6 +339,25 @@ fn proc_pidinfo_fn(pid: i64, flavor: i64, arg: i64, buf: i64, bufsize: i64) -> V
     Value::Int(result)
 }
 
+#[cfg(target_os = "macos")]
+fn proc_pid_rusage_fn(pid: i64, flavor: i64, buf: i64) -> Value {
+    let (Ok(pid_i32), Ok(flavor_i32), Ok(buf_addr)) = (
+        i32::try_from(pid),
+        i32::try_from(flavor),
+        usize::try_from(buf),
+    ) else {
+        ERRNO_CELL.with(|cell| cell.set(libc::EINVAL));
+        return Value::Int(-1);
+    };
+    if flavor_i32 != 2 || buf_addr == 0 || buf_addr % std::mem::align_of::<u64>() != 0 {
+        ERRNO_CELL.with(|cell| cell.set(libc::EINVAL));
+        return Value::Int(-1);
+    }
+    let result = unsafe { proc_pid_rusage(pid_i32, flavor_i32, buf_addr as *mut libc::c_void) } as i64;
+    capture_errno();
+    Value::Int(result)
+}
+
 fn ptr<T>(value: i64) -> *mut T {
     value as usize as *mut T
 }
@@ -373,6 +393,7 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, CompileError> {
         "_NSGetExecutablePath" if cfg!(target_os = "macos") => &[2],
         "proc_listallpids" if cfg!(target_os = "macos") => &[2],
         "proc_pidinfo" if cfg!(target_os = "macos") => &[5],
+        "proc_pid_rusage" if cfg!(target_os = "macos") => &[3],
         _ => return Err(super::common::unknown_function(name)),
     };
     check_arity(name, args, arity)?;
@@ -390,6 +411,8 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, CompileError> {
         "proc_listallpids" => return Ok(proc_listallpids_fn(a[0], a[1])),
         #[cfg(target_os = "macos")]
         "proc_pidinfo" => return Ok(proc_pidinfo_fn(a[0], a[1], a[2], a[3], a[4])),
+        #[cfg(target_os = "macos")]
+        "proc_pid_rusage" => return Ok(proc_pid_rusage_fn(a[0], a[1], a[2])),
         _ => {}
     }
     // SAFETY: these are the exact libc entry points the declaring `.spl`
@@ -598,6 +621,25 @@ mod tests {
         assert!(dispatch("proc_listallpids", &[Value::Int(0)]).is_err());
         assert!(dispatch("proc_pidinfo", &[Value::Int(me)]).is_err());
 
+        let rusage_buf = int_of(dispatch("malloc", &[Value::Int(160)]));
+        assert!(rusage_buf != 0);
+        assert_eq!(
+            int_of(dispatch("proc_pid_rusage", &[Value::Int(me), Value::Int(2), Value::Int(rusage_buf)])),
+            0
+        );
+        let fp = unsafe { *((rusage_buf + 72) as *const u64) };
+        assert!(fp > 0);
+        assert_eq!(
+            int_of(dispatch("proc_pid_rusage", &[Value::Int(me), Value::Int(2), Value::Int(0)])),
+            -1
+        );
+        assert_eq!(
+            int_of(dispatch("proc_pid_rusage", &[Value::Int(me), Value::Int(99), Value::Int(rusage_buf)])),
+            -1
+        );
+        assert!(dispatch("proc_pid_rusage", &[Value::Int(me)]).is_err());
+
+        dispatch("free", &[Value::Int(rusage_buf)]).unwrap();
         dispatch("free", &[Value::Int(info_buf)]).unwrap();
         dispatch("free", &[Value::Int(pids_buf)]).unwrap();
     }

@@ -1,0 +1,94 @@
+# @cover src/lib/nogc_async_mut/http_server/response.spl
+# @req REQ-SSPEC-UNIT
+"""
+# HTTP Response Framing Method Prevention
+
+Prevention suite for `http_response_framing_async_spec_imports_missing_function_2027-01-02`:
+- Verifies `serialize_response_for_method` enforces RFC 9112 framing across 205,
+  1xx, CONNECT 200, case-insensitive `transfer-encoding`/`trailer`/`content-length`
+  stripping, CRLF header injection refusal, and `add_keepalive_headers` close mode.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.http_server.types.{HttpResponseData}
+use std.http_server.response.{serialize_response_for_method, add_keepalive_headers}
+
+fn make_resp(status: i64, reason: text, headers: [(text, text)], body: text, chunked: bool) -> HttpResponseData:
+    HttpResponseData(
+        status: status,
+        reason: reason,
+        headers: headers,
+        body: body,
+        body_bytes: [],
+        body_file: "",
+        body_offset: 0,
+        body_length: 0,
+        chunked: chunked
+    )
+
+describe "HTTP response framing method prevention":
+    it "emits Content-Length 0 with no body for 205 Reset Content":
+        step("Serialize 205 response with bogus payload and framing headers")
+        val resp = make_resp(205, "Reset Content", [
+            ("Content-Length", "42"),
+            ("Transfer-Encoding", "chunked"),
+            ("Trailer", "Expires"),
+            ("X-Tag", "reset")
+        ], "leftover", true)
+        val wire = serialize_response_for_method(resp, "GET")
+        expect(wire).to_contain("HTTP/1.1 205 Reset Content\r\n")
+        expect(wire).to_contain("Content-Length: 0\r\n")
+        expect(wire).to_contain("X-Tag: reset\r\n")
+        expect(wire.contains("leftover")).to_equal(false)
+        expect(wire.contains("Transfer-Encoding:")).to_equal(false)
+        expect(wire.contains("Trailer:")).to_equal(false)
+
+    it "omits Content-Length and body for 1xx and CONNECT 2xx responses":
+        step("Serialize 100 Continue and CONNECT 200 responses")
+        val cont = make_resp(100, "Continue", [("Content-Length", "9")], "early", false)
+        val wire_100 = serialize_response_for_method(cont, "GET")
+        expect(wire_100).to_start_with("HTTP/1.1 100 Continue\r\n")
+        expect(wire_100.contains("Content-Length:")).to_equal(false)
+        expect(wire_100.contains("early")).to_equal(false)
+
+        val tunnel = make_resp(200, "OK", [("Content-Length", "7"), ("Transfer-Encoding", "chunked")], "tunnel", true)
+        val wire_connect = serialize_response_for_method(tunnel, "CONNECT")
+        expect(wire_connect).to_start_with("HTTP/1.1 200 OK\r\n")
+        expect(wire_connect.contains("Content-Length:")).to_equal(false)
+        expect(wire_connect.contains("Transfer-Encoding:")).to_equal(false)
+        expect(wire_connect.contains("tunnel")).to_equal(false)
+
+    it "strips lowercase framing headers and emits exact UTF-8 byte length":
+        step("Serialize body with lowercase framing headers and multibyte UTF-8 text")
+        val resp = make_resp(200, "OK", [
+            ("content-length", "1"),
+            ("transfer-encoding", "chunked"),
+            ("trailer", "Digest"),
+            ("X-Custom", "kept")
+        ], "héllo", true)
+        val wire = serialize_response_for_method(resp, "POST")
+        expect(wire).to_contain("Content-Length: 6\r\n")
+        expect(wire).to_contain("X-Custom: kept\r\n")
+        expect(wire.contains("content-length:")).to_equal(false)
+        expect(wire.contains("transfer-encoding:")).to_equal(false)
+        expect(wire.contains("trailer:")).to_equal(false)
+        expect(wire).to_end_with("\r\n\r\nhéllo")
+
+    it "refuses CRLF header injection and normalizes close lifecycle headers":
+        step("Check CRLF header injection rejection and Connection: close replacement")
+        val injected = make_resp(200, "OK", [("X-Bad", "ok\r\nSet-Cookie: evil=1")], "ok", false)
+        val wire_err = serialize_response_for_method(injected, "HEAD")
+        expect(wire_err).to_start_with("HTTP/1.1 500 Internal Server Error\r\n")
+        expect(wire_err.contains("Set-Cookie:")).to_equal(false)
+
+        val base = make_resp(200, "OK", [
+            ("Connection", "keep-alive"),
+            ("Keep-Alive", "timeout=30"),
+            ("Proxy-Connection", "keep-alive")
+        ], "bye", false)
+        val closed = add_keepalive_headers(base, false, 0)
+        val wire_closed = serialize_response_for_method(closed, "GET")
+        expect(wire_closed).to_contain("Connection: close\r\n")
+        expect(wire_closed.contains("Keep-Alive:")).to_equal(false)
+        expect(wire_closed.contains("Proxy-Connection:")).to_equal(false)
+        expect(wire_closed).to_contain("Content-Length: 3\r\n")

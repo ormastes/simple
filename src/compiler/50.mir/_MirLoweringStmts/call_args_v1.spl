@@ -213,6 +213,8 @@ impl MirLowering:
             return bound.has(param) and self.erased_bare_arg_needs_encode_v1(bound[param], mode)
         match declared.kind:
             case HirTypeKind.Optional(inner):
+                if mode == 2 and self.erased_type_param_name_v1(inner) != "":
+                    return false
                 return self.erased_arg_needs_encode_v1(inner, bound, visiting, 0)
             case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem):
                 return self.erased_type_param_name_v1(elem) == "" and self.erased_arg_needs_encode_v1(elem, bound, visiting, 0)
@@ -423,7 +425,7 @@ impl MirLowering:
                 self.mark_runtime_value_local(merged.id)
                 return merged
             case HirTypeKind.Optional(inner):
-                if not self.erased_arg_needs_encode_v1(inner, bound, visiting, 0):
+                if (mode == 2 and self.erased_type_param_name_v1(inner) != "") or not self.erased_arg_needs_encode_v1(inner, bound, visiting, 0):
                     return value
                 val option_id = self.enum_runtime_id("Option")
                 if option_id < 0:
@@ -702,7 +704,7 @@ impl MirLowering:
 
     me prepare_mut_ref_primitive_expr_v1(source: HirExpr, param_type: HirType, prelowered_local: LocalId?) -> MirMutRefArgPrepared:
         """Prepare stack-slot carrier and writeback metadata for `mut <primitive>`."""
-        val expr = self.lent_module_variable_argument_v1(source, param_type)
+        var expr = self.lent_module_variable_argument_v1(source, param_type)
         val inner_opt = mir_mut_ref_primitive_inner_v1(param_type)
         if not inner_opt.?:
             return MirMutRefArgPrepared(
@@ -713,6 +715,16 @@ impl MirLowering:
                 has_writeback: false,
                 writeback: _mir_mut_ref_noop_writeback(expr.span)
             )
+        match expr.kind:
+            case HirExprKind.Unary(uop, operand):
+                match uop:
+                    case HirUnaryOp.Ref | HirUnaryOp.RefMut:
+                        match operand.kind:
+                            case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _) | HirExprKind.Field(_, _, _) | HirExprKind.Index(_, _):
+                                expr = operand
+                            case _: ()
+                    case _: ()
+            case _: ()
         val ref_inner: HirType = inner_opt.unwrap()
         val inner_mir_type = self.lower_type(ref_inner)
         var b_alloc = self.builder
@@ -898,6 +910,8 @@ impl MirLowering:
             var init_local = LocalId(id: -1)
             if prelowered_local.?:
                 init_local = prelowered_local.unwrap()
+                if self.is_runtime_value_local(init_local.id):
+                    init_local = self.decode_runtime_value(init_local, inner_mir_type)
             else:
                 init_local = self.lower_expr_for_slot(expr, ref_inner)
             var b_rval = self.builder

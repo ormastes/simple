@@ -1,0 +1,306 @@
+# Flat mirrors in the CPU reference renderer (manual)
+
+"""
+## Purpose and audience
+
+How to put a mirror into a 3D scene, and what it shows. For people who build scenes with
+rear-view mirrors, shop windows or polished walls.
+
+## Operator workflow
+
+1. Make a mesh whose corners all lie in one plane, with `pbr_material`.
+   `pbr_material(EngineColor.white(), 1.0, 0.0)` is a perfect mirror. A coloured metal
+   tints the picture. `metallic` 0 reflects like glass: 4% straight on, more at a slant.
+2. Name its node: `engine.reference.mirrors = [node]`.
+3. Draw with `render_scene(camera)`.
+4. Check that `engine.reference.refused_mirrors` is empty. It lists mirrors that were drawn
+   as ordinary surfaces, because they have no flat mesh with a PBR material.
+
+A mirror shows everything on the side you look at it from, also what the camera itself cannot
+see: behind a wall, outside the view or behind the camera. Picking a mirror's pixel gives the
+mirror, not the object in it. What lies beyond the far distance of the camera, measured along
+the way over the mirror, is missing, and so may be anything less than a millimetre in front of it.
+
+## Compatibility and limitations
+
+Covers the CPU reference renderer that `Engine3D` uses for PBR materials; the GPU forward
+renderer ignores `mirrors`. Each visible mirror draws the scene once more, and shades only the
+pixels it covers. Unsupported: curved or blurred mirrors (`roughness` changes the highlight of
+lights only), a reflection in a mirror seen in another mirror, light that a mirror throws onto
+other things, and seeing through glass. A normal map bends the light of lamps, not the picture. What a mirror shows goes through the tone curve of PBR
+materials, so a Phong or Unlit object looks somewhat different there than directly. Where a
+mirror shows no object, it shows `engine.reference.background`.
+
+## Verification guidance and troubleshooting
+
+The strictest check is the twin: the picture in a mirror must equal the picture of a scene
+built the other way round behind it, seen without the mirror. A black mirror usually means
+that `background` is still black and nothing stands in front of it.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.engine.color.{EngineColor}
+use std.common.engine.ids.{NodeId, TextureId}
+use std.common.engine.math3d.{Vec3, Angle}
+use std.nogc_sync_mut.engine.component.camera3d.{Camera3DData}
+use std.nogc_sync_mut.engine.component.registry3d.{Component3D}
+use std.nogc_sync_mut.engine.component.mesh.{Vertex3D, MeshData, directional_light}
+use std.nogc_sync_mut.engine.core.engine3d.{Engine3D}
+use std.nogc_sync_mut.engine.render.material3d.{Material3D, pbr_material, phong_material, unlit_material}
+use std.nogc_sync_mut.engine.render.shadow_map.{ShadowMapConfig}
+use std.nogc_sync_mut.engine.render.software_backend3d.{CpuTexture}
+use std.nogc_async_mut.engine.render.material_sampling3d.{LinearRgb}
+
+val ORANGE = EngineColor(r: 0.5, g: 0.25, b: 0.0, a: 1.0)
+
+# Upright plate from (x0, z0) to (x1, z1), seen from above, two units high.
+fn plate(x0: f64, z0: f64, x1: f64, z1: f64) -> MeshData:
+    val n = Vec3(x: z1 - z0, y: 0.0, z: x0 - x1).normalize()
+    MeshData(
+        vertices: [
+            Vertex3D.create(Vec3(x: x0, y: -1.0, z: z0), n, 0.0, 1.0),
+            Vertex3D.create(Vec3(x: x1, y: -1.0, z: z1), n, 1.0, 1.0),
+            Vertex3D.create(Vec3(x: x1, y: 1.0, z: z1), n, 1.0, 0.0),
+            Vertex3D.create(Vec3(x: x0, y: 1.0, z: z0), n, 0.0, 0.0)
+        ],
+        indices: [0, 1, 2, 0, 2, 3],
+        aabb_min: Vec3(x: x0, y: -1.0, z: z0),
+        aabb_max: Vec3(x: x1, y: 1.0, z: z1)
+    )
+
+fn chrome() -> Material3D:
+    pbr_material(EngineColor.white(), 1.0, 0.0)
+
+class Scene:
+    engine: Engine3D
+    camera: NodeId
+
+    static fn with_camera(data: Camera3DData) -> Scene:
+        var engine = Engine3D.create_headless(16, 16)
+        val camera = engine.create_node("camera")
+        engine.attach_component(camera, Component3D.Camera(data: data))
+        Scene(engine: engine, camera: camera)
+
+    # Looks along +Z without perspective and sees x from 4 (left edge) to -4, so that pixel
+    # column c shows x = 3.75 - c / 2. A mirror at 45 degrees stands at x -1 to 1, in the
+    # plane z = 5 - x: what it shows at x lies to the right of it, at depth 5 - x.
+    static fn corner(glass: Material3D) -> Scene:
+        var scene = Scene.with_camera(Camera3DData.orthographic(4.0, 1.0, 0.1, 20.0))
+        val mirror = scene.add(plate(-1.0, 6.0, 1.0, 4.0), glass)
+        scene.engine.reference.mirrors = [mirror]
+        scene
+
+    me add(mesh: MeshData, material: Material3D) -> NodeId:
+        self.engine.create_mesh_node("part", mesh, material)
+
+    me draw():
+        self.engine.render_scene(self.camera)
+
+    # Linear light of one pixel of the row above the middle
+    fn light(column: i64) -> LinearRgb:
+        self.engine.reference.color.texels[7 * 16 + column]
+
+    fn owner(column: i64) -> i64:
+        val slot = self.engine.reference.object_slots[7 * 16 + column]
+        if slot < 0: -1 else: self.engine.reference.objects[slot].raw
+
+fn expect_light(light: LinearRgb, r: f64, g: f64, b: f64):
+    for gap in [light.r - r, light.g - g, light.b - b]:
+        expect(gap).to_be_less_than(0.000001)
+        expect(gap).to_be_greater_than(-0.000001)
+
+# Mirror image of a plate in the plane z = 4. Swapping its ends keeps the lit side lit.
+fn part_of(flip: bool, x0: f64, z0: f64, x1: f64, z1: f64) -> MeshData:
+    if flip: plate(x1, 8.0 - z1, x0, 8.0 - z0) else: plate(x0, z0, x1, z1)
+
+# A room in front of a mirror at z = 4, or with `flip` its mirror image behind z = 4. The sun
+# shines along the mirror, so it is the same for both.
+fn furnish(scene: Scene, flip: bool):
+    val s = scene.engine.create_node("sun")
+    scene.engine.attach_component(s, Component3D.Light(data: directional_light(Vec3(x: 1.0, y: -1.0, z: 0.0), EngineColor.white(), 2.0)))
+    scene.add(part_of(flip, 0.5, 2.5, 0.3, 2.0), phong_material(ORANGE, 16.0))
+    scene.add(part_of(flip, 0.2, -2.0, 2.0, -1.0), pbr_material(ORANGE, 0.3, 0.5))
+    scene.add(part_of(flip, -0.2, -0.5, -2.0, -2.5), phong_material(ORANGE, 16.0))
+    scene.add(part_of(flip, 2.5, -3.0, -2.5, -4.0), unlit_material(EngineColor(r: 0.1, g: 0.2, b: 0.7, a: 1.0)))
+
+fn expect_twins(lens: Camera3DData):
+    var mirrored = Scene.with_camera(lens)
+    furnish(mirrored, false)
+    val mirror = mirrored.add(plate(-4.0, 4.0, 4.0, 4.0), chrome())
+    mirrored.engine.reference.mirrors = [mirror]
+    mirrored.draw()
+    var twin = Scene.with_camera(lens)
+    furnish(twin, true)
+    twin.draw()
+    var compared = 0
+    var lit = 0
+    var worst = 0.0
+    for at in 0..256:
+        val slot = mirrored.engine.reference.object_slots[at]
+        if slot >= 0 and mirrored.engine.reference.objects[slot].raw == mirror.raw:
+            val a = mirrored.engine.reference.color.texels[at]
+            val b = twin.engine.reference.color.texels[at]
+            compared = compared + 1
+            if b.r > 0.15: lit = lit + 1
+            for gap in [a.r - b.r, a.g - b.g, a.b - b.b]:
+                if gap > worst: worst = gap
+                if 0.0 - gap > worst: worst = 0.0 - gap
+    expect(compared).to_be_greater_than(120)
+    expect(lit).to_be_greater_than(20)
+    expect(worst).to_be_less_than(0.000001)
+    mirrored.engine.destroy()
+    twin.engine.destroy()
+
+# @req: REQ-ENGINE-Engine3d-002
+describe "Flat mirrors":
+    it "shows a car that is hidden behind a wall":
+        step("Park an orange car behind a wall and put a mirror beside it")
+        var scene = Scene.corner(chrome())
+        val wall = scene.add(plate(-4.0, 2.0, -2.0, 2.0), unlit_material(EngineColor.white()))
+        val car = scene.add(plate(-3.2, 5.5, -2.8, 6.0), unlit_material(ORANGE))
+        scene.draw()
+        step("No pixel belongs to the car: at its place the wall is in front")
+        for slot in scene.engine.reference.object_slots:
+            expect(slot >= 0 and scene.engine.reference.objects[slot].raw == car.raw).to_equal(false)
+        expect(scene.owner(13)).to_equal(wall.raw)
+        step("The mirror shows it at x -0.75, and nothing next to it")
+        expect_light(scene.light(9), 0.5, 0.25, 0.0)
+        expect_light(scene.light(8), 0.0, 0.0, 0.0)
+        step("Picking that pixel gives the mirror, and the finished picture shows the car too")
+        expect(scene.owner(9)).to_equal(scene.engine.reference.mirrors[0].raw)
+        expect((scene.engine.renderer.get_pixels()[7 * 16 + 9] >> 24) & 255).to_be_greater_than(100)
+        step("Take the car away: the mirror is empty")
+        scene.engine.components.detach_all(car)
+        scene.draw()
+        expect_light(scene.light(9), 0.0, 0.0, 0.0)
+        scene.engine.destroy()
+
+    it "equals the same room built the other way round":
+        step("Draw a room with a lit metal, two shiny parts and a plain wall in a mirror at z = 4")
+        step("Draw the twin room behind z = 4 without a mirror")
+        step("Every pixel the mirror owns has the same light as in the twin")
+        expect_twins(Camera3DData.perspective(Angle.from_degrees(30.0), 1.0, 0.1, 50.0))
+        step("The same for a camera without perspective")
+        expect_twins(Camera3DData.orthographic(1.0, 1.0, 0.1, 50.0))
+
+    it "shows shadows":
+        step("Let the sun shine along -X: the mirror throws a shadow on the wall it shows")
+        var scene = Scene.corner(chrome())
+        val sun = scene.engine.create_node("sun")
+        scene.engine.attach_component(sun, Component3D.Light(data: directional_light(Vec3(x: -1.0, y: 0.0, z: 0.0), EngineColor.white(), 1.0)))
+        scene.add(plate(-3.0, 3.0, -3.0, 7.0), pbr_material(EngineColor.white(), 0.0, 1.0))
+        step("Without shadows the wall in the mirror is lit by the sun")
+        scene.draw()
+        expect(scene.light(7).r).to_be_greater_than(0.3)
+        step("With shadows only the ambient light of 0.1 is left")
+        scene.engine.reference.shadow = Some(ShadowMapConfig(resolution: 512, bias: 0.05, normal_bias: 0.0, soft_shadows: false))
+        scene.draw()
+        expect_light(scene.light(7), 0.1, 0.1, 0.1)
+        scene.engine.destroy()
+
+    it "leaves out what stands behind the mirror":
+        step("Put an orange plate behind the mirror, where its mirror image would be in view")
+        var scene = Scene.corner(chrome())
+        scene.add(plate(3.0, 4.0, 3.0, 7.0), unlit_material(ORANGE))
+        scene.draw()
+        for column in 6..10:
+            expect_light(scene.light(column), 0.0, 0.0, 0.0)
+        scene.engine.destroy()
+
+    it "is not hidden by the wall it is set into":
+        step("Put a white wall in the plane of the mirror, and add it first")
+        var scene = Scene.with_camera(Camera3DData.orthographic(4.0, 1.0, 0.1, 20.0))
+        val mirror = scene.add(plate(-1.0, 6.0, 1.0, 4.0), chrome())
+        scene.add(plate(-2.0, 7.0, 2.0, 3.0), unlit_material(EngineColor.white()))
+        scene.add(plate(-3.0, 3.0, -3.0, 7.0), unlit_material(ORANGE))
+        scene.engine.reference.mirrors = [mirror]
+        scene.draw()
+        for column in 6..10:
+            if scene.owner(column) == mirror.raw:
+                expect_light(scene.light(column), 0.5, 0.25, 0.0)
+        expect(scene.owner(5)).to_be_greater_than(-1)
+        scene.engine.destroy()
+
+    it "shows what almost touches a mirror 28 km wide":
+        var scene = Scene.with_camera(Camera3DData.orthographic(4.0, 1.0, 0.1, 20.0))
+        val mirror = scene.add(plate(-10000.0, 10005.0, 10000.0, -9995.0), chrome())
+        step("Stand a plate 19 cm wide on it, 4 cm in front of the spot that column 7 shows")
+        scene.add(plate(0.2, 4.6, 0.2, 4.79), unlit_material(ORANGE))
+        scene.engine.reference.mirrors = [mirror]
+        scene.draw()
+        expect(scene.owner(7)).to_equal(mirror.raw)
+        expect_light(scene.light(7), 0.5, 0.25, 0.0)
+        scene.engine.destroy()
+
+    it "draws two mirrors, textures, ambient light and the background":
+        step("Put a second mirror beside the first, and look at a wall that ends halfway")
+        var scene = Scene.corner(chrome())
+        val second = scene.add(plate(1.0, 4.0, 3.0, 2.0), chrome())
+        scene.engine.reference.mirrors.push(second)
+        scene.engine.reference.background = LinearRgb(r: 0.0, g: 0.0, b: 0.3)
+        scene.engine.reference.ambient = LinearRgb.gray(0.2)
+        scene.engine.reference.textures = [CpuTexture(id: 7, width: 1, height: 1, data: [255, 0, 0, 255])]
+        var paint = pbr_material(EngineColor.white(), 0.0, 1.0)
+        paint.albedo_texture = TextureId(raw: 7)
+        scene.add(plate(-3.5, 2.0, -3.5, 5.5), paint)
+        scene.draw()
+        step("Both show the red wall in the ambient light of 0.2, and the background past its end")
+        expect_light(scene.light(3), 0.2, 0.0, 0.0)
+        expect_light(scene.light(7), 0.2, 0.0, 0.0)
+        expect_light(scene.light(9), 0.0, 0.0, 0.3)
+        step("Shade 32 pixels for the mirrors and 28 for the wall in them, no others")
+        expect(scene.engine.reference.pixels_shaded).to_equal(60)
+        scene.engine.destroy()
+
+    it "reflects a little in glass and tints in gold":
+        step("Look at 45 degrees into black glass: 4% straight on, 4.207% at this slant")
+        var glass = Scene.corner(pbr_material(EngineColor.black(), 0.0, 0.0))
+        glass.add(plate(-3.0, 3.0, -3.0, 7.0), unlit_material(EngineColor.white()))
+        glass.draw()
+        # oracle: 0.04 + 0.96 * (1 - cos 45)^5
+        expect_light(glass.light(7), 0.0420693, 0.0420693, 0.0420693)
+        glass.engine.destroy()
+        step("A metal mirror multiplies by its colour, apart from the same slant term")
+        var gold = Scene.corner(pbr_material(ORANGE, 1.0, 0.0))
+        gold.add(plate(-3.0, 3.0, -3.0, 7.0), unlit_material(EngineColor.white()))
+        gold.draw()
+        expect_light(gold.light(7), 0.5010777, 0.2516166, 0.0021555)
+        gold.engine.destroy()
+
+    it "works from both sides and for a moved mirror":
+        step("Turn the corners of the mirror mesh around: the picture stays")
+        var scene = Scene.corner(chrome())
+        scene.add(plate(-3.0, 3.0, -3.0, 7.0), unlit_material(ORANGE))
+        val back = scene.add(plate(1.0, 4.0, -1.0, 6.0), chrome())
+        scene.engine.components.detach_all(scene.engine.reference.mirrors[0])
+        scene.engine.reference.mirrors = [back]
+        scene.draw()
+        expect_light(scene.light(7), 0.5, 0.25, 0.0)
+        step("Move the mirror one unit to the left: its picture moves along")
+        scene.engine.nodes.set_position(back, Vec3(x: 1.0, y: 0.0, z: 0.0))
+        scene.draw()
+        expect_light(scene.light(5), 0.5, 0.25, 0.0)
+        expect(scene.owner(9)).to_equal(-1)
+        scene.engine.destroy()
+
+    it "says which mirrors it cannot draw":
+        step("Name a mesh bent by 3 mm, a Phong plate and a good mirror")
+        var scene = Scene.corner(chrome())
+        var bent = plate(2.0, 5.0, 3.0, 5.0)
+        bent.vertices[2] = Vertex3D.create(Vec3(x: 3.0, y: 1.0, z: 5.003), Vec3(x: 0.0, y: 0.0, z: -1.0), 1.0, 0.0)
+        val folded = scene.add(bent, chrome())
+        val dull = scene.add(plate(-3.0, 5.0, -2.0, 5.0), phong_material(ORANGE, 16.0))
+        scene.engine.reference.mirrors = [folded, dull, scene.engine.reference.mirrors[0]]
+        scene.draw()
+        expect(scene.engine.reference.refused_mirrors.map(\n: n.raw)).to_equal([folded.raw, dull.raw])
+        step("Name only the good one: the list is empty again")
+        scene.engine.reference.mirrors = [scene.engine.reference.mirrors[2]]
+        scene.draw()
+        expect(scene.engine.reference.refused_mirrors.len()).to_equal(0)
+        step("Take away every PBR mesh: nothing is left that can be a mirror")
+        for node in [folded, scene.engine.reference.mirrors[0]]:
+            scene.engine.components.detach_all(node)
+        scene.engine.reference.mirrors = [dull]
+        scene.draw()
+        expect(scene.engine.reference.refused_mirrors.map(\n: n.raw)).to_equal([dull.raw])
+        scene.engine.destroy()

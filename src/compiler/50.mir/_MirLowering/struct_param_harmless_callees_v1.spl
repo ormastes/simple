@@ -52,6 +52,35 @@ fn rsf_resolved_fn_hir_type_v1(ty_opt: HirType?) -> HirType?:
     None
 
 impl MirLowering:
+    me rsf_lookup_surface_harmless_state_v1(raw_owner: text, name: text, expected_link: text) -> i64:
+        """Query digest-covered ModuleSurface RSF harmlessness summary for an imported
+        callee (`1` = harmless, `2` = harmless + fresh isolated struct return, `0` = unknown/refused)."""
+        if self.literal_object_release_blocked or self.surface_rsf_harmless_callees_v1.len() == 0:
+            return 0
+        if expected_link != "":
+            val norm = expected_link.replace("::", ".")
+            val norm_u = norm.replace("-", "_")
+            if self.surface_rsf_harmless_bad_v1.has(norm) or self.surface_rsf_harmless_bad_v1.has(norm_u):
+                return 0
+            if self.surface_rsf_harmless_callees_v1.has(norm):
+                return self.surface_rsf_harmless_callees_v1[norm]
+            if self.surface_rsf_harmless_callees_v1.has(norm_u):
+                return self.surface_rsf_harmless_callees_v1[norm_u]
+        if raw_owner != "" and name != "":
+            val canon = self.rsf_owner_canon_v1(raw_owner)
+            if canon != "":
+                val qk = canon + "::" + name
+                if self.surface_rsf_harmless_bad_v1.has(qk):
+                    return 0
+                if self.surface_rsf_harmless_callees_v1.has(qk):
+                    return self.surface_rsf_harmless_callees_v1[qk]
+            val raw_k = raw_owner + "::" + name
+            if self.surface_rsf_harmless_bad_v1.has(raw_k):
+                return 0
+            if self.surface_rsf_harmless_callees_v1.has(raw_k):
+                return self.surface_rsf_harmless_callees_v1[raw_k]
+        0
+
     me rsf_cross_module_body_audit_allowed_v1() -> bool:
         """True ONLY in whole-closure single-unit compilation where every module is lowered
         together without per-unit `.o` reuse (`SIMPLE_FILE_WORKER_REUSE`) or sharded `.o`
@@ -556,6 +585,50 @@ impl MirLowering:
                         return (msid, "", -1, -1, None)
                     return (msid, owner_layout, rsym.id, -1, Some(local_mfn))
                 if not allow_xmod_bodies:
+                    if self.rsf_harmless_fns.contains_key(msid):
+                        val mcached = self.rsf_harmless_fns[msid]
+                        if mcached == 0:
+                            return (msid, "", -1, -1, None)
+                        if self.rsf_harmless_fn_sigs.contains_key(msid):
+                            return (msid, owner_layout, rsym.id, -2, None)
+                    val sminfo_opt = self.symbols.get_symbol_raw(msid)
+                    if not sminfo_opt.?:
+                        return (msid, "", -1, -1, None)
+                    val sminfo = sminfo_opt.unwrap()
+                    val sraw_mdm = sminfo.defining_module ?? ""
+                    if sraw_mdm == "" or sminfo.generic_param_count != 0:
+                        return (msid, "", -1, -1, None)
+                    if self.provider_callable_call_origin_v1(SymbolId(id: msid)) == MirCallOrigin.Foreign:
+                        return (msid, "", -1, -1, None)
+                    val sexpected_link = self.provider_callable_symbol_name(SymbolId(id: msid), sminfo.name).replace("::", ".")
+                    val surf_mstate = self.rsf_lookup_surface_harmless_state_v1(sraw_mdm, rinfo.name + "." + method_name, sexpected_link)
+                    if surf_mstate > 0:
+                        if val raw_mty = sminfo.type_:
+                            match raw_mty.kind:
+                                case HirTypeKind.Function(mparams, mret, _):
+                                    if rsf_hir_type_is_resolved_v1(mret):
+                                        val caller_self_ty = HirType(kind: HirTypeKind.Named(rsym, []), span: sminfo.span)
+                                        var fixed_mp: [HirType] = []
+                                        var params_ok = true
+                                        if mparams.len() > 0:
+                                            val p0 = if rsf_hir_type_is_resolved_v1(mparams[0]): mparams[0] else: caller_self_ty
+                                            fixed_mp.push(p0)
+                                            var mpi = 1
+                                            while mpi < mparams.len():
+                                                if not rsf_hir_type_is_resolved_v1(mparams[mpi]):
+                                                    params_ok = false
+                                                    break
+                                                fixed_mp.push(mparams[mpi])
+                                                mpi = mpi + 1
+                                        else:
+                                            fixed_mp.push(caller_self_ty)
+                                        if params_ok:
+                                            val msig = HirType(kind: HirTypeKind.Function(fixed_mp, mret, []), span: sminfo.span)
+                                            self.rsf_demand_struct_layouts_in_type_v1(msig, 0)
+                                            self.rsf_harmless_fns[msid] = surf_mstate
+                                            self.rsf_harmless_fn_sigs[msid] = msig
+                                            return (msid, owner_layout, rsym.id, -2, None)
+                                case _: ()
                     return (msid, "", -1, -1, None)
                 if self.rsf_harmless_fns.contains_key(msid):
                     val mcached = self.rsf_harmless_fns[msid]
@@ -1079,6 +1152,45 @@ impl MirLowering:
                 else:
                     # Cross-module direct free-function call.
                     if not allow_xmod_bodies:
+                        if cur_mod_idx == -1 and info.generic_param_count == 0 and info.builtin_method_tag == BUILTIN_METHOD_NONE and not ctx_globals[0].contains_key(sid) and self.provider_callable_call_origin_v1(SymbolId(id: sid)) != MirCallOrigin.Foreign:
+                            if self.rsf_harmless_fns.contains_key(sid):
+                                val xcached = self.rsf_harmless_fns[sid]
+                                if xcached == 0:
+                                    self.rsf_cache_negative_consumer_sid_v1(root_in_cycle, cur_root_csid)
+                                    return refused
+                                val fast_sig_opt: HirType? = if self.rsf_harmless_fn_sigs.contains_key(sid):
+                                    Some(self.rsf_harmless_fn_sigs[sid])
+                                else:
+                                    rsf_resolved_fn_hir_type_v1(info.type_)
+                                if val fast_sig = fast_sig_opt:
+                                    self.rsf_demand_struct_layouts_in_type_v1(fast_sig, 0)
+                                    ctx_field_order[0] = self.struct_field_order
+                                    ctx_field_hir_type[0] = self.struct_field_hir_type
+                                    var tmap = ctx_types[0]
+                                    tmap[sid] = fast_sig
+                                    ctx_types[0] = tmap
+                                    if xcached == 2:
+                                        var fmap = ctx_fresh_structs[0]
+                                        fmap[sid] = true
+                                        ctx_fresh_structs[0] = fmap
+                                    continue
+                            val sexpected_link = self.provider_callable_symbol_name(SymbolId(id: sid), info.name).replace("::", ".")
+                            val surf_state = self.rsf_lookup_surface_harmless_state_v1(raw_dm, info.name, sexpected_link)
+                            if surf_state > 0:
+                                if val surf_sig = rsf_resolved_fn_hir_type_v1(info.type_):
+                                    self.rsf_demand_struct_layouts_in_type_v1(surf_sig, 0)
+                                    ctx_field_order[0] = self.struct_field_order
+                                    ctx_field_hir_type[0] = self.struct_field_hir_type
+                                    var tmap = ctx_types[0]
+                                    tmap[sid] = surf_sig
+                                    ctx_types[0] = tmap
+                                    if surf_state == 2:
+                                        var fmap = ctx_fresh_structs[0]
+                                        fmap[sid] = true
+                                        ctx_fresh_structs[0] = fmap
+                                    self.rsf_harmless_fns[sid] = surf_state
+                                    self.rsf_harmless_fn_sigs[sid] = surf_sig
+                                    continue
                         self.rsf_cache_negative_consumer_sid_v1(root_in_cycle, next_csid)
                         return refused
                     if info.generic_param_count != 0 or info.builtin_method_tag != BUILTIN_METHOD_NONE or ctx_globals[cur_ci].contains_key(sid):

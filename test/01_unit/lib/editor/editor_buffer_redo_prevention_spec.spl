@@ -1,0 +1,150 @@
+# @cover src/lib/editor/buffer/buffer.spl
+# @cover src/lib/editor/core/session.spl
+# @req REQ-SSPEC-UNIT
+"""
+Prevention spec for `editor_buffer_redo_does_nothing_2026-12-31`:
+Covers multi-step undo/redo chains, redo stack clearing on every mutating edit
+(`insert_at_cursor`, `delete_before_cursor`, `delete_at_cursor`,
+`replace_content`, selection replacement), safe empty undo/redo no-ops,
+undo-after-redo round-trips, cursor row/col restoration, and UTF-8 multibyte
+edit/undo/redo parity.
+"""
+use std.spec.{describe, it, expect, step}
+use std.editor.buffer.buffer.{EditorBuffer}
+use std.editor.common.types.{EditorBufferId}
+
+fn make_buf(content: text, row: i64, col: i64) -> EditorBuffer:
+    var b = EditorBuffer.from_text(EditorBufferId(value: 1), content)
+    b.move_cursor(row, col)
+    b
+
+describe "editor_buffer_redo_does_nothing_2026-12-31 (prevention)":
+    it "supports multi-step undo and redo chains restoring text and cursor":
+        step("Apply three sequential edits across multiple lines")
+        var b = make_buf("ab", 0, 1)
+        b.insert_at_cursor("x")
+        expect(b.to_text()).to_equal("axb")
+        expect(b.cursor_col).to_equal(2)
+
+        b.insert_at_cursor("\n")
+        expect(b.to_text()).to_equal("ax\nb")
+        expect(b.cursor_row).to_equal(1)
+        expect(b.cursor_col).to_equal(0)
+
+        b.insert_at_cursor("Z")
+        expect(b.to_text()).to_equal("ax\nZb")
+        expect(b.cursor_row).to_equal(1)
+        expect(b.cursor_col).to_equal(1)
+
+        step("Undo all three edits step by step")
+        b.undo()
+        expect(b.to_text()).to_equal("ax\nb")
+        expect(b.cursor_row).to_equal(1)
+        expect(b.cursor_col).to_equal(0)
+
+        b.undo()
+        expect(b.to_text()).to_equal("axb")
+        expect(b.cursor_row).to_equal(0)
+        expect(b.cursor_col).to_equal(2)
+
+        b.undo()
+        expect(b.to_text()).to_equal("ab")
+        expect(b.cursor_row).to_equal(0)
+        expect(b.cursor_col).to_equal(1)
+        expect(b.can_undo()).to_equal(false)
+        expect(b.can_redo()).to_equal(true)
+
+        step("Redo all three edits step by step")
+        b.redo()
+        expect(b.to_text()).to_equal("axb")
+        expect(b.cursor_row).to_equal(0)
+        expect(b.cursor_col).to_equal(2)
+
+        b.redo()
+        expect(b.to_text()).to_equal("ax\nb")
+        expect(b.cursor_row).to_equal(1)
+        expect(b.cursor_col).to_equal(0)
+
+        b.redo()
+        expect(b.to_text()).to_equal("ax\nZb")
+        expect(b.cursor_row).to_equal(1)
+        expect(b.cursor_col).to_equal(1)
+        expect(b.can_redo()).to_equal(false)
+
+        step("Undo after redo restores the prior state cleanly")
+        b.undo()
+        expect(b.to_text()).to_equal("ax\nb")
+        expect(b.cursor_row).to_equal(1)
+        expect(b.cursor_col).to_equal(0)
+
+    it "clears redo stack on any new mutating edit":
+        step("Insert, undo, then insert a different character")
+        var b = make_buf("ab", 0, 1)
+        b.insert_at_cursor("x")
+        b.undo()
+        expect(b.can_redo()).to_equal(true)
+        b.insert_at_cursor("y")
+        expect(b.can_redo()).to_equal(false)
+        b.redo()
+        expect(b.to_text()).to_equal("ayb")
+        expect(b.cursor_col).to_equal(2)
+
+        step("Backspace after undo clears redo stack")
+        b.undo()
+        expect(b.can_redo()).to_equal(true)
+        b.delete_before_cursor()
+        expect(b.to_text()).to_equal("b")
+        expect(b.cursor_col).to_equal(0)
+        expect(b.can_redo()).to_equal(false)
+        b.redo()
+        expect(b.to_text()).to_equal("b")
+
+        step("Delete at cursor after undo clears redo stack")
+        b.undo()
+        expect(b.to_text()).to_equal("ab")
+        expect(b.can_redo()).to_equal(true)
+        b.delete_at_cursor()
+        expect(b.to_text()).to_equal("a")
+        expect(b.can_redo()).to_equal(false)
+        b.redo()
+        expect(b.to_text()).to_equal("a")
+
+        step("replace_content after undo clears redo stack")
+        b.undo()
+        expect(b.can_redo()).to_equal(true)
+        b.replace_content("fresh")
+        expect(b.can_redo()).to_equal(false)
+        b.redo()
+        expect(b.to_text()).to_equal("fresh")
+
+    it "treats empty undo and empty redo as safe no-ops":
+        step("Fresh buffer undo and redo leave state untouched")
+        var b = make_buf("hello", 0, 2)
+        expect(b.can_undo()).to_equal(false)
+        expect(b.can_redo()).to_equal(false)
+        b.undo()
+        b.redo()
+        expect(b.to_text()).to_equal("hello")
+        expect(b.cursor_row).to_equal(0)
+        expect(b.cursor_col).to_equal(2)
+        expect(b.dirty).to_equal(false)
+
+    it "round-trips UTF-8 multibyte edits and cursor columns across undo and redo":
+        step("Insert, undo, and redo multibyte Korean and emoji text")
+        var b = make_buf("가나", 0, 1)
+        b.push_undo_snapshot()
+        b.insert_at_cursor("日😀")
+        expect(b.to_text()).to_equal("가日😀나")
+        expect(b.cursor_col).to_equal(3)
+
+        b.undo()
+        expect(b.to_text()).to_equal("가나")
+        expect(b.cursor_col).to_equal(1)
+
+        b.redo()
+        expect(b.to_text()).to_equal("가日😀나")
+        expect(b.cursor_col).to_equal(3)
+
+        b.undo()
+        expect(b.to_text()).to_equal("가나")
+        expect(b.cursor_col).to_equal(1)

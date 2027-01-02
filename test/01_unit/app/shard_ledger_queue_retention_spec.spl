@@ -48,10 +48,136 @@ fn _create_aged_dir(path: text, touch_stamp: text) -> bool:
     c2 == 0
 
 describe "shard_ledger_queue_v1 retention controls":
-    it "defaults to keeping 2 newest queue dirs, pruning older stale dirs, and preserving unit-resume-v1":
-        if host_os() == "windows":
-            expect(host_os()).to_equal("windows")
-        else:
+    it "clamps SIMPLE_SHARD_LEDGER_KEEP to min 1 and never evicts the newly created dir on same-second ties":
+        val base = _make_root("clamp_min")
+        val root = "{base}/hir"
+        val iso_tmp = "{base}/tmp"
+        val ok_dirs = dir_create_all(root) and dir_create_all(iso_tmp)
+        val peer_high = "{root}/queue-99999999-0"
+        val peer_low = "{root}/queue-100-0"
+        val ok_h = dir_create_all(peer_high)
+        val ok_l = dir_create_all(peer_low)
+
+        val saved_keep = env_get_nullable("SIMPLE_SHARD_LEDGER_KEEP")
+        val saved_age = env_get_nullable("SIMPLE_SHARD_LEDGER_MIN_AGE_S")
+        val saved_tmpdir = env_get_nullable("TMPDIR")
+        val _s1 = env_set("SIMPLE_SHARD_LEDGER_KEEP", "0")
+        val _s2 = env_set("SIMPLE_SHARD_LEDGER_MIN_AGE_S", "0")
+        val _st = env_set("TMPDIR", iso_tmp)
+
+        val created = shard_ledger_queue_dir_with_fallback_v1(root, "test", "queue", "")
+        val created_ok = created != "" and dir_exists(created)
+        val high_exists = dir_exists(peer_high)
+        val low_exists = dir_exists(peer_low)
+
+        _restore_env("SIMPLE_SHARD_LEDGER_KEEP", saved_keep)
+        _restore_env("SIMPLE_SHARD_LEDGER_MIN_AGE_S", saved_age)
+        _restore_env("TMPDIR", saved_tmpdir)
+        val _cleanup = dir_remove_all(base)
+
+        expect(ok_dirs).to_equal(true)
+        expect(ok_h).to_equal(true)
+        expect(ok_l).to_equal(true)
+        expect(created_ok).to_equal(true)
+        expect(high_exists).to_equal(false)
+        expect(low_exists).to_equal(false)
+
+    it "rejects negative SIMPLE_SHARD_LEDGER_MIN_AGE_S and non-numeric overrides back to safe defaults":
+        val base = _make_root("neg_and_invalid_env")
+        val root = "{base}/hir"
+        val iso_tmp = "{base}/tmp"
+        val ok_dirs = dir_create_all(root) and dir_create_all(iso_tmp)
+        val young1 = "{root}/queue-201-0"
+        val young2 = "{root}/queue-202-0"
+        val ok_y1 = dir_create_all(young1)
+        val ok_y2 = dir_create_all(young2)
+
+        val saved_keep = env_get_nullable("SIMPLE_SHARD_LEDGER_KEEP")
+        val saved_age = env_get_nullable("SIMPLE_SHARD_LEDGER_MIN_AGE_S")
+        val saved_tmpdir = env_get_nullable("TMPDIR")
+        val _st = env_set("TMPDIR", iso_tmp)
+
+        # Negative min_age_s must fall back to 3600s (not clamp to 0), keeping young dirs safe.
+        val _s1 = env_set("SIMPLE_SHARD_LEDGER_KEEP", "1")
+        val _s2 = env_set("SIMPLE_SHARD_LEDGER_MIN_AGE_S", "-1")
+        val c1 = shard_ledger_queue_dir_with_fallback_v1(root, "test", "queue", "")
+        val c1_ok = c1 != "" and dir_exists(c1)
+        val y1_after_neg = dir_exists(young1)
+        val y2_after_neg = dir_exists(young2)
+
+        # Non-numeric overrides also fall back to defaults (keep=2, min_age_s=3600).
+        val _s3 = env_set("SIMPLE_SHARD_LEDGER_KEEP", "not-a-number")
+        val _s4 = env_set("SIMPLE_SHARD_LEDGER_MIN_AGE_S", "bogus")
+        val c2 = shard_ledger_queue_dir_with_fallback_v1(root, "test", "queue", "")
+        val c2_ok = c2 != "" and dir_exists(c2)
+        val y1_after_bad = dir_exists(young1)
+        val y2_after_bad = dir_exists(young2)
+
+        _restore_env("SIMPLE_SHARD_LEDGER_KEEP", saved_keep)
+        _restore_env("SIMPLE_SHARD_LEDGER_MIN_AGE_S", saved_age)
+        _restore_env("TMPDIR", saved_tmpdir)
+        val _cleanup = dir_remove_all(base)
+
+        expect(ok_dirs).to_equal(true)
+        expect(ok_y1).to_equal(true)
+        expect(ok_y2).to_equal(true)
+        expect(c1_ok).to_equal(true)
+        expect(y1_after_neg).to_equal(true)
+        expect(y2_after_neg).to_equal(true)
+        expect(c2_ok).to_equal(true)
+        expect(y1_after_bad).to_equal(true)
+        expect(y2_after_bad).to_equal(true)
+
+    it "preserves unit-resume-v1 and mir-run-latest target while pruning excess dirs under MIN_AGE_S=0":
+        val base = _make_root("portable_resume_and_mir")
+        val root = "{base}/hir"
+        val iso_tmp = "{base}/tmp"
+        val ok_dirs = dir_create_all(root) and dir_create_all(iso_tmp)
+        val resume_dir = "{root}/unit-resume-v1"
+        val mq_latest = "{root}/mir-queue-100-0"
+        val mq_old1 = "{root}/mir-queue-200-0"
+        val mq_old2 = "{root}/mir-queue-201-0"
+        val ok_r = dir_create_all(resume_dir) and file_write("{resume_dir}/state.txt", "keep\n")
+        val ok_m1 = dir_create_all(mq_latest) and file_write("{mq_latest}/claim.txt", "done\n")
+        val ok_m2 = dir_create_all(mq_old1) and file_write("{mq_old1}/claim.txt", "done\n")
+        val ok_m3 = dir_create_all(mq_old2) and file_write("{mq_old2}/claim.txt", "done\n")
+        val ok_ptr = file_write("{root}/mir-run-latest", "{mq_latest}/\n")
+
+        val saved_keep = env_get_nullable("SIMPLE_SHARD_LEDGER_KEEP")
+        val saved_age = env_get_nullable("SIMPLE_SHARD_LEDGER_MIN_AGE_S")
+        val saved_tmpdir = env_get_nullable("TMPDIR")
+        val _s1 = env_set("SIMPLE_SHARD_LEDGER_KEEP", "2")
+        val _s2 = env_set("SIMPLE_SHARD_LEDGER_MIN_AGE_S", "0")
+        val _st = env_set("TMPDIR", iso_tmp)
+
+        val created_mq = shard_ledger_queue_dir_with_fallback_v1("{root}/", "test", "mir-queue", "")
+        val created_mq_ok = created_mq != "" and dir_exists(created_mq) and not created_mq.contains("//")
+        val resume_exists = dir_exists(resume_dir)
+        val mq_latest_exists = dir_exists(mq_latest)
+        val mq_old1_exists = dir_exists(mq_old1)
+        val mq_old2_exists = dir_exists(mq_old2)
+        val ptr_exists = file_exists("{root}/mir-run-latest")
+
+        _restore_env("SIMPLE_SHARD_LEDGER_KEEP", saved_keep)
+        _restore_env("SIMPLE_SHARD_LEDGER_MIN_AGE_S", saved_age)
+        _restore_env("TMPDIR", saved_tmpdir)
+        val _cleanup = dir_remove_all(base)
+
+        expect(ok_dirs).to_equal(true)
+        expect(ok_r).to_equal(true)
+        expect(ok_m1).to_equal(true)
+        expect(ok_m2).to_equal(true)
+        expect(ok_m3).to_equal(true)
+        expect(ok_ptr).to_equal(true)
+        expect(created_mq_ok).to_equal(true)
+        expect(resume_exists).to_equal(true)
+        expect(mq_latest_exists).to_equal(true)
+        expect(mq_old1_exists).to_equal(false)
+        expect(mq_old2_exists).to_equal(false)
+        expect(ptr_exists).to_equal(true)
+
+    if host_os() != "windows":
+        it "defaults to keeping 2 newest queue dirs, pruning older stale dirs, and preserving unit-resume-v1":
             val base = _make_root("default_keep")
             val root = "{base}/hir"
             val iso_tmp = "{base}/tmp"
@@ -95,10 +221,7 @@ describe "shard_ledger_queue_v1 retention controls":
             expect(q3_exists).to_equal(true)
             expect(resume_exists).to_equal(true)
 
-    it "protects young concurrent queue dirs under default 3600s min age":
-        if host_os() == "windows":
-            expect(host_os()).to_equal("windows")
-        else:
+        it "protects young concurrent queue dirs under default 3600s min age":
             val base = _make_root("young_safe")
             val root = "{base}/hir"
             val iso_tmp = "{base}/tmp"
@@ -137,44 +260,7 @@ describe "shard_ledger_queue_v1 retention controls":
             expect(young1_exists).to_equal(true)
             expect(young2_exists).to_equal(true)
 
-    it "clamps SIMPLE_SHARD_LEDGER_KEEP to min 1 and never evicts the newly created dir on same-second ties":
-        val base = _make_root("clamp_min")
-        val root = "{base}/hir"
-        val iso_tmp = "{base}/tmp"
-        val ok_dirs = dir_create_all(root) and dir_create_all(iso_tmp)
-        val peer_high = "{root}/queue-99999999-0"
-        val peer_low = "{root}/queue-100-0"
-        val ok_h = dir_create_all(peer_high)
-        val ok_l = dir_create_all(peer_low)
-
-        val saved_keep = env_get_nullable("SIMPLE_SHARD_LEDGER_KEEP")
-        val saved_age = env_get_nullable("SIMPLE_SHARD_LEDGER_MIN_AGE_S")
-        val saved_tmpdir = env_get_nullable("TMPDIR")
-        val _s1 = env_set("SIMPLE_SHARD_LEDGER_KEEP", "0")
-        val _s2 = env_set("SIMPLE_SHARD_LEDGER_MIN_AGE_S", "0")
-        val _st = env_set("TMPDIR", iso_tmp)
-
-        val created = shard_ledger_queue_dir_with_fallback_v1(root, "test", "queue", "")
-        val created_ok = created != "" and dir_exists(created)
-        val high_exists = dir_exists(peer_high)
-        val low_exists = dir_exists(peer_low)
-
-        _restore_env("SIMPLE_SHARD_LEDGER_KEEP", saved_keep)
-        _restore_env("SIMPLE_SHARD_LEDGER_MIN_AGE_S", saved_age)
-        _restore_env("TMPDIR", saved_tmpdir)
-        val _cleanup = dir_remove_all(base)
-
-        expect(ok_dirs).to_equal(true)
-        expect(ok_h).to_equal(true)
-        expect(ok_l).to_equal(true)
-        expect(created_ok).to_equal(true)
-        expect(high_exists).to_equal(false)
-        expect(low_exists).to_equal(false)
-
-    it "honors explicit SIMPLE_SHARD_LEDGER_KEEP=3 and protects mir-run-latest even with trailing slash on root":
-        if host_os() == "windows":
-            expect(host_os()).to_equal("windows")
-        else:
+        it "honors explicit SIMPLE_SHARD_LEDGER_KEEP=3 and protects mir-run-latest even with trailing slash on root":
             val base = _make_root("keep3_mir_latest")
             val root = "{base}/hir"
             val iso_tmp = "{base}/tmp"
@@ -244,56 +330,7 @@ describe "shard_ledger_queue_v1 retention controls":
             expect(mq_old2_exists).to_equal(false)
             expect(ptr_exists).to_equal(true)
 
-    it "rejects negative SIMPLE_SHARD_LEDGER_MIN_AGE_S and non-numeric overrides back to safe defaults":
-        val base = _make_root("neg_and_invalid_env")
-        val root = "{base}/hir"
-        val iso_tmp = "{base}/tmp"
-        val ok_dirs = dir_create_all(root) and dir_create_all(iso_tmp)
-        val young1 = "{root}/queue-201-0"
-        val young2 = "{root}/queue-202-0"
-        val ok_y1 = dir_create_all(young1)
-        val ok_y2 = dir_create_all(young2)
-
-        val saved_keep = env_get_nullable("SIMPLE_SHARD_LEDGER_KEEP")
-        val saved_age = env_get_nullable("SIMPLE_SHARD_LEDGER_MIN_AGE_S")
-        val saved_tmpdir = env_get_nullable("TMPDIR")
-        val _st = env_set("TMPDIR", iso_tmp)
-
-        # Negative min_age_s must fall back to 3600s (not clamp to 0), keeping young dirs safe.
-        val _s1 = env_set("SIMPLE_SHARD_LEDGER_KEEP", "1")
-        val _s2 = env_set("SIMPLE_SHARD_LEDGER_MIN_AGE_S", "-1")
-        val c1 = shard_ledger_queue_dir_with_fallback_v1(root, "test", "queue", "")
-        val c1_ok = c1 != "" and dir_exists(c1)
-        val y1_after_neg = dir_exists(young1)
-        val y2_after_neg = dir_exists(young2)
-
-        # Non-numeric overrides also fall back to defaults (keep=2, min_age_s=3600).
-        val _s3 = env_set("SIMPLE_SHARD_LEDGER_KEEP", "not-a-number")
-        val _s4 = env_set("SIMPLE_SHARD_LEDGER_MIN_AGE_S", "bogus")
-        val c2 = shard_ledger_queue_dir_with_fallback_v1(root, "test", "queue", "")
-        val c2_ok = c2 != "" and dir_exists(c2)
-        val y1_after_bad = dir_exists(young1)
-        val y2_after_bad = dir_exists(young2)
-
-        _restore_env("SIMPLE_SHARD_LEDGER_KEEP", saved_keep)
-        _restore_env("SIMPLE_SHARD_LEDGER_MIN_AGE_S", saved_age)
-        _restore_env("TMPDIR", saved_tmpdir)
-        val _cleanup = dir_remove_all(base)
-
-        expect(ok_dirs).to_equal(true)
-        expect(ok_y1).to_equal(true)
-        expect(ok_y2).to_equal(true)
-        expect(c1_ok).to_equal(true)
-        expect(y1_after_neg).to_equal(true)
-        expect(y2_after_neg).to_equal(true)
-        expect(c2_ok).to_equal(true)
-        expect(y1_after_bad).to_equal(true)
-        expect(y2_after_bad).to_equal(true)
-
-    it "never traverses or deletes symlinked queue directories during prune":
-        if host_os() == "windows":
-            expect(host_os()).to_equal("windows")
-        else:
+        it "never traverses or deletes symlinked queue directories during prune":
             val base = _make_root("symlink_guard")
             val root = "{base}/hir"
             val iso_tmp = "{base}/tmp"
