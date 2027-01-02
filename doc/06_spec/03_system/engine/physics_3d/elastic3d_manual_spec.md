@@ -60,7 +60,7 @@ sharp corner is higher.
 ## Verification guidance and troubleshooting
 
 `settle` answers false and changes nothing when a number is not usable, a load sits on a
-hole, or the part or a piece of it is free to move or turn. Hold it in all three directions
+hole, or the part or a piece of it is free to move or turn, whatever the loads. Hold it in all three directions
 and against turning. `lowest_frequency` answers None for the same reasons. `hold`,
 `hold_side` and `push_side` answer false for a corner, side or axis that does not exist.
 
@@ -358,13 +358,15 @@ expect(beam.shift[3 * beam.corner(8, 0, 0) + 1]).to_equal(0.001)
 - Too long and thin to be worked out: refused, whichever end is held
    - Expected: long.settle() is false
    - Expected: long.shift[1] equals `0.0`
+- Also when its clamp is moved by 1 cm
+   - Expected: long.settle() is false
    - Expected: long.lowest_frequency(7800.0).is_none() is true
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 21 lines folded for reproduction.
+Runnable source: 24 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -388,6 +390,9 @@ for side in [ELASTIC_X_LOW, ELASTIC_X_HIGH]:
     long.push_side(1 - side, 1, 0.001)
     expect(long.settle()).to_equal(false)
     expect(long.shift[1]).to_equal(0.0)
+    step("Also when its clamp is moved by 1 cm")
+    long.hold_side(side, 1, 0.01)
+    expect(long.settle()).to_equal(false)
     expect(long.lowest_frequency(7800.0).is_none()).to_equal(true)
 ```
 
@@ -399,12 +404,14 @@ for side in [ELASTIC_X_LOW, ELASTIC_X_HIGH]:
 - at one more point. Of one material, and with a soft far end
    - Expected: door.settle() equals `stopped`
    - Expected: door.lowest_frequency(1000.0).is_some() equals `stopped`
+   - Expected: door.settle() equals `stopped`
+   - Expected: door.settle() equals `stopped`
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 13 lines folded for reproduction.
+Runnable source: 17 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -421,16 +428,29 @@ for soft in [1.0, 100.0, 200000.0]:
             door.add_weight(1000.0, 0.0, -9.81, 0.0)
             expect(door.settle()).to_equal(stopped)
             expect(door.lowest_frequency(1000.0).is_some()).to_equal(stopped)
+            for k in 0..2: door.hold(door.corner(0, 0, k), 1, 0.01)
+            expect(door.settle()).to_equal(stopped)
+            for d in 0..door.load.len(): door.load[d] = 0.0
+            expect(door.settle()).to_equal(stopped)
 ```
 
 </details>
 
 #### solves step by step as it does directly
 
+- Nor does it call a block solved that swings, also when its hinge is moved
+   - Expected: door.settle() is false
+   - Expected: door.settle_by_steps() is false
+- A post pressed by 1 mm, its second cell softer: right up to ten million times,
+- refused when ten thousand million times
+   - Expected: post.find_scale() is true
+   - Expected: post.settle_by_steps() equals `soft < 1.0e9`
+
+
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 11 lines folded for reproduction.
+Runnable source: 29 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -441,10 +461,28 @@ expect(beam.settle()).to_equal(true)
 val tip = 3 * beam.corner(4, 1, 1) + 1
 val direct = beam.shift[tip]
 for d in 0..beam.shift.len(): beam.shift[d] = 0.0
-expect(beam.find_rest()).to_be_greater_than(0.0)
-expect(beam.solve()).to_equal(true)
+expect(beam.settle_by_steps()).to_equal(true)
 expect(beam.iterations).to_be_greater_than(10)
 expect(near(beam.shift[tip], direct, 1.0e-7)).to_equal(true)
+step("Nor does it call a block solved that swings, also when its hinge is moved")
+for distance in [0.0, 0.01]:
+    val door = elastic_grid3d(2, 1, 1, 0.1, 0.03, 0.05, 2.0e11, 0.3).unwrap()
+    door.young[1] = 1.0e6
+    for k in 0..2:
+        for axis in 0..3: door.hold(door.corner(0, 0, k), axis, if axis == 1: distance else: 0.0)
+    door.add_weight(1000.0, 0.0, -9.81, 0.0)
+    expect(door.settle()).to_equal(false)
+    expect(door.settle_by_steps()).to_equal(false)
+step("A post pressed by 1 mm, its second cell softer: right up to ten million times,")
+step("refused when ten thousand million times")
+for soft in [1.0e7, 1.0e10]:
+    val post = elastic_grid3d(1, 4, 1, 0.1, 0.1, 0.1, 1.0e11, 0.0).unwrap()
+    post.young[1] = 1.0e11 / soft
+    for axis in 0..3: post.hold_side(ELASTIC_Y_LOW, axis, 0.0)
+    post.hold_side(ELASTIC_Y_HIGH, 1, -0.001)
+    expect(post.find_scale()).to_equal(true)
+    expect(post.settle_by_steps()).to_equal(soft < 1.0e9)
+    if soft < 1.0e9: expect(near(post.side_force(ELASTIC_Y_LOW, 1), 0.001 * 0.1 * 1.0e11 / soft, 0.001)).to_equal(true)
 ```
 
 </details>

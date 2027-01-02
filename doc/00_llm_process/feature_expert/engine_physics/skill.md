@@ -222,7 +222,8 @@ Template: `.spipe/spipe/doc/00_llm_process/template/feature_skill.md`
   above it. Gradients alone called a hinged, swinging block solved and refused sheet metal.
   The number of negative pivots shows whether a lower frequency exists; inverse iteration
   alone found a wrong mode.
-- `is_sure` refuses answers that rounding decides (swinging parts, very long or thin ones).
+- `is_sound` refuses parts where rounding decides (swinging, very long or thin), by scattered
+  forces and not by the answer: a moved support hides it there.
   A limit on single pivots was not enough: steel with a rubber end still swung.
 - Gel and rubber under large strain need another material law; this solver does not do them.
 - Manual and cases: `test/03_system/engine/physics_3d/elastic3d_manual_spec.spl`.
