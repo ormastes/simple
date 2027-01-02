@@ -20,7 +20,7 @@ How to let water slosh, pour and push with `Liquid3D`.
 | Category | Other |
 | Status | Active |
 | Source | `test/03_system/engine/physics_3d/liquid3d_manual_spec.spl` |
-| Updated | 2027-01-01 |
+| Updated | 2027-01-02 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -63,6 +63,10 @@ Measured with particles of 1 cm (paddle: 1.2 cm) in water 0.2 to 0.24 m deep:
 
 Coarse particles lose more. A splash takes energy out, as it does in water, but how much is
 not checked against measurements.
+
+The collapse of a water column is compared with measurements on its own page,
+`liquid3d_dam_break_manual_spec`: within 5% over the first five widths for a tall column, and
+the front of a low one runs up to 14% too fast far out.
 
 ## Compatibility and limitations
 
