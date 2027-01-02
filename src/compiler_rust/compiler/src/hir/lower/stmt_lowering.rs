@@ -5192,8 +5192,10 @@ impl Lowerer {
                     is_suspend: false,
                 };
                 let statements = self.lower_node(&Node::Let(binding), ctx)?;
-                if !f.generic_params.is_empty() {
-                    if let Some(slot) = ctx.lookup(&f.name) {
+                if let Some(slot) = ctx.lookup(&f.name) {
+                    ctx.nested_fn_param_names
+                        .insert(slot, f.params.iter().map(|p| p.name.clone()).collect());
+                    if !f.generic_params.is_empty() {
                         ctx.generic_function_slots.insert(slot);
                     }
                 }

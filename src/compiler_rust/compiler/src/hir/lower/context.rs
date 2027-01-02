@@ -141,6 +141,11 @@ pub(super) struct FunctionContext {
     pub stable_named_fn_locals: std::collections::HashSet<usize>,
     /// Parameter names of each known lambda local for named argument binding.
     pub fn_local_param_names: HashMap<usize, Vec<String>>,
+    /// Parameter names of locals declared directly by a nested `fn` statement
+    /// (not propagated to aliases). Per Decision 35, a nested `fn` called by
+    /// its own name stays bound by name, while lambdas and aliases refuse named
+    /// arguments with `[E-NAMED-ARG-FUNCTION-VALUE]`.
+    pub nested_fn_param_names: HashMap<usize, Vec<String>>,
     /// Immutable locals bound directly to a lambda whose body is an array
     /// literal: what proves each element's type (todo 1146,
     /// `closure_open_array_result_fits`), keyed by local slot (aliases look
@@ -228,6 +233,7 @@ impl FunctionContext {
             unproven_value_locals: std::collections::HashSet::new(),
             stable_named_fn_locals: std::collections::HashSet::new(),
             fn_local_param_names: HashMap::new(),
+            nested_fn_param_names: HashMap::new(),
             fn_local_array_proofs: HashMap::new(),
             lambda_return_expected: None,
             lambda_return_declared: false,
@@ -280,6 +286,7 @@ impl FunctionContext {
             unproven_value_locals: std::collections::HashSet::new(),
             stable_named_fn_locals: std::collections::HashSet::new(),
             fn_local_param_names: HashMap::new(),
+            nested_fn_param_names: HashMap::new(),
             fn_local_array_proofs: HashMap::new(),
             lambda_return_expected: None,
             lambda_return_declared: false,

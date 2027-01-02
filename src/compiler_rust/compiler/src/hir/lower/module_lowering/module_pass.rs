@@ -1133,6 +1133,7 @@ impl Lowerer {
                 };
                 self.globals.insert(s.name.clone(), ty);
                 self.local_globals.insert(s.name.clone());
+                self.module_value_globals.insert(s.name.clone());
                 if matches!(s.mutability, ast::Mutability::Immutable) {
                     self.immutable_globals.insert(s.name.clone());
                 } else {
@@ -1210,6 +1211,7 @@ impl Lowerer {
                 };
                 self.globals.insert(c.name.clone(), ty);
                 self.local_globals.insert(c.name.clone());
+                self.module_value_globals.insert(c.name.clone());
                 self.immutable_globals.insert(c.name.clone());
                 // Extract compile-time constant value from initializer.
                 // Float-typed consts store f64 bits (see Static branch above).
@@ -1329,6 +1331,7 @@ impl Lowerer {
                     };
                     self.globals.insert(n.clone(), ty);
                     self.local_globals.insert(n.clone());
+                    self.module_value_globals.insert(n.clone());
                     if matches!(l.mutability, ast::Mutability::Immutable) {
                         self.immutable_globals.insert(n.clone());
                     } else {
