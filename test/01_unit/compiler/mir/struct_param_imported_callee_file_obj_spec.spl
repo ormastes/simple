@@ -439,9 +439,13 @@ pub fn truly_fresh(p: PairVal, flag: bool) -> PairVal:
         expect(surfs_ok.surfaces[1].rsf_summary_digest_v1.len()).to_equal(64)
         expect(surfs_bad.surfaces[1].rsf_summary_digest_v1).to_equal("")
 
-        # Reuse-mode gate (`SIMPLE_FILE_WORKER_REUSE`): fail closed (`register_surface_rsf_harmless_rows_v1 == 0`).
+        # File-worker unit-reuse mode (`SIMPLE_FILE_WORKER_REUSE` / `SIMPLE_FILE_WORKER_INC_DIR`):
+        # admitted now that `file_worker_inc_iface_digest_for_text_v1` folds `rsf_summary_digest_v1`
+        # into the unit-reuse cache key and incremental rebuild planner.
         val prev_reuse = env_get_opt("SIMPLE_FILE_WORKER_REUSE")
+        val prev_inc_dir = env_get_opt("SIMPLE_FILE_WORKER_INC_DIR")
         env_set_process("SIMPLE_FILE_WORKER_REUSE", "/tmp/fake_reuse_manifest")
+        env_set_process("SIMPLE_FILE_WORKER_INC_DIR", "/tmp/fake_inc_dir")
         var reuse_hl = hirlowering_for_module("qty", surfs_ok)
         val reuse_hir = reuse_hl.lower_module(qty_m1)
         var reuse_ml = MirLowering.new(reuse_hir.symbols)
@@ -452,4 +456,33 @@ pub fn truly_fresh(p: PairVal, flag: bool) -> PairVal:
             env_set_process("SIMPLE_FILE_WORKER_REUSE", old_r)
         else:
             env_remove_process("SIMPLE_FILE_WORKER_REUSE")
-        expect(reuse_added).to_equal(0)
+        if val old_id = prev_inc_dir:
+            env_set_process("SIMPLE_FILE_WORKER_INC_DIR", old_id)
+        else:
+            env_remove_process("SIMPLE_FILE_WORKER_INC_DIR")
+        expect(reuse_added).to_be_greater_than(0)
+
+        # Unqualified / external-library reuse gates STILL fail closed (`== 0`).
+        val prev_lib_own = env_get_opt("SIMPLE_LIBRARY_UNIT_OWN_PATHS")
+        val prev_prelower = env_get_opt("SIMPLE_NATIVE_PRELOWER_CACHE")
+        env_set_process("SIMPLE_LIBRARY_UNIT_OWN_PATHS", "/tmp/fake_lib_own")
+        var lib_ml = MirLowering.new(reuse_hir.symbols)
+        lib_ml.use_build_settings(native_program_settings(false))
+        val lib_added = lib_ml.register_surface_rsf_harmless_rows_v1(
+            ["leaf"], ["step_delta"], [false], [MODULE_SURFACE_CALLEE_RSF_HARMLESS_V1])
+        if val old_lo = prev_lib_own:
+            env_set_process("SIMPLE_LIBRARY_UNIT_OWN_PATHS", old_lo)
+        else:
+            env_remove_process("SIMPLE_LIBRARY_UNIT_OWN_PATHS")
+        expect(lib_added).to_equal(0)
+
+        env_set_process("SIMPLE_NATIVE_PRELOWER_CACHE", "1")
+        var pre_ml = MirLowering.new(reuse_hir.symbols)
+        pre_ml.use_build_settings(native_program_settings(false))
+        val pre_added = pre_ml.register_surface_rsf_harmless_rows_v1(
+            ["leaf"], ["step_delta"], [false], [MODULE_SURFACE_CALLEE_RSF_HARMLESS_V1])
+        if val old_pl = prev_prelower:
+            env_set_process("SIMPLE_NATIVE_PRELOWER_CACHE", old_pl)
+        else:
+            env_remove_process("SIMPLE_NATIVE_PRELOWER_CACHE")
+        expect(pre_added).to_equal(0)

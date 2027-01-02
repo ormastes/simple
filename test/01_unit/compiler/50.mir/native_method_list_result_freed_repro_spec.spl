@@ -1,0 +1,36 @@
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_m6_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_arrays_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A native program frees the list that a method returned
+
+`native_method_list_result_never_freed_2027-01-02`: `fn get() -> [i64]: self.xs` hands out a copy. The caller of
+a function with that body freed the copy, the caller of a method never did.
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os, cwd_process, process_run_timeout}
+use test.helpers.native_program_run.{native_program_build, native_program_run_case}
+
+describe "the list that a method returned":
+    if host_os() != "linux":
+        skip("takes no more memory after 1.5 million rounds than after three", "the link line uses Linux linker flags")
+    else:
+        it "takes no more memory after 1.5 million rounds than after three":
+            val name = "native_method_list_result"
+            expect(native_program_build(file_read("test/fixtures/repro/goal_p2/{name}.spl"), name)).to_equal("")
+            # Read by index, by `len()`, by `for`, with a name; from a field, a field of a field, a list of lists, a
+            # local, a list built with `push`, another method; the loop or function left by continue, break, return, `?`.
+            val forms = [1, 2, 3, 4, 5, 7, 8, 10, 11, 12, 13, 15, 16, 17, 18, 19]
+            val three = ["12", "12", "24", "12", "12", "15", "6", "6", "9", "24", "30", "3", "4", "6", "63", "15"]
+            val many = ["6000000", "6000000", "12000000", "6000000", "6000000", "7500000", "3000000", "3000000",
+                "4500000", "12000000", "15000000", "1124999250000", "2000000", "3000000", "31500000", "7500000"]
+            val program = cwd_process() + "/build/test/native_program_run/{name}/main.exe"
+            var wrong: [text] = []
+            for i in 0..forms.len():
+                val form = forms[i]
+                val few = native_program_run_case(name, form * 10).trim()
+                if not few.starts_with("{form}: {three[i]} ["): wrong.push("form {form}: {few}")
+                val (out, err, rc) = process_run_timeout("sh", ["-c", "ulimit -v 60000; exec \"$0\" \"$1\"", program, (form * 10 + 1).to_text()], 60000)
+                if rc != 0 or not out.starts_with("{form}: {many[i]} ["): wrong.push("form {form}, many rounds: exit {rc} {out.trim()}")
+            expect(wrong.join("; ")).to_equal("")

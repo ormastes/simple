@@ -1,0 +1,49 @@
+# @cover src/lib/nogc_async_mut/engine/physics/joints3d.spl
+# @req REQ-SSPEC-UNIT
+"""
+# 3D Light-to-Turn Joint Chain Reproducer
+
+Reproducer for `physics_joints3d_unstable_light_to_turn_2027_01_02`:
+A chain of 5 bodies (1 kg, 0.5 m apart, ball joints halfway, inverse inertia
+1000 in all axes — matching a 5 cm solid sphere) released level at the default
+2 substeps and 120 Hz must remain bounded and finite instead of blowing up to
+thousands of m/s.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.engine.ids.{NodeId, RawHandle}
+use std.common.math.{math_sqrt}
+use std.nogc_async_mut.engine.physics.config.{default_physics_config_3d, Vec3}
+use std.nogc_async_mut.engine.physics.world3d.{PhysicsWorld3D}
+
+fn node(idx: i64) -> NodeId:
+    NodeId(raw: RawHandle.new(idx, 1))
+
+describe "PhysicsWorld3D light-to-turn joint chain reproducer":
+    it "keeps a 5-body inv_inertia=1000 chain stable at default 2 substeps and 120 Hz":
+        step("Release 5 bodies of 1 kg, 0.5 m apart, inv_inertia=1000, joints halfway for 3 s")
+        val dt = 1.0 / 120.0
+        var config = default_physics_config_3d()
+        config.gravity = Vec3(x: 0.0, y: -9.81, z: 0.0)
+        config.fixed_timestep = dt
+        config.sub_steps = 2
+        var world = PhysicsWorld3D.create(config)
+        val _ = world.add_static_body(node(1), 0.0, 0.0, 0.0)
+        for k in 0..5:
+            val id = 2 + k
+            val x = 0.25 + (k as f64) * 0.5
+            val b = world.add_dynamic_body(node(id), x, 0.0, 0.0, 1.0)
+            world.bodies.set_inverse_inertia(b, [1000.0, 1000.0, 1000.0, 0.0, 0.0, 0.0])
+            world.bodies.linear_damping[b] = 0.0
+            world.bodies.angular_damping[b] = 0.0
+            val _ = world.add_ball_joint(node(id - 1), node(id), (k as f64) * 0.5, 0.0, 0.0)
+        var max_v = 0.0
+        for _s in 0..360:
+            world.fixed_step(dt)
+            for k in 0..5:
+                val v = world.get_velocity(node(2 + k))
+                val sp = math_sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+                if sp != sp or sp > max_v:
+                    max_v = sp
+        expect(max_v == max_v).to_equal(true)
+        expect(max_v < 25.0).to_equal(true)
