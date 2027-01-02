@@ -1286,13 +1286,19 @@ impl MirLowering:
                     is_validated_text_slot = true
             case _: ()
         if is_validated_text_slot:
-            # Bug (stage2_mir_shard_flat_pool_text_len_minus1_2026_10_22):
+            # Bug (stage2_mir_shard_flat_pool_text_len_minus1_2026_10_22) and
+            # Bug (native_string_free_refuses_text_from_list_2026-12-31):
             # container `[text]` and `Dict<K, text>` storage holds registered
             # heap string handles (or unit-wrapped heap handles). Validate `raw`
-            # branchlessly against the string/unit registries before
-            # `rt_interp_cstr` so a freed heap string handle or absent sentinel
-            # (`RT_NIL = 3`, `0`) is masked to `0` (`NULL`, `rt_string_len == -1`)
-            # instead of falling through to `strlen` on freed memory.
+            # branchlessly against the string/unit registries so a freed heap
+            # string handle or absent sentinel (`RT_NIL = 3`, `0`) is masked to
+            # `0` (`NULL`, `rt_string_len == -1`) instead of falling through to
+            # `strlen` on freed memory. Preserve the validated tagged
+            # `RuntimeValue` handle via `Bitcast` to `Opaque("str")` instead of
+            # stripping it to a raw byte pointer via `rt_interp_cstr`, so
+            # identity-tagged consumers (`rt_string_free`, `rt_rc_*`) receive
+            # the tagged handle while `rt_string_free` continues to refuse raw
+            # byte pointers.
             var bvs = self.builder
             val str_eq_fn = MirOperand(kind: MirOperandKind.Const(
                 MirConstValue.Str("rt_string_eq"),
@@ -1311,15 +1317,9 @@ impl MirLowering:
             val valid_bit = bvs.emit_cast(mir_operand_copy(valid_bool), MirType.i64())
             val mask = bvs.emit_binop(MirBinOp.Sub, mir_operand_copy(zero_i64), mir_operand_copy(valid_bit), MirType.i64())
             val safe_raw = bvs.emit_binop(MirBinOp.BitAnd, mir_operand_copy(raw), mir_operand_copy(mask), MirType.i64())
-            val cstr_op = MirOperand(kind: MirOperandKind.Const(
-                MirConstValue.Str("rt_interp_cstr"),
-                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType(kind: MirTypeKind.Opaque("str")), is_variadic: false)))
-            ), call_origin: MirCallOrigin.Runtime)
-            val cstr_res = bvs.emit_call(cstr_op, [mir_operand_copy(safe_raw)], MirType(kind: MirTypeKind.Opaque("str")))
+            val str_local = bvs.emit_bitcast(mir_operand_copy(safe_raw), MirType(kind: MirTypeKind.Opaque("str")))
             self.builder = bvs
-            if val cstr_local = cstr_res:
-                return cstr_local
-            return safe_raw
+            return str_local
         if self.mir_type_is_str(result_type):
             # Check string types before Tuple([]): Str lowers to
             # Tuple([Ptr(U8), U64]) in MIR, which would otherwise fall into the
