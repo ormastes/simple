@@ -679,27 +679,46 @@ fn _fat32_free_lost_clusters(mut core: Fat32Core, search: Fat32Search) -> Result
     val limit = core.total_clusters.to_i64() + 2
     var used = _fat32_no_bits(limit)
     var linked = _fat32_no_bits(limit)
-    var cluster: i64 = 0
+    # The bits of eight clusters are collected in `uses` and `links` and stored at
+    # once: a store for each cluster took over a third of the time on a full table.
+    var uses: i64 = 0                # of the clusters from cluster / 8 * 8
+    var own: i64 = 4                 # the bit of `cluster` in `uses`
+    var place: i64 = 0               # `links` is the byte linked[place]
+    var links: i64 = 0
+    var cluster: i64 = 2
+    var at: i64 = 8                  # the first two entries belong to no cluster
     var sector = core.reserved_sectors.to_u64()
     while cluster < limit:
         val table = core._device_read_sector(sector)?
         sector = sector + 1u64
-        var at: i64 = 0
-        while at < table.len() and cluster < limit:
+        val rest = at + (limit - cluster) * 4
+        val end = if table.len() < rest: table.len() else: rest
+        while at < end:
             val next = table[at].to_i64() | (table[at + 1].to_i64() << 8) | (table[at + 2].to_i64() << 16) | ((table[at + 3].to_i64() & 0x0F) << 24)
             # 0x0FFFFFF7 is a bad cluster: nobody uses it.
-            if cluster >= 2 and next != 0 and next != 0x0FFFFFF7:
-                used[cluster / 8] = (used[cluster / 8].to_i64() | (1 << (cluster % 8))).to_u8()
+            if next != 0 and next != 0x0FFFFFF7:
+                uses = uses | own
                 if next < FAT32_EOC.to_i64():
                     if next < 2 or next >= limit:
                         return Ok(())
-                    val old = linked[next / 8].to_i64()
+                    if next / 8 != place:
+                        linked[place] = links.to_u8()
+                        place = next / 8
+                        links = linked[place].to_i64()
                     val bit = 1 << (next % 8)
-                    if (old & bit) != 0:
+                    if (links & bit) != 0:
                         return Ok(())
-                    linked[next / 8] = (old | bit).to_u8()
+                    links = links | bit
             at = at + 4
             cluster = cluster + 1
+            own = own << 1
+            if own == 256:
+                used[cluster / 8 - 1] = uses.to_u8()
+                uses = 0
+                own = 1
+        at = 0
+    linked[place] = links.to_u8()
+    used[cluster / 8] = uses.to_u8()
     var i = 0
     while i < used.len():
         val named = search.named[i].to_i64()

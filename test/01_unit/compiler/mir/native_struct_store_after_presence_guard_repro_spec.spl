@@ -1,0 +1,85 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLoweringStmts/assignments_v1.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+"""
+# A struct taken out of an option after a presence guard is a copy
+
+After `if o.is_none(): return` or inside `if o.?:` the type check lets `f = o` and `var f: S = o`
+pass. The local (or module global) then shared the struct with the option, and `f.a = ..` changed
+`o`. Stores into a field, a list slot and `push` stay covered here as well.
+"""
+
+# @tag: unit, compiler, native
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val PROGRAM = r"""struct S:
+    a: i64
+    b: i64
+struct H:
+    s: S
+    n: i64
+var g_s = S(a: 0, b: 0)
+fn maybe_s(i: i64) -> S?:
+    if i >= 0: Some(S(a: i, b: 1)) else: None
+fn after_none(o: S?, i: i64) -> i64:
+    var f = S(a: 0, b: 0)
+    if o.is_none(): return i
+    f = o
+    f.a = f.a + i
+    f.a
+fn in_guard(o: S?, i: i64) -> i64:
+    var f = S(a: 0, b: 0)
+    if o.?:
+        f = o
+        f.a = f.a + i
+    f.a
+fn bound(o: S?, i: i64) -> i64:
+    if o.is_none(): return i
+    var f: S = o
+    f.a = f.a + i
+    f.a
+fn field(o: S?, i: i64) -> i64:
+    var h = H(s: S(a: 0, b: 0), n: 1)
+    if o.is_none(): return i
+    h.s = o
+    h.s.a = h.s.a + i
+    h.s.a
+fn listed(o: S?, i: i64) -> i64:
+    var l = [S(a: 0, b: 0)]
+    if o.is_none(): return i
+    l[0] = o
+    l[0].a = l[0].a + i
+    l.push(o)
+    l[1].a = l[1].a + i
+    l[0].a + l[1].a
+fn global_store(o: S?, i: i64) -> i64:
+    if o.is_none(): return i
+    g_s = o
+    g_s.a = g_s.a + i
+    g_s.a
+fn main() -> i64:
+    val a = maybe_s(1)
+    val b = maybe_s(2)
+    val c = maybe_s(3)
+    val d = maybe_s(4)
+    val e = maybe_s(5)
+    val g = maybe_s(6)
+    print "{after_none(a, 10)} {if val x = a: x.a else: 0}"
+    print "{in_guard(b, 10)} {if val x = b: x.a else: 0}"
+    print "{bound(c, 10)} {if val x = c: x.a else: 0}"
+    print "{field(d, 10)} {if val x = d: x.a else: 0}"
+    print "{listed(e, 10)} {if val x = e: x.a else: 0}"
+    print "{global_store(g, 10)} {if val x = g: x.a else: 0}"
+    0
+"""
+
+describe "a struct local that a guarded option is stored into":
+    if host_os() != "linux":
+        skip("leaves the struct inside the option unchanged", "the link line uses Linux linker flags")
+    else:
+        it "leaves the struct inside the option unchanged":
+            expect(native_program_output(PROGRAM, "struct_store_after_guard")).to_equal("11 1\n12 2\n13 3\n14 4\n30 5\n16 6\n")

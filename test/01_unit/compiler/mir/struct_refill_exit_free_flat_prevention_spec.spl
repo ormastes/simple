@@ -1,0 +1,224 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/struct_refill_v2.spl
+"""
+# Flat struct-refill exit free prevention spec
+
+Owning bug: doc/08_tracking/bug/native_struct_refill_exit_frees_add_blocks_2026-12-31.md
+
+Prevents regressions of the branchless straight-line plain-struct release
+in `emit_struct_refill_exit_frees_v2` and `emit_free_refill_own_v2` across:
+1. 20 plain struct locals with 5 early returns executed natively under
+   `SIMPLE_MEM_HARDEN=1` and `MALLOC_PERTURB_=165` (taking early returns and
+   fall-through, plus repeated calls without leaking or corrupting memory).
+2. Early return BEFORE a planned local's `Let` (`own == 0, scope == 0`), where
+   `rt_object_release_ok(0) == 0` must turn `rt_free(0)` into a safe no-op.
+3. Returned plain struct local (`keep_lid >= 0`) on an early return vs returning
+   a sibling local (`keep_ptr != ret_ptr`), ensuring the returned struct survives
+   intact while the unreturned locals are freed.
+4. Returned holder struct (`h.s` field slot with `keep_lid = holder_lid`) across
+   early returns of `h` vs a different holder `h2`.
+5. Coexistence of plain struct slots with `#deep` nested struct slots in the
+   same function with early returns.
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_set, host_os}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{CompileOptions, CompileMode}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use test.helpers.native_program_run.{native_program_output}
+
+val FLAT_PREV_SOURCE = r"""struct S:
+    a: i64
+    b: i64
+
+struct H:
+    s: S
+    n: i64
+
+fn early_before_let(xs: [S], stop: i64) -> i64:
+    if stop == 1:
+        return 11
+    var f0 = S(a: 1, b: 2)
+    f0 = xs[0]
+    if stop == 2:
+        return f0.a + 20
+    var f1 = S(a: 3, b: 4)
+    f1 = xs[1]
+    f0.a + f1.a + f1.b
+
+fn pick_returned_local(xs: [S], which: i64) -> S:
+    var f0 = S(a: 0, b: 0)
+    f0 = xs[0]
+    f0.a = f0.a + 10
+    var f1 = S(a: 0, b: 0)
+    f1 = xs[1]
+    f1.b = f1.b + 20
+    if which == 0:
+        return f0
+    if which == 1:
+        return f1
+    S(a: f0.a + f1.a, b: f0.b + f1.b)
+
+fn pick_returned_holder(xs: [S], which: i64) -> H:
+    var h0 = H(s: S(a: 0, b: 0), n: 1)
+    h0.s = xs[0]
+    h0.s.a = h0.s.a + 5
+    var h1 = H(s: S(a: 0, b: 0), n: 2)
+    h1.s = xs[1]
+    h1.s.b = h1.s.b + 7
+    if which == 0:
+        return h0
+    if which == 1:
+        return h1
+    H(s: S(a: h0.s.a + h1.s.a, b: h0.s.b + h1.s.b), n: 3)
+
+fn mixed_plain_and_deep(xs: [S], hs: [H], which: i64) -> i64:
+    var p0 = S(a: 0, b: 0)
+    p0 = xs[0]
+    var p1 = S(a: 0, b: 0)
+    p1 = xs[1]
+    var d0 = H(s: S(a: 0, b: 0), n: 0)
+    d0 = hs[0]
+    d0.s.a = d0.s.a + p0.a
+    if which == 0:
+        return p0.a + d0.s.a
+    if which == 1:
+        return p1.b + d0.n
+    p0.a + p1.b + d0.s.a + d0.n
+
+fn big20_r5(xs: [S], i: i64) -> i64:
+    var t = 0
+    var f0 = S(a: i, b: 0); f0 = xs[0]; t = t + f0.a
+    var f1 = S(a: i, b: 1); f1 = xs[1]; t = t + f1.a
+    var f2 = S(a: i, b: 2); f2 = xs[2]; t = t + f2.a
+    var f3 = S(a: i, b: 3); f3 = xs[3]; t = t + f3.a
+    var f4 = S(a: i, b: 4); f4 = xs[4]; t = t + f4.a
+    var f5 = S(a: i, b: 5); f5 = xs[5]; t = t + f5.a
+    var f6 = S(a: i, b: 6); f6 = xs[6]; t = t + f6.a
+    var f7 = S(a: i, b: 7); f7 = xs[7]; t = t + f7.a
+    var f8 = S(a: i, b: 8); f8 = xs[8]; t = t + f8.a
+    var f9 = S(a: i, b: 9); f9 = xs[9]; t = t + f9.a
+    var f10 = S(a: i, b: 10); f10 = xs[10]; t = t + f10.a
+    var f11 = S(a: i, b: 11); f11 = xs[11]; t = t + f11.a
+    var f12 = S(a: i, b: 12); f12 = xs[12]; t = t + f12.a
+    var f13 = S(a: i, b: 13); f13 = xs[13]; t = t + f13.a
+    var f14 = S(a: i, b: 14); f14 = xs[14]; t = t + f14.a
+    var f15 = S(a: i, b: 15); f15 = xs[15]; t = t + f15.a
+    var f16 = S(a: i, b: 16); f16 = xs[16]; t = t + f16.a
+    var f17 = S(a: i, b: 17); f17 = xs[17]; t = t + f17.a
+    var f18 = S(a: i, b: 18); f18 = xs[18]; t = t + f18.a
+    var f19 = S(a: i, b: 19); f19 = xs[19]; t = t + f19.a
+    if t == 1000: return 0
+    if t == 1001: return 1
+    if t == 1002: return 2
+    if t == 1003: return 3
+    if t == 1004: return 4
+    t + i
+
+fn main() -> i64:
+    val xs = [
+        S(a: 1, b: 10), S(a: 2, b: 20), S(a: 3, b: 30), S(a: 4, b: 40), S(a: 5, b: 50),
+        S(a: 6, b: 60), S(a: 7, b: 70), S(a: 8, b: 80), S(a: 9, b: 90), S(a: 10, b: 100),
+        S(a: 11, b: 110), S(a: 12, b: 120), S(a: 13, b: 130), S(a: 14, b: 140), S(a: 15, b: 150),
+        S(a: 16, b: 160), S(a: 17, b: 170), S(a: 18, b: 180), S(a: 19, b: 190), S(a: 20, b: 200)
+    ]
+    val hs = [H(s: S(a: 30, b: 40), n: 9)]
+    val e1 = early_before_let(xs, 1)
+    val e2 = early_before_let(xs, 2)
+    val e3 = early_before_let(xs, 3)
+
+    val r0 = pick_returned_local(xs, 0)
+    val r1 = pick_returned_local(xs, 1)
+    val r2 = pick_returned_local(xs, 2)
+
+    val h0 = pick_returned_holder(xs, 0)
+    val h1 = pick_returned_holder(xs, 1)
+    val h2 = pick_returned_holder(xs, 2)
+
+    val m0 = mixed_plain_and_deep(xs, hs, 0)
+    val m1 = mixed_plain_and_deep(xs, hs, 1)
+    val m2 = mixed_plain_and_deep(xs, hs, 2)
+
+    var big_sum = 0
+    var iter = 0
+    while iter < 200:
+        big_sum = big_sum + big20_r5(xs, iter % 5)
+        iter = iter + 1
+
+    print "early={e1},{e2},{e3}"
+    print "ret_local={r0.a},{r0.b},{r1.a},{r1.b},{r2.a},{r2.b}"
+    print "ret_holder={h0.s.a},{h0.s.b},{h0.n},{h1.s.a},{h1.s.b},{h1.n},{h2.s.a},{h2.s.b},{h2.n}"
+    print "mixed={m0},{m1},{m2}"
+    print "big20={big_sum}"
+    print "orig={xs[0].a},{xs[0].b},{xs[1].a},{xs[1].b}"
+    0
+"""
+
+fn lower_flat_prev_aot(source: text) -> MirModule:
+    val ast = parse_full_frontend(source, "flat_prev.spl", "flat_prev", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("flat_prev.spl")
+    val hir = hir_lowering.lower_module(ast)
+    var options = CompileOptions.default()
+    options.mode = CompileMode.Aot
+    var lowering = MirLowering.new(hir.symbols)
+    lowering.use_release_passes(driver_mir_release_passes(options))
+    var closure: Dict<text, HirModule> = {}
+    closure["flat_prev"] = hir
+    lowering.prescan_module_struct_names(closure, "flat_prev")
+    lowering.prescan_literal_lend_closure_v1(closure)
+    lowering.lower_module(hir)
+
+fn fn_has_label(mir: MirModule, suffix: text, label: text) -> bool:
+    for f in mir.functions.values():
+        if f.name == suffix or f.name == "flat_prev." + suffix:
+            for blk in f.blocks:
+                if blk.label == Some(label):
+                    return true
+    false
+
+fn fn_block_count(mir: MirModule, suffix: text) -> i64:
+    for f in mir.functions.values():
+        if f.name == suffix or f.name == "flat_prev." + suffix:
+            return f.blocks.len()
+    -1
+
+val FLAT_PREV_MIR = lower_flat_prev_aot(FLAT_PREV_SOURCE)
+
+describe "flat struct-refill exit free prevention":
+    it "emits zero per-local check/scope branch blocks for plain-only functions":
+        for name in ["early_before_let", "pick_returned_local", "pick_returned_holder", "big20_r5"]:
+            expect(fn_has_label(FLAT_PREV_MIR, name, "struct_refill_exit_free")).to_equal(true)
+            expect(fn_has_label(FLAT_PREV_MIR, name, "struct_refill_exit_check")).to_equal(false)
+            expect(fn_has_label(FLAT_PREV_MIR, name, "struct_refill_exit_retchk")).to_equal(false)
+            expect(fn_has_label(FLAT_PREV_MIR, name, "struct_refill_exit_unscoped")).to_equal(false)
+            expect(fn_has_label(FLAT_PREV_MIR, name, "struct_refill_exit_scope")).to_equal(false)
+        expect(fn_block_count(FLAT_PREV_MIR, "big20_r5")).to_be_less_than(257)
+
+    it "keeps guarded exit-free blocks for deep slots coexisting with plain slots":
+        expect(fn_has_label(FLAT_PREV_MIR, "mixed_plain_and_deep", "struct_refill_exit_free")).to_equal(true)
+        expect(fn_has_label(FLAT_PREV_MIR, "mixed_plain_and_deep", "struct_refill_exit_check")).to_equal(true)
+
+    it "executes early returns, returned locals/holders, mixed deep, and 20x5 natively under SIMPLE_MEM_HARDEN=1":
+        if host_os() == "windows":
+            expect(true).to_equal(true)
+        else:
+            env_set("SIMPLE_MEM_HARDEN", "1")
+            env_set("MALLOC_PERTURB_", "165")
+            val out = native_program_output(FLAT_PREV_SOURCE, "flat_prev")
+            expect(out).to_contain("early=11,21,23")
+            expect(out).to_contain("ret_local=11,10,2,40,13,50")
+            expect(out).to_contain("ret_holder=6,10,1,2,27,2,8,37,3")
+            expect(out).to_contain("mixed=32,29,61")
+            expect(out).to_contain("big20=42400")
+            expect(out).to_contain("orig=1,10,2,20")

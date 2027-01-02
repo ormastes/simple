@@ -1,0 +1,95 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLoweringStmts/assignments_v1.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+"""
+# Values that leave a guarded option: returned, captured, in a list, in a loop, of a class
+
+The copy covers a nested struct and a text, outlives its function through a return, a list and a
+closure, and is made anew in each round of a loop without unbounded memory growth. A class keeps
+its reference: both names see the write. An absent option still takes the guard.
+"""
+
+# @tag: unit, compiler, native
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val PROGRAM = r"""extern fn rt_process_hwm_kib() -> i64
+struct In:
+    v: i64
+struct S:
+    a: i64
+    t: text
+    i: In
+class K:
+    a: i64
+fn mk(i: i64) -> S?:
+    if i >= 0: Some(S(a: i, t: "t{i}", i: In(v: i * 2))) else: None
+fn mkk(i: i64) -> K?:
+    if i >= 0: Some(K(a: i)) else: None
+fn keep(o: S?) -> S:
+    var f = S(a: 0, t: "", i: In(v: 0))
+    if o.is_none(): return f
+    f = o
+    f.i.v = f.i.v + 100
+    f
+fn bind(o: S?) -> S:
+    if o.is_none(): return S(a: 0, t: "", i: In(v: 0))
+    var f: S = o
+    f.i.v = f.i.v + 100
+    f
+fn klass(o: K?) -> i64:
+    var k = K(a: 0)
+    if o.is_none(): return 0
+    k = o
+    k.a = k.a + 1
+    var m: K = o
+    m.a = m.a + 1
+    k.a
+fn loop_sum(n: i64) -> i64:
+    var f = S(a: 0, t: "", i: In(v: 0))
+    var sum = 0
+    for i in 0..n:
+        val o = mk(i)
+        if o.is_none(): return -1
+        f = o
+        f.a = f.a + 1
+        val again: S = o
+        sum = sum + f.a - again.a
+    sum + f.i.v
+fn loop_reuse(o: S?, n: i64) -> i64:
+    var f = S(a: 0, t: "", i: In(v: 0))
+    var sum = 0
+    for i in 0..n:
+        if o.is_none(): return -1
+        f = o
+        f.a = f.a + 1
+        val again: S = o
+        sum = sum + f.a - again.a
+    sum + f.i.v
+fn main() -> i64:
+    val o = mk(3)
+    val x = keep(o)
+    val y = bind(o)
+    var held = [x, y]
+    val get = \: held[1].i.v
+    print "{x.i.v} {y.i.v} {x.t} {if val s = o: s.i.v else: 0} {get()}"
+    val k = mkk(5)
+    print "{klass(k)} {if val c = k: c.a else: 0}"
+    print "{loop_sum(6000)}"
+    print "{keep(None).a} {bind(mk(-1)).a}"
+    val hwm_before = rt_process_hwm_kib()
+    val reused = loop_reuse(o, 200000)
+    val hwm_after = rt_process_hwm_kib()
+    print "{reused} {if val s = o: s.a else: 0} bounded={hwm_after - hwm_before < 4096}"
+    0
+"""
+
+describe "a struct copied out of a guarded option":
+    if host_os() != "linux":
+        skip("keeps its own value wherever it goes, and a class stays shared", "the link line uses Linux linker flags")
+    else:
+        it "keeps its own value wherever it goes, and a class stays shared":
+            expect(native_program_output(PROGRAM, "struct_store_after_guard_prev")).to_equal("106 106 t3 6 106\n7 7\n17998\n0 0\n200006 3 bounded=true\n")

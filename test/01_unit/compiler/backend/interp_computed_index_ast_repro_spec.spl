@@ -20,6 +20,7 @@ use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirCallArg}
 use compiler.backend.backend_types.{BackendResult, BackendError, Value}
 use compiler.backend.env.{Environment, EvalContext}
 use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.interpreter_calls.{interp_copyout_pin_candidate}
 use compiler.backend.interpreter_places.{interp_hir_expr_with_kind}
 use compiler.driver.driver_compiler_type.{driver_ir_shm_policy_load_v1}
 
@@ -176,3 +177,24 @@ describe "Wave 5 repro: interp_hir_expr_with_kind and non-mutating AST helpers":
     it "re-evaluates computed index me-receiver across loop iterations in InterpreterBackendImpl":
         val src = "struct Box:\n    v: i64\n\nimpl Box:\n    me set(x: i64):\n        self.v = x\n\nvar r_idx: i64 = 0\n\nfn next_box() -> i64:\n    val cur = r_idx\n    r_idx = r_idx + 1\n    cur\n\nfn main() -> i64:\n    var boxes = [Box(v: 1), Box(v: 2), Box(v: 3)]\n    var i = 0\n    while i < 3:\n        boxes[next_box()].set((i + 1) * 7)\n        i = i + 1\n    boxes[0].v * 10000 + boxes[1].v * 100 + boxes[2].v\n"
         expect(repro_run_int(src)).to_equal(71421)
+
+    it "interp_copyout_pin_candidate skips plain var and 1-or-2-level field chains but keeps indexed/call roots":
+        val sp = Span.empty()
+        val ty = HirType(kind: HirTypeKind.Unit, span: sp)
+        val v = HirExpr(kind: HirExprKind.NamedVar(SymbolId.new(1), "h"), has_type_: false, type_: ty, span: sp)
+        val f1 = HirExpr(kind: HirExprKind.Field(v, "c", None), has_type_: false, type_: ty, span: sp)
+        val f2 = HirExpr(kind: HirExprKind.Field(f1, "inner", None), has_type_: false, type_: ty, span: sp)
+        val f3 = HirExpr(kind: HirExprKind.Field(f2, "deep", None), has_type_: false, type_: ty, span: sp)
+        val ix = HirExpr(kind: HirExprKind.Index(v, HirExpr(kind: HirExprKind.IntLit(0, None), has_type_: false, type_: ty, span: sp)), has_type_: false, type_: ty, span: sp)
+        val f_ix = HirExpr(kind: HirExprKind.Field(ix, "v", None), has_type_: false, type_: ty, span: sp)
+        val f_f_ix = HirExpr(kind: HirExprKind.Field(f_ix, "w", None), has_type_: false, type_: ty, span: sp)
+        val unw = HirExpr(kind: HirExprKind.Unwrap(v), has_type_: false, type_: ty, span: sp)
+
+        expect(interp_copyout_pin_candidate(v)).to_equal(false)
+        expect(interp_copyout_pin_candidate(f1)).to_equal(false)
+        expect(interp_copyout_pin_candidate(f2)).to_equal(false)
+        expect(interp_copyout_pin_candidate(f3)).to_equal(true)
+        expect(interp_copyout_pin_candidate(ix)).to_equal(true)
+        expect(interp_copyout_pin_candidate(f_ix)).to_equal(true)
+        expect(interp_copyout_pin_candidate(f_f_ix)).to_equal(true)
+        expect(interp_copyout_pin_candidate(unw)).to_equal(true)

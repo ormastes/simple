@@ -67,6 +67,27 @@ impl K:
         hit()
         2
 
+fn inc(x: i64) -> i64:
+    x + 1
+
+fn twice(x: i64) -> i64:
+    var y = inc(x)
+    y = inc(y)
+    y
+
+fn in_block(x: i64) -> i64:
+    val y = if x > 0:
+        bump(x)
+    else:
+        0
+    y
+
+fn via_known(x: i64) -> i64:
+    inc(bump(x))
+
+fn by_equality(x: i64) -> i64:
+    if K(k: x) == K(k: 1): 1 else: 0
+
 fn bump(x: i64) -> i64:
     hit()
     x
@@ -97,6 +118,10 @@ const SHAPES: &[(&str, &str)] = &[
 /// the text, and two that call it plainly.
 const HIDDEN: &[(&str, &str)] = &[
     ("map_named", "val y = xs.map(bump)"),
+    ("map_via_known", "val y = xs.map(via_known)"),
+    ("map_in_block", "val y = xs.map(in_block)"),
+    ("map_by_equality", "val y = xs.map(by_equality)"),
+    ("map_lambda_known", "val y = xs.map(\\q: inc(bump(q)))"),
     ("map_param", "val y = xs.map(f)"),
     ("map_lambda", "val y = xs.map(\\q: bump(q))"),
     ("map_local", "val g = bump; val y = xs.map(g)"),
@@ -123,6 +148,8 @@ const PLAIN: &[(&str, &str)] = &[
     ("text", "val y = \"{xs[0]} a\".len()"),
     ("tuple", "val y = (1, \"a\") == (1, \"b\")"),
     ("structs", "val y = ks.len()"),
+    ("map_known", "val y = xs.map(inc)"),
+    ("map_known_calls", "val y = xs.map(twice)"),
     ("struct_equality", "val y = h.s == h.s"),
     ("struct_lookup", "val y = h.xs.contains(h.s)"),
     ("enum_equality", "val y = Kind.A == h.kind"),

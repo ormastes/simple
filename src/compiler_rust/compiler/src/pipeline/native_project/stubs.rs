@@ -181,6 +181,7 @@ fn is_unstubbable_core_runtime_symbol(sym: &str) -> bool {
             | "rt_enum_box_free"
             | "rt_option_release_local"
             | "rt_enum_release_fresh"
+            | "rt_allocation_owner_identity_v1"
             | "rt_option_float_bits"
             | "rt_option_float_pack"
             | "rt_option_float_tag"

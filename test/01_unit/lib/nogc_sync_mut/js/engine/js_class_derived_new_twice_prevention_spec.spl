@@ -1,0 +1,41 @@
+# @cover src/lib/nogc_sync_mut/js/engine/interpreter_string_methods.spl
+# @cover src/lib/nogc_sync_mut/js/engine/interpreter_eval.spl
+# Prevention for js_class_derived_new_twice_step_limit_2026-12-31.
+# Verifies multi-level empty derived chains, repeated construction in loops,
+# accurate memory_units_used / steps_remaining accounting, and step-limit enforcement.
+
+use std.spec.{describe, it, expect}
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.nogc_sync_mut.js.engine.runtime.{JsRuntime}
+
+fn run_js(source: text) -> text:
+    var rt = JsRuntime.new_browser(JsLogger.new("js-derived-new-prev", LogLevel.Error))
+    match rt.eval(source):
+        Ok(JsValue.String(s)): s
+        Ok(other): "not a string: {other}"
+        Err(e): "Error: {e}"
+
+describe "JS derived class empty constructor budget accounting (prevention)":
+    it "constructs a 3-level empty derived class chain repeatedly in a loop":
+        val src = "(function()\{\nclass A \{ m() \{ return 1; \} \}\nclass B extends A \{\}\nclass C extends B \{\}\nlet total = 0;\nfor (let i = 0; i < 20; i++) \{\n  let c = new C();\n  if (c instanceof A && c instanceof B && c instanceof C) \{\n    total = total + c.m();\n  \}\n\}\nreturn String(total);\n\})()"
+        expect(run_js(src)).to_equal("20")
+
+    it "never inflates steps_remaining or drives memory_units_used negative":
+        var rt = JsRuntime.new_browser(JsLogger.new("js-derived-new-budget", LogLevel.Error))
+        val initial_steps = rt.interpreter.script_budget.steps_remaining
+        val src = "(function()\{\nclass A \{ m() \{ return 1; \} \}\nclass B extends A \{\}\nlet a = new B();\nlet b = new B();\nlet c = new B();\nreturn [a instanceof A, b.m(), c.m()].join();\n\})()"
+        match rt.eval(src):
+            Ok(JsValue.String(s)): expect(s).to_equal("true,1,1")
+            Ok(other): expect("not a string: {other}").to_equal("true,1,1")
+            Err(e): expect("Error: {e}").to_equal("true,1,1")
+        expect(rt.interpreter.script_budget.steps_remaining <= initial_steps).to_equal(true)
+        expect(rt.interpreter.script_budget.memory_units_used >= 0).to_equal(true)
+
+    it "still enforces the step limit on an unbounded loop constructing derived classes":
+        var rt = JsRuntime.new_browser(JsLogger.new("js-derived-new-limit", LogLevel.Error))
+        rt.interpreter.script_budget.step_limit = 500
+        rt.interpreter.script_budget.steps_remaining = 500
+        val src = "(function()\{\nclass A \{\}\nclass B extends A \{\}\nwhile (true) \{ new B(); \}\n\})()"
+        match rt.eval(src):
+            Ok(v): expect("unexpected ok: {v}").to_equal("step limit error")
+            Err(e): expect("{e}").to_contain("step limit")

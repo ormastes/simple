@@ -17,6 +17,7 @@ use compiler.hir.function_cold_attrs_v1.{cold_has_vhdl_metadata_v1, cold_has_exp
 use compiler.mir._MirLowering.returned_struct_free_v1.*
 use compiler.mir._MirLowering.returned_struct_free_arrays_v1.*
 use compiler.mir._MirLowering.returned_struct_free_objects_v1.*
+use compiler.mir._MirLowering.returned_struct_free_m6_v1.*
 use compiler.mir._MirLowering.returned_struct_owner_token_v1.*
 use compiler.mir._MirLowering.returned_struct_loop_copy_v1.*
 use compiler.mir._MirLowering.struct_refill_v2.*
@@ -1041,7 +1042,9 @@ impl MirLowering:
         self.receiver_lend_layouts = {}
         self.rsf_body_flags_cache = {}
         self.rsf_harmless_fns = {}
+        self.rsf_harmless_fn_sigs = {}
         self.rsf_module_fn_index = {}
+        self.rsf_xmod_body_audit_state = 0
         # Aspect rules no longer block release: advice takes zero arguments,
         # `around` is rejected by checked placement, denying Result advices
         # renew stored Err via AdviceDenial.ReturnNewErr, non-Result denials
@@ -1767,6 +1770,7 @@ impl MirLowering:
         var layout = self.rsf_fresh_ctor_layout_key_v1(init_expr)
         var bind_param = -1
         var is_rc3_place_copy = false
+        var is_m6_val_index_copy = false
         val rc3_here = (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3"
         if layout == "":
             # `val x = m` of a by-value, non-`mut` parameter of the local's own value-struct type
@@ -1776,12 +1780,13 @@ impl MirLowering:
             if bind_param >= 0:
                 layout = self.rsf_param_layout_v1(fn_, bind_param)
                 if layout == "":
-                    return
-                var ix_ref = ix
-                ix_ref.ensure_v1(fn_.body)
-                if rsf_ix_has_lambda_v1(ix):
-                    return
-            elif rc3_here and rsf_is_place_expr_v1(init_expr):
+                    bind_param = -1
+                else:
+                    var ix_ref = ix
+                    ix_ref.ensure_v1(fn_.body)
+                    if rsf_ix_has_lambda_v1(ix):
+                        return
+            if layout == "" and rc3_here and rsf_is_place_expr_v1(init_expr):
                 layout = self.rsf_resolve_let_struct_layout_rc3_v1(fn_, stmt, sid, init_expr)
                 if layout == "":
                     return
@@ -1790,7 +1795,25 @@ impl MirLowering:
                 if rsf_ix_has_lambda_v1(ix):
                     return
                 is_rc3_place_copy = true
-            else:
+            elif layout == "" and not self.symbol_is_reassignable(sid) and self.m6_value_ownership_enabled_v1() and not self.m6_in_pointer_identity_context_v1() and (self.rsf_expr_may_produce_container_struct_v4(init_expr) or (rsf_let_type_present_v1(stmt.kind) and rsf_is_place_expr_v1(init_expr))):
+                layout = self.rsf_expr_value_struct_layout_v3(fn_, init_expr)
+                if layout == "":
+                    layout = self.rsf_resolve_let_struct_layout_rc3_v1(fn_, stmt, sid, init_expr)
+                if layout == "":
+                    layout = self.rsf_infer_container_index_layout_v4(fn_, init_expr)
+                if layout == "" or (not self.rsf_elem_struct_only_scalar_or_text_v1(layout) and not self.rsf_struct_deep_refill_ok_v2(layout, 0, [])):
+                    return
+                var ix_ref = ix
+                ix_ref.ensure_v1(fn_.body)
+                if rsf_ix_has_lambda_v1(ix):
+                    return
+                if rsf_is_place_expr_v1(init_expr) and (not rsf_let_type_present_v1(stmt.kind) or self.rsf_let_type_matches_v1(rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1()), layout)) and self.rsf_reads_end_before_writes_v1(fn_, blk, stmt_index, sid, layout, ix):
+                    self.struct_refill_own["{sid}#m6_val_borrow"] = 1
+                    return
+                if not self.rsf_elem_struct_only_scalar_or_text_v1(layout) and not self.rsf_deep_refill_uses_safe_v4(fn_, ix, sid, layout).0:
+                    return
+                is_m6_val_index_copy = true
+            elif layout == "":
                 return
         if rsf_let_type_present_v1(stmt.kind):
             val declared: HirType = rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1())
@@ -1834,6 +1857,10 @@ impl MirLowering:
             self.literal_bind_params[sid] = bind_param
         elif is_rc3_place_copy:
             _rsf_rc3_place_copy_lets_v1[sid] = true
+        elif is_m6_val_index_copy:
+            self.struct_refill_own["{sid}#m6_val_copy_let"] = 1
+            if not self.rsf_elem_struct_only_scalar_or_text_v1(layout):
+                self.struct_refill_own["{sid}#m6_val_copy_deep"] = 1
 
     fn rsf_bind_param_sid_v1(fn_: HirFunction, init_expr: HirExpr) -> i64:
         """Symbol of the by-value, non-`mut` parameter `init_expr` bare-names, else -1 (seed `bind_param`)."""
@@ -1884,7 +1911,7 @@ impl MirLowering:
             if _rsf_rc3_struct_overwrite_inner_v1.has(sym_id):
                 _rsf_rc3_struct_overwrite_inner_v1[sym_id] = rsf_intersect_indices_v1(
                     _rsf_rc3_struct_overwrite_inner_v1[sym_id], actual_copied_tree)
-        if _rsf_rc3_place_copy_lets_v1.has(sym_id):
+        if _rsf_rc3_place_copy_lets_v1.has(sym_id) or self.struct_refill_own.contains("{sym_id}#m6_val_copy_let"):
             return copied
         var from_param = -1
         if self.literal_bind_params.has(sym_id):
@@ -1911,7 +1938,7 @@ impl MirLowering:
         # One mechanism per slot: the todo-611 object release or returned-struct release owns a slot it already admitted.
         if self.literal_object_release_syms.has(sym_id) or self.factory_object_release_syms.has(sym_id) or self.returned_struct_release_syms.has(sym_id):
             return
-        if self.literal_bind_params.has(sym_id) or _rsf_rc3_place_copy_lets_v1.has(sym_id):
+        if self.literal_bind_params.has(sym_id) or _rsf_rc3_place_copy_lets_v1.has(sym_id) or self.struct_refill_own.contains("{sym_id}#m6_val_copy_let"):
             # `val x = m` / place copy: released only when this Let really deep-copied the source.
             if not bind_copied:
                 return
@@ -2896,160 +2923,4 @@ impl MirLowering:
                 ""
             case HirExprKind.NilLit: "None"
             case _: ""
-
-    fn rsf_def_returns_fresh_wrapped_v1(fn_def: HirFunction, enum_name: text, layout: text) -> bool:
-        """Every result is `Ok(S)` / `Some(S)` with S fresh (twin of seed def_returns_fresh_wrapped),
-        any `Err(..)` (its payload is never freed: the release is variant-gated) or `None`."""
-        if not self.rsf_def_shape_eligible_v1(fn_def):
-            return false
-        val leaves_opt = rsf_collect_return_leaves_v1(fn_def.body)
-        val leaves = leaves_opt ?? []
-        if leaves.len() == 0:
-            return false
-        val payload_name = if enum_name == "Option": "Some" else: "Ok"
-        var payloads: [HirExpr] = []
-        for leaf in leaves:
-            val ctor = self.rsf_wrapper_ctor_name_v1(leaf)
-            if ctor == payload_name:
-                match leaf.kind:
-                    case HirExprKind.Call(_, args, _):
-                        payloads.push(args[0].value)
-                    case _: return false
-            elif ctor == "Err" and enum_name == "Result":
-                ()
-            elif ctor == "None" and enum_name == "Option":
-                ()
-            else:
-                return false
-        if payloads.len() == 0:
-            return false
-        self.rsf_leaves_fresh_struct_v1(fn_def, payloads, layout)
-
-    me compute_fresh_wrapped_returns_v1(module: HirModule):
-        """Functions whose every result is a fresh Result/Option around a fresh struct block
-        (twin of seed `compute_fresh_wrapped_returns`)."""
-        self.fresh_wrapped_returns = {}
-        self.fresh_wrapped_enum = {}
-        val fn_values: [HirFunction] = module.functions.values()
-        var bad_names: Dict<text, bool> = {}
-        var bad_links: Dict<text, bool> = {}
-        var cand_layout: Dict<text, text> = {}
-        var cand_enum: Dict<text, text> = {}
-        var candidate_links: [text] = []
-        var fi = 0
-        while fi < fn_values.len():
-            val fn_opt: HirFunction? = fn_values[fi]
-            fi = fi + 1
-            if val fn_def = fn_opt:
-                val bare_name = fn_def.name
-                val link_name = self.provider_callable_symbol_name(fn_def.symbol, bare_name)
-                if not rsf_name_eligible_v1(bare_name) or self.global_symbol_ids.contains(fn_def.symbol.id):
-                    bad_names[bare_name] = true
-                    bad_links[link_name] = true
-                    continue
-                val enum_name = self.rsf_wrapped_enum_name_v1(fn_def.return_type)
-                var layout = ""
-                if enum_name != "":
-                    layout = self.rsf_value_struct_layout_key_v1(self.rsf_wrapped_parts_v1(fn_def.return_type)[0])
-                if layout == "" or not self.rsf_def_returns_fresh_wrapped_v1(fn_def, enum_name, layout):
-                    bad_names[bare_name] = true
-                    bad_links[link_name] = true
-                    continue
-                if cand_layout.has(link_name):
-                    if cand_layout[link_name] != layout or cand_enum[link_name] != enum_name:
-                        bad_names[bare_name] = true
-                        bad_links[link_name] = true
-                else:
-                    cand_layout[link_name] = layout
-                    cand_enum[link_name] = enum_name
-                    candidate_links.push(link_name)
-                    candidate_links.push(bare_name)
-        var ci = 0
-        while ci + 1 < candidate_links.len():
-            val link_name = candidate_links[ci]
-            val bare_name = candidate_links[ci + 1]
-            ci = ci + 2
-            if not bad_names.has(bare_name) and not bad_links.has(link_name):
-                self.fresh_wrapped_returns[link_name] = cand_layout[link_name]
-                self.fresh_wrapped_enum[link_name] = cand_enum[link_name]
-
-    me rsf_def_wrapped_inner_indices_v1(fn_def: HirFunction, enum_name: text, layout: text) -> [i64]:
-        """Inner indices common to every Ok/Some payload leaf (twin of seed `compute_fresh_inner_fields(.., Some(wrapped))`);
-        Err / None leaves carry no block."""
-        val leaves_opt = rsf_collect_return_leaves_v1(fn_def.body)
-        val payload_name = if enum_name == "Option": "Some" else: "Ok"
-        var payloads: [HirExpr] = []
-        for leaf in leaves_opt ?? []:
-            if self.rsf_wrapper_ctor_name_v1(leaf) == payload_name:
-                match leaf.kind:
-                    case HirExprKind.Call(_, args, _):
-                        payloads.push(args[0].value)
-                    case _: return []
-        if payloads.len() == 0:
-            return []
-        self.rsf_leaves_inner_indices_v1(fn_def, payloads, layout)
-
-    me compute_fresh_wrapped_inner_v1(module: HirModule):
-        """Inline value-struct fields only a fresh wrapped result's payload block holds."""
-        self.fresh_wrapped_inner = {}
-        if self.fresh_wrapped_returns.len() == 0:
-            return
-        val fn_values: [HirFunction] = module.functions.values()
-        var acc: Dict<text, [i64]> = {}
-        var rejected: Dict<text, bool> = {}
-        var order: [text] = []
-        var fi = 0
-        while fi < fn_values.len():
-            val fn_opt: HirFunction? = fn_values[fi]
-            fi = fi + 1
-            if val fn_def = fn_opt:
-                val link_name = self.provider_callable_symbol_name(fn_def.symbol, fn_def.name)
-                if not self.fresh_wrapped_returns.has(link_name) or rejected.has(link_name):
-                    continue
-                val idxs = self.rsf_def_wrapped_inner_indices_v1(fn_def, self.fresh_wrapped_enum[link_name], self.fresh_wrapped_returns[link_name])
-                val merged = if acc.has(link_name): rsf_intersect_indices_v1(acc[link_name], idxs) else: idxs
-                if merged.len() == 0:
-                    rejected[link_name] = true
-                else:
-                    if not acc.has(link_name):
-                        order.push(link_name)
-                    acc[link_name] = merged
-        for link_name in order:
-            if not rejected.has(link_name):
-                self.fresh_wrapped_inner[link_name] = acc[link_name]
-
-    me rsf_ix_unwrap_chains_all_scalar_v1(ix: RsfBodyIndexV1, target_id: i64, root_layout: text) -> bool:
-        """Every `target.unwrap().f1..fn` chain in the body ends in a primitive scalar (twin of
-        seed `wrapped_mentions_are_scalar_reads`)."""
-        val n = ix.kind.len()
-        var i = 0
-        while i < n:
-            if ix.kind[i] == RSF_IX_FIELD_V1 and ix.aux[i] == target_id:
-                val field_node: HirNode = ix.nodes[i]
-                match field_node:
-                    case HirNode.Expr(field_expr):
-                        if not self.rsf_field_chain_ends_scalar_v1(field_expr, root_layout):
-                            return false
-                    case _: ()
-                i = ix.end[i]
-            else:
-                i = i + 1
-        true
-
-    fn rsf_let_type_wrapped_ok_v1(ht: HirType, layout: text) -> bool:
-        """Case (b) annotation check for a wrapped local: Infer, or the same wrapper over `layout`."""
-        match ht.kind:
-            case HirTypeKind.Infer(_, _): return true
-            case _: ()
-        val parts = self.rsf_wrapped_parts_v1(ht)
-        parts.len() > 0 and self.rsf_value_struct_layout_key_v1(parts[0]) == layout
-
-    # ------------------------------------------------------------------
-    # Fresh arrays of structs (twin of seed #14275 `fresh_array_returns`,
-    # `array_locals`, `discarded_array_calls`, `emit_fresh_array_release`).
-    # A local bound to an array literal / a plain call of a fresh-array
-    # function that dies without escaping is released: the array buffer
-    # through `rt_array_free` and, when every element is provably a block
-    # the array alone holds, each element's outer block first.
-    # ------------------------------------------------------------------
 

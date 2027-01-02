@@ -1,0 +1,301 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/struct_refill_v2.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/assignments_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_arrays_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_structs_v1.spl
+"""
+# Step Four struct-store refill and release reproducer spec
+
+Owning bug: doc/08_tracking/bug/native_struct_store_leaks_old_block_2026-12-30.md
+
+Resolves the two Step Three soundness blockers (`blk_dict_shallow_copy_v3` and
+`blk_index_elem_borrow_v3`) in MIR lowering and native LLVM execution under
+`SIMPLE_MEM_HARDEN=1` and `mallopt(M_PERTURB, 165)`:
+1. Deep value-struct cloning in `emit_copy_dict_value_v4` enables in-place
+   `d[k] = e` refill (`dict_s4_refill`) and exit-free (`owned_dict_s4_free_do`,
+   `struct_refill_s4_exit_free`) on copied/passed/reassigned `Dict<K, Struct>`
+   locals, plus `field_s4_refill` on fields holding `Dict<K, Struct>` (`SDictS`).
+2. Copy-on-read + scope-exit release (`rsf_should_copy_val_container_record_v4`,
+   `#m6_val_copy_let`) for non-recursive value-struct element reads (`val b = xs[i]`,
+   `val b = d[k]`) enables in-place refill and release on element-borrowed
+   `[Struct]` / `Dict<K, Struct>` locals (`arr_s4_refill`, `sarr_s4_elems_free_body`,
+   `dict_s4_refill`) and `#deep4` structs (`struct_deep_s4_refill`). A store through a
+   `mut` list or dict parameter is not in place: the caller may still hold the element.
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_set}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{CompileOptions, CompileMode}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use test.helpers.native_program_run.{native_program_output}
+
+val STEP4_MIR_SOURCE = r"""struct S:
+    a: i64
+    b: i64
+
+struct SArr:
+    items: [S]
+    n: i64
+
+struct SDict:
+    m: Dict<text, i64>
+    n: i64
+
+struct SDictS:
+    m: Dict<text, S>
+    n: i64
+
+class DictBox:
+    var ds: SDictS
+
+impl DictBox:
+    me set_ds(x: SDictS):
+        self.ds = x
+
+fn peek_list(xs: [S]) -> i64: xs.len()
+fn peek_dict(d: Dict<text, S>) -> i64: d.len()
+fn peek_sdict(m: Dict<text, i64>) -> i64: m.len()
+
+fn copied_dict_store(e: S) -> i64:
+    var d1: Dict<text, S> = {"k": S(a: 1, b: 2)}
+    var d2 = d1
+    d1["k"] = e
+    d2["k"] = e
+    d1["k"].a + d2["k"].a
+
+fn passed_dict_store(e: S) -> i64:
+    var d: Dict<text, S> = {}
+    d["k"] = e
+    peek_dict(d)
+
+fn borrowed_list_elem_store(e: S) -> i64:
+    var xs: [S] = [S(a: 3, b: 4)]
+    val b = xs[0]
+    xs[0] = e
+    xs.clear()
+    b.a
+
+fn borrowed_dict_elem_store(e: S) -> i64:
+    var d: Dict<text, S> = {"k": S(a: 3, b: 4)}
+    val b = d["k"]
+    d["k"] = e
+    b.a + d["k"].a
+
+fn param_list_store(mut xs: [S], i: i64, e: S):
+    xs[i] = e
+
+fn param_dict_store(mut d: Dict<text, S>, k: text, e: S):
+    d[k] = e
+
+fn class_sdicts_local(src: SDictS) -> i64:
+    var box = DictBox(ds: SDictS(m: {"k": S(a: 1, b: 2)}, n: 0))
+    box.ds = src
+    box.ds.n
+
+fn deep_sarr_borrowed_elem(p: SArr) -> i64:
+    var q = SArr(items: [S(a: 0, b: 0)], n: 0)
+    q = p
+    val b = q.items[0]
+    q = p
+    b.a + q.items[0].a
+
+fn deep_sarr_passed(p: SArr) -> i64:
+    var q = SArr(items: [], n: 0)
+    q = p
+    peek_list(q.items)
+
+fn deep_sdict_passed(p: SDict) -> i64:
+    var q = SDict(m: {}, n: 0)
+    q = p
+    peek_sdict(q.m)
+
+fn deep_sdicts_borrowed_passed(p: SDictS) -> i64:
+    var q = SDictS(m: {"k": S(a: 0, b: 0)}, n: 0)
+    q = p
+    val b = q.m["k"]
+    q = p
+    b.a + peek_dict(q.m)
+
+fn main() -> i64: 0
+"""
+
+fn lower_step4_aot(source: text) -> MirModule:
+    val ast = parse_full_frontend(source, "step4.spl", "step4", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("step4.spl")
+    val hir = hir_lowering.lower_module(ast)
+    var options = CompileOptions.default()
+    options.mode = CompileMode.Aot
+    options.backend = "llvm"
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.use_release_passes(driver_mir_release_passes(options))
+    var closure: Dict<text, HirModule> = {}
+    closure["step4"] = hir
+    mir_lowering.prescan_module_struct_names(closure, "step4")
+    mir_lowering.prescan_literal_lend_closure_v1(closure)
+    mir_lowering.lower_module(hir)
+
+fn step4_has_label(module: MirModule, fn_name: text, needle: text) -> bool:
+    for f in module.functions.values():
+        if f.name == "step4." + fn_name or f.name.ends_with("." + fn_name):
+            for b in f.blocks:
+                if (b.label ?? "").contains(needle):
+                    return true
+    false
+
+val STEP4_MIR = lower_step4_aot(STEP4_MIR_SOURCE)
+
+val STEP4_NATIVE_PROGRAM = r"""struct S:
+    a: i64
+    b: i64
+
+struct SArr:
+    items: [S]
+    n: i64
+
+struct SDictS:
+    m: Dict<text, S>
+    n: i64
+
+class DictBox:
+    var ds: SDictS
+
+impl DictBox:
+    me set_ds(x: SDictS):
+        self.ds = x
+
+fn peek_list(xs: [S]) -> i64: xs.len()
+fn peek_dict(d: Dict<text, S>) -> i64: d.len()
+
+fn param_list_store(mut xs: [S], i: i64, e: S):
+    xs[i] = e
+
+fn param_dict_store(mut d: Dict<text, S>, k: text, e: S):
+    d[k] = e
+
+fn copied_dict_step(d0: Dict<text, S>, e: S) -> i64:
+    var dc = d0
+    dc["k"] = e
+    dc["k"].a = 7
+    dc["k"].a + d0["k"].a
+
+fn passed_dict_step(e: S) -> i64:
+    var dl: Dict<text, S> = {"k": S(a: 1, b: 1)}
+    dl["k"] = e
+    peek_dict(dl) + dl["k"].b
+
+fn run_copied_and_passed_dicts(n: i64) -> i64:
+    var d1: Dict<text, S> = {"k": S(a: 1, b: 2)}
+    var d2 = d1
+    var dp: Dict<text, S> = {"k": S(a: 3, b: 4)}
+    var e = S(a: 5, b: 6)
+    d2["k"] = e
+    d2["k"].a = 20
+    var t = 0
+    var i = 0
+    while i < n:
+        d1["k"] = e
+        d1["k"].a = i
+        dp["k"] = e
+        val plen = peek_dict(dp)
+        val cstep = copied_dict_step(dp, e)
+        val pstep = passed_dict_step(e)
+        t = t + d1["k"].a + d2["k"].a + plen + cstep + pstep
+        i = i + 1
+    t + e.a
+
+fn run_borrowed_and_mut_params(n: i64) -> i64:
+    var xs: [S] = [S(a: 10, b: 20), S(a: 30, b: 40)]
+    val b0 = xs[0]
+    var d: Dict<text, S> = {"k": S(a: 50, b: 60)}
+    val bd0 = d["k"]
+    var e = S(a: 1, b: 2)
+    var t = 0
+    var i = 0
+    while i < n:
+        val snap = xs[0]
+        xs[0] = e
+        xs[0].a = 3
+        param_list_store(xs, 1, e)
+        d["k"] = e
+        d["k"].a = 4
+        param_dict_store(d, "k", S(a: 7, b: 8))
+        var cl: [S] = []
+        cl.push(e)
+        val cb = cl[0]
+        cl.clear()
+        t = t + snap.a + xs[0].a + xs[1].b + d["k"].a + cb.b
+        i = i + 1
+    t + b0.a + bd0.a + e.a
+
+fn run_field_and_deep_s4(n: i64) -> i64:
+    val src = SDictS(m: {"k": S(a: 9, b: 8)}, n: 5)
+    var box = DictBox(ds: SDictS(m: {"k": S(a: 1, b: 2)}, n: 0))
+    val snap_m = box.ds.m
+    val pa = SArr(items: [S(a: 4, b: 5)], n: 2)
+    var qa = SArr(items: [S(a: 11, b: 12)], n: 0)
+    val bqa = qa.items[0]
+    var qd = SDictS(m: {"k": S(a: 21, b: 22)}, n: 0)
+    val bqd = qd.m["k"]
+    var t = 0
+    var i = 0
+    while i < n:
+        box.ds = src
+        box.set_ds(src)
+        qa = pa
+        qd = src
+        t = t + box.ds.m["k"].a + box.ds.n + peek_list(qa.items) + qa.items[0].a + peek_dict(qd.m) + qd.m["k"].b
+        i = i + 1
+    t + snap_m["k"].a + bqa.a + bqd.a
+
+fn main() -> i64:
+    val n = 1000
+    print "dicts_s4: {run_copied_and_passed_dicts(n)}"
+    print "borrow_mut_s4: {run_borrowed_and_mut_params(n)}"
+    print "field_deep_s4: {run_field_and_deep_s4(n)}"
+    0
+"""
+
+describe "Step Four struct-store refill and release reproducer":
+    it "emits dict_s4_refill and owned_dict_s4_free_do for copied, passed, and element-borrowed Dict<K, Struct>":
+        expect(step4_has_label(STEP4_MIR, "copied_dict_store", "dict_s4_refill")).to_equal(true)
+        expect(step4_has_label(STEP4_MIR, "copied_dict_store", "owned_dict_s4_free_do")).to_equal(true)
+        expect(step4_has_label(STEP4_MIR, "copied_dict_store", "struct_refill_s4_exit_free")).to_equal(true)
+        expect(step4_has_label(STEP4_MIR, "passed_dict_store", "dict_s4_refill")).to_equal(true)
+        expect(step4_has_label(STEP4_MIR, "passed_dict_store", "owned_dict_s4_free_do")).to_equal(true)
+        expect(step4_has_label(STEP4_MIR, "borrowed_dict_elem_store", "dict_s4_refill")).to_equal(true)
+        expect(step4_has_label(STEP4_MIR, "borrowed_dict_elem_store", "owned_dict_s4_free_do")).to_equal(true)
+
+    it "emits arr_s4_refill and sarr_s4_elems_free_body for element-borrowed [Struct], and no in-place store through mut container params":
+        expect(step4_has_label(STEP4_MIR, "borrowed_list_elem_store", "arr_s4_refill")).to_equal(true)
+        expect(step4_has_label(STEP4_MIR, "borrowed_list_elem_store", "sarr_s4_elems_free_body")).to_equal(true)
+        expect(step4_has_label(STEP4_MIR, "param_list_store", "arr_s4_refill")).to_equal(false)
+        expect(step4_has_label(STEP4_MIR, "param_list_store", "struct_refill_s4_exit_free")).to_equal(false)
+        expect(step4_has_label(STEP4_MIR, "param_dict_store", "dict_s4_refill")).to_equal(false)
+        expect(step4_has_label(STEP4_MIR, "param_dict_store", "struct_refill_s4_exit_free")).to_equal(false)
+
+    it "emits field_s4_refill for fields containing Dict<K, Struct> and struct_deep_s4_refill for borrowed/passed deep structs":
+        expect(step4_has_label(STEP4_MIR, "set_ds", "field_s4_refill")).to_equal(true)
+        expect(step4_has_label(STEP4_MIR, "class_sdicts_local", "field_s4_refill")).to_equal(true)
+        expect(step4_has_label(STEP4_MIR, "deep_sarr_borrowed_elem", "struct_deep_s4_refill")).to_equal(true)
+        expect(step4_has_label(STEP4_MIR, "deep_sarr_passed", "struct_deep_s4_refill")).to_equal(true)
+        expect(step4_has_label(STEP4_MIR, "deep_sdict_passed", "struct_deep_s4_refill")).to_equal(true)
+        expect(step4_has_label(STEP4_MIR, "deep_sdicts_borrowed_passed", "struct_deep_s4_refill")).to_equal(true)
+
+    it "executes all Step Four forms natively with exact sums and zero corruption under SIMPLE_MEM_HARDEN=1":
+        env_set("SIMPLE_MEM_HARDEN", "1")
+        val out = native_program_output(STEP4_NATIVE_PROGRAM, "struct_store_step4_repro_native")
+        expect(out).to_contain("dicts_s4: 539505\n")
+        expect(out).to_contain("borrow_mut_s4: 17068\n")
+        expect(out).to_contain("field_deep_s4: 28033\n")

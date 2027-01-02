@@ -2250,9 +2250,12 @@ impl BrowserSession:
             children.push(_browser_session_assign_candidate_ids(
                 child, current_bodies[0].node_id, allocator, true
             ))
-        _browser_session_replace_body_children(
+        val updated = _browser_session_replace_body_children(
             self.current_dom, children
         )
+        if body_html.contains("<!--"):
+            return _rt_dom_set_body_comment_html(updated, body_html)
+        updated
 
     me _submit_dom_form_route(
         form_route: DomNodeRoute, submitter_route: DomNodeRoute?
@@ -6857,7 +6860,7 @@ impl BrowserSession:
         if dom_sync.changed:
             val candidate_bodies = be_dom_find_by_tag(candidate_dom, "body")
             if candidate_bodies.len() > 0:
-                candidate_body_html = be_dom_serialize_children(
+                candidate_body_html = _rt_dom_serialize_children_with_comments(
                     candidate_bodies[0]
                 )
         if document_changed:
@@ -8406,3 +8409,59 @@ fn browser_session_sync_location_object(
     state.runtime.set_host_property(state.location_id, "pathname", JsValue.String(v: url_pathname(href)))
     state.runtime.set_host_property(state.location_id, "search", JsValue.String(v: url_search(href)))
     state.runtime.set_host_property(state.location_id, "hash", JsValue.String(v: url_hash(href)))
+
+fn _rt_dom_set_body_comment_html(node: BeDomNode, body_html: text) -> BeDomNode:
+    if node.tag_name == "body":
+        var updated = node
+        updated.set_attr("\u0000simple-comment-inner-html", body_html)
+        return updated
+    if node.children.len() == 0:
+        return node
+    var kids: [BeDomNode] = []
+    for c in node.children:
+        kids.push(_rt_dom_set_body_comment_html(c, body_html))
+    be_dom_set_children(node, kids)
+
+fn _rt_dom_has_comment_html(node: BeDomNode) -> bool:
+    if node.has_attr("\u0000simple-comment-inner-html"):
+        return true
+    for c in node.children:
+        if _rt_dom_has_comment_html(c):
+            return true
+    false
+
+fn _rt_dom_serialize_node_with_comments(node: BeDomNode, parent_tag: text) -> text:
+    if not _rt_dom_has_comment_html(node):
+        if node.tag_name == "#text":
+            if parent_tag == "script" or parent_tag == "style":
+                return node.data
+            return escape_html_text(node.data)
+        return be_dom_serialize_html(node)
+    if node.tag_name == "#document":
+        return _rt_dom_serialize_children_with_comments(node)
+    var open_parts: [text] = ["<" + node.tag_name]
+    for aname in node.attr_names():
+        if not aname.starts_with("\u0000"):
+            open_parts.push(" " + aname + "=\"" + escape_html_text(node.get_attr(aname)) + "\"")
+    open_parts.push(">")
+    val tag = node.tag_name
+    val is_void = (
+        tag == "area" or tag == "base" or tag == "br" or tag == "col" or
+        tag == "embed" or tag == "hr" or tag == "img" or tag == "input" or
+        tag == "link" or tag == "meta" or tag == "param" or tag == "source" or
+        tag == "track" or tag == "wbr"
+    )
+    if is_void:
+        return open_parts.join("")
+    val inner = _rt_dom_serialize_children_with_comments(node)
+    open_parts.join("") + inner + "</" + tag + ">"
+
+fn _rt_dom_serialize_children_with_comments(node: BeDomNode) -> text:
+    if node.has_attr("\u0000simple-comment-inner-html"):
+        return node.get_attr("\u0000simple-comment-inner-html")
+    if not _rt_dom_has_comment_html(node):
+        return be_dom_serialize_children(node)
+    var parts: [text] = []
+    for child in node.children:
+        parts.push(_rt_dom_serialize_node_with_comments(child, node.tag_name))
+    parts.join("")
