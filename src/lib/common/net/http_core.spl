@@ -41,41 +41,46 @@ fn decimal_length(s: text) -> i64:
         return -1
     s.to_i64()
 
+fn _http_core_ascii_eq_lower(s: text, lower: text) -> bool:
+    val n = s.byte_len()
+    if n != lower.byte_len():
+        return false
+    var i: i64 = 0
+    while i < n:
+        var b = s.byte_at(i) as i64
+        if b >= 65 and b <= 90:
+            b = b + 32
+        if b != (lower.byte_at(i) as i64):
+            return false
+        i = i + 1
+    true
+
 # content_length_from_text parses a Content-Length header value.
 # Returns the length as i32 on success, or -1 on any parse error
 # (negative value, non-numeric characters, or overflow beyond i32 max).
 fn content_length_from_text(s: text) -> i32:
     if _has_ctl_byte(s, false):
         return -1
-    val trimmed = s.trim()
-    val n = trimmed.len()
-    if n == 0:
+    val n = s.byte_len()
+    var start: i64 = 0
+    while start < n and (s.byte_at(start) as i64) == 32:
+        start = start + 1
+    var end = n
+    while end > start and (s.byte_at(end - 1) as i64) == 32:
+        end = end - 1
+    if start >= end:
         return -1
-    # Reject explicit negative sign — Content-Length must be non-negative.
-    if trimmed.char_at(0) == "-":
-        return -1
-    # Verify every character is an ASCII digit using char equality.
-    # Note: char_at().to_i64() returns a platform-dependent encoding in the
-    # interpreter, so we use char == "N" comparisons instead of arithmetic.
-    var i = 0
-    while i < n:
-        val c = trimmed.char_at(i)
-        val is_digit = (c == "0") or (c == "1") or (c == "2") or (c == "3") or (c == "4") or (c == "5") or (c == "6") or (c == "7") or (c == "8") or (c == "9")
-        if not is_digit:
+    var acc: i64 = 0
+    var i = start
+    while i < end:
+        val b = s.byte_at(i) as i64
+        if b < 48 or b > 57:
+            return -1
+        acc = acc * 10 + (b - 48)
+        if acc > 2147483647:
             return -1
         i = i + 1
-    # to_i64 wraps past 64 bits ("18446744073709551616" reads as 0), so bound the
-    # significant digits first: 10 digits always fit i64, 11 exceed i32 anyway.
-    var zeros = 0
-    while zeros < n and trimmed.char_at(zeros) == "0":
-        zeros = zeros + 1
-    if n - zeros > 10:
-        return -1
-    val i32_max: i64 = 2147483647
-    val result = trimmed.to_i64()
-    if result > i32_max:
-        return -1
-    return result.to_i32()
+    return acc.to_i32()
 
 # =============================================================================
 # Header/body policy decision
@@ -106,21 +111,53 @@ fn body_decision(headers: [(text, text)], max_body: i32, allow_chunked: bool) ->
     var seen_content_length = false
     var seen_transfer_encoding = false
     var chunked = false
-    var security_names: [text] = []
-    var security_values: [text] = []
+    var seen_host = false
+    var val_host = ""
+    var seen_auth = false
+    var val_auth = ""
+    var seen_origin = false
+    var val_origin = ""
+    var seen_xfh = false
+    var val_xfh = ""
+    var seen_xfp = false
+    var val_xfp = ""
     for h in headers:
-        val lname = h.0.to_lower()
-        if _is_singleton_security_header(lname):
-            var idx = 0
-            while idx < security_names.len():
-                if security_names[idx] == lname:
-                    if security_values[idx] != h.1:
-                        return ("400 Conflicting duplicate security header: {lname}", 0, false)
-                    return ("400 Duplicate security header: {lname}", 0, false)
-                idx = idx + 1
-            security_names.push(lname)
-            security_values.push(h.1)
-        if lname == "content-length":
+        if _http_core_ascii_eq_lower(h.0, "host"):
+            if seen_host:
+                if val_host != h.1:
+                    return ("400 Conflicting duplicate security header: host", 0, false)
+                return ("400 Duplicate security header: host", 0, false)
+            seen_host = true
+            val_host = h.1
+        elif _http_core_ascii_eq_lower(h.0, "authorization"):
+            if seen_auth:
+                if val_auth != h.1:
+                    return ("400 Conflicting duplicate security header: authorization", 0, false)
+                return ("400 Duplicate security header: authorization", 0, false)
+            seen_auth = true
+            val_auth = h.1
+        elif _http_core_ascii_eq_lower(h.0, "origin"):
+            if seen_origin:
+                if val_origin != h.1:
+                    return ("400 Conflicting duplicate security header: origin", 0, false)
+                return ("400 Duplicate security header: origin", 0, false)
+            seen_origin = true
+            val_origin = h.1
+        elif _http_core_ascii_eq_lower(h.0, "x-forwarded-host"):
+            if seen_xfh:
+                if val_xfh != h.1:
+                    return ("400 Conflicting duplicate security header: x-forwarded-host", 0, false)
+                return ("400 Duplicate security header: x-forwarded-host", 0, false)
+            seen_xfh = true
+            val_xfh = h.1
+        elif _http_core_ascii_eq_lower(h.0, "x-forwarded-proto"):
+            if seen_xfp:
+                if val_xfp != h.1:
+                    return ("400 Conflicting duplicate security header: x-forwarded-proto", 0, false)
+                return ("400 Duplicate security header: x-forwarded-proto", 0, false)
+            seen_xfp = true
+            val_xfp = h.1
+        elif _http_core_ascii_eq_lower(h.0, "content-length"):
             if seen_content_length:
                 return ("400 Duplicate Content-Length header", 0, false)
             seen_content_length = true
@@ -130,7 +167,7 @@ fn body_decision(headers: [(text, text)], max_body: i32, allow_chunked: bool) ->
             if parsed_len > max_body:
                 return ("413 Content-Length too large: {parsed_len}", 0, false)
             content_length = parsed_len
-        elif lname == "transfer-encoding":
+        elif _http_core_ascii_eq_lower(h.0, "transfer-encoding"):
             # This server implements only the single `chunked` transfer
             # coding.  Substring matching here is unsafe: `xchunked` and a
             # non-final `chunked, identity` can be framed differently by a
@@ -158,11 +195,23 @@ fn body_decision(headers: [(text, text)], max_body: i32, allow_chunked: bool) ->
 # Route pattern matching
 # =============================================================================
 
+fn _has_route_wildcard(pattern: text) -> bool:
+    val n = pattern.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = pattern.byte_at(i) as i64
+        if b == 58 or b == 42:
+            return true
+        i = i + 1
+    false
+
 # match_route_pattern matches a request path against a route pattern with
 # `:param` and `*` segment wildcards. Segment counts must agree.
 fn match_route_pattern(pattern: text, path: text) -> bool:
     if pattern == path:
         return true
+    if not _has_route_wildcard(pattern):
+        return false
     val pattern_parts = pattern.split("/")
     val path_parts = path.split("/")
     if pattern_parts.len() != path_parts.len():
@@ -439,7 +488,29 @@ fn _has_dotdot_segment(p: text) -> bool:
         return true
     false
 
+fn _path_has_percent(path: text) -> bool:
+    _byte_pos(path, 37) >= 0
+
 fn path_is_safe(path: text) -> bool:
+    val n = path.byte_len()
+    var has_percent = false
+    var has_dotdot = false
+    var i: i64 = 0
+    while i < n:
+        val b = path.byte_at(i) as i64
+        if b == 0:
+            return false
+        if b == 37:
+            has_percent = true
+        elif b == 47 and i + 1 < n and (path.byte_at(i + 1) as i64) == 47:
+            return false
+        elif b == 46 and i + 1 < n and (path.byte_at(i + 1) as i64) == 46:
+            has_dotdot = true
+        i = i + 1
+    if not has_percent and not has_dotdot:
+        return true
+    if not has_percent:
+        return not _has_dotdot_segment(path)
     val lower = path.to_lower()
     # Check both the raw path and its traversal-decoded form, so "..%2f",
     # "%2f..", and fully/partially encoded dot-dot segments all fail closed
@@ -512,10 +583,28 @@ fn request_path_refusal(path: text) -> text:
     if path == "*":
         return ""
     val refusal = "400 Bad Request: unsafe path"
-    if not path.starts_with("/") or path.contains("\\") or path.contains("#") or _has_ctl_byte(path, false) or not path_is_safe(path):
+    val n = path.byte_len()
+    if n == 0 or (path.byte_at(0) as i64) != 47:
         return refusal
-    if not path.contains("/.") and not path.contains("%") and not path.contains(";"):
+    var needs_slow = false
+    var i: i64 = 0
+    while i < n:
+        val b = path.byte_at(i) as i64
+        if b < 32 or b == 127 or b == 92 or b == 35:
+            return refusal
+        if b == 47 and i + 1 < n:
+            val next_b = path.byte_at(i + 1) as i64
+            if next_b == 47:
+                return refusal
+            if next_b == 46:
+                needs_slow = true
+        elif b == 37 or b == 59:
+            needs_slow = true
+        i = i + 1
+    if not needs_slow:
         return ""
+    if not path_is_safe(path):
+        return refusal
     val escapes = path.split("%")
     for index in 1..escapes.len():
         if _escaped_byte(escapes[index]) < 0:
@@ -773,63 +862,99 @@ fn header_field_injects(name: text, value: text) -> bool:
     (not header_field_name_is_token(name)) or _has_ctl_byte(value, true)
 
 fn _all_digits(s: text) -> bool:
-    val n = s.len()
-    var i = 0
+    val n = s.byte_len()
+    var i: i64 = 0
     while i < n:
-        val c = s.char_at(i)
-        if not ("0123456789".contains(c)):
+        val b = s.byte_at(i) as i64
+        if b < 48 or b > 57:
             return false
         i = i + 1
     true
 
-fn _port_valid(port: text) -> bool:
-    if port.len() == 0:
+fn _port_valid_range(s: text, start: i64, end: i64) -> bool:
+    val len = end - start
+    if len <= 0:
         return true
-    if port.len() > 5 or not _all_digits(port):
+    if len > 5:
         return false
-    port.to_i64() <= 65535
+    var acc: i64 = 0
+    var i = start
+    while i < end:
+        val b = s.byte_at(i) as i64
+        if b < 48 or b > 57:
+            return false
+        acc = acc * 10 + (b - 48)
+        i = i + 1
+    acc <= 65535
+
+fn _port_valid(port: text) -> bool:
+    _port_valid_range(port, 0, port.byte_len())
 
 fn _ipv6_literal_valid(inner: text) -> bool:
     match Ipv6Addr.parse(inner):
         case Ok(_): true
         case Err(_): false
 
-fn _reg_name_valid(host: text) -> bool:
-    if host.len() == 0:
+fn _is_reg_name_byte(b: i64) -> bool:
+    val alnum = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+    if alnum:
+        return true
+    (b == 45 or b == 46 or b == 95 or b == 126 or b == 37 or b == 33 or b == 36 or
+        b == 38 or b == 39 or b == 40 or b == 41 or b == 42 or b == 43 or b == 44 or
+        b == 59 or b == 61)
+
+fn _reg_name_valid_range(host: text, start: i64, end: i64) -> bool:
+    if start >= end:
         return false
-    val n = host.len()
-    var i = 0
-    while i < n:
-        val c = host.char_at(i)
-        if not (_is_alnum_char(c) or "-._~%!$&'()*+,;=".contains(c)):
+    var i = start
+    while i < end:
+        if not _is_reg_name_byte(host.byte_at(i) as i64):
             return false
         i = i + 1
     true
+
+fn _reg_name_valid(host: text) -> bool:
+    _reg_name_valid_range(host, 0, host.byte_len())
+
+fn _http_authority_valid_range(authority: text, start: i64, end: i64) -> bool:
+    if start >= end:
+        return false
+    if (authority.byte_at(start) as i64) == 91:
+        var close: i64 = -1
+        var j = start + 1
+        while j < end:
+            if (authority.byte_at(j) as i64) == 93:
+                close = j
+                break
+            j = j + 1
+        if close < 0:
+            return false
+        if not _ipv6_literal_valid(authority.slice(start + 1, close)):
+            return false
+        val rest_start = close + 1
+        if rest_start >= end:
+            return true
+        if (authority.byte_at(rest_start) as i64) != 58:
+            return false
+        return _port_valid_range(authority, rest_start + 1, end)
+    var colon: i64 = -1
+    var k = start
+    while k < end:
+        if (authority.byte_at(k) as i64) == 58:
+            colon = k
+            break
+        k = k + 1
+    if colon < 0:
+        return _reg_name_valid_range(authority, start, end)
+    if not _reg_name_valid_range(authority, start, colon):
+        return false
+    _port_valid_range(authority, colon + 1, end)
 
 # http_authority_valid checks the bounded `host [":" port]` grammar used for
 # Host and absolute-form authorities: no userinfo, no whitespace, balanced
 # IPv6 brackets, numeric port <= 65535.
 fn http_authority_valid(authority: text) -> bool:
-    if authority.len() == 0:
-        return false
-    if authority.starts_with("["):
-        val close = _byte_pos(authority, 93)
-        if close < 0:
-            return false
-        if not _ipv6_literal_valid(authority.slice(1, close)):
-            return false
-        val rest = authority.slice(close + 1, authority.byte_len())
-        if rest.len() == 0:
-            return true
-        if not rest.starts_with(":"):
-            return false
-        return _port_valid(rest.slice(1, rest.byte_len()))
-    val colon = _byte_pos(authority, 58)
-    if colon < 0:
-        return _reg_name_valid(authority)
-    if not _reg_name_valid(authority.slice(0, colon)):
-        return false
-    _port_valid(authority.slice(colon + 1, authority.byte_len()))
+    _http_authority_valid_range(authority, 0, authority.byte_len())
 
 fn _absolute_form_scheme_end(target: text) -> i64:
     # Index of "://" when target starts with a URI scheme, else -1.
@@ -838,7 +963,7 @@ fn _absolute_form_scheme_end(target: text) -> i64:
     while i < n:
         val b = target.byte_at(i) as i64
         if b == 58:
-            if i > 0 and target.slice(i, n).starts_with("://"):
+            if i > 0 and i + 2 < n and (target.byte_at(i + 1) as i64) == 47 and (target.byte_at(i + 2) as i64) == 47:
                 return i
             return -1
         val is_alpha = (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
@@ -855,20 +980,36 @@ fn _absolute_form_scheme_end(target: text) -> i64:
 # (case-insensitively) with Host.
 fn request_authority_error(headers: [(text, text)], version: text, target: text) -> text:
     var host_count = 0
-    var host_value = ""
+    var host_raw = ""
     for h in headers:
-        if h.0.to_lower() == "host":
+        if _http_core_ascii_eq_lower(h.0, "host"):
             host_count = host_count + 1
-            host_value = h.1.trim()
+            host_raw = h.1
     if host_count > 1:
         return "400 Multiple Host headers"
     if host_count == 0 and version == "HTTP/1.1":
         return "400 Missing Host header"
-    if host_count == 1 and not http_authority_valid(host_value):
-        return "400 Invalid Host header"
+    var h_start: i64 = 0
+    var h_end = host_raw.byte_len()
+    if host_count == 1:
+        while h_start < h_end:
+            val hb = host_raw.byte_at(h_start) as i64
+            if hb == 32 or hb == 9 or hb == 10 or hb == 13:
+                h_start = h_start + 1
+            else:
+                break
+        while h_end > h_start:
+            val hb = host_raw.byte_at(h_end - 1) as i64
+            if hb == 32 or hb == 9 or hb == 10 or hb == 13:
+                h_end = h_end - 1
+            else:
+                break
+        if not _http_authority_valid_range(host_raw, h_start, h_end):
+            return "400 Invalid Host header"
     val scheme_end = _absolute_form_scheme_end(target)
     if scheme_end < 0:
         return ""
+    val host_value = host_raw.slice(h_start, h_end)
     val scheme = target.slice(0, scheme_end).to_lower()
     val after = target.slice(scheme_end + 3, target.byte_len())
     val after_len = after.byte_len()

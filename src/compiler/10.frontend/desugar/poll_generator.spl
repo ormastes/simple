@@ -3,26 +3,30 @@
 # Generates the poll() function that drives an async function's state machine.
 # The poll function takes the current state and a waker, executes the next
 # chunk of work, and returns the new state plus a Poll result.
-#
-# Example generated poll function:
-#   fn poll(state: FetchState, waker: Waker) -> (FetchState, Poll<text>):
-#       match state:
-#           case State0:
-#               val future = get_data()
-#               (State1(future: future), Poll.Pending)
-#           case State1(future):
-#               match future.poll(waker):
-#                   case Ready(data):
-#                       (State0, Poll.Ready(data))
-#                   case Pending:
-#                       (State1(future: future), Poll.Pending)
 
 use compiler.frontend.parser_types.*
 use compiler.frontend.parser_types_expr.*
 use compiler.frontend.block_types.{span_new}
 use compiler.common.dependency.visibility.{Visibility}
-use compiler.frontend.desugar.suspension_analysis.{SuspensionPoint, SuspensionAnalysis, has_await_expressions}
-use compiler.frontend.desugar.state_enum.{StateEnum, StateVariant}
+use compiler.frontend.desugar.suspension_analysis.{
+    SuspensionPoint,
+    SuspensionAnalysis,
+    has_await_expressions,
+    stmt_direct_await,
+    arm_mutates_incoming_var_list,
+    expr_root_ident
+}
+use compiler.frontend.desugar.state_enum.{
+    StateEnum,
+    StateVariant,
+    AsyncTypeEnv,
+    empty_async_type_env,
+    infer_expr_ast_type,
+    unwrap_future_inner_type,
+    state_variant_future_field_name,
+    make_any_type,
+    type_param_args
+}
 use compiler.common.diagnostics.span.{Span}
 
 # ================================================================
@@ -30,20 +34,7 @@ use compiler.common.diagnostics.span.{Span}
 # ================================================================
 
 struct PollFunction:
-    """Generated poll function for an async state machine.
-
-    The poll function is the core of the state machine - it takes the
-    current state and waker, executes code, and returns the next state
-    plus a Poll<T> result.
-
-    Fields:
-        name: ParserFunction name (e.g., "poll_fetch")
-        state_param: State parameter name
-        waker_param: Waker parameter name
-        return_type: Return type (State, Poll<T>)
-        body: ParserFunction body (match expression on state)
-        doc_comment: Generated documentation
-    """
+    """Generated poll function for an async state machine."""
     name: text
     state_param: text
     waker_param: text
@@ -61,42 +52,81 @@ fn generate_poll_function(
     analysis: SuspensionAnalysis,
     state_enum: StateEnum
 ) -> PollFunction:
-    """Generate poll function for an async state machine.
+    """Generate poll function for an async state machine (compatibility entrypoint)."""
+    val span = func_body.span
+    val any_ret = make_any_type(span)
+    generate_poll_function_core(func_name, [], func_body, any_ret, analysis, state_enum, [], empty_async_type_env())
 
-    Creates a function that:
-    1. Matches on the current state
-    2. For State0: executes code until first await, transitions to State1
-    3. For State1..N: polls the future, either continues or returns Pending
-    4. Returns (new_state, Poll<T>)
+pub fn generate_poll_function_for_func(
+    func: ParserFunction,
+    enum_type_params: [ParserTypeParam],
+    norm_body: Block,
+    source_return: Type,
+    analysis: SuspensionAnalysis,
+    state_enum: StateEnum,
+    sp_elem_types: [Type?],
+    type_env: AsyncTypeEnv
+) -> PollFunction:
+    """Generate fully typed poll function for an async function."""
+    generate_poll_function_core(
+        func.name,
+        enum_type_params,
+        norm_body,
+        source_return,
+        analysis,
+        state_enum,
+        sp_elem_types,
+        type_env
+    )
 
-    Args:
-        func_name: Name of the async function
-        func_body: Original async function body
-        analysis: Suspension point analysis
-        state_enum: Generated state enum
-
-    Returns:
-        Generated poll function
-    """
+fn generate_poll_function_core(
+    func_name: text,
+    type_params: [ParserTypeParam],
+    norm_body: Block,
+    source_return: Type,
+    analysis: SuspensionAnalysis,
+    state_enum: StateEnum,
+    sp_elem_types: [Type?],
+    type_env: AsyncTypeEnv
+) -> PollFunction:
     val poll_name = "poll_{func_name}"
     val state_param = "state"
     val waker_param = "waker"
 
-    # Generate match arms for each state
+    # Strictly 1-to-1 with analyze_suspensions_normalized (only direct awaits).
+    val sp_indices = find_await_stmt_indices(norm_body)
+
     var match_arms: [MatchArm] = []
 
-    # State0: Initial state - execute until first await
-    val state0_arm = generate_state0_arm(func_body, analysis, state_enum)
+    # State0: Initial state - execute statements before first await
+    val state0_arm = generate_state0_arm_typed(
+        norm_body,
+        sp_indices,
+        source_return,
+        analysis,
+        state_enum,
+        type_env
+    )
     match_arms = match_arms.push(state0_arm)
 
     # State1..N: Resume after each await
     for i in 0..analysis.suspension_points.len():
         val sp = analysis.suspension_points[i]
         val variant = state_enum.variants[i + 1]  # +1 because State0 is at index 0
-        val arm = generate_resume_arm(sp, variant, func_body, analysis, state_enum, waker_param)
+        val elem_opt: Type? = if i < sp_elem_types.len(): sp_elem_types[i] else: None
+        val arm = generate_resume_arm_typed(
+            sp,
+            variant,
+            norm_body,
+            sp_indices,
+            source_return,
+            analysis,
+            state_enum,
+            elem_opt,
+            type_env
+        )
         match_arms = match_arms.push(arm)
 
-    # Create match expression on state
     val match_expr = Expr(
         kind: ExprKind.MatchCase(
             Expr(kind: ExprKind.Ident(state_param), span: dummy_span()),
@@ -105,7 +135,6 @@ fn generate_poll_function(
         span: dummy_span()
     )
 
-    # Wrap in block
     val body = Block(
         stmts: [Stmt(
             kind: StmtKind.Expr(match_expr),
@@ -114,10 +143,7 @@ fn generate_poll_function(
         span: dummy_span()
     )
 
-    # val _tv_0 = [StateEnum, Poll<T>]
-    # Create return type: _tv_0
-    val return_type = make_poll_return_type(state_enum.name)
-
+    val return_type = make_poll_return_type_with_inner(state_enum.name, type_params, source_return)
     val doc = generate_poll_doc(func_name, analysis)
 
     PollFunction(
@@ -129,362 +155,949 @@ fn generate_poll_function(
         doc_comment: doc
     )
 
-# Statements are placed around an await by their order in the body. A position
-# does not serve: an await carries none, and statements can share a line.
-fn statement_awaits(stmt: Stmt) -> bool:
-    has_await_expressions(Block(stmts: [stmt], span: stmt.span))
+fn find_await_stmt_indices(block: Block) -> [i64]:
+    """Return statement indices of direct top-level awaits (1-to-1 with
+    analyze_suspensions_normalized)."""
+    var indices: [i64] = []
+    var i: i64 = 0
+    while i < block.stmts.len():
+        if stmt_direct_await(block.stmts[i]) != None:
+            indices.push(i)
+        i = i + 1
+    indices
 
-fn generate_state0_arm(
-    func_body: Block,
-    analysis: SuspensionAnalysis,
-    state_enum: StateEnum
-) -> MatchArm:
-    """Generate match arm for State0 (initial state).
+fn type_is_unit(ty: Type) -> bool:
+    match ty.kind:
+        case TypeKind.Tuple(elems): elems.len() == 0
+        case _: false
 
-    This arm executes code from the function start until the first await.
-    It creates the future and transitions to State1.
+fn type_is_any_or_infer(ty: Type) -> bool:
+    match ty.kind:
+        case TypeKind.Infer | TypeKind.Error: true
+        case TypeKind.Named(name, _): name == "any" or name == "Any"
+        case _: false
 
-    Returns match arm like:
-        case State0:
-            # Code before first await
-            val future = get_data()
-            [State1(future: future), Poll.Pending]
-    """
-    # Pattern: State0
-    val pattern = Pattern(
-        kind: PatternKind.Enum("", "State0", EnumPatternPayload.Tuple([])),
+fn variant_non_future_names(variant: StateVariant, skip_last: bool) -> [text]:
+    var names: [text] = []
+    val limit = if skip_last and variant.fields.len() > 0: variant.fields.len() - 1 else: variant.fields.len()
+    var i: i64 = 0
+    while i < limit:
+        names.push(variant.fields[i].name)
+        i = i + 1
+    names
+
+fn make_variant_pattern(
+    enum_name: text,
+    variant: StateVariant,
+    mutated_vars: [text],
+    skip_mut_for_last: bool
+) -> (Pattern, [(text, text)]):
+    """Build qualified pattern `EnumName.Variant(...)` and return the
+    `(field_name, bound_local_name)` pairs for every field."""
+    if variant.fields.len() == 0:
+        val pat = Pattern(
+            kind: PatternKind.Enum(enum_name, variant.name, None),
+            span: dummy_span()
+        )
+        return (pat, [])
+
+    var items: [Pattern] = []
+    var pairs: [(text, text)] = []
+    val last_idx = variant.fields.len() - 1
+    var idx: i64 = 0
+    for field in variant.fields:
+        val is_future_slot = skip_mut_for_last and idx == last_idx
+        val bound_name = if not is_future_slot and mutated_vars.contains(field.name):
+            "__saved_{field.name}"
+        else:
+            field.name
+        items.push(Pattern(
+            kind: PatternKind.Binding(bound_name, false),
+            span: dummy_span()
+        ))
+        pairs.push((field.name, bound_name))
+        idx = idx + 1
+
+    val pat = Pattern(
+        kind: PatternKind.Enum(enum_name, variant.name, Some(EnumPatternPayload.Tuple(items))),
         span: dummy_span()
     )
+    (pat, pairs)
 
-    # Body: execute until first await, then create future and transition
-    var body_stmts: [Stmt] = []
+fn emit_mut_rebindings(
+    variant: StateVariant,
+    mutated_vars: [text],
+    skip_last: bool
+) -> [Stmt]:
+    """Emit `var x: T = __saved_x` for each mutable field unpacked from a variant."""
+    var stmts: [Stmt] = []
+    val last_idx = variant.fields.len() - 1
+    var idx: i64 = 0
+    for field in variant.fields:
+        val is_future_slot = skip_last and idx == last_idx
+        if not is_future_slot and mutated_vars.contains(field.name):
+            val field_ty_opt: Type? = if type_is_any_or_infer(field.type_): None else: Some(field.type_)
+            stmts.push(Stmt(
+                kind: StmtKind.Var(
+                    field.name,
+                    field_ty_opt,
+                    Some(Expr(kind: ExprKind.Ident("__saved_{field.name}"), span: dummy_span()))
+                ),
+                span: dummy_span()
+            ))
+        idx = idx + 1
+    stmts
+
+fn state_variant_future_field_type(variant: StateVariant) -> Type?:
+    if variant.fields.len() == 0:
+        return None
+    val fty = variant.fields[variant.fields.len() - 1].type_
+    if type_is_any_or_infer(fty):
+        return None
+    Some(fty)
+
+fn generate_state0_arm_typed(
+    norm_body: Block,
+    sp_indices: [i64],
+    source_return: Type,
+    analysis: SuspensionAnalysis,
+    state_enum: StateEnum,
+    type_env: AsyncTypeEnv
+) -> MatchArm:
+    val state0_variant = state_enum.variants[0]
+    val first_idx = if analysis.suspension_points.len() > 0 and sp_indices.len() > 0:
+        sp_indices[0]
+    else:
+        norm_body.stmts.len()
+
+    var seg0: [Stmt] = []
+    var si: i64 = 0
+    while si < first_idx:
+        seg0.push(norm_body.stmts[si])
+        si = si + 1
+
+    val state0_names = variant_non_future_names(state0_variant, false)
+    val arm_mut_vars = arm_mutates_incoming_var_list(state0_names, seg0)
+    val (pattern, state0_pairs) = make_variant_pattern(state_enum.name, state0_variant, arm_mut_vars, false)
+    val state0_reconstructed = make_qualified_state_constructor(state_enum.name, "State0", state0_pairs)
+
+    var body_stmts: [Stmt] = emit_mut_rebindings(state0_variant, arm_mut_vars, false)
 
     if analysis.suspension_points.len() > 0:
         val first_sp = analysis.suspension_points[0]
 
-        # Extract code before first await from func_body
-        # Find statements before the first suspension point and include them
-        var pre_await_stmts: [Stmt] = []
-        for stmt in func_body.stmts:
-            if statement_awaits(stmt): break
-            pre_await_stmts = pre_await_stmts.push(stmt)
-        body_stmts = body_stmts + pre_await_stmts
+        for s in seg0:
+            val lowered_s = lower_residual_awaits_stmt(s, type_env)
+            body_stmts.push(rewrite_early_returns_stmt(lowered_s, state0_reconstructed, source_return))
 
+        val state1_variant = state_enum.variants[1]
+        val fut_field = state_variant_future_field_name(state1_variant)
+        val future_expr = lower_residual_awaits_expr(first_sp.awaited_future, type_env)
         val future_binding = Stmt(
-            kind: StmtKind.Val(
-                "future",
-                None,
-                first_sp.awaited_future
-            ),
+            kind: StmtKind.Val("__async_fut_0", state_variant_future_field_type(state1_variant), future_expr),
             span: dummy_span()
         )
-        body_stmts = body_stmts.push(future_binding)
+        body_stmts.push(future_binding)
 
-        # Return (State1(future: future), Poll.Pending)
-        val next_state = make_state_constructor("State1", ["future"])
+        var state1_pairs: [(text, text)] = []
+        for field in state1_variant.fields:
+            if field.name == fut_field:
+                state1_pairs.push((field.name, "__async_fut_0"))
+            else:
+                state1_pairs.push((field.name, field.name))
+
+        val next_state = make_qualified_state_constructor(state_enum.name, state1_variant.name, state1_pairs)
         val return_expr = make_poll_tuple(next_state, make_pending())
-        body_stmts = body_stmts.push(make_expr_stmt(return_expr))
+        body_stmts.push(make_expr_stmt(return_expr))
     else:
-        # No awaits - immediately return ready
-        # Extract return value from function body's last expression
-        val return_val = if func_body.stmts.len() > 0:
-            val last_stmt = func_body.stmts[func_body.stmts.len() - 1]
-            match last_stmt.kind:
-                case Expr(e): e
-                case Return(e):
-                    if val ret_e = e:
-                        ret_e
-                    else:
-                        Expr(kind: ExprKind.TupleLit([]), span: dummy_span())
-                case _: Expr(kind: ExprKind.TupleLit([]), span: dummy_span())
-        else:
-            Expr(kind: ExprKind.TupleLit([]), span: dummy_span())
-        val return_expr = make_poll_tuple(
-            make_state_constructor("State0", []),
-            make_ready(return_val)
-        )
-        body_stmts = body_stmts.push(make_expr_stmt(return_expr))
+        var lowered_seg0: [Stmt] = []
+        for s in seg0:
+            lowered_seg0.push(lower_residual_awaits_stmt(s, type_env))
+        body_stmts = append_final_segment(body_stmts, lowered_seg0, None, source_return, state0_reconstructed)
 
     make_match_arm(pattern, body_stmts)
 
-fn generate_resume_arm(
+fn generate_resume_arm_typed(
     sp: SuspensionPoint,
     variant: StateVariant,
-    func_body: Block,
+    norm_body: Block,
+    sp_indices: [i64],
+    source_return: Type,
     analysis: SuspensionAnalysis,
     state_enum: StateEnum,
-    waker_param: text
+    elem_opt: Type?,
+    type_env: AsyncTypeEnv
 ) -> MatchArm:
-    """Generate match arm for resumption state.
+    val next_sp_index = sp.id + 1
+    val seg_start = if sp.id < sp_indices.len(): sp_indices[sp.id] + 1 else: norm_body.stmts.len()
+    val seg_end = if next_sp_index < analysis.suspension_points.len() and next_sp_index < sp_indices.len():
+        sp_indices[next_sp_index]
+    else:
+        norm_body.stmts.len()
+    var seg_stmts: [Stmt] = []
+    var si = seg_start
+    while si < seg_end:
+        seg_stmts.push(norm_body.stmts[si])
+        si = si + 1
 
-    This arm:
-    1. Polls the future from the previous await
-    2. If Ready: extracts value, continues to next await or returns
-    3. If Pending: returns same state with Pending
+    val cur_stmt_opt: Stmt? = if sp.id < sp_indices.len():
+        Some(norm_body.stmts[sp_indices[sp.id]])
+    else:
+        None
 
-    Returns match arm like:
-        case State1(a, future):
-            match future_poll(future, waker):
-                case Ready(value):
-                    # Continue to next await or return
-                    ...
-                case Pending:
-                    [State1(a: a, future: future), Poll.Pending]
-    """
-    # Pattern: State{N}(field1, field2, ..., future)
-    var pattern_bindings: [text] = []
-    for field in variant.fields:
-        pattern_bindings = pattern_bindings.push(field.name)
-    var pattern_payload_items: [Pattern] = []
-    for name in pattern_bindings:
-        pattern_payload_items = pattern_payload_items.push(Pattern(
-            kind: PatternKind.Binding(name, false),
+    # Determine which incoming live fields are mutated in this resume arm BEFORE any shadow.
+    val live_names = variant_non_future_names(variant, true)
+    var arm_mut_vars = arm_mutates_incoming_var_list(live_names, seg_stmts)
+    if val cur_stmt = cur_stmt_opt:
+        match stmt_kind(cur_stmt):
+            case StmtKind.Assign(target, _, _):
+                val tname = expr_root_ident(target)
+                if tname != "" and live_names.contains(tname) and not arm_mut_vars.contains(tname):
+                    arm_mut_vars.push(tname)
+            case StmtKind.Val(bname, _, _) | StmtKind.Var(bname, _, _):
+                # If this await statement itself shadows bname, remove bname from arm_mut_vars.
+                var filtered: [text] = []
+                for m in arm_mut_vars:
+                    if m != bname:
+                        filtered.push(m)
+                arm_mut_vars = filtered
+            case _: ()
+
+    val (pattern, state_pairs) = make_variant_pattern(state_enum.name, variant, arm_mut_vars, true)
+    val pending_state = make_qualified_state_constructor(state_enum.name, variant.name, state_pairs)
+    val fut_field = state_variant_future_field_name(variant)
+
+    var body_stmts: [Stmt] = []
+
+    val ready_body = build_ready_arm_body(
+        sp,
+        variant,
+        cur_stmt_opt,
+        seg_stmts,
+        source_return,
+        analysis,
+        state_enum,
+        arm_mut_vars,
+        pending_state,
+        type_env
+    )
+    val pending_stmt = make_expr_stmt(make_poll_tuple(pending_state, make_pending()))
+
+    if val elem_ty = elem_opt:
+        # Concrete awaited element type: direct typed `Poll<elem_ty>` match!
+        val poll_ty = Type(kind: TypeKind.Named("Poll", [elem_ty]), span: dummy_span())
+        val poll_call = make_zero_arg_poll_call(fut_field)
+        body_stmts.push(Stmt(
+            kind: StmtKind.Val("__poll_result", Some(poll_ty), poll_call),
             span: dummy_span()
         ))
 
-    val pattern = Pattern(
-        kind: PatternKind.Enum("", variant.name, EnumPatternPayload.Tuple(pattern_payload_items)),
-        span: dummy_span()
-    )
+        val drop_done_stmts: [Stmt] = make_drop_future_stmts(fut_field, None)
+        var full_ready_body: [Stmt] = drop_done_stmts
+        for s in ready_body:
+            full_ready_body.push(s)
 
-    # Body: poll the future, handle Ready/Pending
-    var body_stmts: [Stmt] = []
-
-    # val poll_result = future.poll(waker)
-    val poll_call = make_poll_call("future", waker_param)
-    val poll_binding = Stmt(
-        kind: StmtKind.Val("poll_result", None, poll_call),
-        span: dummy_span()
-    )
-    body_stmts = body_stmts.push(poll_binding)
-
-    # match poll_result:
-    #     case Ready(value): ...
-    #     case Pending: ...
-    val ready_arm = generate_ready_arm(sp, variant, func_body, analysis, state_enum)
-    val pending_arm = generate_pending_arm(variant)
-
-    val poll_match = Expr(
-        kind: ExprKind.MatchCase(
-            Expr(kind: ExprKind.Ident("poll_result"), span: dummy_span()),
-            [ready_arm, pending_arm]
-        ),
-        span: dummy_span()
-    )
-
-    body_stmts = body_stmts.push(Stmt(
-        kind: StmtKind.Expr(poll_match),
-        span: dummy_span()
-    ))
+        val ready_pat = Pattern(
+            kind: PatternKind.Enum(
+                "Poll",
+                "Ready",
+                Some(EnumPatternPayload.Tuple([Pattern(kind: PatternKind.Binding("__await_val", false), span: dummy_span())]))
+            ),
+            span: dummy_span()
+        )
+        val pending_pat = Pattern(
+            kind: PatternKind.Enum("Poll", "Pending", None),
+            span: dummy_span()
+        )
+        val poll_match = Expr(
+            kind: ExprKind.MatchCase(
+                Expr(kind: ExprKind.Ident("__poll_result"), span: dummy_span()),
+                [
+                    make_match_arm(ready_pat, full_ready_body),
+                    make_match_arm(pending_pat, [pending_stmt])
+                ]
+            ),
+            span: dummy_span()
+        )
+        body_stmts.push(Stmt(kind: StmtKind.Expr(poll_match), span: dummy_span()))
+    else:
+        # Unknown awaited element type fallback: cast future to Future<any>,
+        # dispatch on `__poll_result.is_ready()` and extract via `unwrap_ready()`.
+        val fut_any_ty = Type(
+            kind: TypeKind.Named("Future", [make_any_type(dummy_span())]),
+            span: dummy_span()
+        )
+        body_stmts.push(Stmt(
+            kind: StmtKind.Val("__fut_any", Some(fut_any_ty), Expr(kind: ExprKind.Ident(fut_field), span: dummy_span())),
+            span: dummy_span()
+        ))
+        body_stmts.push(Stmt(
+            kind: StmtKind.Val("__poll_result", None, make_zero_arg_poll_call("__fut_any")),
+            span: dummy_span()
+        ))
+        val is_ready_call = Expr(
+            kind: ExprKind.MethodCall(
+                Expr(kind: ExprKind.Ident("__poll_result"), span: dummy_span()),
+                "is_ready",
+                []
+            ),
+            span: dummy_span()
+        )
+        val unwrap_call = Expr(
+            kind: ExprKind.MethodCall(
+                Expr(kind: ExprKind.Ident("__poll_result"), span: dummy_span()),
+                "unwrap_ready",
+                []
+            ),
+            span: dummy_span()
+        )
+        var fallback_ready_body: [Stmt] = [
+            Stmt(kind: StmtKind.Val("__await_val", None, unwrap_call), span: dummy_span())
+        ]
+        for ds in make_drop_future_stmts("__fut_any", Some(fut_any_ty)):
+            fallback_ready_body.push(ds)
+        for s in ready_body:
+            fallback_ready_body.push(s)
+        val true_pat = Pattern(
+            kind: PatternKind.Literal(Expr(kind: ExprKind.BoolLit(true), span: dummy_span())),
+            span: dummy_span()
+        )
+        val false_pat = Pattern(
+            kind: PatternKind.Literal(Expr(kind: ExprKind.BoolLit(false), span: dummy_span())),
+            span: dummy_span()
+        )
+        val poll_match = Expr(
+            kind: ExprKind.MatchCase(
+                is_ready_call,
+                [
+                    make_match_arm(true_pat, fallback_ready_body),
+                    make_match_arm(false_pat, [pending_stmt])
+                ]
+            ),
+            span: dummy_span()
+        )
+        body_stmts.push(Stmt(kind: StmtKind.Expr(poll_match), span: dummy_span()))
 
     make_match_arm(pattern, body_stmts)
 
-fn generate_ready_arm(
+fn make_drop_future_stmts(fut_var_name: text, ty_opt: Type?) -> [Stmt]:
+    """Emit `var __done_fut = <fut_var_name>; __done_fut.drop()` to recycle the
+    completed inner future's generator slot immediately."""
+    [
+        Stmt(
+            kind: StmtKind.Var("__done_fut", ty_opt, Some(Expr(kind: ExprKind.Ident(fut_var_name), span: dummy_span()))),
+            span: dummy_span()
+        ),
+        make_expr_stmt(Expr(
+            kind: ExprKind.MethodCall(
+                Expr(kind: ExprKind.Ident("__done_fut"), span: dummy_span()),
+                "drop",
+                []
+            ),
+            span: dummy_span()
+        ))
+    ]
+
+fn build_ready_arm_body(
     sp: SuspensionPoint,
     variant: StateVariant,
-    func_body: Block,
+    cur_stmt_opt: Stmt?,
+    seg_stmts: [Stmt],
+    source_return: Type,
     analysis: SuspensionAnalysis,
-    state_enum: StateEnum
-) -> MatchArm:
-    """Generate Ready arm of poll result match.
+    state_enum: StateEnum,
+    arm_mut_vars: [text],
+    pending_state: Expr,
+    type_env: AsyncTypeEnv
+) -> [Stmt]:
+    var ready_stmts: [Stmt] = emit_mut_rebindings(variant, arm_mut_vars, true)
 
-    If the future is ready, extract the value and either:
-    - Continue to next await (create next future, transition to next state)
-    - Return final value (if this was the last await)
-    """
-    val pattern = Pattern(
-        kind: PatternKind.Enum("", "Ready", EnumPatternPayload.Tuple([Pattern(kind: PatternKind.Binding("value", false), span: dummy_span())])),
-        span: dummy_span()
-    )
+    # Bind the resolved value of the completed await statement
+    var was_return_await = false
+    if val cur_stmt = cur_stmt_opt:
+        match stmt_kind(cur_stmt):
+            case StmtKind.Val(name, ty_opt, _):
+                ready_stmts.push(Stmt(
+                    kind: StmtKind.Val(name, ty_opt, Expr(kind: ExprKind.Ident("__await_val"), span: dummy_span())),
+                    span: cur_stmt.span
+                ))
+            case StmtKind.Var(name, ty_opt, _):
+                ready_stmts.push(Stmt(
+                    kind: StmtKind.Var(name, ty_opt, Some(Expr(kind: ExprKind.Ident("__await_val"), span: dummy_span()))),
+                    span: cur_stmt.span
+                ))
+            case StmtKind.Assign(target, op, _):
+                ready_stmts.push(Stmt(
+                    kind: StmtKind.Assign(target, op, Expr(kind: ExprKind.Ident("__await_val"), span: dummy_span())),
+                    span: cur_stmt.span
+                ))
+            case StmtKind.Return(Some(_)):
+                was_return_await = true
+            case _: ()
 
-    var body_stmts: [Stmt] = []
+    if was_return_await:
+        if type_is_unit(source_return):
+            ready_stmts.push(make_expr_stmt(make_poll_tuple(pending_state, make_ready(make_unit_expr()))))
+        else:
+            val ret_ty_opt: Type? = if type_is_any_or_infer(source_return): None else: Some(source_return)
+            ready_stmts.push(Stmt(
+                kind: StmtKind.Val("__async_ret", ret_ty_opt, Expr(kind: ExprKind.Ident("__await_val"), span: dummy_span())),
+                span: dummy_span()
+            ))
+            ready_stmts.push(make_expr_stmt(make_poll_tuple(pending_state, make_ready(Expr(kind: ExprKind.Ident("__async_ret"), span: dummy_span())))))
+        return ready_stmts
 
     val next_sp_index = sp.id + 1
     if next_sp_index < analysis.suspension_points.len():
-        # More awaits to go - transition to next state
+        # Execute ALL statements strictly between await sp.id and await (sp.id + 1)
+        for s in seg_stmts:
+            val lowered_s = lower_residual_awaits_stmt(s, type_env)
+            ready_stmts.push(rewrite_early_returns_stmt(lowered_s, pending_state, source_return))
+
         val next_sp = analysis.suspension_points[next_sp_index]
-
-        # val next_future = <next_awaited_expr>
-        val future_binding = Stmt(
-            kind: StmtKind.Val("next_future", None, next_sp.awaited_future),
+        val next_variant = state_enum.variants[next_sp_index + 1]
+        val next_fut_field = state_variant_future_field_name(next_variant)
+        val next_fut_var = "__async_fut_{next_sp_index}"
+        val next_fut_expr = lower_residual_awaits_expr(next_sp.awaited_future, type_env)
+        ready_stmts.push(Stmt(
+            kind: StmtKind.Val(next_fut_var, state_variant_future_field_type(next_variant), next_fut_expr),
             span: dummy_span()
-        )
-        body_stmts = body_stmts.push(future_binding)
+        ))
 
-        # Construct next state with live vars + next_future
-        var field_names: [text] = []
-        for field in variant.fields:
-            if field.name != "future":
-                field_names = field_names.push(field.name)
-        field_names = field_names.push("value")  # Add the newly resolved value
-        field_names = field_names.push("next_future")
+        var next_pairs: [(text, text)] = []
+        for field in next_variant.fields:
+            if field.name == next_fut_field:
+                next_pairs.push((field.name, next_fut_var))
+            else:
+                next_pairs.push((field.name, field.name))
 
-        val next_state_name = "State{next_sp_index + 1}"
-        val next_state = make_state_constructor(next_state_name, field_names)
-        val return_expr = make_poll_tuple(next_state, make_pending())
-
-        body_stmts = body_stmts.push(make_expr_stmt(return_expr))
+        val next_state = make_qualified_state_constructor(state_enum.name, next_variant.name, next_pairs)
+        ready_stmts.push(make_expr_stmt(make_poll_tuple(next_state, make_pending())))
     else:
-        # This was the last await - apply post-await computation and return
-        # Extract statements from func_body that come after the last suspension point
-        var post_await_stmts: [Stmt] = []
-        for stmt in func_body.stmts:
-            if statement_awaits(stmt): post_await_stmts = []
-            else: post_await_stmts = post_await_stmts.push(stmt)
-        body_stmts = body_stmts + post_await_stmts
+        var lowered_post: [Stmt] = []
+        for s in seg_stmts:
+            lowered_post.push(lower_residual_awaits_stmt(s, type_env))
+        ready_stmts = append_final_segment(ready_stmts, lowered_post, cur_stmt_opt, source_return, pending_state)
 
-        # Determine final return value: use the last expression from post-await
-        # statements if any, otherwise use the resolved await value directly
-        val final_value = if post_await_stmts.len() > 0:
-            val last_stmt = post_await_stmts[post_await_stmts.len() - 1]
-            match last_stmt.kind:
-                case Expr(e): e
-                case Return(e):
-                    if val ret_e = e:
-                        ret_e
-                    else:
-                        Expr(kind: ExprKind.Ident("value"), span: dummy_span())
-                case _: Expr(kind: ExprKind.Ident("value"), span: dummy_span())
+    ready_stmts
+
+fn append_final_segment(
+    prefix_stmts: [Stmt],
+    post_stmts: [Stmt],
+    last_await_stmt: Stmt?,
+    source_return: Type,
+    terminal_state: Expr
+) -> [Stmt]:
+    var out = prefix_stmts
+    val is_unit = type_is_unit(source_return)
+    val ret_ty_opt: Type? = if type_is_any_or_infer(source_return): None else: Some(source_return)
+
+    if is_unit:
+        for s in post_stmts:
+            out.push(rewrite_early_returns_stmt(s, terminal_state, source_return))
+        out.push(make_expr_stmt(make_poll_tuple(terminal_state, make_ready(make_unit_expr()))))
+        return out
+
+    if post_stmts.len() == 0:
+        val use_await_val = if val sp_s = last_await_stmt:
+            match stmt_kind(sp_s):
+                case StmtKind.Expr(_): true
+                case StmtKind.Return(Some(_)): true
+                case _: false
         else:
-            Expr(kind: ExprKind.Ident("value"), span: dummy_span())
+            false
+        if use_await_val:
+            out.push(Stmt(
+                kind: StmtKind.Val("__async_ret", ret_ty_opt, Expr(kind: ExprKind.Ident("__await_val"), span: dummy_span())),
+                span: dummy_span()
+            ))
+            out.push(make_expr_stmt(make_poll_tuple(terminal_state, make_ready(Expr(kind: ExprKind.Ident("__async_ret"), span: dummy_span())))))
+        else:
+            out.push(make_expr_stmt(make_poll_tuple(terminal_state, make_ready(make_unit_expr()))))
+        return out
 
-        val return_expr = make_poll_tuple(
-            make_state_constructor(variant.name, []),
-            make_ready(final_value)
-        )
+    val last_idx = post_stmts.len() - 1
+    var i: i64 = 0
+    while i < last_idx:
+        out.push(rewrite_early_returns_stmt(post_stmts[i], terminal_state, source_return))
+        i = i + 1
 
-        body_stmts = body_stmts.push(make_expr_stmt(return_expr))
+    val last_stmt = post_stmts[last_idx]
+    match stmt_kind(last_stmt):
+        case StmtKind.Expr(e):
+            val rewritten_e = rewrite_early_returns_expr(e, terminal_state, source_return)
+            out.push(Stmt(
+                kind: StmtKind.Val("__async_ret", ret_ty_opt, rewritten_e),
+                span: last_stmt.span
+            ))
+            out.push(make_expr_stmt(make_poll_tuple(terminal_state, make_ready(Expr(kind: ExprKind.Ident("__async_ret"), span: dummy_span())))))
+        case StmtKind.Return(val_opt):
+            if val ret_e = val_opt:
+                val rewritten_e = rewrite_early_returns_expr(ret_e, terminal_state, source_return)
+                out.push(Stmt(
+                    kind: StmtKind.Val("__async_ret", ret_ty_opt, rewritten_e),
+                    span: last_stmt.span
+                ))
+                out.push(make_expr_stmt(make_poll_tuple(terminal_state, make_ready(Expr(kind: ExprKind.Ident("__async_ret"), span: dummy_span())))))
+            else:
+                out.push(make_expr_stmt(make_poll_tuple(terminal_state, make_ready(make_unit_expr()))))
+        case _:
+            out.push(rewrite_early_returns_stmt(last_stmt, terminal_state, source_return))
+            out.push(make_expr_stmt(make_poll_tuple(terminal_state, make_ready(make_unit_expr()))))
+    out
 
-    make_match_arm(pattern, body_stmts)
+# ================================================================
+# Residual Control-Flow & Short-Circuit Await Lowering
+# ================================================================
 
-fn generate_pending_arm(variant: StateVariant) -> MatchArm:
-    """Generate Pending arm of poll result match.
+pub fn lower_residual_awaits_block(block: Block, type_env: AsyncTypeEnv) -> Block:
+    """Lower any un-hoisted ExprKind.Await inside conditional branches, loops,
+    or short-circuit RHS expressions into inline poll-to-completion blocks so
+    no raw ExprKind.Await escapes while preserving exact evaluation semantics."""
+    if not has_await_expressions(block):
+        return block
+    var out: [Stmt] = []
+    for s in block.stmts:
+        out.push(lower_residual_awaits_stmt(s, type_env))
+    Block(stmts: out, span: block.span)
 
-    If the future is still pending, return the same state and Pending.
+fn lower_residual_awaits_stmt(stmt: Stmt, type_env: AsyncTypeEnv) -> Stmt:
+    match stmt_kind(stmt):
+        case StmtKind.Expr(e):
+            Stmt(kind: StmtKind.Expr(lower_residual_awaits_expr(e, type_env)), span: stmt.span)
+        case StmtKind.Val(name, ty_opt, value):
+            Stmt(kind: StmtKind.Val(name, ty_opt, lower_residual_awaits_expr(value, type_env)), span: stmt.span)
+        case StmtKind.Var(name, ty_opt, val_opt):
+            val nval: Expr? = if val v = val_opt: Some(lower_residual_awaits_expr(v, type_env)) else: None
+            Stmt(kind: StmtKind.Var(name, ty_opt, nval), span: stmt.span)
+        case StmtKind.Assign(target, op, value):
+            Stmt(kind: StmtKind.Assign(lower_residual_awaits_expr(target, type_env), op, lower_residual_awaits_expr(value, type_env)), span: stmt.span)
+        case StmtKind.Return(val_opt):
+            val nval: Expr? = if val v = val_opt: Some(lower_residual_awaits_expr(v, type_env)) else: None
+            Stmt(kind: StmtKind.Return(nval), span: stmt.span)
+        case StmtKind.While(cond, body):
+            Stmt(kind: StmtKind.While(lower_residual_awaits_expr(cond, type_env), lower_residual_awaits_block(body, type_env)), span: stmt.span)
+        case StmtKind.For(v, iter, body):
+            Stmt(kind: StmtKind.For(v, lower_residual_awaits_expr(iter, type_env), lower_residual_awaits_block(body, type_env)), span: stmt.span)
+        case StmtKind.Loop(body):
+            Stmt(kind: StmtKind.Loop(lower_residual_awaits_block(body, type_env)), span: stmt.span)
+        case _:
+            stmt
 
-    Returns:
-        case Pending:
-            [State{N}(field1: field1, ...), Poll.Pending]
-    """
-    val pattern = Pattern(
-        kind: PatternKind.Enum("", "Pending", EnumPatternPayload.Tuple([])),
-        span: dummy_span()
+fn make_inline_poll_block(awaited_fut: Expr, type_env: AsyncTypeEnv, span: Span) -> Expr:
+    val lowered_fut = lower_residual_awaits_expr(awaited_fut, type_env)
+    val empty_vars: Dict<text, Type> = {}
+    var elem_opt: Type? = None
+    if val fut_ty = infer_expr_ast_type(lowered_fut, empty_vars, type_env):
+        elem_opt = unwrap_future_inner_type(fut_ty)
+
+    val is_pending_call = Expr(
+        kind: ExprKind.MethodCall(Expr(kind: ExprKind.Ident("__cf_res"), span: span), "is_pending", []),
+        span: span
+    )
+    val polls_lt_bound = Expr(
+        kind: ExprKind.Binary(
+            BinOp.Lt,
+            Expr(kind: ExprKind.Ident("__cf_polls"), span: span),
+            Expr(kind: ExprKind.IntLit(1024), span: span)
+        ),
+        span: span
+    )
+    val loop_cond = Expr(
+        kind: ExprKind.Binary(BinOp.And, is_pending_call, polls_lt_bound),
+        span: span
+    )
+    val inc_polls = Stmt(
+        kind: StmtKind.Assign(
+            Expr(kind: ExprKind.Ident("__cf_polls"), span: span),
+            None,
+            Expr(
+                kind: ExprKind.Binary(
+                    BinOp.Add,
+                    Expr(kind: ExprKind.Ident("__cf_polls"), span: span),
+                    Expr(kind: ExprKind.IntLit(1), span: span)
+                ),
+                span: span
+            )
+        ),
+        span: span
+    )
+    val poll_again = Stmt(
+        kind: StmtKind.Assign(
+            Expr(kind: ExprKind.Ident("__cf_res"), span: span),
+            None,
+            Expr(kind: ExprKind.MethodCall(Expr(kind: ExprKind.Ident("__cf_fut"), span: span), "poll", []), span: span)
+        ),
+        span: span
+    )
+    val init_polls = Stmt(
+        kind: StmtKind.Var("__cf_polls", Some(Type(kind: TypeKind.Named("i64", []), span: span)), Some(Expr(kind: ExprKind.IntLit(0), span: span))),
+        span: span
+    )
+    val poll_loop = Stmt(
+        kind: StmtKind.While(loop_cond, Block(stmts: [inc_polls, poll_again], span: span)),
+        span: span
     )
 
-    # Reconstruct the same state with all fields
-    var field_names: [text] = []
-    for field in variant.fields:
-        field_names = field_names.push(field.name)
+    if val elem_ty = elem_opt:
+        val poll_ty = Type(kind: TypeKind.Named("Poll", [elem_ty]), span: span)
+        val drop_stmts = make_drop_future_stmts("__cf_fut", None)
+        val ready_pat = Pattern(
+            kind: PatternKind.Enum("Poll", "Ready", Some(EnumPatternPayload.Tuple([
+                Pattern(kind: PatternKind.Binding("__cf_v", false), span: span)
+            ]))),
+            span: span
+        )
+        val pending_pat = Pattern(kind: PatternKind.Enum("Poll", "Pending", None), span: span)
+        val panic_call = Expr(
+            kind: ExprKind.Call(
+                Expr(kind: ExprKind.Ident("panic"), span: span),
+                [CallArg(has_name: false, name: "", value: Expr(kind: ExprKind.StringLit("residual control-flow await future remained pending", None), span: span), span: span)]
+            ),
+            span: span
+        )
+        val extract_match = Expr(
+            kind: ExprKind.MatchCase(
+                Expr(kind: ExprKind.Ident("__cf_res"), span: span),
+                [
+                    make_match_arm(ready_pat, [make_expr_stmt(Expr(kind: ExprKind.Ident("__cf_v"), span: span))]),
+                    make_match_arm(pending_pat, [make_expr_stmt(panic_call)])
+                ]
+            ),
+            span: span
+        )
+        var stmts: [Stmt] = [
+            Stmt(kind: StmtKind.Val("__cf_fut", None, lowered_fut), span: span),
+            Stmt(kind: StmtKind.Var("__cf_res", Some(poll_ty), Some(Expr(kind: ExprKind.MethodCall(Expr(kind: ExprKind.Ident("__cf_fut"), span: span), "poll", []), span: span))), span: span),
+            init_polls,
+            poll_loop
+        ]
+        for ds in drop_stmts:
+            stmts.push(ds)
+        stmts.push(make_expr_stmt(extract_match))
+        return Expr(kind: ExprKind.Block(Block(stmts: stmts, span: span)), span: span)
 
-    val same_state = make_state_constructor(variant.name, field_names)
-    val return_expr = make_poll_tuple(same_state, make_pending())
+    # Unknown element type fallback
+    val fut_any_ty = Type(kind: TypeKind.Named("Future", [make_any_type(span)]), span: span)
+    val drop_stmts = make_drop_future_stmts("__cf_fut", Some(fut_any_ty))
+    val unwrap_call = Expr(
+        kind: ExprKind.MethodCall(Expr(kind: ExprKind.Ident("__cf_res"), span: span), "unwrap_ready", []),
+        span: span
+    )
+    var stmts: [Stmt] = [
+        Stmt(kind: StmtKind.Val("__cf_fut", Some(fut_any_ty), lowered_fut), span: span),
+        Stmt(kind: StmtKind.Var("__cf_res", None, Some(Expr(kind: ExprKind.MethodCall(Expr(kind: ExprKind.Ident("__cf_fut"), span: span), "poll", []), span: span))), span: span),
+        init_polls,
+        poll_loop
+    ]
+    for ds in drop_stmts:
+        stmts.push(ds)
+    stmts.push(make_expr_stmt(unwrap_call))
+    Expr(kind: ExprKind.Block(Block(stmts: stmts, span: span)), span: span)
 
-    make_match_arm(pattern, [make_expr_stmt(return_expr)])
+fn lower_residual_awaits_expr(expr: Expr, type_env: AsyncTypeEnv) -> Expr:
+    match expr_kind(expr):
+        case ExprKind.Await(fut):
+            make_inline_poll_block(fut, type_env, expr.span)
+        case ExprKind.Lambda(_, _):
+            expr
+        case ExprKind.Binary(op, left, right):
+            Expr(kind: ExprKind.Binary(op, lower_residual_awaits_expr(left, type_env), lower_residual_awaits_expr(right, type_env)), span: expr.span)
+        case ExprKind.Unary(op, operand):
+            Expr(kind: ExprKind.Unary(op, lower_residual_awaits_expr(operand, type_env)), span: expr.span)
+        case ExprKind.NullCoalesce(left, right):
+            Expr(kind: ExprKind.NullCoalesce(lower_residual_awaits_expr(left, type_env), lower_residual_awaits_expr(right, type_env)), span: expr.span)
+        case ExprKind.Call(callee, args):
+            var nargs: [CallArg] = []
+            for a in args:
+                nargs.push(CallArg(has_name: a.has_name, name: a.name, value: lower_residual_awaits_expr(a.value, type_env), span: a.span))
+            Expr(kind: ExprKind.Call(lower_residual_awaits_expr(callee, type_env), nargs), span: expr.span)
+        case ExprKind.MethodCall(recv, m, args):
+            var nargs: [CallArg] = []
+            for a in args:
+                nargs.push(CallArg(has_name: a.has_name, name: a.name, value: lower_residual_awaits_expr(a.value, type_env), span: a.span))
+            Expr(kind: ExprKind.MethodCall(lower_residual_awaits_expr(recv, type_env), m, nargs), span: expr.span)
+        case ExprKind.Field(obj, f):
+            Expr(kind: ExprKind.Field(lower_residual_awaits_expr(obj, type_env), f), span: expr.span)
+        case ExprKind.OptionalChain(obj, f):
+            Expr(kind: ExprKind.OptionalChain(lower_residual_awaits_expr(obj, type_env), f), span: expr.span)
+        case ExprKind.Index(arr, idx):
+            Expr(kind: ExprKind.Index(lower_residual_awaits_expr(arr, type_env), lower_residual_awaits_expr(idx, type_env)), span: expr.span)
+        case ExprKind.Cast(inner, ty):
+            Expr(kind: ExprKind.Cast(lower_residual_awaits_expr(inner, type_env), ty), span: expr.span)
+        case ExprKind.ExistsCheck(inner):
+            Expr(kind: ExprKind.ExistsCheck(lower_residual_awaits_expr(inner, type_env)), span: expr.span)
+        case ExprKind.ForceUnwrap(inner):
+            Expr(kind: ExprKind.ForceUnwrap(lower_residual_awaits_expr(inner, type_env)), span: expr.span)
+        case ExprKind.Try(inner):
+            Expr(kind: ExprKind.Try(lower_residual_awaits_expr(inner, type_env)), span: expr.span)
+        case ExprKind.New(k, inner):
+            Expr(kind: ExprKind.New(k, lower_residual_awaits_expr(inner, type_env)), span: expr.span)
+        case ExprKind.Assign(t, op, v):
+            Expr(kind: ExprKind.Assign(lower_residual_awaits_expr(t, type_env), op, lower_residual_awaits_expr(v, type_env)), span: expr.span)
+        case ExprKind.Return(val_opt):
+            val nval: Expr? = if val v = val_opt: Some(lower_residual_awaits_expr(v, type_env)) else: None
+            Expr(kind: ExprKind.Return(nval), span: expr.span)
+        case ExprKind.TupleLit(elems):
+            var ne: [Expr] = []
+            for e in elems: ne.push(lower_residual_awaits_expr(e, type_env))
+            Expr(kind: ExprKind.TupleLit(ne), span: expr.span)
+        case ExprKind.ArrayLit(elems):
+            var ne: [Expr] = []
+            for e in elems: ne.push(lower_residual_awaits_expr(e, type_env))
+            Expr(kind: ExprKind.ArrayLit(ne), span: expr.span)
+        case ExprKind.ArrayRepeat(v, c):
+            Expr(kind: ExprKind.ArrayRepeat(lower_residual_awaits_expr(v, type_env), lower_residual_awaits_expr(c, type_env)), span: expr.span)
+        case ExprKind.SetLit(elems):
+            var ne: [Expr] = []
+            for e in elems: ne.push(lower_residual_awaits_expr(e, type_env))
+            Expr(kind: ExprKind.SetLit(ne), span: expr.span)
+        case ExprKind.DictLit(pairs):
+            var np: [(Expr, Expr)] = []
+            for (k, v) in pairs: np.push((lower_residual_awaits_expr(k, type_env), lower_residual_awaits_expr(v, type_env)))
+            Expr(kind: ExprKind.DictLit(np), span: expr.span)
+        case ExprKind.StructLit(name, fields):
+            var nf: [(text, Expr)] = []
+            for (fnm, fe) in fields: nf.push((fnm, lower_residual_awaits_expr(fe, type_env)))
+            Expr(kind: ExprKind.StructLit(name, nf), span: expr.span)
+        case ExprKind.StringLit(raw, interps_opt):
+            if val interps = interps_opt:
+                var ni: [Interpolation] = []
+                for it in interps:
+                    ni.push(Interpolation(expr: lower_residual_awaits_expr(it.expr, type_env), has_format: it.has_format, format: it.format, span: it.span))
+                return Expr(kind: ExprKind.StringLit(raw, Some(ni)), span: expr.span)
+            expr
+        case ExprKind.Block(b):
+            Expr(kind: ExprKind.Block(lower_residual_awaits_block(b, type_env)), span: expr.span)
+        case ExprKind.If(cond, then_b, else_opt):
+            val nelse: Block? = if val eb = else_opt: Some(lower_residual_awaits_block(eb, type_env)) else: None
+            Expr(kind: ExprKind.If(lower_residual_awaits_expr(cond, type_env), lower_residual_awaits_block(then_b, type_env), nelse), span: expr.span)
+        case ExprKind.IfChain(arms, else_opt):
+            var narms: [IfArm] = []
+            for arm in arms:
+                narms.push(IfArm(cond: lower_residual_awaits_expr(arm.cond, type_env), then_: lower_residual_awaits_block(arm.then_, type_env), span: arm.span))
+            val nelse: Block? = if val eb = else_opt: Some(lower_residual_awaits_block(eb, type_env)) else: None
+            Expr(kind: ExprKind.IfChain(narms, nelse), span: expr.span)
+        case ExprKind.MatchCase(scrutinee, arms):
+            var narms: [MatchArm] = []
+            for arm in arms:
+                val nguard = if arm.has_guard: lower_residual_awaits_expr(arm.guard, type_env) else: arm.guard
+                narms.push(MatchArm(pattern: arm.pattern, has_guard: arm.has_guard, guard: nguard, body: lower_residual_awaits_block(arm.body, type_env), span: arm.span))
+            Expr(kind: ExprKind.MatchCase(lower_residual_awaits_expr(scrutinee, type_env), narms), span: expr.span)
+        case _:
+            expr
+
+# ================================================================
+# Early Return Rewriting Inside State Machine Segments
+# ================================================================
+
+fn rewrite_early_returns_block(block: Block, terminal_state: Expr, source_return: Type) -> Block:
+    var out: [Stmt] = []
+    for s in block.stmts:
+        out.push(rewrite_early_returns_stmt(s, terminal_state, source_return))
+    Block(stmts: out, span: block.span)
+
+fn make_typed_early_return_expr(payload: Expr, terminal_state: Expr, source_return: Type, span: Span) -> Expr:
+    if type_is_unit(source_return) or type_is_any_or_infer(source_return):
+        return make_poll_tuple(terminal_state, make_ready(payload))
+    Expr(
+        kind: ExprKind.Block(Block(
+            stmts: [
+                Stmt(kind: StmtKind.Val("__async_early_ret", Some(source_return), payload), span: span),
+                make_expr_stmt(make_poll_tuple(terminal_state, make_ready(Expr(kind: ExprKind.Ident("__async_early_ret"), span: span))))
+            ],
+            span: span
+        )),
+        span: span
+    )
+
+fn rewrite_early_returns_stmt(stmt: Stmt, terminal_state: Expr, source_return: Type) -> Stmt:
+    match stmt_kind(stmt):
+        case StmtKind.Return(val_opt):
+            val payload = if type_is_unit(source_return):
+                make_unit_expr()
+            elif val ret_e = val_opt:
+                rewrite_early_returns_expr(ret_e, terminal_state, source_return)
+            else:
+                make_unit_expr()
+            val wrapped = make_typed_early_return_expr(payload, terminal_state, source_return, stmt.span)
+            Stmt(kind: StmtKind.Return(Some(wrapped)), span: stmt.span)
+        case StmtKind.Expr(e):
+            Stmt(kind: StmtKind.Expr(rewrite_early_returns_expr(e, terminal_state, source_return)), span: stmt.span)
+        case StmtKind.Val(name, ty_opt, value):
+            Stmt(kind: StmtKind.Val(name, ty_opt, rewrite_early_returns_expr(value, terminal_state, source_return)), span: stmt.span)
+        case StmtKind.Var(name, ty_opt, val_opt):
+            val nval: Expr? = if val v = val_opt: Some(rewrite_early_returns_expr(v, terminal_state, source_return)) else: None
+            Stmt(kind: StmtKind.Var(name, ty_opt, nval), span: stmt.span)
+        case StmtKind.Assign(target, op, value):
+            Stmt(kind: StmtKind.Assign(
+                rewrite_early_returns_expr(target, terminal_state, source_return),
+                op,
+                rewrite_early_returns_expr(value, terminal_state, source_return)
+            ), span: stmt.span)
+        case StmtKind.While(cond, body):
+            Stmt(kind: StmtKind.While(
+                rewrite_early_returns_expr(cond, terminal_state, source_return),
+                rewrite_early_returns_block(body, terminal_state, source_return)
+            ), span: stmt.span)
+        case StmtKind.For(v, iter, body):
+            Stmt(kind: StmtKind.For(
+                v,
+                rewrite_early_returns_expr(iter, terminal_state, source_return),
+                rewrite_early_returns_block(body, terminal_state, source_return)
+            ), span: stmt.span)
+        case StmtKind.Loop(body):
+            Stmt(kind: StmtKind.Loop(rewrite_early_returns_block(body, terminal_state, source_return)), span: stmt.span)
+        case _:
+            stmt
+
+fn rewrite_early_returns_expr(expr: Expr, terminal_state: Expr, source_return: Type) -> Expr:
+    match expr_kind(expr):
+        case ExprKind.Lambda(_, _):
+            expr
+        case ExprKind.Block(b):
+            Expr(kind: ExprKind.Block(rewrite_early_returns_block(b, terminal_state, source_return)), span: expr.span)
+        case ExprKind.If(cond, then_b, else_opt):
+            val ncond = rewrite_early_returns_expr(cond, terminal_state, source_return)
+            val nthen = rewrite_early_returns_block(then_b, terminal_state, source_return)
+            val nelse: Block? = if val eb = else_opt:
+                Some(rewrite_early_returns_block(eb, terminal_state, source_return))
+            else:
+                None
+            Expr(kind: ExprKind.If(ncond, nthen, nelse), span: expr.span)
+        case ExprKind.IfChain(arms, else_opt):
+            var narms: [IfArm] = []
+            for arm in arms:
+                narms.push(IfArm(
+                    cond: rewrite_early_returns_expr(arm.cond, terminal_state, source_return),
+                    then_: rewrite_early_returns_block(arm.then_, terminal_state, source_return),
+                    span: arm.span
+                ))
+            val nelse: Block? = if val eb = else_opt:
+                Some(rewrite_early_returns_block(eb, terminal_state, source_return))
+            else:
+                None
+            Expr(kind: ExprKind.IfChain(narms, nelse), span: expr.span)
+        case ExprKind.MatchCase(scrutinee, arms):
+            var narms: [MatchArm] = []
+            for arm in arms:
+                val nguard = if arm.has_guard: rewrite_early_returns_expr(arm.guard, terminal_state, source_return) else: arm.guard
+                narms.push(MatchArm(
+                    pattern: arm.pattern,
+                    has_guard: arm.has_guard,
+                    guard: nguard,
+                    body: rewrite_early_returns_block(arm.body, terminal_state, source_return),
+                    span: arm.span
+                ))
+            Expr(kind: ExprKind.MatchCase(rewrite_early_returns_expr(scrutinee, terminal_state, source_return), narms), span: expr.span)
+        case ExprKind.Return(val_opt):
+            val payload = if type_is_unit(source_return):
+                make_unit_expr()
+            elif val ret_e = val_opt:
+                rewrite_early_returns_expr(ret_e, terminal_state, source_return)
+            else:
+                make_unit_expr()
+            val wrapped = make_typed_early_return_expr(payload, terminal_state, source_return, expr.span)
+            Expr(kind: ExprKind.Return(Some(wrapped)), span: expr.span)
+        case ExprKind.Binary(op, left, right):
+            Expr(kind: ExprKind.Binary(op, rewrite_early_returns_expr(left, terminal_state, source_return), rewrite_early_returns_expr(right, terminal_state, source_return)), span: expr.span)
+        case ExprKind.Unary(op, inner):
+            Expr(kind: ExprKind.Unary(op, rewrite_early_returns_expr(inner, terminal_state, source_return)), span: expr.span)
+        case ExprKind.NullCoalesce(left, right):
+            Expr(kind: ExprKind.NullCoalesce(rewrite_early_returns_expr(left, terminal_state, source_return), rewrite_early_returns_expr(right, terminal_state, source_return)), span: expr.span)
+        case ExprKind.Call(callee, args):
+            var nargs: [CallArg] = []
+            for a in args:
+                nargs.push(CallArg(has_name: a.has_name, name: a.name, value: rewrite_early_returns_expr(a.value, terminal_state, source_return), span: a.span))
+            Expr(kind: ExprKind.Call(rewrite_early_returns_expr(callee, terminal_state, source_return), nargs), span: expr.span)
+        case ExprKind.MethodCall(recv, m, args):
+            var nargs: [CallArg] = []
+            for a in args:
+                nargs.push(CallArg(has_name: a.has_name, name: a.name, value: rewrite_early_returns_expr(a.value, terminal_state, source_return), span: a.span))
+            Expr(kind: ExprKind.MethodCall(rewrite_early_returns_expr(recv, terminal_state, source_return), m, nargs), span: expr.span)
+        case ExprKind.Cast(inner, ty):
+            Expr(kind: ExprKind.Cast(rewrite_early_returns_expr(inner, terminal_state, source_return), ty), span: expr.span)
+        case ExprKind.TupleLit(elems):
+            var ne: [Expr] = []
+            for e in elems: ne.push(rewrite_early_returns_expr(e, terminal_state, source_return))
+            Expr(kind: ExprKind.TupleLit(ne), span: expr.span)
+        case ExprKind.ArrayLit(elems):
+            var ne: [Expr] = []
+            for e in elems: ne.push(rewrite_early_returns_expr(e, terminal_state, source_return))
+            Expr(kind: ExprKind.ArrayLit(ne), span: expr.span)
+        case _:
+            expr
 
 # ================================================================
 # AST Helper Functions
 # ================================================================
 
 fn dummy_span() -> Span:
-    """Create a dummy span for generated code."""
     span_new(0, 0, 1, 1)
 
+fn make_unit_expr() -> Expr:
+    Expr(kind: ExprKind.TupleLit([]), span: dummy_span())
+
 fn make_poll_return_type(state_enum_name: text) -> Type:
-    # val _tv_1 = [StateEnum, Poll<T>]
-    """Create return type: _tv_1.
+    make_poll_return_type_with_inner(state_enum_name, [], make_any_type(dummy_span()))
 
-    Args:
-        state_enum_name: Name of state enum
-
-    Returns:
-        Tuple type (StateEnum, Poll<Inferred>)
-    """
+fn make_poll_return_type_with_inner(state_enum_name: text, type_params: [ParserTypeParam], inner_return: Type) -> Type:
     Type(
         kind: TypeKind.Tuple([
-            Type(kind: TypeKind.Named(state_enum_name, []), span: dummy_span()),
+            Type(kind: TypeKind.Named(state_enum_name, type_param_args(type_params, dummy_span())), span: dummy_span()),
             Type(
-                kind: TypeKind.Named("Poll", [
-                    Type(kind: TypeKind.Infer, span: dummy_span())
-                ]),
+                kind: TypeKind.Named("Poll", [inner_return]),
                 span: dummy_span()
             )
         ]),
         span: dummy_span()
     )
 
-fn make_state_constructor(state_name: text, field_names: [text]) -> Expr:
-    """Create state constructor call: State{N}(field1: field1, ...).
-
-    Args:
-        state_name: Name of state variant
-        field_names: List of field names
-
-    Returns:
-        Constructor call expression
+pub fn make_qualified_state_constructor(
+    enum_name: text,
+    variant_name: text,
+    field_pairs: [(text, text)]
+) -> Expr:
+    """Create qualified state enum constructor:
+    - Unit variant (0 fields): `EnumName.Variant` (ExprKind.Field)
+    - Struct variant (1+ fields): `EnumName.Variant(field: val, ...)` (ExprKind.MethodCall)
     """
+    val owner = Expr(kind: ExprKind.Ident(enum_name), span: dummy_span())
+    if field_pairs.len() == 0:
+        return Expr(
+            kind: ExprKind.Field(owner, variant_name),
+            span: dummy_span()
+        )
     var args: [CallArg] = []
-    for name in field_names:
-        args = args.push(CallArg(
+    for (field_name, value_name) in field_pairs:
+        args.push(CallArg(
             has_name: true,
-            name: name,
-            value: Expr(kind: ExprKind.Ident(name), span: dummy_span()),
+            name: field_name,
+            value: Expr(kind: ExprKind.Ident(value_name), span: dummy_span()),
             span: dummy_span()
         ))
-
     Expr(
-        kind: ExprKind.Call(
-            Expr(kind: ExprKind.Ident(state_name), span: dummy_span()),
-            args
-        ),
+        kind: ExprKind.MethodCall(owner, variant_name, args),
         span: dummy_span()
     )
 
-fn make_poll_call(future_name: text, waker_name: text) -> Expr:
-    """Create future.poll(waker) call.
-
-    Args:
-        future_name: Variable name of the future
-        waker_name: Variable name of the waker
-
-    Returns:
-        Method call expression
-    """
+fn make_zero_arg_poll_call(future_name: text) -> Expr:
     Expr(
-        kind: ExprKind.Call(
-            Expr(
-                kind: ExprKind.Field(
-                    Expr(kind: ExprKind.Ident(future_name), span: dummy_span()),
-                    "poll"
-                ),
-                span: dummy_span()
-            ),
-            [CallArg(
-                has_name: false,
-                name: "",
-                value: Expr(kind: ExprKind.Ident(waker_name), span: dummy_span()),
-                span: dummy_span()
-            )]
+        kind: ExprKind.MethodCall(
+            Expr(kind: ExprKind.Ident(future_name), span: dummy_span()),
+            "poll",
+            []
         ),
         span: dummy_span()
     )
 
 fn make_poll_tuple(state: Expr, poll_result: Expr) -> Expr:
-    """Create tuple (state, poll_result).
-
-    Args:
-        state: State expression
-        poll_result: Poll<T> expression
-
-    Returns:
-        Tuple expression
-    """
     Expr(
         kind: ExprKind.TupleLit([state, poll_result]),
         span: dummy_span()
     )
 
 fn make_pending() -> Expr:
-    """Create Poll.Pending expression."""
     Expr(
         kind: ExprKind.Field(
             Expr(kind: ExprKind.Ident("Poll"), span: dummy_span()),
@@ -494,23 +1107,10 @@ fn make_pending() -> Expr:
     )
 
 fn make_ready(value: Expr) -> Expr:
-    """Create Poll.Ready(value) expression.
-
-    Args:
-        value: Value to wrap in Ready
-
-    Returns:
-        Poll.Ready constructor call
-    """
     Expr(
-        kind: ExprKind.Call(
-            Expr(
-                kind: ExprKind.Field(
-                    Expr(kind: ExprKind.Ident("Poll"), span: dummy_span()),
-                    "Ready"
-                ),
-                span: dummy_span()
-            ),
+        kind: ExprKind.MethodCall(
+            Expr(kind: ExprKind.Ident("Poll"), span: dummy_span()),
+            "Ready",
             [CallArg(
                 has_name: false,
                 name: "",
@@ -522,15 +1122,6 @@ fn make_ready(value: Expr) -> Expr:
     )
 
 fn make_match_arm(pattern: Pattern, body_stmts: [Stmt]) -> MatchArm:
-    """Create a MatchArm from pattern and body statements.
-    
-    Args:
-        pattern: Pattern to match
-        body_stmts: Statements for the match arm body
-    
-    Returns:
-        Constructed MatchArm
-    """
     val body = Block(stmts: body_stmts, span: dummy_span())
     MatchArm(
         pattern: pattern,
@@ -541,53 +1132,46 @@ fn make_match_arm(pattern: Pattern, body_stmts: [Stmt]) -> MatchArm:
     )
 
 fn make_expr_stmt(expr: Expr) -> Stmt:
-    """Create a statement that evaluates an expression.
-    
-    Args:
-        expr: Expression to wrap
-    
-    Returns:
-        Statement containing the expression
-    """
     Stmt(
         kind: StmtKind.Expr(expr),
         span: dummy_span()
     )
 
 fn generate_poll_doc(func_name: text, analysis: SuspensionAnalysis) -> text:
-    """Generate documentation for poll function.
-
-    Args:
-        func_name: ParserFunction name
-        analysis: Suspension analysis
-
-    Returns:
-        Documentation string
-    """
     "Poll function for async function '{func_name}'. Drives state machine with {analysis.suspension_points.len()} suspension points."
+
+fn extract_state_enum_type(return_type: Type, span: Span) -> Type:
+    match return_type.kind:
+        case TypeKind.Tuple(elems):
+            if elems.len() > 0:
+                return elems[0]
+        case _: ()
+    make_any_type(span)
 
 # ================================================================
 # Poll ParserFunction Conversion to AST
 # ================================================================
 
 fn poll_function_to_ast(poll_func: PollFunction, span: Span) -> ParserFunction:
-    """Convert PollFunction to AST ParserFunction node.
+    poll_function_to_ast_with_type_params(poll_func, [], span)
 
-    Args:
-        poll_func: Generated poll function
-        span: Source location
-
-    Returns:
-        AST ParserFunction node ready for insertion
-    """
+pub fn poll_function_to_ast_with_type_params(
+    poll_func: PollFunction,
+    type_params: [ParserTypeParam],
+    span: Span
+) -> ParserFunction:
+    """Convert PollFunction to AST ParserFunction node with concrete parameter,
+    return types, and preserved generic type parameters."""
+    val state_ty = extract_state_enum_type(poll_func.return_type, span)
+    val waker_ty = make_any_type(span)
     parser_function_new(
         poll_func.name,
-        [],
+        type_params,
         [
             Param(
                 name: poll_func.state_param,
-                has_type_: false,
-                type_: Type(kind: TypeKind.Infer, span: span),
+                has_type_: true,
+                type_: state_ty,
                 has_default: false,
                 default: Expr(kind: ExprKind.NilLit, span: span),
                 span: span,
@@ -595,8 +1179,8 @@ fn poll_function_to_ast(poll_func: PollFunction, span: Span) -> ParserFunction:
             ),
             Param(
                 name: poll_func.waker_param,
-                has_type_: false,
-                type_: Type(kind: TypeKind.Infer, span: span),
+                has_type_: true,
+                type_: waker_ty,
                 has_default: false,
                 default: Expr(kind: ExprKind.NilLit, span: span),
                 span: span,
@@ -609,7 +1193,7 @@ fn poll_function_to_ast(poll_func: PollFunction, span: Span) -> ParserFunction:
         Visibility.Private,
         false,
         false,
-        false,  # Implementation detail
+        false,
         false,
         false,
         false,
@@ -625,3 +1209,6 @@ fn poll_function_to_ast(poll_func: PollFunction, span: Span) -> ParserFunction:
 # ================================================================
 # Exports
 # ================================================================
+
+export generate_poll_function_for_func, poll_function_to_ast_with_type_params
+export make_qualified_state_constructor, lower_residual_awaits_block

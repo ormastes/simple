@@ -1,0 +1,39 @@
+# @req REQ-SSPEC-UNIT
+# @tag: unit, compiler, seed, jit
+# @cover src/compiler_rust/compiler/src/codegen/jit_dlsym.rs
+# @cover src/compiler_rust/compiler/src/codegen/jit.rs
+# @cover src/compiler_rust/compiler/src/codegen/cranelift_sffi.rs
+# Reproducer spec for seed_jit_import_resolves_shadows_jit_sandbox_2026-12-24.
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run, file_write, dir_create_all}
+use app.io.sysinfo_ops.{getpid}
+
+describe "Seed JIT does not shadow rt_jit_sandbox_* with refusing dlsym twins":
+    it "reaches the live sandbox handle from a JIT-compiled caller instead of -1":
+        val bin = simple_binary()
+        val root = "build/tmp/jit_sandbox_dlsym_repro_{getpid()}"
+        expect(dir_create_all(root)).to_equal(true)
+        val probe = root + "/sandbox_create_probe.spl"
+        val src = "extern fn rt_jit_sandbox_create(imports: text) -> i64\n" +
+            "extern fn rt_jit_sandbox_cleanup(handle: i64) -> i64\n" +
+            "fn main() -> i64:\n" +
+            "    val h = rt_jit_sandbox_create(\"\")\n" +
+            "    if h < 0:\n" +
+            "        print \"SHADOWED\"\n" +
+            "        return 1\n" +
+            "    val c = rt_jit_sandbox_cleanup(h)\n" +
+            "    print \"LIVE\"\n" +
+            "    if c < 0:\n" +
+            "        return 2\n" +
+            "    0\n"
+        expect(file_write(probe, src)).to_equal(true)
+
+        val (out, err, code) = process_run(
+            "env",
+            ["SIMPLE_LIB=src", "SIMPLE_EXECUTION_MODE=jit", bin, "run", probe]
+        )
+        val combined = out + "\n" + err
+        expect(code).to_equal(0)
+        expect(combined.contains("LIVE")).to_equal(true)
+        expect(combined.contains("SHADOWED")).to_equal(false)
