@@ -106,3 +106,14 @@ Follow-up: the design-required cfg fields in `hir_declaration_summary_v1` are no
 - An argument a method fixes itself (`i64` in `-> Box<i64, T>`) is stored plain.
 - Spec: `generic_method_result_values_prevention_spec.spl`. A new kind of payload needs the
   constructor, a generic method, `??` and the print in one program.
+
+## 2027-01-02 - a list literal says nothing about the type of a field
+
+- HIR lowering used to record a field as `[i64]` once a constructor got a list literal for it
+  (`H(l: ["a"])` with `l: list`, also `any`, `T`, `[T]` and a field without a type). The guess held for
+  the whole module, and a later untyped `val s = h.l` counted as declared `[i64]`. It is gone: a field
+  has its declared type, and a field without a type is `Any`.
+- A type that lowering guesses must not reach `check_list_at_integer_list_v1`: that check stops the program.
+- Where a loop over such a list must be fast, declare `[i64]`: 5 million reads take 0.02 s, against 0.17 s
+  through `list`.
+- Spec: `list_field_literal_keeps_declared_type_native_spec.spl`.
