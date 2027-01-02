@@ -1,0 +1,61 @@
+name: Text-index changed-file compile
+
+on:
+  push:
+    branches: [work/text-index-compile-check-20270102]
+    paths: [.github/workflows/tmp-text-index-compile-20270102.yml]
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: read
+
+jobs:
+  check:
+    name: PR ${{ matrix.pr }} changed Simple files
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pr: 22934
+            head: 8c534868e084d45fa543d3698db4d5a511b55f03
+          - pr: 22935
+            head: dc80932dd93524959d6abb4ae8b1b98d869f7925
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.head }}
+          persist-credentials: false
+      - name: Fetch the prebuilt Linux rc.92 compiler
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 53025076329 --repo "$GITHUB_REPOSITORY" \
+            --name ladder-linux-x86_64-r1 --dir "$RUNNER_TEMP/compiler"
+          compiler="$RUNNER_TEMP/compiler/linux-x86_64-p1/simple"
+          printf '6a89e86c5dc0d12cee0f64fbb8b7b17ae4b15e408c9c491c0c926143d72bf060  %s\n' "$compiler" | sha256sum -c
+          chmod +x "$compiler"
+          echo "SIMPLE_BINARY=$compiler" >> "$GITHUB_ENV"
+      - name: Compile the changed sources and specs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ matrix.pr }}
+          PR_HEAD: ${{ matrix.head }}
+          SIMPLE_LIB: src
+        run: |
+          test "$(git rev-parse HEAD)" = "$PR_HEAD"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .head.sha)" = "$PR_HEAD"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files?per_page=100" \
+            --jq '.[] | select(.status != "removed" and (.filename | endswith(".spl"))) | .filename' \
+            > "$RUNNER_TEMP/changed-simple.txt"
+          test -s "$RUNNER_TEMP/changed-simple.txt"
+          failed=0
+          while IFS= read -r file; do
+            printf '\n--- %s ---\n' "$file"
+            if ! timeout 900 "$SIMPLE_BINARY" check "$file"; then
+              failed=1
+            fi
+          done < "$RUNNER_TEMP/changed-simple.txt"
+          exit "$failed"
