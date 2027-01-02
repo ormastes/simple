@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 10 | 10 | 0 | 0 |
+| 13 | 13 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -65,11 +65,12 @@ Glued parts need several cells across; halve the cells and compare. A pad of 8 x
 
 ## Verification guidance and troubleshooting
 
-`advance` answers false and leaves the gel as it was when a cell would be turned inside out, a
+`advance` answers false and leaves places and speeds as they were when a cell would be turned inside out, a
 number is not usable, or too many steps would be needed. Take smaller cells or a slower press
 then. A block that trembles after a fast press needs some viscosity. The floor takes up the
 speed of the corners that hit it, so a block also loses height in a bounce without viscosity,
-less with smaller cells.
+less with smaller cells. A floor does not stop a side whose height is held, and lifts a
+block that starts below it at no more than 0.1 m/s.
 
 ## Scenarios
 
@@ -274,33 +275,119 @@ expect(heights[1]).to_be_less_than(0.9 * heights[0])
 
 #### sticks or slides on the floor
 
-- Friction 0.5 on a level floor, pulled sideways by {pull} m/s2
+- Friction 0.5 on a level floor, pulled at a slant by {pull} m/s2
    - Expected: gel.advance(0.03) is true
    - Expected: gel.advance(0.03) is true
    - Expected: gel.advance(0.03) is true
+   - Expected: near(gel.floor_force(2), -0.8 * 0.004 * pull, 0.02) is true
+   - Expected: near(gained, 0.8 * 3.0, 0.02) is true
+   - Expected: near(gel.floor_force(2), -0.8 * 0.5 * 0.04, 0.02) is true
+- Dragged at a fixed speed: the floor holds back with half its weight, 20 mN
+   - Expected: slab.advance(0.03) is true
+   - Expected: slab.advance(0.03) is true
+   - Expected: near(slab.floor_force(0), -0.02, 0.02) is true
+   - Expected: near(slab.side_force(GEL_X_LOW, 0) + slab.side_force(GEL_X_HIGH, 0), 0.02, 0.02) is true
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 14 lines folded for reproduction.
+Runnable source: 31 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 for pull in [3.0, 8.0]:
-    step("Friction 0.5 on a level floor, pulled sideways by {pull} m/s2")
+    step("Friction 0.5 on a level floor, pulled at a slant by {pull} m/s2")
     val gel = gel_block3d(1, 1, 1, 0.02, 0.01, 0.02, 1000.0, 20000.0, 400000.0, 20.0).unwrap()
     gel.gravity[1] = -10.0
     gel.has_floor = true
     gel.friction = 0.5
     expect(gel.advance(0.03)).to_equal(true)
-    gel.gravity[0] = pull
+    # 0.6 and 0.8 of it along x and z, as loads on the corners of 0.5 g
+    for c in 0..8:
+        gel.load[3 * c] = 0.6 * pull * 0.0005
+        gel.load[3 * c + 2] = 0.8 * pull * 0.0005
     expect(gel.advance(0.03)).to_equal(true)
-    val from = gel.speed[0]
+    val from = gel.speed[2]
     expect(gel.advance(0.03)).to_equal(true)
-    val gained = (gel.speed[0] - from) / 0.03
-    if pull < 5.0: expect(math_abs(gel.speed[0])).to_be_less_than(0.001)
-    else: expect(near(gained, 3.0, 0.02)).to_equal(true)
+    val gained = (gel.speed[2] - from) / 0.03
+    if pull < 5.0:
+        expect(math_abs(gel.speed[2])).to_be_less_than(0.001)
+        expect(near(gel.floor_force(2), -0.8 * 0.004 * pull, 0.02)).to_equal(true)
+    else:
+        expect(near(gained, 0.8 * 3.0, 0.02)).to_equal(true)
+        expect(near(gel.floor_force(2), -0.8 * 0.5 * 0.04, 0.02)).to_equal(true)
+step("Dragged at a fixed speed: the floor holds back with half its weight, 20 mN")
+val slab = gel_block3d(1, 1, 1, 0.02, 0.01, 0.02, 1000.0, 20000.0, 400000.0, 20.0).unwrap()
+slab.gravity[1] = -10.0
+slab.has_floor = true
+slab.friction = 0.5
+for side in [GEL_X_LOW, GEL_X_HIGH]: slab.hold_side(side, 0, 0.1)
+expect(slab.advance(0.03)).to_equal(true)
+expect(slab.advance(0.03)).to_equal(true)
+expect(near(slab.floor_force(0), -0.02, 0.02)).to_equal(true)
+expect(near(slab.side_force(GEL_X_LOW, 0) + slab.side_force(GEL_X_HIGH, 0), 0.02, 0.02)).to_equal(true)
+```
+
+</details>
+
+#### is not thrown up by a floor above its base
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 8 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val gel = gel_block3d(1, 2, 1, 0.02, 0.01, 0.02, 1000.0, 5000.0, 50000.0, 2.0).unwrap()
+gel.gravity[1] = -9.81
+gel.has_floor = true
+gel.floor = 0.001
+for _n in 0..6:
+    expect(gel.advance(0.01)).to_equal(true)
+    expect(gel.middle(1)).to_be_less_than(0.0125)
+expect(gel.middle(1)).to_be_greater_than(0.0105)
+```
+
+</details>
+
+#### resists every rate of strain with its viscosity
+
+- A cell at rest whose corners move as speed = rates * place, all nine rates different
+   - Expected: gel.find_forces() is true
+- Stress = viscosity * (rate + rate turned over); a corner carries a quarter of each side
+- Its steps get shorter for it
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 21 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("A cell at rest whose corners move as speed = rates * place, all nine rates different")
+val gel = gel_block3d(1, 1, 1, 0.01, 0.02, 0.03, 1000.0, 5000.0, 100000.0, 7.0).unwrap()
+val rate = [0.3, -0.5, 0.7, 1.1, 0.2, -0.4, 0.6, 0.9, -0.8]
+val size = [0.01, 0.02, 0.03]
+for c in 0..8:
+    for a in 0..3:
+        gel.speed[3 * c + a] = rate[3 * a] * gel.place[3 * c] + rate[3 * a + 1] * gel.place[3 * c + 1] + rate[3 * a + 2] * gel.place[3 * c + 2]
+expect(gel.find_forces()).to_equal(true)
+step("Stress = viscosity * (rate + rate turned over); a corner carries a quarter of each side")
+for c in 0..8:
+    val out = [c % 2, c / 2 % 2, c / 4]
+    for a in 0..3:
+        var want = 0.0
+        for b in 0..3:
+            val part = 7.0 * (rate[3 * a + b] + rate[3 * b + a]) * 6.0e-6 / size[b] / 4.0
+            want = if out[b] == 1: want - part else: want + part
+        expect(math_abs(gel.force[3 * c + a] - want)).to_be_less_than(1.0e-9)
+step("Its steps get shorter for it")
+val slow = gel.safe_step()
+gel.viscosity = 0.0
+expect(slow).to_be_less_than(0.9 * gel.safe_step())
 ```
 
 </details>
@@ -386,6 +473,27 @@ expect(near(gel.side_force(GEL_X_HIGH, 0), 0.0001 * 0.98 * wall, 1.0e-4)).to_equ
 
 </details>
 
+#### gains no energy when it wobbles without viscosity
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 8 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val gel = gel_block3d(2, 2, 1, 0.01, 0.01, 0.01, 1000.0, 5000.0, 100000.0, 0.0).unwrap()
+for c in 0..gel.held.len() / 3:
+    gel.place[3 * c] = 1.2 * gel.place[3 * c] + 0.1 * gel.place[3 * c + 1]
+    for a in 1..3: gel.place[3 * c + a] = 0.9 * gel.place[3 * c + a]
+expect(gel.find_forces()).to_equal(true)
+val start = gel.stored
+expect(gel.advance(0.05)).to_equal(true)
+expect(near(gel.stored + gel.kinetic(), start, 0.05)).to_equal(true)
+```
+
+</details>
+
 #### stays steady when squeezed to a third
 
 - Two cells without viscosity, pressed slowly: both keep the same height
@@ -423,12 +531,17 @@ expect(gel.safe_step()).to_be_less_than(0.4 * rest.safe_step())
    - Expected: gel.advance(0.02) is false
    - Expected: gel.place[3 * gel.corner(0, 1, 0) + 1] equals `0.01`
    - Expected: gel.side_force(GEL_Y_HIGH, 1) equals `0.0`
+- Too long, and numbers that are none or make no sense
+   - Expected: gel.advance(1.0e9) is false
+   - Expected: gel.advance(0.001) is false
+   - Expected: gel.advance(0.001) is false
+   - Expected: gel.advance(0.001) is false
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 12 lines folded for reproduction.
+Runnable source: 26 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -444,6 +557,20 @@ gel.hold_side(GEL_Y_HIGH, 1, -1.0)
 expect(gel.advance(0.02)).to_equal(false)
 expect(gel.place[3 * gel.corner(0, 1, 0) + 1]).to_equal(0.01)
 expect(gel.side_force(GEL_Y_HIGH, 1)).to_equal(0.0)
+expect(gel.stored).to_be_less_than(1.0e-12)
+for d in 0..gel.speed.len(): expect(gel.speed[d]).to_equal(if gel.held[d] and gel.place[d] > 0.0 and d % 3 == 1: -1.0 else: 0.0)
+step("Too long, and numbers that are none or make no sense")
+gel.hold_side(GEL_Y_HIGH, 1, 0.0)
+expect(gel.advance(1.0e9)).to_equal(false)
+gel.has_floor = true
+gel.friction = -1.0
+expect(gel.advance(0.001)).to_equal(false)
+gel.friction = 0.0
+gel.floor = 0.0 / 0.0
+expect(gel.advance(0.001)).to_equal(false)
+gel.has_floor = false
+gel.load[0] = 0.0 / 0.0
+expect(gel.advance(0.001)).to_equal(false)
 ```
 
 </details>
@@ -452,8 +579,8 @@ expect(gel.side_force(GEL_Y_HIGH, 1)).to_equal(0.0)
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 10 |
-| Active scenarios | 10 |
+| Total scenarios | 13 |
+| Active scenarios | 13 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

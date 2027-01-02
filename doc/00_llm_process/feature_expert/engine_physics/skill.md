@@ -218,6 +218,7 @@ Template: `.spipe/spipe/doc/00_llm_process/template/feature_skill.md`
   (half a push, move, half a push). The volume change is taken per cell; taking it per point
   locks nearly incompressible gel.
 - The viscosity acts on volume changes too: without that a block kept breathing for ever.
-- `safe_step` uses the largest stretch of lines and surfaces; cost about 4.5 microseconds per
+- Keep the steps equal (`pace`): steps that followed the wobble of undamped gel made it
+  blow up. `safe_step` bounds the second derivative of the energy; cost about 4.5 microseconds per
   cell and step, native. `fit_gel` gets the shear modulus from a press test.
 - Manual and cases: `test/03_system/engine/physics_3d/gel3d_manual_spec.spl`.
