@@ -4927,25 +4927,39 @@ fn mir_m6_drop_insertion_v1(
         # Overwrites come first, and then the final drop goes after the last of these uses.
         var list_use_max: Dict<i64, i64> = {}
         if verified_prim_fields.len() > 0:
-            var lists_outlive = false
-            for rd in m6_record_list_reads_v1(vid, verified_prim_fields, uses, def_count, get_field_idx):
-                for ws in ov_writes:
-                    if not lists_outlive and m6_reaches_before_v1(succ_of, ws, (rd.2, rd.3), (rd.0, rd.1)):
-                        lists_outlive = true
+            val vid_reads = m6_record_list_reads_v1(vid, verified_prim_fields, uses, def_count, get_field_idx)
+            var lists_outlive = m6_reached_sites_v1(succ_of, ov_writes, vid_reads).contains(true)
+            for rd in vid_reads:
                 if rd.3 > (list_use_max.get(rd.2) ?? -1):
                     list_use_max[rd.2] = rd.3
             for hd in ov_holders:
-                val h_def = (hd.1, hd.2)
-                val h_moved = (hd.3, hd.4)
+                if lists_outlive:
+                    break
+                var h_sites: [(i64, i64, i64, i64)] = []
                 for rd in m6_record_list_reads_v1(hd.0, verified_prim_fields, uses, def_count, get_field_idx):
-                    val h_use = (rd.2, rd.3)
-                    if not m6_reaches_before_v1(succ_of, h_moved, h_use, h_def):
-                        continue
-                    for ws in ov_writes:
-                        if not lists_outlive and m6_reaches_before_v1(succ_of, h_moved, ws, h_def) and m6_reaches_before_v1(succ_of, ws, h_use, h_def):
-                            lists_outlive = true
-                    if rd.3 > (list_use_max.get(rd.2) ?? -1):
-                        list_use_max[rd.2] = rd.3
+                    h_sites.push((hd.1, hd.2, rd.2, rd.3))
+                val use_count = h_sites.len()
+                if use_count == 0:
+                    continue
+                # What the move reaches before the holder is defined again: first its uses, then the writes.
+                for ws in ov_writes:
+                    h_sites.push((hd.1, hd.2, ws.0, ws.1))
+                val h_reached = m6_reached_sites_v1(succ_of, [(hd.3, hd.4)], h_sites)
+                var h_after: [(i64, i64, i64, i64)] = []
+                var h_frees: [(i64, i64)] = []
+                var hi = 0
+                while hi < h_sites.len():
+                    if h_reached[hi]:
+                        val h_at = h_sites[hi]
+                        if hi >= use_count:
+                            h_frees.push((h_at.2, h_at.3))
+                        else:
+                            h_after.push(h_at)
+                            if h_at.3 > (list_use_max.get(h_at.2) ?? -1):
+                                list_use_max[h_at.2] = h_at.3
+                    hi = hi + 1
+                if h_after.len() > 0 and h_frees.len() > 0:
+                    lists_outlive = m6_reached_sites_v1(succ_of, h_frees, h_after).contains(true)
             if lists_outlive:
                 verified_prim_fields = []
         # Ensure we can also safely place the final exit drop of `vid`.
@@ -5734,30 +5748,76 @@ fn m6_record_array_field_private(
                 return false
     true
 
-fn m6_reaches_before_v1(succ_of: Dict<i64, [i64]>, from_at: (i64, i64), to_at: (i64, i64), stop_at: (i64, i64)) -> bool:
-    """True when a path that starts right after instruction `from_at` executes `to_at`
-    before it executes `stop_at`. Each position is `(block_id, index)`."""
-    val (from_bid, from_idx) = from_at
-    val (to_bid, to_idx) = to_at
-    val (stop_bid, stop_idx) = stop_at
-    val stops_here = stop_bid == from_bid and stop_idx > from_idx
-    if to_bid == from_bid and to_idx > from_idx:
-        if not stops_here or to_idx <= stop_idx:
-            return true
-    if stops_here:
-        return false
-    val before = m6_reachable_without(succ_of, from_bid, stop_bid)
-    if to_bid != stop_bid:
-        return before.contains(to_bid)
-    # The block of `stop_at` itself: only what stands before it is reached.
-    if to_idx > stop_idx:
-        return false
-    if (succ_of.get(from_bid) ?? []).contains(stop_bid):
-        return true
-    for b in before.keys():
-        if (succ_of.get(b) ?? []).contains(stop_bid):
-            return true
-    false
+fn m6_reached_sites_v1(succ_of: Dict<i64, [i64]>, from: [(i64, i64)], sites: [(i64, i64, i64, i64)]) -> [bool]:
+    """Per site `(stop block, stop index, block, index)`: does a path that starts right after one of the
+    instructions `from` execute the site before it executes the stop? The indexes decide first; the other
+    sites share one search per stop block, which starts from all of `from` at once."""
+    var from_in: Dict<i64, [i64]> = {}
+    var from_blocks: [i64] = []
+    var from_max: Dict<i64, i64> = {}
+    for at in from:
+        if not from_in.contains(at.0):
+            from_blocks.push(at.0)
+        var here = from_in.get(at.0) ?? []
+        here.push(at.1)
+        from_in[at.0] = here
+        if at.1 > (from_max.get(at.0) ?? -1):
+            from_max[at.0] = at.1
+    var out: [bool] = []
+    # (stop block, a start stands after the stop in that block) -> the sites that need a search
+    var open_keys: [(i64, bool)] = []
+    var open_sites: Dict<text, [i64]> = {}
+    for site in sites:
+        val (stop_bid, stop_idx, bid, idx) = site
+        val past_stop = bid == stop_bid and idx > stop_idx
+        # Straight on from a start in the same block; past the stop only when the start is past it too.
+        var reached = false
+        for from_idx in from_in.get(bid) ?? []:
+            if from_idx < idx and (not past_stop or from_idx >= stop_idx):
+                reached = true
+                break
+        if not reached and not past_stop:
+            val restarts = (from_max.get(stop_bid) ?? -1) >= stop_idx
+            val key = "{stop_bid}:{restarts}"
+            if not open_sites.contains(key):
+                open_keys.push((stop_bid, restarts))
+            var waiting = open_sites.get(key) ?? []
+            waiting.push(out.len())
+            open_sites[key] = waiting
+        out.push(reached)
+    # One mark table and one work list for all searches; a block is entered when its mark is the search number.
+    var mark: Dict<i64, i64> = {}
+    var work: [i64] = []
+    var search: i64 = 0
+    for open_key in open_keys:
+        val (stop_bid, restarts) = open_key
+        search = search + 1
+        var top: i64 = 0
+        var fi: i64 = 0
+        var wi: i64 = 0
+        while fi < from_blocks.len() or wi < top:
+            var cur: i64 = -1
+            if wi < top:
+                cur = work[wi]
+                wi = wi + 1
+                if cur == stop_bid:
+                    continue
+            else:
+                cur = from_blocks[fi]
+                fi = fi + 1
+                if cur == stop_bid and not restarts:
+                    continue
+            for nxt in succ_of.get(cur) ?? []:
+                if (mark.get(nxt) ?? 0) != search:
+                    mark[nxt] = search
+                    if top < work.len():
+                        work[top] = nxt
+                    else:
+                        work.push(nxt)
+                    top = top + 1
+        for si in open_sites["{stop_bid}:{restarts}"]:
+            out[si] = (mark.get(sites[si].2) ?? 0) == search
+    out
 
 fn m6_record_list_reads_v1(
     root_id: i64,
