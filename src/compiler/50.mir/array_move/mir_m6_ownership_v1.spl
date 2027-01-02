@@ -2050,6 +2050,80 @@ fn m6_mir_type_is_prim_scalar_or_unit(ty: MirType) -> bool:
         case _:
             false
 
+fn m6_is_struct_clone_name_v1(callee: text) -> bool:
+    callee.starts_with("__simple_m6_clone_")
+
+fn m6_lent_flow_v1(inst: MirInst, alloc_slots: Dict<i64, bool>, trait_data_root: Dict<i64, i64>) -> (i64, i64, bool):
+    """(destination, local whose record the destination may hold, made by a struct clone helper)."""
+    match inst.kind:
+        case Copy(d, src) | Move(d, src): (d.id, src.id, false)
+        case Cast(d, op, _) | Bitcast(d, op, _): (d.id, m6_op_local(op), false)
+        case Load(d, ptr): (d.id, m6_op_local(ptr), false)
+        case Store(ptr, value):
+            val slot = m6_op_local(ptr)
+            (if alloc_slots.contains(slot): slot else: -1, m6_op_local(value), false)
+        case Aggregate(d, _, _): (d.id, trait_data_root.get(d.id) ?? -1, false)
+        case Call(dest_opt, callee_op, args):
+            val cname = m6_op_callee_name(callee_op)
+            if args.len() == 1 and m6_is_struct_clone_name_v1(cname) and m6_op_local(args[0]) >= 0:
+                (m6_opt_dest_id(dest_opt), m6_op_local(args[0]), true)
+            else:
+                (m6_opt_dest_id(dest_opt), if args.len() == 3 and cname == "rt_enum_new": m6_op_local(args[2]) else: -1, false)
+        case Const(d, _, _): (d.id, -1, false)
+        case _: (-1, -1, false)
+
+fn m6_lent_shadow_ids_v1(func: MirFunction, drop_roots: [i64], alloc_slots: Dict<i64, bool>, trait_data_root: Dict<i64, i64>) -> [i64]:
+    """A struct clone helper returns its argument itself for an absent value or a boxed option. That
+    word still belongs to the place it was read from: it is lent, no drop may free it. Returns the
+    locals between such a call and a local of `drop_roots`, which need a shadow with the lent word."""
+    var made: [i64] = []
+    if drop_roots.len() == 0:
+        return made
+    for block in func.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case Call(Some(dest), callee_op, _):
+                    if m6_is_struct_clone_name_v1(m6_op_callee_name(callee_op)): made.push(dest.id)
+                case _: ()
+    if made.len() == 0:
+        return made
+    var sources: Dict<i64, [i64]> = {}
+    var readers: Dict<i64, [i64]> = {}
+    for block in func.blocks:
+        for inst in block.instructions:
+            val (dest, src, is_clone) = m6_lent_flow_v1(inst, alloc_slots, trait_data_root)
+            if dest >= 0 and src >= 0 and not is_clone:
+                var from_ids = sources.get(dest) ?? []
+                from_ids.push(src)
+                sources[dest] = from_ids
+                var to_ids = readers.get(src) ?? []
+                to_ids.push(dest)
+                readers[src] = to_ids
+    val reached = m6_reached_locals_v1(made, readers)
+    var ends: [i64] = []
+    for root in drop_roots:
+        if reached.contains(root): ends.push(root)
+    var out: [i64] = []
+    for id in m6_reached_locals_v1(ends, sources).keys():
+        if reached.contains(id): out.push(id)
+    out
+
+fn m6_reached_locals_v1(starts: [i64], edges: Dict<i64, [i64]>) -> Dict<i64, bool>:
+    var seen: Dict<i64, bool> = {}
+    var work: [i64] = []
+    for id in starts:
+        if not seen.contains(id):
+            seen[id] = true
+            work.push(id)
+    var i = 0
+    while i < work.len():
+        for next in edges.get(work[i]) ?? []:
+            if not seen.contains(next):
+                seen[next] = true
+                work.push(next)
+        i = i + 1
+    seen
+
 fn mir_m6_drop_insertion_v1(
     func: MirFunction,
     class_canonical_ids: Dict<i64, bool>,
@@ -2691,7 +2765,7 @@ fn mir_m6_drop_insertion_v1(
                             else:
                                 cand_kind[did] = M6_DROP_OPTION_BOX
                             cand_order.push(did)
-                        elif not is_rt and m6_op_local(callee_op) < 0 and cname.starts_with("__simple_m6_clone_"):
+                        elif not is_rt and m6_op_local(callee_op) < 0 and m6_is_struct_clone_name_v1(cname):
                             cand_kind[did] = M6_DROP_RECORD
                             trait_copy_calls[did] = true
                         elif not is_rt and m6_op_local(callee_op) < 0 and fresh_dict_links.contains(norm_cname):
@@ -4462,7 +4536,7 @@ fn mir_m6_drop_insertion_v1(
                 var dk = M6_DROP_NONE
                 if d.is_rt and d.callee == "rt_enum_new" and d.arg0 >= 0:
                     dk = M6_DROP_OPTION_BOX
-                elif not d.is_rt and (fresh_struct_links.contains(norm_c) or d.callee.starts_with("__simple_m6_clone_")):
+                elif not d.is_rt and (fresh_struct_links.contains(norm_c) or m6_is_struct_clone_name_v1(d.callee)):
                     dk = M6_DROP_RECORD
                 elif not d.is_rt and fresh_option_links.contains(norm_c):
                     dk = M6_DROP_OPTION_BOX
@@ -4657,7 +4731,7 @@ fn mir_m6_drop_insertion_v1(
                     ()
                 elif u.callee == "__slot_store_val" and ov_clone_slots.contains(u.def_id):
                     ()
-                elif not u.is_runtime and (u.callee.starts_with("__simple_m6_clone_") or m6_is_borrowing_arg(borrowing_params, u.callee, u.arg_pos)):
+                elif not u.is_runtime and (m6_is_struct_clone_name_v1(u.callee) or m6_is_borrowing_arg(borrowing_params, u.callee, u.arg_pos)):
                     ()
                 elif u.is_copy or u.is_cast:
                     # Only allow a same-block single-def temp used strictly before any subsequent write to `vid`,
@@ -4680,7 +4754,7 @@ fn mir_m6_drop_insertion_v1(
                         val is_guard_probe = tu.is_pure_scalar_op or (tu.is_runtime and M6_OPTION_BORROW_FNS.contains(tu.callee)) or (not tu.is_runtime and tu.callee == "__bitand" and m6_bitmask_probe_only(tu.def_id, def_count, uses))
                         if is_guard_probe:
                             ()
-                        elif tu.block_id == u.block_id and tu.index > u.index and tu.index < next_w and (tu.is_get_field or tu.is_set_field_base or (not tu.is_runtime and (tu.callee.starts_with("__simple_m6_clone_") or m6_is_borrowing_arg(borrowing_params, tu.callee, tu.arg_pos)))):
+                        elif tu.block_id == u.block_id and tu.index > u.index and tu.index < next_w and (tu.is_get_field or tu.is_set_field_base or (not tu.is_runtime and (m6_is_struct_clone_name_v1(tu.callee) or m6_is_borrowing_arg(borrowing_params, tu.callee, tu.arg_pos)))):
                             ()
                         else:
                             ov_uses_ok = false
@@ -4918,6 +4992,22 @@ fn mir_m6_drop_insertion_v1(
         cmap[wi2] = clst
         xblk_clear_at[wb] = cmap
 
+    # One shadow per local that carries the result of a struct clone helper to a drop: the lent word, or 0.
+    var lent_roots: [i64] = []
+    for root in approved_kind.keys():
+        val k = approved_kind[root]
+        if k == M6_DROP_RECORD or k == M6_DROP_OPTION_STRUCT or k == M6_DROP_RESULT_STRUCT or (k == M6_DROP_TRAIT_OBJ and (approved_trait_mode.get(root) ?? 0) == 1):
+            lent_roots.push(root)
+    for ovid in val_ov_kind.keys():
+        if val_ov_kind[ovid] == M6_DROP_RECORD: lent_roots.push(ovid)
+    for xsid in xblk_src_order: lent_roots.push(xsid)
+    var lent_of: Dict<i64, LocalId> = {}
+    for id in m6_lent_shadow_ids_v1(func, lent_roots, alloc_slots, trait_cand_data_root):
+        val shadow = LocalId(id: next_local_id)
+        next_local_id = next_local_id + 1
+        locals.push(MirLocal(id: shadow, name: None, type_: MirType.i64(), kind: LocalKind.Var, is_ghost: false))
+        lent_of[id] = shadow
+
     # [S1] Reverse declaration order (LIFO) for exit drops (deduplicated defensively).
     var exit_roots: [i64] = []
     var scheduled_roots: Dict<i64, bool> = {}
@@ -4990,6 +5080,9 @@ fn mir_m6_drop_insertion_v1(
             cur_insts.push(MirInst(kind: MirInstKind.Const(z0, MirConstValue.Int(0), MirType.i64()), span: start_span))
             for xsid in xblk_src_order:
                 cur_insts.push(MirInst(kind: MirInstKind.Copy(xblk_flag_of[xsid], z0), span: start_span))
+        if bid == entry_bid_id:
+            for id in lent_of.keys():
+                cur_insts.push(MirInst(kind: MirInstKind.Const(lent_of[id], MirConstValue.Int(0), MirType.i64()), span: start_span))
 
         # Emit any loop-safe drops scheduled at the very start of `bid` (before inst 0).
         for broot in before_block_drops.get(bid) ?? []:
@@ -4997,7 +5090,7 @@ fn mir_m6_drop_insertion_v1(
                 broot, approved_kind[broot], token_of, approved_opt_orig, approved_trait_mode, cur_bid, cur_label, cur_insts,
                 next_local_id, max_block_id, locals, start_span, rc3_mode,
                 approved_res_ok_kind, approved_res_err_kind, approved_res_ok_rec_arr, approved_res_ok_rec_txt,
-                approved_res_err_rec_arr, approved_res_err_rec_txt, approved_opt_ifne_num_pay, approved_tup_drop_slots)
+                approved_res_err_rec_arr, approved_res_err_rec_txt, approved_opt_ifne_num_pay, approved_tup_drop_slots, lent_of)
             cur_bid = next_b
             cur_label = next_l
             cur_insts = next_is
@@ -5023,7 +5116,7 @@ fn mir_m6_drop_insertion_v1(
             else:
                 val (next_b, next_l, next_is, next_lid, next_bid, added_bs, next_locs) = m6_append_drop_for_root(
                     bovid, val_ov_kind[bovid], token_of, approved_opt_orig, approved_trait_mode, cur_bid, cur_label, cur_insts,
-                    next_local_id, max_block_id, locals, start_span, rc3_mode)
+                    next_local_id, max_block_id, locals, start_span, rc3_mode, lent_of: lent_of)
                 cur_bid = next_b
                 cur_label = next_l
                 cur_insts = next_is
@@ -5069,15 +5162,57 @@ fn mir_m6_drop_insertion_v1(
                 locals.push(MirLocal(id: old_tmp, name: None, type_: vty, kind: LocalKind.Temp, is_ghost: false))
                 cur_insts.push(MirInst(kind: MirInstKind.Copy(old_tmp, LocalId(id: vov_var)), span: inst.span))
                 saved_old_pairs.push((vov_var, old_tmp.id))
+                if val lent_now = lent_of.get(vov_var):
+                    val old_lent = LocalId(id: next_local_id)
+                    next_local_id = next_local_id + 1
+                    locals.push(MirLocal(id: old_lent, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+                    cur_insts.push(MirInst(kind: MirInstKind.Copy(old_lent, lent_now), span: inst.span))
+                    lent_of[old_tmp.id] = old_lent
+
+            # The argument word is read before the call: the call may overwrite the argument local.
+            val (lent_dest, lent_src, lent_clone) = if lent_of.len() > 0: m6_lent_flow_v1(inst, alloc_slots, trait_cand_data_root) else: (-1, -1, false)
+            val lent_arg = LocalId(id: next_local_id)
+            if lent_clone and lent_of.contains(lent_dest):
+                next_local_id = next_local_id + 1
+                locals.push(MirLocal(id: lent_arg, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+                cur_insts.push(MirInst(kind: MirInstKind.Bitcast(lent_arg, mir_operand_copy(LocalId(id: lent_src)), MirType.i64()), span: inst.span))
 
             cur_insts.push(inst)
+            if val lent_to = lent_of.get(lent_dest):
+                if lent_clone:
+                    val lent_word = LocalId(id: next_local_id)
+                    val lent_same = LocalId(id: next_local_id + 1)
+                    val lent_bit = LocalId(id: next_local_id + 2)
+                    next_local_id = next_local_id + 3
+                    locals.push(MirLocal(id: lent_word, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+                    locals.push(MirLocal(id: lent_same, name: None, type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false))
+                    locals.push(MirLocal(id: lent_bit, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+                    cur_insts.push(MirInst(kind: MirInstKind.Bitcast(lent_word, mir_operand_copy(LocalId(id: lent_dest)), MirType.i64()), span: inst.span))
+                    cur_insts.push(MirInst(kind: MirInstKind.BinOp(lent_same, MirBinOp.Eq, mir_operand_copy(lent_word), mir_operand_copy(lent_arg)), span: inst.span))
+                    cur_insts.push(MirInst(kind: MirInstKind.Cast(lent_bit, mir_operand_copy(lent_same), MirType.i64()), span: inst.span))
+                    cur_insts.push(MirInst(kind: MirInstKind.BinOp(lent_to, MirBinOp.Mul, mir_operand_copy(lent_word), mir_operand_copy(lent_bit)), span: inst.span))
+                elif val lent_from = lent_of.get(lent_src):
+                    cur_insts.push(MirInst(kind: MirInstKind.Copy(lent_to, lent_from), span: inst.span))
+                else:
+                    cur_insts.push(MirInst(kind: MirInstKind.Const(lent_to, MirConstValue.Int(0), MirType.i64()), span: inst.span))
 
             # Set or clear cross-block transfer-source live flags right after def/transfer.
             for xset_id in xset_map.get(idx) ?? []:
                 val one_f = LocalId(id: next_local_id)
                 next_local_id = next_local_id + 1
                 locals.push(MirLocal(id: one_f, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
-                cur_insts.push(MirInst(kind: MirInstKind.Const(one_f, MirConstValue.Int(1), MirType.i64()), span: inst.span))
+                if val lent_x = lent_of.get(xset_id):
+                    # A lent word is no block of this source: its flag stays 0.
+                    val x_word = LocalId(id: next_local_id)
+                    val x_own = LocalId(id: next_local_id + 1)
+                    next_local_id = next_local_id + 2
+                    locals.push(MirLocal(id: x_word, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+                    locals.push(MirLocal(id: x_own, name: None, type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false))
+                    cur_insts.push(MirInst(kind: MirInstKind.Bitcast(x_word, mir_operand_copy(LocalId(id: xset_id)), MirType.i64()), span: inst.span))
+                    cur_insts.push(MirInst(kind: MirInstKind.BinOp(x_own, MirBinOp.Ne, mir_operand_copy(x_word), mir_operand_copy(lent_x)), span: inst.span))
+                    cur_insts.push(MirInst(kind: MirInstKind.Cast(one_f, mir_operand_copy(x_own), MirType.i64()), span: inst.span))
+                else:
+                    cur_insts.push(MirInst(kind: MirInstKind.Const(one_f, MirConstValue.Int(1), MirType.i64()), span: inst.span))
                 cur_insts.push(MirInst(kind: MirInstKind.Copy(xblk_flag_of[xset_id], one_f), span: inst.span))
             for xclr_id in xclr_map.get(idx) ?? []:
                 val zero_f = LocalId(id: next_local_id)
@@ -5120,7 +5255,7 @@ fn mir_m6_drop_insertion_v1(
                 else:
                     val (fb, fl, fis, flid, fbid, fadded, flocs) = m6_append_drop_for_root(
                         old_id, ov_k, token_of, approved_opt_orig, approved_trait_mode, ov_free_bid, Some("m6_ov_val_free"), [],
-                        next_local_id, max_block_id, locals, inst.span, rc3_mode)
+                        next_local_id, max_block_id, locals, inst.span, rc3_mode, lent_of: lent_of)
                     next_local_id = flid
                     max_block_id = fbid
                     locals = flocs
@@ -5172,7 +5307,7 @@ fn mir_m6_drop_insertion_v1(
                     sroot, approved_kind[sroot], token_of, approved_opt_orig, approved_trait_mode, cur_bid, cur_label, cur_insts,
                     next_local_id, max_block_id, locals, inst.span, rc3_mode,
                     approved_res_ok_kind, approved_res_err_kind, approved_res_ok_rec_arr, approved_res_ok_rec_txt,
-                    approved_res_err_rec_arr, approved_res_err_rec_txt, approved_opt_ifne_num_pay, approved_tup_drop_slots)
+                    approved_res_err_rec_arr, approved_res_err_rec_txt, approved_opt_ifne_num_pay, approved_tup_drop_slots, lent_of)
                 cur_bid = next_b
                 cur_label = next_l
                 cur_insts = next_is
@@ -5198,7 +5333,7 @@ fn mir_m6_drop_insertion_v1(
                 else:
                     val (next_b, next_l, next_is, next_lid, next_bid, added_bs, next_locs) = m6_append_drop_for_root(
                         sovid, val_ov_kind[sovid], token_of, approved_opt_orig, approved_trait_mode, cur_bid, cur_label, cur_insts,
-                        next_local_id, max_block_id, locals, inst.span, rc3_mode)
+                        next_local_id, max_block_id, locals, inst.span, rc3_mode, lent_of: lent_of)
                     cur_bid = next_b
                     cur_label = next_l
                     cur_insts = next_is
@@ -5354,7 +5489,7 @@ fn mir_m6_drop_insertion_v1(
                     else:
                         val (next_b, next_l, next_is, next_lid, next_bid, added_bs, next_locs) = m6_append_drop_for_root(
                             vvid, val_ov_kind[vvid], token_of, approved_opt_orig, approved_trait_mode, cur_bid, cur_label, cur_insts,
-                            next_local_id, max_block_id, locals, end_span, rc3_mode)
+                            next_local_id, max_block_id, locals, end_span, rc3_mode, lent_of: lent_of)
                         cur_bid = next_b
                         cur_label = next_l
                         cur_insts = next_is
@@ -5371,7 +5506,7 @@ fn mir_m6_drop_insertion_v1(
                         eroot, approved_kind[eroot], token_of, approved_opt_orig, approved_trait_mode, cur_bid, cur_label, cur_insts,
                         next_local_id, max_block_id, locals, end_span, rc3_mode,
                         approved_res_ok_kind, approved_res_err_kind, approved_res_ok_rec_arr, approved_res_ok_rec_txt,
-                        approved_res_err_rec_arr, approved_res_err_rec_txt, approved_opt_ifne_num_pay, approved_tup_drop_slots)
+                        approved_res_err_rec_arr, approved_res_err_rec_txt, approved_opt_ifne_num_pay, approved_tup_drop_slots, lent_of)
                     cur_bid = next_b
                     cur_label = next_l
                     cur_insts = next_is
@@ -5821,8 +5956,10 @@ fn m6_append_guarded_rt_free(
     max_block_id_in: i64,
     locals_in: [MirLocal],
     span: Span?,
-    label_prefix: text
+    label_prefix: text,
+    lent: LocalId? = None
 ) -> (BlockId, text?, [MirInst], i64, i64, [MirBlock], [MirLocal]):
+    """Free the block of `root_local`, unless its word is `lent`: that block belongs to another place."""
     var insts = cur_insts
     var next_lid = next_local_id_in
     var next_bid = max_block_id_in
@@ -5860,12 +5997,21 @@ fn m6_append_guarded_rt_free(
     insts.push(MirInst(kind: MirInstKind.BinOp(non_null, MirBinOp.Ne, mir_operand_copy(untagged_loc), mir_operand_copy(zero_loc)), span: span))
     insts.push(MirInst(kind: MirInstKind.BinOp(tag_ok, MirBinOp.Eq, mir_operand_copy(spec_bits), mir_operand_copy(zero_loc)), span: span))
     insts.push(MirInst(kind: MirInstKind.BinOp(can_free, MirBinOp.BitAnd, mir_operand_copy(non_null), mir_operand_copy(tag_ok)), span: span))
+    var free_when = can_free
+    if val lent_word = lent:
+        val is_own = LocalId(id: next_lid)
+        free_when = LocalId(id: next_lid + 1)
+        next_lid = next_lid + 2
+        locals.push(MirLocal(id: is_own, name: None, type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false))
+        locals.push(MirLocal(id: free_when, name: None, type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false))
+        insts.push(MirInst(kind: MirInstKind.BinOp(is_own, MirBinOp.Ne, mir_operand_copy(word_loc), mir_operand_copy(lent_word)), span: span))
+        insts.push(MirInst(kind: MirInstKind.BinOp(free_when, MirBinOp.BitAnd, mir_operand_copy(can_free), mir_operand_copy(is_own)), span: span))
 
     val free_bid = BlockId(id: next_bid)
     val cont_bid = BlockId(id: next_bid + 1)
     next_bid = next_bid + 2
     added.push(MirBlock(id: cur_bid, label: cur_label, instructions: insts,
-        terminator: MirTerminator.If(mir_operand_copy(can_free), free_bid, cont_bid)))
+        terminator: MirTerminator.If(mir_operand_copy(free_when), free_bid, cont_bid)))
     val free_insts = [
         MirInst(kind: MirInstKind.Cast(ptr_loc, mir_operand_copy(untagged_loc), free_ptr_ty), span: span),
         m6_rt_free_ptr_inst(ptr_loc, span)
@@ -6048,7 +6194,8 @@ fn m6_append_drop_for_root(
     res_err_rec_arr_of: Dict<i64, [i64]> = {},
     res_err_rec_txt_of: Dict<i64, [i64]> = {},
     opt_ifne_num_pay_of: Dict<i64, bool> = {},
-    tup_drop_slots_of: Dict<i64, [(i64, i64)]> = {}
+    tup_drop_slots_of: Dict<i64, [(i64, i64)]> = {},
+    lent_of: Dict<i64, LocalId> = {}
 ) -> (BlockId, text?, [MirInst], i64, i64, [MirBlock], [MirLocal]):
     var insts = cur_insts
     var next_lid = next_local_id_in
@@ -6390,7 +6537,7 @@ fn m6_append_drop_for_root(
             terminator: MirTerminator.If(mir_operand_copy(is_value), data_free_bid, fat_free_bid)))
         val (db, dl, dis, dlid, dbid2, dadded, dlocs) = m6_append_guarded_rt_free(
             data_w, data_free_bid, Some("m6_trait_data_free"), [],
-            next_lid, next_bid, locals, span, "m6_trait_data")
+            next_lid, next_bid, locals, span, "m6_trait_data", lent_of.get(root))
         next_lid = dlid
         next_bid = dbid2
         locals = dlocs
@@ -6433,7 +6580,7 @@ fn m6_append_drop_for_root(
             terminator: MirTerminator.If(mir_operand_copy(has_pay), pay_free_bid, cont_bid)))
         val (pb, pl, pis, plid, pbid, padded, plocs) = m6_append_guarded_rt_free(
             pay_loc, pay_free_bid, Some(pay_lbl), [],
-            next_lid, next_bid, locals, span, rec_lbl)
+            next_lid, next_bid, locals, span, rec_lbl, lent_of.get(root))
         next_lid = plid
         next_bid = pbid
         locals = plocs
@@ -6445,7 +6592,7 @@ fn m6_append_drop_for_root(
     if kind == M6_DROP_RECORD:
         return m6_append_guarded_rt_free(
             root_local, cur_bid, cur_label, insts,
-            next_lid, next_bid, locals, span, "m6_rec")
+            next_lid, next_bid, locals, span, "m6_rec", lent_of.get(root))
 
     if kind == M6_DROP_STRING:
         insts.push(m6_rt_call_i64("rt_string_free", no_dest, [mir_operand_copy(root_local)], span))

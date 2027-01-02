@@ -123,10 +123,44 @@ hardening — physics items in the phased plan below.
 - `physics/simple/joints3d.spl` belongs to the Gen-1 world and is unrelated.
 - Spec: `test/01_unit/lib/engine/physics/physics2/joints3d_spec.spl`.
 
+## Heat
+
+- `heat3d.spl`, `HeatGrid3D`: conduction in a block of box cells (finite volumes), each
+  cell with its own conductivity, capacity and source; per side a held temperature, a film
+  coefficient or a flux. `step(dt)` is implicit, second order with
+  `implicit_part` 0.5, `settle()` gives the
+  final state; both use conjugate gradients and answer false without changing anything.
+- Independent of `PhysicsWorld3D`. No radiation, contact resistance, flow or
+  temperature-dependent material.
+- Spec and manual: `test/03_system/engine/physics_3d/heat3d_manual_spec.spl`, against exact
+  solutions. Timing: `test/05_perf/physics_3d/bench_heat3d.spl`.
+
+## Sleep (3D)
+
+- `graph/sleep3d.spl`, `SleepIslands3D`, used with `config.sleep_enabled` (off by default):
+  dynamic bodies that touch form a group, which falls asleep when all have stayed within
+  1 mm and 2 mrad and under `sleep_threshold` for `sleep_time_required` s, and wakes as a
+  whole. `is_sleeping(node)` tells. Speed alone is no test: it stops slow starters.
+- `begin` compares places, speeds and forces with the last step, so direct writes into
+  `world.bodies` wake a group too. Direct writes of mass or gravity scale do not. A change
+  that no place shows needs `sleep.touch_body(body)`.
+- `world.constraints` holds the contacts of awake bodies only; events go on for all.
+- No sleep without the support of a static body, with a joint, under an applied force or on a moving static
+  body. A 20 crate tower sways by more than 1 mm and stays awake.
+- Spec: `test/01_unit/lib/engine/physics/physics2/sleep3d_spec.spl`,
+  `sleep3d_wake_spec.spl`. The dry rig of
+  `simple_simulation_reference_kit.zip` against exact solutions: `test/03_system/engine/physics_3d/reference_rig_manual_spec.spl`.
+
 ## Performance (3D)
 
-- One substep: `integrate`, `broadphase` (`broadphase/sweep3d.spl`), narrow phase
-  (`narrowphase/manifold3d.spl`), solver (`solver/contact_solver3d.spl`). The stages
+- One substep without joints: `broadphase` (`broadphase/sweep3d.spl`), narrow phase
+  (`narrowphase/manifold3d.spl`), depth beyond slop + `SPRING_REACH` taken back by moving
+  bodies, `prepare` (bounce from the speed before gravity), gravity and forces,
+  `solve_soft` (contacts as springs), bodies move, `solve` (takes out the spring's speed).
+  With an active joint: `integrate` moves first and positions are corrected last.
+  `baumgarte_factor` 0 turns the springs and the correction off. 20 boxes of 1 m stay
+  upright for 40 s, 30 do not; a box carries 100 times its mass, 200 times needs more
+  substeps; stacks in a world with a joint still lean. The stages
   write into arrays and objects that the world keeps; a settled scene reuses them
   (exception: capsule against box still returns tuples per pair). Keep it so: in a native build a returned `[f64]` or tuple costs about
   300 ns and is never freed.
@@ -145,8 +179,7 @@ hardening — physics items in the phased plan below.
   1,025 boxes at rest with 4,096 contact points take 15 to 24 ms per 1/120 s step
   (975 to 1,438 ms before). A native run still grows, about
   16 kB per step with 257 resting boxes (the per-step events are the likely cause, not
-  profiled). Not there yet: sleeping (`sleep_enabled` is ignored in 3D),
-  SIMD, threads, and joints, see `physics_joints3d_allocates_per_row_2026_12_31`.
+  profiled). Not there yet: SIMD, threads, and joints, see `physics_joints3d_allocates_per_row_2026_12_31`.
 - Manual specs: `test/03_system/engine/physics_3d/` (use of the world, scene budgets),
   generated pages in `doc/06_spec/03_system/engine/physics_3d/`.
 
@@ -227,3 +260,19 @@ Template: `.spipe/spipe/doc/00_llm_process/template/feature_skill.md`
   A limit on single pivots was not enough: steel with a rubber end still swung.
 - Gel and rubber under large strain need another material law; this solver does not do them.
 - Manual and cases: `test/03_system/engine/physics_3d/elastic3d_manual_spec.spl`.
+
+## Liquid (`liquid3d.spl`)
+
+- Particles (weakly compressible SPH), flat or 3D. Walls are particles of a wall body, which
+  can move and tells the force on it. Rigid bodies of `PhysicsWorld3D` do not take part.
+- `WALL_DAMPING` keeps particles out of the walls. It acts along the wall normal only; along
+  the line between two particles it also slowed liquid that slides past. Forces must not
+  depend on the unit of length: a tank a thousand times smaller must behave the same, which
+  the spec checks.
+- Measured with 1 cm particles in 0.24 m of water: sloshing period 1.1% short, 8% of the
+  height lost per period, waves from a paddle a tenth lower than linear theory. With a
+  smoothing length of 1.3 spacings instead of 1.8 all three were much worse.
+- `list_pairs` serves many steps (`LIST_MARGIN`) and never pairs wall with wall.
+- Manual and cases: `test/03_system/engine/physics_3d/liquid3d_manual_spec.spl`.
+- `examples/11_advanced/game3d/water_tank/main.spl` writes a collapse as a scene file for
+  `simple model3d view` or `render`; the viewer knows nothing about liquids.
