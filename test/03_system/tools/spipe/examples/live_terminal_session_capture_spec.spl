@@ -16,7 +16,7 @@ a terminal that keeps its cells between turns.
 use std.spec.*
 use std.common.spec.evidence.model.{EvidenceStatus, OracleSpec, check_exact, oracle_spec}
 use std.common.spec.evidence.evidence_comparator.{compare_evidence}
-use std.common.spec.evidence.format.terminal_grid.{TerminalRegion}
+use std.common.spec.evidence.format.terminal_grid.{TerminalRegion, terminal_text_projection}
 use std.common.types.{Count, DurationMs}
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
 use std.nogc_sync_mut.io.process_ops.{process_run}
@@ -51,6 +51,12 @@ fn cursor_places(result: TerminalSessionResult) -> [text]:
     match result:
         case TerminalSessionResult.Unavailable(reason): [reason]
         case TerminalSessionResult.Captured(snapshots): snapshots.map(\s: "{s.cursor.row},{s.cursor.col}")
+
+# The first row after each turn.
+fn first_rows(result: TerminalSessionResult) -> [text]:
+    match result:
+        case TerminalSessionResult.Unavailable(reason): [reason]
+        case TerminalSessionResult.Captured(snapshots): snapshots.map(\s: terminal_text_projection(s)[0].trim())
 
 # The screen after turn `turn`: title, the three task rows, the status row.
 fn compared(result: TerminalSessionResult, turn: i64, oracle: OracleSpec) -> text:
@@ -109,9 +115,27 @@ describe "live terminal session capture":
 
     it "waits for the text of the turn, not for silence":
         step("The program is silent for longer than the quiet time before it answers")
-        val result = sample("stty -echo; printf 'ready'; read line; sleep 1; printf 'got %s' \"$line\"",
+        val result = sample("printf 'ready'; read line; sleep 1; printf 'got %s' \"$line\"",
             [wait_for("ready"), TerminalTurn(keys: "one\n", shows: "got one")], 20000)
-        expect(unavailable(result)).to_equal("captured")
+        expect(first_rows(result)).to_equal(["ready", "readygot one"])
+
+    it "does not take the echo of the keys for the answer of the program":
+        step("The program never reads the keys")
+        val silent = sample("printf 'Name: '; sleep 600", [wait_for("Name:"), TerminalTurn(keys: "bob", shows: "Name: bob")], 1000)
+        expect(unavailable(silent)).to_equal("turn 2: the screen did not settle with 'Name: bob' within 1000 ms; its last line: 'Name:'")
+
+        step("The keys are sent before the program draws anything")
+        val control = sample("sleep 600", [TerminalTurn(keys: "\x01", shows: "^A")], 1000)
+        expect(unavailable(control)).to_equal("turn 1: the screen did not settle with '^A' within 1000 ms; its last line: ''")
+
+    it "refuses a screen that an unknown escape sequence could have changed":
+        step("This sequence erases the first row on other terminals")
+        val erased = sample("printf 'ready\\033[1;1;1;80$z'; sleep 600", [wait_for("ready")], 20000)
+        expect(unavailable(erased)).to_equal("turn 1: sh sent an escape sequence that the screen does not know: ESC[1;1;1;80$z")
+
+        step("Sequences that change no text are allowed")
+        val harmless = sample("printf '\\033[?1049h\\033[22;0;0t\\033[?1006h\\033[?12l\\033]11;?\\007ready'; sleep 600", [wait_for("ready")], 20000)
+        expect(first_rows(harmless)).to_equal(["ready"])
 
     it "answers a program that asks for the cursor position":
         val result = sample("stty raw -echo; printf 'abc\\033[6n'; answer=$(head -c 6 | tr -d '\\033'); printf ' at %s' \"$answer\"",
@@ -134,6 +158,12 @@ describe "live terminal session capture":
         expect(with_pid("early", "echo broken; exit 3", [wait_for("ready")], 20000)).to_equal(
             "turn 1: sh ended with 3 before the screen showed 'ready'; its last line: 'broken' (gone)")
 
+        step("After a program that closes its terminal and lives on")
+        val close_terminal = "exec 0<&- 1>&- 2>&-; sleep 600"
+        expect(with_pid("closed", "printf busy; {close_terminal}", [wait_for("ready")], 20000)).to_equal(
+            "turn 1: sh closed its terminal before the screen showed 'ready'; its last line: 'busy' (gone)")
+        expect(with_pid("done", "printf ready; {close_terminal}", [wait_for("ready")], 20000)).to_equal("captured (gone)")
+
     it "refuses a screen that never stops changing":
         val reason = unavailable(sample("while :; do printf '\\033[Hready'; sleep 0.01; done", [wait_for("ready")], 1000))
         expect(reason).to_equal("turn 1: the screen did not settle with 'ready' within 1000 ms; its last line: 'ready'")
@@ -155,7 +185,7 @@ describe "live terminal session capture":
         val wide = TerminalSessionRequest(command: "true", args: [], columns: Count(value: 257), rows: Count(value: 4), turns: ready, timeout: DurationMs(value: 1000))
         expect(unavailable(capture_terminal_session(wide))).to_equal("terminal must be 1x1 to 256x128: 257x4")
         val missing = TerminalSessionRequest(command: "/no/such/program", args: [], columns: Count(value: 80), rows: Count(value: 4), turns: ready, timeout: DurationMs(value: 1000))
-        expect(unavailable(capture_terminal_session(missing))).to_start_with("/no/such/program could not be run: ")
+        expect(unavailable(capture_terminal_session(missing))).to_start_with("turn 1: /no/such/program ended with 127 before the screen showed 'ready'")
 
     it "gives no evidence for a session that failed or a turn that is missing":
         val failed = terminal_turn_to_evidence(TerminalSessionResult.Unavailable("no pseudo terminal"), Count(value: 1), [], PROFILE)

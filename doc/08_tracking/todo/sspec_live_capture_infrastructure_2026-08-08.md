@@ -29,9 +29,10 @@
     `std.common.term.screen`. The program is ended and reaped before the capture returns.
     Spec: `test/03_system/tools/spipe/examples/live_terminal_session_capture_spec.spl` with
     `test/fixtures/terminal_session_capture/task_list.spl`; run on the bootstrap seed only.
-    Still missing: colours and attributes in the snapshot; a report of escape sequences that the
-    screen does not know (it ignores them); ending a process that the program leaves behind and
-    that ignores SIGHUP (`std.sys.pty` has no group kill); resizing during a session; Windows
+    Still missing: colours and attributes in the snapshot; ending a process that the program
+    leaves behind and that ignores SIGHUP or called setsid (`std.sys.pty` has no group kill); a
+    sign that the runtime holds back the first bytes of an unfinished UTF-8 character; a proof that
+    the program read the keys when it turns the terminal echo on itself; resizing during a session; Windows
     (`spawn_configured_v1` refuses there); a capture of one of the TUI applications of this repo.
     `interactive_surface_manual_spec.spl` remains fixture-driven.
   - GUI action trace: same SGTTI driver, live dispatch instead of constructed

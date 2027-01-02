@@ -12,6 +12,7 @@ use std.common.term.cell.{
     CELL_ATTR_BOLD, CELL_ATTR_DIM, CELL_ATTR_ITALIC, CELL_ATTR_UNDERLINE, CELL_ATTR_BLINK, CELL_ATTR_INVERSE, CELL_ATTR_HIDDEN, CELL_ATTR_STRIKE,
     style_pack, glyph_columns, glyph_with_mark, glyph_push_utf8}
 use std.common.term.grid.{CellGrid, GRID_MAX_COLS}
+use std.common.encoding.utf8.{char_from_codepoint}
 use std.common.text_bytes.{bytes_to_text, text_to_bytes}
 
 val SCREEN_MAX_PARAMS: i64 = 32
@@ -63,6 +64,10 @@ fn _zero_bytes(n: i64) -> [u8]:
 
 fn _clamp(value: i64, low: i64, high: i64) -> i64:
     if value < low: low elif value > high: high else: value
+
+# A printable character as text, "" for any other.
+fn _shown(c: i64) -> text:
+    if c > 32 and c < 127: char_from_codepoint(c) else: ""
 
 struct SavedCursor:
     row: i64
@@ -130,6 +135,10 @@ pub class TerminalScreen:
     bells: i64
     reply: [u8]
     reply_len: i64
+    # Sequences that were ignored and could have changed the text, and the first
+    # one in printable form. Ignored colours, queries and input modes do not count.
+    unknown_count: i64
+    unknown_first: text
 
     static fn sized(cols: i64, rows: i64, history_max: i64) -> TerminalScreen:
         val grid = CellGrid.sized(cols, rows, history_max)
@@ -143,7 +152,8 @@ pub class TerminalScreen:
             state: PARSE_NORMAL, params: _zero_numbers(SCREEN_MAX_PARAMS), joined: _zero_numbers(SCREEN_MAX_PARAMS), param_count: 0,
             private_mark: 0, intermediate: 0, charset_slot: 0, utf8_left: 0, utf8_value: 0, utf8_least: 0,
             osc: _zero_bytes(SCREEN_MAX_TITLE + 2), osc_len: 0, title_bytes: _zero_bytes(SCREEN_MAX_TITLE),
-            title_len: 0, title_changes: 0, bells: 0, reply: _zero_bytes(SCREEN_MAX_REPLY), reply_len: 0)
+            title_len: 0, title_changes: 0, bells: 0, reply: _zero_bytes(SCREEN_MAX_REPLY), reply_len: 0,
+            unknown_count: 0, unknown_first: "")
         made._default_tabs()
         made
 
@@ -235,10 +245,13 @@ pub class TerminalScreen:
             pass_dn
         elif c > 127:
             self.state = PARSE_NORMAL         # no sequence contains such a byte
+            self._unknown(0, 0, _OMITTED, 63)
             self._utf8_first(c)
         elif self.state == PARSE_ESCAPE:
             self._escape(c)
         elif self.state == PARSE_CHARSET:
+            if c != 48 and c != 66:           # 0: line drawing, B: ASCII
+                self._unknown(self.charset_slot + 40, 0, _OMITTED, c)
             if self.charset_slot == 0:
                 self.graphics0 = c == 48
             elif self.charset_slot == 1:
@@ -246,10 +259,15 @@ pub class TerminalScreen:
             self.state = PARSE_NORMAL
         elif self.state == PARSE_ESCAPE_SKIP:
             self.state = PARSE_NORMAL
+            # ESC space: form of replies. ESC % G: UTF-8, which is always on.
+            if self.intermediate != 32 and (self.intermediate != 37 or c != 71):
+                self._unknown(self.intermediate, 0, _OMITTED, c)
         elif self.state == PARSE_ESCAPE_HASH:
             self.state = PARSE_NORMAL
             if c == 56:
                 self._alignment_pattern()
+            elif c != 53:                     # 5: line of normal size
+                self._unknown(35, 0, _OMITTED, c)
         else:
             self._csi_byte(c)
 
@@ -409,12 +427,16 @@ pub class TerminalScreen:
             case 93:                          # ]
                 self.state = PARSE_OSC
                 self.osc_len = 0
-            case 80 | 88 | 94 | 95: self.state = PARSE_STRING   # P X ^ _
+            case 80 | 88 | 94 | 95:           # P X ^ _
+                self.state = PARSE_STRING
+                self._unknown(0, 0, _OMITTED, c)          # can hold a picture
             case 40 | 41 | 42 | 43:           # ( ) * +
                 self.charset_slot = c - 40
                 self.state = PARSE_CHARSET
             case 35: self.state = PARSE_ESCAPE_HASH
-            case 32 | 37 | 45 | 46 | 47: self.state = PARSE_ESCAPE_SKIP
+            case 32 | 37 | 45 | 46 | 47:
+                self.intermediate = c
+                self.state = PARSE_ESCAPE_SKIP
             case 55: self._save_cursor()
             case 56: self._restore_cursor()
             case 61: self.application_keypad = true
@@ -426,8 +448,30 @@ pub class TerminalScreen:
             case 72: self.tabs[self.cursor_col] = 1
             case 77: self._reverse_line_feed()
             case 90: self._answer(_ANSWER_ATTRIBUTES)
+            case 92: pass_dn                  # the end of a string that already ended
             case 99: self.reset()
-            case _: pass_dn
+            case _: self._unknown(0, 0, _OMITTED, c)
+
+    # ESC, up to two characters, a number and the last character; 0 or _OMITTED
+    # leaves one out. Only the first sequence makes a text.
+    me _unknown(lead: i64, mark: i64, number: i64, last: i64):
+        self.unknown_count = self.unknown_count + 1
+        if self.unknown_count == 1:
+            self.unknown_first = "ESC" + _shown(lead) + _shown(mark) + (if number >= 0: "{number}" else: "") + _shown(last)
+
+    me _unknown_csi(c: i64):
+        self.unknown_count = self.unknown_count + 1
+        if self.unknown_count > 1:
+            return
+        var shown = "ESC[" + _shown(self.private_mark)
+        var i = 0
+        while i < self._given():
+            if i > 0:
+                shown = shown + (if self.joined[i] == 1: ":" else: ";")
+            if self.params[i] >= 0:
+                shown = shown + "{self.params[i]}"
+            i = i + 1
+        self.unknown_first = shown + _shown(self.intermediate) + _shown(c)
 
     me _save_cursor():
         val now = SavedCursor(row: self.cursor_row, col: self.cursor_col, fg: self.fg, bg: self.bg,
@@ -540,6 +584,14 @@ pub class TerminalScreen:
     # Only "0;title" and "2;title" do something.
     me _osc_done():
         if self.osc_len < 2 or self.osc[1] != 59u8 or (self.osc[0] != 48u8 and self.osc[0] != 50u8):
+            var number = 0
+            var at = 0
+            while at < self.osc_len and at < 6 and self.osc[at] >= 48u8 and self.osc[at] <= 57u8:
+                number = number * 10 + self.osc[at].to_i64() - 48
+                at = at + 1
+            # Titles, colours, folder, links, fonts, clipboard, shell marks.
+            if at == 0 or not (number <= 22 or number == 52 or (number >= 104 and number <= 119) or number == 133):
+                self._unknown(93, 0, if at == 0: _OMITTED else: number, 0)
             return
         self.title_len = self.osc_len - 2
         var i = 0
@@ -606,7 +658,9 @@ pub class TerminalScreen:
         if c >= 64:
             val ignore = self.state == PARSE_CSI_IGNORE
             self.state = PARSE_NORMAL
-            if not ignore:
+            if ignore:
+                self._unknown_csi(c)
+            else:
                 self._csi_done(c)
         elif self.state == PARSE_CSI_IGNORE:
             pass_dn
@@ -663,14 +717,21 @@ pub class TerminalScreen:
                 self.soft_reset()
             elif self.intermediate == 32 and c == 113 and self.private_mark == 0:
                 self.cursor_style = _clamp(self._param(0, 0), 0, 6)
+            elif self.intermediate != 36 or c != 112:   # $ p asks for a mode
+                self._unknown_csi(c)
             return
         if self.private_mark == 63:
             self._csi_private(c)
         elif self.private_mark == 62:
-            if c == 99:
-                self._answer(_ANSWER_VERSION)
+            match c:
+                case 99: self._answer(_ANSWER_VERSION)
+                # Keyboard, pointer and title settings, and queries.
+                case 102 | 109 | 110 | 112 | 113 | 115 | 116 | 117: pass_dn
+                case _: self._unknown_csi(c)
         elif self.private_mark == 0:
             self._csi_plain(c)
+        elif c != 99 and c != 117:            # query, keyboard
+            self._unknown_csi(c)
 
     me _csi_private(c: i64):
         match c:
@@ -681,7 +742,8 @@ pub class TerminalScreen:
             case 110:
                 if self._param(0, 0) == 6:
                     self._report_cursor(true)
-            case _: pass_dn
+            case 99 | 109 | 117: pass_dn      # queries
+            case _: self._unknown_csi(c)
 
     me _set_modes(on: bool):
         var i = 0
@@ -714,7 +776,14 @@ pub class TerminalScreen:
                     self._alternate(false)
                     self._restore_cursor()
             case 2004: self.bracketed_paste = on
-            case _: pass_dn
+            # Scroll speed, key repeat, mouse, cursor blink, keypad, meta keys,
+            # focus reports, drawing at once, colour scheme and size reports.
+            case 4 | 8 | 9 | 12 | 13 | 66 | 67 | 1000 | 1001 | 1002 | 1003 | 1004 | 1005 | 1006 | 1007 | 1015 | 1016: pass_dn
+            case 1034 | 1035 | 1036 | 1039 | 1042 | 2026 | 2031 | 2048: pass_dn
+            # A mode that this screen does not have is always off.
+            case _:
+                if on:
+                    self._unknown(91, 63, mode, 104)
 
     me _alternate(on: bool):
         if on == self.grid.alt:
@@ -770,6 +839,8 @@ pub class TerminalScreen:
             case 84:
                 if self._given() <= 1:
                     self.grid.scroll_down(self.top, self.bottom, self._count(0), self._erase_style())
+                else:
+                    self._unknown_csi(c)
             case 98: self._repeat(self._count(0))
             case 114: self._set_region()
             case 115: self._save_cursor()
@@ -789,7 +860,11 @@ pub class TerminalScreen:
             case 99:
                 if self._param(0, 0) == 0:
                     self._answer(_ANSWER_ATTRIBUTES)
-            case _: pass_dn
+            case 113: pass_dn                 # lamps
+            case 116:                         # window: 11 to 23 are reports and titles
+                if self._param(0, 0) < 11 or self._param(0, 0) > 23:
+                    self._unknown_csi(c)
+            case _: self._unknown_csi(c)
 
     # ESC [ row ; column R, with a question mark when the question had one.
     me _report_cursor(marked: bool):
@@ -811,6 +886,8 @@ pub class TerminalScreen:
                 self.insert = on
             elif self._param(i, 0) == 20:
                 self.newline_mode = on
+            elif on:
+                self._unknown(91, 0, self._param(i, 0), 104)
             i = i + 1
 
     me _clear_tabs():
@@ -884,6 +961,8 @@ pub class TerminalScreen:
             self._erase_rows(0, self.grid.rows - 1)
         elif what == 3:
             self.grid.clear_history()
+        else:
+            self._unknown_csi(74)
 
     me _erase_line():
         val what = self._param(0, 0)
@@ -893,6 +972,8 @@ pub class TerminalScreen:
             self.grid.erase(self.cursor_row, 0, self.cursor_col + 1, self._erase_style())
         elif what == 2:
             self.grid.erase(self.cursor_row, 0, self.grid.cols, self._erase_style())
+        else:
+            self._unknown_csi(75)
 
     # --------------------------------------------------------------- colour
 

@@ -7,8 +7,15 @@
 # Each turn names a text that the program draws last. The turn is over when that
 # text is on the screen and the program is quiet. Silence alone proves nothing:
 # a program that has not read the key yet is silent too. So the text must be
-# absent before the keys are sent, and the keys must not contain it, because a
-# terminal can echo them.
+# absent before the keys are sent. The terminal starts with its echo off, and the
+# keys go out only after that, so the keys cannot appear by themselves.
+#
+# Proven: after the keys were sent, output of the program (or of a process it
+# started) completed the text. Not proven: that it read the keys, since it could
+# have drawn the same without them; compare two sessions with different keys to
+# show that. Also not proven when the program turns the echo on itself:
+# then keys that it never read can complete the text. Keys that contain the whole
+# text are refused for that reason.
 #
 # The program is ended and reaped before the capture returns, in every case. No
 # check can run while it lives.
@@ -16,9 +23,14 @@
 # When a turn fails, the result is `Unavailable(reason)`. Its evidence does not
 # parse, so no oracle can pass on it.
 #
-# Limits: colours and attributes are not in the snapshot. The screen ignores
-# escape sequences that it does not know. A process that the program leaves
-# behind and that ignores SIGHUP is not ended.
+# An escape sequence that the screen does not know, and that could have changed
+# the text, makes the turn fail.
+#
+# Limits: colours and attributes are not in the snapshot. A process that the
+# program leaves behind is not ended when it ignores SIGHUP or has its own session
+# (setsid). When the program stops in the middle of a UTF-8 character, the
+# runtime keeps the first bytes back and does not tell: the turn can end without
+# that character, so the awaited text must not stand before such a pause.
 
 use std.common.spec.evidence.model.{CanonicalEvidence, canonical_evidence_parse_error}
 use std.common.spec.evidence.format.terminal_grid.{
@@ -29,6 +41,7 @@ use std.common.term.screen.{TerminalScreen}
 use std.common.text_bytes.{text_to_bytes}
 use std.common.types.{Count, DurationMs}
 use std.nogc_sync_mut.io_runtime.{time_now_monotonic_ms}
+use std.sosix.time.{sosix_sleep_ms}
 use std.sosix.pty.{
     PtyLaunchV1, PtyLaunchModeV1, PtyEnvironmentChangeV1, sosix_pty_open, sosix_pty_spawn_configured_v1,
     sosix_pty_write_literal_some_v1, sosix_pty_read, sosix_pty_exit_code, sosix_pty_close
@@ -38,6 +51,12 @@ val TERMINAL_CAPTURE_MAX_OUTPUT_BYTES: i64 = 1048576
 val TERMINAL_CAPTURE_MAX_TIMEOUT_MS: i64 = 3600000
 # One read waits this long; a read without output means that the program is quiet.
 val QUIET_MS: i32 = 50
+# A read without output that comes back at once: nobody has the terminal open, or
+# a part of a character came. So many in a row, 50 ms apart, mean the first.
+val CLOSED_READS: i64 = 10
+# The shell writes this byte when the echo is off, then becomes the program.
+val ECHO_OFF = "\x06"
+val START_SCRIPT = "stty -echo && printf '\\006' && exec \"$@\""
 
 pub struct TerminalTurn:
     # Sent as they are; empty to only wait, as for the first screen.
@@ -103,16 +122,34 @@ fn request_problem(request: TerminalSessionRequest) -> text:
             return "the echo of the keys would show '{turn.shows}'"
     ""
 
+# Waits until the echo is off and draws what came after that. Returns the problem.
+fn wait_echo_off(handle: i32, screen: TerminalScreen, timeout_ms: i64) -> text:
+    val deadline = time_now_monotonic_ms() + timeout_ms
+    var output = ""
+    while not output.contains(ECHO_OFF):
+        val more = sosix_pty_read(handle, QUIET_MS)
+        output = output + more
+        if more == "" and sosix_pty_exit_code(handle).is_ok() or time_now_monotonic_ms() >= deadline:
+            screen.feed_text(output)
+            return "the echo of the terminal could not be turned off{last_line(screen)}"
+    screen.feed_text(output.split(ECHO_OFF).slice(1, output.len()).join(ECHO_OFF))
+    ""
+
 fn run_turns(handle: i32, request: TerminalSessionRequest) -> TerminalSessionResult:
     var screen = TerminalScreen.sized(request.columns.value.to_i64(), request.rows.value.to_i64(), 0)
     var snapshots: [TerminalSnapshot] = []
     var received = 0
     var ended = false
+    var closed_reads = 0
+    val start_problem = wait_echo_off(handle, screen, request.timeout.value.to_i64())
+    if start_problem != "":
+        return TerminalSessionResult.Unavailable(start_problem)
     for turn in request.turns:
         val number = snapshots.len() + 1
-        if screen_shows(screen, turn.shows):
+        # The first screen can be drawn already; any other text must be new.
+        if (number > 1 or turn.keys != "") and screen_shows(screen, turn.shows):
             return TerminalSessionResult.Unavailable("turn {number}: '{turn.shows}' is on the screen before the keys are sent")
-        var outgoing = text_to_bytes(turn.keys)
+        var outgoing = text_to_bytes(turn.keys) + screen.take_reply()
         val deadline = time_now_monotonic_ms() + request.timeout.value.to_i64()
         var settled = false
         while not settled:
@@ -121,7 +158,11 @@ fn run_turns(handle: i32, request: TerminalSessionRequest) -> TerminalSessionRes
                 if sent.is_err():
                     return TerminalSessionResult.Unavailable("turn {number}: {sent.unwrap_err()}")
                 outgoing = outgoing.slice(sent.unwrap(), outgoing.len())
+            val asked = time_now_monotonic_ms()
             val output = sosix_pty_read(handle, QUIET_MS)
+            val at_once = output == "" and time_now_monotonic_ms() - asked < QUIET_MS.to_i64() / 2
+            closed_reads = if at_once: closed_reads + 1 else: 0
+            val closed = closed_reads >= CLOSED_READS
             if output != "":
                 received = received + output.byte_len()
                 if received > TERMINAL_CAPTURE_MAX_OUTPUT_BYTES:
@@ -129,13 +170,19 @@ fn run_turns(handle: i32, request: TerminalSessionRequest) -> TerminalSessionRes
                 screen.feed_text(output)
                 # Answers to questions of the program, such as the cursor position.
                 outgoing = outgoing + screen.take_reply()
-            elif outgoing.len() == 0 and not screen.mid_sequence() and screen_shows(screen, turn.shows):
+            elif (not at_once or ended or closed) and outgoing.len() == 0 and not screen.mid_sequence() and screen_shows(screen, turn.shows):
                 settled = true
             elif ended:
                 # Nothing was left to read after the end.
                 return TerminalSessionResult.Unavailable("turn {number}: {request.command} ended with {sosix_pty_exit_code(handle) ?? -1} before the screen showed '{turn.shows}'{last_line(screen)}")
+            elif closed:
+                return TerminalSessionResult.Unavailable("turn {number}: {request.command} closed its terminal before the screen showed '{turn.shows}'{last_line(screen)}")
             else:
                 ended = sosix_pty_exit_code(handle).is_ok()
+                if at_once:
+                    sosix_sleep_ms(QUIET_MS.to_i64())
+            if screen.unknown_count > 0:
+                return TerminalSessionResult.Unavailable("turn {number}: {request.command} sent an escape sequence that the screen does not know: {screen.unknown_first}")
             if not settled and time_now_monotonic_ms() >= deadline:
                 return TerminalSessionResult.Unavailable("turn {number}: the screen did not settle with '{turn.shows}' within {request.timeout.value} ms{last_line(screen)}")
         snapshots.push(screen_snapshot(screen))
@@ -149,7 +196,7 @@ pub fn capture_terminal_session(request: TerminalSessionRequest) -> TerminalSess
     if handle < 0:
         return TerminalSessionResult.Unavailable("no pseudo terminal")
     val spawned = sosix_pty_spawn_configured_v1(handle, PtyLaunchV1(
-        mode: PtyLaunchModeV1.Exec(request.command, request.args), cwd: None,
+        mode: PtyLaunchModeV1.Exec("sh", ["-c", START_SCRIPT, "sh", request.command] + request.args), cwd: None,
         environment: [PtyEnvironmentChangeV1.Set("TERM", "xterm-256color")]
     ))
     val result = match spawned:
