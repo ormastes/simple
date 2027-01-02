@@ -11,21 +11,23 @@
 # returns to 0 when the write lands, so a spec can prove the reclaim. The spool
 # has exactly one owner (the driver's NativeStagedCodegenStateV1, or a shard
 # worker process); updates are value transitions, no locks, no shared counter.
-use std.io_runtime.{file_write_bytes, file_read_bytes_result, file_delete, dir_create,
-    dir_exists, dir_list_or_empty, dir_remove, getpid, env_get_nullable}
+use std.io_runtime.{file_write_bytes, file_read_bytes_result, file_delete, file_size_raw,
+    dir_create, dir_exists, dir_list_or_empty, dir_remove, getpid, env_get_nullable}
+use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow}
 use std.common.crypto.sha256.{sha256_text}
 
 pub struct SmfObjectSpoolV1:
     dir: text
     paths: {text: text}
     sizes: {text: i64}
+    borrowed: {text: bool}
     live_bytes: i64
     peak_live_bytes: i64
     spooled_bytes: i64
     error: text
 
 pub fn smf_object_spool_begin_v1(dir: text) -> SmfObjectSpoolV1:
-    SmfObjectSpoolV1(dir: dir, paths: {}, sizes: {}, live_bytes: 0,
+    SmfObjectSpoolV1(dir: dir, paths: {}, sizes: {}, borrowed: {}, live_bytes: 0,
         peak_live_bytes: 0, spooled_bytes: 0, error: "")
 
 pub fn smf_object_spool_count_v1(spool: SmfObjectSpoolV1) -> i64:
@@ -33,6 +35,11 @@ pub fn smf_object_spool_count_v1(spool: SmfObjectSpoolV1) -> i64:
 
 pub fn smf_object_spool_has_v1(spool: SmfObjectSpoolV1, name: text) -> bool:
     spool.paths.contains_key(name)
+
+# reason: boolean predicate matching smf_object_spool_has_v1 for borrowed native .o tracking
+@allow(primitive_api)
+pub fn smf_object_spool_is_borrowed_v1(spool: SmfObjectSpoolV1, name: text) -> bool:
+    spool.borrowed.contains_key(name) and spool.borrowed[name]
 
 pub fn smf_object_spool_part_names_v1(spool: SmfObjectSpoolV1) -> [text]:
     spool.paths.keys().sort()
@@ -87,10 +94,38 @@ pub fn smf_object_spool_put_v1(spool: SmfObjectSpoolV1, name: text, bytes: [u8])
     if file_write_bytes(target, bytes):
         out.paths[name] = target
         out.sizes[name] = size
+        out.borrowed[name] = false
         out.spooled_bytes = out.spooled_bytes + size
     else:
         out.error = "smf object spool write failed: {name} -> {target}"
     out.live_bytes = out.live_bytes - size
+    out
+
+# Record an already-emitted native object file on disk by borrowed reference
+# (zero RAM copy, zero duplicate disk write). `smf_object_spool_release_v1`
+# never deletes borrowed files.
+pub fn smf_object_spool_put_ref_v1(spool: SmfObjectSpoolV1, name: text, existing_path: text) -> SmfObjectSpoolV1:
+    var out = spool
+    if name == "" or existing_path == "":
+        out.error = "smf object spool ref invalid: {name} -> {existing_path}"
+        return out
+    if not file_is_regular_no_follow(existing_path):
+        out.error = "smf object spool ref missing: {name} -> {existing_path}"
+        return out
+    val size = file_size_raw(existing_path)
+    if size < 0:
+        out.error = "smf object spool ref unreadable: {name} -> {existing_path}"
+        return out
+    if out.paths.contains_key(name):
+        val was_borrowed = out.borrowed.contains_key(name) and out.borrowed[name]
+        val old_path = out.paths[name]
+        if not was_borrowed and old_path != existing_path:
+            file_delete(old_path)
+        out.spooled_bytes = out.spooled_bytes - out.sizes[name]
+    out.paths[name] = existing_path
+    out.sizes[name] = size
+    out.borrowed[name] = true
+    out.spooled_bytes = out.spooled_bytes + size
     out
 
 pub fn smf_object_spool_get_v1(spool: SmfObjectSpoolV1, name: text) -> Result<[u8], text>:
@@ -126,11 +161,13 @@ pub fn smf_object_spool_assemble_v1(spool: SmfObjectSpoolV1) -> Result<[u8], tex
             index = index + 1
     Ok(out)
 
-# Delete this spool's own files (never the whole directory: shard workers may
-# share it) and reset to empty.
+# Delete this spool's own files (never borrowed native cache objects, and never
+# the whole directory when shard workers share it) and reset to empty.
 pub fn smf_object_spool_release_v1(spool: SmfObjectSpoolV1) -> SmfObjectSpoolV1:
     for name in spool.paths.keys():
-        file_delete(spool.paths[name])
+        val is_borrowed = spool.borrowed.contains_key(name) and spool.borrowed[name]
+        if not is_borrowed:
+            file_delete(spool.paths[name])
     if spool.dir != "" and dir_exists(spool.dir):
         val remaining = dir_list_or_empty(spool.dir) ?? []
         if remaining.len() == 0:
