@@ -1210,6 +1210,7 @@ impl MirLowering:
         var freed_copy_layouts: [text] = []
         var freed_copy_cloned_containers: [bool] = []
         var entry_copied_param_syms: Dict<i64, bool> = {}
+        var has_param_copy_prologue = false
         val fn_body_ix = rsf_body_index_new_v1()
         if trace_enabled:
             print "[mir-lower] lower_function:param-map-start {fn_.name} count={fn_.params.len()}"
@@ -1307,6 +1308,7 @@ impl MirLowering:
                 if not is_me_receiver and not is_mut_param and not is_short_param:
                     val copied_trait = self.copy_native_trait_value(local, param.type_)
                     self.bind_local(param_symbol_id, copied_trait)
+                    has_param_copy_prologue = true
                 pli = pli + 1
                 continue
             match param.type_.kind:
@@ -1511,6 +1513,7 @@ impl MirLowering:
                         val copy_local = self.copy_struct_value_recursive(local, parameter_type_name, type_symbol, [parameter_type_name], entry_clone_containers)
                         val actual_copy_inner = self.rsf_last_copied_struct_inner_tree_v1()
                         self.bind_local(param_symbol_id, copy_local)
+                        has_param_copy_prologue = true
                         # true: the copy has its own lists and dicts; false: it still shares the caller's.
                         entry_copied_param_syms[param_symbol_id] = entry_clone_containers
                         # Free on exit (emit_param_copy_frees_v1) when only
@@ -1564,6 +1567,15 @@ impl MirLowering:
         # Lower body
         if self.struct_refill_plan.len() > 0:
             self.init_struct_refill_slots_v2()
+        # Separate the by-value parameter-copy prologue from the function body
+        # when AOP weaving follows, so `execution(...)` before-advice runs
+        # after by-value struct/trait parameters have been snapshotted.
+        if self.advice_follows and has_param_copy_prologue:
+            var aop_bldr = self.builder
+            val body_entry_blk = aop_bldr.new_block(Some("aop_body_entry"))
+            aop_bldr.terminate_goto(body_entry_blk)
+            aop_bldr.switch_to_block(body_entry_blk)
+            self.builder = aop_bldr
         if trace_enabled:
             print "[mir-lower] lower_function:body-start {fn_.name}"
         if bootstrap_trace:

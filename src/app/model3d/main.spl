@@ -49,9 +49,11 @@
 #![allow(primitive_api)]
 
 use std.cli.cli_util.{get_cli_args}
-use std.common.fs.host_path.{host_path_is_absolute}
+use std.common.fs.host_path.{host_path_is_absolute, host_path_native}
 use std.nogc_sync_mut.io_runtime.{env_get_or, process_run_bounded}
-use std.io_runtime.{file_exists, file_read, write_file}
+use std.io_runtime.{file_exists, file_read, mkdir_p, write_file}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_is_regular_no_follow}
+use std.nogc_sync_mut.sffi.fs.{file_canonicalize, io_file_close, io_file_open}
 use std.sdn.{SdnValue, parse}
 use std.common.color.convert.{hex_to_int}
 use std.common.math.noise.{perm_new, fbm2}
@@ -73,6 +75,25 @@ val MAX_DIM: i64 = 1024
 # ============================================================================
 # inspect
 # ============================================================================
+
+# Writes a file so that whoever reads it finds the previous file or the whole new one, also
+# when this program is stopped halfway. Open streams, pipes, devices and files that may not be
+# written have nothing to swap and go the direct way.
+fn _write_whole(path: text, content: text) -> bool:
+    for stream in ["/dev/std", "/dev/fd/", "/proc/"]:
+        if path.starts_with(stream): return write_file(path, content)
+    val real = file_canonicalize(host_path_native(path)) ?? ""
+    if real != "":
+        if not file_is_regular_no_follow(real): return write_file(path, content)
+        # Opening for append without writing checks writability without truncating or holding a cached handle.
+        val fd = io_file_open(host_path_native(real), 3)
+        if fd < 0: return write_file(path, content)
+        if not io_file_close(fd): return false
+        return file_atomic_write(path, content)
+    val slash = path.rfind("/")
+    if slash > 0:
+        val _ = mkdir_p(path.substring(0, slash))
+    file_atomic_write(path, content)
 
 fn _hex2(n: i64) -> text:
     val digits = "0123456789ABCDEF"
@@ -342,7 +363,7 @@ fn cmd_gen_heightmap(args: [text]) -> i64:
         print "error: simple model3d gen heightmap --seed N --w W --d D --out <scene.sdn> — missing --out"
         return 2
     val scene_text = _gen_heightmap_text(seed, w, d)
-    if not write_file(out_path, scene_text):
+    if not _write_whole(out_path, scene_text):
         print "error: failed to write {out_path}"
         return 1
     print "wrote {out_path} ({w}x{d} columns, seed {seed})"
@@ -398,7 +419,7 @@ fn cmd_gen_tilemap(args: [text]) -> i64:
         print "error: simple model3d gen tilemap --seed N --w W --h H --out <map.sdn> — missing --out"
         return 2
     val map_text = _gen_tilemap_text(seed, w, h)
-    if not write_file(out_path, map_text):
+    if not _write_whole(out_path, map_text):
         print "error: failed to write {out_path}"
         return 1
     print "wrote {out_path} ({w}x{h} cells, seed {seed})"
@@ -474,7 +495,7 @@ fn cmd_gen_wfc(args: [text]) -> i64:
     var map_text = ""
     if val Ok(t) = text_r:
         map_text = t
-    if not write_file(out_path, map_text):
+    if not _write_whole(out_path, map_text):
         print "error: failed to write {out_path}"
         return 1
     print "wrote {out_path} ({w}x{h} cells, seed {seed})"
@@ -686,7 +707,7 @@ fn _write_view(s: Shown3, o: ViewArgs) -> i64:
     if ppm == "":
         print "error: backend={rendered.1} returned insufficient pixels ({pixels.len()} < {o.w * o.h})"
         return 1
-    if not write_file(o.out_path, ppm):
+    if not _write_whole(o.out_path, ppm):
         print "error: failed to write {o.out_path}"
         return 1
     print "wrote {o.out_path} ({o.w}x{o.h}, {s.scene.nodes.len()} nodes, backend={rendered.1})"

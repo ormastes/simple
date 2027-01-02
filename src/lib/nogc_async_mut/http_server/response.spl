@@ -186,6 +186,56 @@ fn with_default_security_headers(resp: HttpResponseData, tls_active: bool) -> Ht
     result.headers = headers
     result
 
+pub fn serialize_response_for_method(raw_resp: HttpResponseData, method: text) -> text:
+    """Serialize an HttpResponseData to HTTP/1.1 wire format for `method`.
+
+    Enforces RFC 9112 response body framing: HEAD, 1xx, 204, 205, 304, and
+    CONNECT 2xx never transfer payload bytes (HEAD and 304 preserve selected
+    representation length); body-transferring responses strip unimplemented
+    Transfer-Encoding/Trailer headers and stale caller Content-Length fields,
+    emitting an authoritative Content-Length computed from the identity body.
+    """
+    val resp = response_for_method(raw_resp, method)
+    val framing = response_body_framing_decision(method, resp.status, false)
+    var parts: [text] = []
+    if resp.status == 200 and resp.reason == "OK":
+        parts.push("HTTP/1.1 200 OK\r\n")
+    else:
+        parts.push("HTTP/1.1 {resp.status} {resp.reason}\r\n")
+
+    var has_content_length = false
+    for header in resp.headers:
+        val name = header.0
+        val value = header.1
+        if framing.transfer_body:
+            if (_header_name_eq_lower(name, "transfer-encoding") or
+                _header_name_eq_lower(name, "trailer") or
+                _header_name_eq_lower(name, "content-length")):
+                continue
+        elif name == "Content-Length" or _header_name_eq_lower(name, "content-length"):
+            has_content_length = true
+        parts.push("{name}: {value}\r\n")
+
+    if framing.transfer_body:
+        val blen = resp.body.byte_len()
+        if blen == 0:
+            parts.push("Content-Length: 0\r\n")
+        else:
+            parts.push("Content-Length: {blen}\r\n")
+    elif framing.emit_content_length and not has_content_length and not resp.chunked and (resp.body.byte_len() > 0 or resp.status != 304):
+        val blen = resp.body.byte_len()
+        if blen == 0:
+            parts.push("Content-Length: 0\r\n")
+        else:
+            parts.push("Content-Length: {blen}\r\n")
+
+    parts.push("\r\n")
+
+    if framing.transfer_body and resp.body.len() > 0:
+        parts.push(resp.body)
+
+    parts.join("")
+
 pub fn serialize_response(raw_resp: HttpResponseData) -> text:
     """Serialize an HttpResponseData to HTTP/1.1 wire format.
 
@@ -195,35 +245,7 @@ pub fn serialize_response(raw_resp: HttpResponseData) -> text:
     Returns:
         Complete HTTP response as text
     """
-    val resp = response_for_method(raw_resp, "GET")
-    var parts: [text] = []
-    if resp.status == 200 and resp.reason == "OK":
-        parts.push("HTTP/1.1 200 OK\r\n")
-    else:
-        parts.push("HTTP/1.1 {resp.status} {resp.reason}\r\n")
-
-    # Add Content-Length if body present and not chunked
-    var has_content_length = false
-    for header in resp.headers:
-        val name = header.0
-        val value = header.1
-        parts.push("{name}: {value}\r\n")
-        if name == "Content-Length" or _header_name_eq_lower(name, "content-length"):
-            has_content_length = true
-
-    if not has_content_length and not resp.chunked and resp.status != 204 and resp.status != 304 and (resp.status < 100 or resp.status >= 200):
-        val blen = resp.body.byte_len()
-        if blen == 0:
-            parts.push("Content-Length: 0\r\n")
-        else:
-            parts.push("Content-Length: {blen}\r\n")
-
-    parts.push("\r\n")
-
-    if resp.body.len() > 0:
-        parts.push(resp.body)
-
-    parts.join("")
+    serialize_response_for_method(raw_resp, "GET")
 
 # ============================================================================
 # Response Builders
@@ -418,7 +440,9 @@ fn build_not_modified() -> HttpResponseData:
 # Keep-Alive Header Helpers
 # ============================================================================
 
-fn add_keepalive_headers(resp: HttpResponseData, keepalive: bool, timeout_s: i64) -> HttpResponseData:
+# reason: HTTP/1.1 connection lifecycle boundary (keepalive flag and timeout seconds retain existing caller/spec signature).
+@allow(primitive_api)
+pub fn add_keepalive_headers(resp: HttpResponseData, keepalive: bool, timeout_s: i64) -> HttpResponseData:
     """Replace connection lifecycle headers with keep-alive or close policy."""
     var headers: [(text, text)] = []
     for header in resp.headers:

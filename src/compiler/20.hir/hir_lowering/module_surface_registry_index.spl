@@ -2074,16 +2074,29 @@ fn _msri_resolve_rsf_harmless_summaries(registry: ModuleSurfacesByName) -> ():
                 if surf_dirty:
                     registry.surfaces[s_idx] = surf
             s_idx = s_idx + 1
-    # Clear any unresolved temporary dependency lists before freeze.
+    # Clear any unresolved temporary dependency lists before freeze and
+    # recompute `rsf_summary_digest_v1` post-freeze from settled RSF flags so
+    # transitive upstream body flips invalidate `hir_cache_closure_digest`.
     var clear_idx = 0
     while clear_idx < registry.surfaces.len():
         var surf = registry.surfaces[clear_idx]
         var surf_dirty = false
+        var digest_rows: [text] = []
         var ci = 0
         while ci < surf.callable_values.len():
             var cur_c: ModuleSurfaceCallable = surf.callable_values[ci]
+            var c_dirty = false
             if cur_c.rsf_harmless_deps_v1.len() > 0:
                 cur_c.rsf_harmless_deps_v1 = []
+                c_dirty = true
+            if (cur_c.callee_summary_flags_v1 & 4) != 0 and cur_c.name != "":
+                val rsf_flags = cur_c.callee_summary_flags_v1 & 12
+                val st = if (rsf_flags & 8) != 0: 2 else: 1
+                digest_rows.push("fn:{cur_c.name}={st}:{rsf_flags}:")
+            elif cur_c.rsf_local_harmless_state_v1 != 0:
+                cur_c.rsf_local_harmless_state_v1 = 0
+                c_dirty = true
+            if c_dirty:
                 surf.callable_values[ci] = cur_c
                 if surf.callables.contains_key(cur_c.name):
                     surf.callables[cur_c.name] = cur_c
@@ -2093,16 +2106,43 @@ fn _msri_resolve_rsf_harmless_summaries(registry: ModuleSurfacesByName) -> ():
         while ii < surf.impls.len():
             var cur_impl: ModuleSurfaceImpl = surf.impls[ii]
             var impl_dirty = false
+            var impl_owner_name = ""
+            if not cur_impl.has_trait_:
+                match cur_impl.type_.kind:
+                    case TypeKind.Named(iname, iargs):
+                        if iargs.len() == 0:
+                            impl_owner_name = iname
+                    case _: ()
             for mname in cur_impl.methods.keys():
                 var cur_m: ModuleSurfaceCallable = cur_impl.methods[mname]
+                var m_dirty = false
                 if cur_m.rsf_harmless_deps_v1.len() > 0:
                     cur_m.rsf_harmless_deps_v1 = []
+                    m_dirty = true
+                if impl_owner_name != "" and (cur_m.callee_summary_flags_v1 & 4) != 0:
+                    val rsf_flags = cur_m.callee_summary_flags_v1 & 12
+                    val st = if (rsf_flags & 8) != 0: 2 else: 1
+                    digest_rows.push("meth:{impl_owner_name}.{mname}={st}:{rsf_flags}:")
+                elif cur_m.rsf_local_harmless_state_v1 != 0:
+                    cur_m.rsf_local_harmless_state_v1 = 0
+                    m_dirty = true
+                if m_dirty:
                     cur_impl.methods[mname] = cur_m
                     impl_dirty = true
             if impl_dirty:
                 surf.impls[ii] = cur_impl
                 surf_dirty = true
             ii = ii + 1
+        val next_rsf_digest = if digest_rows.len() == 0 or surf.nogc_strict or surf.has_mock_decls_v1 or surf.worker_placeholder_v1:
+            ""
+        else:
+            val sorted_rsf = module_surface_resolution_rows_sorted_v1(digest_rows)
+            val d = sha256_text("rsf-harmless-v1\n" + sorted_rsf.join("\n"))
+            module_surface_release_sorted_scratch_v1(digest_rows, sorted_rsf, true)
+            d
+        if surf.rsf_summary_digest_v1 != next_rsf_digest:
+            surf.rsf_summary_digest_v1 = next_rsf_digest
+            surf_dirty = true
         if surf_dirty:
             registry.surfaces[clear_idx] = surf
         clear_idx = clear_idx + 1

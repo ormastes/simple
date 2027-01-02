@@ -3,8 +3,25 @@
 //! the `simple-compiler-backfill` crate also compiles by `#[path]`. Keep this
 //! file free of seed-crate dependencies: only `std`, `libc` and `windows-sys`.
 
+/// True for interpreter-only JIT sandbox / JIR externs (`rt_jit_sandbox_*` and
+/// the four `rt_jit_*` JIR sandbox entrypoints). In a seed linked with
+/// `--export-dynamic`, `dlsym` would otherwise find the refusing C-lane twins in
+/// `simple_runtime::jit_sandbox_twins` instead of routing through the
+/// interpreter bridge (`interpreter_extern::jit_sandbox_native`).
+/// Bug: seed_jit_import_resolves_shadows_jit_sandbox_2026-12-24
+pub fn is_interpreter_only_jit_sandbox_extern(name: &str) -> bool {
+    name.starts_with("rt_jit_sandbox_")
+        || matches!(
+            name,
+            "rt_jit_compile_ir" | "rt_jit_ir_function_count" | "rt_jit_call_desc" | "rt_jit_entry_count"
+        )
+}
+
 #[cfg(not(windows))]
 pub(crate) fn dlsym_lookup(name: &str) -> Option<*const u8> {
+    if is_interpreter_only_jit_sandbox_extern(name) {
+        return None;
+    }
     let Ok(c_name) = std::ffi::CString::new(name) else {
         return None;
     };
@@ -55,6 +72,9 @@ fn cached_windows_module_handles() -> &'static [usize] {
 
 #[cfg(windows)]
 pub(crate) fn dlsym_lookup(name: &str) -> Option<*const u8> {
+    if is_interpreter_only_jit_sandbox_extern(name) {
+        return None;
+    }
     // Mirror cranelift-jit's own Windows fallback resolver
     // (`GetProcAddress` against the running executable image, then `ucrtbase.dll`),
     // plus Win32 system DLLs referenced by direct Windows SFFI declarations

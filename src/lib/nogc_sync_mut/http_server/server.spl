@@ -5,10 +5,25 @@
 # Design: doc/05_design/ui/web/simple_web_server_lib_api.md
 
 use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.nogc_sync_mut.sosix.network.{
+    sosix_tcp_close,
+    sosix_tcp_peer_addr,
+    sosix_tcp_set_read_timeout,
+    sosix_tcp_set_write_timeout
+}
+use std.nogc_sync_mut.sosix.time.sosix_time_now_unix_micros
+use std.nogc_sync_mut.sffi.host_heap.{heap_arrays_owned_by_value}
+use std.nogc_async_mut.sffi.transient.{transient_session_heap_begin_v1, transient_session_heap_end_v1}
 use std.nogc_sync_mut.http_server.types.{HttpRequest, HttpResponse, HttpStatus, http_method_to_text}
 use std.common.net.http_core.{request_path_refusal}
-use std.nogc_sync_mut.http_server.parser.{parse_request_with_policy_limits, MAX_REQUEST_LINE, MAX_HEADER_COUNT, MAX_HEADER_LINE, MAX_BODY_SIZE}
-use std.nogc_sync_mut.http_server.response.{write_response_limited_for_method, write_error_limited, with_default_security_headers}
+use std.nogc_sync_mut.http_server.parser.{
+    parse_request_with_policy_limits, parse_and_serve_fd_with_hints,
+    MAX_REQUEST_LINE, MAX_HEADER_COUNT, MAX_HEADER_LINE, MAX_BODY_SIZE
+}
+use std.nogc_sync_mut.http_server.response.{
+    write_response_limited_for_method, write_error_limited,
+    with_default_security_headers
+}
 use std.nogc_sync_mut.http_server.router.{Router}
 use std.nogc_sync_mut.http_server.request_parser.{HttpRequestParserV1, http_request_parser_parse_owned_v1}
 use std.nogc_sync_mut.atomic.{AtomicI64, MemoryOrdering, atomic_i64_new}
@@ -177,6 +192,7 @@ class SimpleHttpServer:
     # SIGTERM latch); returning true ends serve_loop.
     stop_predicate: fn() -> bool
     has_stop_predicate: bool
+    listen_addr: text = ""
 
     static fn new(host: text, port: i32, router: Router) -> SimpleHttpServer:
         SimpleHttpServer(
@@ -192,7 +208,8 @@ class SimpleHttpServer:
             inline_accept: false,
             stop_requested: atomic_i64_new(0),
             stop_predicate: _no_stop_predicate,
-            has_stop_predicate: false
+            has_stop_predicate: false,
+            listen_addr: ""
         )
 
     # Explicit opt-in. The default constructor leaves request_parser=nil and
@@ -229,6 +246,7 @@ class SimpleHttpServer:
         # Starting clears the stop latch: a stop() issued before start is dropped.
         self.stop_requested.store(0, MemoryOrdering.Release)
         val addr = "{self.host}:{self.port}"
+        self.listen_addr = addr
         match TcpListener.bind(addr):
             Err(e):
                 self.running = false
@@ -248,6 +266,7 @@ class SimpleHttpServer:
         # Starting clears the stop latch: a stop() issued before start is dropped.
         self.stop_requested.store(0, MemoryOrdering.Release)
         val addr = "{self.host}:{self.port}"
+        self.listen_addr = addr
         match TcpListener.bind(addr):
             Err(e):
                 self.running = false
@@ -279,27 +298,27 @@ class SimpleHttpServer:
         var spawn_reject_warned = false
         while not self.stop_wanted():
             val tick_start = time_now_monotonic_ms()
-            match listener.accept_timeout(ACCEPT_TICK_MS):
-                Ok(stream):
-                    if not self.admission.try_acquire():
-                        val _ = stream.close()
-                        continue
-                    if self.request_parser.is_some():
-                        # This server owns the mutable parser continuation. Keep
-                        # configured parses on that owner before accepting the
-                        # next connection; the default scalar path remains detached.
-                        val _ = self.handle_connection_on_owner_v1(stream)
-                    elif self.inline_accept:
+            val client_fd = listener.accept_fd_timeout(ACCEPT_TICK_MS)
+            if client_fd >= 0:
+                if not self.admission.try_acquire():
+                    val _ = unsafe(capabilities: [ffi]):
+                        sosix_tcp_close(client_fd)
+                    continue
+                if self.request_parser.is_some():
+                    # This server owns the mutable parser continuation. Keep
+                    # configured parses on that owner before accepting the
+                    # next connection; the default scalar path remains detached.
+                    val stream = TcpStream.from_accepted_fd(client_fd)
+                    val _ = self.handle_connection_on_owner_v1(stream)
+                elif self.has_stream_handler:
+                    val stream = TcpStream.from_accepted_fd(client_fd)
+                    if self.inline_accept:
                         SimpleHttpServer.handle_connection_admitted(self, stream)
                     else:
                         val handler = thread_spawn_with_args(stream, self, \conn_stream, server:
                             val srv: SimpleHttpServer = server
                             SimpleHttpServer.handle_connection_admitted(srv, conn_stream)
                         )
-                        # A rejected spawn is handle 0 (native executor.rs fails
-                        # closed with 0; interpreter ids start at 1). `< 0` let
-                        # every connection leak unhandled under JIT/native.
-                        # doc/08_tracking/bug/http_server_spawn_reject_handle_zero_drops_connections_2026-12-16.md
                         if handler.handle <= 0:
                             if not spawn_reject_warned:
                                 spawn_reject_warned = true
@@ -307,17 +326,87 @@ class SimpleHttpServer:
                             SimpleHttpServer.handle_connection_admitted(self, stream)
                         else:
                             handler.free()
-                Err(e):
-                    # accept_timeout reports an idle tick as an error too; only
-                    # an early return is a real accept failure. Back off so a
-                    # persistent failure cannot spin.
-                    if time_now_monotonic_ms() - tick_start < ACCEPT_TICK_MS / 2 and not self.stop_wanted():
-                        print "Accept error: {e}"
-                        thread_sleep(ACCEPT_TICK_MS)
+                elif self.inline_accept:
+                    SimpleHttpServer.handle_connection_fd_admitted(self, client_fd)
+                else:
+                    val native_lane = not heap_arrays_owned_by_value()
+                    val spawn_sid = if native_lane: transient_session_heap_begin_v1() else: 0u32
+                    val handler = thread_spawn_with_args(client_fd, self, \conn_fd, server:
+                        val srv: SimpleHttpServer = server
+                        val fd_val: i64 = conn_fd
+                        SimpleHttpServer.handle_connection_fd_admitted(srv, fd_val)
+                    )
+                    val spawn_handle = handler.handle
+                    if spawn_handle > 0:
+                        handler.free()
+                    if spawn_sid != 0u32:
+                        val _ = transient_session_heap_end_v1(spawn_sid)
+                    # A rejected spawn is handle 0 (native executor.rs fails
+                    # closed with 0; interpreter ids start at 1). `< 0` let
+                    # every connection leak unhandled under JIT/native.
+                    # doc/08_tracking/bug/http_server_spawn_reject_handle_zero_drops_connections_2026-12-16.md
+                    if spawn_handle <= 0:
+                        if not spawn_reject_warned:
+                            spawn_reject_warned = true
+                            print "http_server: worker spawn rejected; handling connections inline on the accept loop"
+                        SimpleHttpServer.handle_connection_fd_admitted(self, client_fd)
+            else:
+                # accept_fd_timeout reports an idle tick as < 0 too; only
+                # an early return is a real accept failure. Back off so a
+                # persistent failure cannot spin.
+                if time_now_monotonic_ms() - tick_start < ACCEPT_TICK_MS / 2 and not self.stop_wanted():
+                    print "Accept error: accept failed"
+                    thread_sleep(ACCEPT_TICK_MS)
         self.running = false
         val _ = listener.close()
 
+    static fn handle_connection_fd_admitted(server: SimpleHttpServer, client_fd: i64):
+        defer server.admission.release()
+        val rd_ok = unsafe(capabilities: [ffi]):
+            sosix_tcp_set_read_timeout(client_fd, server.policy.read_timeout_ms)
+        if not rd_ok:
+            val _ = unsafe(capabilities: [ffi]):
+                sosix_tcp_close(client_fd)
+            return
+        val wr_ok = unsafe(capabilities: [ffi]):
+            sosix_tcp_set_write_timeout(client_fd, server.policy.write_timeout_ms)
+        if not wr_ok:
+            val _ = unsafe(capabilities: [ffi]):
+                sosix_tcp_close(client_fd)
+            return
+        val peer_opt = unsafe(capabilities: [ffi]):
+            sosix_tcp_peer_addr(client_fd)
+        var remote_addr = ""
+        if val peer = peer_opt:
+            remote_addr = peer
+        else:
+            val _ = unsafe(capabilities: [ffi]):
+                sosix_tcp_close(client_fd)
+            return
+        val now_us = sosix_time_now_unix_micros()
+        val max_ms = (9223372036854775807 - now_us) / 1000
+        val clamped_ms = if server.policy.read_timeout_ms > max_ms: max_ms else: server.policy.read_timeout_ms
+        val read_deadline_us = if server.policy.read_timeout_ms > 0: now_us + clamped_ms * 1000 else: 0
+        val _ = parse_and_serve_fd_with_hints(
+            client_fd,
+            read_deadline_us,
+            server.policy.max_request_line,
+            server.policy.max_header_count,
+            server.policy.max_header_line,
+            server.policy.max_body,
+            server.policy.max_read_iters,
+            server.router,
+            server.listen_addr,
+            remote_addr,
+            server.policy.max_response_bytes
+        )
+        val _ = unsafe(capabilities: [ffi]):
+            sosix_tcp_close(client_fd)
+
     static fn handle_connection_admitted(server: SimpleHttpServer, stream: TcpStream):
+        if server.request_parser.is_none() and not server.has_stream_handler:
+            SimpleHttpServer.handle_connection_fd_admitted(server, stream.fd)
+            return
         val _ = SimpleHttpServer.handle_connection_admitted_owned_v1(server, stream)
 
     static fn handle_connection_admitted_owned_v1(server: SimpleHttpServer,

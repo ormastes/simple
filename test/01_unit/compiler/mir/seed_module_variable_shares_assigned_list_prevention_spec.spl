@@ -1,0 +1,130 @@
+# @bug seed_module_variable_shares_assigned_list_2026-12-31
+# @req REQ-SSPEC-UNIT
+# @cover src/compiler_rust/compiler/src/mir/lower/stored_array_copy.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr.rs
+"""Prevention spec for `seed_module_variable_shares_assigned_list_2026-12-31`.
+
+Covers all module-variable list isolation variants:
+- reverse direction (`g = a; a.push(9)`),
+- struct field into global (`g = h.xs; g.push(9)`),
+- list of records into global (`g_recs = rs; g_recs[0].n = 5`),
+- storing a global into a struct field (`var h = H(xs: g); h.xs.push(9)` and `g.push(8)`),
+- dead-local handoff (`build_handoff()` builds a local list and assigns `g_hand = a`),
+across strict Cranelift JIT (with quarantine), seed `--native` (with MALLOC_PERTURB_),
+and interpreter parity.
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_async_mut.io.env_ops.{env_get}
+
+fn seed_bin() -> text:
+    val env_bin = env_get("SIMPLE_BINARY")
+    if env_bin != "":
+        return env_bin
+    self_exe_path() ?? ""
+
+fn tmp_dir(tag: text) -> text:
+    val base = env_get("TMPDIR")
+    val root = if base != "": base else: "/tmp"
+    val dir = "{root}/{tag}_{getpid()}"
+    dir_create_all(dir)
+    dir
+
+val VARIANTS_SRC = """struct H:
+    xs: [i64]
+
+struct Two:
+    p: [i64]
+    q: [i64]
+
+struct Rec:
+    n: i64
+
+var g1: [i64] = []
+var g2: [i64] = []
+var g_recs: [Rec] = []
+var g_src: [i64] = [1, 2]
+var g_hand: [i64] = []
+var g_if: [i64] = [1]
+
+fn build_handoff():
+    var tmp = [10, 20]
+    tmp.push(30)
+    g_hand = tmp
+
+fn mk_if_global(c: bool, e: [i64]) -> Two:
+    Two(p: if c: g_if else: e, q: e)
+
+fn main() -> i64:
+    var a = [1, 2]
+    g1 = a
+    a.push(9)
+
+    var h = H(xs: [1, 2])
+    g2 = h.xs
+    g2.push(9)
+
+    var rs: [Rec] = [Rec(n: 1)]
+    g_recs = rs
+    g_recs[0].n = 5
+
+    var h2 = H(xs: g_src)
+    h2.xs.push(9)
+    var h3 = H(xs: g_src)
+    g_src.push(8)
+
+    build_handoff()
+    g_hand.push(40)
+
+    var ti_t = mk_if_global(true, [7])
+    ti_t.p.push(9)
+    var ti_f = mk_if_global(false, [7])
+    ti_f.p.push(9)
+
+    print "rev={a.len()}:{g1.len()} fld={h.xs.len()}:{g2.len()} rec={rs[0].n}:{g_recs[0].n} ctor={h2.xs.len()}:{h3.xs.len()}:{g_src.len()} hand={g_hand.len()}:{g_hand[3]} ifg={g_if.len()}:{ti_t.p.len()}:{ti_f.p.len()}:{ti_f.q.len()}"
+    0
+"""
+
+val EXPECTED = "rev=3:2 fld=2:3 rec=1:5 ctor=3:2:3 hand=4:40 ifg=1:2:2:1"
+
+describe "seed module variable shares assigned list (prevention)":
+    it "isolates module variables across all variants in strict JIT with quarantine":
+        val runner = seed_bin()
+        expect(runner).to_not_equal("")
+        val dir = tmp_dir("seed_modvar_prev_jit")
+        val src_path = "{dir}/probe.spl"
+        file_write(src_path, VARIANTS_SRC)
+        val res = shell("SIMPLE_JIT_STRICT=1 SIMPLE_ENGINE_RECEIPT=1 SIMPLE_ARRAY_FREE_QUARANTINE=1 SIMPLE_RUST_SEED_WARNING=0 \"" + runner + "\" run \"" + src_path + "\" --mode=jit 2>&1")
+        dir_remove_all(dir)
+        expect(res.exit_code).to_equal(0)
+        expect(res.stdout).to_contain(EXPECTED)
+        expect(res.stdout).to_contain("[engine-receipt] engine=cranelift-jit requested=jit demoted=no")
+
+    it "isolates module variables across all variants in seed native":
+        val runner = seed_bin()
+        expect(runner).to_not_equal("")
+        val dir = tmp_dir("seed_modvar_prev_native")
+        val src_path = "{dir}/probe.spl"
+        val bin_path = "{dir}/probe_bin"
+        file_write(src_path, VARIANTS_SRC)
+        val comp = shell("SIMPLE_RUST_SEED_WARNING=0 \"" + runner + "\" compile --native \"" + src_path + "\" -o \"" + bin_path + "\" 2>&1")
+        expect(comp.exit_code).to_equal(0)
+        val run_res = shell("MALLOC_PERTURB_=165 \"" + bin_path + "\" 2>&1")
+        dir_remove_all(dir)
+        expect(run_res.exit_code).to_equal(0)
+        expect(run_res.stdout.trim()).to_equal(EXPECTED)
+
+    it "matches interpreter parity across all variants":
+        val runner = seed_bin()
+        expect(runner).to_not_equal("")
+        val dir = tmp_dir("seed_modvar_prev_interp")
+        val src_path = "{dir}/probe.spl"
+        file_write(src_path, VARIANTS_SRC)
+        val res = shell("SIMPLE_RUST_SEED_WARNING=0 \"" + runner + "\" run \"" + src_path + "\" --mode=interpreter 2>&1")
+        dir_remove_all(dir)
+        expect(res.exit_code).to_equal(0)
+        expect(res.stdout.trim()).to_equal(EXPECTED)
