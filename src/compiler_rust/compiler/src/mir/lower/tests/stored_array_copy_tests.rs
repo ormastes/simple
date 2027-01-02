@@ -19,7 +19,25 @@ fn copies_in(source: &str, function: &str) -> usize {
     f.blocks
         .iter()
         .flat_map(|b| &b.instructions)
-        .filter(|i| matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_array_copy")))
+        .filter(|i| {
+            matches!(i, MirInst::Call { target, .. }
+                if target == &CallTarget::from_name("rt_array_copy")
+                    || target.name().contains("__spl_copy_container_ty_"))
+        })
+        .count()
+}
+
+fn deep_copies_in(source: &str, function: &str) -> usize {
+    let mir = compile_to_mir(source).expect("source must lower to MIR");
+    let f = mir
+        .functions
+        .iter()
+        .find(|f| f.name == function)
+        .unwrap_or_else(|| panic!("function {function} not found"));
+    f.blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .filter(|i| matches!(i, MirInst::Call { target, .. } if target.name().contains("__spl_copy_container_ty_")))
         .count()
 }
 
@@ -2887,4 +2905,497 @@ fn if_expr_continue() -> i64:
         ic_frees >= 3,
         "continue inside if-expression Let must emit transfer-exit array free (got ic_frees={ic_frees})"
     );
+}
+
+// ============================================================================
+// Seed shared-list trio (2026-12-31):
+//   1. seed_list_copy_shares_inner_lists_2026-12-31
+//   2. seed_module_variable_shares_assigned_list_2026-12-31
+//   3. seed_param_stored_in_two_fields_shares_list_2026-12-31
+// ============================================================================
+
+#[test]
+fn seed_list_copy_inner_mutation_emits_deep_copy_only_when_needed() {
+    let inner_push = "\
+fn f() -> i64:
+    var buf: [[i64]] = [[1]]
+    var a = buf
+    a[0].push(2)
+    buf[0].len() * 10 + a[0].len()
+";
+    assert_eq!(deep_copies_in(inner_push, "f"), 1);
+
+    let inner_index_write = "\
+fn f() -> i64:
+    var buf: [[i64]] = [[1]]
+    var a = buf
+    a[0][0] = 9
+    buf[0][0] * 10 + a[0][0]
+";
+    assert_eq!(deep_copies_in(inner_index_write, "f"), 1);
+
+    let record_field_write = "\
+struct Rec:
+    n: i64
+    data: [i64]
+
+fn f_scalar() -> i64:
+    var buf: [Rec] = [Rec(n: 1, data: [1])]
+    var a = buf
+    a[0].n = 5
+    buf[0].n * 10 + a[0].n
+
+fn f_arr() -> i64:
+    var buf: [Rec] = [Rec(n: 1, data: [1])]
+    var a = buf
+    a[0].data.push(2)
+    buf[0].data.len() * 10 + a[0].data.len()
+";
+    assert_eq!(deep_copies_in(record_field_write, "f_scalar"), 1);
+    assert_eq!(deep_copies_in(record_field_write, "f_arr"), 1);
+
+    let by_value_param = "\
+fn f(buf: [[i64]]) -> i64:
+    var a = buf
+    a[0].push(2)
+    a[0].len()
+";
+    assert_eq!(deep_copies_in(by_value_param, "f"), 1);
+
+    // Performance guard: outer-only mutation, read-only alias, and flat lists stay shallow.
+    let no_deep = "\
+fn outer_replace() -> i64:
+    var buf: [[i64]] = [[1]]
+    var a = buf
+    a[0] = [9]
+    buf[0][0] + a[0][0]
+
+fn outer_push() -> i64:
+    var buf: [[i64]] = [[1]]
+    var a = buf
+    a.push([2])
+    buf.len() + a.len()
+
+fn readonly_alias() -> i64:
+    var buf: [[i64]] = [[1]]
+    var a = buf
+    buf[0].len() + a[0].len()
+
+fn flat_list() -> i64:
+    var buf: [i64] = [1, 2]
+    var a = buf
+    a.push(3)
+    buf.len() + a.len()
+";
+    assert_eq!(deep_copies_in(no_deep, "outer_replace"), 0);
+    assert_eq!(deep_copies_in(no_deep, "outer_push"), 0);
+    assert_eq!(deep_copies_in(no_deep, "readonly_alias"), 0);
+    assert_eq!(deep_copies_in(no_deep, "flat_list"), 0);
+
+    // Recursive value struct inside a list must lower with bounded outlined helper (no infinite recursion).
+    let recursive = "\
+struct Node:
+    v: i64
+    kids: [Node]
+
+fn f() -> i64:
+    var buf: [Node] = [Node(v: 1, kids: [])]
+    var a = buf
+    a[0].v = 7
+    buf[0].v + a[0].v
+";
+    assert_eq!(deep_copies_in(recursive, "f"), 1);
+}
+
+#[test]
+fn seed_module_variable_list_isolation_and_zero_copy_handoff() {
+    let assign_and_push_global = "\
+var g: [i64] = []
+
+fn f() -> i64:
+    var a = [1, 2]
+    g = a
+    g.push(9)
+    a.len() * 10 + g.len()
+";
+    assert_eq!(copies_in(assign_and_push_global, "f"), 1);
+
+    let assign_and_push_local = "\
+var g: [i64] = []
+
+fn f() -> i64:
+    var a = [1, 2]
+    g = a
+    a.push(9)
+    a.len() * 10 + g.len()
+";
+    assert_eq!(copies_in(assign_and_push_local, "f"), 1);
+
+    let assign_field = "\
+struct H:
+    xs: [i64]
+
+var g: [i64] = []
+
+fn f() -> i64:
+    var h = H(xs: [1, 2])
+    g = h.xs
+    g.push(9)
+    h.xs.len() * 10 + g.len()
+";
+    assert_eq!(copies_in(assign_field, "f"), 1);
+
+    let assign_records = "\
+struct Rec:
+    n: i64
+
+var g: [Rec] = []
+
+fn f() -> i64:
+    var a: [Rec] = [Rec(n: 1)]
+    g = a
+    g[0].n = 5
+    a[0].n * 10 + g[0].n
+";
+    assert_eq!(deep_copies_in(assign_records, "f"), 1);
+    let mir_rec = compile_to_mir(assign_records).expect("assign_records lowers");
+    let helper_rec = mir_rec
+        .functions
+        .iter()
+        .find(|f| f.name.contains("__spl_copy_container_ty_"))
+        .expect("outlined [Rec] helper must exist");
+    let helper_agg_copies = helper_rec
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .filter(|i| matches!(i, MirInst::AggregateCopy { .. }))
+        .count();
+    assert!(
+        helper_agg_copies >= 1,
+        "outlined [Rec] helper must emit AggregateCopy for each element even after prior StructInit fresh regs"
+    );
+
+    let store_global_in_struct = "\
+struct H:
+    xs: [i64]
+
+var g: [i64] = [1, 2]
+
+fn f() -> H:
+    H(xs: g)
+";
+    assert_eq!(copies_in(store_global_in_struct, "f"), 1);
+
+    // Performance guard: local list built and handed over to module global stays copy-free.
+    let dead_handoff = "\
+var g: [i64] = []
+
+fn build():
+    var a = [1, 2]
+    a.push(3)
+    g = a
+";
+    assert_eq!(copies_in(dead_handoff, "build"), 0);
+}
+
+#[test]
+fn seed_param_stored_in_two_slots_copies_duplicates() {
+    let src = "\
+struct Two:
+    p: [i64]
+    q: [i64]
+
+struct Three:
+    a: [i64]
+    b: [i64]
+    c: [i64]
+
+struct Inner:
+    xs: [i64]
+
+struct Outer:
+    a: Inner
+    b: Inner
+
+struct TwoNested:
+    p: [i64]
+    q: [[i64]]
+
+struct TwoMat:
+    p: [[i64]]
+    q: [[i64]]
+
+fn mk_two(d: [i64]) -> Two:
+    Two(p: d, q: d)
+
+fn mk_three(d: [i64]) -> Three:
+    Three(a: d, b: d, c: d)
+
+fn mk_arr(d: [i64]) -> [[i64]]:
+    [d, d]
+
+fn mk_tup(d: [i64]) -> ([i64], [i64]):
+    (d, d)
+
+fn mk_dict(d: [i64]) -> Dict<text, [i64]>:
+    {\"a\": d, \"b\": d}
+
+fn mk_nested(d: [i64]) -> TwoNested:
+    TwoNested(p: d, q: [d])
+
+fn mk_outer(d: [i64]) -> Outer:
+    Outer(a: Inner(xs: d), b: Inner(xs: d))
+
+fn mk_bound(d: [i64]) -> Two:
+    var t = Two(p: d, q: d)
+    return t
+
+fn mk_mat(d: [[i64]]) -> TwoMat:
+    TwoMat(p: d, q: d)
+
+fn ro_local(d: [i64]) -> i64:
+    val t = Two(p: d, q: d)
+    t.p.len() + t.q.len()
+";
+    assert_eq!(copies_in(src, "mk_two"), 1);
+    assert_eq!(copies_in(src, "mk_three"), 2);
+    assert_eq!(copies_in(src, "mk_arr"), 1);
+    assert_eq!(copies_in(src, "mk_tup"), 1);
+    assert_eq!(copies_in(src, "mk_dict"), 1);
+    assert_eq!(copies_in(src, "mk_nested"), 1);
+    assert_eq!(copies_in(src, "mk_outer"), 1);
+    assert_eq!(copies_in(src, "mk_bound"), 1);
+    assert_eq!(deep_copies_in(src, "mk_mat"), 1);
+    assert_eq!(copies_in(src, "ro_local"), 0);
+}
+
+#[test]
+fn seed_shared_list_adversarial_p1_and_p2_regressions() {
+    // P1-1: prior read-only shallow `var b = buf` must register a store site so
+    // subsequent dead-source deep-array Let, field store, or global store deep-copies.
+    let p1_1 = "\
+struct Rec:
+    n: i64
+
+class BoxRows:
+    rows: [[i64]]
+
+var G_MAT: [[i64]] = []
+
+fn p1_let_mat() -> i64:
+    var buf: [[i64]] = [[1]]
+    var b = buf
+    var a = buf
+    a[0].push(2)
+    b[0].len() * 10 + a[0].len()
+
+fn p1_let_rec() -> i64:
+    var buf: [Rec] = [Rec(n: 1)]
+    var b = buf
+    var a = buf
+    a[0].n = 5
+    b[0].n * 10 + a[0].n
+
+fn p1_field_mat() -> i64:
+    var buf: [[i64]] = [[1]]
+    var b = buf
+    var h = BoxRows(rows: [])
+    h.rows = buf
+    h.rows[0].push(2)
+    b[0].len() * 10 + h.rows[0].len()
+
+fn p1_global_mat() -> i64:
+    var buf: [[i64]] = [[1]]
+    var b = buf
+    G_MAT = buf
+    G_MAT[0].push(9)
+    b[0].len() * 10 + G_MAT[0].len()
+";
+    assert_eq!(deep_copies_in(p1_1, "p1_let_mat"), 1);
+    assert_eq!(deep_copies_in(p1_1, "p1_let_rec"), 1);
+    assert_eq!(deep_copies_in(p1_1, "p1_field_mat"), 1);
+    assert_eq!(deep_copies_in(p1_1, "p1_global_mat"), 1);
+
+    // P1-2: `If`-branch leaves inside escaping aggregate slots must participate in
+    // duplicate detection and global-source copying.
+    let p1_2 = "\
+struct Two:
+    p: [i64]
+    q: [i64]
+
+struct V:
+    data: [i64]
+
+struct PairV:
+    a: V
+    b: V
+
+var G_LIST: [i64] = [1]
+
+fn if_first(c: bool, d: [i64], e: [i64]) -> Two:
+    Two(p: if c: d else: e, q: d)
+
+fn if_second(c: bool, d: [i64], e: [i64]) -> Two:
+    Two(p: d, q: if c: d else: e)
+
+fn if_arr(c: bool, d: [i64], e: [i64]) -> [[i64]]:
+    [if c: d else: e, d]
+
+fn if_struct_dup(c: bool, x: V, y: V) -> PairV:
+    PairV(a: if c: x else: y, b: x)
+
+fn if_struct_dup_second(c: bool, x: V, y: V) -> PairV:
+    PairV(a: x, b: if c: x else: y)
+
+fn if_global(c: bool, e: [i64]) -> Two:
+    Two(p: if c: G_LIST else: e, q: e)
+";
+    assert_eq!(copies_in(p1_2, "if_first"), 1);
+    assert_eq!(copies_in(p1_2, "if_second"), 1);
+    assert_eq!(copies_in(p1_2, "if_arr"), 1);
+    assert_eq!(copies_in(p1_2, "if_struct_dup"), 1);
+    assert_eq!(copies_in(p1_2, "if_struct_dup_second"), 1);
+    assert_eq!(copies_in(p1_2, "if_global"), 2);
+
+    // P2-1: loop-enclosed `out.push(d)` into an escaping list copies `d`, while
+    // a freshly-rebound-per-iteration local keeps zero copies.
+    let p2_1 = "\
+fn push_in_loop(d: [i64]) -> [[i64]]:
+    var out: [[i64]] = []
+    var i = 0
+    while i < 2:
+        out.push(d)
+        i = i + 1
+    out
+
+fn push_fresh_in_loop() -> [[i64]]:
+    var out: [[i64]] = []
+    var row: [i64] = []
+    var i = 0
+    while i < 2:
+        row = [i]
+        out.push(row)
+        i = i + 1
+    out
+";
+    assert_eq!(copies_in(p2_1, "push_in_loop"), 1);
+    assert_eq!(copies_in(p2_1, "push_fresh_in_loop"), 0);
+
+    // Rebased review P1-1: deep array `var a = buf` flowing into external sink or
+    // non-local re-store (`h.rows = a`, `d.set("k", a)`) must emit deep copy.
+    let p1_rebased_sink = "\
+class BoxRows:
+    rows: [[i64]]
+
+fn ext_sink_let(mut sink: BoxRows, buf: [[i64]]):
+    var a = buf
+    sink.rows = a
+
+fn local_restore_let() -> i64:
+    var buf: [[i64]] = [[1]]
+    var a = buf
+    var h = BoxRows(rows: [])
+    h.rows = a
+    h.rows[0].push(2)
+    buf[0].len() * 10 + h.rows[0].len()
+";
+    assert!(deep_copies_in(p1_rebased_sink, "ext_sink_let") >= 1);
+    assert!(deep_copies_in(p1_rebased_sink, "local_restore_let") >= 1);
+
+    // Rebased review P1-2: duplicate call arguments on deep arrays emit deep copy.
+    let p1_rebased_call = "\
+struct TwoMat:
+    a: [[i64]]
+    b: [[i64]]
+
+fn mk2_mat(x: [[i64]], y: [[i64]]) -> TwoMat:
+    TwoMat(a: x, b: y)
+
+fn wrap_mat(m: [[i64]]) -> TwoMat:
+    mk2_mat(m, m)
+";
+    assert!(deep_copies_in(p1_rebased_call, "wrap_mat") >= 1);
+
+    // Rebased review P1-3: dict.set with global source or duplicate escaping param copies.
+    let p1_rebased_dict = "\
+var G_DLIST: [i64] = [1]
+
+fn dict_from_global() -> i64:
+    var d: Dict<text, [i64]> = {}
+    d.set(\"k\", G_DLIST)
+    d[\"k\"].push(9)
+    G_DLIST.len()
+
+fn dict_dup_escape(d: [i64]) -> Dict<text, [i64]>:
+    var out: Dict<text, [i64]> = {}
+    out.set(\"a\", d)
+    out.set(\"b\", d)
+    out
+";
+    assert!(copies_in(p1_rebased_dict, "dict_from_global") >= 1);
+    assert!(copies_in(p1_rebased_dict, "dict_dup_escape") >= 1);
+
+    // Re-review P1-1: dict.set with value-struct values must consume planned
+    // `struct_array_copies` cleanly (no `check_struct_array_copies_consumed` panic
+    // or runtime `value-struct-copy-miss` sharing).
+    let p1_dict_struct = "\
+struct Rec:
+    xs: [i64]
+
+var G_REC: Rec = Rec(xs: [1])
+var G_DICT: Dict<text, Rec> = {}
+
+fn dict_struct_from_global() -> i64:
+    var d: Dict<text, Rec> = {}
+    d.set(\"k\", G_REC)
+    G_REC.xs.push(99)
+    d[\"k\"].xs.len()
+
+fn dict_struct_dup_escape(r: Rec) -> Dict<text, Rec>:
+    var out: Dict<text, Rec> = {}
+    out.set(\"a\", r)
+    out.set(\"b\", r)
+    out
+
+fn dict_struct_to_global(r: Rec) -> i64:
+    G_DICT.set(\"k\", r)
+    r.xs.push(9)
+    G_DICT[\"k\"].xs.len()
+
+fn dict_struct_loop_escape(r: Rec) -> Dict<text, Rec>:
+    var out: Dict<text, Rec> = {}
+    var i = 0
+    while i < 2:
+        out.set(\"k\", r)
+        i = i + 1
+    out
+";
+    assert!(copies_in(p1_dict_struct, "dict_struct_from_global") >= 1);
+    assert!(agg_copies_in(p1_dict_struct, "dict_struct_from_global") >= 1);
+    assert!(copies_in(p1_dict_struct, "dict_struct_dup_escape") >= 1);
+    assert!(agg_copies_in(p1_dict_struct, "dict_struct_dup_escape") >= 1);
+    assert!(copies_in(p1_dict_struct, "dict_struct_to_global") >= 1);
+    assert!(agg_copies_in(p1_dict_struct, "dict_struct_to_global") >= 1);
+    assert!(copies_in(p1_dict_struct, "dict_struct_loop_escape") >= 1);
+    assert!(agg_copies_in(p1_dict_struct, "dict_struct_loop_escape") >= 1);
+
+    // Re-review P2-1 & P2-2: `Let` with `If` of deep arrays and fluent `d = d.set("k", a)`.
+    let p2_if_and_fluent = "\
+fn let_if_deep(c: bool) -> i64:
+    var b1: [[i64]] = [[1]]
+    var b2: [[i64]] = [[2]]
+    var a = if c: b1 else: b2
+    a[0].push(9)
+    b1[0].len() * 10 + a[0].len()
+
+fn fluent_dict_restore() -> i64:
+    var buf: [[i64]] = [[1]]
+    var a = buf
+    var d: Dict<text, [[i64]]> = {}
+    d = d.set(\"k\", a)
+    d[\"k\"][0].push(9)
+    buf[0].len() * 10 + d[\"k\"][0].len()
+";
+    assert!(deep_copies_in(p2_if_and_fluent, "let_if_deep") >= 1);
+    assert!(deep_copies_in(p2_if_and_fluent, "fluent_dict_restore") >= 1);
 }

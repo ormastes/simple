@@ -1683,6 +1683,7 @@ impl<'a> MirLowerer<'a> {
             let key_reg = self.box_runtime_key_by_hir_type(raw_key_reg, args[0].ty)?;
 
             let raw_value_reg = self.lower_expr(&args[1])?;
+            let raw_value_reg = self.copy_pushed_value_struct_place(raw_value_reg, &args[1])?;
             let dict_float_bits = self
                 .type_registry
                 .and_then(|tr| tr.get(receiver.ty))
