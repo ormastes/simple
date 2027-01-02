@@ -276,3 +276,14 @@ Template: `.spipe/spipe/doc/00_llm_process/template/feature_skill.md`
 - Manual and cases: `test/03_system/engine/physics_3d/liquid3d_manual_spec.spl`.
 - `examples/11_advanced/game3d/water_tank/main.spl` writes a collapse as a scene file for
   `simple model3d view` or `render`; the viewer knows nothing about liquids.
+
+## Gel and rubber (`gel3d.spl`)
+
+- A block of box cells in motion, compressible neo-Hookean with viscosity, explicit steps
+  (half a push, move, half a push). The volume change is taken per cell; taking it per point
+  locks nearly incompressible gel.
+- The viscosity acts on volume changes too: without that a block kept breathing for ever.
+- Keep the steps equal (`pace`): steps that followed the wobble of undamped gel made it
+  blow up. `safe_step` bounds the second derivative of the energy; cost about 4.5 microseconds per
+  cell and step, native. `fit_gel` gets the shear modulus from a press test.
+- Manual and cases: `test/03_system/engine/physics_3d/gel3d_manual_spec.spl`.
