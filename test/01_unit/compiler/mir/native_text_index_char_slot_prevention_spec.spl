@@ -1,0 +1,138 @@
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+# @cover src/compiler/50.mir/_MirLowering/native_trait_calls.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_index_return_match_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_collection_literals_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_array_ops_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/builtin_method_extras.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/typed_slots_v1.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Native `s[i]` cross-mode coercion prevention across all text/char slots
+
+Prevention for `native_text_index_char_lost_in_text_slot_2027-01-02`:
+Verifies identical native LLVM outputs under BOTH `SIMPLE_TEXT_INDEX_CHAR=0`
+(default) and `SIMPLE_TEXT_INDEX_CHAR=1` across explicit `return`, tail return,
+`val`/`var` bindings, struct/class field init & mutation, `Option`/`Result`/custom
+enum payloads, `[text]`/`[char]` literals/push/insert/index-assign/contains/has/
+index_of, `Dict<text, text>`/`Dict<char, i64>` literals/set/get/has, trait-object
+methods, UTF-8 multi-byte code points, and `to_digit()` edge cases.
+"""
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set}
+use test.helpers.native_program_run.{native_program_output}
+
+val FULL_MATRIX_PROGRAM = """
+trait SlotCheck:
+    fn check_text(v: text) -> bool
+    fn check_char(v: char) -> i64
+
+class SlotChecker:
+    want_t: text
+    want_c: char
+
+impl SlotCheck for SlotChecker:
+    fn check_text(v: text) -> bool:
+        v == self.want_t
+    fn check_char(v: char) -> i64:
+        if v == self.want_c: 1 else: 0
+
+enum Tok:
+    S(text)
+    C(char)
+
+struct MutSlots:
+    t: text
+    c: char
+
+fn ret_text_explicit(s: text) -> text:
+    if s.len() > 0:
+        return s[1]
+    return ""
+
+fn ret_char_explicit(s: text) -> char:
+    if s.len() > 0:
+        return s[1]
+    return '0'
+
+fn res_text(s: text) -> Result<text, text>:
+    Ok(s[2])
+
+fn res_char_err(s: text) -> Result<i64, char>:
+    Err(s[2])
+
+fn opt_some_text(s: text) -> text?:
+    Some(s[2])
+
+fn opt_some_char(s: text) -> char?:
+    Some(s[2])
+
+fn via_trait(chk: SlotCheck, s: text) -> text:
+    val ok_t = chk.check_text(s[2])
+    val ok_c = chk.check_char(s[2])
+    "{ok_t}:{ok_c}"
+
+fn main():
+    val s = "7a4é"
+    val vt: text = s[2]
+    var mt: text = "z"
+    mt = s[3]
+    var ms = MutSlots(t: s[0], c: s[0])
+    ms.t = s[3]
+    ms.c = s[3]
+    var ts: [text] = [s[0], s[1]]
+    ts[0] = s[2]
+    ts.insert(1, s[3])
+    var cs: [char] = [s[0], s[1]]
+    cs[0] = s[2]
+    cs.insert(1, s[3])
+    var dt: Dict<text, text> = {s[0]: s[2]}
+    dt[s[3]] = s[1]
+    dt.set(s[2], s[3])
+    var dc: Dict<char, i64> = {s[2]: 42}
+    dc[s[3]] = 99
+    val rt_val = match res_text(s):
+        case Ok(v): v
+        case Err(_): "err"
+    val rc_ord = match res_char_err(s):
+        case Ok(_): -1
+        case Err(ch): ch.ord()
+    val ost = opt_some_text(s) ?? "none"
+    val osc = match opt_some_char(s):
+        case Some(ch): ch.ord()
+        case None: -1
+    val tok_s = match Tok.S(s[3]):
+        case Tok.S(v): v
+        case Tok.C(_): ""
+    val tok_c = match Tok.C(s[3]):
+        case Tok.S(_): -1
+        case Tok.C(ch): ch.ord()
+    val chk = SlotChecker(want_t: "4", want_c: '4')
+    val td_multi = "42".to_digit() ?? -1
+    val td_empty = "".to_digit() ?? -1
+    val td_digit = s[0].to_digit() ?? -1
+    val td_utf8 = s[3].to_digit() ?? -1
+    print("{ret_text_explicit(s)} {ret_char_explicit(s).ord()} {vt} {mt} {ms.t} {ms.c.ord()}")
+    print("{ts[0]} {ts[1]} {cs.contains(s[3])} {cs.has(s[2])} {cs.index_of(s[3])}")
+    print("{dt[s[0]]} {dt[s[3]]} {dt[s[2]]} {dt.has(s[3])} {dc[s[2]]} {dc[s[3]]}")
+    print("{rt_val} {rc_ord} {ost} {osc} {tok_s} {tok_c}")
+    print("{via_trait(chk, s)} {td_digit} {td_multi} {td_empty} {td_utf8}")
+"""
+
+val EXPECTED_OUTPUT = "a 97 4 é é 233\n4 é true true 1\n4 a é true 42 99\n4 52 4 52 é 233\ntrue:1 7 -1 -1 -1\n"
+
+fn run_matrix(label: text, mode: text) -> text:
+    val prev = env_get("SIMPLE_TEXT_INDEX_CHAR")
+    val _set = env_set("SIMPLE_TEXT_INDEX_CHAR", mode)
+    val out = native_program_output(FULL_MATRIX_PROGRAM, label)
+    val _restore = env_set("SIMPLE_TEXT_INDEX_CHAR", prev)
+    out
+
+describe "native_text_index_char_lost_in_text_slot_2027-01-02 cross-mode prevention":
+    it "matches exact native output across all text and char slots with SIMPLE_TEXT_INDEX_CHAR=0":
+        step("Run full cross-slot matrix with SIMPLE_TEXT_INDEX_CHAR=0 (default)")
+        expect(run_matrix("text_index_prev_off", "0")).to_equal(EXPECTED_OUTPUT)
+
+    it "matches exact native output across all text and char slots with SIMPLE_TEXT_INDEX_CHAR=1":
+        step("Run full cross-slot matrix with SIMPLE_TEXT_INDEX_CHAR=1")
+        expect(run_matrix("text_index_prev_on", "1")).to_equal(EXPECTED_OUTPUT)

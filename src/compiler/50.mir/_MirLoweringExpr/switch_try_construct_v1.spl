@@ -799,13 +799,26 @@ impl MirLowering:
                                     self.copy_local_hir_type_metadata(payload_local.id, lit_trait_src.id)
                             payload_local = self.copy_native_trait_object(lit_trait_src)
             val expected_u64 = self.expected_enum_u64_payload_target(expected_enum_hir, self.enum_bare_of(enum_key), variant)
+            if self.enum_bare_of(enum_key) == "Option" and variant == "Some":
+                if val expected_owner = expected_enum_hir:
+                    match expected_owner.kind:
+                        case HirTypeKind.Optional(opt_slot_lit):
+                            if opt_slot_lit.kind == HirTypeKind.Char:
+                                payload_local = self.coerce_local_to_char_v1(payload_local, payload_values[0].span)
+                            elif opt_slot_lit.kind == HirTypeKind.Str and self.local_is_char_v1(payload_local):
+                                payload_local = self.char_as_text_v1(payload_local)
+                        case _: ()
             if self.enum_bare_of(enum_key) == "Result":
                 if val expected_owner = expected_enum_hir:
                     match expected_owner.kind:
                         case HirTypeKind.Result(ok_inner, err_inner):
                             val lit_res_slot = if variant == "Ok": Some(ok_inner) elif variant == "Err": Some(err_inner) else: None
                             if val lit_trait_slot = lit_res_slot:
-                                if self.native_trait_owner_for_type(lit_trait_slot) != "":
+                                if lit_trait_slot.kind == HirTypeKind.Char:
+                                    payload_local = self.coerce_local_to_char_v1(payload_local, payload_values[0].span)
+                                elif lit_trait_slot.kind == HirTypeKind.Str and self.local_is_char_v1(payload_local):
+                                    payload_local = self.char_as_text_v1(payload_local)
+                                elif self.native_trait_owner_for_type(lit_trait_slot) != "":
                                     val lit_arg_coerce: HirExpr = payload_values[0]
                                     val copy_place = not self.m6_value_ownership_enabled_v1() and mir_expr_kind_may_alias_place(lit_arg_coerce.kind)
                                     payload_local = self.coerce_native_trait_object(payload_local, lit_arg_coerce, lit_trait_slot, copy_place)
@@ -1188,6 +1201,10 @@ impl MirLowering:
             if val slot_type = scalar_slot:
                 if hir_type_is_plain_scalar(slot_type) and self.local_is_list_element_word_v1(payload_local):
                     payload_local = self.decode_erased_word_v1(payload_local, self.lower_type(slot_type), true)
+                if slot_type.kind == HirTypeKind.Char:
+                    payload_local = self.coerce_local_to_char_v1(payload_local, arg0_span)
+                elif slot_type.kind == HirTypeKind.Str and self.local_is_char_v1(payload_local):
+                    payload_local = self.char_as_text_v1(payload_local)
                 elif self.enum_bare_of(enum_name) == "Result" and self.native_trait_owner_for_type(slot_type) != "":
                     val copy_place = not self.m6_value_ownership_enabled_v1() and mir_expr_kind_may_alias_place(arg0_value.kind)
                     payload_local = self.coerce_native_trait_object(payload_local, arg0_value, slot_type, copy_place)
@@ -1374,6 +1391,18 @@ impl MirLowering:
         var payload_local = self.lower_expr(args[0].value)
         var payload_ty = self.local_mir_type_of(payload_local)
         val expected_payload_type = if disc == 0: normal_payload_type else: error_payload_type
+        if expected_payload_type.kind == MirTypeKind.Char:
+            payload_local = self.coerce_local_to_char_v1(payload_local, args[0].span)
+            payload_ty = self.local_mir_type_of(payload_local)
+        elif self.mir_type_is_str(expected_payload_type) and self.local_is_char_v1(payload_local):
+            val text_payload = self.char_as_text_v1(payload_local)
+            var b_ct = self.builder
+            payload_local = b_ct.emit_bitcast(mir_operand_copy(text_payload), expected_payload_type)
+            self.builder = b_ct
+            self.mark_tagged_text_local(payload_local.id)
+            self.mark_runtime_value_local(payload_local.id)
+            self.remember_local_hir_type(payload_local.id, HirType(kind: HirTypeKind.Str, span: args[0].span), 0, 0)
+            payload_ty = self.local_mir_type_of(payload_local)
         if expected_payload_type.kind == MirTypeKind.U64 and payload_ty != None:
             val coerce_to_u64 = match (payload_ty ?? MirType.unit()).kind:
                 case MirTypeKind.I8 | MirTypeKind.I16 | MirTypeKind.I32 | MirTypeKind.I64 | MirTypeKind.U8 | MirTypeKind.U16 | MirTypeKind.U32:
@@ -2045,6 +2074,11 @@ impl MirLowering:
                                             default_local = self.ensure_option_handle(default_local, field_hir_types[fi])
                                         case HirTypeKind.Any:
                                             default_local = self.tag_any_field_value_v1(default_local)
+                                        case HirTypeKind.Char:
+                                            default_local = self.coerce_local_to_char_v1(default_local, default_expr.span)
+                                        case HirTypeKind.Str:
+                                            if self.local_is_char_v1(default_local):
+                                                default_local = self.char_as_text_v1(default_local)
                                         case _:
                                             ()
                                 val default_operand = if default_moves: mir_operand_move(default_local) else: mir_operand_copy(default_local)
@@ -2293,11 +2327,15 @@ impl MirLowering:
                             # record handle. Same unwrap `if val` / `??` use.
                             # (optional_struct_stored_into_desugared_field_keeps_option_box_2026-10-25)
                             v = self.option_record_receiver_payload_v1(chosen, v)
+                        case HirTypeKind.Char:
+                            v = self.coerce_local_to_char_v1(v, chosen.span)
                         case HirTypeKind.Str:
                             # Same unwrap for desugared `has_x / x: text` fields
                             # (`HirFunction.doc_comment`, `AsmTargetSpec.os/abi/backend`),
                             # whose `if raw == "\\N": nil else: text` local lowers as `text?`.
-                            if val opt_str_inner = self.option_inner_hir_type_for_local(chosen, v):
+                            if self.local_is_char_v1(v):
+                                v = self.char_as_text_v1(v)
+                            elif val opt_str_inner = self.option_inner_hir_type_for_local(chosen, v):
                                 match opt_str_inner.kind:
                                     case HirTypeKind.Str:
                                         val raw_str_payload = self.option_payload_or_self(v)
