@@ -1,0 +1,98 @@
+# @cover src/lib/nogc_async_mut/engine/physics/world3d.spl
+# @cover src/lib/nogc_async_mut/engine/physics/data/solver_body3d.spl
+# @req REQ-SSPEC-UNIT
+"""
+# 3D Sphere Inertia Prevention Suite
+
+Prevention tests for `physics_ball_inertia_ignores_radius_2027_01_02`:
+1. Verifies `add_sphere_collider` sets exact `inv_inertia = 2.5 / (m * r^2)` across radii and masses.
+2. Verifies adding a smaller sphere to a body that already has a larger box, sphere, or capsule
+   collider does NOT overwrite the body's existing inertia.
+3. Verifies adding a larger sphere upgrades inertia, while static bodies, cluster bodies, and
+   non-positive/NaN/Inf radii leave inertia unchanged.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.engine.ids.{NodeId, RawHandle}
+use std.common.math.{math_abs}
+use std.nogc_async_mut.engine.physics.config.{default_physics_config_3d}
+use std.nogc_async_mut.engine.physics.destruction.{ChunkCluster, ClusterMotion}
+use std.nogc_async_mut.engine.physics.world3d.{PhysicsWorld3D}
+
+fn node(idx: i64) -> NodeId:
+    NodeId(raw: RawHandle.new(idx, 1))
+
+fn near(actual: f64, expected: f64, tol: f64) -> bool:
+    math_abs(actual - expected) < tol
+
+describe "PhysicsWorld3D sphere collider inertia prevention":
+    it "computes exact 2/5 m r^2 inverse inertia for dynamic spheres":
+        step("Check inverse inertia tensor for m=2.0 kg, r=0.5 m and m=4.0 kg, r=0.1 m")
+        var world = PhysicsWorld3D.create(default_physics_config_3d())
+        val b1 = world.add_dynamic_body(node(1), 0.0, 0.0, 0.0, 2.0)
+        val _ = world.add_sphere_collider(node(1), 0.5)
+        # I = 0.4 * 2 * 0.25 = 0.2 -> inv_I = 5.0
+        expect(near(world.bodies.inv_inertia_x[b1], 5.0, 0.000000001)).to_equal(true)
+        expect(near(world.bodies.inv_inertia_y[b1], 5.0, 0.000000001)).to_equal(true)
+        expect(near(world.bodies.inv_inertia_z[b1], 5.0, 0.000000001)).to_equal(true)
+        expect(world.bodies.inv_inertia_xy[b1]).to_equal(0.0)
+
+        val b2 = world.add_dynamic_body(node(2), 5.0, 0.0, 0.0, 4.0)
+        val _ = world.add_sphere_collider(node(2), 0.1)
+        # I = 0.4 * 4 * 0.01 = 0.016 -> inv_I = 62.5
+        expect(near(world.bodies.inv_inertia_x[b2], 62.5, 0.000000001)).to_equal(true)
+
+    it "does not overwrite inertia when a body already carries a larger box, sphere, or capsule":
+        step("Add small spheres to bodies with larger box, sphere, and capsule colliders")
+        var world = PhysicsWorld3D.create(default_physics_config_3d())
+        val b_box = world.add_dynamic_body(node(1), 0.0, 0.0, 0.0, 2.0)
+        val _ = world.add_box_collider(node(1), 1.0, 1.0, 1.0)
+        val box_ii = world.bodies.inv_inertia_x[b_box]
+        val _ = world.add_sphere_collider(node(1), 0.25)
+        expect(world.bodies.inv_inertia_x[b_box]).to_equal(box_ii)
+
+        val b_sph = world.add_dynamic_body(node(2), 5.0, 0.0, 0.0, 2.0)
+        val _ = world.add_sphere_collider(node(2), 1.0)
+        val big_ii = world.bodies.inv_inertia_x[b_sph]
+        val _ = world.add_sphere_collider(node(2), 0.2)
+        expect(world.bodies.inv_inertia_x[b_sph]).to_equal(big_ii)
+
+        val b_cap = world.add_dynamic_body(node(3), 10.0, 0.0, 0.0, 2.0)
+        val _ = world.add_capsule_collider(node(3), 0.5, 1.0)
+        val cap_ii = world.bodies.inv_inertia_x[b_cap]
+        val _ = world.add_sphere_collider(node(3), 0.3)
+        expect(world.bodies.inv_inertia_x[b_cap]).to_equal(cap_ii)
+
+        step("A strictly larger sphere updates inertia on a body with a smaller collider")
+        val b_grow = world.add_dynamic_body(node(4), 15.0, 0.0, 0.0, 1.0)
+        val _ = world.add_sphere_collider(node(4), 0.2)
+        val _ = world.add_sphere_collider(node(4), 2.0)
+        # I = 0.4 * 1 * 4 = 1.6 -> inv_I = 0.625
+        expect(near(world.bodies.inv_inertia_x[b_grow], 0.625, 0.000000001)).to_equal(true)
+
+    it "preserves static body, cluster body, and invalid-radius inertia invariants":
+        step("Static, cluster, zero, negative, and NaN/Inf radii keep existing inertia")
+        var world = PhysicsWorld3D.create(default_physics_config_3d())
+        val bs = world.add_static_body(node(1), 0.0, 0.0, 0.0)
+        val _ = world.add_sphere_collider(node(1), 0.5)
+        expect(world.bodies.inv_inertia_x[bs]).to_equal(0.0)
+
+        val bd = world.add_dynamic_body(node(2), 2.0, 0.0, 0.0, 1.0)
+        val orig = world.bodies.inv_inertia_x[bd]
+        val zero = 0.0
+        val _ = world.add_sphere_collider(node(2), 0.0)
+        val _ = world.add_sphere_collider(node(2), -0.5)
+        val _ = world.add_sphere_collider(node(2), zero / zero)
+        val _ = world.add_sphere_collider(node(2), 1.0 / zero)
+        expect(world.bodies.inv_inertia_x[bd]).to_equal(orig)
+
+        var cluster = ChunkCluster.create()
+        val _ = cluster.add_box_chunk(0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0)
+        val placed = world.add_cluster_body(node(3), cluster, ClusterMotion(
+            x: 8.0, y: 0.0, z: 0.0, rot_w: 1.0, rot_x: 0.0, rot_y: 0.0, rot_z: 0.0,
+            vel_x: 0.0, vel_y: 0.0, vel_z: 0.0, ang_x: 0.0, ang_y: 0.0, ang_z: 0.0))
+        expect(placed).to_equal(true)
+        val bc = world.body_of(node(3))
+        val cluster_ii = world.bodies.inv_inertia_x[bc]
+        val _ = world.add_sphere_collider(node(3), 2.0)
+        expect(world.bodies.inv_inertia_x[bc]).to_equal(cluster_ii)
