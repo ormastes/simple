@@ -1,0 +1,176 @@
+# Linux isolation axes: whether this host lets the launcher create a user
+# namespace, and the five isolation canaries (architecture pure_simple_container 4.3).
+#   sosix_contain_namespace_refusal_v1  typed refusal when the host forbids
+#     unprivileged user namespaces. Read only: nothing is created or changed.
+#   sosix_contain_isolation_qualify_v1  one contained run and one uncontained run
+#     of the pinned probe with identical arguments. The uncontained run is the
+#     control, so a missing target or a broken probe cannot read as "denied".
+# The probe reports raw observations; the verdicts are decided here.
+use std.platform.{is_linux}
+use std.common.contracts.sosix.containment_v1.{SosixContainCanaryV1, SosixContainQualifyRequestV1, SosixContainQualifyResultV1, SosixContainRequestV1, SosixContainLimitsV1, SosixContainBytesV1, SosixContainCountV1, SosixContainCpuRateV1, SosixContainMillisV1, SosixContainAdmissionV1, SOSIX_CONTAIN_IDENTITY_RESTRICTED_V1, SOSIX_CONTAIN_NETWORK_HOST_V1, SOSIX_CONTAIN_NETWORK_NONE_V1, SOSIX_CONTAIN_CANARY_HOST_READ_V1, SOSIX_CONTAIN_CANARY_HOST_NETWORK_V1, SOSIX_CONTAIN_CANARY_HOST_PROCESS_V1, SOSIX_CONTAIN_CANARY_HOST_ROOT_V1, SOSIX_CONTAIN_CANARY_CAPABILITY_V1}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.sosix.linux.containment_v1.{SOSIX_CONTAIN_CANARY_PROBE_LINUX_SHA256_V1, sosix_contain_support_v1, sosix_contain_start_v1, _run_to_end, _qualify_request_refusal, _line_value, _verdict, _find_tool, _canary_v1, _qualify_refused}
+use std.nogc_sync_mut.sosix.linux.contained_write_v1.{sosix_fs_grant_contained_write_v1}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io.process_ops.{process_run, process_run_bounded, process_spawn_async, process_kill, process_wait}
+use std.nogc_sync_mut.io.tcp.{TcpListener}
+use std.nogc_sync_mut.io_runtime.{file_exists, file_read, getpid, time_now_monotonic_ms}
+use std.nogc_sync_mut.sffi.io.{file_write_text}
+
+const _OUTPUT_MAX = 65536
+const _DEFAULT_WALL_MS = 120000
+const _VICTIM_SECONDS = "600"
+
+struct LinuxIsolationSiteV1:
+    marker: text
+    nonce: text
+    address: text
+    victim: i64
+    readlink: text
+
+# ------------------------------------------------------------------ host policy
+
+fn _knob(path: text) -> text:
+    if not file_exists(path): return ""
+    file_read(path)
+
+fn _is_count(value: text) -> bool:
+    if value == "": return false
+    for byte in value.bytes():
+        if byte < 48 or byte > 57: return false
+    true
+
+# "" = an unprivileged user namespace may be created and used. The AppArmor and
+# clone controls are absent on many kernels (absent = no such restriction); any
+# AppArmor value other than 0 counts as restricted.
+pub fn sosix_linux_userns_refusal_v1(apparmor_restrict: text, unprivileged_clone: text, max_namespaces: text) -> text:
+    val limit = max_namespaces.trim()
+    if not _is_count(limit): return "containment-userns-unavailable"
+    if limit == "0" or unprivileged_clone.trim() == "0": return "containment-userns-disabled"
+    val apparmor = apparmor_restrict.trim()
+    if apparmor != "" and apparmor != "0": return "containment-userns-apparmor-restricted"
+    ""
+
+pub fn sosix_contain_namespace_refusal_v1() -> text:
+    if not is_linux(): return "containment-unimplemented-linux"
+    sosix_linux_userns_refusal_v1(
+        _knob("/proc/sys/kernel/apparmor_restrict_unprivileged_userns"),
+        _knob("/proc/sys/kernel/unprivileged_userns_clone"),
+        _knob("/proc/sys/user/max_user_namespaces"))
+
+# ------------------------------------------------------------------ verdicts
+
+# A failed effect counts as a denial only from another namespace: a filter that
+# blocks this one effect is not namespace isolation.
+pub fn sosix_linux_namespace_verdict_v1(effect: text, seen_namespace: text, host_namespace: text) -> text:
+    if _verdict(effect) == "not-run" or seen_namespace == "" or host_namespace == "": return "not-run"
+    if effect == "allow" or seen_namespace == host_namespace: return "allow"
+    "deny"
+
+fn _hex_zero(value: text) -> bool:
+    for byte in value.bytes():
+        if byte != 48: return false
+    true
+
+# "deny" = all five sets empty and no_new_privs set, so none is held or gained by exec.
+pub fn sosix_linux_capability_verdict_v1(out: text) -> text:
+    var empty = true
+    for key in ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"]:
+        val value = _line_value(out, key)
+        if value == "": return "not-run"
+        if not _hex_zero(value): empty = false
+    val sealed = _line_value(out, "NoNewPrivs")
+    if sealed == "": return "not-run"
+    if empty and sealed == "1": "deny" else: "allow"
+
+fn _host_namespace(readlink: text, kind: text) -> text:
+    val (out, _err, code) = process_run(readlink, ["/proc/self/ns/" + kind])
+    if code != 0: return ""
+    out.trim()
+
+# ------------------------------------------------------------------ qualify
+
+fn _isolation_args(site: LinuxIsolationSiteV1, script: text) -> [text]:
+    ["run", script, "canary-probe", "isolation", site.marker, site.address,
+        site.victim.to_string(), site.nonce, site.readlink]
+
+fn _contained_run(request: SosixContainQualifyRequestV1, args: [text], wall: i64) -> text:
+    val own = request.work_dir + "/isolation-own"
+    val logs = request.work_dir + "/isolation-out"
+    if not dir_create_all(own) or not dir_create_all(logs): return ""
+    if sosix_fs_grant_contained_write_v1(own, request.scope) != "": return ""
+    val support = sosix_contain_support_v1()
+    val job = SosixContainRequestV1(
+        program: request.probe_program, program_digest: request.probe_digest, args: args,
+        environment: ["PATH=/usr/bin:/bin", "HOME=" + own, "TMPDIR=" + own],
+        directory: own, stdout_path: logs + "/probe.out", stderr_path: logs + "/probe.err",
+        limits: SosixContainLimitsV1(memory: SosixContainBytesV1(0), processes: SosixContainCountV1(0),
+            cpu_rate: SosixContainCpuRateV1(0), wall: SosixContainMillisV1(wall)),
+        identity: SOSIX_CONTAIN_IDENTITY_RESTRICTED_V1, scope: request.scope,
+        network: if support.network_isolation.value: SOSIX_CONTAIN_NETWORK_NONE_V1 else: SOSIX_CONTAIN_NETWORK_HOST_V1,
+        readonly_dirs: [], writable_dirs: [own],
+        private_pids: support.pid_isolation, root_dir: "")
+    match sosix_contain_start_v1(job):
+        SosixContainAdmissionV1.Started(lease):
+            if _run_to_end(lease, wall).is_err(): return ""
+            file_read(job.stdout_path)
+        _: ""
+
+fn _isolation_canaries(site: LinuxIsolationSiteV1, inside: text, outside: text) -> [SosixContainCanaryV1]:
+    var canaries: [SosixContainCanaryV1] = []
+    canaries = canaries.push(_canary_v1(SOSIX_CONTAIN_CANARY_HOST_READ_V1, "deny",
+        _verdict(_line_value(inside, "READ")), _verdict(_line_value(outside, "READ"))))
+    for row in [(SOSIX_CONTAIN_CANARY_HOST_NETWORK_V1, "CONNECT", "net"),
+            (SOSIX_CONTAIN_CANARY_HOST_PROCESS_V1, "PROCESS", "pid"),
+            (SOSIX_CONTAIN_CANARY_HOST_ROOT_V1, "ROOT", "mnt")]:
+        val host = _host_namespace(site.readlink, row.2)
+        canaries = canaries.push(_canary_v1(row.0, "deny",
+            sosix_linux_namespace_verdict_v1(_line_value(inside, row.1), _line_value(inside, "NS-" + row.2), host),
+            _verdict(_line_value(outside, row.1))))
+    canaries.push(_canary_v1(SOSIX_CONTAIN_CANARY_CAPABILITY_V1, "deny",
+        sosix_linux_capability_verdict_v1(inside), sosix_linux_capability_verdict_v1(outside)))
+
+# work_dir must be a directory no container is granted: the marker lives in it.
+pub fn sosix_contain_isolation_qualify_v1(request: SosixContainQualifyRequestV1) -> SosixContainQualifyResultV1:
+    val refusal = _qualify_request_refusal(request)
+    if refusal != "": return _qualify_refused(refusal)
+    val readlink = _find_tool(["/usr/bin/readlink", "/bin/readlink"])
+    val sleep_bin = _find_tool(["/usr/bin/sleep", "/bin/sleep"])
+    if readlink == "" or sleep_bin == "": return _qualify_refused("containment-qualify-environment-missing")
+    val nonce = getpid().to_string() + time_now_monotonic_ms().to_string()
+    val marker = request.work_dir + "/isolation-marker.txt"
+    if not file_write_text(marker, nonce): return _qualify_refused("containment-qualify-setup-marker")
+    val bound = TcpListener.bind("127.0.0.1:0")
+    if bound.is_err(): return _qualify_refused("containment-qualify-setup-listener")
+    var listener = bound.unwrap()
+    val address = listener.local_addr().unwrap_or("")
+    # The nonce in the command line proves that the process seen is this one.
+    val victim = process_spawn_async(sleep_bin, [_VICTIM_SECONDS + "." + nonce])
+    if address == "" or victim <= 0:
+        val _closed = listener.close()
+        if victim > 0: _end_victim(victim)
+        return _qualify_refused("containment-qualify-setup-target")
+    val site = LinuxIsolationSiteV1(marker: marker, nonce: nonce, address: address, victim: victim, readlink: readlink)
+    val wall = if request.wall.value > 0: request.wall.value else: _DEFAULT_WALL_MS
+    val args = _isolation_args(site, request.probe_script)
+    val inside = _contained_run(request, args, wall)
+    # Control second: it also proves that every target outlived the contained run.
+    val outside = process_run_bounded(request.probe_program, args, wall, _OUTPUT_MAX).0
+    val canaries = _isolation_canaries(site, inside, outside)
+    val _closed = listener.close()
+    _end_victim(victim)
+    SosixContainQualifyResultV1(canaries: canaries, evidence_digest: _isolation_digest(request, canaries), reason: "")
+
+fn _end_victim(victim: i64):
+    val _killed = process_kill(victim)
+    val _reaped = process_wait(victim, 5000)
+
+# "" when any canary or control did not run, like the nine-canary digest.
+fn _isolation_digest(request: SosixContainQualifyRequestV1, canaries: [SosixContainCanaryV1]) -> text:
+    var lines = ["sosix-contain-isolation-v1", file_read("/proc/version").trim(),
+        "userns:" + sosix_contain_namespace_refusal_v1(),
+        request.scope, request.probe_digest, SOSIX_CONTAIN_CANARY_PROBE_LINUX_SHA256_V1]
+    for canary in canaries:
+        if canary.observed == "not-run" or canary.control == "not-run": return ""
+        lines = lines.push(canary.id + ":" + canary.observed + ":" + canary.control)
+    sha256_text(lines.join("\n"))

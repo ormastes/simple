@@ -102,3 +102,17 @@ profiles stay refused). The one report builder is `pure_container_capability_rep
 lane E's `windows_container_capability_report_v1` is gone.
 Design: `doc/04_architecture/platform/container/pure_simple_container.md` §7, plan
 `doc/03_plan/platform/container/pure_simple_container_plan.md` (P4).
+
+### Linux isolation axes (report v2, 2027-01-02)
+`PureContainerSpecV1.isolation` requires axes; the canaries are in
+`std.nogc_sync_mut.sosix.linux.isolation_axes_v1`. Rules and reasons: design §7.1.
+- Editing `contain_canary_probe_linux.spl` needs the new sha256 in
+  `SOSIX_CONTAIN_CANARY_PROBE_LINUX_SHA256_V1` (`linux/containment_v1.spl`).
+- `pids.max` counts threads. A probe runtime starts about 12 tasks on a 20-CPU host, so the
+  process-limit canary caps at 32 + CPU count and the probe fills what is left.
+- The memory and pids caps need a parent cgroup that offers those controllers. In a scope
+  with its own memory or CPU limit the launcher stays inside it, so qualification reports
+  `containment-qualify-host-unsupported`. To test under a cap, use a scope with
+  `Delegate=yes`, move its processes to a child group and enable the controllers.
+- The memory canary ends in a deliberate OOM kill. A systemd scope then stops all of its
+  processes unless it has `OOMPolicy=continue`.

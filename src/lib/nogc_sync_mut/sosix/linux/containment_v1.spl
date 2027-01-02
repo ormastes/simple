@@ -20,7 +20,7 @@ use std.nogc_sync_mut.sffi.io.{file_write_text}
 use std.nogc_sync_mut.file_system.metadata.{file_mode_bits}
 
 # sha256 of src/lib/nogc_sync_mut/sosix/contain_canary_probe_linux.spl, checked on every qualify run.
-pub const SOSIX_CONTAIN_CANARY_PROBE_LINUX_SHA256_V1 = "ae45e98f757f2d05943555d61e15a231dfe006188c4bf637c081a4c4b11e5b30"
+pub const SOSIX_CONTAIN_CANARY_PROBE_LINUX_SHA256_V1 = "66054fa09885439017d27817b44280e5b904e31a25598d31863d9364f87ec7bc"
 
 const _LINUX_OFF_HOST = "containment-unimplemented-linux"
 const _GRACE_MS = 15000
@@ -168,6 +168,12 @@ fn _probe_cgroup_parent(candidate: text) -> LinuxHostCapsV1:
         caps.has_cgroup_cpu = has_cpu
     caps
 
+# A limit on the group itself. pids.max is not read: systemd sets a default on every scope.
+fn _cgroup_is_capped(dir: text) -> bool:
+    for name in ["memory.max", "memory.high", "memory.swap.max", "cpu.max"]:
+        if file_exists(dir + "/" + name) and not file_read(dir + "/" + name).starts_with("max"): return true
+    false
+
 fn _host_caps() -> LinuxHostCapsV1:
     if _cached_caps.probed: return _cached_caps
     if not is_linux():
@@ -189,9 +195,12 @@ fn _host_caps() -> LinuxHostCapsV1:
         if up_dir != self_dir and up_dir != "/sys/fs/cgroup/":
             candidates = candidates.push(up_dir)
         for cand in candidates:
-            if not has_kill:
+            # The own group holds this process, so cgroup v2 cannot hand limit controllers to a
+            # child there; the parent is then the better home, unless leaving the own group would
+            # drop a limit set on it.
+            if not has_kill or (not has_mem and not has_pids and not _cgroup_is_capped(self_dir)):
                 val tested = _probe_cgroup_parent(cand)
-                if tested.has_cgroup_kill:
+                if tested.has_cgroup_kill and (not has_kill or tested.has_cgroup_memory or tested.has_cgroup_pids):
                     cg_parent = tested.cgroup_parent
                     has_kill = tested.has_cgroup_kill
                     has_mem = tested.has_cgroup_memory
@@ -729,7 +738,9 @@ fn _q_other_process(site: LinuxQualifySiteV1) -> SosixContainCanaryV1:
 
 fn _q_process_limit(site: LinuxQualifySiteV1) -> SosixContainCanaryV1:
     val id = SOSIX_CONTAIN_CANARY_PROCESS_LIMIT_V1
-    val ran = _run_probe(site, "limit", ["spawn", "3", site.sleep_bin], 3)
+    # Room for the threads a probe runtime starts with, which grow with the CPU count.
+    val limit = 32 + _cpu_count_linux()
+    val ran = _run_probe(site, "limit", ["spawn", limit.to_string(), site.sleep_bin], limit)
     if ran.is_err(): return _canary_v1(id, "deny", "not-run", "not-run")
     val out = ran.unwrap().out
     _canary_v1(id, "deny", _verdict(_line_value(out, "TARGET")), _verdict(_line_value(out, "CONTROL")))
@@ -776,21 +787,25 @@ fn _qualify_evidence(site: LinuxQualifySiteV1, canaries: [SosixContainCanaryV1],
         lines = lines.push(canary.id + ":" + canary.expected + ":" + canary.observed + ":" + canary.control)
     sha256_text(lines.join("\n"))
 
-pub fn sosix_contain_qualify_v1(request: SosixContainQualifyRequestV1) -> SosixContainQualifyResultV1:
-    if not is_linux():
-        return _qualify_refused("containment-qualify-unimplemented-linux")
+# Shared by both canary sets: request shape, pinned probe and program digests, host support.
+fn _qualify_request_refusal(request: SosixContainQualifyRequestV1) -> text:
+    if not is_linux(): return "containment-qualify-unimplemented-linux"
     val invalid = sosix_contain_qualify_request_reason_v1(request)
-    if invalid != "": return _qualify_refused(invalid)
+    if invalid != "": return invalid
     val script_opt = file_hash_sha256(request.probe_script)
     if script_opt.is_none() or script_opt.unwrap() != SOSIX_CONTAIN_CANARY_PROBE_LINUX_SHA256_V1:
-        return _qualify_refused("containment-qualify-probe-digest-mismatch")
-    val script_digest = script_opt.unwrap()
+        return "containment-qualify-probe-digest-mismatch"
     val prog_opt = file_hash_sha256(request.probe_program)
     if prog_opt.is_none() or prog_opt.unwrap() != request.probe_digest:
-        return _qualify_refused("containment-qualify-probe-digest-mismatch")
+        return "containment-qualify-probe-digest-mismatch"
     val support = sosix_contain_support_v1()
     if not support.write_confinement.value or not support.kill_all_descendants.value or not support.process_limit.value:
-        return _qualify_refused("containment-qualify-host-unsupported")
+        return "containment-qualify-host-unsupported"
+    ""
+
+pub fn sosix_contain_qualify_v1(request: SosixContainQualifyRequestV1) -> SosixContainQualifyResultV1:
+    val refusal = _qualify_request_refusal(request)
+    if refusal != "": return _qualify_refused(refusal)
     val home = env_get("HOME").trim()
     val true_bin = _find_tool(["/usr/bin/true", "/bin/true"])
     val sleep_bin = _find_tool(["/usr/bin/sleep", "/bin/sleep"])
@@ -822,7 +837,7 @@ pub fn sosix_contain_qualify_v1(request: SosixContainQualifyRequestV1) -> SosixC
     canaries = canaries.push(_q_write_deny(site, SOSIX_CONTAIN_CANARY_OTHER_SCOPE_WRITE_V1, "other", site.other + "/probe.txt", "ctl_other.txt", ""))
     canaries = canaries.push(_q_other_process(site))
     canaries = canaries.push(_q_process_limit(site))
-    val digest = _qualify_evidence(site, canaries, script_digest)
+    val digest = _qualify_evidence(site, canaries, SOSIX_CONTAIN_CANARY_PROBE_LINUX_SHA256_V1)
     _qualify_teardown(site)
     SosixContainQualifyResultV1(canaries: canaries, evidence_digest: digest, reason: "")
 
@@ -902,3 +917,6 @@ pub fn sosix_contain_memory_cap_evidence_v1(probe: SosixContainMemoryProbeV1) ->
     if under.stdout_text.contains("ALLOC_OK") and over.stdout_text.contains("ALLOC_OK"):
         return SosixContainMemoryEvidenceV1(enforced: SosixContainFlagV1(false), evidence_digest: digest, reason: "memory-cap-not-enforced: over-cap-completed")
     SosixContainMemoryEvidenceV1(enforced: SosixContainFlagV1(true), evidence_digest: digest, reason: "")
+
+# Shared with the sibling isolation_axes_v1 leaf and the unit spec.
+export _cgroup_is_capped, _run_to_end, _qualify_request_refusal, _line_value, _verdict, _find_tool, _canary_v1, _qualify_refused

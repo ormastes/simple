@@ -1,5 +1,5 @@
 # Container capability report v2 (plan pure_simple_container_plan section 4 row R2, section 6 Q5).
-# v2 = the whole v1 report (composition, lossless) plus two tri-state isolation
+# v2 = the whole v1 report (composition, lossless) plus five tri-state isolation
 # axes a caller can require independently. Value-only: no host calls. Unknown
 # is a first-class state and is never promoted to isolated; a requirement is
 # admitted only on an affirmed Isolated state backed by evidence_revision.
@@ -16,14 +16,30 @@ pub struct ContainerCapabilityReportV2:
     base: ContainerCapabilityReportV1
     network_isolation: ContainerIsolationStateV1
     pid_isolation: ContainerIsolationStateV1
+    read_isolation: ContainerIsolationStateV1
+    root_isolation: ContainerIsolationStateV1
+    capability_isolation: ContainerIsolationStateV1
+
+# The axes a caller requires; each is independent.
+pub struct ContainerIsolationRequirementV2:
+    read: ContainerCapabilityFlagV1
+    network: ContainerCapabilityFlagV1
+    pid: ContainerCapabilityFlagV1
+    root: ContainerCapabilityFlagV1
+    capability: ContainerCapabilityFlagV1
+
+pub fn container_isolation_requirement_v2_none() -> ContainerIsolationRequirementV2:
+    val no = ContainerCapabilityFlagV1(false)
+    ContainerIsolationRequirementV2(read: no, network: no, pid: no, root: no, capability: no)
 
 # Lossless upgrade: every v1 field is carried unchanged. v1 never measured
-# either axis, so both start Unknown (never Isolated).
+# an axis, so all start Unknown (never Isolated).
 pub fn container_capability_report_v2_from_v1(
         v1: ContainerCapabilityReportV1) -> ContainerCapabilityReportV2:
     ContainerCapabilityReportV2(base: v1,
         network_isolation: ContainerIsolationStateV1.Unknown,
-        pid_isolation: ContainerIsolationStateV1.Unknown)
+        pid_isolation: ContainerIsolationStateV1.Unknown,
+        read_isolation: ContainerIsolationStateV1.Unknown, root_isolation: ContainerIsolationStateV1.Unknown, capability_isolation: ContainerIsolationStateV1.Unknown)
 
 pub fn container_isolation_state_v1_from_flag(known: ContainerCapabilityFlagV1,
         isolated: ContainerCapabilityFlagV1) -> ContainerIsolationStateV1:
@@ -37,7 +53,8 @@ pub fn container_capability_report_v2_pure_windows(
         v1: ContainerCapabilityReportV1) -> ContainerCapabilityReportV2:
     ContainerCapabilityReportV2(base: v1,
         network_isolation: ContainerIsolationStateV1.NotIsolated,
-        pid_isolation: ContainerIsolationStateV1.NotIsolated)
+        pid_isolation: ContainerIsolationStateV1.NotIsolated,
+        read_isolation: ContainerIsolationStateV1.Unknown, root_isolation: ContainerIsolationStateV1.Unknown, capability_isolation: ContainerIsolationStateV1.Unknown)
 
 # Windows Docker process isolation. docker_contract_v1 establishes the
 # --network request ("none" or an administrator-authorized NAT network) and
@@ -47,7 +64,8 @@ pub fn container_capability_report_v2_docker_process(
         v1: ContainerCapabilityReportV1, network_mode: text) -> ContainerCapabilityReportV2:
     val net = if network_mode == "none": ContainerIsolationStateV1.Isolated else: ContainerIsolationStateV1.Unknown
     ContainerCapabilityReportV2(base: v1, network_isolation: net,
-        pid_isolation: ContainerIsolationStateV1.Unknown)
+        pid_isolation: ContainerIsolationStateV1.Unknown,
+        read_isolation: ContainerIsolationStateV1.Unknown, root_isolation: ContainerIsolationStateV1.Unknown, capability_isolation: ContainerIsolationStateV1.Unknown)
 
 fn _isolation_affirmed_v2(state: ContainerIsolationStateV1, evidence_revision: text) -> bool:
     evidence_revision != "" and state == ContainerIsolationStateV1.Isolated
@@ -64,7 +82,23 @@ pub fn container_isolation_v2_admission_reason(report: ContainerCapabilityReport
         return "pid-isolation-required"
     ""
 
+# All five axes, in a fixed order so the reason is deterministic.
+pub fn container_isolation_axes_v2_admission_reason(report: ContainerCapabilityReportV2,
+        requirement: ContainerIsolationRequirementV2) -> text:
+    val rev = report.base.evidence_revision
+    if requirement.read.value and not _isolation_affirmed_v2(report.read_isolation, rev):
+        return "read-isolation-required"
+    val reason = container_isolation_v2_admission_reason(report, requirement.network, requirement.pid)
+    if reason != "": return reason
+    if requirement.root.value and not _isolation_affirmed_v2(report.root_isolation, rev):
+        return "root-isolation-required"
+    if requirement.capability.value and not _isolation_affirmed_v2(report.capability_isolation, rev):
+        return "capability-isolation-required"
+    ""
+
 export ContainerIsolationStateV1, ContainerCapabilityReportV2
 export container_capability_report_v2_from_v1, container_isolation_state_v1_from_flag
 export container_capability_report_v2_pure_windows, container_capability_report_v2_docker_process
 export container_isolation_v2_admission_reason
+export ContainerIsolationRequirementV2, container_isolation_requirement_v2_none
+export container_isolation_axes_v2_admission_reason

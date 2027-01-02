@@ -9,15 +9,19 @@ use std.common.contracts.container.capability_report_v1.{ContainerCapabilityRepo
     CONTAINER_CLIENT_AUTHORITY_USER_V1, CONTAINER_CLIENT_AUTHORITY_DELEGATED_V1,
     CONTAINER_CLIENT_AUTHORITY_UNAVAILABLE_V1,
     CONTAINER_ISOLATION_KIND_NATIVE_V1, CONTAINER_ISOLATION_KIND_NATIVE_SANDBOX_V1}
+use std.common.contracts.container.capability_report_v2.{ContainerCapabilityReportV2,
+    ContainerIsolationStateV1, ContainerIsolationRequirementV2}
 use std.common.contracts.container.backend_identity_v1.{CONTAINER_BACKEND_SIMPLE_PURE_PROCESS_V1,
     CONTAINER_ENGINE_SIMPLE_PURE_CONTAINER_V1}
-use std.common.contracts.sosix.containment_v1.{SosixContainSupportV1, SosixContainQualifyResultV1,
+use std.common.contracts.sosix.containment_v1.{SosixContainSupportV1, SosixContainQualifyResultV1, SosixContainFlagV1,
     sosix_contain_canary_pass_v1,
     SOSIX_CONTAIN_CANARY_LAUNCH_EXIT_V1, SOSIX_CONTAIN_CANARY_TREE_EMPTY_V1,
     SOSIX_CONTAIN_CANARY_OWN_WRITE_V1, SOSIX_CONTAIN_CANARY_LOWER_READ_EXEC_V1,
     SOSIX_CONTAIN_CANARY_LOWER_WRITE_V1, SOSIX_CONTAIN_CANARY_USER_PRIVATE_WRITE_V1,
     SOSIX_CONTAIN_CANARY_OTHER_SCOPE_WRITE_V1, SOSIX_CONTAIN_CANARY_OTHER_SCOPE_PROCESS_V1,
-    SOSIX_CONTAIN_CANARY_PROCESS_LIMIT_V1}
+    SOSIX_CONTAIN_CANARY_PROCESS_LIMIT_V1, SOSIX_CONTAIN_CANARY_HOST_READ_V1,
+    SOSIX_CONTAIN_CANARY_HOST_NETWORK_V1, SOSIX_CONTAIN_CANARY_HOST_PROCESS_V1,
+    SOSIX_CONTAIN_CANARY_HOST_ROOT_V1, SOSIX_CONTAIN_CANARY_CAPABILITY_V1}
 use std.common.crypto.sha256.{sha256_text}
 
 # Explicit ': text' kept for frozen Stage 2/3 cold HIR receipt capture
@@ -42,6 +46,11 @@ pub struct PureContainerEvidenceV1:
     roots_digest: text
     evidence_revision: text
     read_confinement_observed: ContainerCapabilityFlagV1 = ContainerCapabilityFlagV1(false)
+    network_isolation_observed: ContainerCapabilityFlagV1 = ContainerCapabilityFlagV1(false)
+    pid_isolation_observed: ContainerCapabilityFlagV1 = ContainerCapabilityFlagV1(false)
+    root_remap_observed: ContainerCapabilityFlagV1 = ContainerCapabilityFlagV1(false)
+    capability_confinement_observed: ContainerCapabilityFlagV1 = ContainerCapabilityFlagV1(false)
+
 # The support contract has no availability field: a variant that enforces no
 # axis at all (sosix_contain_support_none_v1, whatever mechanism name it
 # carries) is unavailable.
@@ -63,8 +72,13 @@ pub fn pure_container_capability_report_v1(support: SosixContainSupportV1,
     val confined_write = support.write_confinement.value
     val confined_read = support.read_confinement.value
     val confined_read_measured = confined_read and evidence.read_confinement_observed.value
-    val full = confined_write and confined_read_measured and support.network_isolation.value and
-        support.pid_isolation.value and support.root_remap.value
+    # native-container needs every axis both claimed by the variant and measured.
+    val full = confined_write and evidence.write_confinement_observed.value and confined_read_measured and
+        evidence.evidence_revision != "" and
+        support.network_isolation.value and evidence.network_isolation_observed.value and
+        support.pid_isolation.value and evidence.pid_isolation_observed.value and
+        support.root_remap.value and evidence.root_remap_observed.value and
+        support.capability_confinement.value and evidence.capability_confinement_observed.value
     report.host_os = evidence.host_os
     report.host_arch = evidence.host_arch
     report.guest_abi = evidence.guest_abi
@@ -117,25 +131,65 @@ pub fn pure_container_evidence_with_read_confinement_v1(
         observed: ContainerCapabilityFlagV1,
         probe_digest: PureContainerProbeDigestV1) -> PureContainerEvidenceV1:
     val measured = evidence.evidence_revision != "" and observed.value and probe_digest.value != ""
-    val revision = if measured:
-        "pure:" + sha256_text(evidence.evidence_revision + "\n" + probe_digest.value)
-    else:
-        evidence.evidence_revision
-    PureContainerEvidenceV1(
-        host_os: evidence.host_os,
-        host_arch: evidence.host_arch,
-        guest_abi: evidence.guest_abi,
-        root_view_kind: evidence.root_view_kind,
-        memory_cap_enforced: evidence.memory_cap_enforced,
-        write_confinement_observed: evidence.write_confinement_observed,
-        base_fully_linked: evidence.base_fully_linked,
-        launch_observed: evidence.launch_observed,
-        cleanup_observed: evidence.cleanup_observed,
-        roots_digest: evidence.roots_digest,
-        evidence_revision: revision,
-        read_confinement_observed: ContainerCapabilityFlagV1(measured))
+    var next = evidence
+    if measured:
+        next.evidence_revision = "pure:" + sha256_text(evidence.evidence_revision + "\n" + probe_digest.value)
+    next.read_confinement_observed = ContainerCapabilityFlagV1(measured)
+    next
+
+# Folds the isolation canaries into qualified evidence. An axis is observed only
+# when its denial passed (outside control included) in a run that completed;
+# nothing is affirmed on top of unqualified evidence.
+pub fn pure_container_evidence_with_isolation_v1(evidence: PureContainerEvidenceV1,
+        isolation: SosixContainQualifyResultV1) -> PureContainerEvidenceV1:
+    if evidence.evidence_revision == "" or isolation.reason != "" or isolation.evidence_digest == "":
+        return evidence
+    var next = evidence
+    next.evidence_revision = "pure:" + sha256_text(evidence.evidence_revision + "\n" + isolation.evidence_digest)
+    next.read_confinement_observed = _isolation_observed_v1(isolation, SOSIX_CONTAIN_CANARY_HOST_READ_V1)
+    next.network_isolation_observed = _isolation_observed_v1(isolation, SOSIX_CONTAIN_CANARY_HOST_NETWORK_V1)
+    next.pid_isolation_observed = _isolation_observed_v1(isolation, SOSIX_CONTAIN_CANARY_HOST_PROCESS_V1)
+    next.root_remap_observed = _isolation_observed_v1(isolation, SOSIX_CONTAIN_CANARY_HOST_ROOT_V1)
+    next.capability_confinement_observed = _isolation_observed_v1(isolation, SOSIX_CONTAIN_CANARY_CAPABILITY_V1)
+    next
+
+fn _isolation_observed_v1(isolation: SosixContainQualifyResultV1, id: text) -> ContainerCapabilityFlagV1:
+    ContainerCapabilityFlagV1(sosix_contain_canary_pass_v1(isolation, id).value)
+
+fn _pure_axis_state_v1(claimed: SosixContainFlagV1, observed: ContainerCapabilityFlagV1) -> ContainerIsolationStateV1:
+    if not claimed.value: return ContainerIsolationStateV1.NotIsolated
+    if observed.value: return ContainerIsolationStateV1.Isolated
+    ContainerIsolationStateV1.Unknown
+
+# Report v2: an axis is Isolated only when the variant claims it and it was
+# measured; claimed but unmeasured is Unknown, unclaimed is NotIsolated.
+pub fn pure_container_capability_report_v2(support: SosixContainSupportV1,
+        evidence: PureContainerEvidenceV1) -> ContainerCapabilityReportV2:
+    ContainerCapabilityReportV2(base: pure_container_capability_report_v1(support, evidence),
+        network_isolation: _pure_axis_state_v1(support.network_isolation, evidence.network_isolation_observed),
+        pid_isolation: _pure_axis_state_v1(support.pid_isolation, evidence.pid_isolation_observed),
+        read_isolation: _pure_axis_state_v1(support.read_confinement, evidence.read_confinement_observed),
+        root_isolation: _pure_axis_state_v1(support.root_remap, evidence.root_remap_observed),
+        capability_isolation: _pure_axis_state_v1(support.capability_confinement, evidence.capability_confinement_observed))
+
+# "" = the variant claims every required axis. The reasons are the SOSIX request
+# reasons, so a caller sees one vocabulary.
+pub fn pure_container_isolation_refusal_v1(support: SosixContainSupportV1,
+        requirement: ContainerIsolationRequirementV2) -> text:
+    if requirement.read.value and not support.read_confinement.value:
+        return "containment-read-confinement-unsupported"
+    if requirement.network.value and not support.network_isolation.value:
+        return "containment-network-isolation-unsupported"
+    if requirement.pid.value and not support.pid_isolation.value:
+        return "containment-pid-isolation-unsupported"
+    if requirement.root.value and not support.root_remap.value:
+        return "containment-root-remap-unsupported"
+    if requirement.capability.value and not support.capability_confinement.value:
+        return "containment-capability-confinement-unsupported"
+    ""
 
 export PURE_CONTAINER_BACKEND_V1, PURE_CONTAINER_ENGINE_V1, PURE_CONTAINER_ROOT_VIEW_SPLIT_V1
 export PureContainerProbeDigestV1, PureContainerEvidenceV1
 export pure_container_capability_report_v1, pure_container_evidence_from_qualify_v1
-export pure_container_evidence_with_read_confinement_v1
+export pure_container_evidence_with_read_confinement_v1, pure_container_evidence_with_isolation_v1
+export pure_container_capability_report_v2, pure_container_isolation_refusal_v1
