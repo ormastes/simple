@@ -1,0 +1,68 @@
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/calls.rs
+# @cover src/compiler_rust/compiler/src/interpreter_call/mod.rs
+# @cover src/compiler_rust/driver/src/exec_core.rs
+# @req REQ-SSPEC-COMPILER
+"""Reproducer for `seed_named_args_of_function_value_bound_by_position_2026-12-31`.
+
+Previously, `val f = \\x, y: x * 10 + y; f(y: 5, x: 1)` printed 15 in the seed
+interpreter and 51 in default mode and JIT, and an unknown argument name
+`f(q: 5, x: 1)` was silently ignored in every mode. Per Decision 35, every seed
+mode now refuses named arguments on function values with
+`[E-NAMED-ARG-FUNCTION-VALUE]`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_exists, file_write, file_delete, env_set, getpid}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+var REPRO_RUNS: i64 = 0
+
+fn repro_seed_bin() -> text:
+    var b = env_get("SIMPLE_SEED_BIN") ?? ""
+    if b == "":
+        b = env_get("SIMPLE_BINARY") ?? ""
+    if b == "" or not file_exists(b):
+        return ""
+    val prev = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+    env_set("SIMPLE_RUST_SEED_WARNING", "1")
+    val (out, err, _code) = process_run_bounded(b, ["--version"], 30000, 4096)
+    env_set("SIMPLE_RUST_SEED_WARNING", prev)
+    if (out + err).contains("bootstrap seed"): b else: ""
+
+fn run_seed_expect_refused(bin: text, mode: text, source: text) -> text:
+    REPRO_RUNS = REPRO_RUNS + 1
+    val path = "/tmp/seed_named_arg_repro_{getpid()}_{REPRO_RUNS}.spl"
+    file_write(path, source)
+    val args = if mode == "jit":
+        ["SIMPLE_RUST_SEED_WARNING=0", "SIMPLE_EXECUTION_MODE=jit", "SIMPLE_JIT_STRICT=1", bin, "run", path]
+    elif mode == "interpreter":
+        ["SIMPLE_RUST_SEED_WARNING=0", "SIMPLE_EXECUTION_MODE=interpreter", bin, "run", path]
+    else:
+        ["SIMPLE_RUST_SEED_WARNING=0", bin, "run", path]
+    val (out, err, code) = process_run_bounded("/usr/bin/env", args, 60000, 65536)
+    file_delete(path)
+    "rc={code} {out.trim()} {err.trim()}"
+
+describe "seed named args on function value reproducer":
+    it "refuses reordered named arguments on a lambda in interpreter, default, and JIT modes":
+        val bin = repro_seed_bin()
+        if bin == "":
+            print("no seed binary: set SIMPLE_SEED_BIN to run this case")
+        else:
+            val prog = "fn main():\n    val f = \\x, y: x * 10 + y\n    print f(y: 5, x: 1)\n"
+            for mode in ["interpreter", "default", "jit"]:
+                val res = run_seed_expect_refused(bin, mode, prog)
+                expect(res.starts_with("rc=0 ")).to_equal(false)
+                expect(res).to_contain("[E-NAMED-ARG-FUNCTION-VALUE]")
+
+    it "refuses unknown named arguments on a lambda in interpreter, default, and JIT modes":
+        val bin = repro_seed_bin()
+        if bin == "":
+            print("no seed binary: set SIMPLE_SEED_BIN to run this case")
+        else:
+            val prog = "fn main():\n    val f = \\x, y: x * 10 + y\n    print f(q: 5, x: 1)\n"
+            for mode in ["interpreter", "default", "jit"]:
+                val res = run_seed_expect_refused(bin, mode, prog)
+                expect(res.starts_with("rc=0 ")).to_equal(false)
+                expect(res).to_contain("[E-NAMED-ARG-FUNCTION-VALUE]")

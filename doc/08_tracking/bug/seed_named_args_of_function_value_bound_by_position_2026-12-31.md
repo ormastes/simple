@@ -1,6 +1,6 @@
 # Seed: argument names in a call of a function value are ignored or half-read
 
-**Status:** open. **Found:** 2026-12-31, tests for the defaults of lambdas.
+**Status:** fixed. **Found:** 2026-12-31, tests for the defaults of lambdas. **Fixed:** 2027-01-02 (`2db6bd1cbbf56bb90bae5b4eff4760066bde97be`).
 
 ```simple
 fn main():

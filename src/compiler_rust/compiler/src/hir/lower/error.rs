@@ -81,6 +81,21 @@ pub const OPTION_VS_BARE_EQ_MARKER: &str = "cannot compare an optional `";
 /// interpreter pre-check rejects the exact same calls and bindings as the JIT.
 pub const SCALAR_FOR_STRUCT_SLOT_MARKER: &str = "E-SCALAR-FOR-CLASS-ARG";
 
+/// Decision 35 diagnostic code when a call passes named arguments to a function
+/// value (lambda, `fn(..)` literal, alias, callback parameter, field, element,
+/// or call result). Mirrors self-hosted `call_arity.spl` so every seed lane
+/// refuses named arguments on function values at compile time.
+pub const NAMED_ARG_FUNCTION_VALUE_MARKER: &str = "[E-NAMED-ARG-FUNCTION-VALUE]";
+
+/// Format the compile-time diagnostic for named arguments on a function value.
+pub fn named_arg_function_value_message(what: &str, named: &str) -> String {
+    format!(
+        "{LOWERING_TYPE_ERROR_TAG} {NAMED_ARG_FUNCTION_VALUE_MARKER} argument names need a declared function; \
+         {what} is a function value whose type carries no parameter names, so `{named}:` is not allowed; \
+         pass arguments positionally"
+    )
+}
+
 /// Render the declared-field hint for `CannotInferFieldType`.
 ///
 /// Returns the empty string when nothing is known, so the field-ACCESS path

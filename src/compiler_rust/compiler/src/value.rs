@@ -107,6 +107,12 @@ pub const BUILTIN_CHANNEL: &str = "Channel";
 /// Spawn function name for actor creation
 pub const BUILTIN_SPAWN: &str = "spawn";
 
+/// Send function name for sending an actor message
+pub const BUILTIN_SEND: &str = "send";
+
+/// Recv function name for receiving an actor message
+pub const BUILTIN_RECV: &str = "recv";
+
 /// Join function name for actor synchronization
 pub const BUILTIN_JOIN: &str = "join";
 
