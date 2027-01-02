@@ -32,6 +32,9 @@ use compiler.hir.hir_lowering.module_surface_types.{
 }
 use std.common.crypto.sha256.{sha256_text}
 
+# Raise this when a rule below changes: a cached verdict of older rules is not read again.
+pub val MODULE_SURFACE_RSF_RULES_V1: i64 = 2
+
 val _MS_RSF_NODE_LIMIT: i64 = 512
 val _MS_RSF_DEPTH_LIMIT: i64 = 24
 
@@ -178,6 +181,28 @@ fn _ms_rsf_struct_has_only_scalar_fields(module_: ParserModule, struct_name: tex
         if fname == "" or parser_type_kind_named_args(f.type_.kind).len() != 0:
             return false
         if not _ms_rsf_is_prim_scalar_name(fname):
+            return false
+    true
+
+fn _ms_rsf_expr_is_plain_literal(expr: Expr) -> bool:
+    """True for a number, bool, nil, `None`, text without interpolation, a negated literal, and an empty list."""
+    match expr.kind:
+        case ExprKind.IntLit(_) | ExprKind.FloatLit(_) | ExprKind.FloatLexeme(_) | ExprKind.BoolLit(_) | ExprKind.NilLit: true
+        case ExprKind.StringLit(_, parts): parts.is_none()
+        case ExprKind.Ident(name): name == "None" or name == "true" or name == "false"
+        case ExprKind.Unary(_, inner): _ms_rsf_expr_is_plain_literal(inner)
+        case ExprKind.ArrayLit(elems): elems.len() == 0
+        case _: false
+
+fn _ms_rsf_construction_runs_no_code(module_: ParserModule, struct_name: text) -> bool:
+    """True when building a record of this type runs no user code. The default of an omitted field is no child node
+    of the constructor expression, so a walk never meets it: every default of the type must be a plain literal.
+    False for a class, a generic type, and a type of another module (MIR twin: `rsf_construction_runs_no_code_v1`)."""
+    if not module_.structs.contains_key(struct_name) or module_.structs[struct_name].type_params.len() != 0:
+        return false
+    for raw_f in module_.structs[struct_name].fields:
+        val f: ParserField = raw_f
+        if f.has_default and not _ms_rsf_expr_is_plain_literal(f.default):
             return false
     true
 
@@ -531,6 +556,10 @@ fn _ms_rsf_check_expr(
         case ExprKind.Ident(name):
             locals.contains_key(name) or name == "None" or name == "true" or name == "false"
         case ExprKind.Field(base, _):
+            # `x.name` calls a method without parameters when `name` is no field: only a declared field of a
+            # struct of this module has a type here.
+            if _ms_rsf_expr_type_tag(expr, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, 0) == "":
+                return false
             _ms_rsf_check_expr(base, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1)
         case ExprKind.Index(base, idx):
             if not _ms_rsf_check_expr(base, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
@@ -576,9 +605,7 @@ fn _ms_rsf_check_expr(
                     return false
             _ms_rsf_expr_type_tag(expr, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, 0) == "range"
         case ExprKind.StructLit(sname, fields):
-            if not module_.structs.contains_key(sname):
-                return false
-            if module_.structs[sname].type_params.len() != 0:
+            if not _ms_rsf_construction_runs_no_code(module_, sname):
                 return false
             for pair in fields:
                 if not _ms_rsf_check_expr(pair.1, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
@@ -642,7 +669,7 @@ fn _ms_rsf_check_expr(
                     if locals.contains_key(fname) or module_.constants.contains_key(fname):
                         return false
                     if module_.structs.contains_key(fname) and not module_.functions.contains_key(fname):
-                        return module_.structs[fname].type_params.len() == 0
+                        return _ms_rsf_construction_runs_no_code(module_, fname)
                     val is_builtin_wrap = (fname == "Ok" or fname == "Err" or fname == "Some") and
                         not module_.functions.contains_key(fname) and not item_imports.contains_key(fname)
                     if is_builtin_wrap:
@@ -1182,6 +1209,10 @@ fn _ms_rsf_analyze_single_fn(
         return (0, [])
     if _ms_rsf_body_is_blank_stub(fn_.body):
         return (0, [])
+    # Contract clauses are code outside the body.
+    val contract: ContractBlock = fn_.contract
+    if contract.preconditions.len() + contract.invariants.len() + contract.postconditions.len() + contract.error_postconditions.len() != 0:
+        return (0, [])
     if not _ms_rsf_fn_name_eligible(fn_.name, is_method) or not _ms_rsf_attrs_eligible(fn_.attributes):
         return (0, [])
     if not _ms_rsf_type_is_concrete_non_mut(fn_.return_type, 0):
@@ -1197,6 +1228,9 @@ fn _ms_rsf_analyze_single_fn(
         if p.is_mutable or not p.has_type_ or parser_type_kind_reference_is_mutable(p.type_.kind):
             return (0, [])
         if not _ms_rsf_type_is_concrete_non_mut(p.type_, 0):
+            return (0, [])
+        # A call that omits the argument runs the default; the caller's walk never meets it.
+        if p.has_default and not _ms_rsf_expr_is_plain_literal(p.default):
             return (0, [])
         if p.name != "" and p.name != "_":
             locals[p.name] = _ms_rsf_type_tag(module_, p.type_, 0)

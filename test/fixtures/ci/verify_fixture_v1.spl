@@ -1,0 +1,48 @@
+# Helpers for the offline CI result verifier specs. TEST ONLY: signs with the
+# published RFC 8032 vectors.
+use std.common.binary_inspect.{bytes_to_hex, hex_to_bytes}
+use std.common.crypto.ed25519.{pure_ed25519_sign_from_seed_v1}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use std.common.ci.verify_v1.*
+use std.common.contracts.ci.record_v1.{CiTimeMsV1, CiGenerationV1, CiAttemptV1}
+use std.common.contracts.ci.result_v1.*
+use test.fixtures.ci.signed_result_fixture_v1.*
+
+val NOW: CiTimeMsV1 = CiTimeMsV1(value: 1800000300000)
+
+fn expected() -> CiExpectationV1:
+    CiExpectationV1(project: "ormastes/simple", job_id: "job-7", attempt: CiAttemptV1(value: 2), nonce: "1".repeat(64),
+        revision: "0123456789abcdef0123456789abcdef01234567", min_trust_generation: CiGenerationV1(value: 5))
+
+fn envelope(payload: text, key_id: text, signature_hex: text) -> [u8]:
+    val quoted = payload.replace("\"", "\\\"")
+    text_to_utf8_bytes("{{key_id: " + key_id + ", payload: \"" + quoted + "\", payload_type: \"" +
+        CI_RESULT_PAYLOAD_TYPE_V1 + "\", schema: simple.ci.signed_result.v1, signature: " + signature_hex + "}}")
+
+fn sign(seed_hex: text, payload_type: text, payload: text) -> text:
+    var seed: [u8] = []
+    for b in hex_to_bytes(seed_hex): seed.push(b as u8)
+    bytes_to_hex(pure_ed25519_sign_from_seed_v1(
+        seed, ci_signing_bytes_v1(payload_type, text_to_utf8_bytes(payload))).signature)
+
+fn signed(seed_hex: text, payload: text, key_id: text) -> [u8]:
+    envelope(payload, key_id, sign(seed_hex, CI_RESULT_PAYLOAD_TYPE_V1, payload))
+
+fn golden_pass() -> [u8]:
+    envelope(GOLDEN_PASS_PAYLOAD, "central-1", GOLDEN_PASS_SIGNATURE)
+
+fn verdict_text(verdict: CiVerificationV1) -> text:
+    match verdict:
+        case CiVerificationV1.AuthenticPass(_): "pass"
+        case CiVerificationV1.AuthenticFail(_): "fail"
+        case CiVerificationV1.Ineligible(_, reason): "ineligible " + reason
+        case CiVerificationV1.Refused(reason): "refused " + reason
+
+fn verdict_at(bytes: [u8], trust: text, now: CiTimeMsV1) -> text:
+    verdict_text(ci_verify_result_v1(bytes, text_to_utf8_bytes(trust), expected(), now))
+
+fn verdict_of(bytes: [u8]) -> text:
+    verdict_at(bytes, GOLDEN_TRUST, NOW)
+
+fn verdict_expecting(want: CiExpectationV1) -> text:
+    verdict_text(ci_verify_result_v1(golden_pass(), text_to_utf8_bytes(GOLDEN_TRUST), want, NOW))

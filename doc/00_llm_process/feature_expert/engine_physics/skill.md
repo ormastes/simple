@@ -75,6 +75,25 @@ hardening — physics items in the phased plan below.
   `set_hinge_spring`, `set_hinge_limits`, `set_hinge_motor`,
   `hinge_motor_torque`, `hinge_angle`, `remove_joint`; the solver is
   `joints3d.spl`. A joint to the world uses a static body.
+- Joints that share a moving body are one group, solved at once in `linked_rows3d.spl`
+  (LU in the envelope; rows are objects, since arrays of numbers were read 5 times
+  slower). A joint alone keeps the path of its own, as do groups over `MAX_ENTRIES`
+  and `WIDE` (a hub with about 40 hinges or 65 balls, a
+  net over about 14 by 14): what this list says of passes, `hold_drive`, `grip` and
+  `closed_rate` holds for those only.
+- In a group the matrix is J(new) W J(old)^T and is made anew in every pass; made once
+  it blows chains up. Motors and stops are its last row. At its limit one becomes
+  `DRIVE_FULL`, a given impulse, and the group is solved again. `MOTOR_GIVES` and
+  `STOP_GIVES` make a stop win over a motor at a parallel joint; without them whichever
+  row came later was dropped, and a door passed its stop.
+- `soften` gives a body that is light to turn the least inertia for a stable substep
+  (Andrews, Teichmann, Kry 2017) and `end_step` takes it back. It damps only the spin
+  against the neighbours, as far as those do not turn alike: scaling the whole spin took
+  17 % of a free chain's in 2 s, and scaling none brought the blow-ups back.
+- `end_motion` does a move again that did not close (`move_again`): it costs energy and
+  overruns stops. `MOST_ROUNDS` passes come first, whatever `velocity_iterations` says.
+- A joint in the centre of its bodies has no lever: compare its gap with 1e-12 m too,
+  or it never counts as closed.
 - A slider keeps the centre of `node_b` on a line fixed to `node_a`, without
   turning. `set_slider_spring`, `set_slider_limits`, `set_slider_motor`,
   `slider_motor_force` and `slider_offset` run through the hinge code: offset
@@ -118,10 +137,10 @@ hardening — physics items in the phased plan below.
   through a floor. Give motors a real torque all the same: with 1e9 N m an arm
   that crushes a free box against a wall gets through after 3 to 4 s.
 - A free slider gains 1 % energy in 2 s at 100 rad/s.
-- Balls and welds have no limits. 1000 kg on four 1 kg links stretches the chain by 7 % at
-  the default iterations. `joins` scans all joints for each close pair.
+- Balls and welds have no limits. `joins` scans all joints for each close pair.
 - `physics/simple/joints3d.spl` belongs to the Gen-1 world and is unrelated.
-- Spec: `test/01_unit/lib/engine/physics/physics2/joints3d_spec.spl`.
+- Specs: `test/01_unit/lib/engine/physics/physics2/joints3d_spec.spl`, and the manual
+  `test/03_system/engine/physics_3d/joint_chains3d_manual_spec.spl`.
 
 ## Heat
 
@@ -273,7 +292,9 @@ Template: `.spipe/spipe/doc/00_llm_process/template/feature_skill.md`
   height lost per period, waves from a paddle a tenth lower than linear theory. With a
   smoothing length of 1.3 spacings instead of 1.8 all three were much worse.
 - `list_pairs` serves many steps (`LIST_MARGIN`) and never pairs wall with wall.
-- Manual and cases: `test/03_system/engine/physics_3d/liquid3d_manual_spec.spl`.
+- Manual and cases: `test/03_system/engine/physics_3d/liquid3d_manual_spec.spl`. Against the
+  measured dam break of Martin and Moyce (1952): `liquid3d_dam_break_manual_spec.spl`. Take their
+  tables from the page images; the text layer mixes single runs with the means.
 - `examples/11_advanced/game3d/water_tank/main.spl` writes a collapse as a scene file for
   `simple model3d view` or `render`; the viewer knows nothing about liquids.
 

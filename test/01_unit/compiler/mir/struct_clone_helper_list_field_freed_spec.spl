@@ -1,0 +1,780 @@
+# @bug struct_clone_helper_list_field_never_freed_2027-01-02
+# @bug native_record_list_freed_before_last_read_2027-01-02
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLoweringStmts/value_copy_resources_v1.spl
+# @cover src/compiler/50.mir/array_move/mir_m6_ownership_v1.spl
+"""
+# The list of a copied record is freed in a loop, and only when no one else holds it
+
+Regression for doc/08_tracking/bug/struct_clone_helper_list_field_never_freed_2027-01-02.md
+
+`var nx = acc` copies the record through a clone helper. The list in each copy was never freed, so a
+loop of n rounds kept n lists. The memory cases run with 64 MB of address space, which 4,000 kept
+lists do not fit in. The expected values are those of the interpreter, and freed memory is overwritten.
+
+A list read out of a record is a use of the record: the record is freed after the last read of that
+list, and an overwrite that comes between the two (also inside an index or an argument) keeps the list.
+"""
+
+# @tag: unit, compiler, native, memory
+
+use std.spec.*
+use std.io_runtime.{host_os, cwd_process, process_run_timeout}
+use test.helpers.native_program_run.{native_program_build, native_program_output, native_program_run_case}
+
+val LOOPS = r"""struct Acc:
+    items: [i64]
+    n: i64
+struct Two:
+    a: [i64]
+    flags: [bool]
+    tag: text
+struct Txt:
+    words: [text]
+    n: i64
+struct Pt:
+    x: i64
+    y: i64
+struct Pts:
+    ps: [Pt]
+    n: i64
+struct Deep:
+    acc: Acc
+    ids: [i64]
+struct Bytes:
+    b: [u8]
+    w: [i32]
+class Keep:
+    held: [i64]
+    all: [[i64]]
+
+extern fn native_program_case() -> i64
+
+fn sum(xs: [i64]) -> i64:
+    var t = 0
+    for x in xs: t = t * 3 + x
+    t
+fn whole(limit: i64) -> i64:
+    var acc = Acc(items: [], n: 0)
+    var j = 0
+    while j < limit:
+        var nx = acc
+        nx.items.push(j)
+        acc = nx
+        j = j + 1
+    acc.items.len()
+fn alias_outlives(limit: i64) -> [i64]:
+    var acc = Acc(items: [7], n: 0)
+    var last = acc.items
+    var j = 0
+    while j < limit:
+        var nx = acc
+        nx.items.push(j)
+        last = nx.items
+        acc = nx
+        j = j + 1
+    acc.items[0] = 100
+    last
+fn first_alias(limit: i64) -> i64:
+    var acc = Acc(items: [1, 2], n: 0)
+    val first = acc.items
+    val rec = acc
+    var j = 0
+    while j < limit:
+        var nx = acc
+        nx.items[0] = nx.items[0] + 1
+        nx.items.push(j)
+        acc = nx
+        j = j + 1
+    sum(first) * 1000 + sum(rec.items) * 100 + acc.items[0]
+fn return_list(limit: i64) -> [i64]:
+    var acc = Acc(items: [], n: 0)
+    for j in 0..limit:
+        var nx = acc
+        nx.items.push(j * 2)
+        acc = nx
+    acc.items
+fn return_early(limit: i64, stop: i64) -> [i64]:
+    var acc = Acc(items: [5], n: 0)
+    for j in 0..limit:
+        var nx = acc
+        nx.items.push(j)
+        if j == stop: return nx.items
+        acc = nx
+    acc.items
+fn return_rec(limit: i64, stop: i64) -> Acc:
+    var acc = Acc(items: [6], n: 0)
+    for j in 0..limit:
+        var nx = acc
+        nx.items.push(j)
+        nx.n = j
+        if j == stop: return nx
+        acc = nx
+    acc
+fn in_list(limit: i64) -> [Acc]:
+    var acc = Acc(items: [], n: 0)
+    var out: [Acc] = []
+    for j in 0..limit:
+        var nx = acc
+        nx.items.push(j)
+        out.push(nx)
+        acc = nx
+    acc.items.push(99)
+    out
+fn in_dict(limit: i64) -> Dict<text, [i64]>:
+    var acc = Acc(items: [], n: 0)
+    var d: Dict<text, [i64]> = {}
+    for j in 0..limit:
+        var nx = acc
+        nx.items.push(j)
+        d["k{j}"] = nx.items
+        acc = nx
+    d
+fn in_dict_rec(limit: i64) -> Dict<i64, Acc>:
+    var acc = Acc(items: [], n: 0)
+    var d: Dict<i64, Acc> = {}
+    for j in 0..limit:
+        var nx = acc
+        nx.items.push(j)
+        d[j] = nx
+        acc = nx
+    d
+fn in_class(k: Keep, limit: i64):
+    var acc = Acc(items: [], n: 0)
+    for j in 0..limit:
+        var nx = acc
+        nx.items.push(j)
+        k.held = nx.items
+        k.all.push(nx.items)
+        acc = nx
+fn breaks(limit: i64) -> i64:
+    var acc = Acc(items: [], n: 0)
+    var j = 0
+    while j < limit:
+        var nx = acc
+        nx.items.push(j)
+        if nx.items.len() == 4: break
+        acc = nx
+        j = j + 1
+    sum(acc.items)
+fn continues(limit: i64) -> i64:
+    var acc = Acc(items: [], n: 0)
+    for j in 0..limit:
+        var nx = acc
+        nx.items.push(j)
+        if j % 3 == 1: continue
+        acc = nx
+    sum(acc.items)
+fn nested(a: i64, b: i64) -> i64:
+    var acc = Acc(items: [1], n: 0)
+    for i in 0..a:
+        var mid = acc
+        for j in 0..b:
+            var nx = mid
+            nx.items.push(i * 10 + j)
+            if j == 2 and i == 1: break
+            mid = nx
+        mid.n = mid.n + 1
+        acc = mid
+    sum(acc.items) + acc.n
+fn swapping(limit: i64) -> i64:
+    var a = Acc(items: [1], n: 0)
+    var b = Acc(items: [2], n: 0)
+    for j in 0..limit:
+        val t = a
+        a = b
+        b = t
+        a.items.push(j)
+    sum(a.items) * 7 + sum(b.items)
+fn two(limit: i64) -> text:
+    var acc = Two(a: [], flags: [], tag: "t")
+    for j in 0..limit:
+        var nx = acc
+        nx.a.push(j)
+        nx.flags.push(j % 2 == 0)
+        nx.tag = "t{j}"
+        acc = nx
+    "{sum(acc.a)} {acc.flags} {acc.tag}"
+fn texts(limit: i64) -> [text]:
+    var acc = Txt(words: [], n: 0)
+    var seen: [text] = []
+    for j in 0..limit:
+        var nx = acc
+        nx.words.push("w{j}")
+        seen = nx.words
+        acc = nx
+    acc.words.push("end")
+    seen
+fn points(limit: i64) -> [Pt]:
+    var acc = Pts(ps: [], n: 0)
+    var keep: [Pt] = []
+    for j in 0..limit:
+        var nx = acc
+        nx.ps.push(Pt(x: j, y: j * j))
+        keep = nx.ps
+        acc = nx
+    acc.ps[0].x = 77
+    keep
+fn deep(limit: i64) -> i64:
+    var d = Deep(acc: Acc(items: [], n: 0), ids: [])
+    for j in 0..limit:
+        var nx = d
+        nx.acc.items.push(j)
+        nx.ids.push(j + 1)
+        d = nx
+    sum(d.acc.items) + sum(d.ids) * 10
+fn inner_out(limit: i64) -> Acc:
+    var d = Deep(acc: Acc(items: [], n: 0), ids: [3])
+    var got = d.acc
+    for j in 0..limit:
+        var nx = d
+        nx.acc.items.push(j)
+        got = nx.acc
+        d = nx
+    got
+fn byte_recs(limit: i64) -> i64:
+    var acc = Bytes(b: [], w: [])
+    for j in 0..limit:
+        var nx = acc
+        nx.b.push((j % 256) as u8)
+        nx.w.push(j as i32)
+        acc = nx
+    acc.b.len() * 1000 + acc.w.len()
+fn wide(limit: i64) -> i64:
+    var acc = Acc(items: [], n: 0)
+    for j in 0..limit:
+        var nx = acc
+        nx.items.push(4611686018427387904 + j)
+        acc = nx
+    val last = acc.items
+    acc = Acc(items: [], n: 1)
+    last[limit - 1] - last[0]
+fn field_share(limit: i64) -> i64:
+    var acc = Acc(items: [1], n: 0)
+    var other = Acc(items: [2], n: 0)
+    for j in 0..limit:
+        var nx = acc
+        nx.items.push(j)
+        other.items = nx.items
+        acc = nx
+    acc.items.push(50)
+    sum(other.items)
+fn cross_list(limit: i64) -> i64:
+    val base = [9, 8]
+    var acc = Acc(items: base, n: 0)
+    for j in 0..limit:
+        var nx = acc
+        nx.items = base
+        nx.items.push(j)
+        acc = nx
+    base.len() * 100 + acc.items.len()
+fn param_src(p: Acc, limit: i64) -> i64:
+    var acc = p
+    for j in 0..limit:
+        var nx = acc
+        nx.items.push(j)
+        acc = nx
+    acc.items.len() * 100 + p.items.len()
+fn same(limit: i64) -> i64:
+    var acc = Acc(items: [1, 2, 3], n: 0)
+    for j in 0..limit:
+        val nx = acc
+        acc = nx
+        acc = acc
+    sum(acc.items)
+fn captured(limit: i64) -> i64:
+    var acc = Acc(items: [1], n: 0)
+    var total = 0
+    for j in 0..limit:
+        var nx = acc
+        nx.items.push(j)
+        val f = \k: nx.items[k] + k
+        total = total + f(0) + f(1)
+        acc = nx
+    total
+fn maybe_a(i: i64) -> Acc?:
+    if i >= 0: Some(Acc(items: [i, i + 1], n: i)) else: None
+fn opts(limit: i64) -> i64:
+    val xs = [maybe_a(3), maybe_a(-1), Acc(items: [5, 6], n: 5)]
+    var f = xs[0]
+    var t = 0
+    for j in 0..limit:
+        var g = xs[j % 3]
+        f = g
+        if val y = f: t = t * 2 + sum(y.items)
+        else: t = t + 1
+    for x in xs:
+        if val y = x: t = t + sum(y.items)
+    t % 1000003
+fn show(n: i64):
+    print "alias {alias_outlives(6)} {first_alias(5)}"
+    print "ret {return_list(6)} {return_early(9, 3)} {return_early(4, 30)}"
+    val r = return_rec(9, 4)
+    val r2 = return_rec(3, 40)
+    print "rec {r.items} {r.n} {r2.items} {r2.n}"
+    for a in in_list(5): print "list {a.items}"
+    val d = in_dict(4)
+    val e = d["k0"]
+    val f = d["k3"]
+    print "dict {e} {f}"
+    val dr = in_dict_rec(4)
+    val g = dr[1]
+    val h = dr[3]
+    print "drec {g.items} {h.items}"
+    val k = Keep(held: [], all: [])
+    in_class(k, 4)
+    print "class {k.held} {k.all}"
+    print "exit {breaks(9)} {continues(9)} {nested(3, 4)} {swapping(6)}"
+    print "two {two(5)}"
+    print "txt {texts(4)}"
+    for p in points(4): print "pt {p.x} {p.y}"
+    val io = inner_out(4)
+    print "deep {deep(5)} {io.items} {byte_recs(300)} {wide(6)}"
+    print "share {field_share(4)} {cross_list(4)} {param_src(Acc(items: [1, 2], n: 0), 4)} {same(4)} {captured(4)} {opts(7)}"
+fn rep(c: i64, k: i64) -> i64:
+    if c == 1: return whole(k)
+    if c == 2: return byte_recs(k)
+    if c == 3: return param_src(Acc(items: [1, 2], n: 0), k)
+    wide(k)
+fn main() -> i64:
+    val c = native_program_case()
+    if c == 0: show(0)
+    else: print "{rep(c, 4000)}"
+    0
+"""
+
+val EXPECTED = r"""alias [7, 0, 1, 2, 3, 4, 5] 5506
+ret [0, 2, 4, 6, 8, 10] [5, 0, 1, 2, 3] [5, 0, 1, 2, 3]
+rec [6, 0, 1, 2, 3, 4] 4 [6, 0, 1, 2] 2
+list [0]
+list [0, 1]
+list [0, 1, 2]
+list [0, 1, 2, 3]
+list [0, 1, 2, 3, 4]
+dict [0] [0, 1, 2, 3]
+drec [0, 1] [0, 1, 2, 3]
+class [0, 1, 2, 3] [[0], [0, 1], [0, 1, 2], [0, 1, 2, 3]]
+exit 5 314 76313 414
+two 58 [true, false, true, false, true] t4
+txt [w0, w1, w2, w3]
+pt 0 0
+pt 1 1
+pt 2 4
+pt 3 9
+deep 1848 [0, 1, 2, 3] 300300 5
+share 99 203 602 18 8 537
+"""
+
+val LENT = r"""trait Sized2:
+    fn size(self) -> i64
+struct S:
+    a: i64
+    b: i64
+    c: i64
+    d: [i64]
+impl Sized2 for S:
+    fn size(self) -> i64: self.a + self.b
+fn make(i: i64) -> S: S(a: i, b: 1, c: 1, d: [i, 1])
+fn maybe_s(i: i64) -> S?:
+    if i >= 0: Some(make(i)) else: None
+fn show(x: S?) -> i64:
+    if val y = x: y.d[0] else: 99
+fn total(xs: [S?]) -> i64:
+    var t = 0
+    for x in xs: t = t * 100 + show(x)
+    t
+fn measure(s: Sized2) -> i64: s.size()
+fn some_of(n: i64) -> [S?]:
+    val mixed = [maybe_s(11), make(12)]
+    var c = 0
+    for k in 0..n:
+        val o = Some(mixed[k % 2])
+        if o.?: c = c + 1
+    mixed
+fn join_of(n: i64) -> [S?]:
+    val mixed = [maybe_s(13), make(14)]
+    var c = 0
+    var f = mixed[1]
+    for k in 0..n:
+        f = if k % 3 == 0: mixed[0] elif k % 3 == 1: make(k) else: mixed[1]
+        c = c + 1
+    mixed
+fn cross(n: i64) -> [S?]:
+    val mixed = [maybe_s(15), make(16)]
+    var acc = mixed[1]
+    for k in 0..n:
+        var nx = mixed[k % 2]
+        if k == 5: break
+        acc = nx
+    mixed
+fn cross_plain(n: i64) -> i64:
+    val xs = [make(17), make(18)]
+    var acc = make(0)
+    for k in 0..n:
+        var nx = xs[k % 2]
+        nx.a = nx.a + k
+        if nx.a > 21: break
+        acc = nx
+    acc.a + xs[0].a + xs[1].a + acc.d[0] * 0
+fn tr(n: i64) -> i64:
+    val xs = [make(19), make(20)]
+    var t = 0
+    for k in 0..n: t = t + measure(xs[k % 2])
+    t
+fn self_store() -> [S?]:
+    val mixed = [maybe_s(21), maybe_s(22)]
+    var f = mixed[0]
+    f = f
+    f = mixed[0]
+    var g = f
+    g = mixed[1]
+    f = g
+    mixed
+fn main() -> i64:
+    var fill: [S?] = []
+    for k in 0..5000: fill.push(maybe_s(k % 90))
+    val a = some_of(4)
+    val b = join_of(7)
+    val c = cross(9)
+    val d = self_store()
+    val e = cross_plain(9)
+    val t = tr(4)
+    var later: [S?] = []
+    for k in 0..200: later.push(maybe_s(k % 90))
+    print "{total(a)} {total(b)} {total(c)} {total(d)} {e} {t}"
+    0
+"""
+
+val ORDER = r"""struct Acc:
+    items: [i64]
+    n: i64
+struct Two:
+    a: [i64]
+    b: [bool]
+    s: text
+
+extern fn native_program_case() -> i64
+
+fn mk(k: i64) -> Acc: Acc(items: [5, 6, k], n: k)
+fn items_of(a: Acc) -> [i64]: a.items
+fn lsum(xs: [i64], k: i64) -> i64:
+    var t = k
+    for x in xs: t = t * 3 + x
+    t % 1000003
+fn two(a: i64, b: i64) -> i64: a * 1000 + b
+fn t1(n: i64, c: i64) -> i64:
+    val base = Acc(items: [5, 6], n: 2)
+    var acc = base
+    var t = 0
+    for j in 0..n:
+        var nx = acc
+        nx.items.push(j)
+        if c == 1: acc = nx
+        else: nx = base
+        t = t + nx.items.len()
+    t
+fn t4(n: i64, c: bool) -> i64:
+    val base = Acc(items: [5, 6], n: 2)
+    var acc = base
+    var t = 0
+    for j in 0..n:
+        var nx = acc
+        acc = nx
+        if c: nx = base
+        t = t + nx.items.len()
+    t
+fn q3(n: i64, c: bool) -> i64:
+    var t = 0
+    for j in 0..n:
+        var nx = mk(j)
+        if c: nx = mk(j + 1)
+        t = t + nx.items.len()
+    t
+fn ci2(c: i64, n: i64) -> i64:
+    val base = Acc(items: [5, 6], n: 2)
+    var acc = base
+    var t = 0
+    for j in 0..n:
+        var nx = acc
+        nx.items.push(j)
+        if c == 1: acc = base
+        elif c == 2: acc = nx
+        elif c == 3 and j == 2: return acc.items.len() + nx.items.len()
+        else: nx = base
+        t = t + nx.items.len()
+    t * 100 + acc.items.len() * 10 + base.items.len()
+fn ix(n: i64) -> i64:
+    var t = 0
+    for j in 0..n:
+        var nx = mk(j)
+        t = t * 10 + nx.items[match (j >= 0):
+            case true:
+                nx = mk(j + 40)
+                2
+            case _: 0
+        ]
+        t = t + nx.items[2]
+    t
+fn ixs(k: i64) -> i64:
+    var nx = mk(k)
+    val t = nx.items[match (k >= 0):
+        case true:
+            nx = mk(k + 40)
+            2
+        case _: 0
+    ]
+    t * 100 + nx.items[2]
+fn arg(n: i64) -> i64:
+    var t = 0
+    for j in 0..n:
+        var nx = mk(j)
+        t = t + lsum(nx.items, match (j >= 0):
+            case true:
+                nx = mk(j + 40)
+                2
+            case _: 0
+        )
+        t = t + nx.items[2]
+    t
+fn args(k: i64) -> i64:
+    var nx = mk(k)
+    val t = lsum(nx.items, match (k >= 0):
+        case true:
+            nx = mk(k + 40)
+            2
+        case _: 0
+    )
+    t * 100 + nx.items[2]
+fn lenarg(n: i64) -> i64:
+    var t = 0
+    for j in 0..n:
+        var nx = mk(j)
+        t = t + two(nx.items.len(), match (j >= 0):
+            case true:
+                nx = mk(j + 40)
+                2
+            case _: 0
+        )
+        t = t + two(nx.items[2], nx.n)
+    t
+fn bare(n: i64) -> i64:
+    var nx = mk(1)
+    var t = 0
+    for j in 0..n:
+        val h = nx.items
+        nx = mk(j + 2)
+        t = t * 5 + h[2] + h.len()
+    t * 10 + nx.items[2]
+fn via(n: i64) -> i64:
+    var nx = mk(1)
+    var t = 0
+    for j in 0..n:
+        val h = items_of(nx)
+        val g = id(nx.items)
+        nx = mk(j + 2)
+        t = t * 5 + h[2] + g[2] * 2
+    t * 10 + nx.items[2]
+fn iter(n: i64) -> i64:
+    var nx = mk(1)
+    var t = 0
+    for j in 0..n:
+        for x in nx.items:
+            nx = mk(j + x)
+            t = (t * 3 + x + nx.items[2]) % 1000003
+    t
+fn setix(n: i64) -> i64:
+    var nx = mk(1)
+    for j in 0..n:
+        nx.items[1] = match (j % 2 == 0):
+            case true:
+                nx = mk(j + 40)
+                2
+            case _: 7
+    lsum(nx.items, 1)
+fn cat(n: i64) -> i64:
+    var nx = mk(1)
+    var t = 0
+    for j in 0..n:
+        val w = nx.items + (match (j >= 0):
+            case true:
+                nx = mk(j + 40)
+                nx.items
+            case _: [
+        ])
+        t = (t * 3 + lsum(w, 1)) % 1000003
+    t
+fn eq(n: i64) -> i64:
+    var nx = mk(1)
+    var t = 0
+    for j in 0..n:
+        val same = nx.items == (match (j >= 0):
+            case true:
+                nx = mk(j + 1)
+                nx.items
+            case _: [
+        ])
+        if same: t = t + 1
+        t = t * 2
+    t
+fn swapx(n: i64, c: bool) -> i64:
+    var acc = mk(3)
+    var t = 0
+    for j in 0..n:
+        var nx = acc
+        nx.items.push(j)
+        acc = nx
+        if c: acc = mk(j)
+        t = t * 2 + nx.items.len() + acc.items.len()
+    t
+fn mid(n: i64) -> i64:
+    var acc = mk(3)
+    var t = 0
+    for j in 0..n:
+        var nx = acc
+        nx.items.push(j)
+        val h = nx.items
+        acc = nx
+        acc = mk(j)
+        t = t * 2 + h.len() + h[h.len() - 1]
+    t
+fn tw(n: i64) -> text:
+    var acc = Two(a: [1], b: [true], s: "q")
+    var out = ""
+    for j in 0..n:
+        var nx = acc
+        nx.a.push(j)
+        nx.b.push(j % 2 == 0)
+        if j % 3 == 0: nx = Two(a: [9, j], b: [], s: "z{j}")
+        out = out + "{nx.a}{nx.b}{nx.s} "
+        acc = nx
+    out
+fn id(xs: [i64]) -> [i64]: xs
+fn moved(n: i64) -> i64:
+    var acc = mk(3)
+    var t = 0
+    for j in 0..n:
+        var nx = acc
+        nx.n = nx.n + 1
+        nx.items.push(j)
+        acc = nx
+        acc = mk(j)
+        t = (t * 3 + nx.n + nx.items.len() + nx.items[2]) % 1000003
+    t
+fn early(n: i64) -> i64:
+    var t = 0
+    for j in 0..n:
+        var nx = mk(j)
+        if j % 2 == 0: nx = mk(j + 1)
+        if j == 3: return t * 10 + nx.items[2] + nx.items.len()
+        t = t + nx.items.len()
+    t
+fn nest(n: i64) -> i64:
+    var t = 0
+    for i in 0..n:
+        var nx = mk(i)
+        for j in 0..3:
+            val h = nx.items
+            if j == i % 3: nx = mk(i * 10 + j)
+            t = (t * 3 + h[2] + nx.items[2]) % 1000003
+            if j == 2 and i == 1: break
+        t = t + nx.items.len()
+    t
+fn wloop(n: i64) -> i64:
+    var nx = mk(0)
+    var i = 0
+    while nx.items[2] < n:
+        i = i + 1
+        nx = mk(i)
+        if i % 2 == 0: nx = mk(i + 1)
+    i * 10 + nx.items.len()
+fn refill(p: Acc, q: Acc, n: i64) -> i64:
+    var f = Acc(items: [1, 2, 3], n: 0)
+    var t = 0
+    for j in 0..n:
+        t = t + f.items[match j % 2:
+            case 0:
+                f = p
+                2
+            case _:
+                f = q
+                1
+        ]
+        t = t * 2 + lsum(f.items, match j % 3:
+            case 0:
+                f = q
+                2
+            case _: 0
+        )
+        t = (t + f.items.len()) % 1000003
+    t
+fn refills(p: Acc, q: Acc) -> i64:
+    var f = p
+    val a = f.items.len() * 100 + f.items[match p.n:
+        case 4:
+            f = q
+            2
+        case _: 0
+    ]
+    val h = f.items
+    f = p
+    val b = h[2] + f.items[2]
+    a * 1000 + b
+fn show():
+    print "t1 {t1(4, 1)} {t1(4, 2)}"
+    print "t4 {t4(4, true)} {t4(4, false)}"
+    print "q3 {q3(4, true)} {q3(4, false)}"
+    print "ci2 {ci2(1, 4)} {ci2(2, 4)} {ci2(3, 4)} {ci2(4, 4)}"
+    print "index {ix(4)} {ixs(3)} {setix(5)}"
+    print "arg {arg(4)} {args(3)} {lenarg(4)}"
+    print "held {bare(4)} {via(4)} {iter(3)}"
+    print "both {cat(4)} {eq(4)}"
+    print "moved {swapx(5, true)} {swapx(5, false)} {mid(4)} {moved(5)}"
+    print "tw {tw(5)}."
+    print "loops {early(6)} {early(3)} {nest(4)} {wloop(9)}"
+    val p = mk(4)
+    val q = mk(5)
+    print "line {refill(p, q, 6)} {refills(p, q)} {p.items} {q.items}"
+fn main() -> i64:
+    val c = native_program_case()
+    if c == 0: show()
+    else: print "{q3(1000000, true)}"
+    0
+"""
+
+val ORDERED = r"""t1 18 8
+t4 8 8
+q3 12 12
+ci2 1222 1862 5 822
+index 44686 343 122
+arg 640 12043 178174
+held 6625 5825 97275
+both 116242 16
+moved 217 300 71 1127
+tw [9, 0][]z0 [9, 0, 1][false]z0 [9, 0, 1, 2][false, true]z0 [9, 3][]z3 [9, 3, 4][true]z3 .
+loops 96 9 119205 83
+line 6919 304009 [5, 6, 4] [5, 6, 5]
+"""
+
+fn run_in_64_mb(name: text, case_: text) -> text:
+    val exe = cwd_process() + "/build/test/native_program_run/" + name + "/main.exe"
+    val (out, err, rc) = process_run_timeout("sh", ["-c", "ulimit -v 65536 && exec \"$0\" \"$1\"", exe, case_], 60000)
+    if rc == 0: out else: "exit " + rc.to_text() + ": " + err
+
+describe "a record with a list copied in a loop":
+    it "keeps every list that is still held and frees the others":
+        expect(native_program_build(LOOPS, "clone_list_freed")).to_equal("")
+        expect(native_program_run_case("clone_list_freed", 0)).to_equal(EXPECTED)
+        if host_os() == "linux":
+            expect(run_in_64_mb("clone_list_freed", "1")).to_equal("4000\n")
+            expect(run_in_64_mb("clone_list_freed", "2")).to_equal("4004000\n")
+            expect(run_in_64_mb("clone_list_freed", "3")).to_equal("400202\n")
+            expect(run_in_64_mb("clone_list_freed", "4")).to_equal("3999\n")
+
+    it "never frees a record with a list that the helper handed back":
+        expect(native_program_output(LENT, "clone_list_lent")).to_equal("1112 1314 1516 2122 56 82\n")
+
+    it "never frees a list before the last read of it":
+        expect(native_program_build(ORDER, "record_list_order")).to_equal("")
+        expect(native_program_run_case("record_list_order", 0)).to_equal(ORDERED)
+        if host_os() == "linux":
+            expect(run_in_64_mb("record_list_order", "1")).to_equal("3000000\n")

@@ -1,0 +1,64 @@
+# @bug native_record_list_freed_before_last_read_2027-01-02
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/mir_m6_ownership_v1.spl
+"""
+# The list of an overwritten record lives until its last read
+
+Regression for doc/08_tracking/bug/native_record_list_freed_before_last_read_2027-01-02.md
+
+The record was freed after the last use of the variable, while a list read out of it was still in use. The
+expected values are those of the interpreter. Each case is its own run, because the fault can abort.
+"""
+
+# @tag: unit, compiler, native, memory
+
+use std.spec.*
+use test.helpers.native_program_run.{native_program_build, native_program_run_case}
+
+val PROG = r"""struct Acc:
+    items: [i64]
+    n: i64
+
+extern fn native_program_case() -> i64
+
+fn mk(k: i64) -> Acc: Acc(items: [5, 6, k], n: k)
+fn weigh(xs: [i64], k: i64) -> i64: xs[2] * 10 + xs.len() + k
+fn last_read(n: i64, c: bool) -> i64:
+    var t = 0
+    for j in 0..n:
+        var nx = mk(j)
+        if c: nx = mk(j + 1)
+        t = t + nx.items.len()
+    t
+fn in_index(k: i64) -> i64:
+    var nx = mk(k)
+    val t = nx.items[match k:
+        case 3:
+            nx = mk(40)
+            2
+        case _: 0
+    ]
+    t * 100 + nx.items[2]
+fn in_argument(k: i64) -> i64:
+    var nx = mk(k)
+    val t = weigh(nx.items, match k:
+        case 3:
+            nx = mk(40)
+            2
+        case _: 0
+    )
+    t * 100 + nx.items[2]
+fn main() -> i64:
+    val c = native_program_case()
+    if c == 0: print "{last_read(4, true)} {last_read(4, false)}"
+    if c == 1: print "{in_index(3)} {in_index(2)}"
+    if c == 2: print "{in_argument(3)} {in_argument(2)}"
+    0
+"""
+
+describe "a list read from a record that is overwritten":
+    it "is not freed before its last read":
+        expect(native_program_build(PROG, "record_list_last_read")).to_equal("")
+        expect(native_program_run_case("record_list_last_read", 0)).to_equal("12 12\n")
+        expect(native_program_run_case("record_list_last_read", 1)).to_equal("340 502\n")
+        expect(native_program_run_case("record_list_last_read", 2)).to_equal("3540 2302\n")

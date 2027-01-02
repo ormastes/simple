@@ -13,7 +13,7 @@ JIT hotspot providers use:
 - `load_mode = Builtin` for hot/runtime-critical providers
 - `lookup_kind = PipelinePass`
 - `hot_path = true`
-- required facts such as `profile.hot_count`, `typed_mir`, and `safe_deopt`
+- required facts such as `profile.hot_count` and `typed_mir`
 - produced facts such as `jit.hotspot_plan`
 - `safety_class = runtime-guarded`
 
@@ -57,7 +57,8 @@ appendix R.4 a) narrows two statements above for web script engines:
   with typed entry descriptors (TODO 584, lane L10). Facts derived from source
   scanning may suggest candidates and must not authorize a speculative
   transformation.
-- `safe_deopt` is a required fact, not a deoptimizer. No frame-state
+- There is no `safe_deopt` fact (TODO 661): a tier that needs a deopt exit is
+  refused by the unit's `RecoveryCapability`. No frame-state
   reconstruction exists, and `TieredJitManager` runs no Tier-2 compiler; a
   second tier is not to be described as working until optimizing code is
   compiled, published and entered.
