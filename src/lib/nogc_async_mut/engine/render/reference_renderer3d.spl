@@ -14,6 +14,11 @@
 # none, and Phong and Unlit materials do not receive any.
 # Meshes are drawn in node order, and the first one wins a depth tie.
 #
+# The nodes in `mirrors` reflect the scene: it is drawn once more per mirror as
+# seen from the camera's mirror image, only at the pixels the mirror covers.
+# A mirror is a flat PBR mesh and reflects sharply whatever its roughness is,
+# by Schlick's Fresnel term. A mirror seen in a mirror shows no reflection.
+#
 # Drawing first finds the nearest triangle of every pixel and then shades each
 # pixel once, so hidden surfaces cost no shading. This is the visibility buffer
 # of Burns and Hunt, "The Visibility Buffer: A Cache-Friendly Approach to
@@ -34,7 +39,7 @@ use std.nogc_async_mut.engine.component.registry3d.{Component3D, ComponentRegist
 use std.nogc_async_mut.engine.render.material3d.{Material3D, MaterialType3D}
 use std.nogc_async_mut.engine.render.material_sampling3d.{LinearRgb, MaterialSample3D, material_has_maps, material_sample}
 use std.nogc_async_mut.engine.render.pbr_shading3d.{
-    PbrLightSum3D, SurfaceTangent3D, perturb_normal, triangle_tangent
+    PbrLightSum3D, SurfaceTangent3D, pbr_f0, perturb_normal, schlick_fresnel, triangle_tangent
 }
 use std.nogc_async_mut.engine.render.post_process.{HdrImage3D}
 use std.nogc_async_mut.engine.render.renderer3d.{
@@ -82,6 +87,16 @@ class _RefView:
     position: Vec3
     # Set for orthographic cameras, whose view direction is the same everywhere.
     fixed_to_view: Vec3?
+    # Only what lies in front of this plane is drawn. Set for reflections.
+    cut: _RefPlane?
+
+class _RefPlane:
+    point: Vec3
+    # Unit length
+    normal: Vec3
+
+    fn height(p: Vec3) -> f64:
+        (p.x - self.point.x) * self.normal.x + (p.y - self.point.y) * self.normal.y + (p.z - self.point.z) * self.normal.z
 
 class _RefInstance:
     node: NodeId
@@ -98,6 +113,8 @@ class _RefDraw:
     # Every material input when no texture varies it over the surface.
     untextured: MaterialSample3D?
     phong: PhongShader3D
+    # What a mirror shows at each pixel it covers
+    reflection: HdrImage3D?
 
 class _RefShading:
     """Values _shade overwrites for every pixel. Creating them would cost more
@@ -157,6 +174,11 @@ class ReferenceRenderer3D:
     ambient: LinearRgb
     background: LinearRgb
     shadow: ShadowMapConfig?
+    # Nodes whose mesh is a mirror. Those that cannot be one, because the mesh
+    # is not flat or not PBR, are drawn as ordinary surfaces and listed in
+    # `refused_mirrors` by render_scene.
+    mirrors: [NodeId]
+    refused_mirrors: [NodeId]
     # Index into `triangles` of the nearest surface of each pixel, or -1. Both
     # are filled while drawing and empty between frames.
     visible: [i64]
@@ -182,6 +204,8 @@ impl ReferenceRenderer3D:
             ambient: LinearRgb.gray(0.1),
             background: LinearRgb.black(),
             shadow: None,
+            mirrors: [],
+            refused_mirrors: [],
             visible: [],
             triangles: [],
             pixels_shaded: 0
@@ -226,8 +250,7 @@ impl ReferenceRenderer3D:
     me render_scene(nodes: NodeStore3D, components: ComponentRegistry3D, camera_node_id: NodeId) -> DrawStats:
         """Clear the targets and draw every mesh whose node is alive."""
         self.clear()
-        self.visible = [-1; self.depth.len()]
-        self.triangles = []
+        self.refused_mirrors = []
         self.pixels_shaded = 0
         var stats = DrawStats.zero()
         if val Some(camera) = components.get_camera(camera_node_id):
@@ -237,27 +260,73 @@ impl ReferenceRenderer3D:
             var shadow_map: DirectionalShadowMap3D? = None
             if val Some(config) = self.shadow:
                 shadow_map = _sun_shadow_map(config, lights, instances)
+            val draws = self._draw_instances(instances, lights, view, shadow_map)
             for item in instances:
-                val material = item.material
-                self.objects.push(item.node)
-                self.object_materials.push(item.material.material_type)
-                val draw = _RefDraw(
-                    material: material,
-                    object_slot: self.objects.len() - 1,
-                    lights: lights,
-                    shadow: shadow_map,
-                    view: view,
-                    untextured: if material_has_maps(material): None else: Some(material_sample(material, self.textures, 0.0, 0.0)),
-                    phong: PhongShader3D.create(material, lights, view.position)
-                )
-                self._draw_mesh(item.mesh, item.model, draw)
                 stats = DrawStats(
                     draw_calls: stats.draw_calls + 1,
                     triangles: stats.triangles + item.mesh.indices.len() / 3,
                     vertices: stats.vertices + item.mesh.vertices.len()
                 )
-        self._shade_visible()
+            for slot in 0..instances.len():
+                if _holds_node(self.mirrors, instances[slot].node):
+                    if val Some(plane) = _mirror_plane(instances[slot]):
+                        draws[slot].reflection = self._reflect_scene(slot, plane, instances, lights, view, shadow_map)
+                    else:
+                        self.refused_mirrors.push(instances[slot].node)
+            self._shade_visible()
         stats
+
+    me _draw_instances(instances: [_RefInstance], lights: [LightInstance], view: _RefView, shadow_map: DirectionalShadowMap3D?) -> [_RefDraw]:
+        """Find the nearest surface of every pixel. Shades nothing yet."""
+        self.visible = [-1; self.depth.len()]
+        self.triangles = []
+        var draws: [_RefDraw] = []
+        for item in instances:
+            val material = item.material
+            self.objects.push(item.node)
+            self.object_materials.push(item.material.material_type)
+            val draw = _RefDraw(
+                material: material,
+                object_slot: self.objects.len() - 1,
+                lights: lights,
+                shadow: shadow_map,
+                view: view,
+                untextured: if material_has_maps(material): None else: Some(material_sample(material, self.textures, 0.0, 0.0)),
+                phong: PhongShader3D.create(material, lights, view.position),
+                reflection: None
+            )
+            self._draw_mesh(item.mesh, item.model, draw)
+            draws.push(draw)
+        draws
+
+    me _reflect_scene(slot: i64, plane: _RefPlane, instances: [_RefInstance], lights: [LightInstance], view: _RefView, shadow_map: DirectionalShadowMap3D?) -> HdrImage3D?:
+        """What the mirror in `slot` shows, at the pixels where it is visible."""
+        val side = if val Some(fixed) = view.fixed_to_view: fixed.dot(plane.normal) else: plane.height(view.position)
+        if side == 0.0 or side != side:
+            return None
+        var other = ReferenceRenderer3D.create(self.width, self.height)
+        other.background = self.background
+        other.clear()
+        var covered = 0
+        for at in 0..self.object_slots.len():
+            if self.object_slots[at] == slot:
+                covered = covered + 1
+            else:
+                # Nearer than anything, so that nothing is drawn here
+                other.depth[at] = -1.0e300
+        if covered == 0:
+            return None
+        other.textures = self.textures
+        other.ambient = self.ambient
+        val facing = _RefPlane(point: plane.point, normal: if side < 0.0: plane.normal.negate() else: plane.normal)
+        var others: [_RefInstance] = []
+        for at in 0..instances.len():
+            if at != slot:
+                others.push(instances[at])
+        other._draw_instances(others, lights, _reflected_view(view, facing), shadow_map)
+        other._shade_visible()
+        self.pixels_shaded = self.pixels_shaded + other.pixels_shaded
+        Some(other.color)
 
     me _draw_mesh(mesh: MeshData, model: Mat4, draw: _RefDraw):
         var verts: [_RefVertex] = []
@@ -285,7 +354,11 @@ impl ReferenceRenderer3D:
                     normal_sum.normalize()
                 )
             val face = _RefFace(normal: _face_normal(a, b, c), tangent: tangent)
-            if _is_behind_near(a) and _is_behind_near(b) and _is_behind_near(c):
+            if val Some(plane) = draw.view.cut:
+                val shown = _clip_to_near(_clip_to_plane([a, b, c], plane))
+                for k in 2..shown.len():
+                    self._raster_triangle(shown[0], shown[k - 1], shown[k], draw, face)
+            elif _is_behind_near(a) and _is_behind_near(b) and _is_behind_near(c):
                 self._raster_triangle(a, b, c, draw, face)
             else:
                 val polygon = _clip_to_near([a, b, c])
@@ -379,14 +452,14 @@ impl ReferenceRenderer3D:
                     val pb = wb / t.b.clip.w
                     val pc = (1.0 - wa - wb) / t.c.clip.w
                     val sum = pa + pb + pc
-                    self.color.texels[at] = self._shade(t, pa / sum, pb / sum, pc / sum, scratch)
+                    self.color.texels[at] = self._shade(t, pa / sum, pb / sum, pc / sum, at, scratch)
                     self.pixels_shaded = self.pixels_shaded + 1
                 at = at + 1
         # Only this frame needs the records
         self.triangles = []
         self.visible = []
 
-    fn _shade(t: _RefTriangle, wa: f64, wb: f64, wc: f64, scratch: _RefShading) -> LinearRgb:
+    fn _shade(t: _RefTriangle, wa: f64, wb: f64, wc: f64, at: i64, scratch: _RefShading) -> LinearRgb:
         val a = t.a
         val b = t.b
         val c = t.c
@@ -452,6 +525,10 @@ impl ReferenceRenderer3D:
                         strength = strength * map.visibility(Vec3(x: x, y: y, z: z), Vec3(x: smooth.x, y: smooth.y, z: smooth.z))
             val color = light.data.color
             total.add_light(surface, normal, to_view, to_light, color.r * strength, color.g * strength, color.b * strength)
+        if val Some(image) = draw.reflection:
+            val share = schlick_fresnel(smooth.dot(to_view.x, to_view.y, to_view.z), pbr_f0(surface.base_color, surface.metallic))
+            val seen = image.texels[at]
+            return LinearRgb(r: total.r + share.r * seen.r, g: total.g + share.g * seen.g, b: total.b + share.b * seen.b)
         LinearRgb(r: total.r, g: total.g, b: total.b)
 
 # ============================================================================
@@ -493,7 +570,63 @@ fn _ref_view(nodes: NodeStore3D, camera: Camera3DData, camera_id: NodeId) -> _Re
     _RefView(
         view_proj: camera.projection_matrix().mul(camera.view_matrix(pose)),
         position: pose.position,
-        fixed_to_view: fixed
+        fixed_to_view: fixed,
+        cut: None
+    )
+
+fn _holds_node(nodes: [NodeId], node: NodeId) -> bool:
+    for other in nodes:
+        if other.raw == node.raw:
+            return true
+    false
+
+fn _mirror_plane(item: _RefInstance) -> _RefPlane?:
+    """The plane of a flat PBR mesh, None for any other mesh."""
+    match item.material.material_type:
+        MaterialType3D.PBR:
+            pass_dn
+        _:
+            return None
+    var points: [Vec3] = []
+    for index in item.mesh.indices:
+        if index >= 0 and index < item.mesh.vertices.len():
+            points.push(item.model.transform_point(item.mesh.vertices[index].position))
+    # The corner farthest from the first, then the one farthest from that line
+    var far = Vec3.zero()
+    var across = Vec3.zero()
+    for p in points:
+        val d = p.sub(points[0])
+        if d.dot(d) > far.dot(far): far = d
+    for p in points:
+        val n = far.cross(p.sub(points[0]))
+        if n.dot(n) > across.dot(across): across = n
+    if not (across.dot(across) > 0.0):
+        return None
+    val plane = _RefPlane(point: points[0], normal: across.normalize())
+    for p in points:
+        val off = plane.height(p)
+        if off * off > far.dot(far) * 1.0e-12:
+            return None
+    Some(plane)
+
+fn _reflected_view(view: _RefView, plane: _RefPlane) -> _RefView:
+    """The view from the mirror image of the camera, limited to this side."""
+    val n = plane.normal
+    val d = 0.0 - plane.height(Vec3.zero())
+    val reflection = Mat4(data: [
+        1.0 - 2.0 * n.x * n.x, -2.0 * n.x * n.y, -2.0 * n.x * n.z, 2.0 * d * n.x,
+        -2.0 * n.y * n.x, 1.0 - 2.0 * n.y * n.y, -2.0 * n.y * n.z, 2.0 * d * n.y,
+        -2.0 * n.z * n.x, -2.0 * n.z * n.y, 1.0 - 2.0 * n.z * n.z, 2.0 * d * n.z,
+        0.0, 0.0, 0.0, 1.0
+    ])
+    var fixed: Vec3? = None
+    if val Some(direction) = view.fixed_to_view:
+        fixed = Some(direction.sub(n.scale(2.0 * direction.dot(n))))
+    _RefView(
+        view_proj: view.view_proj.mul(reflection),
+        position: reflection.transform_point(view.position),
+        fixed_to_view: fixed,
+        cut: Some(plane)
     )
 
 fn _ref_vertex(v: Vertex3D, model: Mat4, normals: _NormalMatrix, view_proj: Mat4) -> _RefVertex:
@@ -552,6 +685,21 @@ fn _clip_to_near(polygon: [_RefVertex]) -> [_RefVertex]:
         val b = polygon[(i + 1) % n]
         val da = a.clip.z + a.clip.w
         val db = b.clip.z + b.clip.w
+        if da >= 0.0:
+            out.push(a)
+        if (da >= 0.0) != (db >= 0.0):
+            out.push(_lerp_vertex(a, b, da / (da - db)))
+    out
+
+fn _clip_to_plane(polygon: [_RefVertex], plane: _RefPlane) -> [_RefVertex]:
+    """Cut away the part behind the plane."""
+    var out: [_RefVertex] = []
+    val n = polygon.len()
+    for i in 0..n:
+        val a = polygon[i]
+        val b = polygon[(i + 1) % n]
+        val da = plane.height(a.world)
+        val db = plane.height(b.world)
         if da >= 0.0:
             out.push(a)
         if (da >= 0.0) != (db >= 0.0):
