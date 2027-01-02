@@ -1,0 +1,219 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/20.hir/hir_lowering/module_surface_rsf_harmless_v1.spl
+# @cover src/compiler/80.driver/cache/module_rsf_summary_cache_v1.spl
+"""
+Which imported functions count as harmless for the record arguments of their caller: none that runs code outside its
+own statements (a field default, a parameter default, a method read as a property). An imported function without such
+code still costs the caller no copy of lists and tables, and a verdict that a compiler with other rules stored is not used.
+"""
+# @tag: unit, compiler, mir, memory, safety
+
+use std.spec.{describe, it, expect}
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{file_read, file_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.module_surface_rsf_harmless_v1.{module_surface_rsf_module_summaries_v1}
+use compiler.driver.cache.module_rsf_summary_cache_v1.{
+    module_rsf_cache_ensure_encoded_v1, module_rsf_cache_lookup_encoded_v1, module_rsf_cache_path_v1}
+use test.helpers.native_modules_run.{native_units_ir, native_units_output}
+
+val LIB = r"""pub struct S:
+    f: i64
+    xs: [i64]
+    t: Dict<text, i64>
+
+pub class H:
+    xs: [S]
+
+pub var g: H = H(xs: [S(f: 1, xs: [1], t: {})])
+
+pub fn held() -> H:
+    g
+
+pub fn touch() -> i64:
+    g.xs[0].xs[0] = 98
+    5
+
+pub fn reset():
+    g.xs[0].xs[0] = 1
+
+pub struct D:
+    a: i64
+    k: i64 = touch()
+
+pub struct Outer:
+    d: D = D(a: 1)
+
+pub struct Plain:
+    a: i64
+    b: i64 = -1
+    c: text = "x"
+    d: bool = true
+    e: [i64] = []
+    o: i64? = None
+
+pub struct K:
+    a: i64
+
+impl K:
+    pub fn build() -> i64:
+        val d = D(a: self.a)
+        d.a
+    pub fn with_default(k: i64 = touch()) -> i64:
+        self.a
+    pub fn area() -> i64:
+        touch()
+    pub fn sum() -> i64:
+        self.a + 1
+
+pub fn with_default(n: i64, k: i64 = touch()) -> i64:
+    n
+
+pub fn ctor(n: i64) -> i64:
+    val d = D(a: n)
+    d.a
+
+pub fn braces(n: i64) -> i64:
+    val d = D { a: n }
+    d.a
+
+pub fn nested(n: i64) -> i64:
+    val o = Outer()
+    n
+
+pub fn chain(n: i64) -> i64:
+    ctor(n) + 1
+
+pub fn meth(n: i64) -> i64:
+    val k = K(a: n)
+    k.build()
+
+pub fn param(n: i64) -> i64:
+    with_default(n)
+
+pub fn mparam(n: i64) -> i64:
+    val k = K(a: n)
+    k.with_default()
+
+pub fn prop(n: i64) -> i64:
+    val k = K(a: n)
+    val p = k.area
+    n
+
+pub fn plain(n: i64) -> i64:
+    val p = Plain(a: n)
+    val q = Plain { a: p.a, b: 2 }
+    val k = K(a: q.a)
+    k.sum()
+"""
+
+val APP = r"""use rl.{S, held, reset, ctor, braces, nested, chain, meth, param, mparam, prop, plain}
+
+fn read_ctor(s: S) -> i64:
+    val x = ctor(1)
+    s.xs[0]
+
+fn read_braces(s: S) -> i64:
+    val x = braces(1)
+    s.xs[0]
+
+fn read_nested(s: S) -> i64:
+    val x = nested(1)
+    s.xs[0]
+
+fn read_chain(s: S) -> i64:
+    val x = chain(1)
+    s.xs[0]
+
+fn read_meth(s: S) -> i64:
+    val x = meth(1)
+    s.xs[0]
+
+fn read_param(s: S) -> i64:
+    val x = param(1)
+    s.xs[0]
+
+fn read_mparam(s: S) -> i64:
+    val x = mparam(1)
+    s.xs[0]
+
+fn read_prop(s: S) -> i64:
+    val x = prop(1)
+    s.xs[0]
+
+fn read_plain(s: S) -> i64:
+    val x = plain(1)
+    s.xs[0]
+
+fn main() -> i64:
+    val h = held()
+    print "ctor {read_ctor(h.xs[0])}"
+    reset()
+    print "braces {read_braces(h.xs[0])}"
+    reset()
+    print "nested {read_nested(h.xs[0])}"
+    reset()
+    print "chain {read_chain(h.xs[0])}"
+    reset()
+    print "meth {read_meth(h.xs[0])}"
+    reset()
+    print "param {read_param(h.xs[0])}"
+    reset()
+    print "mparam {read_mparam(h.xs[0])}"
+    reset()
+    print "prop {read_prop(h.xs[0])}"
+    reset()
+    print "plain {read_plain(h.xs[0])}"
+    reset()
+    0
+"""
+
+fn function_ir(ir: text, name: text) -> text:
+    """The lines of the function whose symbol ends with `name`."""
+    var found = ""
+    var inside = false
+    for line in ir.split("\n"):
+        if line.starts_with("define "): inside = line.contains(name + "(") or line.contains(name + "\"(")
+        if inside: found = found + line + "\n"
+        if line == "}": inside = false
+    found
+
+describe "an imported call between a record argument and its read":
+    it "keeps the value of the argument for every shape":
+        expect(native_units_output(["rl", "app"], [LIB, APP], "imported_call_harmless_verdict")).to_equal(
+            "ctor 1\nbraces 1\nnested 1\nchain 1\nmeth 1\nparam 1\nmparam 1\nprop 1\nplain 1\n")
+
+    it "copies the lists and tables of the argument only when the call may run hidden code":
+        val (irs, failed) = native_units_ir(["rl", "app"], [LIB, APP])
+        expect(failed).to_equal("")
+        expect(function_ir(irs[1], "read_ctor").contains("__simple_m6_clone_")).to_equal(true)
+        val free = function_ir(irs[1], "read_plain")
+        expect(free.contains("define ")).to_equal(true)
+        expect(free.contains("__simple_m6_clone_")).to_equal(false)
+
+    it "names as harmless only the functions without hidden code":
+        val parsed = parse_full_frontend(LIB, "rl.spl", "rl", Logger(level: 0))
+        val summaries = module_surface_rsf_module_summaries_v1(parsed)
+        for refused in ["fn:ctor", "fn:braces", "fn:nested", "fn:chain", "fn:meth", "fn:param", "fn:mparam", "fn:prop",
+                "fn:with_default", "meth:K.build", "meth:K.with_default"]:
+            expect(if summaries.contains_key(refused): refused else: "").to_equal("")
+        for harmless in ["fn:plain", "meth:K.sum"]:
+            expect(if summaries.contains_key(harmless): harmless else: "").to_equal(harmless)
+
+describe "the stored verdicts of an imported module":
+    it "are not used and are replaced when a compiler with other rules wrote them":
+        val root = match secure_temp_dir(get_temp_dir(), "rsf-old-rules-"):
+            case Ok(p): p
+            case Err(e): fail("temp dir failed: " + e)
+        val path = module_rsf_cache_path_v1(root, sha256_text(LIB))
+        expect(dir_create_all(root + "/.rsf")).to_equal(true)
+        expect(file_write(path, "rsf-cache-v1\nsource: {sha256_text(LIB)}\nrsf-summary-v1\nfn:ctor\t1\t4\t\n")).to_equal(true)
+        expect(module_rsf_cache_lookup_encoded_v1(root, LIB).is_some()).to_equal(false)
+        val fresh = module_rsf_cache_ensure_encoded_v1(root, "rl.spl", "rl", LIB)
+        expect(fresh.contains("fn:plain")).to_equal(true)
+        expect(fresh.contains("fn:ctor")).to_equal(false)
+        expect(file_read(path).ends_with(fresh)).to_equal(true)
