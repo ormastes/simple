@@ -1,0 +1,56 @@
+# @cover src/lib/nogc_async_mut/engine/physics/world3d.spl
+# @cover src/lib/nogc_async_mut/engine/physics/data/solver_body3d.spl
+# @req REQ-SSPEC-UNIT
+"""
+# 3D Sphere Inertia Reproducer
+
+Reproducer for `physics_ball_inertia_ignores_radius_2027_01_02`:
+`add_sphere_collider` must set solid-sphere inertia `I = 2/5 * m * r^2`
+(`inv_inertia = 2.5 * inv_mass / r^2`) so balls of 0.1 m, 0.5 m, and 2.0 m
+radius all roll down the same incline at `5/7` (~71.4%) of a frictionless slide
+instead of behaving as 1 m spheres.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.engine.ids.{NodeId, RawHandle}
+use std.common.math.{math_abs}
+use std.nogc_async_mut.engine.physics.config.{default_physics_config_3d, Vec3}
+use std.nogc_async_mut.engine.physics.world3d.{PhysicsWorld3D}
+
+fn node(idx: i64) -> NodeId:
+    NodeId(raw: RawHandle.new(idx, 1))
+
+fn near(actual: f64, expected: f64, tol: f64) -> bool:
+    math_abs(actual - expected) < tol
+
+fn roll_ratio_on_slope(radius: f64) -> f64:
+    val g = 9.81
+    val sin15 = 0.25881904510252074
+    val cos15 = 0.9659258262890683
+    val gx = g * sin15
+    val gy = 0.0 - g * cos15
+    var config = default_physics_config_3d()
+    config.gravity = Vec3(x: gx, y: gy, z: 0.0)
+    config.friction = 0.8
+    config.restitution = 0.0
+    config.fixed_timestep = 0.008333333333333333
+    config.sub_steps = 2
+    var world = PhysicsWorld3D.create(config)
+    val _ = world.add_static_body(node(1), 0.0, -0.5, 0.0)
+    val _ = world.add_box_collider(node(1), 200.0, 0.5, 10.0)
+    val b = world.add_dynamic_body(node(2), 0.0, radius, 0.0, 2.0)
+    world.bodies.linear_damping[b] = 0.0
+    world.bodies.angular_damping[b] = 0.0
+    val _ = world.add_sphere_collider(node(2), radius)
+    for _s in 0..60:
+        world.fixed_step(config.fixed_timestep)
+    val vx = world.get_velocity(node(2)).x
+    vx / (gx * 0.5)
+
+describe "PhysicsWorld3D sphere collider inertia reproducer":
+    it "rolls 0.1 m, 0.5 m, and 2.0 m spheres down the same slope at 5/7 of frictionless slide":
+        step("Verify solid-sphere inertia 2/5 m r^2 sets radius-independent 5/7 rolling acceleration")
+        val target = 5.0 / 7.0
+        expect(near(roll_ratio_on_slope(0.1), target, 0.005)).to_equal(true)
+        expect(near(roll_ratio_on_slope(0.5), target, 0.005)).to_equal(true)
+        expect(near(roll_ratio_on_slope(2.0), target, 0.005)).to_equal(true)
