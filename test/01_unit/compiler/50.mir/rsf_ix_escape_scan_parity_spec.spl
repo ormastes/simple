@@ -1,0 +1,190 @@
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_structs_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_objects_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_arrays_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_loop_copy_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_m6_v1.spl
+"""
+Parity and call-site guard for indexed escape scans (`RsfBodyIndexV1` /
+`rsf_ix_escape_scan_v1` / `rsf_ix_escape_scan_range_v1`) against unindexed
+`rsf_escape_scan_v1`.
+"""
+
+use std.spec.*
+use std.io_runtime.{file_read}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.hir.generated.hir_children.{HirNode}
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLowering.returned_struct_free_v1.*
+
+val PARITY_SOURCE = [
+    "struct Pair:",
+    "    a: i64",
+    "    b: i64",
+    "",
+    "class Boxed:",
+    "    n: i64",
+    "",
+    "fn mk_pair(x: i64) -> Pair:",
+    "    Pair(a: x, b: x + 1)",
+    "",
+    "fn sum_two_params(p: Pair, q: Pair) -> i64:",
+    "    p.a + p.b + q.a + q.b",
+    "",
+    "fn select_param_or_local(flag: bool, p: Pair, q: Pair) -> Pair:",
+    "    val loc = mk_pair(p.a + q.b)",
+    "    if flag:",
+    "        return loc",
+    "    p",
+    "",
+    "fn escape_cases(p: Pair, q: Pair) -> i64:",
+    "    var m = mk_pair(1)",
+    "    m = mk_pair(2)",
+    "    val ok_loc = mk_pair(3)",
+    "    val f = \\z: z + q.a",
+    "    var total = p.a + ok_loc.b + m.a + f(1)",
+    "    val dup = mk_pair(4)",
+    "    if total > 0:",
+    "        val dup = mk_pair(5)",
+    "        total = total + dup.a",
+    "    total + dup.b",
+    "",
+    "fn loop_body_cases(xs: [Pair], ys: [Pair]) -> i64:",
+    "    var sum = 0",
+    "    for item in xs:",
+    "        sum = sum + item.a + item.b",
+    "    var stash: [Pair] = []",
+    "    for esc in ys:",
+    "        stash.push(esc)",
+    "        sum = sum + esc.a",
+    "    sum + stash.len()",
+    "",
+    "fn object_borrow_case(c: Boxed, d: Boxed) -> i64:",
+    "    c.n + d.n",
+    ""
+].join("\n")
+
+fn lower_parity_fixture() -> (MirLowering, HirModule):
+    val ast = parse_full_frontend(PARITY_SOURCE, "app/parity.spl", "app.parity", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.parity"] = ast
+    val sources = [SourceFile(path: "app/parity.spl", content: PARITY_SOURCE, module_name: "app.parity")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.parity", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.parity"] = hir
+    var ml = MirLowering.new(hir.symbols)
+    ml.free_returned_structs = true
+    ml.free_literal_object_locals = true
+    ml.prescan_module_struct_names(providers, "app.parity")
+    ml.lower_module(hir)
+    (ml, hir)
+
+fn find_fn(hir: HirModule, name: text) -> HirFunction?:
+    for f in hir.functions.values():
+        if f.name == name:
+            return Some(f)
+    None
+
+fn collect_sym_ids(f: HirFunction, ix: RsfBodyIndexV1) -> [i64]:
+    var seen: Dict<i64, bool> = {}
+    var out: [i64] = []
+    for p in f.params:
+        if not seen.has(p.symbol.id):
+            seen[p.symbol.id] = true
+            out.push(p.symbol.id)
+    var i = 0
+    while i < ix.kind.len():
+        val k = ix.kind[i]
+        if k == RSF_IX_VAR_V1 or k == RSF_IX_LET_V1 or k == RSF_IX_FOR_V1:
+            val s = ix.sym[i]
+            if s >= 0 and not seen.has(s):
+                seen[s] = true
+                out.push(s)
+        i = i + 1
+    out
+
+describe "P1 indexed rsf_ix_escape_scan_v1 parity":
+    it "matches rsf_escape_scan_v1 exactly for params, exempt lets, overwrites, closures, and duplicate lets":
+        val (_, hir) = lower_parity_fixture()
+        var checked_pairs: i64 = 0
+        for fn_name in ["sum_two_params", "select_param_or_local", "escape_cases", "loop_body_cases", "object_borrow_case"]:
+            val fn_opt = find_fn(hir, fn_name)
+            expect(fn_opt.?).to_equal(true)
+            val f = fn_opt.unwrap()
+            var ix = rsf_body_index_new_v1()
+            ix.ensure_v1(f.body)
+            val syms = collect_sym_ids(f, ix)
+            expect(syms.len() > 0).to_equal(true)
+            for sid in syms:
+                val ix_nonexempt = rsf_ix_escape_scan_v1(ix, sid, -1, false, false)
+                val walk_nonexempt = rsf_escape_scan_v1(f.body, sid, -1)
+                expect(ix_nonexempt).to_equal(walk_nonexempt)
+                val ix_exempt = rsf_ix_escape_scan_v1(ix, sid, sid, false, false)
+                val walk_exempt = rsf_escape_scan_v1(f.body, sid, sid)
+                expect(ix_exempt).to_equal(walk_exempt)
+                checked_pairs = checked_pairs + 2
+        expect(checked_pairs >= 20).to_equal(true)
+
+    it "matches rsf_escape_scan_v1 exactly on For loop-body subranges via rsf_ix_escape_scan_range_v1":
+        val (_, hir) = lower_parity_fixture()
+        val fn_opt = find_fn(hir, "loop_body_cases")
+        expect(fn_opt.?).to_equal(true)
+        val f = fn_opt.unwrap()
+        var ix = rsf_body_index_new_v1()
+        ix.ensure_v1(f.body)
+        var for_checked: i64 = 0
+        var saw_zero = false
+        var saw_nonzero = false
+        var i = 0
+        while i < ix.kind.len():
+            if ix.kind[i] == RSF_IX_FOR_V1:
+                val node: HirNode = ix.nodes[i]
+                match node:
+                    case HirNode.Expr(for_expr):
+                        match for_expr.kind:
+                            case HirExprKind.For(loop_var, _, loop_body, _):
+                                val lo = ix.end[i + 1]
+                                val hi = ix.end[i]
+                                val range_exempt = rsf_ix_escape_scan_range_v1(ix, lo, hi, loop_var.id, loop_var.id, false, false)
+                                val walk_exempt = rsf_escape_scan_v1(loop_body, loop_var.id, loop_var.id)
+                                expect(range_exempt).to_equal(walk_exempt)
+                                val range_nonexempt = rsf_ix_escape_scan_range_v1(ix, lo, hi, loop_var.id, -1, false, false)
+                                val walk_nonexempt = rsf_escape_scan_v1(loop_body, loop_var.id, -1)
+                                expect(range_nonexempt).to_equal(walk_nonexempt)
+                                if range_exempt == 0:
+                                    saw_zero = true
+                                else:
+                                    saw_nonzero = true
+                                for_checked = for_checked + 1
+                            case _: ()
+                    case _: ()
+            i = i + 1
+        expect(for_checked).to_equal(2)
+        expect(saw_zero).to_equal(true)
+        expect(saw_nonzero).to_equal(true)
+
+    it "has zero unindexed rsf_escape_scan_v1 call sites left in the six converted MIR lowering files":
+        val files = [
+            "src/compiler/50.mir/_MirLowering/returned_struct_free_structs_v1.spl",
+            "src/compiler/50.mir/_MirLowering/returned_struct_free_objects_v1.spl",
+            "src/compiler/50.mir/_MirLowering/returned_struct_free_arrays_v1.spl",
+            "src/compiler/50.mir/_MirLowering/function_lowering.spl",
+            "src/compiler/50.mir/_MirLowering/returned_struct_loop_copy_v1.spl",
+            "src/compiler/50.mir/_MirLowering/returned_struct_free_m6_v1.spl"
+        ]
+        for path in files:
+            val content = file_read(path)
+            expect(content.len() > 0).to_equal(true)
+            expect(content.contains("rsf_escape_scan_v1(")).to_equal(false)
