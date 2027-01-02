@@ -1,0 +1,52 @@
+# @cover src/compiler/50.mir/array_move/text_accum_release_v1.spl
+# @req REQ-SSPEC-COMPILER
+# @tag: unit, compiler, mir
+"""
+Prevention spec for TODO #510 / #883 (`text_accum_release_v1` native RSS bound):
+Compiles `test/fixtures/compiler/text_accum_release_native.spl` natively through
+this tree's pure-Simple MIR lowering + LLVM codegen + C runtime (with glibc
+`mallopt(M_PERTURB, 165)` active in `native_program_run`'s shim), runs it under
+`/usr/bin/time -f %M`, and verifies:
+- exit code 0
+- exact stdout `len=808000 cond=12000 alias=true\n`
+- peak resident set size strictly below 50 MB (`< 51200` KiB; pre-fix leaked ~4.9–6.5 GB).
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os, cwd_process, file_read_text, file_exists, process_run_timeout}
+use test.helpers.native_program_run.{native_program_build}
+
+fn parse_peak_rss_kb(raw: text) -> i64:
+    val lines = raw.split("\n")
+    var i = lines.len() - 1
+    while i >= 0:
+        val trimmed = lines[i].trim()
+        if trimmed != "":
+            return trimmed.to_int() ?? -1
+        i = i - 1
+    -1
+
+describe "text_accum_release_native.spl native output and RSS bound prevention (TODO 510 / 883)":
+    if host_os() != "linux":
+        skip("native-builds text_accum_release_native.spl and keeps stdout exact with peak RSS < 50 MB", "uses Linux linker flags and /usr/bin/time")
+    else:
+        it "native-builds text_accum_release_native.spl and keeps stdout exact with peak RSS < 50 MB":
+            val fixture = "test/fixtures/compiler/text_accum_release_native.spl"
+            val source = file_read_text(fixture)
+            expect(source.len()).to_be_greater_than(0)
+            val build_err = native_program_build(source, "text_accum_release_native_rss_prev")
+            expect(build_err).to_equal("")
+            val exe = cwd_process() + "/build/test/native_program_run/text_accum_release_native_rss_prev/main.exe"
+            expect(file_exists(exe)).to_equal(true)
+            if file_exists("/usr/bin/time"):
+                val (out, err, rc) = process_run_timeout("/usr/bin/time", ["-f", "%M", exe], 60000)
+                expect(rc).to_equal(0)
+                expect(out).to_equal("len=808000 cond=12000 alias=true\n")
+                val rss_kb = parse_peak_rss_kb(err)
+                expect(rss_kb).to_be_greater_than(0)
+                expect(rss_kb).to_be_less_than(51200)
+            else:
+                val (out, err, rc) = process_run_timeout(exe, [], 60000)
+                expect(rc).to_equal(0)
+                expect(out).to_equal("len=808000 cond=12000 alias=true\n")
