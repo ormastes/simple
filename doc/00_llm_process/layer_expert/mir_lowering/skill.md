@@ -2429,6 +2429,12 @@ A call between the binding and the last read is allowed when `rsf_call_leaves_la
 record. That walk sees child nodes only. The default of an omitted field is no child node of the constructor, yet it runs
 there: `rsf_construction_runs_no_code_v1` refuses every type with a default that is not a plain literal, and every class.
 Spec: `val_record_harmless_call_no_copy_prevention_spec`.
+The verdict for imported functions is a second analysis, over the parser tree (`module_surface_rsf_harmless_v1.spl`), with
+the same trap. Besides field defaults it must refuse two more kinds of code outside the statements of a function: the
+default of an omitted parameter, and `x.name` where `name` is a method. Raise `MODULE_SURFACE_RSF_RULES_V1` with every
+change of its rules: the verdicts are cached by source text. `native_units_output` runs such a program without the bodies
+of the other modules; `native_modules_output` sees them and cannot show the fault.
+Spec: `imported_call_harmless_verdict_prevention_spec`.
 
 ## Seed: does a call make the loop copy its list (2026-12-31)
 

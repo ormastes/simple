@@ -1,5 +1,6 @@
 """`native_program_output` for a program of several modules: each module is
-lowered against the surfaces of all of them, and the objects are linked."""
+lowered against the surfaces of all of them, and the objects are linked.
+`native_units_output` lowers each module as a worker of native-build does: without the bodies of the others."""
 
 use compiler.common.config.{Logger}
 use compiler.common.driver_core_types.{SourceFile}
@@ -10,8 +11,15 @@ use compiler.hir.hir_lowering.types.{hirlowering_for_module}
 use compiler.hir.hir_lowering.items.*
 use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
 use compiler.hir.hir_types.*
+use compiler.driver.driver_surface_call_origin_rows_v1.{surface_callee_summary_rows_capture_v1, surface_call_origin_rows_capture_v1}
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_data.{bootstrap_fn_registries_reset_after_session_v1}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
 use compiler.hir.module_initialization_order.{imported_module_statements_as_initializers}
-use test.helpers.native_program_run.{native_ir_output, native_module_ir}
+use test.helpers.native_program_run.{native_ir_output, native_module_ir, native_program_settings}
 
 pub fn native_modules_output(names: [text], sources: [text], name: text) -> text:
     """What the program prints, or the first error with the step that gave it.
@@ -44,3 +52,56 @@ pub fn native_modules_output(names: [text], sources: [text], name: text) -> text
             return step + " " + names[index] + ": " + message
         irs.push(ir)
     native_ir_output(irs, name)
+
+pub fn native_units_output(names: [text], sources: [text], name: text) -> text:
+    """As `native_modules_output`, each module lowered alone: of the other modules it knows the record layouts
+    and what their surfaces say about their functions, as in a worker of native-build."""
+    val (irs, failed) = native_units_ir(names, sources)
+    if failed != "": failed else: native_ir_output(irs, name)
+
+pub fn native_units_ir(names: [text], sources: [text]) -> ([text], text):
+    """The LLVM IR of each module for `native_units_output`, and the first error with its step."""
+    var modules: Dict<text, ParserModule> = {}
+    var files: [SourceFile] = []
+    for index in 0..names.len():
+        val path = names[index].replace(".", "/") + ".spl"
+        val parsed = parse_full_frontend(sources[index], path, names[index], Logger(level: 0))
+        if parser_has_errors():
+            return ([], "parse: " + parser_get_errors().join("; "))
+        modules[names[index]] = if index + 1 < names.len(): imported_module_statements_as_initializers(parsed) else: parsed
+        files.push(SourceFile(path: path, content: sources[index], module_name: names[index]))
+    val surfaces = module_surfaces_from_modules(modules, files).unwrap()
+    val origins = surface_call_origin_rows_capture_v1(surfaces)
+    val summaries = surface_callee_summary_rows_capture_v1(surfaces)
+    bootstrap_fn_registries_reset_after_session_v1()
+    var irs: [text] = []
+    var layouts: Dict<text, HirModule> = {}
+    for index in 0..names.len():
+        val module = names[index]
+        var hir_lowering = hirlowering_for_module(module, surfaces)
+        val hir = hir_lowering.lower_module(modules[module])
+        for error in hir_lowering.errors:
+            if error.message.starts_with("[W-"): continue
+            return ([], "hir " + module + ": " + error.message)
+        layouts[module] = hir
+        var own: Dict<text, HirModule> = {}
+        own[module] = hir
+        var lowering = MirLowering.new(hir.symbols)
+        lowering.use_build_settings(native_program_settings(false))
+        lowering.mir_unit_scoped = true
+        for known in layouts.keys():
+            lowering.prescan_module_struct_names(layouts, known)
+        lowering.prescan_literal_lend_closure_v1(own)
+        val _origins = lowering.register_surface_callable_origin_rows_v1(origins.owners, origins.names, origins.externs,
+            origins.methods, origins.statics, origins.unmangled_abis, origins.extern_link_names)
+        val _summaries = lowering.register_surface_rsf_harmless_rows_v1(summaries.rsf_harmless_owners,
+            summaries.rsf_harmless_names, summaries.rsf_harmless_is_methods, summaries.rsf_harmless_flags)
+        val mir = lowering.lower_module(hir, [hir], index + 1 == names.len())
+        for error in lowering.errors:
+            if error.message.contains("(warning under profile"): continue
+            return ([], "mir " + module + ": " + error.message)
+        var llvm = MirToLlvm.create(module, CodegenTarget.Host, None)
+        irs.push(llvm.translate_module(mir))
+        if llvm.codegen_errors.len() > 0:
+            return ([], "llvm " + module + ": " + llvm.codegen_errors[0])
+    (irs, "")
