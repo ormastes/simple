@@ -51,6 +51,66 @@ fn _ms_rsf_is_prim_scalar_name(name: text) -> bool:
     name == "f32" or name == "f64" or name == "bool" or name == "char" or
     name == "text" or name == "str" or name == "Unit" or name == "void"
 
+fn _ms_rsf_is_int_type_name(name: text) -> bool:
+    name == "i8" or name == "i16" or name == "i32" or name == "i64" or
+    name == "u8" or name == "u16" or name == "u32" or name == "u64"
+
+fn _ms_rsf_is_prim_tag(tag: text) -> bool:
+    tag == "int" or tag == "float" or tag == "bool" or tag == "char" or tag == "text"
+
+fn _ms_rsf_type_tag(module_: ParserModule, ty: Type, depth: i64) -> text:
+    if depth > 8:
+        return "other"
+    match ty.kind:
+        case TypeKind.Named(name, args):
+            if args.len() == 0:
+                if _ms_rsf_is_int_type_name(name):
+                    return "int"
+                if name == "f32" or name == "f64":
+                    return "float"
+                if name == "bool":
+                    return "bool"
+                if name == "char":
+                    return "char"
+                if name == "text" or name == "str":
+                    return "text"
+                if name == "Unit" or name == "void":
+                    return "unit"
+                if module_.structs.contains_key(name) and module_.structs[name].type_params.len() == 0:
+                    return "struct:" + name
+                return "other"
+            if name == "Array" and args.len() == 1:
+                return "array:" + _ms_rsf_type_tag(module_, args[0], depth + 1)
+            if name == "Dict" and args.len() == 2:
+                return "dict:" + _ms_rsf_type_tag(module_, args[0], depth + 1) + "|" + _ms_rsf_type_tag(module_, args[1], depth + 1)
+            "other"
+        case TypeKind.Array(elem, size):
+            if size.is_none():
+                return "array:" + _ms_rsf_type_tag(module_, elem, depth + 1)
+            "other"
+        case TypeKind.Tuple(elems):
+            if elems.len() == 0:
+                return "unit"
+            "other"
+        case _:
+            "other"
+
+fn _ms_rsf_dict_parts(tag: text) -> (text, text):
+    if not tag.starts_with("dict:"):
+        return ("", "")
+    val rest = tag.substring(5)
+    val sep = rest.index_of("|") ?? -1
+    if sep <= 0 or sep + 1 >= rest.byte_len():
+        return ("", "")
+    (rest.substring(0, sep), rest.substring(sep + 1))
+
+fn _ms_rsf_is_infer_type(ty: Type) -> bool:
+    match ty.kind:
+        case TypeKind.Infer:
+            true
+        case _:
+            false
+
 fn _ms_rsf_type_is_concrete_non_mut(ty: Type, depth: i64) -> bool:
     if depth > 8:
         return false
@@ -149,7 +209,7 @@ fn _ms_rsf_import_tables(module_: ParserModule) -> (Dict<text, text>, Dict<text,
                     items[local_name] = target
     (items, mod_aliases)
 
-fn _ms_rsf_bind_pattern(pat: Pattern, mut locals: Dict<text, bool>, depth: i64) -> bool:
+fn _ms_rsf_bind_pattern(pat: Pattern, bind_tag: text, mut locals: Dict<text, text>, depth: i64) -> bool:
     if depth > 12:
         return false
     match pat.kind:
@@ -159,11 +219,11 @@ fn _ms_rsf_bind_pattern(pat: Pattern, mut locals: Dict<text, bool>, depth: i64) 
             if is_mut:
                 return false
             if name != "" and name != "_":
-                locals[name] = true
+                locals[name] = if bind_tag != "": bind_tag else: "other"
             true
         case PatternKind.Tuple(elems):
             for e in elems:
-                if not _ms_rsf_bind_pattern(e, locals, depth + 1):
+                if not _ms_rsf_bind_pattern(e, "other", locals, depth + 1):
                     return false
             true
         case PatternKind.Enum(_, _, payload_opt):
@@ -171,29 +231,283 @@ fn _ms_rsf_bind_pattern(pat: Pattern, mut locals: Dict<text, bool>, depth: i64) 
                 match payload:
                     case EnumPatternPayload.Tuple(pats):
                         for p in pats:
-                            if not _ms_rsf_bind_pattern(p, locals, depth + 1):
+                            if not _ms_rsf_bind_pattern(p, "other", locals, depth + 1):
                                 return false
                     case EnumPatternPayload.Struct(fields):
                         for pair in fields:
-                            if not _ms_rsf_bind_pattern(pair.1, locals, depth + 1):
+                            if not _ms_rsf_bind_pattern(pair.1, "other", locals, depth + 1):
                                 return false
             true
         case _:
             false
 
-fn _ms_rsf_pure_builtin_method(mname: text) -> bool:
-    mname == "len" or mname == "is_empty" or mname == "contains_key" or
-    mname == "to_i64" or mname == "to_text" or mname == "abs" or
-    mname == "byte_len" or mname == "starts_with" or mname == "ends_with"
+fn _ms_rsf_binary_result_tag(op: BinOp, ltag: text, rtag: text) -> text:
+    match op:
+        case BinOp.Add:
+            if (ltag == "int" or ltag == "float" or ltag == "text") and (rtag == ltag or rtag == "imp_ret"):
+                return ltag
+            ""
+        case BinOp.Sub | BinOp.Mul | BinOp.Div | BinOp.Mod | BinOp.Pow:
+            if (ltag == "int" or ltag == "float") and (rtag == ltag or rtag == "imp_ret"):
+                return ltag
+            ""
+        case BinOp.BitAnd | BinOp.BitOr | BinOp.BitXor:
+            if (ltag == "int" or ltag == "bool") and (rtag == ltag or rtag == "imp_ret"):
+                return ltag
+            ""
+        case BinOp.Shl | BinOp.Shr:
+            if ltag == "int" and (rtag == "int" or rtag == "imp_ret"):
+                return "int"
+            ""
+        case BinOp.And | BinOp.Or:
+            if ltag == "bool" and (rtag == "bool" or rtag == "imp_ret"):
+                return "bool"
+            ""
+        case BinOp.Eq | BinOp.NotEq | BinOp.Lt | BinOp.LtEq | BinOp.Gt | BinOp.GtEq:
+            if _ms_rsf_is_prim_tag(ltag) and (rtag == ltag or rtag == "imp_ret"):
+                return "bool"
+            ""
+        case _:
+            ""
+
+fn _ms_rsf_builtin_method_return_tag(rtag: text, mname: text, arg_tags: [text]) -> text:
+    """Exact `(receiver_type, method, arity, arg_types)` whitelist for side-effect-free
+    builtin methods (mirroring `rsf_ro_container_method_v1` in `struct_param_read_only_v1.spl`).
+    Returns `""` when unverified/rejected."""
+    val arity = arg_tags.len()
+    if rtag.starts_with("array:"):
+        val elem_tag = rtag.substring(6)
+        if (mname == "len" or mname == "is_empty") and arity == 0:
+            return if mname == "len": "int" else: "bool"
+        if (mname == "first" or mname == "last") and arity == 0:
+            return "other"
+        if mname == "get" and arity == 1 and arg_tags[0] == "int":
+            return "other"
+        if (mname == "contains" or mname == "has") and arity == 1 and _ms_rsf_is_prim_tag(elem_tag) and arg_tags[0] == elem_tag:
+            return "bool"
+        return ""
+    if rtag.starts_with("dict:"):
+        val (ktag, vtag) = _ms_rsf_dict_parts(rtag)
+        if mname == "len" and arity == 0:
+            return "int"
+        if mname == "is_empty" and arity == 0:
+            return "bool"
+        if mname == "keys" and arity == 0:
+            return if ktag != "": "array:" + ktag else: "other"
+        if mname == "values" and arity == 0:
+            return if vtag != "": "array:" + vtag else: "other"
+        if (mname == "get" or mname == "contains_key" or mname == "contains" or mname == "has") and arity == 1:
+            if _ms_rsf_is_prim_tag(ktag) and arg_tags[0] == ktag:
+                return if mname == "get": "other" else: "bool"
+        return ""
+    if rtag == "text":
+        if (mname == "len" or mname == "byte_len" or mname == "to_i64") and arity == 0:
+            return "int"
+        if mname == "is_empty" and arity == 0:
+            return "bool"
+        if (mname == "trim" or mname == "to_text") and arity == 0:
+            return "text"
+        if (mname == "contains" or mname == "starts_with" or mname == "ends_with") and arity == 1 and arg_tags[0] == "text":
+            return "bool"
+        return ""
+    if rtag == "int" or rtag == "float":
+        if mname == "to_i64" and arity == 0:
+            return "int"
+        if mname == "abs" and arity == 0:
+            return rtag
+        if mname == "to_text" and arity == 0:
+            return "text"
+        return ""
+    if rtag == "bool" or rtag == "char":
+        if mname == "to_text" and arity == 0:
+            return "text"
+        return ""
+    ""
+
+fn _ms_rsf_expr_type_tag(
+    expr: Expr,
+    module_: ParserModule,
+    owner_struct: text,
+    local_struct_methods: Dict<text, text>,
+    item_imports: Dict<text, text>,
+    mod_aliases: Dict<text, text>,
+    locals: Dict<text, text>,
+    depth: i64
+) -> text:
+    if depth > 16:
+        return ""
+    match expr.kind:
+        case ExprKind.IntLit(_):
+            "int"
+        case ExprKind.FloatLit(_) | ExprKind.FloatLexeme(_):
+            "float"
+        case ExprKind.BoolLit(_):
+            "bool"
+        case ExprKind.StringLit(_, _):
+            "text"
+        case ExprKind.NilLit:
+            "other"
+        case ExprKind.Ident(name):
+            if name == "true" or name == "false":
+                return "bool"
+            if name == "None":
+                return "other"
+            if locals.contains_key(name):
+                return locals[name]
+            ""
+        case ExprKind.Field(base, fname):
+            val btag = _ms_rsf_expr_type_tag(base, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, depth + 1)
+            if btag.starts_with("struct:"):
+                val sname = btag.substring(7)
+                if module_.structs.contains_key(sname):
+                    val sdef: ParserStruct = module_.structs[sname]
+                    for raw_f in sdef.fields:
+                        val f: ParserField = raw_f
+                        if f.name == fname:
+                            return _ms_rsf_type_tag(module_, f.type_, 0)
+            ""
+        case ExprKind.Index(base, idx):
+            val btag = _ms_rsf_expr_type_tag(base, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, depth + 1)
+            val itag = _ms_rsf_expr_type_tag(idx, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, depth + 1)
+            if btag.starts_with("array:") and itag == "int":
+                val et = btag.substring(6)
+                return if et != "": et else: "other"
+            if btag.starts_with("dict:"):
+                val (ktag, vtag) = _ms_rsf_dict_parts(btag)
+                if _ms_rsf_is_prim_tag(ktag) and itag == ktag:
+                    return if vtag != "": vtag else: "other"
+            if btag == "text" and itag == "int":
+                return "text"
+            ""
+        case ExprKind.Unary(op, inner):
+            val itag = _ms_rsf_expr_type_tag(inner, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, depth + 1)
+            match op:
+                case UnaryOp.Neg:
+                    if itag == "int" or itag == "float": itag else: ""
+                case UnaryOp.Not:
+                    if itag == "bool": "bool" else: ""
+                case UnaryOp.BitNot:
+                    if itag == "int": "int" else: ""
+                case _:
+                    ""
+        case ExprKind.Binary(op, left, right):
+            val ltag = _ms_rsf_expr_type_tag(left, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, depth + 1)
+            val rtag = _ms_rsf_expr_type_tag(right, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, depth + 1)
+            _ms_rsf_binary_result_tag(op, ltag, rtag)
+        case ExprKind.Range(s_opt, e_opt, _, step_opt):
+            if val s = s_opt:
+                if _ms_rsf_expr_type_tag(s, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, depth + 1) != "int":
+                    return ""
+            if val e = e_opt:
+                if _ms_rsf_expr_type_tag(e, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, depth + 1) != "int":
+                    return ""
+            if val st = step_opt:
+                if _ms_rsf_expr_type_tag(st, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, depth + 1) != "int":
+                    return ""
+            "range"
+        case ExprKind.StructLit(sname, _):
+            if module_.structs.contains_key(sname) and module_.structs[sname].type_params.len() == 0:
+                return "struct:" + sname
+            ""
+        case ExprKind.Cast(inner, target_ty):
+            val itag = _ms_rsf_expr_type_tag(inner, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, depth + 1)
+            val ttag = _ms_rsf_type_tag(module_, target_ty, 0)
+            if _ms_rsf_is_prim_tag(itag) and _ms_rsf_is_prim_tag(ttag) and (itag != "text" or ttag == "text") and (ttag != "text" or itag == "text"):
+                return ttag
+            ""
+        case ExprKind.ExistsCheck(_):
+            "bool"
+        case ExprKind.TupleLit(elems):
+            if elems.len() == 0: "unit" else: "other"
+        case ExprKind.Call(callee, args):
+            if expr.explicit_call_types.len() != 0:
+                return ""
+            match callee.kind:
+                case ExprKind.Ident(fname):
+                    if locals.contains_key(fname) or module_.constants.contains_key(fname):
+                        return ""
+                    if module_.structs.contains_key(fname) and not module_.functions.contains_key(fname):
+                        return if module_.structs[fname].type_params.len() == 0: "struct:" + fname else: ""
+                    if (fname == "Ok" or fname == "Err" or fname == "Some") and not module_.functions.contains_key(fname) and not item_imports.contains_key(fname):
+                        return if args.len() == 1: "other" else: ""
+                    if not module_.functions.contains_key(fname) and not item_imports.contains_key(fname):
+                        if fname == "int":
+                            return "int"
+                        if fname == "str" or fname == "text":
+                            return "text"
+                        if fname == "print" or fname == "println":
+                            return "unit"
+                    if module_.functions.contains_key(fname):
+                        val target_fn: ParserFunction = module_.functions[fname]
+                        return if target_fn.has_return_type: _ms_rsf_type_tag(module_, target_fn.return_type, 0) else: "other"
+                    if item_imports.contains_key(fname) and item_imports[fname] != "":
+                        return "imp_ret"
+                    ""
+                case ExprKind.Field(mod_base, fname):
+                    match mod_base.kind:
+                        case ExprKind.Ident(mod_alias):
+                            if locals.contains_key(mod_alias):
+                                return ""
+                            if (mod_alias == "Result" and (fname == "Ok" or fname == "Err")) or (mod_alias == "Option" and fname == "Some"):
+                                return if args.len() == 1: "other" else: ""
+                            if mod_aliases.contains_key(mod_alias) and mod_aliases[mod_alias] != "":
+                                return "imp_ret"
+                            ""
+                        case _:
+                            ""
+                case _:
+                    ""
+        case ExprKind.MethodCall(recv, mname, args):
+            if expr.arrow_update:
+                return ""
+            match recv.kind:
+                case ExprKind.Ident(rname):
+                    if not locals.contains_key(rname):
+                        if (rname == "Result" and (mname == "Ok" or mname == "Err")) or (rname == "Option" and mname == "Some"):
+                            return if args.len() == 1: "other" else: ""
+                        if mod_aliases.contains_key(rname) and mod_aliases[rname] != "":
+                            return "imp_ret"
+                        return ""
+                case _: ()
+            val rtag = _ms_rsf_expr_type_tag(recv, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, depth + 1)
+            if rtag.starts_with("struct:"):
+                val sname = rtag.substring(7)
+                val mkey = sname + "." + mname
+                if local_struct_methods.contains_key(mkey):
+                    return local_struct_methods[mkey]
+                return ""
+            var arg_tags: [text] = []
+            for raw_arg in args:
+                val arg: CallArg = raw_arg
+                arg_tags.push(_ms_rsf_expr_type_tag(arg.value, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, depth + 1))
+            _ms_rsf_builtin_method_return_tag(rtag, mname, arg_tags)
+        case ExprKind.If(_, then_b, else_opt):
+            if val eb = else_opt:
+                if then_b.stmts.len() == 1 and eb.stmts.len() == 1:
+                    val ts: Stmt = then_b.stmts[0]
+                    val es: Stmt = eb.stmts[0]
+                    match ts.kind:
+                        case StmtKind.Expr(te):
+                            match es.kind:
+                                case StmtKind.Expr(ee):
+                                    val tt = _ms_rsf_expr_type_tag(te, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, depth + 1)
+                                    val et = _ms_rsf_expr_type_tag(ee, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, depth + 1)
+                                    if tt != "" and tt == et:
+                                        return tt
+                                case _: ()
+                        case _: ()
+            "other"
+        case _:
+            "other"
 
 fn _ms_rsf_check_expr(
     expr: Expr,
     module_: ParserModule,
     owner_struct: text,
-    local_struct_methods: Dict<text, bool>,
+    local_struct_methods: Dict<text, text>,
     item_imports: Dict<text, text>,
     mod_aliases: Dict<text, text>,
-    locals: Dict<text, bool>,
+    locals: Dict<text, text>,
     mut_locals: Dict<text, bool>,
     mut deps: [text],
     nodes: [i64],
@@ -216,23 +530,33 @@ fn _ms_rsf_check_expr(
         case ExprKind.Field(base, _):
             _ms_rsf_check_expr(base, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1)
         case ExprKind.Index(base, idx):
-            _ms_rsf_check_expr(base, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1) and
-            _ms_rsf_check_expr(idx, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1)
-        case ExprKind.Unary(op, inner):
-            match op:
-                case UnaryOp.Neg | UnaryOp.Not | UnaryOp.BitNot:
-                    _ms_rsf_check_expr(inner, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1)
-                case _:
-                    false
-        case ExprKind.Binary(_, left, right):
-            _ms_rsf_check_expr(left, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1) and
-            _ms_rsf_check_expr(right, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1)
+            if not _ms_rsf_check_expr(base, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
+                return false
+            if not _ms_rsf_check_expr(idx, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
+                return false
+            _ms_rsf_expr_type_tag(expr, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, 0) != ""
+        case ExprKind.Unary(_, inner):
+            if not _ms_rsf_check_expr(inner, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
+                return false
+            _ms_rsf_expr_type_tag(expr, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, 0) != ""
+        case ExprKind.Binary(op, left, right):
+            if not _ms_rsf_check_expr(left, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
+                return false
+            if not _ms_rsf_check_expr(right, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
+                return false
+            val ltag = _ms_rsf_expr_type_tag(left, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, 0)
+            val rtag = _ms_rsf_expr_type_tag(right, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, 0)
+            _ms_rsf_binary_result_tag(op, ltag, rtag) != ""
         case ExprKind.TupleLit(elems):
             for e in elems:
                 if not _ms_rsf_check_expr(e, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
                     return false
             true
-        case ExprKind.Cast(inner, _) | ExprKind.Try(inner) | ExprKind.ExistsCheck(inner):
+        case ExprKind.Cast(inner, _):
+            if not _ms_rsf_check_expr(inner, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
+                return false
+            _ms_rsf_expr_type_tag(expr, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, 0) != ""
+        case ExprKind.Try(inner) | ExprKind.ExistsCheck(inner):
             _ms_rsf_check_expr(inner, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1)
         case ExprKind.NullCoalesce(left, right):
             _ms_rsf_check_expr(left, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1) and
@@ -247,7 +571,7 @@ fn _ms_rsf_check_expr(
             if val st = step_opt:
                 if not _ms_rsf_check_expr(st, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
                     return false
-            true
+            _ms_rsf_expr_type_tag(expr, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, 0) == "range"
         case ExprKind.StructLit(sname, fields):
             if not module_.structs.contains_key(sname):
                 return false
@@ -280,12 +604,14 @@ fn _ms_rsf_check_expr(
         case ExprKind.MatchCase(scrut, arms):
             if not _ms_rsf_check_expr(scrut, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
                 return false
+            val scrut_tag = _ms_rsf_expr_type_tag(scrut, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, 0)
+            val top_bind_tag = if scrut_tag != "" and scrut_tag != "imp_ret": scrut_tag else: "other"
             for raw_arm in arms:
                 val arm: MatchArm = raw_arm
-                var arm_locals: Dict<text, bool> = {}
+                var arm_locals: Dict<text, text> = {}
                 for k in locals.keys():
-                    arm_locals[k] = true
-                if not _ms_rsf_bind_pattern(arm.pattern, arm_locals, 0):
+                    arm_locals[k] = locals[k]
+                if not _ms_rsf_bind_pattern(arm.pattern, top_bind_tag, arm_locals, 0):
                     return false
                 if arm.has_guard:
                     if not _ms_rsf_check_expr(arm.guard, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, arm_locals, mut_locals, deps, nodes, depth + 1):
@@ -376,23 +702,40 @@ fn _ms_rsf_check_expr(
                                 deps.push(dep)
                             return true
                         return false
-                    if rname == "self" and owner_struct != "":
-                        val mkey = owner_struct + "." + mname
-                        if local_struct_methods.contains_key(mkey):
-                            val dep = "local_meth:" + mkey
-                            if not deps.contains(dep):
-                                deps.push(dep)
-                            return true
                 case _: ()
             if not _ms_rsf_check_expr(recv, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
                 return false
-            _ms_rsf_pure_builtin_method(mname)
-        case ExprKind.Assign(target, _, value):
+            val rtag = _ms_rsf_expr_type_tag(recv, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, 0)
+            if rtag.starts_with("struct:"):
+                val sname = rtag.substring(7)
+                val mkey = sname + "." + mname
+                if local_struct_methods.contains_key(mkey):
+                    val dep = "local_meth:" + mkey
+                    if not deps.contains(dep):
+                        deps.push(dep)
+                    return true
+                return false
+            var arg_tags: [text] = []
+            for raw_arg in args:
+                val arg: CallArg = raw_arg
+                arg_tags.push(_ms_rsf_expr_type_tag(arg.value, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, 0))
+            _ms_rsf_builtin_method_return_tag(rtag, mname, arg_tags) != ""
+        case ExprKind.Assign(target, assign_op_opt, value):
             match target.kind:
                 case ExprKind.Ident(vname):
                     if not mut_locals.contains_key(vname):
                         return false
-                    _ms_rsf_check_expr(value, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1)
+                    if not _ms_rsf_check_expr(value, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
+                        return false
+                    if val aop = assign_op_opt:
+                        val vtag = if locals.contains_key(vname): locals[vname] else: ""
+                        val rtag = _ms_rsf_expr_type_tag(value, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, 0)
+                        match aop:
+                            case AssignOp.Add:
+                                return (vtag == "int" or vtag == "float" or vtag == "text") and (rtag == vtag or rtag == "imp_ret")
+                            case _:
+                                return (vtag == "int" or vtag == "float") and (rtag == vtag or rtag == "imp_ret")
+                    true
                 case _:
                     false
         case _:
@@ -402,10 +745,10 @@ fn _ms_rsf_check_block(
     blk: Block,
     module_: ParserModule,
     owner_struct: text,
-    local_struct_methods: Dict<text, bool>,
+    local_struct_methods: Dict<text, text>,
     item_imports: Dict<text, text>,
     mod_aliases: Dict<text, text>,
-    outer_locals: Dict<text, bool>,
+    outer_locals: Dict<text, text>,
     outer_mut_locals: Dict<text, bool>,
     mut deps: [text],
     nodes: [i64],
@@ -413,9 +756,9 @@ fn _ms_rsf_check_block(
 ) -> bool:
     if depth > _MS_RSF_DEPTH_LIMIT:
         return false
-    var locals: Dict<text, bool> = {}
+    var locals: Dict<text, text> = {}
     for k in outer_locals.keys():
-        locals[k] = true
+        locals[k] = outer_locals[k]
     var mut_locals: Dict<text, bool> = {}
     for k in outer_mut_locals.keys():
         mut_locals[k] = true
@@ -428,25 +771,59 @@ fn _ms_rsf_check_block(
             case StmtKind.Expr(e):
                 if not _ms_rsf_check_expr(e, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
                     return false
-            case StmtKind.Val(name, _, init):
+            case StmtKind.Val(name, ty_opt, init):
                 if not _ms_rsf_check_expr(init, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
                     return false
+                var vtag = "other"
+                var has_explicit_ty = false
+                if val explicit_ty = ty_opt:
+                    if not _ms_rsf_is_infer_type(explicit_ty):
+                        if not _ms_rsf_type_is_concrete_non_mut(explicit_ty, 0):
+                            return false
+                        vtag = _ms_rsf_type_tag(module_, explicit_ty, 0)
+                        has_explicit_ty = true
+                if not has_explicit_ty:
+                    val itag = _ms_rsf_expr_type_tag(init, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, 0)
+                    if itag != "" and itag != "imp_ret":
+                        vtag = itag
                 if name != "" and name != "_":
-                    locals[name] = true
-            case StmtKind.Var(name, _, init_opt):
+                    locals[name] = vtag
+            case StmtKind.Var(name, ty_opt, init_opt):
+                var itag = ""
                 if val init = init_opt:
                     if not _ms_rsf_check_expr(init, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
                         return false
+                    itag = _ms_rsf_expr_type_tag(init, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, 0)
+                var vtag = "other"
+                var has_explicit_ty = false
+                if val explicit_ty = ty_opt:
+                    if not _ms_rsf_is_infer_type(explicit_ty):
+                        if not _ms_rsf_type_is_concrete_non_mut(explicit_ty, 0):
+                            return false
+                        vtag = _ms_rsf_type_tag(module_, explicit_ty, 0)
+                        has_explicit_ty = true
+                if not has_explicit_ty and itag != "" and itag != "imp_ret":
+                    vtag = itag
                 if name != "" and name != "_":
-                    locals[name] = true
+                    locals[name] = vtag
                     mut_locals[name] = true
-            case StmtKind.Assign(target, _, value):
+            case StmtKind.Assign(target, assign_op_opt, value):
                 match target.kind:
                     case ExprKind.Ident(vname):
                         if not mut_locals.contains_key(vname):
                             return false
                         if not _ms_rsf_check_expr(value, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
                             return false
+                        if val aop = assign_op_opt:
+                            val vtag = if locals.contains_key(vname): locals[vname] else: ""
+                            val rtag = _ms_rsf_expr_type_tag(value, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, 0)
+                            val aok = match aop:
+                                case AssignOp.Add:
+                                    (vtag == "int" or vtag == "float" or vtag == "text") and (rtag == vtag or rtag == "imp_ret")
+                                case _:
+                                    (vtag == "int" or vtag == "float") and (rtag == vtag or rtag == "imp_ret")
+                            if not aok:
+                                return false
                     case _:
                         return false
             case StmtKind.Return(val_opt):
@@ -456,11 +833,22 @@ fn _ms_rsf_check_block(
             case StmtKind.For(var_name, iter_expr, body):
                 if not _ms_rsf_check_expr(iter_expr, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
                     return false
-                var loop_locals: Dict<text, bool> = {}
+                val iter_tag = _ms_rsf_expr_type_tag(iter_expr, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, 0)
+                var elem_tag = ""
+                if iter_tag == "range":
+                    elem_tag = "int"
+                elif iter_tag.starts_with("array:"):
+                    val raw_elem = iter_tag.substring(6)
+                    elem_tag = if raw_elem != "": raw_elem else: "other"
+                elif iter_tag == "text":
+                    elem_tag = "text"
+                else:
+                    return false
+                var loop_locals: Dict<text, text> = {}
                 for k in locals.keys():
-                    loop_locals[k] = true
+                    loop_locals[k] = locals[k]
                 if var_name != "" and var_name != "_":
-                    loop_locals[var_name] = true
+                    loop_locals[var_name] = elem_tag
                 if not _ms_rsf_check_block(body, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, loop_locals, mut_locals, deps, nodes, depth + 1):
                     return false
             case StmtKind.While(cond, body):
@@ -494,6 +882,14 @@ fn _ms_rsf_expr_is_fresh_struct_ctor(expr: Expr, struct_name: text, wrap_mode: t
                 if not _ms_rsf_block_is_fresh_struct_return(arm.then_, struct_name, wrap_mode, depth + 1):
                     return false
             _ms_rsf_block_is_fresh_struct_return(else_opt.unwrap(), struct_name, wrap_mode, depth + 1)
+        case ExprKind.MatchCase(_, arms):
+            if arms.len() == 0:
+                return false
+            for raw_arm in arms:
+                val arm: MatchArm = raw_arm
+                if not _ms_rsf_block_is_fresh_struct_return(arm.body, struct_name, wrap_mode, depth + 1):
+                    return false
+            true
         case ExprKind.Block(blk):
             _ms_rsf_block_is_fresh_struct_return(blk, struct_name, wrap_mode, depth + 1)
         case ExprKind.StructLit(sname, _):
@@ -542,6 +938,104 @@ fn _ms_rsf_expr_is_fresh_struct_ctor(expr: Expr, struct_name: text, wrap_mode: t
         case _:
             false
 
+fn _ms_rsf_expr_all_nested_returns_fresh(expr: Expr, struct_name: text, wrap_mode: text, depth: i64) -> bool:
+    """Recursively verify every nested `ExprKind.Return` inside `expr` (including
+    inside `If`, `IfChain`, `MatchCase`, `Block`, and sub-expressions) returns a
+    freshly constructed `struct_name`. Fails closed on unrecognized nodes."""
+    if depth > 16:
+        return false
+    match expr.kind:
+        case ExprKind.IntLit(_) | ExprKind.FloatLit(_) | ExprKind.FloatLexeme(_) | ExprKind.BoolLit(_) | ExprKind.NilLit | ExprKind.Ident(_) | ExprKind.Break(_) | ExprKind.Continue(_):
+            true
+        case ExprKind.StringLit(_, interp_opt):
+            if val interps = interp_opt:
+                for interp in interps:
+                    if not _ms_rsf_expr_all_nested_returns_fresh(interp.expr, struct_name, wrap_mode, depth + 1):
+                        return false
+            true
+        case ExprKind.Field(inner, _) | ExprKind.Unary(_, inner) | ExprKind.Cast(inner, _) | ExprKind.Try(inner) | ExprKind.ExistsCheck(inner):
+            _ms_rsf_expr_all_nested_returns_fresh(inner, struct_name, wrap_mode, depth + 1)
+        case ExprKind.Index(a, b) | ExprKind.Binary(_, a, b) | ExprKind.NullCoalesce(a, b) | ExprKind.Assign(a, _, b):
+            _ms_rsf_expr_all_nested_returns_fresh(a, struct_name, wrap_mode, depth + 1) and
+            _ms_rsf_expr_all_nested_returns_fresh(b, struct_name, wrap_mode, depth + 1)
+        case ExprKind.TupleLit(elems):
+            for e in elems:
+                if not _ms_rsf_expr_all_nested_returns_fresh(e, struct_name, wrap_mode, depth + 1):
+                    return false
+            true
+        case ExprKind.Range(s_opt, e_opt, _, st_opt):
+            if val s = s_opt:
+                if not _ms_rsf_expr_all_nested_returns_fresh(s, struct_name, wrap_mode, depth + 1):
+                    return false
+            if val e = e_opt:
+                if not _ms_rsf_expr_all_nested_returns_fresh(e, struct_name, wrap_mode, depth + 1):
+                    return false
+            if val st = st_opt:
+                if not _ms_rsf_expr_all_nested_returns_fresh(st, struct_name, wrap_mode, depth + 1):
+                    return false
+            true
+        case ExprKind.StructLit(_, fields):
+            for pair in fields:
+                if not _ms_rsf_expr_all_nested_returns_fresh(pair.1, struct_name, wrap_mode, depth + 1):
+                    return false
+            true
+        case ExprKind.Call(callee, args):
+            if not _ms_rsf_expr_all_nested_returns_fresh(callee, struct_name, wrap_mode, depth + 1):
+                return false
+            for raw_arg in args:
+                val arg: CallArg = raw_arg
+                if not _ms_rsf_expr_all_nested_returns_fresh(arg.value, struct_name, wrap_mode, depth + 1):
+                    return false
+            true
+        case ExprKind.MethodCall(recv, _, args):
+            if not _ms_rsf_expr_all_nested_returns_fresh(recv, struct_name, wrap_mode, depth + 1):
+                return false
+            for raw_arg in args:
+                val arg: CallArg = raw_arg
+                if not _ms_rsf_expr_all_nested_returns_fresh(arg.value, struct_name, wrap_mode, depth + 1):
+                    return false
+            true
+        case ExprKind.If(cond, tb, eb_opt):
+            if not _ms_rsf_expr_all_nested_returns_fresh(cond, struct_name, wrap_mode, depth + 1):
+                return false
+            if not _ms_rsf_stmt_has_only_fresh_returns(tb, struct_name, wrap_mode, depth + 1):
+                return false
+            if val eb = eb_opt:
+                if not _ms_rsf_stmt_has_only_fresh_returns(eb, struct_name, wrap_mode, depth + 1):
+                    return false
+            true
+        case ExprKind.IfChain(arms, eb_opt):
+            for raw_arm in arms:
+                val arm: IfArm = raw_arm
+                if not _ms_rsf_expr_all_nested_returns_fresh(arm.cond, struct_name, wrap_mode, depth + 1):
+                    return false
+                if not _ms_rsf_stmt_has_only_fresh_returns(arm.then_, struct_name, wrap_mode, depth + 1):
+                    return false
+            if val eb = eb_opt:
+                if not _ms_rsf_stmt_has_only_fresh_returns(eb, struct_name, wrap_mode, depth + 1):
+                    return false
+            true
+        case ExprKind.MatchCase(scrut, arms):
+            if not _ms_rsf_expr_all_nested_returns_fresh(scrut, struct_name, wrap_mode, depth + 1):
+                return false
+            for raw_arm in arms:
+                val arm: MatchArm = raw_arm
+                if arm.has_guard:
+                    if not _ms_rsf_expr_all_nested_returns_fresh(arm.guard, struct_name, wrap_mode, depth + 1):
+                        return false
+                if not _ms_rsf_stmt_has_only_fresh_returns(arm.body, struct_name, wrap_mode, depth + 1):
+                    return false
+            true
+        case ExprKind.Block(blk):
+            _ms_rsf_stmt_has_only_fresh_returns(blk, struct_name, wrap_mode, depth + 1)
+        case ExprKind.Return(val_opt):
+            if val rv = val_opt:
+                return _ms_rsf_expr_is_fresh_struct_ctor(rv, struct_name, wrap_mode, depth + 1) and
+                    _ms_rsf_expr_all_nested_returns_fresh(rv, struct_name, wrap_mode, depth + 1)
+            false
+        case _:
+            false
+
 fn _ms_rsf_block_is_fresh_struct_return(blk: Block, struct_name: text, wrap_mode: text, depth: i64) -> bool:
     if depth > 12 or blk.stmts.len() == 0:
         return false
@@ -558,9 +1052,6 @@ fn _ms_rsf_block_is_fresh_struct_return(blk: Block, struct_name: text, wrap_mode
                     return false
             case StmtKind.Expr(e):
                 if is_last:
-                    if not _ms_rsf_expr_is_fresh_struct_ctor(e, struct_name, wrap_mode, depth + 1):
-                        return false
-                else:
                     match e.kind:
                         case ExprKind.Return(val_opt):
                             if val rv = val_opt:
@@ -568,14 +1059,10 @@ fn _ms_rsf_block_is_fresh_struct_return(blk: Block, struct_name: text, wrap_mode
                                     return false
                             else:
                                 return false
-                        case ExprKind.If(_, tb, eb_opt):
-                            if not _ms_rsf_stmt_has_only_fresh_returns(tb, struct_name, wrap_mode, depth + 1):
+                        case _:
+                            if not _ms_rsf_expr_is_fresh_struct_ctor(e, struct_name, wrap_mode, depth + 1):
                                 return false
-                            if val eb = eb_opt:
-                                if not _ms_rsf_stmt_has_only_fresh_returns(eb, struct_name, wrap_mode, depth + 1):
-                                    return false
-                        case _: ()
-            case StmtKind.Val(_, _, _) | StmtKind.Var(_, _, _) | StmtKind.Assign(_, _, _):
+            case StmtKind.Val(_, _, _) | StmtKind.Var(_, _, _) | StmtKind.Assign(_, _, _) | StmtKind.For(_, _, _) | StmtKind.While(_, _):
                 if is_last:
                     return false
             case _:
@@ -584,7 +1071,7 @@ fn _ms_rsf_block_is_fresh_struct_return(blk: Block, struct_name: text, wrap_mode
     true
 
 fn _ms_rsf_stmt_has_only_fresh_returns(blk: Block, struct_name: text, wrap_mode: text, depth: i64) -> bool:
-    if depth > 12:
+    if depth > 16:
         return false
     for raw_stmt in blk.stmts:
         val stmt: Stmt = raw_stmt
@@ -593,24 +1080,39 @@ fn _ms_rsf_stmt_has_only_fresh_returns(blk: Block, struct_name: text, wrap_mode:
                 if val rv = val_opt:
                     if not _ms_rsf_expr_is_fresh_struct_ctor(rv, struct_name, wrap_mode, depth + 1):
                         return false
+                    if not _ms_rsf_expr_all_nested_returns_fresh(rv, struct_name, wrap_mode, depth + 1):
+                        return false
                 else:
                     return false
             case StmtKind.Expr(e):
-                match e.kind:
-                    case ExprKind.Return(val_opt):
-                        if val rv = val_opt:
-                            if not _ms_rsf_expr_is_fresh_struct_ctor(rv, struct_name, wrap_mode, depth + 1):
-                                return false
-                        else:
-                            return false
-                    case ExprKind.If(_, tb, eb_opt):
-                        if not _ms_rsf_stmt_has_only_fresh_returns(tb, struct_name, wrap_mode, depth + 1):
-                            return false
-                        if val eb = eb_opt:
-                            if not _ms_rsf_stmt_has_only_fresh_returns(eb, struct_name, wrap_mode, depth + 1):
-                                return false
-                    case _: ()
-            case _: ()
+                if not _ms_rsf_expr_all_nested_returns_fresh(e, struct_name, wrap_mode, depth + 1):
+                    return false
+            case StmtKind.Val(_, _, init):
+                if not _ms_rsf_expr_all_nested_returns_fresh(init, struct_name, wrap_mode, depth + 1):
+                    return false
+            case StmtKind.Var(_, _, init_opt):
+                if val init = init_opt:
+                    if not _ms_rsf_expr_all_nested_returns_fresh(init, struct_name, wrap_mode, depth + 1):
+                        return false
+            case StmtKind.Assign(target, _, value):
+                if not _ms_rsf_expr_all_nested_returns_fresh(target, struct_name, wrap_mode, depth + 1):
+                    return false
+                if not _ms_rsf_expr_all_nested_returns_fresh(value, struct_name, wrap_mode, depth + 1):
+                    return false
+            case StmtKind.For(_, iter_expr, body):
+                if not _ms_rsf_expr_all_nested_returns_fresh(iter_expr, struct_name, wrap_mode, depth + 1):
+                    return false
+                if not _ms_rsf_stmt_has_only_fresh_returns(body, struct_name, wrap_mode, depth + 1):
+                    return false
+            case StmtKind.While(cond, body):
+                if not _ms_rsf_expr_all_nested_returns_fresh(cond, struct_name, wrap_mode, depth + 1):
+                    return false
+                if not _ms_rsf_stmt_has_only_fresh_returns(body, struct_name, wrap_mode, depth + 1):
+                    return false
+            case StmtKind.Break(_) | StmtKind.Continue(_):
+                pass
+            case _:
+                return false
     true
 
 fn _ms_rsf_fresh_return_target(module_: ParserModule, ret_type: Type) -> (text, text):
@@ -644,11 +1146,29 @@ fn _ms_rsf_fresh_return_target(module_: ParserModule, ret_type: Type) -> (text, 
             return (ok_name, "Result")
     ("", "")
 
+fn _ms_rsf_body_is_blank_stub(blk: Block) -> bool:
+    """Reject empty bodies and 1-statement `pass` / `pass_do_nothing` (`TupleLit([])`)
+    bodies so TLDR/skeleton-blanked declarations can never be stamped `RSF_HARMLESS`."""
+    if blk.stmts.len() == 0:
+        return true
+    if blk.stmts.len() == 1:
+        val s0: Stmt = blk.stmts[0]
+        match s0.kind:
+            case StmtKind.Expr(e):
+                match e.kind:
+                    case ExprKind.TupleLit(elems):
+                        return elems.len() == 0
+                    case _:
+                        return false
+            case _:
+                return false
+    false
+
 fn _ms_rsf_analyze_single_fn(
     fn_: ParserFunction,
     module_: ParserModule,
     owner_struct: text,
-    local_struct_methods: Dict<text, bool>,
+    local_struct_methods: Dict<text, text>,
     item_imports: Dict<text, text>,
     mod_aliases: Dict<text, text>
 ) -> (i64, [text]):
@@ -657,17 +1177,17 @@ fn _ms_rsf_analyze_single_fn(
         return (0, [])
     if fn_.type_params.len() != 0 or not fn_.has_return_type:
         return (0, [])
-    if fn_.body.stmts.len() == 0:
+    if _ms_rsf_body_is_blank_stub(fn_.body):
         return (0, [])
     if not _ms_rsf_fn_name_eligible(fn_.name, is_method) or not _ms_rsf_attrs_eligible(fn_.attributes):
         return (0, [])
     if not _ms_rsf_type_is_concrete_non_mut(fn_.return_type, 0):
         return (0, [])
-    var locals: Dict<text, bool> = {}
+    var locals: Dict<text, text> = {}
     if is_method:
         if fn_.params.len() == 0 or fn_.params[0].name != "self":
             return (0, [])
-        locals["self"] = true
+        locals["self"] = "struct:" + owner_struct
     var pi = if is_method: 1 else: 0
     while pi < fn_.params.len():
         val p: Param = fn_.params[pi]
@@ -676,7 +1196,7 @@ fn _ms_rsf_analyze_single_fn(
         if not _ms_rsf_type_is_concrete_non_mut(p.type_, 0):
             return (0, [])
         if p.name != "" and p.name != "_":
-            locals[p.name] = true
+            locals[p.name] = _ms_rsf_type_tag(module_, p.type_, 0)
         pi = pi + 1
     var deps: [text] = []
     var nodes: [i64] = [0]
@@ -686,7 +1206,8 @@ fn _ms_rsf_analyze_single_fn(
     var state: i64 = 1
     val (fresh_struct, wrap_mode) = _ms_rsf_fresh_return_target(module_, fn_.return_type)
     if fresh_struct != "":
-        if _ms_rsf_block_is_fresh_struct_return(fn_.body, fresh_struct, wrap_mode, 0):
+        if _ms_rsf_stmt_has_only_fresh_returns(fn_.body, fresh_struct, wrap_mode, 0) and
+           _ms_rsf_block_is_fresh_struct_return(fn_.body, fresh_struct, wrap_mode, 0):
             state = 2
     (state, deps)
 
@@ -714,7 +1235,7 @@ pub fn module_surface_rsf_module_summaries_v1(module_: ParserModule) -> Dict<tex
     if module_.nogc_strict or module_.mock_decls.len() > 0:
         return result
     val (item_imports, mod_aliases) = _ms_rsf_import_tables(module_)
-    var local_struct_methods: Dict<text, bool> = {}
+    var local_struct_methods: Dict<text, text> = {}
     for raw_impl in module_.impls:
         val impl_: Impl = raw_impl
         if impl_.has_trait_ or impl_.type_params.len() != 0:
@@ -725,7 +1246,8 @@ pub fn module_surface_rsf_module_summaries_v1(module_: ParserModule) -> Dict<tex
         if not module_.structs.contains_key(sname) or module_.structs[sname].type_params.len() != 0:
             continue
         for mname in impl_.methods.keys():
-            local_struct_methods[sname + "." + mname] = true
+            val mfn_hdr: ParserFunction = impl_.methods[mname]
+            local_struct_methods[sname + "." + mname] = if mfn_hdr.has_return_type: _ms_rsf_type_tag(module_, mfn_hdr.return_type, 0) else: "other"
 
     var states: Dict<text, i64> = {}
     var raw_deps: Dict<text, [text]> = {}

@@ -14,7 +14,8 @@ never seeing the other impl modules in the cycle. Verifies:
 """
 
 use std.spec.{describe, it, expect}
-use std.io_runtime.{cwd_process, host_os, process_run_timeout, env_get_opt, env_set_process, env_remove_process}
+use std.io_runtime.{cwd_process, host_os, file_write, process_run_timeout, env_get_opt, env_set_process, env_remove_process}
+use compiler.backend.llvm_capability.{find_clang_portable}
 use compiler.common.config.{Logger}
 use compiler.common.driver_core_types.{SourceFile}
 use compiler.frontend.frontend.{parse_full_frontend}
@@ -160,10 +161,13 @@ fn main() -> i64:
             case_name
         )
         expect(out.trim()).to_equal("799")
-        # Each isolated trait-implementing module must emit its re-entrancy guard global.
-        expect(irs[1].contains("__simple_trait_copy_guard_")).to_equal(true)
-        expect(irs[2].contains("__simple_trait_copy_guard_")).to_equal(true)
-        expect(irs[3].contains("__simple_trait_copy_guard_")).to_equal(true)
+        # Each cyclic-capable trait-implementing module emits a per-thread TLS slot
+        # (`__simple_trait_copy_tls_*` + `rt_thread_local_get_i64`), never a racy
+        # process-global mutable `__simple_trait_copy_guard_*` flag.
+        for mod_ir in [irs[1], irs[2], irs[3]]:
+            expect(mod_ir.contains("__simple_trait_copy_tls_")).to_equal(true)
+            expect(mod_ir.contains("rt_thread_local_get_i64")).to_equal(true)
+            expect(mod_ir.contains("__simple_trait_copy_guard_")).to_equal(false)
         val exe = cwd_process() + "/build/test/native_program_run/" + case_name + "/main.exe"
         val prev_harden = env_get_opt("SIMPLE_MEM_HARDEN")
         env_set_process("SIMPLE_MEM_HARDEN", "1")
@@ -207,6 +211,8 @@ impl Tr2 for C:
         self.v + hv + lv
     me bump():
         self.v = self.v + 100
+pub fn wrap_c1(c: C) -> Tr2:
+    c
 """
         val mod_b1 = """
 use mod_a1.{Tr1, Tr2}
@@ -238,7 +244,7 @@ fn main() -> i64:
     print "{t1.val()},{t2.val()}"
     0
 """
-        val (out, _) = compile_isolated_units(
+        val (out, noncyclic_irs) = compile_isolated_units(
             ["mod_x", "mod_a1", "mod_c1", "mod_b1", "mod_main"],
             [mod_x, mod_a1, mod_c1, mod_b1, mod_main],
             [
@@ -251,3 +257,143 @@ fn main() -> i64:
             "struct_cycle_trait_file_obj_noncyclic_hidden"
         )
         expect(out.trim()).to_equal("42,142")
+        # `mod_c1::C` (`v: i64, h: Hidden?, hs: [Hidden]`) cannot reach any trait object:
+        # its copy thunk must emit ZERO cycle-guard static or TLS calls.
+        expect(noncyclic_irs[2].contains("__simple_trait_copy_")).to_equal(true)
+        expect(noncyclic_irs[2].contains("__simple_trait_copy_guard_")).to_equal(false)
+        expect(noncyclic_irs[2].contains("__simple_trait_copy_tls_")).to_equal(false)
+        expect(noncyclic_irs[2].contains("rt_thread_local_")).to_equal(false)
+        # `mod_b1::B` (`c: Tr2?`) CAN reach a trait object: uses per-thread TLS, never global guard.
+        expect(noncyclic_irs[3].contains("__simple_trait_copy_tls_")).to_equal(true)
+        expect(noncyclic_irs[3].contains("__simple_trait_copy_guard_")).to_equal(false)
+
+    it "survives concurrent multi-threaded trait-object deep copies and M6 drops without racing or double-freeing":
+        if host_os() == "windows":
+            expect(true).to_equal(true)
+            return
+        val mod_a = """
+pub trait Tr1:
+    fn val() -> i64
+    me bump()
+pub trait Tr2:
+    fn val() -> i64
+    me bump()
+"""
+        val mod_c = """
+use mod_a.{Tr2}
+pub struct LeafPayload:
+    v: i64
+    xs: [i64]
+impl Tr2 for LeafPayload:
+    fn val() -> i64:
+        val first = if self.xs.len() > 0: self.xs[0] else: 0
+        self.v + first
+    me bump():
+        self.v = self.v + 100
+pub fn wrap_leaf(c: LeafPayload) -> Tr2:
+    c
+"""
+        val mod_b = """
+use mod_a.{Tr1, Tr2}
+pub struct Holder:
+    pad: i64
+    inner: Tr2?
+impl Tr1 for Holder:
+    fn val() -> i64:
+        if val x = self.inner: x.val() else: 0
+    me bump():
+        if val mut x = self.inner:
+            x.bump()
+pub fn make_holder(inner: Tr2) -> Tr1:
+    Holder(pad: 7, inner: Some(inner))
+"""
+        val mod_main = """
+use mod_a.{Tr1, Tr2}
+use mod_c.{LeafPayload}
+use mod_b.{make_holder}
+
+@export(C, name: "concurrent_trait_copy_round")
+pub fn concurrent_trait_copy_round(seed: i64) -> i64:
+    val leaf = LeafPayload(v: seed, xs: [10])
+    val t1: Tr1 = make_holder(leaf)
+    var t2: Tr1 = t1
+    t2.bump()
+    val v1 = t1.val()
+    val v2 = t2.val()
+    if v1 != seed + 10 or v2 != seed + 110:
+        return 1
+    0
+
+fn main() -> i64:
+    concurrent_trait_copy_round(32)
+"""
+        val case_name = "struct_cycle_trait_mt_concurrent_guard"
+        val (out, mt_irs) = compile_isolated_units(
+            ["mod_a", "mod_c", "mod_b", "mod_main"],
+            [mod_a, mod_c, mod_b, mod_main],
+            [
+                ["mod_a"],
+                ["mod_a", "mod_c"],
+                ["mod_a", "mod_b"],
+                ["mod_a", "mod_c", "mod_b", "mod_main"]
+            ],
+            case_name
+        )
+        expect(out.trim()).to_equal("")
+        # LeafPayload has no reachable trait object -> no guard; Holder has `Tr2?` -> TLS guard.
+        expect(mt_irs[1].contains("__simple_trait_copy_tls_")).to_equal(false)
+        expect(mt_irs[1].contains("__simple_trait_copy_guard_")).to_equal(false)
+        expect(mt_irs[2].contains("__simple_trait_copy_tls_")).to_equal(true)
+        expect(mt_irs[2].contains("__simple_trait_copy_guard_")).to_equal(false)
+
+        val root = cwd_process()
+        val dir = root + "/build/test/native_program_run/" + case_name
+        val mt_shim = """
+#include <pthread.h>
+#include <stdint.h>
+#include <stdlib.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
+long long __simple_intrinsic_bounds_check(long long i, long long n) { (void)i; (void)n; exit(97); }
+extern long long concurrent_trait_copy_round(long long seed);
+static void* thread_worker(void* arg) {
+    long long base = (long long)(intptr_t)arg;
+    for (long long i = 0; i < 400; ++i) {
+        if (concurrent_trait_copy_round(base + i) != 0) {
+            return (void*)1;
+        }
+    }
+    return NULL;
+}
+int main(void) {
+#ifdef __GLIBC__
+    mallopt(M_PERTURB, 165);
+#endif
+    pthread_t tids[4];
+    for (int t = 0; t < 4; ++t) {
+        if (pthread_create(&tids[t], NULL, thread_worker, (void*)(intptr_t)(t * 1000)) != 0) return 2;
+    }
+    int failed = 0;
+    for (int t = 0; t < 4; ++t) {
+        void* res = NULL;
+        pthread_join(tids[t], &res);
+        if (res != NULL) failed = 1;
+    }
+    return failed;
+}
+"""
+        expect(file_write(dir + "/mt_shim.c", mt_shim)).to_equal(true)
+        val mt_exe = dir + "/mt_main.exe"
+        val strip = if host_os() == "macos": "-Wl,-dead_strip" else: "-Wl,--gc-sections"
+        var cargs = ["-D_GNU_SOURCE", "-DSIMPLE_CORE_C_STANDALONE=1", "-DSIMPLE_RUNTIME_MEMORY_OWNER=1",
+            "-I" + root + "/src/runtime", "-O1", "-w", "-ffunction-sections", "-fdata-sections",
+            dir + "/mt_shim.c", dir + "/main0.ll", dir + "/main1.ll", dir + "/main2.ll", dir + "/main3.ll"]
+        for unit in ["runtime_native", "runtime_any_ops", "runtime_memory", "runtime_legacy_core", "runtime_memtrack", "runtime_simd_utf8", "runtime_db", "runtime_privdrop_v1", "runtime_thread"]:
+            cargs.push(root + "/src/runtime/" + unit + ".c")
+        cargs = cargs + [strip, "-lm", "-lpthread", "-ldl", "-o", mt_exe]
+        val clang = find_clang_portable()
+        val (_, cerr, crc) = process_run_timeout(clang, cargs, 150000)
+        expect("clang rc={crc} err={cerr}").to_equal("clang rc=0 err=")
+        val (_, rerr, rrc) = process_run_timeout(mt_exe, [], 60000)
+        expect("mt rc={rrc} err={rerr}").to_equal("mt rc=0 err=")
