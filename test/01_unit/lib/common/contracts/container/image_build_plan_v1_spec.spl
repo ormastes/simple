@@ -1,0 +1,186 @@
+# @cover src/lib/common/contracts/container/image_build_plan_v1.spl 80%
+use std.spec.*
+use std.common.contracts.container.image_build_plan_v1.{ImageBuildPlanV1, ImagePlanFileV1,
+    image_build_plan_encode_v1, image_build_plan_decode_v1, image_build_plan_digest_v1,
+    image_plan_context_bytes_v1, image_plan_path_check_v1}
+use std.common.crypto.sha256.{sha256_text}
+
+val DIGEST = "ab9c05b6ab9c05b6ab9c05b6ab9c05b6ab9c05b6ab9c05b6ab9c05b6ab9c05b6"
+
+fn _file(path: text, mode: text = "0644", size: i64 = 3) -> ImagePlanFileV1:
+    ImagePlanFileV1(path: path, mode: mode, digest: DIGEST, size_bytes: size)
+
+fn _plan(files: [ImagePlanFileV1]) -> ImageBuildPlanV1:
+    val env: Dict<text, text> = {"LANG": "C.UTF-8", "APP_MODE": "demo"}
+    ImageBuildPlanV1(platform: "linux/amd64", runtime_digest: DIGEST,
+        argv: ["/usr/local/bin/simple", "run", "/app/main.spl"], env: env, files: files,
+        context_digest: DIGEST, context_bytes: image_plan_context_bytes_v1(files))
+
+fn _good() -> ImageBuildPlanV1:
+    _plan([_file("app/lib.spl"), _file("app/main.spl")])
+
+fn _refusal(plan: ImageBuildPlanV1) -> text:
+    match image_build_plan_encode_v1(plan):
+        case Ok(_): "accepted"
+        case Err(reason): reason
+
+fn _files_refusal(files: [ImagePlanFileV1]) -> text: _refusal(_plan(files))
+
+fn _decode_refusal(source: text) -> text:
+    match image_build_plan_decode_v1(source):
+        case Ok(_): "accepted"
+        case Err(reason): reason
+
+fn _path_refusal(path: text) -> text:
+    match image_plan_path_check_v1(path):
+        case Ok(_): "accepted"
+        case Err(reason): reason
+
+describe "image build plan v1":
+    it "round-trips one canonical text and hashes exactly that text":
+        val source = image_build_plan_encode_v1(_good()).unwrap()
+        val decoded = image_build_plan_decode_v1(source).unwrap()
+        expect(image_build_plan_encode_v1(decoded).unwrap()).to_equal(source)
+        expect(decoded.argv).to_equal(["/usr/local/bin/simple", "run", "/app/main.spl"])
+        expect(decoded.env["APP_MODE"]).to_equal("demo")
+        expect(decoded.files[1].path).to_equal("app/main.spl")
+        expect(decoded.files[1].size_bytes).to_equal(3)
+        expect(image_build_plan_digest_v1(decoded).unwrap()).to_equal(sha256_text(source))
+
+    it "does not depend on the order in which the environment was written":
+        var other = _good()
+        val env: Dict<text, text> = {"APP_MODE": "demo", "LANG": "C.UTF-8"}
+        other.env = env
+        expect(image_build_plan_digest_v1(other).unwrap()).to_equal(image_build_plan_digest_v1(_good()).unwrap())
+
+    it "round-trips any printable argument and environment value":
+        for value in ["", " ", " a ", "true", "false", "null", "nil", "42", "-1", "1.5", "1e5", "0644", "a, b", "a: b", "k=v",
+                "# x", "a # b", "[x]", "{"+"x}", "|a|", "say \"hi\"", "it's", "a\\qb", "a\\nb", "c:\\", "caf\u{e9}", "\u{1F600}", "-", "%", "$X", "`x`"]:
+            var plan = _good()
+            plan.argv = ["/usr/local/bin/simple", value]
+            val env: Dict<text, text> = {"true": value, "null": "x", "A": value}
+            plan.env = env
+            val source = image_build_plan_encode_v1(plan).unwrap()
+            match image_build_plan_decode_v1(source):
+                case Ok(decoded):
+                    expect(decoded.argv[1]).to_equal(value)
+                    expect(decoded.env["true"]).to_equal(value)
+                    expect(decoded.env["A"]).to_equal(value)
+                case Err(reason): expect("{reason} for <{value}>").to_equal("accepted")
+
+    it "refuses text that is not the canonical plan":
+        val source = image_build_plan_encode_v1(_good()).unwrap()
+        expect(_decode_refusal(source + "\n")).to_equal("image-plan-noncanonical")
+        expect(_decode_refusal(source.replace("\n", "\r\n"))).to_equal("image-plan-noncanonical")
+        expect(_decode_refusal("")).to_start_with("image-plan-")
+        expect(_decode_refusal("[1]\n")).to_equal("image-plan-object")
+
+    it "refuses unknown, missing and duplicate fields":
+        val source = image_build_plan_encode_v1(_good()).unwrap()
+        expect(_decode_refusal(source.replace("kind:", "extra: 1, kind:"))).to_equal("image-plan-fields")
+        expect(_decode_refusal(source.replace("kind:", "version: 1, kind:"))).to_equal("image-plan-syntax")
+        expect(_decode_refusal(source.replace("platform", "platforn"))).to_start_with("image-plan-")
+        expect(_decode_refusal(source.replace("sizeBytes", "linkName"))).to_start_with("image-plan-file")
+        expect(_decode_refusal(source.replace("image-build-plan", "image-build-plam"))).to_equal("image-plan-kind-version")
+
+    it "accepts linux/amd64 only":
+        for platform in ["linux/arm64", "linux/amd64/v2", "LINUX/AMD64", "windows/amd64", ""]:
+            var plan = _good()
+            plan.platform = platform
+            expect(_refusal(plan)).to_equal("image-plan-platform")
+
+    it "refuses malformed digests":
+        var plan = _good()
+        plan.runtime_digest = "sha256:" + DIGEST
+        expect(_refusal(plan)).to_equal("image-plan-runtime-digest")
+        plan = _good()
+        plan.context_digest = DIGEST.upper()
+        expect(_refusal(plan)).to_equal("image-plan-context-digest")
+        var bad = _file("app/main.spl")
+        bad.digest = ""
+        expect(_files_refusal([bad])).to_equal("image-plan-file-digest:app/main.spl")
+
+    it "refuses paths that leave the context or differ between hosts":
+        for path in ["", "/etc/passwd", "../x", "a/../b", "a/./b", "a//b", "a/", "C:/x", "a\\b", "a b",
+                "a\nb", "caf\u{e9}", "con.txt", "name.", "a/nul/b", "x".repeat(101)]:
+            expect(_path_refusal(path)).to_equal("image-plan-path")
+        for path in ["a", "app/main.spl", "app/.hidden", "x".repeat(100)]:
+            expect(_path_refusal(path)).to_equal("accepted")
+
+    it "refuses repository and credential-like paths at any depth and in any case":
+        for path in [".git", ".git/config", "a/.GIT/HEAD", "a/.gitconfig", ".git-credentials", ".ssh/known_hosts",
+                "home/.aws/config", ".docker/config.json", ".kube/config", ".gnupg/x", ".netrc", "_netrc", ".npmrc",
+                ".pypirc", ".env", "app/.env.local", "id_rsa", "keys/id_ed25519.pub", "tls/server.key",
+                "tls/server.PEM", "x.p12", "x.pfx", "x.jks", "x.ppk", "x.kdbx", "credentials", "credentials.json",
+                "a/Secrets.sdn", ".jj/repo"]:
+            expect(_path_refusal(path)).to_start_with("image-plan-path-private:")
+        for path in ["app/environment.spl", "app/keyboard.spl", "app/gitlike.spl"]:
+            expect(_path_refusal(path)).to_equal("accepted")
+        expect(_files_refusal([_file("a/.git/HEAD")])).to_start_with("image-plan-path-private:")
+
+    it "refuses duplicates, case collisions and a file used as a directory":
+        expect(_files_refusal([_file("app/a"), _file("app/a")])).to_equal("image-plan-path-duplicate:app/a")
+        expect(_files_refusal([_file("app/A"), _file("app/a")])).to_equal("image-plan-path-collision:app/a")
+        expect(_files_refusal([_file("App/a"), _file("app/b")])).to_equal("image-plan-path-collision:app/b")
+        expect(_files_refusal([_file("app"), _file("app/b")])).to_equal("image-plan-path-collision:app/b")
+        expect(_files_refusal([_file("app-x"), _file("app/b")])).to_equal("accepted")
+
+    it "keeps the runtime path for the runtime":
+        expect(_files_refusal([_file("usr/local/bin/simple", "0755")])).to_equal("image-plan-path-duplicate:usr/local/bin/simple")
+        expect(_files_refusal([_file("usr/local/bin/simple/x")])).to_equal("image-plan-path-collision:usr/local/bin/simple/x")
+
+    it "requires files in byte order":
+        expect(_files_refusal([_file("app/main.spl"), _file("app/lib.spl")])).to_equal("image-plan-file-order")
+        expect(_files_refusal([_file("app/main.spl"), _file("app/Z.spl")])).to_equal("image-plan-file-order")
+
+    it "accepts only four permission modes":
+        for mode in ["0777", "4755", "0600", "644", "", "0o644"]:
+            expect(_files_refusal([_file("app/main.spl", mode)])).to_equal("image-plan-file-mode:app/main.spl")
+        for mode in ["0444", "0555", "0644", "0755"]:
+            expect(_files_refusal([_file("app/main.spl", mode)])).to_equal("accepted")
+
+    it "caps the number of files and the context bytes":
+        expect(_files_refusal([])).to_equal("image-plan-file-count")
+        var files: [ImagePlanFileV1] = []
+        for index in 0..257:
+            files.push(_file("app/f{1000 + index}"))
+        expect(_files_refusal(files)).to_equal("image-plan-file-count")
+        expect(_files_refusal([_file("app/main.spl", "0644", -1)])).to_equal("image-plan-file-size:app/main.spl")
+        expect(_files_refusal([_file("app/main.spl", "0644", 8388608)])).to_equal("image-plan-context-size")
+        expect(_files_refusal([_file("app/main.spl", "0644", 8387072)])).to_equal("accepted")
+        expect(_files_refusal([_file("app/a", "0644", 9223372036854775807), _file("app/b")])).to_equal("image-plan-file-size:app/a")
+
+    it "binds the context length to the listed files":
+        expect(image_plan_context_bytes_v1([_file("a", "0644", 0), _file("b", "0644", 512), _file("c", "0644", 513)])).to_equal(
+            1024 + 512 + 1024 + 1536)
+        var plan = _good()
+        plan.context_bytes = plan.context_bytes + 512
+        expect(_refusal(plan)).to_equal("image-plan-context-bytes")
+
+    it "requires a program that is in the image":
+        var plan = _good()
+        plan.argv = []
+        expect(_refusal(plan)).to_equal("image-plan-argv-count")
+        for program in ["simple", "/bin/sh", "/app/main.spl", ""]:
+            plan.argv = [program]
+            expect(_refusal(plan)).to_equal("image-plan-argv-program")
+        plan = _plan([_file("app/tool", "0755")])
+        plan.argv = ["/app/tool", ""]
+        expect(_refusal(plan)).to_equal("accepted")
+
+    it "refuses unsafe argument and environment text":
+        var plan = _good()
+        plan.argv = ["/usr/local/bin/simple", "a\nb"]
+        expect(_refusal(plan)).to_equal("image-plan-argv-text")
+        plan.argv = ["/usr/local/bin/simple", "x".repeat(1025)]
+        expect(_refusal(plan)).to_equal("image-plan-argv-text")
+        for name in ["", "1A", "A-B", "A=B", "\u{c4}"]:
+            plan = _good()
+            val env: Dict<text, text> = {}
+            env[name] = "x"
+            plan.env = env
+            expect(_refusal(plan)).to_equal("image-plan-env-name")
+        plan = _good()
+        val env: Dict<text, text> = {"A": "x\0y"}
+        plan.env = env
+        expect(_refusal(plan)).to_equal("image-plan-env-text:A")

@@ -1,0 +1,100 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_equality_and_boxing_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_option_handles_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_try_construct_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/assignments_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_resolution_v1.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Native `s[i]` coercion across declared `text` and `char` slots (reproducer)
+
+Reproducer for `native_text_index_char_lost_in_text_slot_2027-01-02`:
+- With `SIMPLE_TEXT_INDEX_CHAR=1`, `s[i]` lowers as `char` and must convert to
+  `text` in every declared `text` place (direct/named/optional parameters,
+  returns, class/struct fields, `[text]` literals/push, and `Dict<text, V>` keys).
+- With `SIMPLE_TEXT_INDEX_CHAR=0` (default), `s[i]` lowers as `text` and must
+  convert to `char` in every declared `char` place (char fields, `char?`
+  params/results, `Result<char, text>`, reassigned `var c: char`,
+  `[char].contains(s[i])`), and `s[i].to_digit()` must build and run natively.
+"""
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set}
+use test.helpers.native_program_run.{native_program_output}
+
+val TEXT_SLOTS_PROGRAM = """
+class Box:
+    name: text
+struct Rec:
+    name: text
+fn digit(c: text) -> i64:
+    if c == "1": return 1
+    if c == "4": return 4
+    return -1
+fn same(c: text) -> text: c
+fn last(s: text) -> text: s[s.len() - 1]
+fn opt(c: text?) -> text: c ?? "none"
+fn named(a: i64, c: text = "z") -> text: "{a}{c}"
+fn main():
+    val s = "1041"
+    print("{digit(s[0])} {digit(s[2])} {same(s[2])}")
+    print("{last(s)} {opt(s[2])} {named(1, c: s[2])}")
+    val b = Box(name: s[2])
+    print("{Rec(name: s[2]).name} {b.name}")
+    val xs: [text] = [s[0], s[2]]
+    var ys: [text] = []
+    ys.push(s[2])
+    print("{xs[0]}{xs[1]} {ys[0]}")
+    val d: Dict<text, i64> = {"4": 7}
+    print("{d[s[2]]}")
+"""
+
+val CHAR_SLOTS_PROGRAM = """
+struct ChRec:
+    ch: char
+class ChBox:
+    ch: char
+fn opt_ch_param(c: char?) -> i64:
+    if val v = c:
+        return v.ord()
+    return -1
+fn opt_ch_ret(s: text) -> char?:
+    s[2]
+fn res_ch(s: text) -> Result<char, text>:
+    Ok(s[2])
+fn main():
+    val s = "104a"
+    val r = ChRec(ch: s[2])
+    val b = ChBox(ch: s[0])
+    var c: char = 'x'
+    c = s[2]
+    val p1 = opt_ch_param(s[2])
+    val p2 = opt_ch_param(opt_ch_ret(s))
+    val r_ord = match res_ch(s):
+        case Ok(ch): ch.ord()
+        case Err(_): -1
+    val cs: [char] = ['1', '4']
+    val has_yes = cs.contains(s[2])
+    val has_no = cs.contains(s[1])
+    val d2 = s[2].to_digit() ?? -1
+    val d3 = s[3].to_digit() ?? -1
+    print("{r.ch.ord()} {b.ch.ord()} {c.ord()}")
+    print("{p1} {p2} {r_ord}")
+    print("{has_yes} {has_no} {d2} {d3}")
+"""
+
+fn run_with_switch(program: text, label: text, mode: text) -> text:
+    val prev = env_get("SIMPLE_TEXT_INDEX_CHAR")
+    val _set = env_set("SIMPLE_TEXT_INDEX_CHAR", mode)
+    val out = native_program_output(program, label)
+    val _restore = env_set("SIMPLE_TEXT_INDEX_CHAR", prev)
+    out
+
+describe "native_text_index_char_lost_in_text_slot_2027-01-02 reproducer":
+    it "preserves all ten declared text places when SIMPLE_TEXT_INDEX_CHAR=1":
+        step("Build and run all ten declared text places with SIMPLE_TEXT_INDEX_CHAR=1")
+        val out = run_with_switch(TEXT_SLOTS_PROGRAM, "text_index_repro_text_on", "1")
+        expect(out).to_equal("1 4 4\n1 4 14\n4 4\n14 4\n7\n")
+
+    it "coerces all declared char places and s[i].to_digit() when SIMPLE_TEXT_INDEX_CHAR=0":
+        step("Build and run all declared char places and to_digit() with SIMPLE_TEXT_INDEX_CHAR=0")
+        val out = run_with_switch(CHAR_SLOTS_PROGRAM, "text_index_repro_char_off", "0")
+        expect(out).to_equal("52 49 52\n52 52 52\ntrue false 4 -1\n")

@@ -1,0 +1,118 @@
+# CIResultV1, its signed envelope and the trust bundle: canonical bytes, exact
+# fields, and the payload type inside the signed bytes.
+use std.spec.*
+use std.common.text_bytes.{text_to_utf8_bytes}
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.common.contracts.ci.result_v1.*
+use std.common.contracts.ci.trust_bundle_v1.*
+use test.fixtures.ci.signed_result_fixture_v1.*
+
+fn as_text(bytes: [u8]) -> text:
+    bytes_to_text_checked(bytes).unwrap()
+
+fn result_error(payload: text) -> text:
+    match ci_result_decode_v1(text_to_utf8_bytes(payload)):
+        case Ok(_): ""
+        case Err(reason): reason
+
+fn trust_error(payload: text) -> text:
+    match ci_trust_bundle_decode_v1(text_to_utf8_bytes(payload)):
+        case Ok(_): ""
+        case Err(reason): reason
+
+fn signed_error(envelope: text) -> text:
+    match ci_signed_result_decode_v1(text_to_utf8_bytes(envelope)):
+        case Ok(_): ""
+        case Err(reason): reason
+
+describe "CIResultV1 canonical record":
+    it "encodes the independent golden bytes for pass and fail and decodes them back":
+        expect(as_text(ci_result_encode_v1(sample_result(CiOutcomeV1.Pass)).unwrap())).to_equal(GOLDEN_PASS_PAYLOAD)
+        expect(as_text(ci_result_encode_v1(sample_result(CiOutcomeV1.Fail)).unwrap())).to_equal(GOLDEN_FAIL_PAYLOAD)
+        for golden in [GOLDEN_PASS_PAYLOAD, GOLDEN_FAIL_PAYLOAD]:
+            val decoded = ci_result_decode_v1(text_to_utf8_bytes(golden)).unwrap()
+            expect(as_text(ci_result_encode_v1(decoded).unwrap())).to_equal(golden)
+
+    it "keeps digit-only and float-shaped digests as text":
+        for nonce in ["0".repeat(64), "1e" + "1".repeat(62), "e".repeat(64)]:
+            var item = sample_result(CiOutcomeV1.Pass)
+            item.nonce = nonce
+            expect(ci_result_decode_v1(ci_result_encode_v1(item).unwrap()).unwrap().nonce).to_equal(nonce)
+
+    it "refuses every missing field, and an unknown or duplicate one":
+        for change in result_field_changes():
+            val removed = GOLDEN_PASS_PAYLOAD.replace(", " + change.0 + ": " + change.1, "")
+                .replace("{{" + change.0 + ": " + change.1 + ", ", "{{")
+            expect(result_error(removed)).to_equal("CI_FIELD_MISSING: " + change.0)
+        expect(result_error(GOLDEN_PASS_PAYLOAD.replace("audit_id", "advisory: true, audit_id")))
+            .to_equal("CI_FIELD_UNKNOWN: advisory")
+        expect(result_error(GOLDEN_PASS_PAYLOAD.replace("audit_id", "attempt: 2, audit_id"))).to_equal("CI_RECORD_SYNTAX")
+
+    it "refuses another type, mode or purpose and out-of-range values":
+        for bad in [("schema", "simple.ci.result.v1", "simple.ci.result.v2"), ("mode", "central", "local-1a"),
+                ("mode", "central", "advisory-1a"), ("purpose", "ci-result-central", "ci-result-local-1a"),
+                ("outcome", "pass", "blocked"), ("outcome", "pass", "PASS"), ("attempt", "2", "0"),
+                ("attempt", "2", "-1"), ("key_generation", "3", "0"), ("trust_generation", "5", "0"),
+                ("revision", "0123456789abcdef0123456789abcdef01234567", "0123456789ABCDEF0123456789abcdef01234567"),
+                ("source_digest", "a0".repeat(32), "a0".repeat(31)), ("job_id", "job-7", "\"job 7\""),
+                ("job_id", "job-7", "\"\""), ("job_id", "job-7", "j".repeat(129)),
+                ("expires_at_ms", "1800000600000", "1800000000000"),
+                ("expires_at_ms", "1800000600000", "253402300800000")]:
+            expect(result_error(change_field(GOLDEN_PASS_PAYLOAD, bad.0, bad.1, bad.2))).to_equal("CI_FIELD_VALUE: " + bad.0)
+        for bad in [("attempt", "2", "\"2\""), ("job_id", "job-7", "7"), ("attempt", "2", "2.0"), ("job_id", "job-7", "null")]:
+            expect(result_error(change_field(GOLDEN_PASS_PAYLOAD, bad.0, bad.1, bad.2))).to_equal("CI_FIELD_TYPE: " + bad.0)
+
+    it "refuses bytes that are not the canonical form":
+        for other in [GOLDEN_PASS_PAYLOAD + "\n", GOLDEN_PASS_PAYLOAD.replace("attempt: 2", "attempt:  2"),
+                GOLDEN_PASS_PAYLOAD.replace("attempt: 2", "attempt: 02"), GOLDEN_PASS_PAYLOAD.replace("job-7", "\"job-7\""),
+                GOLDEN_PASS_PAYLOAD + " # note"]:
+            expect(result_error(other)).to_equal("CI_RECORD_NONCANONICAL")
+        expect(result_error(" " + GOLDEN_PASS_PAYLOAD)).to_equal("CI_RECORD_SYNTAX")
+        expect(result_error("")).to_equal("CI_RECORD_SIZE")
+        expect(result_error("x".repeat(65537))).to_equal("CI_RECORD_SIZE")
+        expect(result_error("[1, 2]")).to_equal("CI_RECORD_NOT_MAPPING")
+        var broken = text_to_utf8_bytes(GOLDEN_PASS_PAYLOAD)
+        broken[10] = 255u8
+        expect(ci_result_decode_v1(broken).is_err()).to_be(true)
+
+    it "does not encode a record its decoder refuses":
+        var item = sample_result(CiOutcomeV1.Pass)
+        item.job_id = ""
+        expect(ci_result_encode_v1(item).is_err()).to_be(true)
+
+describe "signed result envelope":
+    it "puts the payload type and length inside the signed bytes":
+        expect(as_text(ci_signing_bytes_v1("type-a", text_to_utf8_bytes("body")))).to_equal("DSSEv1 6 type-a 4 body")
+
+    it "round-trips the payload bytes and refuses any other envelope":
+        val envelope = as_text(ci_signed_result_encode_v1(sample_result(CiOutcomeV1.Pass), GOLDEN_PASS_SIGNATURE).unwrap())
+        val decoded = ci_signed_result_decode_v1(text_to_utf8_bytes(envelope)).unwrap()
+        expect(as_text(decoded.payload)).to_equal(GOLDEN_PASS_PAYLOAD)
+        expect(decoded.key_id).to_equal("central-1")
+        expect(decoded.signature_hex).to_equal(GOLDEN_PASS_SIGNATURE)
+        expect(signed_error(envelope.replace("result.v1+sdn", "local_result.v1+sdn"))).to_equal("CI_FIELD_VALUE: payload_type")
+        expect(signed_error(envelope.replace("signed_result.v1", "signed_result.v2"))).to_equal("CI_FIELD_VALUE: schema")
+        expect(signed_error(envelope.replace(GOLDEN_PASS_SIGNATURE, GOLDEN_PASS_SIGNATURE.upper()))).to_equal("CI_FIELD_VALUE: signature")
+        expect(signed_error(envelope.replace(GOLDEN_PASS_SIGNATURE, "\"\""))).to_equal("CI_FIELD_VALUE: signature")
+        expect(signed_error(envelope.replace("signature:", "verified: true, signature:"))).to_equal("CI_FIELD_UNKNOWN: verified")
+
+describe "CiTrustBundleV1":
+    it "encodes the independent golden bytes and decodes them back":
+        expect(as_text(ci_trust_bundle_encode_v1(sample_trust()).unwrap())).to_equal(GOLDEN_TRUST)
+        val decoded = ci_trust_bundle_decode_v1(text_to_utf8_bytes(GOLDEN_TRUST)).unwrap()
+        expect(as_text(ci_trust_bundle_encode_v1(decoded).unwrap())).to_equal(GOLDEN_TRUST)
+
+    it "refuses unknown fields at both levels, unknown purposes, states and algorithms":
+        expect(trust_error(GOLDEN_TRUST.replace("generation: 5", "comment: x, generation: 5"))).to_equal("CI_FIELD_UNKNOWN: comment")
+        expect(trust_error(GOLDEN_TRUST.replace("algorithm: ed25519,", "algorithm: ed25519, comment: x,"))).to_equal("CI_FIELD_UNKNOWN: comment")
+        expect(trust_error(GOLDEN_TRUST.replace("ci-result-local-1a", "release"))).to_equal("CI_FIELD_VALUE: purpose")
+        expect(trust_error(GOLDEN_TRUST.replace("status: active", "status: trusted"))).to_equal("CI_FIELD_VALUE: status")
+        expect(trust_error(GOLDEN_TRUST.replace("ed25519", "none"))).to_equal("CI_FIELD_VALUE: algorithm")
+        expect(trust_error(GOLDEN_TRUST.replace("not_after_ms: 1900000000000", "not_after_ms: 1790000000000"))).to_equal("CI_FIELD_VALUE: not_after_ms")
+
+    it "refuses an empty key list, a repeated key ID and a public key with two purposes":
+        var empty = sample_trust()
+        empty.keys = []
+        expect(ci_trust_bundle_encode_v1(empty).is_err()).to_be(true)
+        expect(trust_error(GOLDEN_TRUST.replace("local-1,", "central-1,"))).to_equal("CI_TRUST_KEY_ID_DUPLICATE")
+        expect(trust_error(GOLDEN_TRUST.replace(RFC8032_PUBLIC_2, RFC8032_PUBLIC_1))).to_equal("CI_TRUST_PUBLIC_KEY_DUPLICATE")

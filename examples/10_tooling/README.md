@@ -18,6 +18,10 @@ Compiler backend selection and modes:
 - **real_impl.spl** - Real implementation examples
 - **unified_execution.spl** - Unified execution model
 
+## Container image plan (`container_image/`)
+- **build.shs** - Plan one image from a fixed file list, with the same digest on every host
+- **image.sdn** - The recipe: files, modes, program, environment and runtime digest
+
 ## Libraries (`libraries/`)
 - **create_sample_library.spl** - Create a library
 - **external_compression/** - Optional native zlib bridge built with CMake and loaded from compiled Simple code

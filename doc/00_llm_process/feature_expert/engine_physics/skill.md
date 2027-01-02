@@ -292,7 +292,9 @@ Template: `.spipe/spipe/doc/00_llm_process/template/feature_skill.md`
   height lost per period, waves from a paddle a tenth lower than linear theory. With a
   smoothing length of 1.3 spacings instead of 1.8 all three were much worse.
 - `list_pairs` serves many steps (`LIST_MARGIN`) and never pairs wall with wall.
-- Manual and cases: `test/03_system/engine/physics_3d/liquid3d_manual_spec.spl`.
+- Manual and cases: `test/03_system/engine/physics_3d/liquid3d_manual_spec.spl`. Against the
+  measured dam break of Martin and Moyce (1952): `liquid3d_dam_break_manual_spec.spl`. Take their
+  tables from the page images; the text layer mixes single runs with the means.
 - `examples/11_advanced/game3d/water_tank/main.spl` writes a collapse as a scene file for
   `simple model3d view` or `render`; the viewer knows nothing about liquids.
 

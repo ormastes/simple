@@ -2455,9 +2455,82 @@ impl MirLowering:
         self.builder = builder
         if val text_local = result:
             self.mark_tagged_text_local(text_local.id)
+            self.mark_runtime_value_local(text_local.id)
             self.fresh_text_temps[text_local.id] = true
+            self.remember_local_hir_type(text_local.id, HirType(kind: HirTypeKind.Str, span: Span.empty()), 0, 0)
             return text_local
         local
+
+    me lower_text_to_digit_v1(text_local: LocalId, span: Span) -> LocalId:
+        """Lower `s.to_digit()` on a `text` receiver (e.g. `s[i].to_digit()` when
+        `SIMPLE_TEXT_INDEX_CHAR` is off): returns `Some(cp - 48)` when the text
+        has exactly one Unicode scalar in `'0'..'9'`, otherwise `None`."""
+        val opt_enum_id = self.enum_runtime_id("Option")
+        val tagged = self.ensure_tagged_str(text_local)
+        var b = self.builder
+        val tagged_word = b.emit_bitcast(mir_operand_copy(tagged), MirType.i64())
+        val count_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_string_char_count"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val code_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("__simple_rt_string_char_code_at"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val char_cnt = b.emit_call_value(count_fn, [mir_operand_copy(tagged_word)], MirType.i64())
+        val c1 = b.emit_const_int(1)
+        val is_single = b.emit_binop(MirBinOp.Eq, mir_operand_copy(char_cnt), mir_operand_copy(c1), MirType.bool())
+        val check_blk = b.new_block(Some("text_to_digit_check"))
+        val some_blk = b.new_block(Some("text_to_digit_some"))
+        val none_blk = b.new_block(Some("text_to_digit_none"))
+        val done_blk = b.new_block(Some("text_to_digit_done"))
+        val out_opt = b.new_local(None, MirType.i64(), LocalKind.Var)
+        val eid_ty = MirType(kind: MirTypeKind.I32)
+        val some_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_enum_new"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [eid_ty, eid_ty, MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        val none_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_enum_new_none"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [eid_ty, eid_ty, MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        b.terminate_if(mir_operand_copy(is_single), check_blk, none_blk)
+        b.switch_to_block(check_blk)
+        val zero = b.emit_const_int(0)
+        val cp_word = b.emit_call_value(code_fn, [mir_operand_copy(tagged_word), mir_operand_copy(zero)], MirType.i64())
+        val c48 = b.emit_const_int(48)
+        val c57 = b.emit_const_int(57)
+        val ge0 = b.emit_binop(MirBinOp.Ge, mir_operand_copy(cp_word), mir_operand_copy(c48), MirType.bool())
+        val le9 = b.emit_binop(MirBinOp.Le, mir_operand_copy(cp_word), mir_operand_copy(c57), MirType.bool())
+        val is_dec = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(ge0), mir_operand_copy(le9), MirType.bool())
+        b.terminate_if(mir_operand_copy(is_dec), some_blk, none_blk)
+        b.switch_to_block(some_blk)
+        val digit_val = b.emit_binop(MirBinOp.Sub, mir_operand_copy(cp_word), mir_operand_copy(c48), MirType.i64())
+        val some_box = b.emit_call_value(some_op, [
+            MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(opt_enum_id), eid_ty)),
+            MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(0), eid_ty)),
+            mir_operand_copy(digit_val)
+        ], MirType.i64())
+        b.emit_copy(out_opt, some_box)
+        b.terminate_goto(done_blk)
+        b.switch_to_block(none_blk)
+        val nil_word = b.emit_const_int(3)
+        val none_box = b.emit_call_value(none_op, [
+            MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(opt_enum_id), eid_ty)),
+            MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(1), eid_ty)),
+            mir_operand_copy(nil_word)
+        ], MirType.i64())
+        b.emit_copy(out_opt, none_box)
+        b.terminate_goto(done_blk)
+        b.switch_to_block(done_blk)
+        self.builder = b
+        self.mark_runtime_value_local(out_opt.id)
+        self.option_value_locals[out_opt.id] = true
+        self.remember_local_hir_type(out_opt.id, HirType(
+            kind: HirTypeKind.Optional(HirType(kind: HirTypeKind.Int(64, true), span: span)),
+            span: span
+        ), 2, 0)
+        out_opt
 
     me coerce_char_call_arg_to_text_v1(local: LocalId, declared: HirType) -> LocalId:
         val wants_text = match declared.kind:

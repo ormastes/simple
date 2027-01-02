@@ -31,22 +31,22 @@ use compiler.driver.driver_mir_shard_hir_residency_v1.{
 describe "Wave P3-R2 multi-batch target-HIR keep-full cap and eviction":
     it "bounds 64-module target keep-full rows to adaptive cap while honoring explicit env overrides":
         expect(FILE_WORKER_UNIT_KEEP_FULL_DEFAULT_CAP_V1).to_equal(16)
-        expect(FILE_WORKER_UNIT_KEEP_FULL_MULTI_BATCH_CAP_V1).to_equal(8)
+        expect(FILE_WORKER_UNIT_KEEP_FULL_MULTI_BATCH_CAP_V1).to_equal(1)
         expect(FILE_WORKER_UNIT_KEEP_FULL_CAP_ENV_V1).to_equal("SIMPLE_FILE_WORKER_KEEP_FULL_CAP")
 
-        # Small units <= 8 keep all targets full; 64-target units drop to 8.
+        # Multi-target units default to cap 1 (satisfying keep_full_count > 0 without holding 8 full bodies).
         expect(file_worker_unit_keep_full_cap_v1(0, "")).to_equal(0)
         expect(file_worker_unit_keep_full_cap_v1(1, "")).to_equal(1)
-        expect(file_worker_unit_keep_full_cap_v1(8, "")).to_equal(8)
-        expect(file_worker_unit_keep_full_cap_v1(9, "")).to_equal(8)
-        expect(file_worker_unit_keep_full_cap_v1(64, "")).to_equal(8)
+        expect(file_worker_unit_keep_full_cap_v1(8, "")).to_equal(1)
+        expect(file_worker_unit_keep_full_cap_v1(9, "")).to_equal(1)
+        expect(file_worker_unit_keep_full_cap_v1(64, "")).to_equal(1)
 
         # Explicit non-negative env overrides always win.
         expect(file_worker_unit_keep_full_cap_v1(64, "16")).to_equal(16)
         expect(file_worker_unit_keep_full_cap_v1(64, "32")).to_equal(32)
         expect(file_worker_unit_keep_full_cap_v1(64, "0")).to_equal(0)
         # Invalid overrides fall back to adaptive default.
-        expect(file_worker_unit_keep_full_cap_v1(64, "bad")).to_equal(8)
+        expect(file_worker_unit_keep_full_cap_v1(64, "bad")).to_equal(1)
 
     it "caps 64 targets while pinning AOP advice, macro, and entry rows and evicts across sub-batches":
         mir_shard_hir_residency_reset_v1()
@@ -75,16 +75,16 @@ describe "Wave P3-R2 multi-batch target-HIR keep-full cap and eviction":
         file_worker_unit_keep_full_record_v1(initial_keep_full)
         expect(file_worker_unit_keep_full_count_v1()).to_equal(130)
 
-        # Post-fix: cap at 8 unpinned targets + pinned entry, macro, and advice.
+        # Post-fix: cap at 1 unpinned target + pinned entry, macro, and advice.
         val cap = file_worker_unit_keep_full_cap_v1(targets.len(), "")
-        expect(cap).to_equal(8)
+        expect(cap).to_equal(1)
         val capped_rows = file_worker_unit_apply_keep_full_cap_v1(
             targets, [entry_target, macro_target], canonical_by_path, cap)
-        expect(file_worker_unit_keep_full_cap_applied_v1()).to_equal(8)
+        expect(file_worker_unit_keep_full_cap_applied_v1()).to_equal(1)
         expect(file_worker_unit_keep_full_pinned_count_v1()).to_be_greater_than(2)
-        # 8 unpinned targets + 3 pinned (entry, macro, advice) = 11 logical modules (22 path+canon rows)
-        expect(capped_rows).to_equal(22)
-        expect(file_worker_unit_keep_full_count_v1()).to_equal(22)
+        # 1 unpinned target + 3 pinned (entry, macro, advice) = 4 logical modules (8 path+canon rows)
+        expect(capped_rows).to_equal(8)
+        expect(file_worker_unit_keep_full_count_v1()).to_equal(8)
 
         val refusal = file_worker_unit_interface_hir_refusal_v1(
             "1", true, capped_rows, false, true, true, false)
@@ -93,11 +93,12 @@ describe "Wave P3-R2 multi-batch target-HIR keep-full cap and eviction":
         expect(file_worker_unit_interface_hir_armed_v1()).to_equal(true)
 
         val keep_dict = file_worker_unit_keep_full_v1()
-        # First 8 targets + pinned advice/macro/entry stay full; targets past cap load interface-only.
+        # First target + pinned advice/macro/entry stay full; targets past cap load interface-only.
         expect(file_worker_unit_row_interface_only_v1(true, false, targets[0], canonical_by_path[targets[0]], keep_dict)).to_equal(false)
         expect(file_worker_unit_row_interface_only_v1(true, false, advice_path, advice_canon, keep_dict)).to_equal(false)
         expect(file_worker_unit_row_interface_only_v1(true, false, macro_target, canonical_by_path[macro_target], keep_dict)).to_equal(false)
         expect(file_worker_unit_row_interface_only_v1(true, false, entry_target, canonical_by_path[entry_target], keep_dict)).to_equal(false)
+        expect(file_worker_unit_row_interface_only_v1(true, false, targets[1], canonical_by_path[targets[1]], keep_dict)).to_equal(true)
         expect(file_worker_unit_row_interface_only_v1(true, false, targets[10], canonical_by_path[targets[10]], keep_dict)).to_equal(true)
         expect(file_worker_unit_row_interface_only_v1(true, false, targets[63], canonical_by_path[targets[63]], keep_dict)).to_equal(true)
 

@@ -1,0 +1,134 @@
+# Offline verification of signed CI results: golden bundles and one negative
+# per way to alter, replay, age or re-key them. Each refusal asserts its exact
+# reason, so a case cannot pass by failing for another cause. The exhaustive
+# field and signature-byte matrix is in verify_v1_tamper_spec.spl.
+# @jit_spec_entry
+use std.spec.*
+use std.common.crypto.sha256.{sha256_text}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use std.common.ci.verify_v1.*
+use std.common.contracts.ci.record_v1.{CiTimeMsV1, CiGenerationV1, CiAttemptV1}
+use std.common.contracts.ci.result_v1.*
+use test.fixtures.ci.signed_result_fixture_v1.*
+use test.fixtures.ci.verify_fixture_v1.*
+
+describe "authentic results":
+    it "verifies the golden pass and fail bundles signed outside Simple":
+        expect(verdict_of(golden_pass())).to_equal("pass")
+        expect(verdict_of(envelope(GOLDEN_FAIL_PAYLOAD, "central-1", GOLDEN_FAIL_SIGNATURE))).to_equal("fail")
+
+    it "returns the signed record with the verdict":
+        match ci_verify_result_v1(envelope(GOLDEN_FAIL_PAYLOAD, "central-1", GOLDEN_FAIL_SIGNATURE),
+                text_to_utf8_bytes(GOLDEN_TRUST), expected(), NOW):
+            case CiVerificationV1.AuthenticFail(result):
+                expect(result.audit_id).to_equal("audit-42")
+                expect(result.receipt_digest).to_equal("a5".repeat(32))
+            case _: fail("an authentic failing result must be reported as a fail")
+
+    it "signs the golden payload to the golden signature":
+        expect(sign(RFC8032_SEED_1, CI_RESULT_PAYLOAD_TYPE_V1, GOLDEN_PASS_PAYLOAD)).to_equal(GOLDEN_PASS_SIGNATURE)
+
+describe "tampered results":
+    it "refuses the signature of the other outcome":
+        expect(verdict_of(envelope(GOLDEN_PASS_PAYLOAD, "central-1", GOLDEN_FAIL_SIGNATURE))).to_equal("refused CI_VERIFY_SIGNATURE_INVALID")
+
+    it "refuses a recomputed digest in place of a signature":
+        val payload = GOLDEN_FAIL_PAYLOAD.replace("outcome: fail", "outcome: pass")
+        val digest = sha256_text(payload)
+        expect(verdict_of(envelope(payload, "central-1", digest + digest))).to_equal("refused CI_VERIFY_SIGNATURE_INVALID")
+        expect(verdict_of(envelope(payload, "central-1", digest))).to_equal("refused CI_FIELD_VALUE: signature")
+        expect(verdict_of(text_to_utf8_bytes(payload))).to_start_with("refused CI_FIELD_UNKNOWN")
+
+    it "refuses a signature made for another payload type":
+        val local = sign(RFC8032_SEED_1, "application/vnd.simple.ci.local_result.v1+sdn", GOLDEN_PASS_PAYLOAD)
+        expect(verdict_of(envelope(GOLDEN_PASS_PAYLOAD, "central-1", local))).to_equal("refused CI_VERIFY_SIGNATURE_INVALID")
+
+describe "replayed results":
+    it "refuses a valid bundle for another project, job, attempt, nonce or revision":
+        var want = expected()
+        want.project = "ormastes/other"
+        expect(verdict_expecting(want)).to_equal("refused CI_VERIFY_PROJECT_MISMATCH")
+        want = expected()
+        want.job_id = "job-8"
+        expect(verdict_expecting(want)).to_equal("refused CI_VERIFY_JOB_MISMATCH")
+        want = expected()
+        want.attempt = CiAttemptV1(value: 3)
+        expect(verdict_expecting(want)).to_equal("refused CI_VERIFY_ATTEMPT_MISMATCH")
+        want = expected()
+        want.nonce = "2".repeat(64)
+        expect(verdict_expecting(want)).to_equal("refused CI_VERIFY_NONCE_MISMATCH")
+        want = expected()
+        want.revision = "f".repeat(40)
+        expect(verdict_expecting(want)).to_equal("refused CI_VERIFY_REVISION_MISMATCH")
+
+    it "never reads an empty expectation as a wildcard":
+        var want = expected()
+        want.job_id = ""
+        expect(verdict_expecting(want)).to_equal("refused CI_VERIFY_JOB_MISMATCH")
+        want = expected()
+        want.attempt = CiAttemptV1(value: 0)
+        expect(verdict_expecting(want)).to_equal("refused CI_VERIFY_ATTEMPT_MISMATCH")
+        want = expected()
+        want.nonce = ""
+        expect(verdict_expecting(want)).to_equal("refused CI_VERIFY_NONCE_MISMATCH")
+        want = expected()
+        want.revision = ""
+        expect(verdict_expecting(want)).to_equal("refused CI_VERIFY_REVISION_MISMATCH")
+        want = expected()
+        want.min_trust_generation = CiGenerationV1(value: 0)
+        expect(verdict_expecting(want)).to_equal("refused CI_VERIFY_EXPECTATION_INVALID")
+
+describe "keys":
+    it "refuses an unknown key and a known key ID signed by another key":
+        expect(verdict_of(signed(RFC8032_SEED_3, GOLDEN_PASS_PAYLOAD, "central-9"))).to_equal("refused CI_VERIFY_KEY_UNKNOWN")
+        expect(verdict_of(signed(RFC8032_SEED_3, GOLDEN_PASS_PAYLOAD, "central-1"))).to_equal("refused CI_VERIFY_SIGNATURE_INVALID")
+
+    it "refuses a 1A key that signs a result labelled central":
+        expect(verdict_of(signed(RFC8032_SEED_2, GOLDEN_PASS_PAYLOAD, "local-1"))).to_equal("refused CI_VERIFY_KEY_PURPOSE")
+        expect(verdict_of(signed(RFC8032_SEED_2, GOLDEN_PASS_PAYLOAD, "central-1"))).to_equal("refused CI_VERIFY_SIGNATURE_INVALID")
+        # Even the central key cannot sign a 1A label into this record type.
+        val labelled = GOLDEN_PASS_PAYLOAD.replace("mode: central", "mode: local-1a")
+        expect(verdict_of(signed(RFC8032_SEED_1, labelled, "central-1"))).to_equal("refused CI_FIELD_VALUE: mode")
+
+    it "refuses a swapped key ID, key generation, signer host or realm":
+        for change in [("key_id", "central-1", "central-2"), ("key_generation", "3", "2"), ("key_generation", "3", "4"),
+                ("signer_host_id", "signer-1", "signer-2")]:
+            val payload = change_field(GOLDEN_PASS_PAYLOAD, change.0, change.1, change.2)
+            expect(verdict_of(signed(RFC8032_SEED_1, payload, "central-1"))).to_equal("refused CI_VERIFY_KEY_BINDING")
+        val realm = change_field(GOLDEN_PASS_PAYLOAD, "realm", "ci.example", "ci.other")
+        expect(verdict_of(signed(RFC8032_SEED_1, realm, "central-1"))).to_equal("refused CI_VERIFY_REALM_MISMATCH")
+
+    it "reports a revoked, retired or out-of-window key as ineligible":
+        expect(verdict_at(golden_pass(), GOLDEN_TRUST.replace("status: active", "status: revoked"), NOW)).to_equal("ineligible CI_VERIFY_KEY_REVOKED")
+        expect(verdict_at(golden_pass(), GOLDEN_TRUST.replace("status: active", "status: retired"), NOW)).to_equal("ineligible CI_VERIFY_KEY_RETIRED")
+        expect(verdict_at(golden_pass(), GOLDEN_TRUST.replace("not_before_ms: 1790000000000", "not_before_ms: 1800000000001"), NOW)).to_equal("ineligible CI_VERIFY_KEY_NOT_VALID")
+        expect(verdict_at(golden_pass(), GOLDEN_TRUST.replace("not_after_ms: 1900000000000", "not_after_ms: 1800000300000"), NOW)).to_equal("ineligible CI_VERIFY_KEY_NOT_VALID")
+        # Revocation does not excuse a bad signature.
+        expect(verdict_at(envelope(GOLDEN_PASS_PAYLOAD, "central-1", GOLDEN_FAIL_SIGNATURE),
+            GOLDEN_TRUST.replace("status: active", "status: revoked"), NOW)).to_equal("refused CI_VERIFY_SIGNATURE_INVALID")
+
+describe "freshness":
+    it "reports an early or expired result as ineligible":
+        expect(verdict_at(golden_pass(), GOLDEN_TRUST, CiTimeMsV1(value: 1799999999999))).to_equal("ineligible CI_VERIFY_RESULT_NOT_YET_VALID")
+        expect(verdict_at(golden_pass(), GOLDEN_TRUST, CiTimeMsV1(value: 1800000000000))).to_equal("pass")
+        expect(verdict_at(golden_pass(), GOLDEN_TRUST, CiTimeMsV1(value: 1800000599999))).to_equal("pass")
+        expect(verdict_at(golden_pass(), GOLDEN_TRUST, CiTimeMsV1(value: 1800000600000))).to_equal("ineligible CI_VERIFY_RESULT_EXPIRED")
+
+    it "reports an expired, future or older trust bundle as ineligible":
+        expect(verdict_at(golden_pass(), GOLDEN_TRUST.replace("1810000000000", "1800000300000"), NOW)).to_equal("ineligible CI_VERIFY_TRUST_NOT_VALID")
+        expect(verdict_at(golden_pass(), GOLDEN_TRUST.replace("issued_at_ms: 1790000000000", "issued_at_ms: 1800000300001"), NOW)).to_equal("ineligible CI_VERIFY_TRUST_NOT_VALID")
+        # Older than the caller requires.
+        var want = expected()
+        want.min_trust_generation = CiGenerationV1(value: 6)
+        expect(verdict_expecting(want)).to_equal("ineligible CI_VERIFY_TRUST_STALE")
+        # The caller accepts generation 4, but the signer had already seen 5.
+        want.min_trust_generation = CiGenerationV1(value: 4)
+        expect(verdict_text(ci_verify_result_v1(golden_pass(),
+            text_to_utf8_bytes(GOLDEN_TRUST.replace(", generation: 5", ", generation: 4")), want, NOW)))
+            .to_equal("ineligible CI_VERIFY_TRUST_STALE")
+
+    it "refuses malformed trust and evidence":
+        expect(verdict_at(golden_pass(), "", NOW)).to_equal("refused CI_VERIFY_TRUST_INVALID")
+        expect(verdict_at(golden_pass(), GOLDEN_TRUST + "\n", NOW)).to_equal("refused CI_VERIFY_TRUST_INVALID")
+        val none: [u8] = []
+        expect(verdict_of(none)).to_equal("refused CI_RECORD_SIZE")

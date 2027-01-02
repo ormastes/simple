@@ -1,0 +1,143 @@
+# @cover src/app/container_packaging/image_plan.spl 80%
+use std.spec.*
+use app.container_packaging.image_plan.{image_plan_pack_v1, cli_container_image_plan}
+use std.common.contracts.container.image_build_plan_v1.{image_build_plan_decode_v1, image_build_plan_encode_v1}
+use std.common.archive.ustar.{ustar_read}
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, file_write, file_write_bytes, package_chmod}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.package_sffi.{create_symlink}
+use app.io.file_ops.{path_absolute}
+
+val RUNTIME = "ab9c05b6ab9c05b6ab9c05b6ab9c05b6ab9c05b6ab9c05b6ab9c05b6ab9c05b6"
+val HEAD = "kind: image-build-recipe\nversion: 1\nplatform: linux/amd64\nruntimeDigest: " + RUNTIME +
+    "\nargv: [/usr/local/bin/simple, run, /app/main.spl]\nenv: {LANG: C}\nfiles |source, path, mode|\n"
+val ROWS = "    main.spl, app/main.spl, \"0644\"\n    data/note.txt, app/note.txt, \"0444\"\n"
+
+fn _work() -> text:
+    dir_create_all("build/test-artifacts")
+    val dir = path_absolute(secure_temp_dir_raw("build/test-artifacts", "image-plan-")).replace("\\", "/")
+    dir_create_all(dir + "/data")
+    expect(file_write(dir + "/main.spl", "print 1\n")).to_equal(true)
+    expect(file_write(dir + "/data/note.txt", "note\n")).to_equal(true)
+    dir
+
+fn _recipe(dir: text, source: text) -> text:
+    expect(file_write(dir + "/image.sdn", source)).to_equal(true)
+    dir + "/image.sdn"
+
+fn _digest(dir: text, source: text) -> text:
+    sha256_text(image_build_plan_encode_v1(image_plan_pack_v1(_recipe(dir, source)).unwrap().plan).unwrap())
+
+fn _refusal(dir: text, source: text) -> text:
+    match image_plan_pack_v1(_recipe(dir, source)):
+        case Ok(_): "accepted"
+        case Err(reason): reason
+
+describe "container image plan packer":
+    it "packs the listed files in byte order with the declared modes":
+        val dir = _work()
+        val packed = image_plan_pack_v1(_recipe(dir, HEAD + ROWS)).unwrap()
+        val members = ustar_read(packed.context, 8388608, 256).unwrap()
+        expect(members.len()).to_equal(2)
+        expect(members[0].path).to_equal("app/main.spl")
+        expect(members[0].mode).to_equal(420)
+        expect(members[1].path).to_equal("app/note.txt")
+        expect(members[1].mode).to_equal(292)
+        expect(packed.context.len()).to_equal(packed.plan.context_bytes)
+        expect(sha256_u8_hex(packed.context)).to_equal(packed.plan.context_digest)
+        expect(packed.plan.files[1].digest).to_equal(sha256_text("note\n"))
+        expect(packed.plan.files[1].size_bytes).to_equal(5)
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "gives one digest for any row order, recipe line ending, host mode and folder":
+        val dir = _work()
+        val other = _work()
+        val want = _digest(dir, HEAD + ROWS)
+        val swapped = "    data/note.txt, app/note.txt, \"0444\"\n    main.spl, app/main.spl, \"0644\"\n"
+        expect(_digest(dir, HEAD + swapped)).to_equal(want)
+        expect(_digest(dir, (HEAD + ROWS).replace("\n", "\r\n"))).to_equal(want)
+        package_chmod(other + "/main.spl", 448)
+        expect(_digest(other, HEAD + ROWS)).to_equal(want)
+        expect(dir_remove_all(dir)).to_equal(true)
+        expect(dir_remove_all(other)).to_equal(true)
+
+    it "hashes raw bytes and never rewrites line endings":
+        val dir = _work()
+        val want = _digest(dir, HEAD + ROWS)
+        expect(file_write_bytes(dir + "/main.spl", [112u8, 13u8, 10u8, 0u8, 255u8])).to_equal(true)
+        val packed = image_plan_pack_v1(dir + "/image.sdn").unwrap()
+        expect(packed.plan.files[0].digest).to_equal(sha256_u8_hex([112u8, 13u8, 10u8, 0u8, 255u8]))
+        expect(ustar_read(packed.context, 8388608, 256).unwrap()[0].data).to_equal([112u8, 13u8, 10u8, 0u8, 255u8])
+        expect(sha256_text(image_build_plan_encode_v1(packed.plan).unwrap()) == want).to_equal(false)
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "packs an empty file":
+        val dir = _work()
+        expect(file_write(dir + "/main.spl", "")).to_equal(true)
+        val packed = image_plan_pack_v1(_recipe(dir, HEAD + ROWS)).unwrap()
+        expect(packed.plan.files[0].size_bytes).to_equal(0)
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "keeps quoted program arguments and environment values":
+        val dir = _work()
+        val head = HEAD.replace("run, /app/main.spl", "\"a, b\", \"42\", \"# x\", \"\"").replace("LANG: C", "LANG: \"true\"")
+        val packed = image_plan_pack_v1(_recipe(dir, head + ROWS)).unwrap()
+        val decoded = image_build_plan_decode_v1(image_build_plan_encode_v1(packed.plan).unwrap()).unwrap()
+        expect(decoded.argv).to_equal(["/usr/local/bin/simple", "a, b", "42", "# x", ""])
+        expect(decoded.env["LANG"]).to_equal("true")
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "refuses links as files and as parent directories":
+        val dir = _work()
+        expect(create_symlink(dir + "/main.spl", dir + "/link.spl")).to_equal(true)
+        expect(create_symlink(dir + "/data", dir + "/linked")).to_equal(true)
+        expect(_refusal(dir, HEAD + "    link.spl, app/main.spl, \"0644\"\n")).to_start_with("image-plan-read:link.spl")
+        expect(_refusal(dir, HEAD + "    linked/note.txt, app/note.txt, \"0644\"\n")).to_equal("image-plan-source-parent:linked/note.txt")
+        expect(_refusal(dir, HEAD + "    data, app/data, \"0644\"\n")).to_start_with("image-plan-read:data")
+        expect(_refusal(dir, HEAD + "    absent, app/a, \"0644\"\n")).to_start_with("image-plan-read:absent")
+        expect(_refusal(dir, HEAD + "    gone/a, app/a, \"0644\"\n")).to_equal("image-plan-source-parent:gone/a")
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "refuses unsafe source names even under a harmless image path":
+        val dir = _work()
+        for source in ["../main.spl", "/etc/passwd", "data/../main.spl"]:
+            expect(_refusal(dir, HEAD + "    \"" + source + "\", app/a, \"0644\"\n")).to_equal("image-plan-path (files row 1)")
+        expect(_refusal(dir, HEAD + "    .env, app/a, \"0644\"\n")).to_equal("image-plan-path-private:.env (files row 1)")
+        expect(_refusal(dir, HEAD + ROWS + "    main.spl, .git/HEAD, \"0644\"\n")).to_equal("image-plan-path-private:.git/HEAD (files row 3)")
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "refuses duplicate and case-colliding image paths":
+        val dir = _work()
+        expect(_refusal(dir, HEAD + ROWS + "    main.spl, app/main.spl, \"0644\"\n")).to_equal("image-plan-path-duplicate:app/main.spl")
+        expect(_refusal(dir, HEAD + ROWS + "    main.spl, app/MAIN.spl, \"0644\"\n")).to_equal("image-plan-path-collision:app/main.spl")
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "refuses a recipe with unknown, missing or mistyped parts":
+        val dir = _work()
+        expect(_refusal(dir, "build: make\n" + HEAD + ROWS)).to_equal("image-plan-fields")
+        expect(_refusal(dir, "version: 1\n" + HEAD + ROWS)).to_equal("image-plan-syntax")
+        expect(_refusal(dir, HEAD.replace("env: {LANG: C}\n", "") + ROWS)).to_equal("image-plan-fields")
+        expect(_refusal(dir, HEAD.replace("amd64", "arm64") + ROWS)).to_equal("image-plan-platform")
+        expect(_refusal(dir, HEAD.replace("mode|", "owner|") + ROWS)).to_equal("image-plan-recipe-files")
+        expect(_refusal(dir, HEAD + "    main.spl, app/main.spl, 420\n")).to_equal("image-plan-recipe-files (files row 1)")
+        expect(_refusal(dir, HEAD + "    main.spl, app/main.spl, \"4755\"\n")).to_equal("image-plan-file-mode:app/main.spl")
+        expect(image_plan_pack_v1(dir + "/absent.sdn").is_err()).to_equal(true)
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "stops reading once the context limit is reached":
+        val dir = _work()
+        expect(file_write(dir + "/big", "x".repeat(8388608))).to_equal(true)
+        expect(_refusal(dir, HEAD + "    big, app/big, \"0644\"\n")).to_start_with("image-plan-read:big")
+        expect(file_write(dir + "/big", "x".repeat(8387072))).to_equal(true)
+        expect(_refusal(dir, HEAD + "    big, app/big, \"0644\"\n    main.spl, app/main.spl, \"0644\"\n")).to_equal("image-plan-context-size")
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "reports success and refusal as exit codes":
+        val dir = _work()
+        expect(cli_container_image_plan([_recipe(dir, HEAD + ROWS)])).to_equal(0)
+        expect(cli_container_image_plan([dir + "/absent.sdn"])).to_equal(1)
+        expect(cli_container_image_plan([])).to_equal(1)
+        expect(cli_container_image_plan([dir + "/image.sdn", "--push"])).to_equal(1)
+        expect(cli_container_image_plan(["--help"])).to_equal(0)
+        expect(dir_remove_all(dir)).to_equal(true)
