@@ -4,7 +4,7 @@
 # volume change as a whole, which keeps nearly incompressible gel from locking. SI units. For small strains of stiff parts use
 # `elastic3d`.
 
-use std.common.math.{math_abs, math_sqrt, math_pow}
+use std.common.math.{math_sqrt, math_pow}
 use std.nogc_async_mut.engine.physics.data.float_array.{float_array}
 
 val GEL_X_LOW: i64 = 0
@@ -225,6 +225,7 @@ impl Gel3D:
 
     # Mean height of the gel's mass along an axis
     fn middle(axis: i64) -> f64:
+        if axis < 0 or axis > 2: return 0.0 / 0.0
         var sum = 0.0
         var all = 0.0
         for c in 0..self.held.len() / 3:
@@ -259,13 +260,16 @@ impl Gel3D:
                         val size = self.bend[f] * (self.bend[f + 4] * self.bend[f + 8] - self.bend[f + 5] * self.bend[f + 7]) -
                             self.bend[f + 1] * (self.bend[f + 3] * self.bend[f + 8] - self.bend[f + 5] * self.bend[f + 6]) +
                             self.bend[f + 2] * (self.bend[f + 3] * self.bend[f + 7] - self.bend[f + 4] * self.bend[f + 6])
-                        if not (size > 0.0): return false
+                        if not (size > 1.0e-12) or size - size != 0.0: return false
                         self.size[g] = size
                         mean = mean + 0.125 * size
                     val pressed = self.bulk * (mean - 1.0)
                     self.stored = self.stored + 4.0 * part * pressed * (mean - 1.0)
                     for g in 0..8: self.add_point(i, j, k, g, part, pressed)
-        self.lines - self.lines == 0.0 and self.surfaces - self.surfaces == 0.0
+        if self.lines - self.lines != 0.0 or self.surfaces - self.surfaces != 0.0 or self.stored - self.stored != 0.0: return false
+        for d in 0..self.force.len():
+            if self.force[d] - self.force[d] != 0.0: return false
+        true
 
     # Adds the forces of point `g` of a cell.
     me add_point(i: i64, j: i64, k: i64, g: i64, part: f64, pressed: f64):
@@ -382,17 +386,19 @@ impl Gel3D:
         val fine = 4.0 * (1.0 / (self.hx * self.hx) + 1.0 / (self.hy * self.hy) + 1.0 / (self.hz * self.hz)) / self.density
         val fastest = math_sqrt(stiff * fine)
         val drag = self.viscosity * surface * fine / (small * fastest)
-        0.9 * 2.0 / fastest * (math_sqrt(1.0 + drag * drag) - drag)
+        if drag > 1.0e150: 0.9 / (fastest * drag)
+        else: 1.8 / (fastest * (math_sqrt(1.0 + drag * drag) + drag))
 
     # Whether the numbers that anybody may change can be used
     fn is_usable() -> bool:
-        if not (self.viscosity >= 0.0 and self.viscosity < 1.0e12) or not (self.shear > 0.0 and self.bulk > 0.0): return false
+        if not (self.viscosity >= 0.0 and self.viscosity < 1.0e12) or not (self.shear > 0.0 and self.shear - self.shear == 0.0 and self.bulk > 0.0 and self.bulk - self.bulk == 0.0 and self.density > 0.0 and self.density - self.density == 0.0): return false
         if self.has_floor and (self.floor - self.floor != 0.0 or not (self.friction >= 0.0 and self.friction < 1.0e12)): return false
+        if self.gravity.len() != 3: return false
         for a in 0..3:
             if self.gravity[a] - self.gravity[a] != 0.0: return false
         for d in 0..self.load.len():
             val sum = self.load[d] + self.place[d] + self.speed[d]
-            if sum - sum != 0.0 or not (self.mass[d] > 0.0): return false
+            if sum - sum != 0.0 or not (self.mass[d] > 0.0 and self.mass[d] - self.mass[d] == 0.0): return false
         true
 
     # Moves the gel on by `duration` seconds. False, with places and speeds as they were and
@@ -413,21 +419,24 @@ impl Gel3D:
         var good = self.find_forces()
         while good and left > 0.0:
             val safe = self.safe_step()
-            self.calm = self.calm + 1
-            if self.pace > safe or self.pace <= 0.0 or (self.calm > CALM_STEPS and 4.0 * self.pace < safe):
-                self.pace = 0.8 * safe
-                self.calm = 0
-            val count = left / self.pace
-            if not (count < MAX_GEL_STEPS - self.steps.to_f64()): good = false
+            if not (safe > 0.0) or safe - safe != 0.0:
+                good = false
             else:
-                # Equal steps that end on time
-                val more = count.to_i64() + 1
-                val dt = left / more.to_f64()
-                self.step(half + 0.5 * dt, dt, 1.0 / duration)
-                half = 0.5 * dt
-                left = if more == 1: 0.0 else: left - dt
-                self.steps = self.steps + 1
-                good = self.find_forces()
+                self.calm = self.calm + 1
+                if not (self.pace > 0.0 and self.pace <= safe) or (self.calm > CALM_STEPS and 4.0 * self.pace < safe):
+                    self.pace = 0.8 * safe
+                    self.calm = 0
+                val count = left / self.pace
+                if not (count < MAX_GEL_STEPS - self.steps.to_f64()): good = false
+                else:
+                    # Equal steps that end on time
+                    val more = count.to_i64() + 1
+                    val dt = left / more.to_f64()
+                    self.step(half + 0.5 * dt, dt, 1.0 / duration)
+                    half = 0.5 * dt
+                    left = if more == 1: 0.0 else: left - dt
+                    self.steps = self.steps + 1
+                    good = self.find_forces()
         if good:
             self.step(half, 0.0, 1.0 / duration)
             return true

@@ -1,0 +1,95 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/20.hir/hir_lowering/phase_memo_ownership.spl
+"""
+Prevention spec for hir_phase_memo_promotes_array_copies_2027-01-02:
+Ensures all four HIR phase-memo staged caches (surface, msri, priv_base,
+priv_dir) store ready-made `HirPhaseMemoRoot` arrays rather than bare arrays
+(which would be copied on assignment to module globals, leaving the live arrays
+unpromoted and freed at scope end), and verifies scope staging/clearing
+semantics for all four caches.
+"""
+use std.spec.{describe, it, expect}
+use std.io.{file_read}
+use compiler.hir.hir_lowering.phase_memo_ownership.{
+    HirPhaseMemoRoot,
+    hir_phase_memo_stage_surface_cache,
+    hir_phase_memo_clear_surface_staging,
+    hir_phase_memo_surface_scope_promoted,
+    hir_phase_memo_stage_msri_cache,
+    hir_phase_memo_clear_msri_staging,
+    hir_phase_memo_msri_scope_promoted,
+    hir_phase_memo_stage_priv_base_cache,
+    hir_phase_memo_clear_priv_base_staging,
+    hir_phase_memo_priv_base_scope_promoted,
+    hir_phase_memo_stage_priv_dir_cache,
+    hir_phase_memo_clear_priv_dir_staging,
+    hir_phase_memo_priv_dir_scope_promoted,
+    hir_phase_memo_promote_global_caches
+}
+
+val OWNER_FILE = "src/compiler/20.hir/hir_lowering/phase_memo_ownership.spl"
+val SURFACE_CALLER = "src/compiler/20.hir/hir_lowering/_Items/module_lowering.spl"
+val MSRI_CALLER = "src/compiler/20.hir/hir_lowering/module_surface_registry_index.spl"
+val IMPORT_CALLER = "src/compiler/20.hir/hir_lowering/_Items/module_import_resolution.spl"
+
+describe "phase memo staged cache root ownership prevention":
+    it "keeps all four staged caches typed as [HirPhaseMemoRoot] rather than bare arrays":
+        val src = file_read(OWNER_FILE)
+        for cache_var in [
+            "var _surface_pending_roots: [HirPhaseMemoRoot] = []",
+            "var _msri_pending_roots: [HirPhaseMemoRoot] = []",
+            "var _priv_base_pending_roots: [HirPhaseMemoRoot] = []",
+            "var _priv_dir_pending_roots: [HirPhaseMemoRoot] = []"
+        ]:
+            expect(src).to_contain(cache_var)
+        for stage_sig in [
+            "fn hir_phase_memo_stage_surface_cache(scope_id: i64, roots: [HirPhaseMemoRoot])",
+            "fn hir_phase_memo_stage_msri_cache(scope_id: i64, roots: [HirPhaseMemoRoot])",
+            "fn hir_phase_memo_stage_priv_base_cache(scope_id: i64, roots: [HirPhaseMemoRoot])",
+            "fn hir_phase_memo_stage_priv_dir_cache(scope_id: i64, roots: [HirPhaseMemoRoot])"
+        ]:
+            expect(src).to_contain(stage_sig)
+        # All four caches promote through hir_phase_memo_promote_roots(roots)
+        expect(src.split("hir_phase_memo_promote_roots(roots)").len()).to_be_greater_than(4)
+
+    it "ensures all four HIR cache owners construct HirPhaseMemoRoot entries at stage sites":
+        val surf_src = file_read(SURFACE_CALLER)
+        expect(surf_src).to_contain("hir_phase_memo_stage_surface_cache(")
+        expect(surf_src).to_contain("HirPhaseMemoRoot.")
+
+        val msri_src = file_read(MSRI_CALLER)
+        expect(msri_src).to_contain("hir_phase_memo_stage_msri_cache(")
+        expect(msri_src).to_contain("HirPhaseMemoRoot.")
+
+        val imp_src = file_read(IMPORT_CALLER)
+        expect(imp_src).to_contain("hir_phase_memo_stage_priv_base_cache(")
+        expect(imp_src).to_contain("hir_phase_memo_stage_priv_dir_cache(")
+        expect(imp_src).to_contain("HirPhaseMemoRoot.")
+
+    it "treats scope_id 0 as promoted and clears matching staged scopes cleanly":
+        expect(hir_phase_memo_surface_scope_promoted(0)).to_equal(true)
+        expect(hir_phase_memo_msri_scope_promoted(0)).to_equal(true)
+        expect(hir_phase_memo_priv_base_scope_promoted(0)).to_equal(true)
+        expect(hir_phase_memo_priv_dir_scope_promoted(0)).to_equal(true)
+
+        val probe_ints: [i64] = [10, 20, 30]
+        val probe_texts: [text] = ["alpha", "beta"]
+        hir_phase_memo_stage_surface_cache(90001, [HirPhaseMemoRoot.Ints(probe_ints)])
+        hir_phase_memo_stage_msri_cache(90002, [HirPhaseMemoRoot.Ints(probe_ints)])
+        hir_phase_memo_stage_priv_base_cache(90003, [HirPhaseMemoRoot.Texts(probe_texts)])
+        hir_phase_memo_stage_priv_dir_cache(90004, [HirPhaseMemoRoot.Texts(probe_texts)])
+
+        expect(hir_phase_memo_surface_scope_promoted(90001)).to_equal(false)
+        expect(hir_phase_memo_msri_scope_promoted(90002)).to_equal(false)
+        expect(hir_phase_memo_priv_base_scope_promoted(90003)).to_equal(false)
+        expect(hir_phase_memo_priv_dir_scope_promoted(90004)).to_equal(false)
+
+        # Clearing a different scope ID is a no-op; clearing the matching scope resets pending state.
+        hir_phase_memo_clear_surface_staging(99999)
+        hir_phase_memo_clear_surface_staging(90001)
+        hir_phase_memo_clear_msri_staging(90002)
+        hir_phase_memo_clear_priv_base_staging(90003)
+        hir_phase_memo_clear_priv_dir_staging(90004)
+
+        # With all four pending scopes cleared, promoting global caches succeeds with no work.
+        expect(hir_phase_memo_promote_global_caches()).to_equal(true)

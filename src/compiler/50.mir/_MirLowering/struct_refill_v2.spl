@@ -29,11 +29,14 @@ use compiler.mir.mir_types.{LocalId, LocalKind, MirType, MirTypeKind, MirConstVa
 use compiler.mir.mir_instruction_support.{MirBinOp, MirCallOrigin, MirOperand, MirOperandKind, mir_operand_copy}
 use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.mir.mir_lowering_stmts.{mir_expr_kind_may_alias_place}
+use compiler.mir.mir_aop_injection.{aop_advices_requested}
 use compiler.mir._MirLowering.returned_struct_free_v1.*
 use compiler.mir._MirLowering.returned_struct_free_structs_v1.*
 use compiler.mir._MirLowering.returned_struct_free_arrays_v1.*
 use compiler.mir._MirLowering.returned_struct_free_objects_v1.*
 use compiler.mir._MirLowering.returned_struct_owner_token_v1.*
+use compiler.mir._MirLowering.struct_param_read_only_v1.{rsf_flatten_block_nodes_v1}
+use compiler.mir._MirLowering.struct_param_harmless_callees_v1.*
 use compiler.mir._MirLowering.function_lowering.*
 use compiler.mir._MirLowering.native_trait_registration.*
 use compiler.mir._MirLoweringStmts.value_copy_resources_v1.*
@@ -3148,6 +3151,539 @@ impl MirLowering:
                     case _: false
             case _: false
 
+    me rsf_disjoint_type_key_v1(ty: HirType, depth: i64 = 0) -> text:
+        """Canonical structural spelling of `ty`, or "" when unknown / generic / Any / trait."""
+        if depth > 8:
+            return ""
+        match ty.kind:
+            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Unit:
+                "#"
+            case HirTypeKind.Ref(inner, _):
+                self.rsf_disjoint_type_key_v1(inner, depth + 1)
+            case HirTypeKind.Named(sym, targs):
+                if targs.len() > 0 or self.bitfield_map.has(sym.id):
+                    return ""
+                if val info = self.symbols.get_symbol_raw(sym.id):
+                    if info.generic_param_count != 0:
+                        return ""
+                    if info.kind == SymbolKind.Struct or info.kind == SymbolKind.Class:
+                        val lk = self.rsf_named_owner_layout_key_v1(ty)
+                        if lk != "":
+                            return "N:" + self.declared_struct_layout_key(lk)
+                        return ""
+                    if info.kind == SymbolKind.Enum:
+                        val ek = self.declared_struct_layout_key(self.composite_layout_key(info))
+                        if ek != "":
+                            return "E:" + ek
+                ""
+            case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem):
+                val ek = self.rsf_disjoint_type_key_v1(elem, depth + 1)
+                if ek == "": "" else: "[" + ek + "]"
+            case HirTypeKind.Dict(k, v):
+                val kk = self.rsf_disjoint_type_key_v1(k, depth + 1)
+                val vk = self.rsf_disjoint_type_key_v1(v, depth + 1)
+                if kk == "" or vk == "": "" else: "{" + kk + ":" + vk + "}"
+            case HirTypeKind.Optional(inner):
+                val ik = self.rsf_disjoint_type_key_v1(inner, depth + 1)
+                if ik == "": "" else: ik + "?"
+            case HirTypeKind.Result(o, e):
+                val ok = self.rsf_disjoint_type_key_v1(o, depth + 1)
+                val ek = self.rsf_disjoint_type_key_v1(e, depth + 1)
+                if ok == "" or ek == "": "" else: "R<" + ok + "," + ek + ">"
+            case HirTypeKind.Tuple(items):
+                var keys: [text] = []
+                for it in items:
+                    val ik = self.rsf_disjoint_type_key_v1(it, depth + 1)
+                    if ik == "":
+                        return ""
+                    keys.push(ik)
+                "(" + keys.join(",") + ")"
+            case _:
+                ""
+
+    me rsf_collect_watched_types_v1(layout: text) -> (bool, Dict<text, bool>):
+        """Collect canonical keys of `layout` and every non-primitive type reachable inside its fields."""
+        var watched: Dict<text, bool> = {}
+        val eff = self.rsf_effective_struct_layout_v1(layout)
+        if eff == "" or not self.struct_field_hir_type.has(eff):
+            return (false, watched)
+        val root_key = "N:" + self.declared_struct_layout_key(eff)
+        watched[root_key] = true
+        var work_layouts: [text] = [eff]
+        var seen_layouts: Dict<text, bool> = {}
+        seen_layouts[eff] = true
+        var wi = 0
+        while wi < work_layouts.len():
+            if wi >= 32:
+                return (false, {})
+            val cur_l = work_layouts[wi]
+            wi = wi + 1
+            if not self.struct_field_hir_type.has(cur_l):
+                return (false, {})
+            val ftypes = self.struct_field_hir_type[cur_l]
+            var fi = 0
+            while fi < ftypes.len():
+                val fty = self.rsf_rebound_field_type_v1(cur_l, fi, ftypes[fi])
+                val fk = self.rsf_disjoint_type_key_v1(fty, 0)
+                if fk == "":
+                    return (false, {})
+                if fk != "#":
+                    watched[fk] = true
+                    val sub_l = self.rsf_named_owner_layout_key_v1(fty)
+                    if sub_l != "" and not seen_layouts.contains_key(sub_l):
+                        seen_layouts[sub_l] = true
+                        work_layouts.push(sub_l)
+                fi = fi + 1
+        (true, watched)
+
+    me rsf_type_may_hold_watched_v1(ty: HirType, watched: Dict<text, bool>, seen: Dict<text, bool>, depth: i64 = 0) -> bool:
+        """True if a value of `ty` could hold or alias any type in `watched`, or if `ty` is unknown."""
+        if depth > 8:
+            return true
+        match ty.kind:
+            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Unit:
+                false
+            case HirTypeKind.Ref(inner, _) | HirTypeKind.Optional(inner) | HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner):
+                val k = self.rsf_disjoint_type_key_v1(ty, 0)
+                if k == "" or watched.contains_key(k):
+                    return true
+                self.rsf_type_may_hold_watched_v1(inner, watched, seen, depth + 1)
+            case HirTypeKind.Dict(k, v):
+                val dk = self.rsf_disjoint_type_key_v1(ty, 0)
+                if dk == "" or watched.contains_key(dk):
+                    return true
+                self.rsf_type_may_hold_watched_v1(k, watched, seen, depth + 1) or self.rsf_type_may_hold_watched_v1(v, watched, seen, depth + 1)
+            case HirTypeKind.Result(o, e):
+                self.rsf_type_may_hold_watched_v1(o, watched, seen, depth + 1) or self.rsf_type_may_hold_watched_v1(e, watched, seen, depth + 1)
+            case HirTypeKind.Tuple(items):
+                for it in items:
+                    if self.rsf_type_may_hold_watched_v1(it, watched, seen, depth + 1):
+                        return true
+                false
+            case HirTypeKind.Named(sym, targs):
+                if targs.len() > 0 or self.bitfield_map.has(sym.id):
+                    return true
+                val k = self.rsf_disjoint_type_key_v1(ty, 0)
+                if k == "" or watched.contains_key(k):
+                    return true
+                if seen.contains_key(k):
+                    return false
+                val lk = self.rsf_named_owner_layout_key_v1(ty)
+                if lk == "" or not self.struct_field_hir_type.has(lk):
+                    return true
+                var next_seen: Dict<text, bool> = {}
+                for sk in seen.keys():
+                    next_seen[sk] = true
+                next_seen[k] = true
+                val ftypes = self.struct_field_hir_type[lk]
+                var fi = 0
+                while fi < ftypes.len():
+                    val fty = self.rsf_rebound_field_type_v1(lk, fi, ftypes[fi])
+                    if self.rsf_type_may_hold_watched_v1(fty, watched, next_seen, depth + 1):
+                        return true
+                    fi = fi + 1
+                false
+            case _:
+                true
+
+    me rsf_disjoint_fn_eligible_v1(fn_def: HirFunction, allow_method: bool) -> bool:
+        """Eligibility gate for type/field-disjoint write analysis (allows `me` instance methods)."""
+        if self.literal_object_release_blocked or aop_advices_requested() > 0:
+            return false
+        if self.global_symbol_ids.contains_key(fn_def.symbol.id):
+            return false
+        if fn_def.is_extern or fn_def.extern_link_name != "" or fn_def.is_static or fn_def.is_async or fn_def.has_suspension or fn_def.is_gpu_kernel or fn_def.is_generic_template:
+            return false
+        if fn_def.type_params.len() != 0 or fn_def.cfg.len() != 0 or fn_def.cold.?:
+            return false
+        if fn_def.is_method:
+            if not allow_method or not rsf_instance_method_name_eligible_v1(fn_def.name):
+                return false
+            if fn_def.params.len() == 0 or fn_def.params[0].name != "self":
+                return false
+            var pi = 1
+            while pi < fn_def.params.len():
+                if fn_def.params[pi].is_mutable:
+                    return false
+                pi = pi + 1
+        else:
+            if fn_def.is_mutable or not rsf_name_eligible_v1(fn_def.name):
+                return false
+            for p in fn_def.params:
+                if p.is_mutable:
+                    return false
+        true
+
+    fn rsf_disjoint_is_same_module_v1(raw_dm: text) -> bool:
+        if raw_dm == "":
+            return true
+        val cur_canon = self.rsf_owner_canon_v1(self.current_module_id)
+        val dm_canon = self.rsf_owner_canon_v1(raw_dm)
+        dm_canon == "" or dm_canon == cur_canon
+
+    me rsf_disjoint_resolve_method_v1(cur_fn: HirFunction, recv: HirExpr, method: text, args: [HirCallArg], resolution: MethodResolution, self_ty_opt: HirType?) -> (HirFunction?, HirType?):
+        val res_ok = match resolution:
+            case MethodResolution.Unresolved | MethodResolution.InstanceMethod(_, _): true
+            case _: false
+        if not res_ok:
+            return (None, None)
+        val rty_opt = self.rsf_disjoint_expr_type_v1(cur_fn, recv, self_ty_opt, 0)
+        if not rty_opt.?:
+            return (None, None)
+        var rty = rty_opt.unwrap()
+        match rty.kind:
+            case HirTypeKind.Ref(inner, _): rty = inner
+            case _: ()
+        match rty.kind:
+            case HirTypeKind.Named(rsym, rargs):
+                if rargs.len() != 0 or self.bitfield_map.has(rsym.id):
+                    return (None, None)
+                val rinfo_opt = self.symbols.get_symbol_raw(rsym.id)
+                if not rinfo_opt.?:
+                    return (None, None)
+                val rinfo = rinfo_opt.unwrap()
+                if (rinfo.kind != SymbolKind.Struct and rinfo.kind != SymbolKind.Class) or rinfo.generic_param_count != 0:
+                    return (None, None)
+                if not self.rsf_disjoint_is_same_module_v1(rinfo.defining_module ?? ""):
+                    return (None, None)
+                val owner_layout = self.rsf_named_owner_layout_key_v1(rty)
+                if owner_layout == "" or self.struct_field_order_conflict_warned.contains(owner_layout):
+                    return (None, None)
+                if self.struct_field_order.has(owner_layout):
+                    for fname in self.struct_field_order[owner_layout]:
+                        if fname == method:
+                            return (None, None)
+                var msid: i64 = -1
+                match resolution:
+                    case MethodResolution.InstanceMethod(_, mid):
+                        msid = mid.id
+                    case MethodResolution.Unresolved:
+                        var mkey = self.struct_owner_method_key(owner_layout, method)
+                        val bare_key = self.struct_owner_method_key(rinfo.name, method)
+                        if (self.struct_method_ambiguous.get(mkey) ?? false) or (self.struct_trait_method_ambiguous.get(mkey) ?? false):
+                            return (None, None)
+                        if (self.struct_method_ambiguous.get(bare_key) ?? false) or (self.struct_trait_method_ambiguous.get(bare_key) ?? false):
+                            return (None, None)
+                        if self.struct_method_syms.contains(mkey):
+                            val ms: SymbolId = self.struct_method_syms[mkey]
+                            msid = ms.id
+                        elif self.struct_method_syms.contains(bare_key):
+                            val ms: SymbolId = self.struct_method_syms[bare_key]
+                            msid = ms.id
+                        elif val found_m = self.symbols.lookup_method_in_type_raw(rsym.id, method):
+                            msid = found_m.id
+                    case _:
+                        return (None, None)
+                if msid < 0:
+                    return (None, None)
+                if val mfn = self.rsf_module_method_v1(msid):
+                    if mfn.params.len() == args.len() + 1 and self.rsf_disjoint_fn_eligible_v1(mfn, true):
+                        return (Some(mfn), Some(rty))
+                (None, None)
+            case _:
+                (None, None)
+
+    me rsf_disjoint_expr_type_v1(cur_fn: HirFunction, expr: HirExpr, self_ty_opt: HirType?, depth: i64 = 0) -> HirType?:
+        if depth > 8:
+            return None
+        match expr.kind:
+            case HirExprKind.IntLit(_, _): return Some(HirType(kind: HirTypeKind.Int(64, true), span: expr.span))
+            case HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _): return Some(HirType(kind: HirTypeKind.Float(64), span: expr.span))
+            case HirExprKind.BoolLit(_): return Some(HirType(kind: HirTypeKind.Bool, span: expr.span))
+            case HirExprKind.CharLit(_): return Some(HirType(kind: HirTypeKind.Char, span: expr.span))
+            case HirExprKind.StringLit(_, _): return Some(HirType(kind: HirTypeKind.Str, span: expr.span))
+            case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                if val sty = self_ty_opt:
+                    if cur_fn.params.len() > 0 and cur_fn.params[0].symbol.id == sym.id and cur_fn.params[0].name == "self":
+                        return Some(sty)
+            case _: ()
+        if val known = self.rsf_place_expr_type_v1(cur_fn, expr, depth):
+            return Some(known)
+        match expr.kind:
+            case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                val (_, _, has_li, li) = self.rsf_find_let_in_block_v1(cur_fn.body, sym.id)
+                if has_li:
+                    return self.rsf_disjoint_expr_type_v1(cur_fn, li, self_ty_opt, depth + 1)
+                None
+            case HirExprKind.Field(base, fname, _):
+                if val base_ty = self.rsf_disjoint_expr_type_v1(cur_fn, base, self_ty_opt, depth + 1):
+                    val layout = self.rsf_named_owner_layout_key_v1(base_ty)
+                    if layout != "" and self.struct_field_order.has(layout) and self.struct_field_hir_type.has(layout):
+                        val fidx = rsf_name_index_v1(self.struct_field_order[layout], fname)
+                        val ftypes = self.struct_field_hir_type[layout]
+                        if fidx >= 0 and fidx < ftypes.len():
+                            return Some(self.rsf_rebound_field_type_v1(layout, fidx, ftypes[fidx]))
+                None
+            case HirExprKind.Index(base, _):
+                if val base_ty = self.rsf_disjoint_expr_type_v1(cur_fn, base, self_ty_opt, depth + 1):
+                    match base_ty.kind:
+                        case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem): return Some(elem)
+                        case HirTypeKind.Dict(_, val_ty): return Some(val_ty)
+                        case _: ()
+                None
+            case HirExprKind.Call(callee, args, targs):
+                if targs.len() > 0:
+                    return None
+                val csid = rsf_bare_symbol_v1(callee)
+                if csid < 0:
+                    return None
+                if val cinfo = self.symbols.get_symbol_raw(csid):
+                    if cinfo.kind == SymbolKind.Struct or cinfo.kind == SymbolKind.Class:
+                        return Some(HirType(kind: HirTypeKind.Named(SymbolId(id: csid), []), span: expr.span))
+                if val cfn = self.rsf_module_function_v1(csid):
+                    if cfn.params.len() == args.len() and self.rsf_disjoint_fn_eligible_v1(cfn, false):
+                        return Some(cfn.return_type)
+                None
+            case HirExprKind.MethodCall(recv, method, args, res):
+                val (mfn_opt, _) = self.rsf_disjoint_resolve_method_v1(cur_fn, recv, method, args, res, self_ty_opt)
+                if val mfn = mfn_opt:
+                    return Some(mfn.return_type)
+                if val rty = self.rsf_disjoint_expr_type_v1(cur_fn, recv, self_ty_opt, depth + 1):
+                    val is_coll_or_str = match rty.kind:
+                        case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Str: true
+                        case _: false
+                    if is_coll_or_str:
+                        if method == "len" or method == "byte_len":
+                            return Some(HirType(kind: HirTypeKind.Int(64, true), span: expr.span))
+                        if method == "is_empty" or method == "contains" or method == "has" or method == "contains_key":
+                            return Some(HirType(kind: HirTypeKind.Bool, span: expr.span))
+                None
+            case HirExprKind.Binary(_, bl, br):
+                if val lt = self.rsf_disjoint_expr_type_v1(cur_fn, bl, self_ty_opt, depth + 1):
+                    if val rt = self.rsf_disjoint_expr_type_v1(cur_fn, br, self_ty_opt, depth + 1):
+                        if rsf_type_is_primitive_scalar_v1(lt) and rsf_type_is_primitive_scalar_v1(rt):
+                            return Some(lt)
+                None
+            case HirExprKind.Unary(_, inner):
+                if val it = self.rsf_disjoint_expr_type_v1(cur_fn, inner, self_ty_opt, depth + 1):
+                    if rsf_type_is_primitive_scalar_v1(it):
+                        return Some(it)
+                None
+            case _:
+                None
+
+    me rsf_expr_is_disjoint_scalar_v1(cur_fn: HirFunction, expr: HirExpr) -> bool:
+        if val ty = self.rsf_disjoint_expr_type_v1(cur_fn, expr, None, 0):
+            return rsf_type_is_primitive_scalar_v1(ty)
+        false
+
+    me rsf_disjoint_check_assign_target_v1(cur_fn: HirFunction, target: HirExpr, self_ty_opt: HirType?, watched: Dict<text, bool>, param_ids: Dict<i64, bool>) -> bool:
+        """True when storing into `target` cannot write any watched record or any slot that may hold one."""
+        var place = target
+        var stepped = false
+        var steps = 0
+        while steps < 16:
+            steps = steps + 1
+            match place.kind:
+                case HirExprKind.Field(base, _, _) | HirExprKind.Index(base, _) | HirExprKind.TupleIndex(base, _):
+                    val base_ty_opt = self.rsf_disjoint_expr_type_v1(cur_fn, base, self_ty_opt, 0)
+                    val place_ty_opt = self.rsf_disjoint_expr_type_v1(cur_fn, place, self_ty_opt, 0)
+                    if not base_ty_opt.? or not place_ty_opt.?:
+                        return false
+                    val base_key = self.rsf_disjoint_type_key_v1(base_ty_opt.unwrap(), 0)
+                    if base_key == "" or watched.contains_key(base_key):
+                        return false
+                    if self.rsf_type_may_hold_watched_v1(place_ty_opt.unwrap(), watched, {}, 0):
+                        return false
+                    place = base
+                    stepped = true
+                case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                    if self.global_symbol_ids.contains_key(sym.id):
+                        val gty_opt = self.rsf_disjoint_expr_type_v1(cur_fn, place, self_ty_opt, 0)
+                        if not gty_opt.? or self.rsf_type_may_hold_watched_v1(gty_opt.unwrap(), watched, {}, 0):
+                            return false
+                    elif not stepped:
+                        val rty_opt = self.rsf_disjoint_expr_type_v1(cur_fn, place, self_ty_opt, 0)
+                        if not rty_opt.? or self.rsf_type_may_hold_watched_v1(rty_opt.unwrap(), watched, {}, 0):
+                            return false
+                    return true
+                case _:
+                    return false
+        false
+
+    me rsf_disjoint_builtin_method_ok_v1(cur_fn: HirFunction, recv: HirExpr, method: text, self_ty_opt: HirType?, watched: Dict<text, bool>, param_ids: Dict<i64, bool>) -> bool:
+        val rty_opt = self.rsf_disjoint_expr_type_v1(cur_fn, recv, self_ty_opt, 0)
+        if not rty_opt.?:
+            return false
+        val rty = rty_opt.unwrap()
+        val is_container = match rty.kind:
+            case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _): true
+            case _: false
+        if is_container:
+            if method == "len" or method == "is_empty" or method == "contains" or method == "has" or method == "contains_key" or method == "index_of":
+                return true
+            if method == "push" or method == "pop" or method == "clear" or method == "set" or method == "insert" or method == "remove" or method == "delete" or method == "reverse" or method == "sort":
+                val rkey = self.rsf_disjoint_type_key_v1(rty, 0)
+                if rkey == "" or watched.contains_key(rkey):
+                    return false
+                if self.rsf_type_may_hold_watched_v1(rty, watched, {}, 0):
+                    return false
+                val recv_is_place = match recv.kind:
+                    case HirExprKind.Field(_, _, _) | HirExprKind.Index(_, _) | HirExprKind.TupleIndex(_, _): true
+                    case _: false
+                if recv_is_place and not self.rsf_disjoint_check_assign_target_v1(cur_fn, recv, self_ty_opt, watched, param_ids):
+                    return false
+                return true
+            return false
+        if rsf_type_is_scalar_char_or_str_v2(rty):
+            return method == "len" or method == "byte_len" or method == "is_empty" or method == "abs" or method == "min" or method == "max" or method == "clamp" or method == "trim" or method == "starts_with" or method == "ends_with" or method == "contains" or method == "find" or method == "index_of"
+        false
+
+    me rsf_call_leaves_layout_alone_v1(caller_fn: HirFunction, call_expr: HirExpr, watched_layout: text) -> bool:
+        """True when `call_expr` and its transitive callee closure provably write neither any
+        record of `watched_layout` (or nested types inside it) nor any slot/container that can
+        hold one. Fails closed on extern, imported, generic, indirect, trait, Any, or unknown calls."""
+        if self.literal_object_release_blocked or aop_advices_requested() > 0:
+            return false
+        val (ok_w, watched) = self.rsf_collect_watched_types_v1(watched_layout)
+        if not ok_w:
+            return false
+        var q_fns: [HirFunction] = []
+        var q_has_self: [bool] = []
+        var q_self_ty: [HirType] = []
+        var seen_sids: Dict<i64, bool> = {}
+        match call_expr.kind:
+            case HirExprKind.MethodCall(recv, method, args, res):
+                val (mfn_opt, mself_opt) = self.rsf_disjoint_resolve_method_v1(caller_fn, recv, method, args, res, None)
+                if val mfn = mfn_opt:
+                    if self.rsf_type_may_hold_watched_v1(mfn.return_type, watched, {}, 0):
+                        return false
+                    seen_sids[mfn.symbol.id] = true
+                    q_fns.push(mfn)
+                    q_has_self.push(mself_opt.?)
+                    q_self_ty.push(mself_opt ?? rsf_dummy_type_v1())
+                else:
+                    var caller_pids: Dict<i64, bool> = {}
+                    for cp in caller_fn.params:
+                        caller_pids[cp.symbol.id] = true
+                    return self.rsf_disjoint_builtin_method_ok_v1(caller_fn, recv, method, None, watched, caller_pids)
+            case HirExprKind.Call(callee, args, targs):
+                if targs.len() > 0:
+                    return false
+                val csid = rsf_bare_symbol_v1(callee)
+                if csid < 0 or self.global_symbol_ids.contains_key(csid):
+                    return false
+                if val cinfo = self.symbols.get_symbol_raw(csid):
+                    if cinfo.kind == SymbolKind.Struct or cinfo.kind == SymbolKind.Class:
+                        return true
+                    if cinfo.kind != SymbolKind.Function or cinfo.generic_param_count != 0 or cinfo.builtin_method_tag != BUILTIN_METHOD_NONE:
+                        return false
+                    if not self.rsf_disjoint_is_same_module_v1(cinfo.defining_module ?? ""):
+                        return false
+                else:
+                    return false
+                val cfn_opt = self.rsf_module_function_v1(csid)
+                if not cfn_opt.?:
+                    return false
+                val cfn = cfn_opt.unwrap()
+                if cfn.params.len() != args.len() or not self.rsf_disjoint_fn_eligible_v1(cfn, false):
+                    return false
+                if self.rsf_type_may_hold_watched_v1(cfn.return_type, watched, {}, 0):
+                    return false
+                seen_sids[cfn.symbol.id] = true
+                q_fns.push(cfn)
+                q_has_self.push(false)
+                q_self_ty.push(rsf_dummy_type_v1())
+            case _:
+                return false
+        var qi = 0
+        while qi < q_fns.len():
+            val cur_fn = q_fns[qi]
+            val cur_self_opt: HirType? = if q_has_self[qi]: Some(q_self_ty[qi]) else: None
+            qi = qi + 1
+            val (all_nodes, ok_flat) = rsf_flatten_block_nodes_v1(cur_fn.body, 512)
+            if not ok_flat:
+                return false
+            var param_ids: Dict<i64, bool> = {}
+            var bound: Dict<i64, bool> = {}
+            for p in cur_fn.params:
+                param_ids[p.symbol.id] = true
+                bound[p.symbol.id] = true
+            var ni = 0
+            while ni < all_nodes.len():
+                val node = all_nodes[ni]
+                ni = ni + 1
+                match node:
+                    case HirNode.Type_(_): ()
+                    case HirNode.Pattern(_): ()
+                    case HirNode.Stmt(st):
+                        match st.kind:
+                            case HirStmtKind.Let(lsym, _, _):
+                                bound[lsym.id] = true
+                            case HirStmtKind.Expr(_) | HirStmtKind.Block(_): ()
+                            case HirStmtKind.Assign(target, op, value):
+                                if not self.rsf_disjoint_check_assign_target_v1(cur_fn, target, cur_self_opt, watched, param_ids):
+                                    return false
+                                if op.?:
+                                    val tty = self.rsf_disjoint_expr_type_v1(cur_fn, target, cur_self_opt, 0)
+                                    val vty = self.rsf_disjoint_expr_type_v1(cur_fn, value, cur_self_opt, 0)
+                                    if not tty.? or not vty.? or not rsf_type_is_primitive_scalar_v1(tty.unwrap()) or not rsf_type_is_primitive_scalar_v1(vty.unwrap()):
+                                        return false
+                            case _:
+                                return false
+                    case HirNode.Expr(e):
+                        match e.kind:
+                            case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) | HirExprKind.BoolLit(_) | HirExprKind.CharLit(_) | HirExprKind.NilLit | HirExprKind.Var(_) | HirExprKind.NamedVar(_, _) | HirExprKind.Field(_, _, _) | HirExprKind.Index(_, _) | HirExprKind.TupleIndex(_, _) | HirExprKind.TupleLit(_) | HirExprKind.ArrayLit(_, _) | HirExprKind.ArrayRepeat(_, _, _) | HirExprKind.DictLit(_, _, _) | HirExprKind.StructLit(_, _) | HirExprKind.If(_, _, _) | HirExprKind.IfChain(_, _) | HirExprKind.Block(_) | HirExprKind.While(_, _, _) | HirExprKind.Loop(_, _) | HirExprKind.Return(_) | HirExprKind.Break(_, _) | HirExprKind.Continue(_) | HirExprKind.Cast(_, _):
+                                ()
+                            case HirExprKind.For(vsym, _, _, _):
+                                bound[vsym.id] = true
+                            case HirExprKind.StringLit(_, interp):
+                                if interp.?:
+                                    return false
+                            case HirExprKind.Binary(_, bl, br):
+                                val lt = self.rsf_disjoint_expr_type_v1(cur_fn, bl, cur_self_opt, 0)
+                                val rt = self.rsf_disjoint_expr_type_v1(cur_fn, br, cur_self_opt, 0)
+                                if not lt.? or not rt.? or not rsf_type_is_scalar_char_or_str_v2(lt.unwrap()) or not rsf_type_is_scalar_char_or_str_v2(rt.unwrap()):
+                                    return false
+                            case HirExprKind.Unary(_, inner):
+                                val it = self.rsf_disjoint_expr_type_v1(cur_fn, inner, cur_self_opt, 0)
+                                if not it.? or not rsf_type_is_primitive_scalar_v1(it.unwrap()):
+                                    return false
+                            case HirExprKind.Call(ce, cargs, ctargs):
+                                if ctargs.len() > 0:
+                                    return false
+                                val csid = rsf_bare_symbol_v1(ce)
+                                if csid < 0 or bound.contains_key(csid) or self.global_symbol_ids.contains_key(csid):
+                                    return false
+                                if val cinfo = self.symbols.get_symbol_raw(csid):
+                                    if cinfo.kind == SymbolKind.Struct or cinfo.kind == SymbolKind.Class:
+                                        ()
+                                    elif cinfo.kind == SymbolKind.Function and cinfo.generic_param_count == 0 and cinfo.builtin_method_tag == BUILTIN_METHOD_NONE and self.rsf_disjoint_is_same_module_v1(cinfo.defining_module ?? ""):
+                                        val next_opt = self.rsf_module_function_v1(csid)
+                                        if not next_opt.?:
+                                            return false
+                                        val next_fn = next_opt.unwrap()
+                                        if next_fn.params.len() != cargs.len() or not self.rsf_disjoint_fn_eligible_v1(next_fn, false):
+                                            return false
+                                        if not seen_sids.contains_key(next_fn.symbol.id):
+                                            if q_fns.len() >= 32:
+                                                return false
+                                            seen_sids[next_fn.symbol.id] = true
+                                            q_fns.push(next_fn)
+                                            q_has_self.push(false)
+                                            q_self_ty.push(rsf_dummy_type_v1())
+                                    else:
+                                        return false
+                                else:
+                                    return false
+                            case HirExprKind.MethodCall(mr, mm, margs, mres):
+                                val (mfn_opt, mself_opt) = self.rsf_disjoint_resolve_method_v1(cur_fn, mr, mm, margs, mres, cur_self_opt)
+                                if val mfn = mfn_opt:
+                                    if not seen_sids.contains_key(mfn.symbol.id):
+                                        if q_fns.len() >= 32:
+                                            return false
+                                        seen_sids[mfn.symbol.id] = true
+                                        q_fns.push(mfn)
+                                        q_has_self.push(mself_opt.?)
+                                        q_self_ty.push(mself_opt ?? rsf_dummy_type_v1())
+                                elif not self.rsf_disjoint_builtin_method_ok_v1(cur_fn, mr, mm, cur_self_opt, watched, param_ids):
+                                    return false
+                            case _:
+                                return false
+                    case _:
+                        return false
+        true
+
     me rsf_reads_end_before_writes_v1(fn_: HirFunction, blk: HirBlock, stmt_index: i64, sid: i64, layout: text, ix: RsfBodyIndexV1) -> bool:
         """`val m = xs[i]` needs no copy of the record: every mention of `m` reads a number or bool field of it, and
         nothing that runs between the `Let` and the last of them can write or release a record. What follows the last
@@ -3202,11 +3738,15 @@ impl MirLowering:
                             if not around and self.rsf_place_expr_type_v1(fn_, expr).is_none() and not self.rsf_plain_number_v1(fn_, ix, expr, sid):
                                 return false
                         case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) | HirExprKind.BoolLit(_): ()
-                        case HirExprKind.Binary(_, _, _):
+                        case HirExprKind.Binary(_, b_left, b_right):
                             if not around:
-                                if not self.rsf_plain_number_v1(fn_, ix, expr, sid):
+                                if self.rsf_plain_number_v1(fn_, ix, expr, sid):
+                                    skip = true
+                                elif not self.rsf_expr_is_disjoint_scalar_v1(fn_, b_left) or not self.rsf_expr_is_disjoint_scalar_v1(fn_, b_right):
                                     return false
-                                skip = true
+                        case HirExprKind.Unary(_, u_inner):
+                            if not around and not self.rsf_expr_is_disjoint_scalar_v1(fn_, u_inner):
+                                return false
                         case HirExprKind.Index(base, _):
                             var plain_list = false
                             if val held = self.rsf_place_expr_type_v1(fn_, base):
@@ -3216,7 +3756,12 @@ impl MirLowering:
                             if not plain_list:
                                 return false
                             if around and ix.end[i] > stop: stop = ix.end[i]
-                        case HirExprKind.Call(_, _, _) | HirExprKind.MethodCall(_, _, _, _) | HirExprKind.StringLit(_, _):
+                        case HirExprKind.Call(_, _, _) | HirExprKind.MethodCall(_, _, _, _):
+                            if not around:
+                                if not self.rsf_call_leaves_layout_alone_v1(fn_, expr, layout):
+                                    return false
+                            if ix.end[i] > stop: stop = ix.end[i]
+                        case HirExprKind.StringLit(_, _):
                             if not around and ix.end[i] != i + 1:
                                 return false
                             if ix.end[i] > stop: stop = ix.end[i]
