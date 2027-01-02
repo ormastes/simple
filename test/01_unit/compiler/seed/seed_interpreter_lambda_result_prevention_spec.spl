@@ -1,0 +1,89 @@
+# Prevention spec for seed_interpreter_lambda_result_not_converted_2026-12-31.
+#
+# Verifies lambda declared return type conversion across all interpreter
+# invocation paths: direct calls, early `return` inside control blocks,
+# struct-field lambdas, pipe-forward `|>`, collection HOFs (`map`, `reduce`,
+# `dict.map_values`, `tuple.map`), Option/Result/primitive HOFs (`Option.map`,
+# `Option.unwrap_or_else`, `Result.map`, `int.times`, `bool.then_else`),
+# optional numeric payloads (`f64?`, `u8?`, `Option<i64>`), signed/unsigned/
+# float widths (`i8`, `i32`, `u8`, `u16`, `f32`, `f64`), tuples, and parameter
+# defaults.
+
+use std.spec.{describe, it, expect}
+
+struct Ops:
+    to_f: fn(i64) -> f64
+    to_u8: fn(i64) -> u8
+    to_opt: fn(i64) -> i64?
+
+describe "Seed interpreter lambda declared result prevention":
+    it "converts numeric widths, floats, optionals, and tuples on direct calls":
+        val f_u16 = fn(x: i64) -> u16: x
+        val f_i8 = fn(x: i64) -> i8: x
+        val f_i32 = fn(x: i64) -> i32: x
+        val f_f32 = fn(x: i64) -> f32: x
+        val f_f64_opt = fn(x: i64) -> f64?: x
+        val f_u8_opt = fn(x: i64) -> u8?: x
+        val f_opt_gen = fn(x: i64) -> Option<i64>: x
+        val f_pair = fn(x: i64) -> (i64, f64): (x, 2)
+        val f_def = fn(x: i64 = 2) -> f64: x
+        expect("{f_u16(65537)}").to_equal("1")
+        expect("{f_i8(128)}").to_equal("-128")
+        expect("{f_i32(4294967297)}").to_equal("1")
+        expect("{f_f32(7)}").to_equal("7.0")
+        expect("{f_f64_opt(3):?}").to_equal("Option::Some(3.0)")
+        expect("{f_u8_opt(259):?}").to_equal("Option::Some(3)")
+        expect("{f_opt_gen(5):?}").to_equal("Option::Some(5)")
+        expect("{f_pair(5).0}|{f_pair(5).1}").to_equal("5|2.0")
+        expect("{f_def()}").to_equal("2.0")
+
+    it "converts lambda results across collection and tuple HOFs":
+        val mf = [1, 2].map(fn(x: i64) -> f64: x)
+        val mu = [259, 513].map(fn(x: i64) -> u8: x)
+        val mo = [5, 6].map(fn(x: i64) -> i64?: x)
+        val red = [1, 2, 3].reduce(0.0, fn(acc: f64, x: i64) -> f64: acc + x)
+        val tup = (1, 2).map(fn(x: i64) -> f64: x)
+        val d = {"a": 3}.map_values(fn(v: i64) -> f64: v)
+        expect("{mf[0]}|{mf[1]}").to_equal("1.0|2.0")
+        expect("{mu[0]}|{mu[1]}").to_equal("3|1")
+        expect("{mo[0]:?}|{mo[1]:?}").to_equal("Option::Some(5)|Option::Some(6)")
+        expect("{red}").to_equal("6.0")
+        expect("{tup.0}|{tup.1}").to_equal("1.0|2.0")
+        expect("{d["a"]}").to_equal("3.0")
+
+    it "converts lambda results across Option, Result, primitive HOFs, pipe, and struct fields":
+        val om = Some(7).map(fn(x: i64) -> f64: x)
+        val oe = None.unwrap_or_else(fn() -> f64: 9)
+        val rm = Ok(7).map(fn(x: i64) -> f64: x)
+        val piped = 9 |> fn(x: i64) -> f64: x
+        val times_f = 3.times(fn(i: i64) -> f64: i)
+        val then_f = true.then_else(fn() -> f64: 4, fn() -> f64: 0)
+        val ops = Ops(
+            to_f: fn(x: i64) -> f64: x,
+            to_u8: fn(x: i64) -> u8: x,
+            to_opt: fn(x: i64) -> i64?: x
+        )
+        expect("{om}").to_equal("Option::Some(7.0)")
+        expect("{oe}").to_equal("9.0")
+        expect("{rm}").to_equal("Result::Ok(7.0)")
+        expect("{piped}").to_equal("9.0")
+        expect("{times_f[0]}|{times_f[2]}").to_equal("0.0|2.0")
+        expect("{then_f}").to_equal("4.0")
+        expect("{ops.to_f(4)}|{ops.to_u8(260)}|{ops.to_opt(5):?}").to_equal("4.0|4|Option::Some(5)")
+
+    it "converts early returns inside multi-line lambda bodies":
+        val early_f = fn(x: i64) -> f64:
+            if x > 1:
+                return x
+            0
+        val early_u8 = fn(x: i64) -> u8:
+            if x > 1:
+                return x
+            0
+        val early_opt = fn(x: i64) -> f64?:
+            if x > 1:
+                return x
+            nil
+        expect("{early_f(3)}|{early_f(0)}").to_equal("3.0|0.0")
+        expect("{early_u8(259)}|{early_u8(0)}").to_equal("3|0")
+        expect("{early_opt(3):?}|{early_opt(0):?}").to_equal("Option::Some(3.0)|Option::None")

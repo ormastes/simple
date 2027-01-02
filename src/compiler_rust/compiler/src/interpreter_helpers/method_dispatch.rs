@@ -624,6 +624,7 @@ pub(crate) fn call_method_on_value_with_args(
                             )?;
                             let val = super::lambda_body::eval_lambda_body(
                                 body,
+                                params.return_type(),
                                 &mut local_env,
                                 _functions,
                                 _classes,
@@ -678,6 +679,7 @@ pub(crate) fn call_method_on_value_with_args(
                             )?;
                             let val = super::lambda_body::eval_lambda_body(
                                 body,
+                                params.return_type(),
                                 &mut local_env,
                                 _functions,
                                 _classes,
@@ -736,6 +738,7 @@ pub(crate) fn call_method_on_value_with_args(
                             )?;
                             let val = super::lambda_body::eval_lambda_body(
                                 body,
+                                params.return_type(),
                                 &mut local_env,
                                 _functions,
                                 _classes,
@@ -820,6 +823,7 @@ pub(crate) fn call_method_on_value_with_args(
                             )?;
                             let val = super::lambda_body::eval_lambda_body(
                                 body,
+                                params.return_type(),
                                 &mut local_env,
                                 _functions,
                                 _classes,
@@ -874,6 +878,7 @@ pub(crate) fn call_method_on_value_with_args(
                             )?;
                             let val = super::lambda_body::eval_lambda_body(
                                 body,
+                                params.return_type(),
                                 &mut local_env,
                                 _functions,
                                 _classes,
@@ -1380,6 +1385,7 @@ pub(crate) fn call_method_on_value_with_args(
                     )?;
                     return super::lambda_body::eval_lambda_body(
                         body,
+                        params.return_type(),
                         &mut local_env,
                         _functions,
                         _classes,

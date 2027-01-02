@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use crate::error::CompileError;
 use crate::value::{Env, LambdaParams, Value};
-use simple_parser::ast::{Block, ClassDef, Expr, FunctionDef};
+use simple_parser::ast::{Block, ClassDef, Expr, FunctionDef, Type};
 
 use super::super::{evaluate_expr, Control, Enums, ImplMethods};
 
@@ -47,7 +47,7 @@ pub(crate) fn bind_lambda_params(
         let val = match (args.get(i), params.default_of(i)) {
             (Some(arg), _) => arg.clone(),
             (None, Some(default)) => {
-                eval_lambda_body(default, &mut local_env, functions, classes, enums, impl_methods)?
+                eval_lambda_body(default, None, &mut local_env, functions, classes, enums, impl_methods)?
             }
             (None, None) => Value::Nil,
         };
@@ -56,17 +56,130 @@ pub(crate) fn bind_lambda_params(
     Ok(local_env)
 }
 
+fn coerce_lambda_value_for_type(value: Value, ty: &Type) -> Value {
+    let resolved = crate::interpreter::resolve_declared_type_alias(ty);
+    let mut ty = &resolved;
+    while let Type::Capability { inner, .. } = ty {
+        ty = inner.as_ref();
+    }
+    let result = crate::interpreter::coerce_to_declared_signed_type(value, Some(ty));
+    let result = crate::interpreter::coerce_to_declared_unsigned(result, Some(ty));
+    let result = crate::interpreter::coerce_to_declared_float(result, Some(ty));
+    match ty {
+        Type::Tuple(_) | Type::Array { .. } => crate::interpreter::coerce_to_declared_type(result, Some(ty)),
+        Type::Generic { name, args } if matches!(name.as_str(), "Dict" | "HashMap") && args.len() == 2 => {
+            crate::interpreter::coerce_to_declared_type(result, Some(ty))
+        }
+        Type::Simple(name) if name == "text" && matches!(result, Value::Symbol(_)) => {
+            crate::interpreter::coerce_to_declared_type(result, Some(ty))
+        }
+        _ => result,
+    }
+}
+
+/// Convert a lambda's evaluated return value to its declared return type
+/// (`fn(...) -> RetType: ...`), matching named-function return semantics in
+/// `interpreter_call/core/function_exec.rs`:
+/// - `-> T?` / `-> Option<T>` (except `any?`): wrap non-Option values in
+///   `Option::Some(...)` and `nil` in `Option::None`, then coerce the payload.
+/// - Concrete non-optional `-> T`: unwrap single-layer `Option::Some(v)` -> `v`.
+/// - Numeric/composite coercions: signed/unsigned width wrap, int->float /
+///   f64<->f32, tuple/array/dict element coercion, symbol->text.
+/// Bug: `seed_interpreter_lambda_result_not_converted_2026-12-31`.
+pub(crate) fn convert_lambda_return_value(value: Value, return_type: Option<&Type>) -> Value {
+    let Some(raw_ty) = return_type else {
+        return value;
+    };
+    let resolved = crate::interpreter::resolve_declared_type_alias(raw_ty);
+    let mut ty = &resolved;
+    while let Type::Capability { inner, .. } = ty {
+        ty = inner.as_ref();
+    }
+    let optional_inner = match ty {
+        Type::Optional(inner) => Some(inner.as_ref()),
+        Type::Generic { name, args }
+            if (name == "Option" || name == "Optional") && args.len() == 1 =>
+        {
+            Some(&args[0])
+        }
+        _ => None,
+    };
+    if let Some(inner) = optional_inner {
+        let inner_is_any = matches!(inner, Type::Simple(name) if name == "any" || name == "Any");
+        if inner_is_any {
+            return value;
+        }
+        return match value {
+            Value::Enum {
+                enum_name,
+                variant,
+                payload: Some(payload),
+            } if enum_name == "Option" => Value::Enum {
+                enum_name,
+                variant,
+                payload: Some(Box::new(coerce_lambda_value_for_type(*payload, inner))),
+            },
+            Value::Enum { ref enum_name, .. } if enum_name == "Option" => value,
+            Value::Nil => Value::Enum {
+                enum_name: "Option".to_string(),
+                variant: "None".to_string(),
+                payload: None,
+            },
+            other => {
+                let coerced = coerce_lambda_value_for_type(other, inner);
+                crate::interpreter::note_enum_payload_function(
+                    "lambda-return-some-wrap",
+                    "Option",
+                    "Some",
+                    0,
+                    &coerced,
+                );
+                Value::Enum {
+                    enum_name: "Option".to_string(),
+                    variant: "Some".to_string(),
+                    payload: Some(Box::new(coerced)),
+                }
+            }
+        };
+    }
+    let unwrapped = if let Value::Enum {
+        ref enum_name,
+        ref variant,
+        ref payload,
+    } = value
+    {
+        if enum_name == "Option"
+            && variant == "Some"
+            && crate::interpreter::interpreter_call::return_type_unwraps_option_some(ty)
+        {
+            match payload {
+                Some(inner) => (**inner).clone(),
+                None => value,
+            }
+        } else {
+            value
+        }
+    } else {
+        value
+    };
+    coerce_lambda_value_for_type(unwrapped, ty)
+}
+
 /// Evaluate a lambda body in `env`, forcing a multi-line (`DoBlock` /
-/// `UnsafeBlock`) body instead of reifying it into a `Value::BlockClosure`.
+/// `UnsafeBlock`) body instead of reifying it into a `Value::BlockClosure`,
+/// and converting the result to the lambda's declared `return_type` if present.
+#[allow(clippy::too_many_arguments)] // reason: interpreter context plus optional declared return type
 pub(crate) fn eval_lambda_body(
     body: &Expr,
+    return_type: Option<&Type>,
     env: &mut Env,
     functions: &mut HashMap<String, Arc<FunctionDef>>,
     classes: &mut HashMap<String, Arc<ClassDef>>,
     enums: &Enums,
     impl_methods: &ImplMethods,
 ) -> Result<Value, CompileError> {
-    let _expected_target_guard = crate::interpreter::push_expected_target_type(None);
+    let _fn_return_guard = crate::interpreter::push_current_fn_return_type(return_type.cloned());
+    let _expected_target_guard = crate::interpreter::push_expected_target_type(return_type.cloned());
     let nodes = match body {
         Expr::DoBlock(nodes) | Expr::UnsafeBlock(nodes, _) => nodes,
         _ => {
@@ -75,7 +188,7 @@ pub(crate) fn eval_lambda_body(
                 other => other,
             };
             crate::interpreter::interpreter_call::publish_live_bound_globals(env);
-            return res;
+            return res.map(|v| convert_lambda_return_value(v, return_type));
         }
     };
     let block = Block {
@@ -90,18 +203,19 @@ pub(crate) fn eval_lambda_body(
             }
             Err(CompileError::ArmReturn(v)) => {
                 crate::interpreter::interpreter_call::publish_live_bound_globals(env);
-                return Ok(*v);
+                return Ok(convert_lambda_return_value(*v, return_type));
             }
             Err(err) => return Err(err),
         };
-    match flow {
+    let raw = match flow {
         // A `return` (bare or valued) inside a lambda body leaves THIS lambda,
         // yielding its value (Nil for bare `return`) to the collection/caller,
         // matching `exec_lambda_impl` and the Cranelift JIT.
         // (`TryError` still propagates via `?` above.)
-        Control::Return(v) => Ok(v),
-        _ => Ok(last_val.unwrap_or(Value::Nil)),
-    }
+        Control::Return(v) => v,
+        _ => last_val.unwrap_or(Value::Nil),
+    };
+    Ok(convert_lambda_return_value(raw, return_type))
 }
 
 #[cfg(test)]
@@ -133,7 +247,7 @@ mod tests {
             return_node(None),
             Node::Expression(Expr::Bool(true)),
         ]);
-        let res = eval_lambda_body(&body, &mut env, &mut functions, &mut classes, &enums, &impl_methods);
+        let res = eval_lambda_body(&body, None, &mut env, &mut functions, &mut classes, &enums, &impl_methods);
         assert_eq!(res.expect("bare return in lambda must not escape enclosing fn"), Value::Nil);
     }
 
@@ -160,7 +274,7 @@ mod tests {
             }),
             Node::Expression(Expr::Bool(false)),
         ]);
-        let res = eval_lambda_body(&body, &mut env, &mut functions, &mut classes, &enums, &impl_methods);
+        let res = eval_lambda_body(&body, None, &mut env, &mut functions, &mut classes, &enums, &impl_methods);
         assert_eq!(res.expect("valued return in lambda must return from lambda"), Value::Bool(true));
     }
 
@@ -178,7 +292,7 @@ mod tests {
             then_branch: Box::new(Expr::DoBlock(vec![return_node(Some(Expr::Integer(42)))])),
             else_branch: Some(Box::new(Expr::Integer(0))),
         };
-        let res = eval_lambda_body(&body, &mut env, &mut functions, &mut classes, &enums, &impl_methods);
+        let res = eval_lambda_body(&body, None, &mut env, &mut functions, &mut classes, &enums, &impl_methods);
         assert_eq!(res.expect("arm return in lambda must return from lambda"), Value::Int(42));
     }
 }
