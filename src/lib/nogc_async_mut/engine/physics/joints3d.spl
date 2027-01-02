@@ -1755,9 +1755,12 @@ impl JointSet3D:
     me motor_row_at_start(i: i64, dt: f64) -> i64:
         val j = self.joints[i]
         val does = self.motor_row(j, dt)
-        if does != DRIVE_MOTOR or j.keeps_up or j.drive == 0.0: return does
+        # One that pressed on a stop may have been let go.
+        if does != DRIVE_MOTOR or j.keeps_up or j.stop != 0.0: return does
         val most = j.max_torque * dt
-        self.drive_left[i] = (if j.drive > 0.0: most else: 0.0 - most) - j.drive - j.move_drive / dt
+        val now = j.drive + j.move_drive / dt
+        if math_abs(now) < 0.999999 * most: return does
+        self.drive_left[i] = (if now > 0.0: most else: 0.0 - most) - now
         DRIVE_FULL
 
     fn motor_row(j: SolverJoint3D, dt: f64) -> i64:
@@ -1835,13 +1838,13 @@ impl JointSet3D:
                 val x = self.rows.gain[self.rows.first_row[i] + 5]
                 self.drive_left[i] = 0.0
                 # A motor that runs into a stop presses with all it has, and the stop gives
-                # the rest.
+                # the rest. One that is pushed onto it resists as well as it can.
                 val most = if moving and not j.keeps_up: 0.0 else: j.max_torque * unit
                 val moved = if moving: 0.0 else: j.move_drive / self.last_dt
                 val sum = x + moved + (if moving: j.move_stop + j.move_drive else: j.stop + j.drive)
                 val motor = if does == DRIVE_LOW and j.low == j.high: (if moving: j.move_drive else: j.drive + moved)
-                    elif does == DRIVE_LOW: 0.0 - most
-                    elif does == DRIVE_HIGH: most
+                    elif does == DRIVE_LOW and j.speed < 0.0 and not j.keeps_up: 0.0 - most
+                    elif does == DRIVE_HIGH and j.speed > 0.0 and not j.keeps_up: most
                     else: clamp(sum, 0.0 - most, most)
                 if moving:
                     j.move_drive = motor
