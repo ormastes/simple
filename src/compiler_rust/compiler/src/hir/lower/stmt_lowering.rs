@@ -4023,13 +4023,16 @@ impl Lowerer {
                     self.reject_scalar_for_struct_slot(target.ty, &value, "the assignment target", Some(ctx))?;
                 }
                 let value = if compound_assign_binop(assign.op).is_none()
-                    && matches!(target.kind, HirExprKind::Index { .. })
-                    && matches!(
-                        target.ty,
-                        TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::U8 | TypeId::U16 | TypeId::U32
-                    )
-                    && value.ty != target.ty
-                    && Self::is_numeric_type_id(value.ty)
+                    && ((matches!(value.ty, TypeId::F32 | TypeId::F64)
+                        && Self::is_numeric_type_id(target.ty)
+                        && !matches!(target.ty, TypeId::F32 | TypeId::F64))
+                        || (matches!(target.kind, HirExprKind::Index { .. })
+                            && matches!(
+                                target.ty,
+                                TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::U8 | TypeId::U16 | TypeId::U32
+                            )
+                            && value.ty != target.ty
+                            && Self::is_numeric_type_id(value.ty)))
                 {
                     HirExpr {
                         kind: HirExprKind::Cast {
