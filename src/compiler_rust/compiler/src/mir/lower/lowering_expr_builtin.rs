@@ -917,6 +917,35 @@ impl<'a> MirLowerer<'a> {
             return Ok(unboxed);
         }
 
+        // Special handling for send (actor message send: box scalar payloads
+        // so rt_actor_send always receives a valid tagged RuntimeValue).
+        if name == "send" && args.len() == 2 {
+            let actor_reg = self.lower_expr(&args[0])?;
+            let message_reg = self.lower_expr(&args[1])?;
+            let boxed_msg = self.box_arg_for_any_param(message_reg, &args[1])?;
+            return self.with_func(|func, current_block| {
+                let dest = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::ActorSend {
+                    actor: actor_reg,
+                    message: boxed_msg,
+                });
+                // send returns nil (tagged RuntimeValue::NIL = 3)
+                block.instructions.push(MirInst::ConstInt { dest, value: 3 });
+                dest
+            });
+        }
+
+        // Special handling for recv (actor mailbox receive -> tagged RuntimeValue)
+        if name == "recv" && args.is_empty() {
+            return self.with_func(|func, current_block| {
+                let dest = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::ActorRecv { dest });
+                dest
+            });
+        }
+
         // Special handling for join
         if name == "join" && args.len() == 1 {
             let actor_reg = self.lower_expr(&args[0])?;
@@ -931,12 +960,13 @@ impl<'a> MirLowerer<'a> {
         // Special handling for reply
         if name == "reply" && args.len() == 1 {
             let message_reg = self.lower_expr(&args[0])?;
+            let boxed_msg = self.box_arg_for_any_param(message_reg, &args[0])?;
             return self.with_func(|func, current_block| {
                 let dest = func.new_vreg();
                 let block = func.block_mut(current_block).unwrap();
-                block.instructions.push(MirInst::ActorReply { message: message_reg });
-                // Reply returns nil (represented as 0)
-                block.instructions.push(MirInst::ConstInt { dest, value: 0 });
+                block.instructions.push(MirInst::ActorReply { message: boxed_msg });
+                // Reply returns nil (tagged RuntimeValue::NIL = 3)
+                block.instructions.push(MirInst::ConstInt { dest, value: 3 });
                 dest
             });
         }

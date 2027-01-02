@@ -7,6 +7,7 @@
 # every importer read that one answer and cannot disagree.
 
 use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface, ModuleSurfacesByName, ModuleSurfaceCallable, ModuleSurfaceImpl, ModuleSurfaceTailRef, module_surface_name_position, module_surface_parser_types_equal, module_surface_type_with_self_v1}
+use compiler.common.diagnostics.span.{Span}
 use std.io_runtime.{env_get_opt}
 use compiler.frontend.parser_types.{ParserFunction}
 use compiler.frontend.parser_types_expr.{Type, TypeKind, parser_type_named_dependencies, parser_type_kind_named_name, parser_type_kind_named_args, parser_type_kind_array_element_name}
@@ -877,15 +878,27 @@ pub(package) fn module_surface_function_without_type_v1(surface: ModuleSurface, 
     val position = module_surface_name_position(surface.callable_names, name)
     position >= 0 and surface.callable_values[position].return_unknown_v1
 
+fn _surface_matches_declared_span_v1(surface_span: Span, declared_span: Span) -> bool:
+    """Match a surface declaration back to its full-parse `ParserFunction`.
+
+    `module_surface_skeleton_v1` preserves line numbers and columns verbatim
+    while blanking earlier typed function bodies to `pass_do_nothing`, which
+    shifts byte offsets (`span.start`). Match on `(line, col)` whenever both
+    spans carry positive line numbers, falling back to `span.start` only for
+    synthetic spans with `line <= 0`."""
+    if surface_span.line > 0 and declared_span.line > 0:
+        return surface_span.line == declared_span.line and surface_span.col == declared_span.col
+    surface_span.start == declared_span.start
+
 # @allow(primitive_api) reason: a yes-or-no question about one callable of a surface
 pub(package) fn module_surface_own_return_is_unknown_v1(surface: ModuleSurface, declared: ParserFunction) -> bool:
     """The same of the callable of `surface` that `declared` is."""
     val position = module_surface_name_position(surface.callable_names, declared.name)
-    if position >= 0 and surface.callable_values[position].span.start == declared.span.start: return surface.callable_values[position].return_unknown_v1
+    if position >= 0 and _surface_matches_declared_span_v1(surface.callable_values[position].span, declared.span): return surface.callable_values[position].return_unknown_v1
     for block in surface.impls:
         if block.methods.contains_key(declared.name):
             val method: ModuleSurfaceCallable = block.methods[declared.name]
-            if method.span.start == declared.span.start: return method.return_unknown_v1
+            if _surface_matches_declared_span_v1(method.span, declared.span): return method.return_unknown_v1
     false
 
 # @allow(primitive_api) reason: a yes-or-no question about one callable of a surface
@@ -914,11 +927,11 @@ pub(package) fn module_surface_states_no_value_v1(surface: ModuleSurface, declar
     """Whether the body of `declared` was read to its end and gives nothing."""
     var row: [ModuleSurfaceCallable] = []
     val position = module_surface_name_position(surface.callable_names, declared.name)
-    if position >= 0 and surface.callable_values[position].span.start == declared.span.start: row = [surface.callable_values[position]]
+    if position >= 0 and _surface_matches_declared_span_v1(surface.callable_values[position].span, declared.span): row = [surface.callable_values[position]]
     for block in surface.impls:
         if block.methods.contains_key(declared.name):
             val method: ModuleSurfaceCallable = block.methods[declared.name]
-            if method.span.start == declared.span.start: row = [method]
+            if _surface_matches_declared_span_v1(method.span, declared.span): row = [method]
     if row.len() == 0: return false
     val callable = row[0]
     if callable.return_unknown_v1 or callable.trait_result_v1 == "stated" or callable.return_from_tail_v1 or callable.inferred_dynamic_tuple_return_v1 or callable.inferred_tuple_elements_v1.len() > 0: return false
@@ -931,22 +944,21 @@ pub(package) fn module_surface_trait_states_no_result_v1(surface: ModuleSurface,
     for block in surface.impls:
         if block.methods.contains_key(declared.name):
             val method: ModuleSurfaceCallable = block.methods[declared.name]
-            if method.span.start == declared.span.start: return method.trait_result_v1 != "" and method.trait_result_v1 != "stated"
+            if _surface_matches_declared_span_v1(method.span, declared.span): return method.trait_result_v1 != "" and method.trait_result_v1 != "stated"
     for contract in surface.trait_values:
         for method in contract.methods:
-            if method.name == declared.name and method.span.start == declared.span.start: return not method.has_return_type
+            if method.name == declared.name and _surface_matches_declared_span_v1(method.span, declared.span): return not method.has_return_type
     false
 
 pub(package) fn module_surface_own_tail_return_v1(surface: ModuleSurface, declared: ParserFunction) -> Type?:
     """The published type of the callable of `surface` that `declared` is."""
     val name = declared.name
-    val start = declared.span.start
     val position = module_surface_name_position(surface.callable_names, name)
     if position >= 0:
         val callable: ModuleSurfaceCallable = surface.callable_values[position]
-        if callable.span.start == start: return if callable.return_from_tail_v1: Some(callable.return_type) else: None
+        if _surface_matches_declared_span_v1(callable.span, declared.span): return if callable.return_from_tail_v1: Some(callable.return_type) else: None
     for block in surface.impls:
         if block.methods.contains_key(name):
             val method: ModuleSurfaceCallable = block.methods[name]
-            if method.span.start == start: return if method.return_from_tail_v1: Some(method.return_type) else: None
+            if _surface_matches_declared_span_v1(method.span, declared.span): return if method.return_from_tail_v1: Some(method.return_type) else: None
     None

@@ -20,6 +20,9 @@ pub enum Message {
     /// Fixed native ownership-transfer packet; avoids one heap allocation per
     /// inline actor message while preserving exact packet length.
     TransferPacket([u8; 48]),
+    /// Variable-length encoded native transfer packet (leaf copy or acyclic
+    /// value graph) carrying a verified `TransferEnvelopeV1` prefix.
+    EncodedTransfer(Vec<u8>),
 }
 
 /// Explicit actor lifecycle state for formal verification.

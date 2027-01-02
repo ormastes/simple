@@ -70,6 +70,22 @@ static void rt_persistent_raw_read_lock_release(void) {
 #endif
 }
 
+static inline void rt_persistent_raw_set_len_locked(size_t next_len) {
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_store_n(&rt_persistent_raw_len, next_len, __ATOMIC_RELEASE);
+#else
+    rt_persistent_raw_len = next_len;
+#endif
+}
+
+static inline int rt_persistent_raw_is_empty(void) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __atomic_load_n(&rt_persistent_raw_len, __ATOMIC_ACQUIRE) == 0;
+#else
+    return 0;
+#endif
+}
+
 static int rt_persistent_raw_insert_raw_locked(uintptr_t ptr, size_t bytes) {
     size_t mask = rt_persistent_raw_cap - 1;
     size_t i = PERSISTENT_RAW_REGISTRY_HASH(ptr) & mask;
@@ -80,7 +96,7 @@ static int rt_persistent_raw_insert_raw_locked(uintptr_t ptr, size_t bytes) {
             size_t target = first_tomb == SIZE_MAX ? i : first_tomb;
             rt_persistent_raw_allocs[target] = (RtPersistentRawAllocation){ptr, bytes};
             if (first_tomb != SIZE_MAX) rt_persistent_raw_tombs--;
-            rt_persistent_raw_len++;
+            rt_persistent_raw_set_len_locked(rt_persistent_raw_len + 1);
             return 1;
         }
         if (entry == RT_PERSISTENT_RAW_TOMBSTONE) {
@@ -94,7 +110,7 @@ static int rt_persistent_raw_insert_raw_locked(uintptr_t ptr, size_t bytes) {
     if (first_tomb != SIZE_MAX) {
         rt_persistent_raw_allocs[first_tomb] = (RtPersistentRawAllocation){ptr, bytes};
         rt_persistent_raw_tombs--;
-        rt_persistent_raw_len++;
+        rt_persistent_raw_set_len_locked(rt_persistent_raw_len + 1);
         return 1;
     }
     return 0;
@@ -109,25 +125,26 @@ static int rt_persistent_raw_resize_locked(size_t next_cap) {
     if (!fresh) return 0;
     RtPersistentRawAllocation* old = rt_persistent_raw_allocs;
     size_t old_cap = rt_persistent_raw_cap;
-    size_t old_len = rt_persistent_raw_len;
-    size_t old_tombs = rt_persistent_raw_tombs;
-    rt_persistent_raw_allocs = fresh;
-    rt_persistent_raw_cap = next_cap;
-    rt_persistent_raw_len = 0;
-    rt_persistent_raw_tombs = 0;
+    size_t mask = next_cap - 1;
     for (size_t i = 0; i < old_cap; i++) {
         uintptr_t ptr = old[i].ptr;
         if (ptr != 0 && ptr != RT_PERSISTENT_RAW_TOMBSTONE) {
-            if (!rt_persistent_raw_insert_raw_locked(ptr, old[i].bytes)) {
+            size_t index = PERSISTENT_RAW_REGISTRY_HASH(ptr) & mask;
+            size_t probes = 0;
+            while (probes < next_cap && fresh[index].ptr != 0) {
+                index = (index + 1) & mask;
+                probes++;
+            }
+            if (probes >= next_cap) {
                 free(fresh);
-                rt_persistent_raw_allocs = old;
-                rt_persistent_raw_cap = old_cap;
-                rt_persistent_raw_len = old_len;
-                rt_persistent_raw_tombs = old_tombs;
                 return 0;
             }
+            fresh[index] = (RtPersistentRawAllocation){ptr, old[i].bytes};
         }
     }
+    rt_persistent_raw_allocs = fresh;
+    rt_persistent_raw_cap = next_cap;
+    rt_persistent_raw_tombs = 0;
     free(old);
     return 1;
 }
@@ -178,7 +195,7 @@ static int rt_persistent_raw_unregister_locked(void* ptr) {
         if (entry == raw) {
             rt_persistent_raw_allocs[i].ptr = RT_PERSISTENT_RAW_TOMBSTONE;
             rt_persistent_raw_allocs[i].bytes = 0;
-            rt_persistent_raw_len--;
+            rt_persistent_raw_set_len_locked(rt_persistent_raw_len - 1);
             rt_persistent_raw_tombs++;
             return 1;
         }
@@ -188,18 +205,29 @@ static int rt_persistent_raw_unregister_locked(void* ptr) {
 }
 
 static int rt_persistent_raw_unregister(void* ptr) {
-    if (!ptr) return 0;
+    if (!ptr || rt_persistent_raw_is_empty()) return 0;
     rt_persistent_raw_lock_acquire();
     const int removed = rt_persistent_raw_unregister_locked(ptr);
     rt_persistent_raw_lock_release();
     return removed;
 }
 
+static void rt_persistent_raw_unregister_batch(uint8_t** ptrs, size_t count) {
+    if (!ptrs || count == 0 || rt_persistent_raw_is_empty()) return;
+    rt_persistent_raw_lock_acquire();
+    if (rt_persistent_raw_cap != 0 && rt_persistent_raw_len != 0) {
+        for (size_t i = 0; i < count && rt_persistent_raw_len != 0; i++) {
+            rt_persistent_raw_unregister_locked(ptrs[i]);
+        }
+    }
+    rt_persistent_raw_lock_release();
+}
+
 /* Size word as registered: the byte size, plus a pointer map when the block
  * was registered through rt_ptrmap_pack (rt_ptrmap.h). */
 static int rt_persistent_raw_lookup_stored(void* ptr, size_t* bytes_out) {
     uintptr_t raw = (uintptr_t)ptr;
-    if (!raw || raw == RT_PERSISTENT_RAW_TOMBSTONE) return 0;
+    if (!raw || raw == RT_PERSISTENT_RAW_TOMBSTONE || rt_persistent_raw_is_empty()) return 0;
     int found = 0;
     rt_persistent_raw_read_lock_acquire();
     if (rt_persistent_raw_cap != 0 && rt_persistent_raw_len != 0) {
