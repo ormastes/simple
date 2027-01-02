@@ -1,0 +1,428 @@
+# Gel, rubber and other soft solids that are squeezed far: a block of box cells that moves in
+# time, compressible neo-Hookean (energy shear/2 * (J^(-2/3) * I1 - 3) + bulk/2 * (J - 1)^2)
+# with viscosity against every strain rate (stress 2 * viscosity * rate). Each cell takes its
+# volume change as a whole, which keeps nearly incompressible gel from locking. SI units. For small strains of stiff parts use
+# `elastic3d`.
+
+use std.common.math.{math_abs, math_sqrt, math_pow}
+use std.nogc_async_mut.engine.physics.data.float_array.{float_array}
+
+val GEL_X_LOW: i64 = 0
+val GEL_X_HIGH: i64 = 1
+val GEL_Y_LOW: i64 = 2
+val GEL_Y_HIGH: i64 = 3
+val GEL_Z_LOW: i64 = 4
+val GEL_Z_HIGH: i64 = 5
+
+val MAX_GEL_CELLS: i64 = 200000
+# Most steps of one `advance`
+val MAX_GEL_STEPS: f64 = 1.0e7
+
+# A shear modulus fitted to a slow compression or pull test
+class GelFit:
+    shear: f64
+    # Root of the mean square difference, relative to that of the measured stresses
+    misfit: f64
+    # Stretches between which it was measured; beyond them the fit is a guess
+    low: f64
+    high: f64
+
+# Fits the shear modulus in Pa to measured pairs: stretch (length / length at rest) and
+# force / area at rest in Pa, negative when pressed. The sides must have been free. None for
+# fewer than 2 pairs, a stretch outside 0.1 to 10, or a fit that is not a positive number.
+fn fit_gel(stretch: [f64], stress: [f64]) -> GelFit?:
+    if stretch.len() < 2 or stretch.len() != stress.len(): return None
+    var both = 0.0
+    var square = 0.0
+    var low = stretch[0]
+    var high = stretch[0]
+    for n in 0..stretch.len():
+        val s = stretch[n]
+        if not (s >= 0.1 and s <= 10.0): return None
+        val shape = s - 1.0 / (s * s)
+        both = both + shape * stress[n]
+        square = square + shape * shape
+        if s < low: low = s
+        if s > high: high = s
+    val shear = both / square
+    if not (shear > 0.0) or shear - shear != 0.0: return None
+    var off = 0.0
+    var all = 0.0
+    for n in 0..stretch.len():
+        val s = stretch[n]
+        val miss = shear * (s - 1.0 / (s * s)) - stress[n]
+        off = off + miss * miss
+        all = all + stress[n] * stress[n]
+    Some(GelFit(shear: shear, misfit: math_sqrt(off / all), low: low, high: high))
+
+class Gel3D:
+    nx: i64
+    ny: i64
+    nz: i64
+    hx: f64
+    hy: f64
+    hz: f64
+    density: f64
+    shear: f64
+    bulk: f64
+    viscosity: f64
+    # m/s2 along x, y and z
+    gravity: [f64]
+    # Position, speed and mass of the corners; three numbers each: 3 * corner + axis
+    place: [f64]
+    speed: [f64]
+    mass: [f64]
+    # A held direction of a corner keeps its speed whatever pushes it.
+    held: [bool]
+    # Force in N at a corner besides gravity
+    load: [f64]
+    # Mean force with which whatever holds a corner, and the floor, pushed during the last
+    # `advance`
+    push: [f64]
+    floor_push: [f64]
+    # A floor at this height, if there is one; the friction coefficient 0 is ice
+    has_floor: bool
+    floor: f64
+    friction: f64
+    # Energy stored in the stretched gel
+    stored: f64
+    steps: i64
+    # Work arrays: slopes of the cell shapes, forces, and of one cell its places, speeds and
+    # stretches
+    slope: [f64]
+    force: [f64]
+    near: [f64]
+    near_speed: [f64]
+    bend: [f64]
+    size: [f64]
+    # Largest sums of the squared stretches of lines and of surfaces in the gel, and its
+    # smallest volume ratio, which shorten the steps
+    lines: f64
+    surfaces: f64
+    smallest: f64
+
+# None for no cells or more than 200000, a size, density or modulus that is not positive, a
+# bulk modulus below the shear modulus or above 1000 times it, or a viscosity below 0.
+# `viscosity` in Pa s; a pull at the rate r adds 3 * viscosity * r to the stress.
+fn gel_block3d(nx: i64, ny: i64, nz: i64, hx: f64, hy: f64, hz: f64, density: f64, shear: f64, bulk: f64, viscosity: f64) -> Gel3D?:
+    if nx < 1 or ny < 1 or nz < 1 or nx > MAX_GEL_CELLS / ny or nx * ny > MAX_GEL_CELLS / nz: return None
+    for v in [hx, hy, hz, density, shear]:
+        if not (v > 1.0e-9 and v < 1.0e12): return None
+    if not (bulk >= shear and bulk <= 1000.0 * shear) or not (viscosity >= 0.0 and viscosity < 1.0e12): return None
+    val gel = Gel3D(
+        nx: nx, ny: ny, nz: nz, hx: hx, hy: hy, hz: hz, density: density, shear: shear, bulk: bulk, viscosity: viscosity,
+        gravity: [0.0, 0.0, 0.0], place: float_array(), speed: float_array(), mass: float_array(), held: [],
+        load: float_array(), push: float_array(), floor_push: float_array(), has_floor: false, floor: 0.0, friction: 0.0,
+        stored: 0.0, steps: 0, slope: float_array(), force: float_array(), near: float_array(), near_speed: float_array(),
+        bend: float_array(), size: float_array(), lines: 3.0, surfaces: 3.0, smallest: 1.0
+    )
+    for k in 0..nz + 1:
+        for j in 0..ny + 1:
+            for i in 0..nx + 1:
+                gel.place.push(i.to_f64() * hx)
+                gel.place.push(j.to_f64() * hy)
+                gel.place.push(k.to_f64() * hz)
+                for _a in 0..3:
+                    gel.speed.push(0.0)
+                    gel.mass.push(0.0)
+                    gel.held.push(false)
+                    gel.load.push(0.0)
+                    gel.push.push(0.0)
+                    gel.floor_push.push(0.0)
+                    gel.force.push(0.0)
+    val part = density * hx * hy * hz / 8.0
+    for k in 0..nz:
+        for j in 0..ny:
+            for i in 0..nx:
+                for n in 0..8:
+                    val d = 3 * gel.corner_of(i, j, k, n)
+                    for a in 0..3: gel.mass[d + a] = gel.mass[d + a] + part
+    # slope[24 * g + 3 * n + a]: of the shape of corner n along axis a at point g
+    val at = 1.0 / math_sqrt(3.0)
+    val sizes = [hx, hy, hz]
+    for g in 0..8:
+        val point = [if g % 2 == 0: 0.0 - at else: at, if g / 2 % 2 == 0: 0.0 - at else: at, if g / 4 == 0: 0.0 - at else: at]
+        for n in 0..8:
+            val side = [if n % 2 == 0: -1.0 else: 1.0, if n / 2 % 2 == 0: -1.0 else: 1.0, if n / 4 == 0: -1.0 else: 1.0]
+            for a in 0..3:
+                val b = (a + 1) % 3
+                val c = (a + 2) % 3
+                gel.slope.push(side[a] * (1.0 + side[b] * point[b]) * (1.0 + side[c] * point[c]) / (4.0 * sizes[a]))
+    for _n in 0..24:
+        gel.near.push(0.0)
+        gel.near_speed.push(0.0)
+    for _n in 0..72: gel.bend.push(0.0)
+    for _n in 0..8: gel.size.push(0.0)
+    Some(gel)
+
+impl Gel3D:
+    fn corner(i: i64, j: i64, k: i64) -> i64: i + (self.nx + 1) * (j + (self.ny + 1) * k)
+
+    # Corner 0 to 7 of a cell: bits 1, 2 and 4 are the far side along x, y and z.
+    fn corner_of(i: i64, j: i64, k: i64, n: i64) -> i64: self.corner(i + n % 2, j + n / 2 % 2, k + n / 4)
+
+    # Corners of a side GEL_X_LOW to GEL_Z_HIGH; none for a side that does not exist
+    fn side_corners(side: i64) -> [i64]:
+        var found: [i64] = []
+        if side < 0 or side > 5: return found
+        val counts = [self.nx, self.ny, self.nz]
+        val axis = side / 2
+        val want = if side % 2 == 0: 0 else: counts[axis]
+        for k in 0..self.nz + 1:
+            for j in 0..self.ny + 1:
+                for i in 0..self.nx + 1:
+                    if [i, j, k][axis] == want: found.push(self.corner(i, j, k))
+        found
+
+    # Moves a side at a fixed speed in m/s along an axis, 0 to hold it still. False for a side
+    # or axis that does not exist.
+    me hold_side(side: i64, axis: i64, speed: f64) -> bool:
+        if side < 0 or side > 5 or axis < 0 or axis > 2: return false
+        for c in self.side_corners(side):
+            self.held[3 * c + axis] = true
+            self.speed[3 * c + axis] = speed
+        true
+
+    # Lets a side go again along an axis.
+    me release_side(side: i64, axis: i64) -> bool:
+        if side < 0 or side > 5 or axis < 0 or axis > 2: return false
+        for c in self.side_corners(side): self.held[3 * c + axis] = false
+        true
+
+    # Mean force in N along an axis with which whatever holds a side pushed the gel during the
+    # last `advance`, with what it took to speed the side up
+    fn side_force(side: i64, axis: i64) -> f64:
+        if axis < 0 or axis > 2: return 0.0
+        var sum = 0.0
+        for c in self.side_corners(side): sum = sum + self.push[3 * c + axis]
+        sum
+
+    # Mean force of the floor along an axis during the last `advance`
+    fn floor_force(axis: i64) -> f64:
+        var sum = 0.0
+        for c in 0..self.held.len() / 3: sum = sum + self.floor_push[3 * c + axis]
+        sum
+
+    fn kinetic() -> f64:
+        var sum = 0.0
+        for d in 0..self.speed.len(): sum = sum + 0.5 * self.mass[d] * self.speed[d] * self.speed[d]
+        sum
+
+    # Mean height of the gel's mass along an axis
+    fn middle(axis: i64) -> f64:
+        var sum = 0.0
+        var all = 0.0
+        for c in 0..self.held.len() / 3:
+            sum = sum + self.mass[3 * c + axis] * self.place[3 * c + axis]
+            all = all + self.mass[3 * c + axis]
+        sum / all
+
+    # Forces of the gel on its corners, into `force`. False when a cell is turned inside out.
+    me find_forces() -> bool:
+        for d in 0..self.force.len(): self.force[d] = 0.0
+        self.stored = 0.0
+        self.lines = 3.0
+        self.surfaces = 3.0
+        self.smallest = 1.0
+        val part = self.hx * self.hy * self.hz / 8.0
+        for k in 0..self.nz:
+            for j in 0..self.ny:
+                for i in 0..self.nx:
+                    for n in 0..8:
+                        val c = 3 * self.corner_of(i, j, k, n)
+                        for a in 0..3:
+                            self.near[3 * n + a] = self.place[c + a]
+                            self.near_speed[3 * n + a] = self.speed[c + a]
+                    var mean = 0.0
+                    for g in 0..8:
+                        for a in 0..3:
+                            for b in 0..3:
+                                var v = 0.0
+                                for n in 0..8: v = v + self.near[3 * n + a] * self.slope[24 * g + 3 * n + b]
+                                self.bend[9 * g + 3 * a + b] = v
+                        val f = 9 * g
+                        val size = self.bend[f] * (self.bend[f + 4] * self.bend[f + 8] - self.bend[f + 5] * self.bend[f + 7]) -
+                            self.bend[f + 1] * (self.bend[f + 3] * self.bend[f + 8] - self.bend[f + 5] * self.bend[f + 6]) +
+                            self.bend[f + 2] * (self.bend[f + 3] * self.bend[f + 7] - self.bend[f + 4] * self.bend[f + 6])
+                        if not (size > 0.0): return false
+                        self.size[g] = size
+                        mean = mean + 0.125 * size
+                    val pressed = self.bulk * (mean - 1.0)
+                    self.stored = self.stored + 4.0 * part * pressed * (mean - 1.0)
+                    for g in 0..8: self.add_point(i, j, k, g, part, pressed)
+        self.lines - self.lines == 0.0 and self.surfaces - self.surfaces == 0.0
+
+    # Adds the forces of point `g` of a cell.
+    me add_point(i: i64, j: i64, k: i64, g: i64, part: f64, pressed: f64):
+        val f = 9 * g
+        val a0 = self.bend[f]
+        val a1 = self.bend[f + 1]
+        val a2 = self.bend[f + 2]
+        val b0 = self.bend[f + 3]
+        val b1 = self.bend[f + 4]
+        val b2 = self.bend[f + 5]
+        val c0 = self.bend[f + 6]
+        val c1 = self.bend[f + 7]
+        val c2 = self.bend[f + 8]
+        # How surfaces stretch and turn (the cofactors)
+        val p0 = b1 * c2 - b2 * c1
+        val p1 = b2 * c0 - b0 * c2
+        val p2 = b0 * c1 - b1 * c0
+        val q0 = c1 * a2 - c2 * a1
+        val q1 = c2 * a0 - c0 * a2
+        val q2 = c0 * a1 - c1 * a0
+        val r0 = a1 * b2 - a2 * b1
+        val r1 = a2 * b0 - a0 * b2
+        val r2 = a0 * b1 - a1 * b0
+        val size = self.size[g]
+        val lines = a0 * a0 + a1 * a1 + a2 * a2 + b0 * b0 + b1 * b1 + b2 * b2 + c0 * c0 + c1 * c1 + c2 * c2
+        val surfaces = p0 * p0 + p1 * p1 + p2 * p2 + q0 * q0 + q1 * q1 + q2 * q2 + r0 * r0 + r1 * r1 + r2 * r2
+        if lines > self.lines: self.lines = lines
+        if surfaces > self.surfaces: self.surfaces = surfaces
+        if size < self.smallest: self.smallest = size
+        val stiff = self.shear * math_pow(size, -2.0 / 3.0)
+        self.stored = self.stored + 0.5 * part * (stiff * lines - 3.0 * self.shear)
+        val even = pressed - stiff * lines / (3.0 * size)
+        # Stress per area at rest
+        var s0 = stiff * a0 + even * p0
+        var s1 = stiff * a1 + even * p1
+        var s2 = stiff * a2 + even * p2
+        var s3 = stiff * b0 + even * q0
+        var s4 = stiff * b1 + even * q1
+        var s5 = stiff * b2 + even * q2
+        var s6 = stiff * c0 + even * r0
+        var s7 = stiff * c1 + even * r1
+        var s8 = stiff * c2 + even * r2
+        if self.viscosity > 0.0:
+            var d0 = 0.0
+            var d1 = 0.0
+            var d2 = 0.0
+            var d3 = 0.0
+            var d4 = 0.0
+            var d5 = 0.0
+            var d6 = 0.0
+            var d7 = 0.0
+            var d8 = 0.0
+            for n in 0..8:
+                val x = self.slope[24 * g + 3 * n]
+                val y = self.slope[24 * g + 3 * n + 1]
+                val z = self.slope[24 * g + 3 * n + 2]
+                # Slope in the gel as it is now, times `size`
+                val u = p0 * x + p1 * y + p2 * z
+                val v = q0 * x + q1 * y + q2 * z
+                val w = r0 * x + r1 * y + r2 * z
+                val su = self.near_speed[3 * n]
+                val sv = self.near_speed[3 * n + 1]
+                val sw = self.near_speed[3 * n + 2]
+                d0 = d0 + su * u
+                d1 = d1 + su * v
+                d2 = d2 + su * w
+                d3 = d3 + sv * u
+                d4 = d4 + sv * v
+                d5 = d5 + sv * w
+                d6 = d6 + sw * u
+                d7 = d7 + sw * v
+                d8 = d8 + sw * w
+            val drag = self.viscosity / size
+            val xx = 2.0 * drag * d0
+            val yy = 2.0 * drag * d4
+            val zz = 2.0 * drag * d8
+            val xy = drag * (d1 + d3)
+            val xz = drag * (d2 + d6)
+            val yz = drag * (d5 + d7)
+            s0 = s0 + xx * p0 + xy * q0 + xz * r0
+            s1 = s1 + xx * p1 + xy * q1 + xz * r1
+            s2 = s2 + xx * p2 + xy * q2 + xz * r2
+            s3 = s3 + xy * p0 + yy * q0 + yz * r0
+            s4 = s4 + xy * p1 + yy * q1 + yz * r1
+            s5 = s5 + xy * p2 + yy * q2 + yz * r2
+            s6 = s6 + xz * p0 + yz * q0 + zz * r0
+            s7 = s7 + xz * p1 + yz * q1 + zz * r1
+            s8 = s8 + xz * p2 + yz * q2 + zz * r2
+        for n in 0..8:
+            val x = part * self.slope[24 * g + 3 * n]
+            val y = part * self.slope[24 * g + 3 * n + 1]
+            val z = part * self.slope[24 * g + 3 * n + 2]
+            val c = 3 * self.corner_of(i, j, k, n)
+            self.force[c] = self.force[c] - s0 * x - s1 * y - s2 * z
+            self.force[c + 1] = self.force[c + 1] - s3 * x - s4 * y - s5 * z
+            self.force[c + 2] = self.force[c + 2] - s6 * x - s7 * y - s8 * z
+
+    # Longest safe step for the gel as it is now stretched
+    fn safe_step() -> f64:
+        # The largest squared stretch is the sum less the two others, whose product is known.
+        var line = self.lines
+        var surface = self.surfaces
+        for _n in 0..8:
+            line = self.lines - 2.0 * self.smallest / math_sqrt(line)
+            surface = self.surfaces - 2.0 * self.smallest * self.smallest / math_sqrt(surface)
+        val sharpest = if line > surface: line else: surface
+        val fine = 4.0 * (1.0 / (self.hx * self.hx) + 1.0 / (self.hy * self.hy) + 1.0 / (self.hz * self.hz)) * sharpest / self.density
+        val fastest = math_sqrt((self.bulk + 4.0 / 3.0 * self.shear) * fine)
+        val drag = self.viscosity * fine / fastest
+        0.9 * 2.0 / fastest * (math_sqrt(1.0 + drag * drag) - drag)
+
+    # Moves the gel on by `duration` seconds. False, with the gel as it was, when a number is
+    # not usable, a cell would be turned inside out, or it would take more than 1e7 steps.
+    me advance(duration: f64) -> bool:
+        if not (duration > 0.0) or duration - duration != 0.0: return false
+        val old_place = self.place.map(\v: v)
+        val old_speed = self.speed.map(\v: v)
+        for d in 0..self.push.len():
+            self.push[d] = 0.0
+            self.floor_push[d] = 0.0
+        self.steps = 0
+        var left = duration
+        # The speeds get half a push before and half after every move.
+        var half = 0.0
+        var good = true
+        while good and left > 0.0:
+            good = self.find_forces()
+            if good:
+                var dt = self.safe_step()
+                good = dt > 0.0 and left / dt < MAX_GEL_STEPS
+                if dt >= left: dt = left
+                elif 2.0 * dt > left: dt = 0.5 * left
+                if good: self.step(half + 0.5 * dt, dt, 1.0 / duration)
+                half = 0.5 * dt
+                left = if dt >= left: 0.0 else: left - dt
+                self.steps = self.steps + 1
+        if good: good = self.find_forces()
+        if good:
+            self.step(half, 0.0, 1.0 / duration)
+            return true
+        for d in 0..old_place.len():
+            self.place[d] = old_place[d]
+            self.speed[d] = old_speed[d]
+            self.push[d] = 0.0
+            self.floor_push[d] = 0.0
+        false
+
+    # Pushes for `kick` seconds, then moves on by `dt`.
+    me step(kick: f64, dt: f64, share: f64):
+        for c in 0..self.held.len() / 3:
+            for a in 0..3:
+                val d = 3 * c + a
+                val force = self.force[d] + self.load[d] + self.mass[d] * self.gravity[a]
+                if self.held[d]: self.push[d] = self.push[d] - share * kick * force
+                else: self.speed[d] = self.speed[d] + kick * force / self.mass[d]
+            val up = 3 * c + 1
+            if self.has_floor and dt > 0.0 and not self.held[up] and self.place[up] + dt * self.speed[up] < self.floor:
+                val stop = (self.floor - self.place[up]) / dt
+                val hit = stop - self.speed[up]
+                self.speed[up] = stop
+                self.floor_push[up] = self.floor_push[up] + share * self.mass[up] * hit
+                val x = self.speed[3 * c]
+                val z = self.speed[3 * c + 2]
+                val slide = math_sqrt(x * x + z * z)
+                if slide > 0.0:
+                    val keep = if self.friction * hit >= slide: 0.0 else: 1.0 - self.friction * hit / slide
+                    for a in [0, 2]:
+                        val d = 3 * c + a
+                        if not self.held[d]:
+                            self.floor_push[d] = self.floor_push[d] + share * self.mass[d] * (keep - 1.0) * self.speed[d]
+                            self.speed[d] = keep * self.speed[d]
+            for a in 0..3: self.place[3 * c + a] = self.place[3 * c + a] + dt * self.speed[3 * c + a]
+
+export GelFit, fit_gel, Gel3D, gel_block3d
+export GEL_X_LOW, GEL_X_HIGH, GEL_Y_LOW, GEL_Y_HIGH, GEL_Z_LOW, GEL_Z_HIGH
