@@ -47,22 +47,31 @@ and 6), with 10, 20 and 40 particles across the width:
 | 57 mm high | front at 3 widths | 1.93 | 2.06 | 1.90 | 1.87 |
 | | front at 10 widths | 6.70 | 7.50 | 6.31 | 5.77 |
 | | 0.44 of the height | 2.57 | 2.36 | 2.54 | 2.58 |
+| | a ninth of the height | 6.29 | 4.32 | 5.56 | 6.62 |
 
-Times are in units of sqrt(width / g), for the front times sqrt(height / width), and counted as
-in the paper: the front passes 1.44 widths at 1.19 (114 mm) or 0.80 (57 mm). The thin front of
-the lower column runs too fast far out, by 14% with the finest particles. The floor here has no
-friction, which is the likely reason: in the paper a column twice as large, where friction
-counts for less, is there at 6.32 instead of 6.70.
+Heights are in units of time of sqrt(width / g). Fronts are in the unit of the paper, which is
+shorter: sqrt(width / g) divided by sqrt(height / width). The clock of the fronts is set as in
+the paper, to 1.19 (114 mm) or 0.80 (57 mm) when the front passes 1.44 widths. For the tall
+column that moves the computed times by 0.10 to 0.27; the gate of the experiment took time to open.
+
+What to expect:
+- Up to 3 widths and down to half the height: within 7%, or 11% with 10 particles.
+- The last thin layer needs 20 particles or more: with 10 the low column is down to a ninth a
+  third too early.
+- The thin front of the low column runs too fast far out, and faster with finer particles: 14%
+  at 40, and it has not settled there. The floor here has no friction, which explains part of it:
+  in the paper a column twice as large, where friction counts for less, is there at 6.32.
 
 ## Compatibility and limitations
 
 Compared are only the front and the height of the column, for flat liquids that start at rest. Forces
-of the water on a wall it hits are not compared with measurements.
+of the water on a wall it hits, and friction, are not compared with measurements.
 
 ## Verification guidance and troubleshooting
 
 To be quick, the test runs the taller column with only 6 particles across and allows 7%. The
-numbers in the table come from the same program with 10, 20 and 40; the finest takes minutes.
+numbers in the table come from a longer tank with the viscosity of water; the finest takes
+minutes. The low column has no test of its own.
 
 ## Scenarios
 

@@ -65,8 +65,8 @@ Coarse particles lose more. A splash takes energy out, as it does in water, but 
 not checked against measurements.
 
 The collapse of a water column is compared with measurements on its own page,
-`liquid3d_dam_break_manual_spec`: within 5% over the first five widths for a tall column, and
-the front of a low one runs up to 14% too fast far out.
+`liquid3d_dam_break_manual_spec`: with 20 particles across, within 7% until the
+water is a thin layer, where it runs too fast.
 
 ## Compatibility and limitations
 
