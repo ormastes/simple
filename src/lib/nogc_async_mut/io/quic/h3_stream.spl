@@ -185,6 +185,9 @@ class QpackCodec:
             return Err("qpack string length out of range")
         var raw: [u8] = []
         if (data[start].to_i64() & (1 << prefix_bits)) != 0:
+            # Each bit costs time, so the limit does not wait for what they make.
+            if length > H3_MAX_FIELD_SECTION_BYTES:
+                return Err("qpack string is too long")
             match hpack_huffman_decode(data, pos, length):
                 case Ok(plain): raw = plain
                 case Err(e): return Err(e)
@@ -202,6 +205,19 @@ struct H3Frame:
     """A decoded HTTP/3 frame."""
     frame_type: i64
     payload: [u8]
+
+fn h3_number_size(data: [u8], at: i64) -> i64:
+    """How many bytes the number that begins here has (RFC 9000 §16)."""
+    1 << (data[at].to_i64() >> 6)
+
+fn h3_number(data: [u8], at: i64) -> i64:
+    """The number that begins here, or -1 when it is not complete. A peer can send a
+    million frames at once, so this one allocates nothing."""
+    if at >= data.len() or at + h3_number_size(data, at) > data.len():
+        return -1
+    var value = data[at].to_i64() & 0x3f
+    for i in at + 1..at + h3_number_size(data, at): value = (value << 8) | data[i].to_i64()
+    value
 
 fn h3_encode_frame(frame_type: i64, payload: [u8]) -> [u8]:
     """Encode an HTTP/3 frame: varint(type) + varint(length) + payload."""
@@ -412,16 +428,20 @@ class H3Stream:
 
         # Parse H3 frames from recv buffer
         loop:
-            val fr = h3_decode_frame(self.recv_buf, pos)
-            if fr.is_none():
+            val frame_type = h3_number(self.recv_buf, pos)
+            val length = if frame_type < 0: -1 else: h3_number(self.recv_buf, pos + h3_number_size(self.recv_buf, pos))
+            if length < 0:
                 break
-            val frame = fr.0
-            pos = fr.1
+            var start = pos + h3_number_size(self.recv_buf, pos)
+            start = start + h3_number_size(self.recv_buf, start)
+            if length > self.recv_buf.len() - start:
+                break
+            pos = start + length
 
-            if frame.frame_type == H3_FRAME_HEADERS:
+            if frame_type == H3_FRAME_HEADERS:
                 if got_trailers:
                     return self._reject()
-                val decoded: [(text, text)] = match self.codec.decode_headers(frame.payload):
+                val decoded: [(text, text)] = match self.codec.decode_headers(self.recv_buf.slice(start, pos)):
                     case Ok(h): h
                     case Err(_): return self._reject()
                 if got_headers:
@@ -453,12 +473,12 @@ class H3Stream:
                     return self._reject()
                 got_headers = true
 
-            elif frame.frame_type == H3_FRAME_DATA:
+            elif frame_type == H3_FRAME_DATA:
                 if not got_headers or got_trailers:
                     return self._reject()
-                _h3_append(body, frame.payload)
+                for i in start..pos: body.push(self.recv_buf[i])
 
-            elif H3_NOT_ON_REQUEST_STREAM.contains(frame.frame_type):
+            elif H3_NOT_ON_REQUEST_STREAM.contains(frame_type):
                 return self._reject()
 
         # The stream must end with a frame, not inside one.
@@ -590,4 +610,4 @@ fn _h3_varint_decode(data: [u8], offset: i64) -> (i64, i64)?:
         val v = ((first & 0x3f) << 56) | (data[offset + 1] << 48) | (data[offset + 2] << 40) | (data[offset + 3] << 32) | (data[offset + 4] << 24) | (data[offset + 5] << 16) | (data[offset + 6] << 8) | data[offset + 7]
         return (v, offset + 8)
 
-export h3_encode_frame, h3_decode_frame, h3_encode_settings
+export h3_encode_frame, h3_decode_frame, h3_encode_settings, h3_number, h3_number_size

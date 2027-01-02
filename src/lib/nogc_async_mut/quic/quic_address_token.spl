@@ -1,0 +1,41 @@
+# The token of a Retry packet (RFC 9000 §8.1.2). A client that sends it back gets
+# what is sent to its address. The server keeps nothing for it.
+
+use std.common.crypto.constant_time.{constant_time_compare_bytes}
+use std.common.crypto.hmac.{hmac_sha256_bytes}
+use std.common.string_core.{text_to_bytes}
+
+# A client comes back after one round trip.
+val QUIC_TOKEN_MS: i64 = 10000
+
+fn _qtok_join(parts: [[u8]]) -> [u8]:
+    var out: [u8] = []
+    for part in parts:
+        for b in part: out.push(b)
+    out
+
+fn _qtok_mac(secret: [u8], address: text, cid: [u8], head: [u8]) -> [u8]:
+    val from_addr = text_to_bytes(address)
+    hmac_sha256_bytes(secret, _qtok_join([[cid.len() as u8], cid, [head.len() as u8], head, from_addr]))
+
+@allow(primitive_api)
+pub fn quic_token_make(secret: [u8], address: text, cid: [u8], original_cid: [u8], now_ms: i64) -> [u8]:
+    """The time and the connection id that the client chose first, with an HMAC that
+    binds them to its address and to cid, which the Retry packet tells it."""
+    var head: [u8] = []
+    for shift in 0..8: head.push(((now_ms >> (56 - 8 * shift)) & 0xff) as u8)
+    head = _qtok_join([head, original_cid])
+    _qtok_join([head, _qtok_mac(secret, address, cid, head)])
+
+@allow(primitive_api)
+pub fn quic_token_open(secret: [u8], address: text, cid: [u8], token: [u8], now_ms: i64) -> [u8]:
+    """The connection id that the client chose first, or nothing when this server has
+    not made the token for this address and cid in the last 10 seconds."""
+    if secret.len() == 0 or token.len() < 41 or token.len() > 60:
+        return []
+    val head = token.slice(0, token.len() - 32)
+    if not constant_time_compare_bytes(_qtok_mac(secret, address, cid, head), token.slice(token.len() - 32, token.len())):
+        return []
+    var made_ms: i64 = 0
+    for i in 0..8: made_ms = (made_ms << 8) | head[i].to_i64()
+    if now_ms < made_ms or now_ms - made_ms > QUIC_TOKEN_MS: [] else: head.slice(8, head.len())
