@@ -1,0 +1,181 @@
+# @req: REQ-BUILD-SRC-001
+# @cover src/compiler/99.loader/module_loader_compat.spl
+# @cover src/compiler/99.loader/hot_swap_pin.spl
+"""
+# Prevention: fail-closed validation, rollback, and unload cleanup for loader state migration
+
+Guards `hot_swap_state_migration_has_no_loader_caller_2027-01-02`:
+1. Wrong ABI digest pair, changed interface, or transform failure refuses the
+   migration before unload and leaves module, generation, ABI pin, and state
+   snapshot untouched.
+2. Unpinned paths fail closed on reload_with_migration / register_hot_swap_migration;
+   pinned paths refuse raw set_module_state mutations outside migration.
+3. Post-commit load failure (e.g. empty code section) rolls back generation,
+   ABI pin, image, and state snapshot together, and permits retry.
+4. Unload / release clears owned module state and staged migrations.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io_runtime.{file_write_bytes, dir_create_all, file_delete}
+
+use compiler.driver.smf_writer.{SmfBuildOptions, Target, generate_smf_with_options}
+use compiler.driver.unit_identity.{UnitIdentity, unit_identity_encode}
+use compiler.driver.watcher.smf_manifest.{SmfManifestEntry, smf_manifest_entry_new_with_identity}
+use compiler.loader.module_loader_compat.{
+    ModuleLoader, LoadResult,
+    moduleloader_with_defaults, moduleloader_load, moduleloader_reload,
+    moduleloader_reload_with_migration, moduleloader_unload,
+    moduleloader_pin_hot_swap_with_state, moduleloader_set_module_state,
+    moduleloader_module_state, moduleloader_register_hot_swap_migration,
+    moduleloader_hot_swap_read_begin
+}
+use compiler.loader.hot_swap_pin.{HotSwapMigration, hot_swap_read_end, hot_swap_image_live}
+
+fn write_fixture(path: text, bytes: [u8]) -> bool:
+    val _ = dir_create_all("build/test_tmp")
+    file_write_bytes(path, bytes)
+
+fn unit_id(iface: text, abi: text) -> UnitIdentity:
+    UnitIdentity(
+        iface_digest: iface,
+        abi_digest: abi,
+        target_triple: "x86_64-unknown-linux-gnu",
+        policy: "release",
+        capabilities: ["io"])
+
+fn image_for(iface: text, abi: text, code: [u8]) -> [u8]:
+    var opts = SmfBuildOptions.create(Target.x86_64_unknown_linux_gnu())
+    opts.unit_identity_bytes = unit_identity_encode(unit_id(iface, abi)).bytes()
+    generate_smf_with_options(code, opts)
+
+fn manifest_row(path: text, iface: text, abi: text) -> SmfManifestEntry:
+    val id = unit_id(iface, abi)
+    smf_manifest_entry_new_with_identity(
+        "hs_mig_prev.spl", path, 1, "cranelift", 0, true, false, false,
+        id.policy, id.capabilities, id.iface_digest, id.abi_digest, [], [], id.target_triple)
+
+fn is_success(r: LoadResult) -> bool:
+    match r:
+        case LoadResult.Success(_): true
+        case _: false
+
+fn error_text(r: LoadResult) -> text:
+    match r:
+        case LoadResult.Error(message): message
+        case _: ""
+
+fn strict_widen(old: [u8]) -> Result<[u8], text>:
+    if old.len() != 1:
+        return Err("expected 1 byte, got {old.len()}")
+    Ok([2u8, old[0], 0u8])
+
+fn always_fail(_old: [u8]) -> Result<[u8], text>:
+    Err("corrupt state payload")
+
+describe "hot_swap_state_migration_has_no_loader_caller_2027-01-02 prevention":
+    it "refuses invalid ABI pairs, interface mismatches, and failing transforms before unload":
+        # @req: REQ-BUILD-SRC-001
+        val path = "build/test_tmp/hs_loader_mig_refuse.smf"
+        val v0 = image_for("iface-1", "abi-old", [0x90u8, 0xC3u8])
+        expect(write_fixture(path, v0)).to_equal(true)
+        var loader = moduleloader_with_defaults()
+        expect(is_success(moduleloader_load(loader, path))).to_equal(true)
+        expect(moduleloader_pin_hot_swap_with_state(loader, path, manifest_row(path, "iface-1", "abi-old"), [5u8]).unwrap()).to_equal(0)
+
+        val v1 = image_for("iface-1", "abi-new", [0x91u8, 0xC3u8])
+        expect(write_fixture(path, v1)).to_equal(true)
+
+        step("wrong source ABI fails closed")
+        val wrong_from = HotSwapMigration(from_abi_digest: "abi-wrong", to_abi_digest: "abi-new", transform: strict_widen)
+        expect(error_text(moduleloader_reload_with_migration(loader, path, wrong_from))).to_contain("SMF-E-HOTSWAP-MIGRATION-ABI")
+
+        step("no-op ABI pair fails closed")
+        val same_abi = HotSwapMigration(from_abi_digest: "abi-old", to_abi_digest: "abi-old", transform: strict_widen)
+        expect(error_text(moduleloader_reload_with_migration(loader, path, same_abi))).to_contain("SMF-E-HOTSWAP-MIGRATION-ABI")
+
+        step("failing transform fails closed")
+        val bad_xform = HotSwapMigration(from_abi_digest: "abi-old", to_abi_digest: "abi-new", transform: always_fail)
+        expect(error_text(moduleloader_reload_with_migration(loader, path, bad_xform))).to_contain("SMF-E-HOTSWAP-MIGRATION-FAILED")
+
+        step("changed interface digest is never migrated")
+        expect(write_fixture(path, image_for("iface-2", "abi-new", [0x91u8, 0xC3u8]))).to_equal(true)
+        val ok_mig = HotSwapMigration(from_abi_digest: "abi-old", to_abi_digest: "abi-new", transform: strict_widen)
+        expect(error_text(moduleloader_reload_with_migration(loader, path, ok_mig))).to_contain("SMF-E-UNIT-IFACE")
+
+        step("module stays loaded, generation stays 0, ABI pin and state stay untouched")
+        expect(loader.modules.has(path)).to_equal(true)
+        expect(loader.hot_swap_slots[path].pinned.abi_digest).to_equal("abi-old")
+        expect(moduleloader_module_state(loader, path).unwrap()).to_equal([5u8])
+        val r = moduleloader_hot_swap_read_begin(loader, path).unwrap()
+        expect(r.generation()).to_equal(0)
+        expect(r.image() == v0).to_equal(true)
+        expect(r.state()).to_equal([5u8])
+        hot_swap_read_end(r)
+        moduleloader_unload(loader, path)
+        file_delete(path)
+
+    it "fails closed on unpinned migrations and raw state writes to pinned slots":
+        val path = "build/test_tmp/hs_loader_mig_guards.smf"
+        expect(write_fixture(path, image_for("iface-1", "abi-old", [0x90u8, 0xC3u8]))).to_equal(true)
+        var loader = moduleloader_with_defaults()
+        val mig = HotSwapMigration(from_abi_digest: "abi-old", to_abi_digest: "abi-new", transform: strict_widen)
+        expect(error_text(moduleloader_reload_with_migration(loader, path, mig))).to_contain("SMF-E-HOTSWAP-NOT-PINNED")
+        expect(moduleloader_register_hot_swap_migration(loader, path, mig).unwrap_err()).to_contain("SMF-E-HOTSWAP-NOT-PINNED")
+        expect(moduleloader_set_module_state(loader, path, [1u8]).unwrap_err()).to_contain("SMF-E-HOTSWAP-NOT-LOADED")
+
+        expect(is_success(moduleloader_load(loader, path))).to_equal(true)
+        expect(moduleloader_pin_hot_swap_with_state(loader, path, manifest_row(path, "iface-1", "abi-old"), [4u8]).unwrap()).to_equal(0)
+        expect(moduleloader_set_module_state(loader, path, [8u8]).unwrap_err()).to_contain("SMF-E-HOTSWAP-STATE-PINNED")
+        expect(moduleloader_module_state(loader, path).unwrap()).to_equal([4u8])
+        moduleloader_unload(loader, path)
+        file_delete(path)
+
+    it "rolls back image, ABI pin, and state snapshot when post-migration load fails, then allows retry":
+        # @req: REQ-BUILD-SRC-001
+        val path = "build/test_tmp/hs_loader_mig_rollback.smf"
+        val v0 = image_for("iface-1", "abi-old", [0x90u8, 0xC3u8])
+        expect(write_fixture(path, v0)).to_equal(true)
+        var loader = moduleloader_with_defaults()
+        expect(is_success(moduleloader_load(loader, path))).to_equal(true)
+        expect(moduleloader_pin_hot_swap_with_state(loader, path, manifest_row(path, "iface-1", "abi-old"), [11u8]).unwrap()).to_equal(0)
+
+        step("write an identity-admitted abi-new SMF with empty code so load fails after hot_swap_try_migrate commits")
+        expect(write_fixture(path, image_for("iface-1", "abi-new", []))).to_equal(true)
+        val mig = HotSwapMigration(from_abi_digest: "abi-old", to_abi_digest: "abi-new", transform: strict_widen)
+        val failed = moduleloader_reload_with_migration(loader, path, mig)
+        expect(is_success(failed)).to_equal(false)
+        expect(error_text(failed)).to_contain("has no code (size 0)")
+
+        step("rollback restores generation 0, abi-old pin, v0 image, and [11u8] state")
+        val slot = loader.hot_swap_slots[path]
+        expect(slot.current_generation()).to_equal(0)
+        expect(slot.pinned.abi_digest).to_equal("abi-old")
+        expect(hot_swap_image_live(slot, 1)).to_equal(false)
+        expect(moduleloader_module_state(loader, path).unwrap()).to_equal([11u8])
+        val r0 = moduleloader_hot_swap_read_begin(loader, path).unwrap()
+        expect(r0.generation()).to_equal(0)
+        expect(r0.image() == v0).to_equal(true)
+        expect(r0.state()).to_equal([11u8])
+        hot_swap_read_end(r0)
+
+        step("retrying with valid abi-new code succeeds and publishes migrated state [2u8, 11u8, 0u8]")
+        val v1 = image_for("iface-1", "abi-new", [0x92u8, 0xC3u8])
+        expect(write_fixture(path, v1)).to_equal(true)
+        expect(is_success(moduleloader_reload_with_migration(loader, path, mig))).to_equal(true)
+        expect(slot.current_generation()).to_equal(1)
+        expect(slot.pinned.abi_digest).to_equal("abi-new")
+        expect(moduleloader_module_state(loader, path).unwrap()).to_equal([2u8, 11u8, 0u8])
+        val r1 = moduleloader_hot_swap_read_begin(loader, path).unwrap()
+        expect(r1.generation()).to_equal(1)
+        expect(r1.image() == v1).to_equal(true)
+        expect(r1.state()).to_equal([2u8, 11u8, 0u8])
+        hot_swap_read_end(r1)
+
+        step("unload releases slot, owned state, and staged migrations")
+        moduleloader_unload(loader, path)
+        expect(loader.hot_swap_slots.has(path)).to_equal(false)
+        expect(loader.module_states.has(path)).to_equal(false)
+        expect(loader.hot_swap_migrations.has(path)).to_equal(false)
+        expect(moduleloader_module_state(loader, path).is_err()).to_equal(true)
+        file_delete(path)

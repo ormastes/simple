@@ -1,0 +1,166 @@
+# @cover src/compiler/80.driver/cache/module_surface_skeleton_v1.spl
+# @cover src/compiler/80.driver/driver_mir_shard_hir_residency_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/declaration_providers_v1.spl
+# @cover src/compiler/20.hir/hir_lowering/module_surface_declarations.spl
+# @req REQ-SSPEC-UNIT
+"""
+# File->Obj Worker Boundary: Imported Function Values Across Skeleton Surface & Interface-Only HIR
+
+Discriminating regression spec for `native_function_value_forms_refused_2026-12-31`
+across the multi-module `file->obj` worker boundary (`module_surface_skeleton_v1`
++ `hir_module_interface_only_v1`):
+1. `B07_EXACT_MULTI_REPRO`: imported untyped-return `k_val(n: f64): n * 3.0`
+   must NOT be turned into `inferred_unit_return_v1 = true` when its provider
+   module surface is built from `module_surface_skeleton_v1`; `val fv = k_val`
+   must retain `f64` return type (no false-positive `W-UNIT-VALUE-USED`).
+2. `B07_EXACT_MULTI_PREV`: imported untyped tail-call `helper_ret(n: f64): private_scale(n)`
+   joined with `Ops.halve` in `val f_pick = if true: f_helper else: Ops.halve`
+   must lower cleanly through MIR against a skeleton surface + interface-only
+   provider HIR (`hir_module_interface_only_v1`) with zero fatal errors
+   (previously failed with `indirect callable lacks a proven function signature`).
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.driver.cache.module_surface_skeleton_v1.{module_surface_skeleton_v1}
+use compiler.driver.driver_mir_shard_hir_residency_v1.{hir_module_interface_only_v1}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface, ModuleSurfaceCallable, module_surface_name_position}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+val MOD_M1_REPRO =
+    "pub extern fn rt_math_sqrt(x: f64) -> f64\n\n" +
+    "pub fn k_val(n: f64):\n" +
+    "    n * 3.0\n\n" +
+    "pub fn k_void(n: f64):\n" +
+    "    print \"void \{n\}\"\n\n" +
+    "pub class Calc:\n" +
+    "    static fn twice(n: f64) -> f64:\n" +
+    "        n * 2.0\n"
+
+val MOD_MAIN_REPRO =
+    "use fnval_skel_m1.\{k_val, k_void, Calc, rt_math_sqrt\}\n\n" +
+    "fn main() -> i64:\n" +
+    "    val fv = k_val\n" +
+    "    val f0 = k_void\n" +
+    "    val fs = Calc.twice\n" +
+    "    val fe = rt_math_sqrt\n" +
+    "    f0(2.5)\n" +
+    "    print \"\{fv(3.5)\} \{fs(1.5)\} \{fe(16.0)\}\"\n" +
+    "    0\n"
+
+val MOD_PREV_LIB =
+    "pub extern fn rt_math_sqrt(x: f64) -> f64\n\n" +
+    "fn private_scale(n: f64) -> f64:\n" +
+    "    n * 5.0\n\n" +
+    "pub fn helper_ret(n: f64):\n" +
+    "    private_scale(n)\n\n" +
+    "pub fn plain_void(n: f64):\n" +
+    "    var tmp = n\n" +
+    "    tmp = tmp + 1.0\n\n" +
+    "pub fn dbl(n: f64) -> f64:\n" +
+    "    n * 2.0\n\n" +
+    "pub fn run_def(f = dbl) -> f64:\n" +
+    "    f(3.0)\n\n" +
+    "pub var shared_hook = dbl\n\n" +
+    "pub class Ops:\n" +
+    "    static fn halve(n: f64) -> f64:\n" +
+    "        n * 0.5\n"
+
+val MOD_PREV_MAIN =
+    "use fnval_skel_prev_lib.\{helper_ret, plain_void, dbl, run_def, shared_hook, Ops, rt_math_sqrt\}\n\n" +
+    "fn main() -> i64:\n" +
+    "    val f_helper = helper_ret\n" +
+    "    val f_void = plain_void\n" +
+    "    f_void(1.0)\n" +
+    "    val f_pick = if true: f_helper else: Ops.halve\n" +
+    "    val r_def0 = run_def()\n" +
+    "    val r_def1 = run_def(Ops.halve)\n" +
+    "    val r_hook = shared_hook(4.0)\n" +
+    "    val f_ext = rt_math_sqrt\n" +
+    "    print \"\{f_helper(2.0)\} \{f_pick(3.0)\} \{r_def0\} \{r_def1\} \{r_hook\} \{f_ext(4.0)\}\"\n" +
+    "    0\n"
+
+fn find_surface_callable(surface: ModuleSurface, name: text) -> ModuleSurfaceCallable?:
+    val pos = module_surface_name_position(surface.callable_names, name)
+    if pos < 0: None else: Some(surface.callable_values[pos])
+
+# Simulates the exact file->obj worker boundary:
+# 1. Phase 2 builds surfaces from `module_surface_skeleton_v1` (cold frontend cache).
+# 2. Phase 3 lowers provider HIR from full source, then projects it through
+#    `hir_module_interface_only_v1` (stripped ordinary bodies) before MIR.
+# 3. Phase 4 lowers consumer MIR against the interface-only provider HIR.
+fn lower_consumer_via_worker_boundary(lib_name: text, main_name: text, lib_src: text, main_src: text) -> ([text], [text], ModuleSurface):
+    val names = [lib_name, main_name]
+    val sources = [lib_src, main_src]
+    var skel_modules: Dict<text, ParserModule> = {}
+    var full_modules: Dict<text, ParserModule> = {}
+    var files: [SourceFile] = []
+    for i in 0..2:
+        val skel_text = module_surface_skeleton_v1(sources[i])
+        skel_modules[names[i]] = parse_full_frontend(skel_text, names[i] + ".spl", names[i], Logger(level: 0))
+        full_modules[names[i]] = parse_full_frontend(sources[i], names[i] + ".spl", names[i], Logger(level: 0))
+        files.push(SourceFile(path: names[i] + ".spl", content: sources[i], module_name: names[i]))
+    val surfaces = module_surfaces_from_modules(skel_modules, files).unwrap()
+    var lib_surface: ModuleSurface = surfaces.surfaces[0]
+    for s in surfaces.surfaces:
+        if s.logical_name == lib_name:
+            lib_surface = s
+    var full_hirs: [HirModule] = []
+    for name in names:
+        var lowering = hirlowering_for_module(name, surfaces)
+        val hir = lowering.lower_module(full_modules[name])
+        for err in lowering.errors:
+            if not err.message.starts_with("[W-"):
+                return (["hir:{name}:{err.message}"], [], lib_surface)
+        full_hirs.push(hir)
+    val (iface_lib_hir, _dropped) = hir_module_interface_only_v1(full_hirs[0], true)
+    val worker_providers = [iface_lib_hir, full_hirs[1]]
+    var prescan: Dict<text, HirModule> = {}
+    prescan[lib_name] = iface_lib_hir
+    prescan[main_name] = full_hirs[1]
+    var mir_lowering = MirLowering.new(full_hirs[1].symbols)
+    for name in names:
+        mir_lowering.prescan_module_struct_names(prescan, name)
+    val _mir = mir_lowering.lower_module(full_hirs[1], worker_providers, true)
+    var fatal_errors: [text] = []
+    for err in mir_lowering.errors:
+        if err.fatal:
+            fatal_errors.push(err.message)
+    var unit_warnings: [text] = []
+    for adv in mir_lowering.mir_advisories:
+        if adv.message.starts_with("W-UNIT-VALUE-USED"):
+            unit_warnings.push(adv.message)
+    (fatal_errors, unit_warnings, lib_surface)
+
+describe "File->obj worker boundary: imported function values (B07 repro & prev)":
+    it "preserves untyped-return k_val f64 return type across skeleton surface and interface-only HIR":
+        step("Lower B07_EXACT_MULTI_REPRO through skeleton surface + interface-only provider HIR")
+        val (fatals, unit_warns, lib_surface) = lower_consumer_via_worker_boundary(
+            "fnval_skel_m1", "fnval_skel_main", MOD_M1_REPRO, MOD_MAIN_REPRO)
+        val k_val_cb = find_surface_callable(lib_surface, "k_val").unwrap()
+        val k_void_cb = find_surface_callable(lib_surface, "k_void").unwrap()
+        expect(k_val_cb.inferred_unit_return_v1).to_equal(false)
+        expect(k_val_cb.inferred_simple_return_name_v1).to_equal("f64")
+        expect(k_void_cb.inferred_unit_return_v1).to_equal(true)
+        expect(fatals).to_equal([])
+        expect(unit_warns).to_equal([])
+
+    it "lowers if-joined imported helper_ret and Ops.halve across skeleton surface and interface-only HIR":
+        step("Lower B07_EXACT_MULTI_PREV through skeleton surface + interface-only provider HIR")
+        val (fatals, unit_warns, lib_surface) = lower_consumer_via_worker_boundary(
+            "fnval_skel_prev_lib", "fnval_skel_prev_main", MOD_PREV_LIB, MOD_PREV_MAIN)
+        val helper_cb = find_surface_callable(lib_surface, "helper_ret").unwrap()
+        val plain_void_cb = find_surface_callable(lib_surface, "plain_void").unwrap()
+        expect(helper_cb.inferred_unit_return_v1).to_equal(false)
+        expect(helper_cb.has_return_type).to_equal(true)
+        expect(helper_cb.return_type_name).to_equal("f64")
+        expect(plain_void_cb.inferred_unit_return_v1).to_equal(true)
+        expect(fatals).to_equal([])
+        expect(unit_warns).to_equal([])

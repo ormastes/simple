@@ -1,0 +1,340 @@
+# @req REQ-SSPEC-HTTP-SERVER
+# @cover src/lib/nogc_sync_mut/http_server/server.spl
+# @cover src/lib/nogc_sync_mut/http_server/parser.spl
+# @cover src/lib/nogc_sync_mut/http_server/response.spl
+# @cover src/lib/nogc_sync_mut/http_server/router.spl
+# @cover src/lib/nogc_sync_mut/http_server/types.spl
+# @cover src/lib/common/net/http_core.spl
+# @tag: unit, http_server, memory, security
+"""
+# SimpleHttpServer per-request memory reclamation & UAF-safety regression spec
+
+Regression coverage for `native_http_serve_keeps_every_request_2026-12-30`:
+1. 2,000 sequential loopback requests (after 200 warm-up) over real TCP sockets
+   verify exact response bodies/checksums and bounded per-request memory growth
+   (< 1.5 KiB/req VmRSS on native vs ~8.87 KiB/req baseline; < 180 B/req aux vs
+   ~642 B/req baseline).
+2. Adversarial memory-safety checks under SIMPLE_MEM_HARDEN=1 MALLOC_PERTURB_=165:
+   - Handler retaining full `HttpRequest`, `req.headers`, and `(text, text)`
+     header pairs into long-lived server arrays across 500 requests; all 500
+     saved entries remain 100% intact and uncorrupted afterwards.
+   - Handler sharing `req.headers` directly into `HttpResponse`, lazy-cached
+     `HttpResponse` constructed on request #1 and reused on requests #2..#200,
+     module-level pre-allocated `HttpResponse`, and `HttpResponse.bytes` with a
+     global empty `[u8]`.
+   - Fragmented 2-chunk GET request (`Content-Length == 0`) verifying parser
+     fallback never corrupts shared empty buffers.
+   - Fallback-500 paths (header injection and oversized response) inside an
+     active session-heap response write (no double-free / UAF).
+   - Keep-alive request header, custom request/response headers, query params,
+     POST bodies, JSON, 404 Not Found, and 400 Bad Request error responses.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.http_server.server.{SimpleHttpServer, SecureServerPolicy, plaintext_development_capability}
+use std.nogc_sync_mut.http_server.router.{Router}
+use std.nogc_sync_mut.http_server.types.{HttpRequest, HttpResponse, HttpStatus, http_method_to_text}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.nogc_sync_mut.sffi.host_heap.{heap_arrays_owned_by_value, is_pure_hir_interpreter_runtime, heap_aux_live_bytes}
+
+@unsafe(reason: "read process VmRSS KiB for per-request memory growth assertion", capabilities: [ffi])
+extern fn rt_process_rss_kib() -> i64
+
+fn _read_rss_kib() -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_process_rss_kib()
+
+var _RETAINED_REQS: [HttpRequest] = []
+var _RETAINED_HDR_LISTS: [[(text, text)]] = []
+var _RETAINED_HDR_PAIRS: [(text, text)] = []
+
+val _CACHED_STATIC_RESP: HttpResponse = HttpResponse.ok("cached-static-ok")
+val _GLOBAL_EMPTY_BYTES: [u8] = []
+var _LAZY_CACHED_READY: bool = false
+var _LAZY_CACHED_RESP: HttpResponse = HttpResponse.ok("")
+
+fn _handle_ok(req: HttpRequest) -> HttpResponse:
+    HttpResponse.ok("ok")
+
+fn _handle_json(req: HttpRequest) -> HttpResponse:
+    HttpResponse.json("{\"status\":\"ok\",\"count\":42}")
+
+fn _handle_cached(req: HttpRequest) -> HttpResponse:
+    _CACHED_STATIC_RESP
+
+fn _handle_lazy_cached(req: HttpRequest) -> HttpResponse:
+    if not _LAZY_CACHED_READY:
+        _LAZY_CACHED_RESP = HttpResponse.ok("lazy-cached-ok").with_header("X-Lazy", "req1")
+        _LAZY_CACHED_READY = true
+    _LAZY_CACHED_RESP
+
+fn _handle_share_headers(req: HttpRequest) -> HttpResponse:
+    HttpResponse(
+        status: HttpStatus.Ok,
+        headers: req.headers,
+        body: "shared-headers-ok"
+    )
+
+fn _handle_empty_bytes(req: HttpRequest) -> HttpResponse:
+    HttpResponse.bytes(HttpStatus.Ok, "application/octet-stream", _GLOBAL_EMPTY_BYTES)
+
+fn _handle_inject_500(req: HttpRequest) -> HttpResponse:
+    HttpResponse.ok("blocked").with_header("X-Bad", "a\r\nX-Injected: 1")
+
+fn _handle_oversized_500(req: HttpRequest) -> HttpResponse:
+    var big = "0123456789abcdef"
+    var i = 0
+    while i < 9:
+        big = "{big}{big}"
+        i = i + 1
+    HttpResponse.ok(big)
+
+fn _handle_echo(req: HttpRequest) -> HttpResponse:
+    val tag = req.header("X-Req-Tag")
+    val q = req.query_param("k")
+    HttpResponse.ok("m={http_method_to_text(req.method)}|p={req.path}|q={q}|h={tag}|b={req.body}").with_header("X-Resp-Echo", tag)
+
+fn _handle_retain(req: HttpRequest) -> HttpResponse:
+    _RETAINED_REQS.push(req)
+    _RETAINED_HDR_LISTS.push(req.headers)
+    for pair in req.headers:
+        if pair.0 == "X-Custom-Save":
+            _RETAINED_HDR_PAIRS.push(pair)
+    HttpResponse.ok("saved")
+
+fn _exchange_one(listener: TcpListener, addr: text, server: SimpleHttpServer, raw_req: text) -> text:
+    match TcpStream.connect(addr):
+        Err(_): ""
+        Ok(client):
+            var wire = ""
+            if client.write_text_status(raw_req):
+                val fd = listener.accept_fd_timeout(2000)
+                if fd >= 0:
+                    val _ = server.admission.try_acquire()
+                    SimpleHttpServer.handle_connection_fd_admitted(server, fd)
+                    match client.read_text():
+                        Err(_): pass
+                        Ok(t): wire = t
+            val _ = client.close()
+            wire
+
+fn _exchange_two_chunks(listener: TcpListener, addr: text, server: SimpleHttpServer, part1: text, part2: text) -> text:
+    match TcpStream.connect(addr):
+        Err(_): ""
+        Ok(client):
+            var wire = ""
+            if client.write_text_status(part1) and client.write_text_status(part2):
+                val fd = listener.accept_fd_timeout(2000)
+                if fd >= 0:
+                    val _ = server.admission.try_acquire()
+                    SimpleHttpServer.handle_connection_fd_admitted(server, fd)
+                    match client.read_text():
+                        Err(_): pass
+                        Ok(t): wire = t
+            val _ = client.close()
+            wire
+
+fn _wire_body(wire: text) -> text:
+    val sep = wire.index_of("\r\n\r\n")
+    if sep < 0:
+        return ""
+    wire.slice(sep + 4, wire.byte_len())
+
+describe "SimpleHttpServer per-request memory reclamation and UAF safety":
+    it "serves 2000 sequential requests after 200 warm-up with bounded RSS and exact responses":
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val addr = listener.local_addr().unwrap()
+        var router = Router.new()
+        router.get("/ok", _handle_ok)
+        router.get("/json", _handle_json)
+        val cap = plaintext_development_capability("per-request memory spec").unwrap()
+        var server = SimpleHttpServer.new("127.0.0.1", 0, router).with_policy(SecureServerPolicy.plaintext_dev(cap))
+        server.listen_addr = addr
+
+        val pure_hir = is_pure_hir_interpreter_runtime()
+        val warmup_count = if pure_hir: 0 else: 200
+        val req_count = if pure_hir: 1 else: 2000
+
+        val req_ok = "GET /ok HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        var w = 0
+        while w < warmup_count:
+            val wire = _exchange_one(listener, addr, server, req_ok)
+            expect(_wire_body(wire)).to_equal("ok")
+            w = w + 1
+
+        val native_lane = not heap_arrays_owned_by_value()
+        val rss_before = if native_lane: _read_rss_kib() else: 0
+        val aux_before = if native_lane: heap_aux_live_bytes() else: 0
+        var ok_checksum: i64 = 0
+        var i = 0
+        while i < req_count:
+            val wire = _exchange_one(listener, addr, server, req_ok)
+            val body = _wire_body(wire)
+            expect(body).to_equal("ok")
+            ok_checksum = ok_checksum + body.byte_len()
+            i = i + 1
+        val rss_after = if native_lane: _read_rss_kib() else: 0
+        val aux_after = if native_lane: heap_aux_live_bytes() else: 0
+
+        val _ = listener.close()
+        expect(ok_checksum).to_equal(req_count * 2)
+        if native_lane:
+            # Compiled native lane: < 1.5 KiB/req over 2000 requests (< 3000 KiB delta vs ~17748 KiB baseline).
+            val delta_kib = rss_after - rss_before
+            expect(delta_kib).to_be_less_than(3000)
+            # Container aux bytes < 180 B/req over 2000 requests (< 360000 B vs ~1284800 B baseline).
+            expect(aux_after - aux_before).to_be_less_than(360000)
+
+    it "keeps 500 full retained HttpRequest structs, headers lists, and header pairs intact under MALLOC_PERTURB_=165":
+        _RETAINED_REQS = []
+        _RETAINED_HDR_LISTS = []
+        _RETAINED_HDR_PAIRS = []
+
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val addr = listener.local_addr().unwrap()
+        var router = Router.new()
+        router.post("/retain/:id", _handle_retain)
+        val cap = plaintext_development_capability("retain memory safety spec").unwrap()
+        var server = SimpleHttpServer.new("127.0.0.1", 0, router).with_policy(SecureServerPolicy.plaintext_dev(cap))
+        server.listen_addr = addr
+
+        val retain_count = if is_pure_hir_interpreter_runtime(): 1 else: 500
+        var i = 0
+        while i < retain_count:
+            val body = "payload-body-{i}"
+            val raw = "POST /retain/item-{i}?seq={i}&tag=v{i} HTTP/1.1\r\nHost: {addr}\r\nX-Custom-Save: hdr-val-{i}\r\nContent-Type: text/plain\r\nContent-Length: {body.byte_len()}\r\nConnection: close\r\n\r\n{body}"
+            val wire = _exchange_one(listener, addr, server, raw)
+            expect(_wire_body(wire)).to_equal("saved")
+            i = i + 1
+
+        val _ = listener.close()
+        expect(_RETAINED_REQS.len()).to_equal(retain_count)
+        expect(_RETAINED_HDR_LISTS.len()).to_equal(retain_count)
+        expect(_RETAINED_HDR_PAIRS.len()).to_equal(retain_count)
+
+        var k = 0
+        while k < retain_count:
+            val r = _RETAINED_REQS[k]
+            expect(http_method_to_text(r.method)).to_equal("POST")
+            expect(r.path).to_equal("/retain/item-{k}")
+            expect(r.header("X-Custom-Save")).to_equal("hdr-val-{k}")
+            expect(r.query).to_equal("seq={k}&tag=v{k}")
+            expect(r.body).to_equal("payload-body-{k}")
+            expect(r.remote_addr).to_start_with("127.0.0.1:")
+            expect(_RETAINED_HDR_LISTS[k].len()).to_be_greater_than(3)
+            val pair = _RETAINED_HDR_PAIRS[k]
+            expect(pair.0).to_equal("X-Custom-Save")
+            expect(pair.1).to_equal("hdr-val-{k}")
+            k = k + 1
+
+    it "handles shared req.headers, lazy/static cached responses, empty global bytes, fragmented GET, fallback-500, and errors safely":
+        _LAZY_CACHED_READY = false
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val addr = listener.local_addr().unwrap()
+        var router = Router.new()
+        router.get("/ok", _handle_ok)
+        router.get("/cached", _handle_cached)
+        router.get("/lazy-cached", _handle_lazy_cached)
+        router.get("/share-headers", _handle_share_headers)
+        router.get("/empty-bytes", _handle_empty_bytes)
+        router.get("/inject-500", _handle_inject_500)
+        router.get("/oversized-500", _handle_oversized_500)
+        router.post("/echo", _handle_echo)
+        router.get("/json", _handle_json)
+        val cap = plaintext_development_capability("adversarial http safety spec").unwrap()
+        var policy = SecureServerPolicy.plaintext_dev(cap)
+        policy.max_response_bytes = 4096
+        var server = SimpleHttpServer.new("127.0.0.1", 0, router).with_policy(policy)
+        server.listen_addr = addr
+
+        val pure_hir = is_pure_hir_interpreter_runtime()
+        val cached_iters = if pure_hir: 1 else: 50
+        val lazy_iters = if pure_hir: 2 else: 200
+        val small_iters = if pure_hir: 1 else: 20
+        val frag_iters = if pure_hir: 1 else: 10
+
+        # Pre-allocated cached HttpResponse must survive repeated dispatches intact.
+        var c = 0
+        while c < cached_iters:
+            val w = _exchange_one(listener, addr, server, "GET /cached HTTP/1.1\r\nHost: {addr}\r\nConnection: keep-alive\r\n\r\n")
+            expect(w).to_contain("HTTP/1.1 200 OK\r\n")
+            expect(w).to_contain("Connection: close\r\n")
+            expect(_wire_body(w)).to_equal("cached-static-ok")
+            c = c + 1
+
+        # Lazy-cached HttpResponse constructed on request #1 and reused on requests #2..#200.
+        var lc = 0
+        while lc < lazy_iters:
+            val w = _exchange_one(listener, addr, server, "GET /lazy-cached HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+            expect(w).to_contain("X-Lazy: req1\r\n")
+            expect(_wire_body(w)).to_equal("lazy-cached-ok")
+            lc = lc + 1
+
+        # Handler sharing req.headers directly into HttpResponse.
+        var sh = 0
+        while sh < small_iters:
+            val w = _exchange_one(listener, addr, server, "GET /share-headers HTTP/1.1\r\nHost: {addr}\r\nX-Shared-Key: val-{sh}\r\nConnection: close\r\n\r\n")
+            expect(w).to_contain("X-Shared-Key: val-{sh}\r\n")
+            expect(_wire_body(w)).to_equal("shared-headers-ok")
+            sh = sh + 1
+
+        # HttpResponse.bytes with global empty [u8].
+        var eb = 0
+        while eb < small_iters:
+            val w = _exchange_one(listener, addr, server, "GET /empty-bytes HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+            expect(w).to_contain("HTTP/1.1 200 OK\r\n")
+            expect(_wire_body(w)).to_equal("")
+            eb = eb + 1
+        expect(_GLOBAL_EMPTY_BYTES.len()).to_equal(0)
+
+        # Fragmented 2-chunk GET request (Content-Length == 0).
+        var fg = 0
+        while fg < frag_iters:
+            val w = _exchange_two_chunks(listener, addr, server, "GET /ok HTTP/1.1\r\nHost: {addr}\r\n", "X-Split: yes\r\nConnection: close\r\n\r\n")
+            expect(w).to_contain("HTTP/1.1 200 OK\r\n")
+            expect(_wire_body(w)).to_equal("ok")
+            fg = fg + 1
+
+        # Fallback-500 paths inside active session-heap write (header injection + oversized response).
+        var f5 = 0
+        while f5 < frag_iters:
+            val w_inj = _exchange_one(listener, addr, server, "GET /inject-500 HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+            expect(w_inj).to_contain("HTTP/1.1 500 Internal Server Error\r\n")
+            expect(_wire_body(w_inj)).to_equal("response header contains CR, LF or NUL")
+            if not pure_hir:
+                val w_big = _exchange_one(listener, addr, server, "GET /oversized-500 HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+                expect(w_big).to_contain("HTTP/1.1 500 Internal Server Error\r\n")
+                expect(_wire_body(w_big)).to_equal("response exceeds configured byte limit")
+            f5 = f5 + 1
+
+        if not pure_hir:
+            # Custom request/response headers + query params + POST body.
+            val post_body = "hello-world-body"
+            val echo_wire = _exchange_one(
+                listener, addr, server,
+                "POST /echo?k=hello%20world HTTP/1.1\r\nHost: {addr}\r\nX-Req-Tag: custom-42\r\nContent-Type: text/plain\r\nContent-Length: {post_body.byte_len()}\r\nConnection: close\r\n\r\n{post_body}"
+            )
+            expect(echo_wire).to_contain("HTTP/1.1 200 OK\r\n")
+            expect(echo_wire).to_contain("X-Resp-Echo: custom-42\r\n")
+            expect(echo_wire).to_contain("X-Content-Type-Options: nosniff\r\n")
+            expect(_wire_body(echo_wire)).to_equal("m=POST|p=/echo|q=hello world|h=custom-42|b=hello-world-body")
+
+            # JSON response.
+            val json_wire = _exchange_one(listener, addr, server, "GET /json HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+            expect(json_wire).to_contain("Content-Type: application/json; charset=utf-8\r\n")
+            expect(_wire_body(json_wire)).to_equal("{\"status\":\"ok\",\"count\":42}")
+
+            # 404 Not Found.
+            val nf_wire = _exchange_one(listener, addr, server, "GET /does-not-exist HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+            expect(nf_wire).to_contain("HTTP/1.1 404 Not Found\r\n")
+            expect(_wire_body(nf_wire)).to_equal("404 Not Found")
+
+            # 400 Bad Request (missing Host header in HTTP/1.1).
+            val bad_wire = _exchange_one(listener, addr, server, "GET /json HTTP/1.1\r\nConnection: close\r\n\r\n")
+            expect(bad_wire).to_contain("HTTP/1.1 400 Bad Request\r\n")
+
+            # 400 Bad Request (malformed request line).
+            val malformed_wire = _exchange_one(listener, addr, server, "BADLINE\r\nHost: {addr}\r\n\r\n")
+            expect(malformed_wire).to_contain("HTTP/1.1 400 Bad Request\r\n")
+
+        val _ = listener.close()

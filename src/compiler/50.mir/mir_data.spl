@@ -991,33 +991,129 @@ impl MirBuilder:
                 case _: ()
         None
 
+    fn resource_call_edge_kills_v1(block: MirBlock, target: i64, local: LocalId) -> bool:
+        """True when a CallTerminator overwrites `local` on the edge to `target`."""
+        match block.terminator:
+            case MirTerminator.CallTerminator(dest, _, _, normal, unwind, payload_dest, tag_dest):
+                if normal.id == target:
+                    if val result_local = dest:
+                        if result_local.id == local.id:
+                            return true
+                if val unwind_block = unwind:
+                    if unwind_block.id == target:
+                        if val payload_local = payload_dest:
+                            if payload_local.id == local.id:
+                                return true
+                        if val tag_local = tag_dest:
+                            if tag_local.id == local.id:
+                                return true
+            case _: ()
+        false
+
     fn resource_closed_in_block_v1(local: LocalId) -> bool:
-        """Prove a drop on every incoming path, stopping at a replacement.
-        Unknown call results and backward edges are not proof of closure.
+        """Prove a drop on every reachable incoming path, stopping at a replacement.
+        Handles call terminator edges (preserving closure unless the edge destination
+        overwrites `local`) and loops (greatest fixed point over reachable blocks).
         """
         if val state = self.resource_write_state_v1(self.instructions, local):
             return state
         if self.blocks.len() == 0: return false
-        var pending: [i64] = [self.current_block.id]
-        var index = 0
-        while index < pending.len():
-            val target = pending[index]
-            index = index + 1
-            if target == self.blocks[0].id.id: return false
-            var incoming = false
+        val entry_id = self.blocks[0].id.id
+        if self.current_block.id == entry_id:
+            if val entry_state = self.resource_write_state_v1(self.blocks[0].instructions, local):
+                return entry_state
+            return false
+
+        var reachable: Dict<i64, bool> = {}
+        reachable[entry_id] = true
+        var queue: [i64] = [entry_id]
+        var qi = 0
+        while qi < queue.len():
+            val bid = queue[qi]
+            qi = qi + 1
+            val bidx = self.block_index_v1(bid)
+            if bidx < 0: continue
+            val blk = self.blocks[bidx]
+            match blk.terminator:
+                case Goto(goto_target):
+                    if not reachable.contains_key(goto_target.id):
+                        reachable[goto_target.id] = true
+                        queue.push(goto_target.id)
+                case If(_, then_target, else_target):
+                    if not reachable.contains_key(then_target.id):
+                        reachable[then_target.id] = true
+                        queue.push(then_target.id)
+                    if not reachable.contains_key(else_target.id):
+                        reachable[else_target.id] = true
+                        queue.push(else_target.id)
+                case Switch(_, cases, default_target):
+                    if not reachable.contains_key(default_target.id):
+                        reachable[default_target.id] = true
+                        queue.push(default_target.id)
+                    for case_entry in cases:
+                        if not reachable.contains_key(case_entry.target.id):
+                            reachable[case_entry.target.id] = true
+                            queue.push(case_entry.target.id)
+                case CallTerminator(_, _, _, normal_target, unwind_target, _, _):
+                    if not reachable.contains_key(normal_target.id):
+                        reachable[normal_target.id] = true
+                        queue.push(normal_target.id)
+                    if val unwind_block = unwind_target:
+                        if not reachable.contains_key(unwind_block.id):
+                            reachable[unwind_block.id] = true
+                            queue.push(unwind_block.id)
+                case _: ()
+        if not reachable.contains_key(self.current_block.id):
+            return false
+
+        var closed_in: Dict<i64, bool> = {}
+        closed_in[entry_id] = false
+        for block in self.blocks:
+            val bid = block.id.id
+            if bid != entry_id and reachable.contains_key(bid):
+                closed_in[bid] = true
+
+        val max_passes = self.blocks.len() + 2
+        var pass_num = 0
+        while pass_num < max_passes:
+            pass_num = pass_num + 1
+            var changed = false
             for block in self.blocks:
-                if not self.block_targets_v1(block, target): continue
-                incoming = true
-                if block.id.id >= target: return false
-                match block.terminator:
-                    case MirTerminator.CallTerminator(_, _, _, _, _, _, _): return false
-                    case _: ()
-                if val prior = self.resource_write_state_v1(block.instructions, local):
-                    if not prior: return false
-                elif not pending.contains(block.id.id):
-                    pending.push(block.id.id)
-            if not incoming: return false
-        true
+                val bid = block.id.id
+                if bid == entry_id or not reachable.contains_key(bid): continue
+                if not closed_in[bid]: continue
+                var all_closed = true
+                var has_pred = false
+                for pred in self.blocks:
+                    val pid = pred.id.id
+                    if not reachable.contains_key(pid): continue
+                    if not self.block_targets_v1(pred, bid): continue
+                    has_pred = true
+                    if self.resource_call_edge_kills_v1(pred, bid, local):
+                        all_closed = false
+                        break
+                    val pred_ops = if pid == self.current_block.id and self.instructions.len() > 0:
+                        self.instructions
+                    else:
+                        pred.instructions
+                    if val prior = self.resource_write_state_v1(pred_ops, local):
+                        if not prior:
+                            all_closed = false
+                            break
+                    elif not closed_in[pid]:
+                        all_closed = false
+                        break
+                if not has_pred or not all_closed:
+                    closed_in[bid] = false
+                    changed = true
+            if not changed:
+                break
+
+        val cur_idx = self.block_index_v1(self.current_block.id)
+        if cur_idx >= 0:
+            if val cur_state = self.resource_write_state_v1(self.blocks[cur_idx].instructions, local):
+                return cur_state
+        closed_in[self.current_block.id]
 
     me emit_drop(local: LocalId):
         """WP-E: emit a drop edge for an owned `resource`-typed local (see

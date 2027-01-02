@@ -52,9 +52,14 @@ restores the previous image, ABI and state.
 
 The state is the slot's own snapshot of the current generation, never a value
 from the caller, so it cannot belong to another generation or layout.
-`hot_swap_slot_load_state` records the first one. No loader path calls the hook
-yet, because the loader does not own module state: every slot the loader builds
-has an empty snapshot.
+`hot_swap_slot_load_state` records the first one. `ModuleLoader`
+(`src/compiler/99.loader/module_loader_compat.spl`) owns per-module state
+snapshots (`module_states`), seeds generation 0 via
+`moduleloader_pin_hot_swap_with_state` (or `moduleloader_set_module_state` +
+`moduleloader_pin_hot_swap`), and invokes `hot_swap_try_migrate` on ABI-changing
+hot reloads (`moduleloader_reload_with_migration` or a staged migration via
+`moduleloader_register_hot_swap_migration` + `moduleloader_reload`), rolling
+back image, ABI pin, and state snapshot together if the post-swap load fails.
 
 ## Concurrency (lockless)
 

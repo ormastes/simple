@@ -1,0 +1,398 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/70.backend/backend/llvm_version.spl 60%
+"""
+# In-process tool version memoization in llvm_version
+
+Verifies that `detect_tool_version_at` serves repeated lookups from its
+in-process identity-keyed cache without re-reading the on-disk `.v2` memo or
+re-executing the tool (including symlinked tools and settled AOT native stat
+files), invalidates immediately on same-size same-second binary replacements
+or repointed symlinks, bypasses caching for launcher wrappers (`ccache`),
+`SIMPLE_TOOL_PROBE_NOCACHE=1`, and strict managed tool authority without
+populating the cache, and never caches unknown/failing probe results.
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:cache
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{
+    cwd, host_os, dir_create_all, dir_exists, dir_remove_all, file_read_nullable,
+    file_write, env_get_nullable, env_set, env_remove_process, process_run,
+    getpid, time_now_unix_micros, thread_sleep
+}
+use std.nogc_sync_mut.io.process_ops.{process_runtime_is_aot_native_v1}
+use compiler.backend.llvm_version.{detect_tool_version_at}
+
+fn _restore_env(name: text, saved: text?):
+    if saved.is_some():
+        val _s = env_set(name, saved!)
+    else:
+        val _r = env_remove_process(name)
+
+fn _make_probe_dir(tag: text) -> text:
+    val d = "{cwd()}/build/test_tmp/llvm_ver_inproc_{tag}_{getpid()}_{time_now_unix_micros()}"
+    val _rm = dir_remove_all(d)
+    val _ok = dir_create_all(d)
+    d
+
+fn _settle_aot_stat_horizon():
+    if process_runtime_is_aot_native_v1():
+        thread_sleep(2100)
+
+fn _write_fake_tool(path: text, counter_file: text, body_line: text, pin_mtime: bool) -> bool:
+    val script = "#!/bin/sh\nprintf x >> '{counter_file}'\n{body_line}\n"
+    if not file_write(path, script):
+        return false
+    val (_o1, _e1, c1) = process_run("chmod", ["+x", path])
+    if c1 != 0:
+        return false
+    if pin_mtime:
+        val (_o2, _e2, c2) = process_run("touch", ["-t", "200001010000", path])
+        if c2 != 0:
+            return false
+    true
+
+fn _counter_len(counter_file: text) -> i64:
+    val raw = file_read_nullable(counter_file) ?? ""
+    raw.byte_len()
+
+fn _write_fake_cmd_tool(path: text, counter_file: text, body_line: text) -> bool:
+    val win_counter = counter_file.replace("/", "\\")
+    val script = "@echo off\r\n(echo run)>>\"{win_counter}\"\r\n{body_line}\r\n"
+    file_write(path, script)
+
+fn _cmd_counter_runs(counter_file: text) -> i64:
+    val raw = file_read_nullable(counter_file) ?? ""
+    val parts = raw.split("run")
+    if parts.len() <= 1:
+        return 0
+    parts.len() - 1
+
+describe "llvm_version in-process tool version memo":
+    it "returns unknown without populating cache for empty or nonexistent paths":
+        val v_empty = detect_tool_version_at("")
+        val v_missing = detect_tool_version_at("/nonexistent_simple_llvm_ver_{getpid()}_{time_now_unix_micros()}/clang")
+        expect(v_empty.is_known()).to_equal(false)
+        expect(v_missing.is_known()).to_equal(false)
+
+    if host_os() != "windows":
+        it "serves repeated lookups (including symlinked tools) from in-process cache without disk memo or re-exec":
+            val dir = _make_probe_dir("hit")
+            val real_tool = "{dir}/real-clang-18"
+            val sym_tool = "{dir}/clang-sym"
+            val counter = "{dir}/runs.log"
+            val cache_dir = "{dir}/cache"
+            val wrote = _write_fake_tool(real_tool, counter, "echo 'LLVM version 18.1.3'", false)
+            val (_lo, _le, ln_rc) = process_run("ln", ["-s", real_tool, sym_tool])
+            # Settle past the 2s AOT native stat racy-horizon margin on ctime_ns/mtime_ns.
+            _settle_aot_stat_horizon()
+
+            val saved_cache = env_get_nullable("SIMPLE_TOOL_PROBE_CACHE_DIR")
+            val saved_nocache = env_get_nullable("SIMPLE_TOOL_PROBE_NOCACHE")
+            val saved_rt_cache = env_get_nullable("SIMPLE_RT_OBJ_CACHE")
+            val saved_auth_path = env_get_nullable("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH")
+            val saved_auth_sha = env_get_nullable("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_SHA256")
+
+            val _e1 = env_set("SIMPLE_TOOL_PROBE_CACHE_DIR", cache_dir)
+            val _e2 = env_remove_process("SIMPLE_TOOL_PROBE_NOCACHE")
+            val _e3 = env_remove_process("SIMPLE_RT_OBJ_CACHE")
+            val _e4 = env_remove_process("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH")
+            val _e5 = env_remove_process("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_SHA256")
+
+            val v1 = detect_tool_version_at(real_tool)
+            val runs_after_1 = _counter_len(counter)
+            val _rm_disk1 = dir_remove_all(cache_dir)
+            val disk_gone_before_2 = not dir_exists(cache_dir)
+            val v2 = detect_tool_version_at(real_tool)
+            val runs_after_2 = _counter_len(counter)
+            val disk_still_gone_after_2 = not dir_exists(cache_dir)
+
+            # Symlinked tool resolves via file_canonicalize and caches cleanly in-process too.
+            val vs1 = detect_tool_version_at(sym_tool)
+            val runs_after_s1 = _counter_len(counter)
+            val _rm_disk2 = dir_remove_all(cache_dir)
+            val vs2 = detect_tool_version_at(sym_tool)
+            val runs_after_s2 = _counter_len(counter)
+
+            _restore_env("SIMPLE_TOOL_PROBE_CACHE_DIR", saved_cache)
+            _restore_env("SIMPLE_TOOL_PROBE_NOCACHE", saved_nocache)
+            _restore_env("SIMPLE_RT_OBJ_CACHE", saved_rt_cache)
+            _restore_env("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH", saved_auth_path)
+            _restore_env("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_SHA256", saved_auth_sha)
+            val _cleanup = dir_remove_all(dir)
+
+            expect(wrote).to_equal(true)
+            expect(ln_rc).to_equal(0)
+            expect(v1.to_text()).to_equal("18.1.3")
+            expect(v2.to_text()).to_equal("18.1.3")
+            expect(runs_after_1).to_equal(1)
+            expect(runs_after_2).to_equal(1)
+            expect(disk_gone_before_2).to_equal(true)
+            expect(disk_still_gone_after_2).to_equal(true)
+            expect(vs1.to_text()).to_equal("18.1.3")
+            expect(vs2.to_text()).to_equal("18.1.3")
+            expect(runs_after_s1).to_equal(2)
+            expect(runs_after_s2).to_equal(2)
+
+        it "invalidates in-process cache immediately on same-size same-second binary replacement":
+            val dir = _make_probe_dir("inval")
+            val tool = "{dir}/fake-llc"
+            val counter = "{dir}/runs.log"
+            val cache_dir = "{dir}/cache"
+            val line1 = "echo 'LLVM version 18.1.4'"
+            val line2 = "echo 'LLVM version 18.1.5'"
+
+            val saved_cache = env_get_nullable("SIMPLE_TOOL_PROBE_CACHE_DIR")
+            val saved_nocache = env_get_nullable("SIMPLE_TOOL_PROBE_NOCACHE")
+            val saved_rt_cache = env_get_nullable("SIMPLE_RT_OBJ_CACHE")
+            val saved_auth_path = env_get_nullable("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH")
+            val saved_auth_sha = env_get_nullable("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_SHA256")
+
+            val _e1 = env_set("SIMPLE_TOOL_PROBE_CACHE_DIR", cache_dir)
+            val _e2 = env_remove_process("SIMPLE_TOOL_PROBE_NOCACHE")
+            val _e3 = env_remove_process("SIMPLE_RT_OBJ_CACHE")
+            val _e4 = env_remove_process("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH")
+            val _e5 = env_remove_process("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_SHA256")
+
+            val ok1 = _write_fake_tool(tool, counter, line1, true)
+            _settle_aot_stat_horizon()
+            val v1 = detect_tool_version_at(tool)
+            val runs1 = _counter_len(counter)
+
+            val ok2 = _write_fake_tool(tool, counter, line2, true)
+            val v2 = detect_tool_version_at(tool)
+            val runs2 = _counter_len(counter)
+
+            # Settle v2 past the 2s AOT native racy margin, prime, then verify in-process hit.
+            _settle_aot_stat_horizon()
+            val v2_settled = detect_tool_version_at(tool)
+            val runs2_settled = _counter_len(counter)
+            val _rm_disk = dir_remove_all(cache_dir)
+            val v3 = detect_tool_version_at(tool)
+            val runs3 = _counter_len(counter)
+
+            _restore_env("SIMPLE_TOOL_PROBE_CACHE_DIR", saved_cache)
+            _restore_env("SIMPLE_TOOL_PROBE_NOCACHE", saved_nocache)
+            _restore_env("SIMPLE_RT_OBJ_CACHE", saved_rt_cache)
+            _restore_env("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH", saved_auth_path)
+            _restore_env("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_SHA256", saved_auth_sha)
+            val _cleanup = dir_remove_all(dir)
+
+            expect(line1.byte_len()).to_equal(line2.byte_len())
+            expect(ok1).to_equal(true)
+            expect(ok2).to_equal(true)
+            expect(v1.to_text()).to_equal("18.1.4")
+            expect(v2.to_text()).to_equal("18.1.5")
+            expect(v2_settled.to_text()).to_equal("18.1.5")
+            expect(v3.to_text()).to_equal("18.1.5")
+            expect(runs1).to_equal(1)
+            expect(runs2).to_equal(2)
+            expect(runs3).to_equal(runs2_settled)
+
+        it "bypasses and does not populate cache under NOCACHE=1, strict authority, or ccache wrapper":
+            val dir = _make_probe_dir("bypass")
+            val tool = "{dir}/fake-opt"
+            val counter = "{dir}/runs.log"
+            val ccache_real = "{dir}/ccache"
+            val ccache_sym = "{dir}/clang-via-ccache"
+            val ccache_counter = "{dir}/ccache_runs.log"
+            val cache_dir = "{dir}/cache"
+            val wrote = _write_fake_tool(tool, counter, "echo 'LLVM version 18.1.6'", false)
+            val wrote_cc = _write_fake_tool(ccache_real, ccache_counter, "echo 'LLVM version 18.1.7'", false)
+            val (_lo, _le, ln_rc) = process_run("ln", ["-s", ccache_real, ccache_sym])
+
+            val saved_cache = env_get_nullable("SIMPLE_TOOL_PROBE_CACHE_DIR")
+            val saved_nocache = env_get_nullable("SIMPLE_TOOL_PROBE_NOCACHE")
+            val saved_rt_cache = env_get_nullable("SIMPLE_RT_OBJ_CACHE")
+            val saved_auth_path = env_get_nullable("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH")
+            val saved_auth_sha = env_get_nullable("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_SHA256")
+
+            val _e1 = env_set("SIMPLE_TOOL_PROBE_CACHE_DIR", cache_dir)
+            val _e3 = env_remove_process("SIMPLE_RT_OBJ_CACHE")
+            val _e4 = env_remove_process("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH")
+            val _e5 = env_remove_process("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_SHA256")
+
+            # Disabled probe must NOT populate in-proc or on-disk cache.
+            val _nc_on = env_set("SIMPLE_TOOL_PROBE_NOCACHE", "1")
+            val v_disabled = detect_tool_version_at(tool)
+            val runs_disabled = _counter_len(counter)
+            val disk_after_disabled = dir_exists(cache_dir)
+
+            # Re-enabling cache must miss (proving disabled probe did not populate cache).
+            val _nc_off = env_remove_process("SIMPLE_TOOL_PROBE_NOCACHE")
+            val v_fresh = detect_tool_version_at(tool)
+            val runs_fresh = _counter_len(counter)
+
+            # Strict managed authority must bypass even after cache is populated.
+            val _strict = env_set("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH", "{dir}/authority.sdn")
+            val v_strict = detect_tool_version_at(tool)
+            val runs_strict = _counter_len(counter)
+            val _strict_off = env_remove_process("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH")
+
+            # Launcher wrapper (direct ccache and symlink -> ccache) must bypass cache every time.
+            val vc1 = detect_tool_version_at(ccache_real)
+            val vc2 = detect_tool_version_at(ccache_real)
+            val vcs1 = detect_tool_version_at(ccache_sym)
+            val vcs2 = detect_tool_version_at(ccache_sym)
+            val ccache_runs = _counter_len(ccache_counter)
+
+            _restore_env("SIMPLE_TOOL_PROBE_CACHE_DIR", saved_cache)
+            _restore_env("SIMPLE_TOOL_PROBE_NOCACHE", saved_nocache)
+            _restore_env("SIMPLE_RT_OBJ_CACHE", saved_rt_cache)
+            _restore_env("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH", saved_auth_path)
+            _restore_env("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_SHA256", saved_auth_sha)
+            val _cleanup = dir_remove_all(dir)
+
+            expect(wrote).to_equal(true)
+            expect(wrote_cc).to_equal(true)
+            expect(ln_rc).to_equal(0)
+            expect(v_disabled.to_text()).to_equal("18.1.6")
+            expect(runs_disabled).to_equal(1)
+            expect(disk_after_disabled).to_equal(false)
+            expect(v_fresh.to_text()).to_equal("18.1.6")
+            expect(runs_fresh).to_equal(2)
+            expect(v_strict.to_text()).to_equal("18.1.6")
+            expect(runs_strict).to_equal(3)
+            expect(vc1.to_text()).to_equal("18.1.7")
+            expect(vc2.to_text()).to_equal("18.1.7")
+            expect(vcs1.to_text()).to_equal("18.1.7")
+            expect(vcs2.to_text()).to_equal("18.1.7")
+            expect(ccache_runs).to_equal(4)
+
+        it "never caches unknown or failing tool versions in-process":
+            val dir = _make_probe_dir("unknown")
+            val tool = "{dir}/broken-tool"
+            val counter = "{dir}/runs.log"
+            val cache_dir = "{dir}/cache"
+            val wrote = _write_fake_tool(tool, counter, "echo 'not-a-version'; exit 1", false)
+
+            val saved_cache = env_get_nullable("SIMPLE_TOOL_PROBE_CACHE_DIR")
+            val saved_nocache = env_get_nullable("SIMPLE_TOOL_PROBE_NOCACHE")
+            val saved_rt_cache = env_get_nullable("SIMPLE_RT_OBJ_CACHE")
+            val saved_auth_path = env_get_nullable("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH")
+            val saved_auth_sha = env_get_nullable("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_SHA256")
+
+            val _e1 = env_set("SIMPLE_TOOL_PROBE_CACHE_DIR", cache_dir)
+            val _e2 = env_remove_process("SIMPLE_TOOL_PROBE_NOCACHE")
+            val _e3 = env_remove_process("SIMPLE_RT_OBJ_CACHE")
+            val _e4 = env_remove_process("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH")
+            val _e5 = env_remove_process("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_SHA256")
+
+            val v1 = detect_tool_version_at(tool)
+            val runs1 = _counter_len(counter)
+            val v2 = detect_tool_version_at(tool)
+            val runs2 = _counter_len(counter)
+
+            _restore_env("SIMPLE_TOOL_PROBE_CACHE_DIR", saved_cache)
+            _restore_env("SIMPLE_TOOL_PROBE_NOCACHE", saved_nocache)
+            _restore_env("SIMPLE_RT_OBJ_CACHE", saved_rt_cache)
+            _restore_env("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH", saved_auth_path)
+            _restore_env("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_SHA256", saved_auth_sha)
+            val _cleanup = dir_remove_all(dir)
+
+            expect(wrote).to_equal(true)
+            expect(v1.is_known()).to_equal(false)
+            expect(v2.is_known()).to_equal(false)
+            expect(runs1).to_equal(1)
+            expect(runs2).to_equal(2)
+    else:
+        it "caches, invalidates, and bypasses .cmd fake tools accurately on Windows":
+            val dir = _make_probe_dir("win_cmd")
+            val tool = "{dir}/fake-clang.cmd".replace("/", "\\")
+            val ccache_tool = "{dir}/ccache.cmd".replace("/", "\\")
+            val broken_tool = "{dir}/broken-clang.cmd".replace("/", "\\")
+            val counter = "{dir}/runs.log"
+            val ccache_counter = "{dir}/ccache_runs.log"
+            val broken_counter = "{dir}/broken_runs.log"
+            val cache_dir = "{dir}/cache"
+            val line1 = "echo LLVM version 18.1.3"
+            val line2 = "echo LLVM version 18.1.4"
+
+            val wrote1 = _write_fake_cmd_tool(tool, counter, line1)
+            val wrote_cc = _write_fake_cmd_tool(ccache_tool, ccache_counter, "echo LLVM version 18.1.7")
+            val wrote_bad = _write_fake_cmd_tool(broken_tool, broken_counter, "echo not-a-version\r\nexit /b 1")
+
+            val saved_cache = env_get_nullable("SIMPLE_TOOL_PROBE_CACHE_DIR")
+            val saved_nocache = env_get_nullable("SIMPLE_TOOL_PROBE_NOCACHE")
+            val saved_rt_cache = env_get_nullable("SIMPLE_RT_OBJ_CACHE")
+            val saved_auth_path = env_get_nullable("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH")
+            val saved_auth_sha = env_get_nullable("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_SHA256")
+
+            val _e1 = env_set("SIMPLE_TOOL_PROBE_CACHE_DIR", cache_dir)
+            val _e3 = env_remove_process("SIMPLE_RT_OBJ_CACHE")
+            val _e4 = env_remove_process("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH")
+            val _e5 = env_remove_process("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_SHA256")
+
+            # NOCACHE=1 must bypass and not populate in-proc or disk cache.
+            val _nc_on = env_set("SIMPLE_TOOL_PROBE_NOCACHE", "1")
+            val v_disabled = detect_tool_version_at(tool)
+            val runs_disabled = _cmd_counter_runs(counter)
+            val disk_after_disabled = dir_exists(cache_dir)
+
+            # Re-enabling cache misses once, then serves from in-proc cache even after disk cache deletion.
+            val _nc_off = env_remove_process("SIMPLE_TOOL_PROBE_NOCACHE")
+            val v1 = detect_tool_version_at(tool)
+            val runs1 = _cmd_counter_runs(counter)
+            val _rm_disk1 = dir_remove_all(cache_dir)
+            val disk_gone = not dir_exists(cache_dir)
+            val v2 = detect_tool_version_at(tool)
+            val runs2 = _cmd_counter_runs(counter)
+            val disk_still_gone = not dir_exists(cache_dir)
+
+            # Strict authority bypasses populated cache.
+            val _strict = env_set("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH", "{dir}/authority.sdn")
+            val v_strict = detect_tool_version_at(tool)
+            val runs_strict = _cmd_counter_runs(counter)
+            val _strict_off = env_remove_process("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH")
+
+            # Same-size .cmd replacement invalidates SHA-256 identity immediately, then caches new version.
+            val wrote2 = _write_fake_cmd_tool(tool, counter, line2)
+            val v_replaced = detect_tool_version_at(tool)
+            val runs_replaced = _cmd_counter_runs(counter)
+            val _rm_disk2 = dir_remove_all(cache_dir)
+            val v_replaced_hit = detect_tool_version_at(tool)
+            val runs_replaced_hit = _cmd_counter_runs(counter)
+
+            # ccache.cmd wrapper and failing .cmd tool never cache.
+            val vc1 = detect_tool_version_at(ccache_tool)
+            val vc2 = detect_tool_version_at(ccache_tool)
+            val ccache_runs = _cmd_counter_runs(ccache_counter)
+            val vb1 = detect_tool_version_at(broken_tool)
+            val vb2 = detect_tool_version_at(broken_tool)
+            val broken_runs = _cmd_counter_runs(broken_counter)
+
+            _restore_env("SIMPLE_TOOL_PROBE_CACHE_DIR", saved_cache)
+            _restore_env("SIMPLE_TOOL_PROBE_NOCACHE", saved_nocache)
+            _restore_env("SIMPLE_RT_OBJ_CACHE", saved_rt_cache)
+            _restore_env("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH", saved_auth_path)
+            _restore_env("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_SHA256", saved_auth_sha)
+            val _cleanup = dir_remove_all(dir)
+
+            expect(line1.byte_len()).to_equal(line2.byte_len())
+            expect(wrote1).to_equal(true)
+            expect(wrote2).to_equal(true)
+            expect(wrote_cc).to_equal(true)
+            expect(wrote_bad).to_equal(true)
+            expect(v_disabled.to_text()).to_equal("18.1.3")
+            expect(runs_disabled).to_equal(1)
+            expect(disk_after_disabled).to_equal(false)
+            expect(v1.to_text()).to_equal("18.1.3")
+            expect(runs1).to_equal(2)
+            expect(disk_gone).to_equal(true)
+            expect(v2.to_text()).to_equal("18.1.3")
+            expect(runs2).to_equal(2)
+            expect(disk_still_gone).to_equal(true)
+            expect(v_strict.to_text()).to_equal("18.1.3")
+            expect(runs_strict).to_equal(3)
+            expect(v_replaced.to_text()).to_equal("18.1.4")
+            expect(runs_replaced).to_equal(4)
+            expect(v_replaced_hit.to_text()).to_equal("18.1.4")
+            expect(runs_replaced_hit).to_equal(4)
+            expect(vc1.to_text()).to_equal("18.1.7")
+            expect(vc2.to_text()).to_equal("18.1.7")
+            expect(ccache_runs).to_equal(2)
+            expect(vb1.is_known()).to_equal(false)
+            expect(vb2.is_known()).to_equal(false)
+            expect(broken_runs).to_equal(2)

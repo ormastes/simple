@@ -40,6 +40,15 @@ pub(crate) fn call_callable_field(
             body,
             env: captured_env,
         } => {
+            if let Some(named) = args.iter().find_map(|a| a.name.as_deref()) {
+                let ctx = ErrorContext::new()
+                    .with_code(codes::ARGUMENT_COUNT_MISMATCH)
+                    .with_help("pass arguments positionally to function values");
+                return Err(CompileError::semantic_with_context(
+                    crate::hir::named_arg_function_value_message("the field", named),
+                    ctx,
+                ));
+            }
             // Route through `exec_lambda` so field-stored lambda calls share the
             // exact parameter local-marking, DoBlock execution, and write-back
             // semantics of direct lambda calls (`val f = obj.cb; f(...)`).
@@ -57,6 +66,15 @@ pub(crate) fn call_callable_field(
             .map(Some)
         }
         Value::Function { def, captured_env, .. } => {
+            if let Some(named) = args.iter().find_map(|a| a.name.as_deref()) {
+                let ctx = ErrorContext::new()
+                    .with_code(codes::ARGUMENT_COUNT_MISMATCH)
+                    .with_help("pass arguments positionally to function values");
+                return Err(CompileError::semantic_with_context(
+                    crate::hir::named_arg_function_value_message("the field", named),
+                    ctx,
+                ));
+            }
             // Call the function stored in the field
             exec_function_with_captured_env(
                 def,
@@ -2240,6 +2258,7 @@ fn evaluate_method_call_inner(
                         )?;
                         return crate::interpreter::interpreter_helpers::eval_lambda_body(
                             &body,
+                            params.return_type(),
                             &mut local_env,
                             functions,
                             classes,
@@ -2283,6 +2302,7 @@ fn evaluate_method_call_inner(
                         )?;
                         return crate::interpreter::interpreter_helpers::eval_lambda_body(
                             &body,
+                            params.return_type(),
                             &mut local_env,
                             functions,
                             classes,
@@ -2765,6 +2785,15 @@ pub(crate) fn evaluate_method_call_with_self_update(
                     body,
                     env: captured_env,
                 } => {
+                    if let Some(named) = args.iter().find_map(|a| a.name.as_deref()) {
+                        let ctx = ErrorContext::new()
+                            .with_code(codes::ARGUMENT_COUNT_MISMATCH)
+                            .with_help("pass arguments positionally to function values");
+                        return Err(CompileError::semantic_with_context(
+                            crate::hir::named_arg_function_value_message(&format!("the field `{method}`"), named),
+                            ctx,
+                        ));
+                    }
                     let result = crate::interpreter::interpreter_call::exec_lambda(
                         params,
                         body,
@@ -2779,6 +2808,15 @@ pub(crate) fn evaluate_method_call_with_self_update(
                     return Ok((result, None));
                 }
                 Value::Function { def, captured_env, .. } => {
+                    if let Some(named) = args.iter().find_map(|a| a.name.as_deref()) {
+                        let ctx = ErrorContext::new()
+                            .with_code(codes::ARGUMENT_COUNT_MISMATCH)
+                            .with_help("pass arguments positionally to function values");
+                        return Err(CompileError::semantic_with_context(
+                            crate::hir::named_arg_function_value_message(&format!("the field `{method}`"), named),
+                            ctx,
+                        ));
+                    }
                     let result = exec_function_with_captured_env(
                         def,
                         args,

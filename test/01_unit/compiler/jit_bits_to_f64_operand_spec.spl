@@ -1,0 +1,46 @@
+# @tag:unix
+"""
+# The result of spl_bits_to_f64 as an operand (JIT lane)
+
+`spl_bits_to_f64` compiles to an inline bit cast. The seed's Cranelift lane did
+not record that its result is an `f64`, so arithmetic on a result that was not
+bound to an `f64` local first converted the bits as an integer: 0.5 + 1.5 gave
+4886401197650477056 in place of 4611686018427387904 (2.0).
+
+`simple test` interprets specs, and the interpreter was always right, so the
+fixture runs in child processes under both engines. SIMPLE_BIN selects the
+binary; the default is `bin/simple`.
+
+Run: `simple test test/01_unit/compiler/jit_bits_to_f64_operand_spec.spl`.
+"""
+
+use std.spec.step
+use std.spipe.*
+use std.io.{process_run, env_get}
+
+val FIXTURE = "test/fixtures/jit_differential/bits_to_f64_operand.spl"
+# 2.0, 1.0, 0.75, 3.0, 2.0
+val EXPECTED = "summary=4611686018427387904|4607182418800017408|4604930618986332160|4613937818241073152|4611686018427387904|true"
+
+fn simple_binary() -> text:
+    for name in ["SIMPLE_BIN", "SIMPLE_BINARY", "SIMPLE_RUNTIME", "SIMPLE_TEST_BINARY"]:
+        val configured = env_get(name) ?? ""
+        if configured != "": return configured
+    "bin/simple"
+
+fn run_engine(mode: text) -> text:
+    val (stdout, stderr, _code) = process_run("/bin/sh", ["-c", "SIMPLE_EXECUTION_MODE={mode} {simple_binary()} run {FIXTURE}"])
+    stdout + stderr
+
+describe "spl_bits_to_f64 results as operands":
+    it "does double arithmetic under the JIT":
+        # @req REQ-SSPEC-UNIT
+        val out = run_engine("jit")
+        expect(out).to_contain(EXPECTED)
+        step("compiled, not handed to the interpreter")
+        expect(out.contains("falling back to interpreter")).to_equal(false)
+        expect(out.contains("hybrid-interp-splice")).to_equal(false)
+
+    it "agrees with the interpreter":
+        # @req REQ-SSPEC-UNIT
+        expect(run_engine("interpret")).to_contain(EXPECTED)

@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 8 | 8 | 0 | 0 |
+| 12 | 12 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -21,7 +21,7 @@
 | Category | App / 3D Scene Model |
 | Status | Implemented |
 | Source | `test/02_integration/app/model3d/model3d_nested_nodes_spec.spl` |
-| Updated | 2026-08-26 |
+| Updated | 2027-01-01 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Overview
@@ -49,29 +49,10 @@ scenes (no children — the common case) render identically to before.
 | `Scene3.embed(parent_name, child)` | Depth-first name search + append; `false` if `parent_name` is not found |
 | Depth cap | 8 levels, shared by rendering traversal and `node_world_positions` |
 
-## Note on CLI-level testing
+## Where it lives
 
-`test/02_integration/app/model3d/model3d_cli_spec.spl` exercises this app
-through `bin/simple src/app/model3d/main.spl <args>`. In this environment
-that entry path is currently broken independently of this change: a fresh
-throwaway `.spl` script confirms `get_cli_args()` returns the *script path
-itself* as `args[0]` when invoked as `bin/simple <file.spl> <args...>`
-(reproduced with a script that has nothing to do with model3d), so
-`sub == "src/app/model3d/main.spl"` and every subcommand look-up fails with
-"unknown subcommand". This matches the already-tracked
-"`build bootstrap` entry-point regression" follow-up in project memory, not
-something introduced here. This spec therefore drives the same pure
-functions (`render_scene`, `ppm_text`, `node_world_positions`, `Scene3.embed`,
-`load_scene`-independent direct construction) directly via `use
-app.model3d.main.{...}`, which is unaffected by the CLI arg-parsing bug.
-Separately, `load_scene(...)` on a real fixture path stack-overflows when
-called through this direct-import path (reproduced with a minimal
-`file_read` + `std.sdn.parse` probe showing `parse` itself does not
-overflow, isolating the fault to `load_scene`'s call chain specifically
-under this import) — the flat-scene regression check below instead builds
-the fixture's exact node graph with the public `Node3`/`Scene3`
-constructors, so it still asserts the same pixel oracle without exercising
-that separate, pre-existing path.
+The nodes are in `std.gpu.scene_view.scene`, which `simple model3d` and other
+hosts share. Scene files have no nested nodes: programs add them with `embed`.
 
 ## Scenarios
 
@@ -173,6 +154,45 @@ expect(positions[2].pos.x).to_equal(3.0)
 
 </details>
 
+#### moves the drawn corners of a child with its parents
+
+- Put a box at (1, 0, 0) under one at (2, 0, 0) under one at (4, 0, 0)
+   - Expected: scene.embed("top", mk_node("mid", 2.0, 0.0, 0.0, 0xFF00FF00)) is true
+   - Expected: scene.embed("mid", mk_node("leaf", 1.0, 0.0, 0.0, 0xFF0000FF)) is true
+- The leaf is drawn from 7 - 0.75 to 7 + 0.75
+   - Expected: parts.len() equals `3`
+   - Expected: parts[2].name equals `top/mid/leaf`
+   - Expected: drawn.low.x equals `6.25`
+   - Expected: drawn.high.x equals `7.75`
+- The top box stays where it was
+   - Expected: bounds_of(parts.slice(0, 1)).unwrap().low.x equals `3.25`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 14 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SSPEC-INTEGRATION
+step("Put a box at (1, 0, 0) under one at (2, 0, 0) under one at (4, 0, 0)")
+var scene = mk_scene([mk_node("top", 4.0, 0.0, 0.0, 0xFFCC3020)])
+expect(scene.embed("top", mk_node("mid", 2.0, 0.0, 0.0, 0xFF00FF00))).to_equal(true)
+expect(scene.embed("mid", mk_node("leaf", 1.0, 0.0, 0.0, 0xFF0000FF))).to_equal(true)
+step("The leaf is drawn from 7 - 0.75 to 7 + 0.75")
+val parts = scene_parts(scene)
+expect(parts.len()).to_equal(3)
+expect(parts[2].name).to_equal("top/mid/leaf")
+val drawn = bounds_of(parts.slice(2, 3)).unwrap()
+expect(drawn.low.x).to_equal(6.25)
+expect(drawn.high.x).to_equal(7.75)
+step("The top box stays where it was")
+expect(bounds_of(parts.slice(0, 1)).unwrap().low.x).to_equal(3.25)
+```
+
+</details>
+
 #### leaves a flat scene's world positions identical to its local centers
 
 - leaves a flat scene's world positions identical to its local centers
@@ -239,9 +259,9 @@ Reproduction: this block contains the complete executable scenario source.
 # @req REQ-SSPEC-INTEGRATION
 step("renders a flat two-node scene to the same pixel oracle as before nesting existed")
 step("Build the same two-node fixture the CLI spec renders (cube + floor)")
-val cube = Node3(name: "cube", shape: "box", center: Vec3(x: 0.0, y: 0.0, z: 0.0), size: Vec3(x: 2.0, y: 2.0, z: 2.0), color: 0xFFCC3020, children: [])
-val floor = Node3(name: "floor", shape: "box", center: Vec3(x: 0.0, y: -2.5, z: 0.0), size: Vec3(x: 8.0, y: 0.5, z: 8.0), color: 0xFF3060A0, children: [])
-val scene = Scene3(name: "probe", background: 0xFF203040, eye: Vec3(x: 0.0, y: 0.0, z: 6.0), target: Vec3(x: 0.0, y: 0.0, z: 0.0), fov_deg: 60.0, nodes: [cube, floor])
+val cube = box_node("cube", Vec3(x: 0.0, y: 0.0, z: 0.0), Vec3(x: 2.0, y: 2.0, z: 2.0), 0xFFCC3020)
+val floor = box_node("floor", Vec3(x: 0.0, y: -2.5, z: 0.0), Vec3(x: 8.0, y: 0.5, z: 8.0), 0xFF3060A0)
+val scene = Scene3(name: "probe", background: 0xFF203040, eye: Vec3(x: 0.0, y: 0.0, z: 6.0), target: Vec3(x: 0.0, y: 0.0, z: 0.0), fov_deg: 60.0, unit: "", nodes: [cube, floor])
 
 step("Render at 96x72, matching model3d_cli_spec.spl's dimensions")
 val pixels = render_scene(scene, 96, 72)
@@ -321,6 +341,99 @@ expect(scene.nodes[0].children[0].name).to_equal("child")
 
 </details>
 
+#### hides a child with its parent
+
+- Embed a wheel in a chassis, next to a road
+   - Expected: scene.embed("chassis", mk_node("wheel", 1.0, 0.0, 0.0, 0xFF00FF00)) is true
+- The wheel belongs to the chassis and not to the road
+   - Expected: parts[1].name equals `chassis/wheel`
+   - Expected: part_matches(parts[1].name, "chassis") is true
+   - Expected: part_matches(parts[1].name, "road") is false
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 9 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SSPEC-INTEGRATION
+step("Embed a wheel in a chassis, next to a road")
+var scene = mk_scene([mk_node("chassis", 0.0, 0.0, 0.0, 0xFFCC3020), mk_node("road", 0.0, -2.0, 0.0, 0xFF3060A0)])
+expect(scene.embed("chassis", mk_node("wheel", 1.0, 0.0, 0.0, 0xFF00FF00))).to_equal(true)
+step("The wheel belongs to the chassis and not to the road")
+val parts = scene_parts(scene)
+expect(parts[1].name).to_equal("chassis/wheel")
+expect(part_matches(parts[1].name, "chassis")).to_equal(true)
+expect(part_matches(parts[1].name, "road")).to_equal(false)
+```
+
+</details>
+
+#### leaves another scene with the same nodes as it was
+
+- Build two scenes from one node and embed in the first
+   - Expected: first.embed("a", mk_node("b", 1.0, 0.0, 0.0, 0xFF00FF00)) is true
+   - Expected: scene_parts(first).len() equals `2`
+   - Expected: scene_parts(second).len() equals `1`
+- A node embedded in itself is there twice, not without end
+   - Expected: second.embed("a", shared) is true
+   - Expected: scene_parts(second).len() equals `2`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 11 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SSPEC-INTEGRATION
+step("Build two scenes from one node and embed in the first")
+val shared = mk_node("a", 0.0, 0.0, 0.0, 0xFFCC3020)
+var first = mk_scene([shared])
+var second = mk_scene([shared])
+expect(first.embed("a", mk_node("b", 1.0, 0.0, 0.0, 0xFF00FF00))).to_equal(true)
+expect(scene_parts(first).len()).to_equal(2)
+expect(scene_parts(second).len()).to_equal(1)
+step("A node embedded in itself is there twice, not without end")
+expect(second.embed("a", shared)).to_equal(true)
+expect(scene_parts(second).len()).to_equal(2)
+```
+
+</details>
+
+#### refuses a child that would be too deep to be drawn
+
+- Embed each node in the one before it: eight levels fit
+   - Expected: scene.embed("n{i}", mk_node("n{i + 1}", 0.1, 0.0, 0.0, 0xFF00FF00)) is true
+   - Expected: scene_parts(scene).len() equals `9`
+- The ninth does not
+   - Expected: scene.embed("n8", mk_node("n9", 0.1, 0.0, 0.0, 0xFF00FF00)) is false
+   - Expected: scene_parts(scene).len() equals `9`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 9 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SSPEC-INTEGRATION
+step("Embed each node in the one before it: eight levels fit")
+var scene = mk_scene([mk_node("n0", 0.0, 0.0, 0.0, 0xFFCC3020)])
+for i in 0..8:
+    expect(scene.embed("n{i}", mk_node("n{i + 1}", 0.1, 0.0, 0.0, 0xFF00FF00))).to_equal(true)
+expect(scene_parts(scene).len()).to_equal(9)
+step("The ninth does not")
+expect(scene.embed("n8", mk_node("n9", 0.1, 0.0, 0.0, 0xFF00FF00))).to_equal(false)
+expect(scene_parts(scene).len()).to_equal(9)
+```
+
+</details>
+
 #### finds a nested (non-top-level) parent by name, searching the whole tree
 
 - finds a nested (non-top-level) parent by name, searching the whole tree
@@ -396,62 +509,11 @@ expect(scene.nodes[0].children.len()).to_equal(0)
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 8 |
-| Active scenarios | 8 |
+| Total scenarios | 12 |
+| Active scenarios | 12 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
 
 
 </details>
-
-<!-- sspec-maintain:traceability:start -->
-## Traceability
-
-Requirements covered by the scenarios in this manual:
-
-- `REQ-SSPEC-INTEGRATION`
-<!-- sspec-maintain:traceability:end -->
-
-<!-- sspec-maintain:provenance:start -->
-## Generation history
-
-- Canonical SPipe generation for source `057ccb5bea9236a0cd4fc68b048d140ad491a322d25d7d2b2b455ecde6112fa4`; maintenance tool `1`, rules `ssdoc-rules/1`.
-
-Source SHA-256: `057ccb5bea9236a0cd4fc68b048d140ad491a322d25d7d2b2b455ecde6112fa4`.
-<!-- sspec-maintain:provenance:end -->
-
-<!-- sspec-maintain:scorecard:start -->
-## SSpec documentization scorecard
-
-Source SHA-256: `057ccb5bea9236a0cd4fc68b048d140ad491a322d25d7d2b2b455ecde6112fa4`  
-Analyzer: `1`; rules: `ssdoc-rules/1`  
-Raw score: **86/100**; effective score: **86/100**; blockers: **0**.
-
-SSpec documentization score: 86/100
-source: test/02_integration/app/model3d/model3d_nested_nodes_spec.spl
-mirror: doc/06_spec/02_integration/app/model3d/model3d_nested_nodes_spec.md (current)
-findings: 6 blockers: 0
-  narrative=100 structure=100 oracle=70
-  traceability=100 evidence=70 coverage=100 maintainability=70
-  cache=not-used suppressed=0
-  lint-owned related rules=SPIPE001,SPIPE002,SPIPE003,SPIPE004,SPIPE005,SPIPE006,SPIPE007
-doc/06_spec/02_integration/app/model3d/model3d_nested_nodes_spec.md:1:1: advice SSDOC-MNT-005 [maintainability] (-10): generated manual lacks verification or troubleshooting guidance
-  why: Operators need recovery and evidence interpretation guidance.
-  improve: Author verification and recovery facts in SSpec and regenerate.
-doc/06_spec/02_integration/app/model3d/model3d_nested_nodes_spec.md:1:1: warning SSDOC-MNT-008 [maintainability] (-20): manual is missing: purpose, audience, scope, assumptions/preconditions, primary workflow, unsupported/limitations, recovery/troubleshooting
-  why: A test dump is not a complete professional specification manual.
-  improve: Author the missing facts in SSpec and regenerate through canonical SPipe docgen.
-test/02_integration/app/model3d/model3d_nested_nodes_spec.spl:1:1: advice SSDOC-ORA-003 [oracle] (-30): 18 unexplained numeric expected value(s)
-  why: Reviewers need to know why a magic expected value is authoritative.
-  improve: Name the authoritative expected value or add a '# oracle:' explanation.
-test/02_integration/app/model3d/model3d_nested_nodes_spec.spl:87:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'renders a child at its parent-relative offset composed into world space' has no retained capture or evidence
-  why: Professional manuals need retained observable evidence.
-  improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-test/02_integration/app/model3d/model3d_nested_nodes_spec.spl:111:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'composes offsets across two levels of nesting' has no retained capture or evidence
-  why: Professional manuals need retained observable evidence.
-  improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-test/02_integration/app/model3d/model3d_nested_nodes_spec.spl:132:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'leaves a flat scene's world positions identical to its local centers' has no retained capture or evidence
-  why: Professional manuals need retained observable evidence.
-  improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-<!-- sspec-maintain:scorecard:end -->

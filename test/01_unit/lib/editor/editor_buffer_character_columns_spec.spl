@@ -10,7 +10,7 @@ use std.editor.buffer.buffer.{EditorBuffer}
 use std.editor.buffer.piece_table.{PieceTable}
 use std.io_runtime.{file_delete, file_write}
 use std.editor.unified.unified_backend.{UnifiedEditorBackend}
-use std.editor.view.md_editing.{md_vim_next_link, md_vim_open_link_under_cursor}
+use std.editor.view.md_editing.{md_assist_on_tab, md_callout_change_type, md_vim_next_link, md_vim_open_link_under_cursor, md_vim_prev_link}
 
 fn buffer_at(content: text, row: i64, col: i64) -> EditorBuffer:
     var b = EditorBuffer.new()
@@ -91,5 +91,39 @@ describe "editor buffer with non-ASCII text":
     it "finds a markdown link behind non-ASCII text at its character column":
         val line = "가나 [[메모]] é [글](쪽.md)"
         expect(md_vim_next_link(line, 0, 0).col).to_equal(3)
+        expect(md_vim_next_link(line, 0, 3).col).to_equal(12)
+        expect(md_vim_prev_link(line, 0, 15).col).to_equal(12)
+        expect(md_vim_prev_link(line, 0, 12).col).to_equal(3)
         expect(md_vim_open_link_under_cursor(line, 0, 4)).to_equal("메모")
         expect(md_vim_open_link_under_cursor(line, 0, 13)).to_equal("쪽.md")
+
+    it "keeps cursor in bounds when selection replacement contains newlines":
+        var b = buffer_at("가나다라", 0, 0)
+        b.set_selection_range(0, 1, 0, 3)
+        b.insert_at_cursor("é\n日한")
+        expect(b.to_text()).to_equal("가é\n日한라")
+        expect(b.cursor_row).to_equal(1)
+        expect(b.cursor_col).to_equal(2)
+        b.insert_at_cursor("!")
+        expect(b.to_text()).to_equal("가é\n日한!라")
+
+    it "deletes multiline character spans and end-of-line newlines in PieceTable":
+        var t = PieceTable.new("ä\n가나다")
+        t.insert(1, 1, "é\n日\n한")
+        expect(t.to_text()).to_equal("ä\n가é\n日\n한나다")
+        t.delete(1, 1, 5)
+        expect(t.to_text()).to_equal("ä\n가나다")
+        var eol = PieceTable.new("가나")
+        eol.insert(0, 2, "\n다라")
+        eol.delete(0, 99, 1)
+        expect(eol.to_text()).to_equal("가나\n다라")
+        eol.delete(0, 2, 3)
+        expect(eol.to_text()).to_equal("가나")
+
+    it "computes markdown tab stops and callout columns in characters":
+        expect(md_assist_on_tab("가나 - [ ] 할일", 5)).to_equal(9)
+        expect(md_assist_on_tab("가나 - [ ] 할일", 6)).to_equal(-1)
+        val edit = md_callout_change_type("  > [!경고]- [부제]", 0, "메모")
+        expect(edit.changed).to_equal(true)
+        expect(edit.content).to_equal("  > [!메모]- [부제]")
+        expect(edit.col).to_equal(6)

@@ -438,6 +438,12 @@ pub(crate) fn build_vreg_types(
                         let ty = match base {
                             "spl_load_i64" => Some(TypeId::I64),
                             "spl_load_u8" => Some(TypeId::U8),
+                            // Inline bitcasts, absent from RUNTIME_FUNCS. An
+                            // unstamped f64 operand is taken for an integer
+                            // word and converted: 0.5 + 1.5 built from bits
+                            // gave 4886401197650477056, not 2.0.
+                            "spl_bits_to_f64" => Some(TypeId::F64),
+                            "spl_f64_to_bits" => Some(TypeId::I64),
                             "rt_env_get" | "rt_get_env" | "rt_file_read_text" | "rt_file_read_text_rv" => {
                                 Some(TypeId::STRING)
                             }

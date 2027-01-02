@@ -1,0 +1,227 @@
+# @bug seed_param_stored_in_two_fields_shares_list_2026-12-31
+# @req REQ-SSPEC-UNIT
+# @cover src/compiler_rust/compiler/src/mir/lower/stored_array_copy.rs
+"""Prevention spec for `seed_param_stored_in_two_fields_shares_list_2026-12-31`.
+
+Covers all duplicate-slot aggregate return variants:
+- `[d, d]` (array literal),
+- `Three(a: d, b: d, c: d)` (3-field struct),
+- `(d, d)` (tuple),
+- `{"a": d, "b": d}` (dict),
+- nested/mixed `TwoNested(p: d, q: [d])` and `Outer(a: Inner(xs: d), b: Inner(xs: d))`,
+- `var t = Two(p: d, q: d); return t` (bound-local escaping aggregate),
+- nested `TwoMat(p: d, q: d)` with `d: [[i64]]` + inner push,
+- caller variable isolation when passing a live local `orig` into `mk(orig)`,
+across strict Cranelift JIT (with quarantine), seed `--native` (with MALLOC_PERTURB_),
+and interpreter parity.
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_async_mut.io.env_ops.{env_get}
+
+fn seed_bin() -> text:
+    val env_bin = env_get("SIMPLE_BINARY")
+    if env_bin != "":
+        return env_bin
+    self_exe_path() ?? ""
+
+fn tmp_dir(tag: text) -> text:
+    val base = env_get("TMPDIR")
+    val root = if base != "": base else: "/tmp"
+    val dir = "{root}/{tag}_{getpid()}"
+    dir_create_all(dir)
+    dir
+
+val VARIANTS_SRC = """struct Two:
+    p: [i64]
+    q: [i64]
+
+struct Three:
+    a: [i64]
+    b: [i64]
+    c: [i64]
+
+struct Inner:
+    xs: [i64]
+
+struct Outer:
+    a: Inner
+    b: Inner
+
+struct TwoNested:
+    p: [i64]
+    q: [[i64]]
+
+struct TwoMat:
+    p: [[i64]]
+    q: [[i64]]
+
+struct PairV:
+    a: Inner
+    b: Inner
+
+fn mk_two(d: [i64]) -> Two:
+    Two(p: d, q: d)
+
+fn mk_three(d: [i64]) -> Three:
+    Three(a: d, b: d, c: d)
+
+fn mk_arr(d: [i64]) -> [[i64]]:
+    [d, d]
+
+fn mk_tup(d: [i64]) -> ([i64], [i64]):
+    (d, d)
+
+fn mk_dict(d: [i64]) -> Dict<text, [i64]>:
+    {"a": d, "b": d}
+
+fn mk_nested(d: [i64]) -> TwoNested:
+    TwoNested(p: d, q: [d])
+
+fn mk_outer(d: [i64]) -> Outer:
+    Outer(a: Inner(xs: d), b: Inner(xs: d))
+
+fn mk_bound(d: [i64]) -> Two:
+    var t = Two(p: d, q: d)
+    return t
+
+fn mk_mat(d: [[i64]]) -> TwoMat:
+    TwoMat(p: d, q: d)
+
+fn mk_if_first(c: bool, d: [i64], e: [i64]) -> Two:
+    Two(p: if c: d else: e, q: d)
+
+fn mk_if_second(c: bool, d: [i64], e: [i64]) -> Two:
+    Two(p: d, q: if c: d else: e)
+
+fn mk_if_arr(c: bool, d: [i64], e: [i64]) -> [[i64]]:
+    [if c: d else: e, d]
+
+fn mk_if_struct(c: bool, x: Inner, y: Inner) -> PairV:
+    PairV(a: if c: x else: y, b: x)
+
+fn mk_if_struct_second(c: bool, x: Inner, y: Inner) -> PairV:
+    PairV(a: x, b: if c: x else: y)
+
+var G_INNER: Inner = Inner(xs: [1])
+var G_IDICT: Dict<text, Inner> = {}
+
+fn mk_dict_struct_dup(r: Inner) -> Dict<text, Inner>:
+    var out: Dict<text, Inner> = {}
+    out.set("a", r)
+    out.set("b", r)
+    out
+
+fn mk_loop_push(d: [i64]) -> [[i64]]:
+    var out: [[i64]] = []
+    var i = 0
+    while i < 2:
+        out.push(d)
+        i = i + 1
+    out
+
+fn main() -> i64:
+    var orig = [1]
+    var t2 = mk_two(orig)
+    t2.p.push(2)
+
+    var t3 = mk_three([1])
+    t3.a.push(2)
+    t3.b.push(3)
+    t3.b.push(4)
+
+    var arr = mk_arr([1])
+    arr[0].push(2)
+
+    var tup = mk_tup([1])
+    tup.0.push(2)
+
+    var d = mk_dict([1])
+    d["a"].push(2)
+
+    var tn = mk_nested([1])
+    tn.p.push(2)
+
+    var out = mk_outer([1])
+    out.a.xs.push(2)
+
+    var tb = mk_bound([1])
+    tb.p.push(2)
+
+    var tm = mk_mat([[1]])
+    tm.p[0].push(2)
+
+    var if1 = mk_if_first(true, [1], [9])
+    if1.p.push(2)
+    var if2 = mk_if_second(true, [1], [9])
+    if2.p.push(2)
+    var ifa = mk_if_arr(true, [1], [9])
+    ifa[0].push(2)
+    var ifs1 = mk_if_struct(true, Inner(xs: [1]), Inner(xs: [9]))
+    ifs1.a.xs.push(2)
+    var ifs2 = mk_if_struct_second(true, Inner(xs: [1]), Inner(xs: [9]))
+    ifs2.a.xs.push(2)
+    var lp = mk_loop_push([1])
+    lp[0].push(2)
+
+    var dg: Dict<text, Inner> = {}
+    dg.set("k", G_INNER)
+    G_INNER.xs.push(99)
+    var ddup = mk_dict_struct_dup(Inner(xs: [1]))
+    ddup["a"].xs.push(2)
+    var rloc = Inner(xs: [1])
+    G_IDICT.set("k", rloc)
+    rloc.xs.push(9)
+    val ds1 = dg["k"].xs.len()
+    val ds2 = ddup["a"].xs.len()
+    val ds3 = ddup["b"].xs.len()
+    val ds4 = G_IDICT["k"].xs.len()
+
+    print "two={orig.len()}:{t2.p.len()}:{t2.q.len()} three={t3.a.len()}:{t3.b.len()}:{t3.c.len()} arr={arr[0].len()}:{arr[1].len()} tup={tup.0.len()}:{tup.1.len()} dict={d[\"a\"].len()}:{d[\"b\"].len()} nest={tn.p.len()}:{tn.q[0].len()} out={out.a.xs.len()}:{out.b.xs.len()} bnd={tb.p.len()}:{tb.q.len()} mat={tm.p[0].len()}:{tm.q[0].len()} if1={if1.p.len()}:{if1.q.len()} if2={if2.p.len()}:{if2.q.len()} ifa={ifa[0].len()}:{ifa[1].len()} ifs={ifs1.a.xs.len()}:{ifs1.b.xs.len()}:{ifs2.a.xs.len()}:{ifs2.b.xs.len()} lp={lp[0].len()}:{lp[1].len()} ds={ds1}:{ds2}:{ds3}:{ds4}"
+    0
+"""
+
+val EXPECTED = "two=1:2:1 three=2:3:1 arr=2:1 tup=2:1 dict=2:1 nest=2:1 out=2:1 bnd=2:1 mat=2:1 if1=2:1 if2=2:1 ifa=2:1 ifs=2:1:2:1 lp=2:1 ds=1:2:1:1"
+
+describe "seed param stored in two fields shares list (prevention)":
+    it "keeps all duplicate slots isolated across every aggregate kind in strict JIT":
+        val runner = seed_bin()
+        expect(runner).to_not_equal("")
+        val dir = tmp_dir("seed_param_two_prev_jit")
+        val src_path = "{dir}/probe.spl"
+        file_write(src_path, VARIANTS_SRC)
+        val res = shell("SIMPLE_JIT_STRICT=1 SIMPLE_ENGINE_RECEIPT=1 SIMPLE_ARRAY_FREE_QUARANTINE=1 SIMPLE_RUST_SEED_WARNING=0 \"" + runner + "\" run \"" + src_path + "\" --mode=jit 2>&1")
+        dir_remove_all(dir)
+        expect(res.exit_code).to_equal(0)
+        expect(res.stdout).to_contain(EXPECTED)
+        expect(res.stdout).to_not_contain("value-struct-copy-miss")
+        expect(res.stdout).to_contain("[engine-receipt] engine=cranelift-jit requested=jit demoted=no")
+
+    it "keeps all duplicate slots isolated across every aggregate kind in seed native":
+        val runner = seed_bin()
+        expect(runner).to_not_equal("")
+        val dir = tmp_dir("seed_param_two_prev_native")
+        val src_path = "{dir}/probe.spl"
+        val bin_path = "{dir}/probe_bin"
+        file_write(src_path, VARIANTS_SRC)
+        val comp = shell("SIMPLE_RUST_SEED_WARNING=0 \"" + runner + "\" compile --native \"" + src_path + "\" -o \"" + bin_path + "\" 2>&1")
+        expect(comp.exit_code).to_equal(0)
+        val run_res = shell("MALLOC_PERTURB_=165 \"" + bin_path + "\" 2>&1")
+        dir_remove_all(dir)
+        expect(run_res.exit_code).to_equal(0)
+        expect(run_res.stdout.trim()).to_equal(EXPECTED)
+
+    it "matches interpreter parity across every aggregate kind":
+        val runner = seed_bin()
+        expect(runner).to_not_equal("")
+        val dir = tmp_dir("seed_param_two_prev_interp")
+        val src_path = "{dir}/probe.spl"
+        file_write(src_path, VARIANTS_SRC)
+        val res = shell("SIMPLE_RUST_SEED_WARNING=0 \"" + runner + "\" run \"" + src_path + "\" --mode=interpreter 2>&1")
+        dir_remove_all(dir)
+        expect(res.exit_code).to_equal(0)
+        expect(res.stdout.trim()).to_equal(EXPECTED)

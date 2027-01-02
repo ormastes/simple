@@ -54,6 +54,24 @@ fn rsf_pair_slot_v1(expr: HirExpr, pair_id: i64) -> i64:
                 case _: -1
         case _: -1
 
+fn rsf_pair_struct_slot_field_root_v1(expr: HirExpr, pair_id: i64, layouts: [text]) -> i64:
+    """Slot index `N` when `expr` is a `Field` chain `pair.N.f...` on a value-struct slot (`layouts[N] != ""`), else -1."""
+    if pair_id < 0:
+        return -1
+    match expr.kind:
+        case HirExprKind.Field(base, _, _):
+            var root: HirExpr = base
+            var walking = true
+            while walking:
+                match root.kind:
+                    case HirExprKind.Field(inner, _, _): root = inner
+                    case _: walking = false
+            val slot = rsf_pair_slot_v1(root, pair_id)
+            if slot >= 0 and slot < layouts.len() and layouts[slot] != "":
+                return slot
+            -1
+        case _: -1
+
 fn rsf_pairs_stay_v1(body: HirBlock, pair_id: i64, list_id: i64) -> bool:
     """True when nothing in `body` keeps a pair of an `xs.zip(ys)` / `xs.enumerate()` list: every mention of the
     loop variable `pair_id` is `pair.N`, and every mention of the list `list_id` (-1 = it has no name) after its
@@ -112,16 +130,22 @@ fn rsf_call_passes_v1(expr: HirExpr, sid: i64) -> bool:
 
 impl MirLowering:
     me rsf_for_loop_struct_copy_elidable_v1(body: HirBlock, loop_var_id: i64, collection_sym_id: i64, elem_layout: text) -> bool:
+        val body_ix = rsf_body_index_new_v1()
+        self.rsf_for_loop_struct_copy_elidable_ix_v1(body, body_ix, loop_var_id, collection_sym_id, elem_layout)
+
+    me rsf_for_loop_struct_copy_elidable_ix_v1(body: HirBlock, ix: RsfBodyIndexV1, loop_var_id: i64, collection_sym_id: i64, elem_layout: text) -> bool:
         """True when a plain `for v in arr` loop over value structs can borrow
         the element in place instead of copying per iteration:
         - `arr` is unmutated/unaliased in `body`
-        - `v` never escapes (`rsf_escape_scan_v1 == 0`)
+        - `v` never escapes (`rsf_ix_escape_scan_v1 == 0`)
         - every field chain on `v` ends in a primitive scalar (or at RC=3, `text`/array)
         - `v` (and any indexed struct field slot) is never assigned in `body`."""
         val rc3_for = (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3"
         if loop_var_id < 0 or loop_var_id == collection_sym_id:
             return false
-        if rsf_escape_scan_v1(body, loop_var_id, -1) != 0:
+        var ix_ref = ix
+        ix_ref.ensure_v1(body)
+        if rsf_ix_escape_scan_v1(ix_ref, loop_var_id, -1, false, false) != 0:
             return false
         val chains_ok = if rc3_for:
             self.rsf_field_chains_private_rc3_v1(body, loop_var_id, elem_layout, true)
@@ -180,9 +204,35 @@ impl MirLowering:
                         case _: ()
                 case HirNode.Expr(expr):
                     match expr.kind:
+                        case HirExprKind.Call(callee, args, type_args):
+                            var lend_layouts: [text] = []
+                            if rc3_for and type_args.len() == 0:
+                                val clink = self.rsf_direct_callee_link_v1(callee)
+                                val cnorm = clink.replace("::", ".")
+                                if clink != "" and self.literal_lend_params.has(clink):
+                                    lend_layouts = self.literal_lend_params[clink]
+                                elif clink != "" and self.literal_lend_params.has(cnorm):
+                                    lend_layouts = self.literal_lend_params[cnorm]
+                            var ai = 0
+                            while ai < args.len():
+                                val ca = args[ai]
+                                if rsf_field_chain_root_v1(ca.value) == loop_var_id:
+                                    var exempt_lend = false
+                                    if rc3_for and lend_layouts.len() == args.len() and not ca.has_name and lend_layouts[ai] != "":
+                                        if val leaf_ty = self.rsf_resolve_field_chain_leaf_type_v1(ca.value, elem_layout):
+                                            if self.rsf_value_struct_layout_key_v1(leaf_ty) == lend_layouts[ai]:
+                                                exempt_lend = true
+                                    if not exempt_lend:
+                                        return false
+                                ai = ai + 1
                         case HirExprKind.MethodCall(receiver, method, args, _):
                             if (method == "len" or method == "is_empty") and args.len() == 0 and rsf_bare_symbol_v1(receiver) == collection_sym_id:
                                 safe_coll_reads = safe_coll_reads + 1
+                            if rsf_field_chain_root_v1(receiver) == loop_var_id:
+                                return false
+                            for arg in args:
+                                if rsf_field_chain_root_v1(arg.value) == loop_var_id:
+                                    return false
                         case _: ()
                 case _: ()
             for child in hir_children_of(node):
@@ -287,15 +337,27 @@ impl MirLowering:
                     if slot >= 0 and (slot >= layouts.len() or layouts[slot] != ""):
                         return false
                     match expr.kind:
-                        case HirExprKind.Field(base, _, _):
-                            var root: HirExpr = base
-                            var walking = true
-                            while walking:
-                                match root.kind:
-                                    case HirExprKind.Field(inner, _, _): root = inner
-                                    case _: walking = false
-                            val read = rsf_pair_slot_v1(root, pair_id)
-                            if read >= 0 and read < layouts.len() and layouts[read] != "":
+                        case HirExprKind.Unary(uop, _):
+                            match uop:
+                                case HirUnaryOp.Ref | HirUnaryOp.RefMut | HirUnaryOp.Deref:
+                                    if pair_id >= 0 and rsf_mentioned_v1(node, pair_id):
+                                        return false
+                                case _: ()
+                        case HirExprKind.Call(_, args, _):
+                            if pair_id >= 0:
+                                for arg in args:
+                                    if rsf_pair_struct_slot_field_root_v1(arg.value, pair_id, layouts) >= 0:
+                                        return false
+                        case HirExprKind.MethodCall(recv, _, args, _):
+                            if pair_id >= 0:
+                                if rsf_pair_struct_slot_field_root_v1(recv, pair_id, layouts) >= 0:
+                                    return false
+                                for arg in args:
+                                    if rsf_pair_struct_slot_field_root_v1(arg.value, pair_id, layouts) >= 0:
+                                        return false
+                        case HirExprKind.Field(_, _, _):
+                            val read = rsf_pair_struct_slot_field_root_v1(expr, pair_id, layouts)
+                            if read >= 0:
                                 if not self.rsf_field_chain_ends_scalar_v1(expr, layouts[read]):
                                     return false
                                 descend = false
@@ -384,12 +446,13 @@ impl MirLowering:
         val tail_block = HirBlock(stmts: tail_stmts, has: body.has, value: body.value, span: body.span)
         if rsf_count_symbol_mentions_block_v1(tail_block, loop_var_id) != 0:
             return []
+        var tail_ix = rsf_body_index_new_v1()
         var elidable: [i64] = []
         var i = 0
         while i < candidate_syms.len():
             val target_id = candidate_syms[i]
             val layout = candidate_layouts[i]
-            if self.rsf_for_loop_struct_copy_elidable_v1(tail_block, target_id, collection_sym_id, layout):
+            if self.rsf_for_loop_struct_copy_elidable_ix_v1(tail_block, tail_ix, target_id, collection_sym_id, layout):
                 elidable.push(target_id)
             i = i + 1
         elidable
@@ -407,7 +470,9 @@ impl MirLowering:
             plain_frame = not fn_.has_suspension and not fn_.is_async and not fn_.is_gpu_kernel and (flags & (RSF_BODY_FLAG_ERROR | RSF_BODY_FLAG_TRANSIENT_SCOPE)) == 0
         if not plain_frame:
             return false
-        val bare = rsf_escape_scan_v1(body, sid, -1)
+        var body_ix = rsf_body_index_new_v1()
+        body_ix.ensure_v1(body)
+        val bare = rsf_ix_escape_scan_v1(body_ix, sid, -1, false, false)
         if bare < 0:
             return false
         val starts = self.rsf_lend_starts_in_v1(body, sid, layout, bare)

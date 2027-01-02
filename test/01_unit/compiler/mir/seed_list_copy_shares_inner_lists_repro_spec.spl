@@ -1,0 +1,72 @@
+# @bug seed_list_copy_shares_inner_lists_2026-12-31
+# @req REQ-SSPEC-UNIT
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_stmt.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/stored_array_copy.rs
+"""Reproducer for `seed_list_copy_shares_inner_lists_2026-12-31`.
+
+After `var buf: [[i64]] = [[1]]; var a = buf; a[0].push(2)`, the seed's
+compiled JIT and native lanes must keep `buf[0]` isolated (`1 2`), matching
+the interpreter, with zero memory errors under quarantine and malloc perturb.
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_async_mut.io.env_ops.{env_get}
+
+fn seed_bin() -> text:
+    val env_bin = env_get("SIMPLE_BINARY")
+    if env_bin != "":
+        return env_bin
+    self_exe_path() ?? ""
+
+fn tmp_dir(tag: text) -> text:
+    val base = env_get("TMPDIR")
+    val root = if base != "": base else: "/tmp"
+    val dir = "{root}/{tag}_{getpid()}"
+    dir_create_all(dir)
+    dir
+
+val REPRO_SRC = """fn main() -> i64:
+    var buf: [[i64]] = [[1]]
+    var a = buf
+    a[0].push(2)
+    print "{buf[0].len()} {a[0].len()}"
+    0
+"""
+
+describe "seed list copy shares inner lists (repro)":
+    it "prints 1 2 under strict Cranelift JIT with array quarantine":
+        val runner = seed_bin()
+        expect(runner).to_not_equal("")
+        val dir = tmp_dir("seed_inner_list_repro_jit")
+        val src_path = "{dir}/probe.spl"
+        file_write(src_path, REPRO_SRC)
+        val res = shell("SIMPLE_JIT_STRICT=1 SIMPLE_ENGINE_RECEIPT=1 SIMPLE_ARRAY_FREE_QUARANTINE=1 SIMPLE_RUST_SEED_WARNING=0 \"" + runner + "\" run \"" + src_path + "\" --mode=jit 2>&1")
+        dir_remove_all(dir)
+        expect(res.exit_code).to_equal(0)
+        expect(res.stdout).to_contain("1 2")
+        expect(res.stdout).to_contain("[engine-receipt] engine=cranelift-jit requested=jit demoted=no")
+
+    it "prints 1 2 under seed native compilation with MALLOC_PERTURB_":
+        val runner = seed_bin()
+        expect(runner).to_not_equal("")
+        val dir = tmp_dir("seed_inner_list_repro_native")
+        val src_path = "{dir}/probe.spl"
+        val bin_path = "{dir}/probe_bin"
+        file_write(src_path, REPRO_SRC)
+        val comp = shell("SIMPLE_RUST_SEED_WARNING=0 \"" + runner + "\" compile --native \"" + src_path + "\" -o \"" + bin_path + "\" 2>&1")
+        expect(comp.exit_code).to_equal(0)
+        val run_res = shell("MALLOC_PERTURB_=165 \"" + bin_path + "\" 2>&1")
+        dir_remove_all(dir)
+        expect(run_res.exit_code).to_equal(0)
+        expect(run_res.stdout.trim()).to_equal("1 2")
+
+    it "matches interpreter parity on the exact fixture":
+        val runner = seed_bin()
+        expect(runner).to_not_equal("")
+        val res = shell("SIMPLE_RUST_SEED_WARNING=0 \"" + runner + "\" run test/fixtures/repro/seed_shared_list/inner_list_after_copy.spl --mode=interpreter 2>&1")
+        expect(res.exit_code).to_equal(0)
+        expect(res.stdout.trim()).to_equal("1 2")

@@ -620,6 +620,7 @@ pub(super) fn eval_builtin(
                 GENERATOR_YIELDS.with(|cell| *cell.borrow_mut() = Some(Vec::new()));
                 let _ = crate::interpreter::interpreter_helpers::eval_lambda_body(
                     &body,
+                    params.return_type(),
                     &mut captured_clone,
                     functions,
                     classes,
