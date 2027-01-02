@@ -113,7 +113,7 @@ pub fn rsf_refill_entry_is_deep_v2(entry: text) -> bool:
 @allow(primitive_api)
 pub fn rsf_refill_entry_is_s4_v4(entry: text) -> bool:
     val slot = rsf_refill_entry_slot_v2(entry)
-    entry.ends_with("#deep4") or slot == "#dict4" or slot == "#arr_clear4" or slot == "#mut_arr4" or slot == "#mut_dict4"
+    entry.ends_with("#deep4") or slot == "#dict4" or slot == "#arr_clear4"
 
 pub fn rsf_refill_entry_layout_v2(entry: text) -> text:
     val colon = entry.find(":")
@@ -1039,7 +1039,7 @@ impl MirLowering:
             self.struct_refill_own["{sid}#holder_local"] = -1
             for planned in self.struct_refill_plan[sid]:
                 val slot = rsf_refill_entry_slot_v2(planned)
-                if slot == "#arr_clear" or slot == "#arr_clear4" or slot == "#mut_arr4" or slot == "#mut_dict4":
+                if slot == "#arr_clear" or slot == "#arr_clear4":
                     continue
                 val key = "{sid}.{slot}"
                 val own = b.new_local(None, MirType.i64(), LocalKind.Var)
@@ -1100,7 +1100,7 @@ impl MirLowering:
         val in_loop = self.loop_stack.len() > 0
         for planned in self.struct_refill_plan[sid]:
             val slot = rsf_refill_entry_slot_v2(planned)
-            if slot == "#arr_clear" or slot == "#arr_clear4" or slot == "#mut_arr4" or slot == "#mut_dict4":
+            if slot == "#arr_clear" or slot == "#arr_clear4":
                 continue
             val layout = rsf_refill_entry_layout_v2(planned)
             val is_deep = rsf_refill_entry_is_deep_v2(planned)
@@ -1596,7 +1596,7 @@ impl MirLowering:
             val holder_lid = self.struct_refill_own.get("{sid}#holder_local") ?? -1
             for planned in self.struct_refill_plan[sid]:
                 val slot = rsf_refill_entry_slot_v2(planned)
-                if slot == "#arr_clear" or slot == "#arr_clear4" or slot == "#mut_arr4" or slot == "#mut_dict4":
+                if slot == "#arr_clear" or slot == "#arr_clear4":
                     continue
                 val key = "{sid}.{slot}"
                 if not self.struct_refill_own.contains(key) or not self.struct_refill_own.contains(key + "#scope"):
@@ -2174,7 +2174,7 @@ impl MirLowering:
             fi = fi + 1
         self.builder = b
 
-    me emit_inplace_struct_refill_core_v3(held: LocalId, value: LocalId, value_kind: HirExprKind, layout: text, is_deep: bool, span: Span, label_prefix: text, copy_block: BlockId, done_block: BlockId, copy_on_self_assign: bool = false):
+    me emit_inplace_struct_refill_core_v3(held: LocalId, value: LocalId, value_kind: HirExprKind, layout: text, is_deep: bool, span: Span, label_prefix: text, copy_block: BlockId, done_block: BlockId):
         """Shared runtime guard + in-place refill core for `self.s = x`, `xs[i] = e`, and `d[k] = e`.
         - If `(held & -8) == (value & -8) != 0`: no-op -> `done_block`.
         - If both are valid struct pointers (and deep probe passes when `is_deep`):
@@ -2197,8 +2197,7 @@ impl MirLowering:
         val self_assign = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(held_nn), mir_operand_copy(same_addr), MirType.bool())
         val check_blk = b.new_block(Some(label_prefix + "_check"))
         val refill_blk = b.new_block(Some(label_prefix + "_refill"))
-        val self_target = if copy_on_self_assign: copy_block else: done_block
-        b.terminate_if(mir_operand_copy(self_assign), self_target, check_blk)
+        b.terminate_if(mir_operand_copy(self_assign), done_block, check_blk)
         b.switch_to_block(check_blk)
         val val_nn = b.emit_binop(MirBinOp.Ne, mir_operand_copy(val_addr), mir_operand_copy(zero), MirType.bool())
         val h_tag = b.emit_binop(MirBinOp.Eq, mir_operand_copy(b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(held_w), mir_operand_copy(tmask), word)), mir_operand_copy(stag), MirType.bool())
@@ -2308,18 +2307,19 @@ impl MirLowering:
             self.rsf_refill_confirm_source_copy_v2(value_kind)
         true
 
-    me rsf_owned_struct_array_slot_entry_v3(base: HirExpr) -> (text, bool, bool):
-        """Return `(layout_entry, s4_labels, is_mut_param)` if `base` is an owned local
-        `[Struct]` array (`#arr_clear` / `#arr_clear4`), a verified `mut xs: [Struct]`
-        parameter (`#mut_arr4`), or a `#deep`/`#deep4`-planned struct's `[Struct]` field."""
+    me rsf_owned_struct_array_slot_entry_v3(base: HirExpr) -> (text, bool):
+        """Return `(layout_entry, s4_labels)` if `base` is an owned local `[Struct]` array
+        (`#arr_clear` / `#arr_clear4`) or a `#deep`/`#deep4`-planned struct's `[Struct]` field.
+        Not a `mut xs: [Struct]` parameter: a caller may still hold its elements in the
+        result of an earlier `slice`, `filter`, `+`, `first` or `get`."""
         val bsid = rsf_bare_symbol_v1(base)
         if bsid >= 0 and self.struct_refill_plan.contains(bsid) and not self.object_release_revoked_syms.has(bsid):
             for entry in self.struct_refill_plan[bsid]:
                 val eslot = rsf_refill_entry_slot_v2(entry)
-                if eslot == "#arr_clear" or eslot == "#arr_clear4" or eslot == "#mut_arr4":
+                if eslot == "#arr_clear" or eslot == "#arr_clear4":
                     val lay = rsf_refill_entry_layout_v2(entry)
                     val out_e = if rsf_refill_entry_is_deep_v2(entry): lay + "#deep" else: lay
-                    return (out_e, eslot != "#arr_clear", eslot == "#mut_arr4")
+                    return (out_e, eslot != "#arr_clear")
         val root_sid = rsf_field_chain_root_v1(base)
         if root_sid >= 0 and self.struct_refill_plan.contains(root_sid):
             val cnames = self.rsf_field_chain_names_v1(base)
@@ -2332,8 +2332,8 @@ impl MirLowering:
                             if el != "":
                                 val e_deep = not self.rsf_elem_struct_only_scalar_or_text_v1(el)
                                 val out_e = if e_deep: el + "#deep" else: el
-                                return (out_e, rsf_refill_entry_is_s4_v4(entry), false)
-        ("", false, false)
+                                return (out_e, rsf_refill_entry_is_s4_v4(entry))
+        ("", false)
 
     me try_emit_array_index_struct_refill_v3(base: HirExpr, receiver: LocalId, index_local: LocalId, value: LocalId, value_kind: HirExprKind, span: Span) -> bool:
         """Step Three & Four Form 2: in-place element refill for `xs[i] = e` on an owned
@@ -2371,7 +2371,7 @@ impl MirLowering:
         self.builder = b
         val rhs_expr = HirExpr(kind: value_kind, span: span, type_: rsf_dummy_type_v1(), has_type_: false)
         val rhs_already_fresh = not self.local_is_symbol_bound(value) and (self.last_struct_value_copy_local == value.id or (self.last_literal_object_local == value.id and self.rsf_fresh_ctor_layout_key_v1(rhs_expr) != "") or self.is_plain_fresh_struct_call_v1(rhs_expr, value))
-        self.emit_inplace_struct_refill_core_v3(old_elem, value, value_kind, elem_layout, is_deep, span, a_prefix, copy_blk, done_blk, slot_info.2)
+        self.emit_inplace_struct_refill_core_v3(old_elem, value, value_kind, elem_layout, is_deep, span, a_prefix, copy_blk, done_blk)
         var bc = self.builder
         bc.switch_to_block(copy_blk)
         self.builder = bc
@@ -2388,18 +2388,19 @@ impl MirLowering:
             self.rsf_refill_confirm_source_copy_v2(value_kind)
         true
 
-    me rsf_owned_dict_slot_entry_v3(base: HirExpr) -> (text, bool, bool, text):
-        """Return `(layout_entry, s4_labels, is_mut_param, slot_name)` if `base` is an owned
-        local `Dict<K, Struct>` (`#dict` / `#dict4`), a verified `mut d: Dict<K, Struct>`
-        parameter (`#mut_dict4`), or a `#deep`/`#deep4`-planned struct's `Dict<K, Struct>` field."""
+    me rsf_owned_dict_slot_entry_v3(base: HirExpr) -> (text, bool, text):
+        """Return `(layout_entry, s4_labels, slot)` if `base` is an owned local `Dict<K, Struct>`
+        (`#dict` / `#dict4`) or a `#deep`/`#deep4`-planned struct's `Dict<K, Struct>` field.
+        Not a `mut d: Dict<K, Struct>` parameter: a caller may still hold its values in the
+        result of an earlier `values` or `get`."""
         val bsid = rsf_bare_symbol_v1(base)
         if bsid >= 0 and self.struct_refill_plan.contains(bsid):
             for entry in self.struct_refill_plan[bsid]:
                 val eslot = rsf_refill_entry_slot_v2(entry)
-                if eslot == "#dict" or eslot == "#dict4" or eslot == "#mut_dict4":
+                if eslot == "#dict" or eslot == "#dict4":
                     val lay = rsf_refill_entry_layout_v2(entry)
                     val out_e = if rsf_refill_entry_is_deep_v2(entry): lay + "#deep" else: lay
-                    return (out_e, eslot != "#dict", eslot == "#mut_dict4", eslot)
+                    return (out_e, eslot != "#dict", eslot)
         val root_sid = rsf_field_chain_root_v1(base)
         if root_sid >= 0 and self.struct_refill_plan.contains(root_sid):
             val cnames = self.rsf_field_chain_names_v1(base)
@@ -2412,8 +2413,8 @@ impl MirLowering:
                             if dinfo.0 and dinfo.1 != "":
                                 val d_deep = not self.rsf_elem_struct_only_scalar_or_text_v1(dinfo.1)
                                 val out_e = if d_deep: dinfo.1 + "#deep" else: dinfo.1
-                                return (out_e, rsf_refill_entry_is_s4_v4(entry), false, "")
-        ("", false, false, "")
+                                return (out_e, rsf_refill_entry_is_s4_v4(entry), "")
+        ("", false, "")
 
     me try_emit_dict_index_struct_refill_v3(base: HirExpr, receiver: LocalId, dict_key: LocalId, made_key: [LocalId], value: LocalId, value_kind: HirExprKind, span: Span) -> bool:
         """Step Three & Four Form 4: in-place overwrite refill for `d[k] = e` on an owned
@@ -2440,7 +2441,7 @@ impl MirLowering:
         if val_rec != val_layout and self.declared_struct_layout_key(val_rec) != self.declared_struct_layout_key(val_layout):
             return false
         val bsid = rsf_bare_symbol_v1(base)
-        val slot_key = if bsid >= 0 and slot_info.3 != "": "{bsid}.{slot_info.3}" else: ""
+        val slot_key = if bsid >= 0 and slot_info.2 != "": "{bsid}.{slot_info.2}" else: ""
         val own_lid = if slot_key != "": (self.struct_refill_own.get(slot_key) ?? -1) else: -1
         val vscope_lid = if slot_key != "": (self.struct_refill_own.get(slot_key + "#val_scope") ?? -1) else: -1
         val d_prefix = if slot_info.1: "dict_s4" else: "dict_struct"
@@ -2484,7 +2485,7 @@ impl MirLowering:
         self.builder = b
         val rhs_expr = HirExpr(kind: value_kind, span: span, type_: rsf_dummy_type_v1(), has_type_: false)
         val rhs_already_fresh = not self.local_is_symbol_bound(value) and (self.last_struct_value_copy_local == value.id or (self.last_literal_object_local == value.id and self.rsf_fresh_ctor_layout_key_v1(rhs_expr) != "") or self.is_plain_fresh_struct_call_v1(rhs_expr, value))
-        self.emit_inplace_struct_refill_core_v3(old_v, value, value_kind, val_layout, is_deep, span, d_prefix, insert_blk, refill_done_blk, slot_info.2)
+        self.emit_inplace_struct_refill_core_v3(old_v, value, value_kind, val_layout, is_deep, span, d_prefix, insert_blk, refill_done_blk)
         var brd = self.builder
         brd.switch_to_block(refill_done_blk)
         self.builder = brd
@@ -3048,6 +3049,127 @@ impl MirLowering:
             return self.rsf_elem_struct_only_scalar_or_text_v1(sname) or self.rsf_struct_deep_refill_ok_v2(sname, 0, [])
         false
 
+    me rsf_plain_number_v1(fn_: HirFunction, ix: RsfBodyIndexV1, expr: HirExpr, sid: i64) -> bool:
+        """`expr` is arithmetic on literals, number variables and fields of `sid`: it runs no user code."""
+        match expr.kind:
+            case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) | HirExprKind.BoolLit(_): true
+            case HirExprKind.Field(base, _, _):
+                val root = rsf_field_chain_root_v1(base)
+                # Not a plain chain of fields: a call may be under it.
+                if root < 0:
+                    return false
+                if root == sid:
+                    return true
+                if val known = self.rsf_place_expr_type_v1(fn_, expr):
+                    return rsf_type_is_primitive_scalar_v1(known)
+                # `val k = xs[j]` has no type either.
+                val at = ix.let_pos.get(root) ?? -1
+                if at < 0:
+                    return false
+                match ix.nodes[at]:
+                    case HirNode.Stmt(bound):
+                        val source = rsf_let_init_v1(bound.kind, expr)
+                        var layout = self.rsf_expr_value_struct_layout_v3(fn_, source)
+                        if layout == "":
+                            layout = self.rsf_infer_container_index_layout_v4(fn_, source)
+                        layout != "" and self.rsf_field_chain_ends_scalar_v1(expr, layout)
+                    case _: false
+            case HirExprKind.Binary(_, left, right):
+                self.rsf_plain_number_v1(fn_, ix, left, sid) and self.rsf_plain_number_v1(fn_, ix, right, sid)
+            case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                if val known = self.rsf_place_expr_type_v1(fn_, expr):
+                    return rsf_type_is_primitive_scalar_v1(known)
+                # `var s = 0` has no type yet.
+                val at = ix.let_pos.get(symbol.id) ?? -1
+                if at < 0:
+                    return false
+                match ix.nodes[at]:
+                    case HirNode.Stmt(bound):
+                        match rsf_let_init_v1(bound.kind, expr).kind:
+                            case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) | HirExprKind.BoolLit(_): true
+                            case _: false
+                    case _: false
+            case _: false
+
+    me rsf_reads_end_before_writes_v1(fn_: HirFunction, blk: HirBlock, stmt_index: i64, sid: i64, layout: text, ix: RsfBodyIndexV1) -> bool:
+        """`val m = xs[i]` needs no copy of the record: every mention of `m` reads a number or bool field of it, and
+        nothing that runs between the `Let` and the last of them can write or release a record. What follows the last
+        read (`m.f + h.bump()`) may do both. Only node kinds named here pass; a loop around a read never does."""
+        val let_at = ix.let_pos.get(sid) ?? -1
+        if let_at < 0 or rsf_ix_count_mentions_v1(ix, 0, ix.kind.len(), sid) != 1 + rsf_ix_tail_mentions_v1(ix, blk, stmt_index, sid):
+            return false
+        val start = ix.end[let_at]
+        val n = ix.kind.len()
+        var last: i64 = -1
+        var i = start
+        while i < n:
+            if ix.kind[i] == RSF_IX_FIELD_V1 and ix.sym[i] == sid:
+                match ix.nodes[i]:
+                    case HirNode.Expr(read):
+                        if not self.rsf_field_chain_ends_scalar_v1(read, layout):
+                            return false
+                    case _: return false
+                last = i
+                i = ix.end[i]
+            elif ix.kind[i] == RSF_IX_VAR_V1 and ix.sym[i] == sid:
+                return false
+            else:
+                i = i + 1
+        if last < 0:
+            return false
+        # A call evaluates its other arguments in an order of its own, so all of them must be harmless.
+        var stop = last
+        i = start
+        while i < stop:
+            if ix.kind[i] == RSF_IX_FIELD_V1 and ix.sym[i] == sid:
+                i = ix.end[i]
+                continue
+            val around = i < last and ix.end[i] > last
+            var skip = false
+            match ix.nodes[i]:
+                case HirNode.Type_(_): skip = true
+                case HirNode.Pattern(_): return false
+                case HirNode.Stmt(stmt):
+                    match stmt.kind:
+                        case HirStmtKind.Let(_, _, _) | HirStmtKind.Expr(_): ()
+                        case HirStmtKind.Assign(target, _, _):
+                            # The value may run before the target.
+                            if not around or rsf_mentioned_v1(HirNode.Expr(target), sid):
+                                return false
+                        case _: return false
+                case HirNode.Expr(expr):
+                    match expr.kind:
+                        case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _): ()
+                        case HirExprKind.Field(_, _, _):
+                            # Without a known field type this may be a call without parentheses.
+                            if not around and self.rsf_place_expr_type_v1(fn_, expr).is_none() and not self.rsf_plain_number_v1(fn_, ix, expr, sid):
+                                return false
+                        case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) | HirExprKind.BoolLit(_): ()
+                        case HirExprKind.Binary(_, _, _):
+                            if not around:
+                                if not self.rsf_plain_number_v1(fn_, ix, expr, sid):
+                                    return false
+                                skip = true
+                        case HirExprKind.Index(base, _):
+                            var plain_list = false
+                            if val held = self.rsf_place_expr_type_v1(fn_, base):
+                                match held.kind:
+                                    case HirTypeKind.Array(_, _): plain_list = true
+                                    case _: ()
+                            if not plain_list:
+                                return false
+                            if around and ix.end[i] > stop: stop = ix.end[i]
+                        case HirExprKind.Call(_, _, _) | HirExprKind.MethodCall(_, _, _, _) | HirExprKind.StringLit(_, _):
+                            if not around and ix.end[i] != i + 1:
+                                return false
+                            if ix.end[i] > stop: stop = ix.end[i]
+                        case HirExprKind.If(_, _, _) | HirExprKind.IfChain(_, _) | HirExprKind.Return(_):
+                            if not around:
+                                return false
+                        case _: return false
+            i = if skip: ix.end[i] else: i + 1
+        true
+
     fn rsf_expr_may_produce_container_struct_v4(expr: HirExpr) -> bool:
         match expr.kind:
             case HirExprKind.Index(_, _): true
@@ -3081,7 +3203,7 @@ impl MirLowering:
                     if self.struct_refill_plan.contains(bsid):
                         for entry in self.struct_refill_plan[bsid]:
                             val eslot = rsf_refill_entry_slot_v2(entry)
-                            if eslot == "#dict" or eslot == "#dict4" or eslot == "#arr_clear" or eslot == "#arr_clear4" or eslot == "#mut_arr4" or eslot == "#mut_dict4":
+                            if eslot == "#dict" or eslot == "#dict4" or eslot == "#arr_clear" or eslot == "#arr_clear4":
                                 return rsf_refill_entry_layout_v2(entry)
             case _: ()
         ""
@@ -3128,131 +3250,24 @@ impl MirLowering:
             i = i + 1
         (elem_reads, borrow_calls)
 
-    me rsf_type_mentions_struct_layout_v4(ty: HirType, target_eff: text, depth: i64) -> bool:
-        if depth > 4:
-            return true
-        val direct = self.rsf_value_struct_layout_key_v1(ty)
-        if direct != "":
-            if self.declared_struct_layout_key(direct) == target_eff or direct == target_eff:
-                return true
-            val eff = self.rsf_effective_struct_layout_v1(direct)
-            if eff != "" and self.struct_field_hir_type.has(eff):
-                for fty in self.struct_field_hir_type[eff]:
-                    if self.rsf_type_mentions_struct_layout_v4(fty, target_eff, depth + 1):
-                        return true
-            return false
-        match ty.kind:
-            case HirTypeKind.Optional(inner) | HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner) | HirTypeKind.Ref(inner, _):
-                self.rsf_type_mentions_struct_layout_v4(inner, target_eff, depth + 1)
-            case HirTypeKind.Result(ok_t, err_t) | HirTypeKind.Dict(ok_t, err_t):
-                self.rsf_type_mentions_struct_layout_v4(ok_t, target_eff, depth + 1) or self.rsf_type_mentions_struct_layout_v4(err_t, target_eff, depth + 1)
-            case HirTypeKind.Tuple(items):
-                for it in items:
-                    if self.rsf_type_mentions_struct_layout_v4(it, target_eff, depth + 1):
-                        return true
-                false
-            case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
-                true
-            case _: false
-
-    me plan_mut_param_containers_v4(fn_: HirFunction, ix: RsfBodyIndexV1):
-        """Plan `mut xs: [Struct]` (`#mut_arr4`) and `mut d: Dict<K, Struct>` (`#mut_dict4`)
-        parameters for in-place element refill when every other `Struct`-bearing parameter
-        in `fn_` is used only as the direct RHS of `p[...] = q` (handled by `copy_on_self_assign`
-        when `p[i]` and `q` alias!) or is never mentioned in `fn_.body`."""
-        if not self.m6_value_ownership_enabled_v1() or self.m6_in_pointer_identity_context_v1():
-            return
-        if self.current_fn_is_no_alloc or self.nogc_strict or self.current_gpu_kernel_target != "" or self.m6_module_or_target_is_noalloc_v1():
-            return
-        if fn_.has_suspension or fn_.is_async:
-            return
-        ix.ensure_v1(fn_.body)
-        if rsf_ix_has_lambda_v1(ix):
-            return
+    me rsf_param_element_reads_kept_v5(fn_def: HirFunction, sid: i64, elem_layout: text) -> bool:
+        """True when no `sid[k]` in `fn_def` lets the element block itself leave the function.
+        The caller frees the elements of a lent container, so `return d[k]` as `S?` must not count."""
+        val ix = rsf_body_index_new_v1()
+        ix.ensure_v1(fn_def.body)
         val parents = rsf_ix_parent_table_v2(ix)
-        val n = ix.kind.len()
-        for param in fn_.params:
-            if not param.is_mutable or param.name == "self" or param.name == "me":
-                continue
-            val psid = param.symbol.id
-            if psid < 0 or self.struct_refill_plan.contains(psid):
-                continue
-            val unwrapped_ty = match param.type_.kind:
-                case HirTypeKind.Ref(inner, _): inner
-                case _: param.type_
-            var slot_tag = ""
-            var elem_lay = self.rsf_deep_struct_list_elem_layout_v3(unwrapped_ty)
-            if elem_lay != "":
-                slot_tag = "#mut_arr4:"
-            else:
-                val dinfo = self.rsf_deep_dict_field_info_v3(unwrapped_ty)
-                if dinfo.0 and dinfo.1 != "":
-                    elem_lay = dinfo.1
-                    slot_tag = "#mut_dict4:"
-            if slot_tag == "" or elem_lay == "":
-                continue
-            val is_flat = self.rsf_elem_struct_only_scalar_or_text_v1(elem_lay)
-            val is_deep = (not is_flat) and self.rsf_struct_deep_refill_ok_v2(elem_lay, 0, [], 1)
-            if not is_flat and not is_deep:
-                continue
-            var has_idx_store = false
-            var idx = 0
-            while idx < n:
-                if ix.kind[idx] == RSF_IX_ASSIGN_V1:
-                    match ix.nodes[idx]:
-                        case HirNode.Stmt(ast):
-                            match ast.kind:
-                                case HirStmtKind.Assign(atgt, aop, _):
-                                    if not aop.?:
-                                        match atgt.kind:
-                                            case HirExprKind.Index(ibase, iidx):
-                                                if rsf_bare_symbol_v1(ibase) == psid and not rsf_is_range_expr_v1(iidx):
-                                                    has_idx_store = true
-                                            case _: ()
-                                case _: ()
+        var i = 0
+        while i < ix.kind.len():
+            match ix.nodes[i]:
+                case HirNode.Expr(expr):
+                    match expr.kind:
+                        case HirExprKind.Index(base, _):
+                            if rsf_bare_symbol_v1(base) == sid and not self.rsf_ix_index_use_safe_v4(fn_def, ix, parents, i, elem_layout).0:
+                                return false
                         case _: ()
-                idx = idx + 1
-            if not has_idx_store:
-                continue
-            val target_eff = self.declared_struct_layout_key(elem_lay)
-            var other_params_safe = true
-            for q in fn_.params:
-                if q.symbol.id == psid:
-                    continue
-                if self.rsf_type_mentions_struct_layout_v4(q.type_, target_eff, 0):
-                    val qsid = q.symbol.id
-                    var qi = 0
-                    while qi < n:
-                        if ix.kind[qi] == RSF_IX_VAR_V1 and ix.sym[qi] == qsid:
-                            val qp = parents[qi]
-                            var q_is_direct_rhs = false
-                            if qp >= 0:
-                                val qp_first = match ix.nodes[qp + 1]:
-                                    case HirNode.Type_(_): ix.end[qp + 1]
-                                    case _: qp + 1
-                                match ix.nodes[qp]:
-                                    case HirNode.Stmt(qst):
-                                        match qst.kind:
-                                            case HirStmtKind.Assign(qtgt, qop, qrhs):
-                                                if not qop.? and qi != qp_first and rsf_bare_symbol_v1(qrhs) == qsid:
-                                                    match qtgt.kind:
-                                                        case HirExprKind.Index(qbase, _):
-                                                            if rsf_bare_symbol_v1(qbase) == psid:
-                                                                q_is_direct_rhs = true
-                                                        case _: ()
-                                            case _: ()
-                                    case _: ()
-                            if not q_is_direct_rhs:
-                                other_params_safe = false
-                                break
-                        qi = qi + 1
-                if not other_params_safe:
-                    break
-            if not other_params_safe:
-                continue
-            val entry = if is_deep: slot_tag + elem_lay + "#deep" else: slot_tag + elem_lay
-            self.struct_refill_plan[psid] = [entry]
-            self.struct_refill_own["{psid}#no_exit_free"] = 1
+                case _: ()
+            i = i + 1
+        true
 
     me rsf_dict_val_param_safe_v4(fn_def: HirFunction, sid: i64, param_ty: HirType, fn_m6_copy_ok: bool, dict_val_borrow: Dict<text, [bool]>) -> bool:
         """True when non-`mut` Dict parameter `sid` neither mutates the dict nor leaks
@@ -3263,7 +3278,10 @@ impl MirLowering:
         val bare = rsf_escape_scan_ex_v1(fn_def.body, sid, -1, true, false)
         if bare < 0:
             return false
-        val param_is_sdict = self.rsf_deep_dict_field_info_v3(param_ty).1 != ""
+        val value_layout = self.rsf_deep_dict_field_info_v3(param_ty).1
+        val param_is_sdict = value_layout != ""
+        if param_is_sdict and not self.rsf_param_element_reads_kept_v5(fn_def, sid, value_layout):
+            return false
         var safe_count: i64 = 0
         if self.m6_hir_type_is_dict_v1(fn_def.return_type):
             val leaves = rsf_collect_return_leaves_v1(fn_def.body) ?? []
@@ -3322,13 +3340,16 @@ impl MirLowering:
                 work.push(child)
         bare == safe_count
 
-    fn rsf_arr_val_param_safe_v4(fn_def: HirFunction, sid: i64, fn_m6_copy_ok: bool, arr_val_borrow: Dict<text, [bool]>) -> bool:
+    me rsf_arr_val_param_safe_v4(fn_def: HirFunction, sid: i64, param_ty: HirType, fn_m6_copy_ok: bool, arr_val_borrow: Dict<text, [bool]>) -> bool:
         """True when non-`mut` `[T]` parameter `sid` neither mutates the list nor leaks
         uncopied value-struct pointers."""
         if not fn_m6_copy_ok:
             return false
         val bare = rsf_escape_scan_ex_v1(fn_def.body, sid, -1, true, false)
         if bare < 0:
+            return false
+        val elem_layout = self.rsf_deep_struct_list_elem_layout_v3(param_ty)
+        if elem_layout != "" and not self.rsf_param_element_reads_kept_v5(fn_def, sid, elem_layout):
             return false
         var safe_count: i64 = 0
         val ret_is_arr = match fn_def.return_type.kind:
@@ -3434,7 +3455,7 @@ impl MirLowering:
                             case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_): true
                             case _: false
                         if not is_av and param_is_arr:
-                            if self.rsf_arr_val_param_safe_v4(fn_def, param.symbol.id, fn_m6_copy_ok, arr_vb):
+                            if self.rsf_arr_val_param_safe_v4(fn_def, param.symbol.id, param.type_, fn_m6_copy_ok, arr_vb):
                                 is_av = true
                                 upd_a = true
                     next_d.push(is_dv)
