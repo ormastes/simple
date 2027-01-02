@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 7 | 7 | 0 | 0 |
+| 8 | 8 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -325,6 +325,41 @@ expect(more.pixels_shaded).to_be_greater_than(crowd.pixels_shaded)
 
 </details>
 
+#### never skips a flat mesh that lies exactly on the edge of the range
+
+- Turn the camera in 60 steps, each time with a card exactly at its far plane, 100 units away
+- Rounding puts it a hair inside or outside. It counts as in view every time
+   - Expected: drawn equals `60`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 17 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-RENDER3D-PERF-007
+step("Turn the camera in 60 steps, each time with a card exactly at its far plane, 100 units away")
+var drawn = 0
+for k in 0..60:
+    var scene = scene_with_camera_and_sun()
+    val turn = Quaternion.from_axis_angle(Vec3(x: 0.3, y: 1.0, z: 0.1).normalized(), Angle(radians: 0.1 * k.to_f64()))
+    scene.nodes.set_rotation(scene.camera, turn)
+    val node = scene.nodes.create_node("card")
+    scene.nodes.set_rotation(node, turn)
+    scene.nodes.set_position(node, turn.rotate_vector(Vec3(x: 0.0, y: 0.0, z: 100.0)))
+    val card = flat_triangle(Vec3(x: -1.0, y: -1.0, z: 0.0), Vec3(x: 1.0, y: -1.0, z: 0.0), Vec3(x: 0.0, y: 1.0, z: 0.0))
+    scene.components.attach(node, Component3D.Mesh(mesh: card, material: pbr_material(EngineColor.red(), 0.0, 0.5)))
+    var renderer = ReferenceRenderer3D.create(4, 4)
+    renderer.render_scene(scene.nodes, scene.components, scene.camera)
+    drawn = drawn + renderer.meshes_drawn
+step("Rounding puts it a hair inside or outside. It counts as in view every time")
+expect(drawn).to_equal(60)
+```
+
+</details>
+
 #### ignores invalid and invisible triangles without spending pixels
 
 - Attach a triangle without area, one outside the image and one with a missing vertex
@@ -364,8 +399,8 @@ expect(drawn_pixels(renderer.pixels)).to_equal(NO_PIXELS)
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 7 |
-| Active scenarios | 7 |
+| Total scenarios | 8 |
+| Active scenarios | 8 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

@@ -94,6 +94,8 @@ Whole meshes outside the view are skipped in the camera's own picture and in eac
 (`_may_be_seen`), never in the shadow map. The bounds come from the vertices, not from
 `aabb_min` and `aabb_max`, which are out of date in meshes that deform; a box of a mesh with
 a coordinate that is not finite proves nothing, so such a mesh is always drawn.
+The test has a margin for rounding: without one, flat meshes exactly on the near or far plane
+vanished in some views. Perspective cameras with near <= 0 or far <= near skip nothing.
 
 Mirrors (`ReferenceRenderer3D.mirrors`, flat PBR meshes) draw the scene again from the
 camera's mirror image into a second renderer whose depth is preset to "nearest" outside the
