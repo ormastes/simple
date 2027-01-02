@@ -1,0 +1,815 @@
+# Body-derived cross-unit read-only struct-parameter harmlessness summaries for
+# `ModuleSurface` (bug `struct_param_copied_when_callee_is_imported_2026-12-31`).
+#
+# Computed once per `ParserModule` while its AST body is live, and folded into
+# `module_surface_semantic_projection` (`semantic_hex`) so any private body edit
+# that flips a function's harmlessness, fresh-struct return status, or imported
+# callee dependencies invalidates dependent `.o` action keys automatically.
+#
+# Fail-closed invariant: any unrecognized syntax, mutable global/constant access,
+# parameter/field/index mutation, indirect/closure call, `me` method, `mut` param,
+# extern/async/generic/mocked/`nogc_strict` callable, or unresolvable call yields
+# state `0` (ineligible).
+
+use compiler.frontend.parser_types.*
+use compiler.frontend.parser_types_expr.{
+    Type, TypeKind, Expr, ExprKind, UnaryOp, Stmt, StmtKind, Block, CallArg,
+    IfArm, MatchArm, Pattern, PatternKind, EnumPatternPayload,
+    parser_type_kind_named_name, parser_type_kind_named_args,
+    parser_type_kind_reference_is_mutable, parser_type_kind_is_optional,
+    parser_type_kind_optional_inner
+}
+use compiler.common.attributes.{
+    parse_function_attrs, parse_export_attrs, parse_driver_manifest_attrs,
+    parse_vhdl_hardware_attrs
+}
+use compiler.hir.hir_lowering.module_surface_types.{
+    MODULE_SURFACE_CALLEE_RSF_HARMLESS_V1,
+    MODULE_SURFACE_CALLEE_RSF_FRESH_RETURN_V1
+}
+use std.common.crypto.sha256.{sha256_text}
+
+val _MS_RSF_NODE_LIMIT: i64 = 512
+val _MS_RSF_DEPTH_LIMIT: i64 = 24
+
+pub(package) struct ModuleSurfaceRsfSummaryV1:
+    # 0 = refused/ineligible
+    # 1 = locally harmless (settled iff `imp_deps.len() == 0`)
+    # 2 = locally harmless + fresh isolated value-struct return
+    @allow(primitive_api)  # reason: package-internal RSF state code matching ModuleSurfaceCallable
+    local_state: i64
+    # Settled flag bits (`MODULE_SURFACE_CALLEE_RSF_HARMLESS_V1` / `FRESH_RETURN_V1`),
+    # non-zero only when `local_state > 0` and `imp_deps.len() == 0`.
+    @allow(primitive_api)  # reason: package-internal summary bitmask matching ModuleSurfaceCallable.callee_summary_flags_v1
+    settled_flags: i64
+    # Unresolved imported callee dependencies (`"imp:<raw_mod>:<orig_name>"`), sorted & unique.
+    imp_deps: [text]
+
+fn _ms_rsf_is_prim_scalar_name(name: text) -> bool:
+    name == "i8" or name == "i16" or name == "i32" or name == "i64" or
+    name == "u8" or name == "u16" or name == "u32" or name == "u64" or
+    name == "f32" or name == "f64" or name == "bool" or name == "char" or
+    name == "text" or name == "str" or name == "Unit" or name == "void"
+
+fn _ms_rsf_type_is_concrete_non_mut(ty: Type, depth: i64) -> bool:
+    if depth > 8:
+        return false
+    match ty.kind:
+        case TypeKind.Named(name, args):
+            if name == "" or name == "Any" or name == "any":
+                return false
+            for a in args:
+                if not _ms_rsf_type_is_concrete_non_mut(a, depth + 1):
+                    return false
+            true
+        case TypeKind.Optional(inner):
+            _ms_rsf_type_is_concrete_non_mut(inner, depth + 1)
+        case TypeKind.Array(elem, size):
+            if size.is_some():
+                return false
+            _ms_rsf_type_is_concrete_non_mut(elem, depth + 1)
+        case TypeKind.Tuple(elems):
+            if elems.len() == 0:
+                return false
+            for e in elems:
+                if not _ms_rsf_type_is_concrete_non_mut(e, depth + 1):
+                    return false
+            true
+        case _:
+            false
+
+fn _ms_rsf_fn_name_eligible(name: text, is_method: bool) -> bool:
+    if name == "" or name.starts_with("__"):
+        return false
+    if name == "drop" or name == "clone" or name == "main" or name == "init":
+        return false
+    val _ = is_method
+    true
+
+fn _ms_rsf_attrs_eligible(attributes: [Attribute]) -> bool:
+    if attributes.len() == 0:
+        return true
+    if parse_export_attrs(attributes).is_some():
+        return false
+    if parse_driver_manifest_attrs(attributes).is_some():
+        return false
+    if parse_vhdl_hardware_attrs(attributes).is_hardware:
+        return false
+    val fa = parse_function_attrs(attributes)
+    if fa.is_entry or fa.is_naked or fa.is_noreturn or fa.is_interrupt or fa.is_gpu_kernel or fa.is_global:
+        return false
+    for attr in attributes:
+        if attr.name == "cfg" or attr.name == "cold" or attr.name == "extern_link" or attr.name == "unsafe":
+            return false
+    true
+
+fn _ms_rsf_struct_has_only_scalar_fields(module_: ParserModule, struct_name: text) -> bool:
+    if not module_.structs.contains_key(struct_name):
+        return false
+    val s: ParserStruct = module_.structs[struct_name]
+    if s.type_params.len() != 0:
+        return false
+    for raw_f in s.fields:
+        val f: ParserField = raw_f
+        val fname = parser_type_kind_named_name(f.type_.kind)
+        if fname == "" or parser_type_kind_named_args(f.type_.kind).len() != 0:
+            return false
+        if not _ms_rsf_is_prim_scalar_name(fname):
+            return false
+    true
+
+fn _ms_rsf_import_tables(module_: ParserModule) -> (Dict<text, text>, Dict<text, text>):
+    """Returns `(item_imports, mod_alias_imports)`:
+    - `item_imports[local_name] = "imp:<raw_mod>:<orig_name>"` (or `""` if ambiguous)
+    - `mod_alias_imports[alias] = "<raw_mod>"` (or `""` if ambiguous)."""
+    var items: Dict<text, text> = {}
+    var mod_aliases: Dict<text, text> = {}
+    for raw_imp in module_.imports:
+        val imp: ParserImport = raw_imp
+        if imp.module == "":
+            continue
+        if imp.items.len() == 0:
+            val segs = imp.module.split(".")
+            val alias = if segs.len() > 0: segs[segs.len() - 1] else: imp.module
+            if alias != "":
+                if mod_aliases.contains_key(alias) and mod_aliases[alias] != imp.module:
+                    mod_aliases[alias] = ""
+                else:
+                    mod_aliases[alias] = imp.module
+        else:
+            for raw_item in imp.items:
+                val item: ImportItem = raw_item
+                if item.name == "*" or item.name == "":
+                    continue
+                val local_name = if item.has_alias and item.alias != "": item.alias else: item.name
+                val target = "imp:" + imp.module + ":" + item.name
+                if items.contains_key(local_name) and items[local_name] != target:
+                    items[local_name] = ""
+                else:
+                    items[local_name] = target
+    (items, mod_aliases)
+
+fn _ms_rsf_bind_pattern(pat: Pattern, mut locals: Dict<text, bool>, depth: i64) -> bool:
+    if depth > 12:
+        return false
+    match pat.kind:
+        case PatternKind.Wildcard | PatternKind.Literal(_):
+            true
+        case PatternKind.Binding(name, is_mut):
+            if is_mut:
+                return false
+            if name != "" and name != "_":
+                locals[name] = true
+            true
+        case PatternKind.Tuple(elems):
+            for e in elems:
+                if not _ms_rsf_bind_pattern(e, locals, depth + 1):
+                    return false
+            true
+        case PatternKind.Enum(_, _, payload_opt):
+            if val payload = payload_opt:
+                match payload:
+                    case EnumPatternPayload.Tuple(pats):
+                        for p in pats:
+                            if not _ms_rsf_bind_pattern(p, locals, depth + 1):
+                                return false
+                    case EnumPatternPayload.Struct(fields):
+                        for pair in fields:
+                            if not _ms_rsf_bind_pattern(pair.1, locals, depth + 1):
+                                return false
+            true
+        case _:
+            false
+
+fn _ms_rsf_pure_builtin_method(mname: text) -> bool:
+    mname == "len" or mname == "is_empty" or mname == "contains_key" or
+    mname == "to_i64" or mname == "to_text" or mname == "abs" or
+    mname == "byte_len" or mname == "starts_with" or mname == "ends_with"
+
+fn _ms_rsf_check_expr(
+    expr: Expr,
+    module_: ParserModule,
+    owner_struct: text,
+    local_struct_methods: Dict<text, bool>,
+    item_imports: Dict<text, text>,
+    mod_aliases: Dict<text, text>,
+    locals: Dict<text, bool>,
+    mut_locals: Dict<text, bool>,
+    mut deps: [text],
+    nodes: [i64],
+    depth: i64
+) -> bool:
+    if depth > _MS_RSF_DEPTH_LIMIT or nodes[0] >= _MS_RSF_NODE_LIMIT:
+        return false
+    nodes[0] = nodes[0] + 1
+    match expr.kind:
+        case ExprKind.IntLit(_) | ExprKind.FloatLit(_) | ExprKind.FloatLexeme(_) | ExprKind.BoolLit(_) | ExprKind.NilLit:
+            true
+        case ExprKind.StringLit(_, interp_opt):
+            if val interps = interp_opt:
+                for interp in interps:
+                    if not _ms_rsf_check_expr(interp.expr, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
+                        return false
+            true
+        case ExprKind.Ident(name):
+            locals.contains_key(name) or name == "None" or name == "true" or name == "false"
+        case ExprKind.Field(base, _):
+            _ms_rsf_check_expr(base, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1)
+        case ExprKind.Index(base, idx):
+            _ms_rsf_check_expr(base, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1) and
+            _ms_rsf_check_expr(idx, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1)
+        case ExprKind.Unary(op, inner):
+            match op:
+                case UnaryOp.Neg | UnaryOp.Not | UnaryOp.BitNot:
+                    _ms_rsf_check_expr(inner, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1)
+                case _:
+                    false
+        case ExprKind.Binary(_, left, right):
+            _ms_rsf_check_expr(left, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1) and
+            _ms_rsf_check_expr(right, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1)
+        case ExprKind.TupleLit(elems):
+            for e in elems:
+                if not _ms_rsf_check_expr(e, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
+                    return false
+            true
+        case ExprKind.Cast(inner, _) | ExprKind.Try(inner) | ExprKind.ExistsCheck(inner):
+            _ms_rsf_check_expr(inner, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1)
+        case ExprKind.NullCoalesce(left, right):
+            _ms_rsf_check_expr(left, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1) and
+            _ms_rsf_check_expr(right, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1)
+        case ExprKind.Range(s_opt, e_opt, _, step_opt):
+            if val s = s_opt:
+                if not _ms_rsf_check_expr(s, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
+                    return false
+            if val e = e_opt:
+                if not _ms_rsf_check_expr(e, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
+                    return false
+            if val st = step_opt:
+                if not _ms_rsf_check_expr(st, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
+                    return false
+            true
+        case ExprKind.StructLit(sname, fields):
+            if not module_.structs.contains_key(sname):
+                return false
+            if module_.structs[sname].type_params.len() != 0:
+                return false
+            for pair in fields:
+                if not _ms_rsf_check_expr(pair.1, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
+                    return false
+            true
+        case ExprKind.If(cond, then_b, else_opt):
+            if not _ms_rsf_check_expr(cond, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
+                return false
+            if not _ms_rsf_check_block(then_b, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
+                return false
+            if val eb = else_opt:
+                if not _ms_rsf_check_block(eb, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
+                    return false
+            true
+        case ExprKind.IfChain(arms, else_opt):
+            for raw_arm in arms:
+                val arm: IfArm = raw_arm
+                if not _ms_rsf_check_expr(arm.cond, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
+                    return false
+                if not _ms_rsf_check_block(arm.then_, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
+                    return false
+            if val eb = else_opt:
+                if not _ms_rsf_check_block(eb, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
+                    return false
+            true
+        case ExprKind.MatchCase(scrut, arms):
+            if not _ms_rsf_check_expr(scrut, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
+                return false
+            for raw_arm in arms:
+                val arm: MatchArm = raw_arm
+                var arm_locals: Dict<text, bool> = {}
+                for k in locals.keys():
+                    arm_locals[k] = true
+                if not _ms_rsf_bind_pattern(arm.pattern, arm_locals, 0):
+                    return false
+                if arm.has_guard:
+                    if not _ms_rsf_check_expr(arm.guard, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, arm_locals, mut_locals, deps, nodes, depth + 1):
+                        return false
+                if not _ms_rsf_check_block(arm.body, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, arm_locals, mut_locals, deps, nodes, depth + 1):
+                    return false
+            true
+        case ExprKind.Block(blk):
+            _ms_rsf_check_block(blk, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1)
+        case ExprKind.Return(val_opt):
+            if val rv = val_opt:
+                return _ms_rsf_check_expr(rv, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1)
+            true
+        case ExprKind.Break(_) | ExprKind.Continue(_):
+            true
+        case ExprKind.Call(callee, args):
+            if expr.explicit_call_types.len() != 0:
+                return false
+            for raw_arg in args:
+                val arg: CallArg = raw_arg
+                if not _ms_rsf_check_expr(arg.value, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
+                    return false
+            match callee.kind:
+                case ExprKind.Ident(fname):
+                    if locals.contains_key(fname) or module_.constants.contains_key(fname):
+                        return false
+                    if module_.structs.contains_key(fname) and not module_.functions.contains_key(fname):
+                        return module_.structs[fname].type_params.len() == 0
+                    val is_builtin_wrap = (fname == "Ok" or fname == "Err" or fname == "Some") and
+                        not module_.functions.contains_key(fname) and not item_imports.contains_key(fname)
+                    if is_builtin_wrap:
+                        return args.len() == 1
+                    val is_scalar_builtin = (fname == "int" or fname == "str" or fname == "text" or fname == "print" or fname == "println") and
+                        not module_.functions.contains_key(fname) and not item_imports.contains_key(fname)
+                    if is_scalar_builtin:
+                        return true
+                    if module_.functions.contains_key(fname):
+                        val dep = "local:" + fname
+                        if not deps.contains(dep):
+                            deps.push(dep)
+                        return true
+                    if item_imports.contains_key(fname):
+                        val target = item_imports[fname]
+                        if target == "":
+                            return false
+                        if not deps.contains(target):
+                            deps.push(target)
+                        return true
+                    false
+                case ExprKind.Field(mod_base, fname):
+                    match mod_base.kind:
+                        case ExprKind.Ident(mod_alias):
+                            if locals.contains_key(mod_alias):
+                                return false
+                            if (mod_alias == "Result" and (fname == "Ok" or fname == "Err")) or (mod_alias == "Option" and fname == "Some"):
+                                return args.len() == 1
+                            if mod_aliases.contains_key(mod_alias):
+                                val raw_mod = mod_aliases[mod_alias]
+                                if raw_mod == "":
+                                    return false
+                                val dep = "imp:" + raw_mod + ":" + fname
+                                if not deps.contains(dep):
+                                    deps.push(dep)
+                                return true
+                            false
+                        case _:
+                            false
+                case _:
+                    false
+        case ExprKind.MethodCall(recv, mname, args):
+            if expr.arrow_update:
+                return false
+            for raw_arg in args:
+                val arg: CallArg = raw_arg
+                if not _ms_rsf_check_expr(arg.value, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
+                    return false
+            match recv.kind:
+                case ExprKind.Ident(rname):
+                    if not locals.contains_key(rname):
+                        if (rname == "Result" and (mname == "Ok" or mname == "Err")) or (rname == "Option" and mname == "Some"):
+                            return args.len() == 1
+                        if mod_aliases.contains_key(rname):
+                            val raw_mod = mod_aliases[rname]
+                            if raw_mod == "":
+                                return false
+                            val dep = "imp:" + raw_mod + ":" + mname
+                            if not deps.contains(dep):
+                                deps.push(dep)
+                            return true
+                        return false
+                    if rname == "self" and owner_struct != "":
+                        val mkey = owner_struct + "." + mname
+                        if local_struct_methods.contains_key(mkey):
+                            val dep = "local_meth:" + mkey
+                            if not deps.contains(dep):
+                                deps.push(dep)
+                            return true
+                case _: ()
+            if not _ms_rsf_check_expr(recv, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
+                return false
+            _ms_rsf_pure_builtin_method(mname)
+        case ExprKind.Assign(target, _, value):
+            match target.kind:
+                case ExprKind.Ident(vname):
+                    if not mut_locals.contains_key(vname):
+                        return false
+                    _ms_rsf_check_expr(value, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1)
+                case _:
+                    false
+        case _:
+            false
+
+fn _ms_rsf_check_block(
+    blk: Block,
+    module_: ParserModule,
+    owner_struct: text,
+    local_struct_methods: Dict<text, bool>,
+    item_imports: Dict<text, text>,
+    mod_aliases: Dict<text, text>,
+    outer_locals: Dict<text, bool>,
+    outer_mut_locals: Dict<text, bool>,
+    mut deps: [text],
+    nodes: [i64],
+    depth: i64
+) -> bool:
+    if depth > _MS_RSF_DEPTH_LIMIT:
+        return false
+    var locals: Dict<text, bool> = {}
+    for k in outer_locals.keys():
+        locals[k] = true
+    var mut_locals: Dict<text, bool> = {}
+    for k in outer_mut_locals.keys():
+        mut_locals[k] = true
+    for raw_stmt in blk.stmts:
+        val stmt: Stmt = raw_stmt
+        nodes[0] = nodes[0] + 1
+        if nodes[0] >= _MS_RSF_NODE_LIMIT:
+            return false
+        match stmt.kind:
+            case StmtKind.Expr(e):
+                if not _ms_rsf_check_expr(e, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
+                    return false
+            case StmtKind.Val(name, _, init):
+                if not _ms_rsf_check_expr(init, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
+                    return false
+                if name != "" and name != "_":
+                    locals[name] = true
+            case StmtKind.Var(name, _, init_opt):
+                if val init = init_opt:
+                    if not _ms_rsf_check_expr(init, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
+                        return false
+                if name != "" and name != "_":
+                    locals[name] = true
+                    mut_locals[name] = true
+            case StmtKind.Assign(target, _, value):
+                match target.kind:
+                    case ExprKind.Ident(vname):
+                        if not mut_locals.contains_key(vname):
+                            return false
+                        if not _ms_rsf_check_expr(value, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
+                            return false
+                    case _:
+                        return false
+            case StmtKind.Return(val_opt):
+                if val rv = val_opt:
+                    if not _ms_rsf_check_expr(rv, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
+                        return false
+            case StmtKind.For(var_name, iter_expr, body):
+                if not _ms_rsf_check_expr(iter_expr, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
+                    return false
+                var loop_locals: Dict<text, bool> = {}
+                for k in locals.keys():
+                    loop_locals[k] = true
+                if var_name != "" and var_name != "_":
+                    loop_locals[var_name] = true
+                if not _ms_rsf_check_block(body, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, loop_locals, mut_locals, deps, nodes, depth + 1):
+                    return false
+            case StmtKind.While(cond, body):
+                if not _ms_rsf_check_expr(cond, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
+                    return false
+                if not _ms_rsf_check_block(body, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, mut_locals, deps, nodes, depth + 1):
+                    return false
+            case StmtKind.Break(_) | StmtKind.Continue(_):
+                pass
+            case _:
+                return false
+    true
+
+fn _ms_rsf_expr_is_fresh_struct_ctor(expr: Expr, struct_name: text, wrap_mode: text, depth: i64) -> bool:
+    """True when every value returned by `expr` is a freshly constructed `struct_name`
+    (when `wrap_mode == ""`), or `Ok(fresh struct_name) | Err(...)` (`wrap_mode == "Result"`),
+    or `Some(fresh struct_name) | None` (`wrap_mode == "Option"`)."""
+    if depth > 12:
+        return false
+    match expr.kind:
+        case ExprKind.If(_, then_b, else_opt):
+            if else_opt.is_none():
+                return false
+            _ms_rsf_block_is_fresh_struct_return(then_b, struct_name, wrap_mode, depth + 1) and
+            _ms_rsf_block_is_fresh_struct_return(else_opt.unwrap(), struct_name, wrap_mode, depth + 1)
+        case ExprKind.IfChain(arms, else_opt):
+            if arms.len() == 0 or else_opt.is_none():
+                return false
+            for raw_arm in arms:
+                val arm: IfArm = raw_arm
+                if not _ms_rsf_block_is_fresh_struct_return(arm.then_, struct_name, wrap_mode, depth + 1):
+                    return false
+            _ms_rsf_block_is_fresh_struct_return(else_opt.unwrap(), struct_name, wrap_mode, depth + 1)
+        case ExprKind.Block(blk):
+            _ms_rsf_block_is_fresh_struct_return(blk, struct_name, wrap_mode, depth + 1)
+        case ExprKind.StructLit(sname, _):
+            wrap_mode == "" and sname == struct_name
+        case ExprKind.Ident(name):
+            wrap_mode == "Option" and name == "None"
+        case ExprKind.Call(callee, args):
+            match callee.kind:
+                case ExprKind.Ident(cname):
+                    if wrap_mode == "":
+                        return cname == struct_name
+                    if wrap_mode == "Result":
+                        if cname == "Ok" and args.len() == 1:
+                            return _ms_rsf_expr_is_fresh_struct_ctor(args[0].value, struct_name, "", depth + 1)
+                        return cname == "Err" and args.len() == 1
+                    if wrap_mode == "Option":
+                        if cname == "Some" and args.len() == 1:
+                            return _ms_rsf_expr_is_fresh_struct_ctor(args[0].value, struct_name, "", depth + 1)
+                    false
+                case ExprKind.Field(mod_base, cname):
+                    match mod_base.kind:
+                        case ExprKind.Ident(mname):
+                            if wrap_mode == "Result" and mname == "Result":
+                                if cname == "Ok" and args.len() == 1:
+                                    return _ms_rsf_expr_is_fresh_struct_ctor(args[0].value, struct_name, "", depth + 1)
+                                return cname == "Err" and args.len() == 1
+                            if wrap_mode == "Option" and mname == "Option" and cname == "Some" and args.len() == 1:
+                                return _ms_rsf_expr_is_fresh_struct_ctor(args[0].value, struct_name, "", depth + 1)
+                            false
+                        case _:
+                            false
+                case _:
+                    false
+        case ExprKind.MethodCall(recv, cname, args):
+            match recv.kind:
+                case ExprKind.Ident(mname):
+                    if wrap_mode == "Result" and mname == "Result":
+                        if cname == "Ok" and args.len() == 1:
+                            return _ms_rsf_expr_is_fresh_struct_ctor(args[0].value, struct_name, "", depth + 1)
+                        return cname == "Err" and args.len() == 1
+                    if wrap_mode == "Option" and mname == "Option" and cname == "Some" and args.len() == 1:
+                        return _ms_rsf_expr_is_fresh_struct_ctor(args[0].value, struct_name, "", depth + 1)
+                    false
+                case _:
+                    false
+        case _:
+            false
+
+fn _ms_rsf_block_is_fresh_struct_return(blk: Block, struct_name: text, wrap_mode: text, depth: i64) -> bool:
+    if depth > 12 or blk.stmts.len() == 0:
+        return false
+    var i = 0
+    while i < blk.stmts.len():
+        val stmt: Stmt = blk.stmts[i]
+        val is_last = i + 1 == blk.stmts.len()
+        match stmt.kind:
+            case StmtKind.Return(val_opt):
+                if val rv = val_opt:
+                    if not _ms_rsf_expr_is_fresh_struct_ctor(rv, struct_name, wrap_mode, depth + 1):
+                        return false
+                else:
+                    return false
+            case StmtKind.Expr(e):
+                if is_last:
+                    if not _ms_rsf_expr_is_fresh_struct_ctor(e, struct_name, wrap_mode, depth + 1):
+                        return false
+                else:
+                    match e.kind:
+                        case ExprKind.Return(val_opt):
+                            if val rv = val_opt:
+                                if not _ms_rsf_expr_is_fresh_struct_ctor(rv, struct_name, wrap_mode, depth + 1):
+                                    return false
+                            else:
+                                return false
+                        case ExprKind.If(_, tb, eb_opt):
+                            if not _ms_rsf_stmt_has_only_fresh_returns(tb, struct_name, wrap_mode, depth + 1):
+                                return false
+                            if val eb = eb_opt:
+                                if not _ms_rsf_stmt_has_only_fresh_returns(eb, struct_name, wrap_mode, depth + 1):
+                                    return false
+                        case _: ()
+            case StmtKind.Val(_, _, _) | StmtKind.Var(_, _, _) | StmtKind.Assign(_, _, _):
+                if is_last:
+                    return false
+            case _:
+                return false
+        i = i + 1
+    true
+
+fn _ms_rsf_stmt_has_only_fresh_returns(blk: Block, struct_name: text, wrap_mode: text, depth: i64) -> bool:
+    if depth > 12:
+        return false
+    for raw_stmt in blk.stmts:
+        val stmt: Stmt = raw_stmt
+        match stmt.kind:
+            case StmtKind.Return(val_opt):
+                if val rv = val_opt:
+                    if not _ms_rsf_expr_is_fresh_struct_ctor(rv, struct_name, wrap_mode, depth + 1):
+                        return false
+                else:
+                    return false
+            case StmtKind.Expr(e):
+                match e.kind:
+                    case ExprKind.Return(val_opt):
+                        if val rv = val_opt:
+                            if not _ms_rsf_expr_is_fresh_struct_ctor(rv, struct_name, wrap_mode, depth + 1):
+                                return false
+                        else:
+                            return false
+                    case ExprKind.If(_, tb, eb_opt):
+                        if not _ms_rsf_stmt_has_only_fresh_returns(tb, struct_name, wrap_mode, depth + 1):
+                            return false
+                        if val eb = eb_opt:
+                            if not _ms_rsf_stmt_has_only_fresh_returns(eb, struct_name, wrap_mode, depth + 1):
+                                return false
+                    case _: ()
+            case _: ()
+    true
+
+fn _ms_rsf_fresh_return_target(module_: ParserModule, ret_type: Type) -> (text, text):
+    """Returns `(struct_name, wrap_mode)` if `ret_type` is a non-generic scalar-field
+    struct `S` (wrap_mode=""), `Result<S, Scalar>` (wrap_mode="Result"), or
+    `Option<S>` / `S?` (wrap_mode="Option"); else `("", "")`."""
+    if parser_type_kind_is_optional(ret_type.kind):
+        val inner = parser_type_kind_optional_inner(ret_type.kind, ret_type)
+        val iname = parser_type_kind_named_name(inner.kind)
+        if iname != "" and parser_type_kind_named_args(inner.kind).len() == 0 and _ms_rsf_struct_has_only_scalar_fields(module_, iname):
+            return (iname, "Option")
+        return ("", "")
+    val rname = parser_type_kind_named_name(ret_type.kind)
+    val rargs = parser_type_kind_named_args(ret_type.kind)
+    if rname == "" :
+        return ("", "")
+    if rargs.len() == 0:
+        if _ms_rsf_struct_has_only_scalar_fields(module_, rname):
+            return (rname, "")
+        return ("", "")
+    if rname == "Option" and rargs.len() == 1:
+        val iname = parser_type_kind_named_name(rargs[0].kind)
+        if iname != "" and parser_type_kind_named_args(rargs[0].kind).len() == 0 and _ms_rsf_struct_has_only_scalar_fields(module_, iname):
+            return (iname, "Option")
+    if rname == "Result" and rargs.len() == 2:
+        val ok_name = parser_type_kind_named_name(rargs[0].kind)
+        val err_name = parser_type_kind_named_name(rargs[1].kind)
+        if ok_name != "" and parser_type_kind_named_args(rargs[0].kind).len() == 0 and
+           err_name != "" and parser_type_kind_named_args(rargs[1].kind).len() == 0 and
+           _ms_rsf_struct_has_only_scalar_fields(module_, ok_name) and _ms_rsf_is_prim_scalar_name(err_name):
+            return (ok_name, "Result")
+    ("", "")
+
+fn _ms_rsf_analyze_single_fn(
+    fn_: ParserFunction,
+    module_: ParserModule,
+    owner_struct: text,
+    local_struct_methods: Dict<text, bool>,
+    item_imports: Dict<text, text>,
+    mod_aliases: Dict<text, text>
+) -> (i64, [text]):
+    val is_method = owner_struct != ""
+    if fn_.is_extern or fn_.is_static or fn_.is_mutable or fn_.is_async or fn_.is_kernel or fn_.is_const:
+        return (0, [])
+    if fn_.type_params.len() != 0 or not fn_.has_return_type:
+        return (0, [])
+    if fn_.body.stmts.len() == 0:
+        return (0, [])
+    if not _ms_rsf_fn_name_eligible(fn_.name, is_method) or not _ms_rsf_attrs_eligible(fn_.attributes):
+        return (0, [])
+    if not _ms_rsf_type_is_concrete_non_mut(fn_.return_type, 0):
+        return (0, [])
+    var locals: Dict<text, bool> = {}
+    if is_method:
+        if fn_.params.len() == 0 or fn_.params[0].name != "self":
+            return (0, [])
+        locals["self"] = true
+    var pi = if is_method: 1 else: 0
+    while pi < fn_.params.len():
+        val p: Param = fn_.params[pi]
+        if p.is_mutable or not p.has_type_ or parser_type_kind_reference_is_mutable(p.type_.kind):
+            return (0, [])
+        if not _ms_rsf_type_is_concrete_non_mut(p.type_, 0):
+            return (0, [])
+        if p.name != "" and p.name != "_":
+            locals[p.name] = true
+        pi = pi + 1
+    var deps: [text] = []
+    var nodes: [i64] = [0]
+    val empty_mut: Dict<text, bool> = {}
+    if not _ms_rsf_check_block(fn_.body, module_, owner_struct, local_struct_methods, item_imports, mod_aliases, locals, empty_mut, deps, nodes, 0):
+        return (0, [])
+    var state: i64 = 1
+    val (fresh_struct, wrap_mode) = _ms_rsf_fresh_return_target(module_, fn_.return_type)
+    if fresh_struct != "":
+        if _ms_rsf_block_is_fresh_struct_return(fn_.body, fresh_struct, wrap_mode, 0):
+            state = 2
+    (state, deps)
+
+fn _ms_rsf_sort_texts(xs: [text]) -> [text]:
+    var out: [text] = []
+    for x in xs:
+        if x != "" and not out.contains(x):
+            out.push(x)
+    var i = 1
+    while i < out.len():
+        val cur = out[i]
+        var j = i - 1
+        while j >= 0 and out[j] > cur:
+            out[j + 1] = out[j]
+            j = j - 1
+        out[j + 1] = cur
+        i = i + 1
+    out
+
+pub fn module_surface_rsf_module_summaries_v1(module_: ParserModule) -> Dict<text, ModuleSurfaceRsfSummaryV1>:
+    """Compute per-callable RSF harmlessness summaries for all free functions
+    (`"fn:<name>"`) and non-generic value-struct inherent methods (`"meth:<S>.<m>"`)
+    in `module_`, closing intra-module call edges via bounded coinductive pruning."""
+    var result: Dict<text, ModuleSurfaceRsfSummaryV1> = {}
+    if module_.nogc_strict or module_.mock_decls.len() > 0:
+        return result
+    val (item_imports, mod_aliases) = _ms_rsf_import_tables(module_)
+    var local_struct_methods: Dict<text, bool> = {}
+    for raw_impl in module_.impls:
+        val impl_: Impl = raw_impl
+        if impl_.has_trait_ or impl_.type_params.len() != 0:
+            continue
+        val sname = parser_type_kind_named_name(impl_.type_.kind)
+        if sname == "" or parser_type_kind_named_args(impl_.type_.kind).len() != 0:
+            continue
+        if not module_.structs.contains_key(sname) or module_.structs[sname].type_params.len() != 0:
+            continue
+        for mname in impl_.methods.keys():
+            local_struct_methods[sname + "." + mname] = true
+
+    var states: Dict<text, i64> = {}
+    var raw_deps: Dict<text, [text]> = {}
+    for fname in module_.functions.keys():
+        val fn_: ParserFunction = module_.functions[fname]
+        val (st, deps) = _ms_rsf_analyze_single_fn(fn_, module_, "", local_struct_methods, item_imports, mod_aliases)
+        if st > 0:
+            val key = "fn:" + fname
+            states[key] = st
+            raw_deps[key] = deps
+
+    for raw_impl in module_.impls:
+        val impl_: Impl = raw_impl
+        if impl_.has_trait_ or impl_.type_params.len() != 0:
+            continue
+        val sname = parser_type_kind_named_name(impl_.type_.kind)
+        if sname == "" or parser_type_kind_named_args(impl_.type_.kind).len() != 0:
+            continue
+        if not module_.structs.contains_key(sname) or module_.structs[sname].type_params.len() != 0:
+            continue
+        for mname in impl_.methods.keys():
+            val mfn: ParserFunction = impl_.methods[mname]
+            val (st, deps) = _ms_rsf_analyze_single_fn(mfn, module_, sname, local_struct_methods, item_imports, mod_aliases)
+            if st > 0:
+                val key = "meth:" + sname + "." + mname
+                states[key] = st
+                raw_deps[key] = deps
+
+    # Coinductive intra-module pruning: if any `"local:<f>"` or `"local_meth:<S>.<m>"`
+    # target is NOT in `states` (or was pruned), prune the caller too.
+    var changed = true
+    var rounds = 0
+    while changed and rounds < 12:
+        changed = false
+        rounds = rounds + 1
+        var to_prune: [text] = []
+        for key in states.keys():
+            val dlist = raw_deps[key]
+            for dep in dlist:
+                if dep.starts_with("local:"):
+                    val target_key = "fn:" + dep.substring(6)
+                    if not states.contains_key(target_key):
+                        to_prune.push(key)
+                        break
+                elif dep.starts_with("local_meth:"):
+                    val target_key = "meth:" + dep.substring(11)
+                    if not states.contains_key(target_key):
+                        to_prune.push(key)
+                        break
+        for pk in to_prune:
+            states.remove(pk)
+            changed = true
+
+    for key in states.keys():
+        val st = states[key]
+        var imp_deps: [text] = []
+        for dep in raw_deps[key]:
+            if dep.starts_with("imp:"):
+                imp_deps.push(dep)
+        val sorted_imps = _ms_rsf_sort_texts(imp_deps)
+        val settled = if sorted_imps.len() == 0:
+            MODULE_SURFACE_CALLEE_RSF_HARMLESS_V1 | (if st == 2: MODULE_SURFACE_CALLEE_RSF_FRESH_RETURN_V1 else: 0)
+        else:
+            0
+        result[key] = ModuleSurfaceRsfSummaryV1(
+            local_state: st,
+            settled_flags: settled,
+            imp_deps: sorted_imps
+        )
+    result
+
+pub fn module_surface_rsf_summary_digest_from_map_v1(summaries: Dict<text, ModuleSurfaceRsfSummaryV1>) -> text:
+    """Deterministic SHA-256 digest of a module's body-derived RSF harmlessness
+    summaries (empty string when the module has no proven-harmless callables)."""
+    if summaries.len() == 0:
+        return ""
+    val sorted_keys = _ms_rsf_sort_texts(summaries.keys())
+    var parts: [text] = ["rsf-harmless-v1"]
+    for k in sorted_keys:
+        val row: ModuleSurfaceRsfSummaryV1 = summaries[k]
+        parts.push("{k}={row.local_state}:{row.settled_flags}:{row.imp_deps.join(\",\")}")
+    sha256_text(parts.join("\n"))
+
+pub fn module_surface_rsf_summary_digest_v1(module_: ParserModule) -> text:
+    module_surface_rsf_summary_digest_from_map_v1(module_surface_rsf_module_summaries_v1(module_))
+
+export ModuleSurfaceRsfSummaryV1, module_surface_rsf_module_summaries_v1, module_surface_rsf_summary_digest_from_map_v1, module_surface_rsf_summary_digest_v1

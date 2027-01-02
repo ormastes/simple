@@ -1,0 +1,160 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/30.types/type_infer/inference_expr_calls.spl
+# @cover src/compiler/30.types/type_infer/inference_control.spl
+# @cover src/compiler/30.types/type_infer/project_type_index_v1.spl
+# @cover src/app/check/semantic_surface_loader.spl
+"""
+Discriminating unit spec for `question_mark_in_plain_return_function_2026-12-31`
+(blocker `blk_cvc_qm_imported_operand`):
+verifies that applying `?` to an optional or Result returned by a method of an
+imported class — both through a parameter (`s.get_table("a")?`) and through a
+field (`self.s.get_table("a")?`) — in a function whose declared result is plain
+(`[text]`) reports `[E-RETURN-TYPE] (?)` at BOTH sites across:
+1. Driver `HmProjectTypeIndexV1` + `collect_module_fn_value_receipt_v1` (used by
+   `simple check`, `simple run`, and `simple native-build`), AND
+2. `check_semantic_with_module_surfaces` (standalone surface-loader `simple check`).
+Also verifies valid `Option`/`Result` `?` propagation stays accepted (0 errors).
+"""
+
+use std.spec.{describe, it, expect, before_each}
+use std.nogc_async_mut.io.env_ops.{env_set}
+use std.io_runtime.{cwd_process, dir_create_all, file_write}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_definitions.{HirModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.types.type_infer.project_type_index_v1.{HmProjectTypeIndexV1}
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1}
+use app.check.semantic_surface_loader.{check_semantic_with_module_surfaces}
+
+val STORE_MOD_SRC = """
+pub struct Table:
+    name: text
+
+pub class Store:
+    tag: text
+
+    pub fn get_table(name: text) -> Table?:
+        None
+
+    pub fn fetch_result(name: text) -> Result<Table, text>:
+        Err(name)
+"""
+
+fn driver_qm_refusals(consumer_src: text) -> i64:
+    val names = ["store_mod", "consumer_mod"]
+    val srcs = [STORE_MOD_SRC, consumer_src]
+    var parsed_mods: Dict<text, ParserModule> = {}
+    var files: [SourceFile] = []
+    var i = 0
+    while i < names.len():
+        val mname = names[i]
+        val path = mname + ".spl"
+        parsed_mods[mname] = parse_full_frontend(srcs[i], path, mname, Logger(level: 0))
+        files.push(SourceFile(path: path, content: srcs[i], module_name: mname))
+        i = i + 1
+    val surfaces = module_surfaces_from_modules(parsed_mods, files).unwrap()
+    var hir_modules: Dict<text, HirModule> = {}
+    for mname in names:
+        var hl = hirlowering_for_module(mname, surfaces)
+        hir_modules[mname] = hl.lower_module(parsed_mods[mname])
+    var index = HmProjectTypeIndexV1.new()
+    index.sync_v1(hir_modules)
+    val receipt = collect_module_fn_value_receipt_v1(
+        "consumer_mod", hir_modules["consumer_mod"], hir_modules, Some(index.layer_v1()))
+    var count = 0
+    for line in receipt.errors:
+        if line.contains("[E-RETURN-TYPE] (?)"):
+            count = count + 1
+    count
+
+describe "question mark on imported class method return in plain-return functions":
+    before_each:
+        env_set("SIMPLE_OPTION_CENSUS", "0")
+        env_set("SIMPLE_BOOTSTRAP", "0")
+
+    it "refuses imported class optional method via both parameter and field under HmProjectTypeIndexV1":
+        val bad_src = """
+use store_mod.{Store}
+
+fn via_param(s: Store) -> [text]:
+    val t = s.get_table("a")?
+    [t.name]
+
+class Holder:
+    s: Store
+    fn via_field() -> [text]:
+        val t = self.s.get_table("a")?
+        [t.name]
+"""
+        expect(driver_qm_refusals(bad_src)).to_equal(2)
+
+    it "refuses imported class Result method via both parameter and field under HmProjectTypeIndexV1":
+        val bad_res_src = """
+use store_mod.{Store}
+
+fn via_param_res(s: Store) -> [text]:
+    val t = s.fetch_result("a")?
+    [t.name]
+
+class HolderRes:
+    s: Store
+    fn via_field_res() -> [text]:
+        val t = self.s.fetch_result("a")?
+        [t.name]
+"""
+        expect(driver_qm_refusals(bad_res_src)).to_equal(2)
+
+    it "accepts valid Option and Result propagation from imported class methods":
+        val good_src = """
+use store_mod.{Store}
+
+fn opt_param(s: Store) -> [text]?:
+    val t = s.get_table("a")?
+    Some([t.name])
+
+fn res_param(s: Store) -> Result<[text], text>:
+    val t = s.fetch_result("a")?
+    Ok([t.name])
+
+class GoodHolder:
+    s: Store
+    fn opt_field() -> [text]?:
+        val t = self.s.get_table("a")?
+        Some([t.name])
+    fn res_field() -> Result<[text], text>:
+        val t = self.s.fetch_result("a")?
+        Ok([t.name])
+"""
+        expect(driver_qm_refusals(good_src)).to_equal(0)
+
+    it "refuses both imported parameter and field ? sites via check_semantic_with_module_surfaces":
+        val dir = cwd_process() + "/build/tmp_gate/qm_imported_surface_spec"
+        val _ = dir_create_all(dir)
+        val store_path = dir + "/store_mod.spl"
+        val consumer_path = dir + "/consumer_mod.spl"
+        val _ = file_write(store_path, STORE_MOD_SRC)
+        val consumer_src = """
+use store_mod.{Store}
+
+fn via_param(s: Store) -> [text]:
+    val t = s.get_table("a")?
+    [t.name]
+
+class Holder:
+    s: Store
+    fn via_field() -> [text]:
+        val t = self.s.get_table("a")?
+        [t.name]
+"""
+        val _ = file_write(consumer_path, consumer_src)
+        val res = check_semantic_with_module_surfaces(consumer_src, consumer_path, [dir])
+        var qm_hits = 0
+        for d in res.diagnostics:
+            if d.contains("[E-RETURN-TYPE] (?)"):
+                qm_hits = qm_hits + 1
+        expect(qm_hits).to_equal(2)
