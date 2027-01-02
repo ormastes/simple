@@ -1147,17 +1147,10 @@ pub fn compiler_owned_symbol_resolves(name: &str) -> bool {
 /// finalize to a NULL GOT slot and SIGSEGV on Windows (b52cbe7a2b7); the lookup
 /// fn now binds every elf_utils name, so accepting them is truthful again.
 /// True for interpreter-only JIT sandbox / JIR externs (`rt_jit_sandbox_*` and
-/// the four `rt_jit_*` JIR sandbox entrypoints). In a seed linked with
-/// `--export-dynamic`, `dlsym` would otherwise find the refusing C-lane twins in
-/// `simple_runtime::jit_sandbox_twins` instead of splicing through `rt_interp_call`
-/// to `interpreter_extern::jit_sandbox_native`.
-pub fn is_interpreter_only_jit_sandbox_extern(name: &str) -> bool {
-    name.starts_with("rt_jit_sandbox_")
-        || matches!(
-            name,
-            "rt_jit_compile_ir" | "rt_jit_ir_function_count" | "rt_jit_call_desc" | "rt_jit_entry_count"
-        )
-}
+/// the four `rt_jit_*` JIR sandbox entrypoints). Shared with `jit_dlsym` so
+/// both `jit_import_resolves` and `cranelift_sffi`'s `dlsym_resolves` refuse
+/// the refusing twins in `simple_runtime::jit_sandbox_twins`.
+pub use super::jit_dlsym::is_interpreter_only_jit_sandbox_extern;
 
 pub fn jit_import_resolves(provider: &dyn RuntimeSymbolProvider, name: &str) -> bool {
     if is_interpreter_only_jit_sandbox_extern(name) {

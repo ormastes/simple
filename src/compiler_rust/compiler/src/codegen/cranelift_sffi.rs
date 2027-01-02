@@ -3402,6 +3402,45 @@ mod function_handle_diagnostic_tests {
             SIGNATURES.lock().unwrap().remove(&sig);
         }
     }
+
+    /// Bug `seed_jit_import_resolves_shadows_jit_sandbox_2026-12-24`:
+    /// `cranelift_sffi` calls `jit_dlsym::dlsym_resolves` directly from
+    /// `admit_jit_import` and `jit_import_resolvable`. All 14 refusing
+    /// `rt_jit_*` twins must be refused here as well.
+    #[test]
+    fn admit_jit_import_and_resolvable_refuse_all_14_jit_sandbox_twins() {
+        const ALL_14_SANDBOX_TWINS: &[&str] = &[
+            "rt_jit_sandbox_create",
+            "rt_jit_sandbox_set_budget",
+            "rt_jit_sandbox_compile",
+            "rt_jit_sandbox_has_function",
+            "rt_jit_sandbox_arg_i64",
+            "rt_jit_sandbox_invoke",
+            "rt_jit_sandbox_result_i64",
+            "rt_jit_sandbox_error",
+            "rt_jit_sandbox_steps_used",
+            "rt_jit_sandbox_cleanup",
+            "rt_jit_compile_ir",
+            "rt_jit_ir_function_count",
+            "rt_jit_call_desc",
+            "rt_jit_entry_count",
+        ];
+        let sig = Signature::new(CallConv::SystemV);
+        for sym in ALL_14_SANDBOX_TWINS {
+            assert!(
+                !jit_import_resolvable(sym),
+                "cranelift_sffi::jit_import_resolvable must refuse {sym}"
+            );
+            assert!(
+                admit_jit_import(sym, &sig, CallConv::SystemV, false).is_err(),
+                "cranelift_sffi::admit_jit_import(plain) must refuse {sym}"
+            );
+            assert!(
+                admit_jit_import(sym, &sig, CallConv::SystemV, true).is_err(),
+                "cranelift_sffi::admit_jit_import(runtime_only) must refuse {sym}"
+            );
+        }
+    }
 }
 
 #[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]

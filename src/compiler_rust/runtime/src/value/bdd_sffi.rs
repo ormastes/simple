@@ -65,6 +65,29 @@ fn push_bdd_failure(msg: String) {
 // Thread-local BDD state (mirrors interpreter_call/bdd.rs)
 // ============================================================================
 
+/// A registered `before_each` or `after_each` hook entry.
+/// Invalid handles (null, non-closure, or non-zero-arity closure) are stored as
+/// `Invalid` so every example in the enclosing group records a failure rather
+/// than silently passing or invoking an unsound ABI cast.
+#[derive(Clone, Debug)]
+enum BddHook {
+    Closure(i64),
+    Invalid(&'static str),
+}
+
+/// RAII snapshot of retained hooks currently executing. Holding an extra pin
+/// for each closure across the invocation loop prevents reentrant
+/// `rt_bdd_describe_end` or `rt_bdd_clear_state` calls inside a hook from
+/// freeing either the running closure or queued hooks before they finish, and
+/// guarantees pin release on both normal return and unwind.
+struct RetainedHooks(Vec<BddHook>);
+
+impl Drop for RetainedHooks {
+    fn drop(&mut self) {
+        release_bdd_hooks(std::mem::take(&mut self.0));
+    }
+}
+
 thread_local! {
     /// Current indentation level for nested describe blocks
     static BDD_INDENT: RefCell<usize> = const { RefCell::new(0) };
@@ -84,10 +107,10 @@ thread_local! {
     static BDD_RESULTS: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
     /// Examples declared skipped/pending (`skip`, `skip_it`, `pending`, `planned`)
     static BDD_SKIPPED: RefCell<usize> = const { RefCell::new(0) };
-    /// Before-each callback function pointers (stack per nesting level)
-    static BDD_BEFORE_EACH: RefCell<Vec<Vec<i64>>> = RefCell::new(vec![vec![]]);
-    /// After-each callback function pointers (stack per nesting level)
-    static BDD_AFTER_EACH: RefCell<Vec<Vec<i64>>> = RefCell::new(vec![vec![]]);
+    /// Before-each hooks (stack per nesting level)
+    static BDD_BEFORE_EACH: RefCell<Vec<Vec<BddHook>>> = RefCell::new(vec![vec![]]);
+    /// After-each hooks (stack per nesting level)
+    static BDD_AFTER_EACH: RefCell<Vec<Vec<BddHook>>> = RefCell::new(vec![vec![]]);
 }
 
 // ============================================================================
@@ -104,6 +127,117 @@ unsafe fn read_str(ptr: i64, len: i64) -> String {
 
 fn indent_str(level: usize) -> String {
     "  ".repeat(level)
+}
+
+/// Validate a runtime closure handle as a zero-argument BDD hook.
+/// Returns `Ok(func_ptr)` if the handle is a live `RuntimeClosure` whose
+/// recorded boundary facts (when present) do not declare arity >= 1.
+fn validate_bdd_hook_closure(block: i64) -> Result<*const u8, &'static str> {
+    if block == 0 {
+        return Err("BDD hook expected a zero-argument closure, got null/nil");
+    }
+    let rv = RuntimeValue(block as u64);
+    let func_ptr = super::objects::rt_closure_func_ptr(rv);
+    if func_ptr.is_null() {
+        return Err("BDD hook expected a zero-argument closure, got non-closure value");
+    }
+    let facts = super::objects::rt_closure_boundary_facts(rv);
+    let encoded_arity = (facts & super::objects::CLOSURE_FACTS_ARITY_MASK) >> super::objects::CLOSURE_FACTS_ARITY_SHIFT;
+    // Boundary facts encode `arity + 1` (0 = unset, 1 = 0-arg, >= 2 = arity >= 1).
+    if encoded_arity >= 2 {
+        return Err("BDD hook expected a zero-argument closure, got closure requiring arguments");
+    }
+    Ok(func_ptr)
+}
+
+/// Invoke a registered BDD hook (`extern "C" fn(RuntimeValue) -> RuntimeValue`).
+/// Invalid hook entries record an example failure instead of silently succeeding
+/// or performing an unsound ABI cast.
+fn invoke_bdd_hook(hook: &BddHook) {
+    match hook {
+        BddHook::Invalid(msg) => {
+            BDD_EXPECT_FAILED.with(|cell| *cell.borrow_mut() = true);
+            push_bdd_failure((*msg).to_string());
+        }
+        BddHook::Closure(block) => match validate_bdd_hook_closure(*block) {
+            Ok(func_ptr) => {
+                let rv = RuntimeValue(*block as u64);
+                let func: extern "C" fn(RuntimeValue) -> RuntimeValue = unsafe { std::mem::transmute(func_ptr) };
+                let _ = func(rv);
+            }
+            Err(msg) => {
+                BDD_EXPECT_FAILED.with(|cell| *cell.borrow_mut() = true);
+                push_bdd_failure(msg.to_string());
+            }
+        },
+    }
+}
+
+/// Release pins held on hook closures popped from a finished describe group,
+/// cleared state, or an invocation snapshot guard.
+fn release_bdd_hooks(hooks: Vec<BddHook>) {
+    for hook in hooks {
+        if let BddHook::Closure(block) = hook {
+            if block != 0 {
+                super::objects::rt_closure_release(RuntimeValue(block as u64));
+            }
+        }
+    }
+}
+
+/// Snapshot and retain all active `before_each` hooks while holding the stack
+/// borrow, so reentrant `rt_bdd_describe_end` / `rt_bdd_clear_state` cannot
+/// free them mid-execution.
+fn snapshot_before_each_hooks() -> RetainedHooks {
+    let hooks = BDD_BEFORE_EACH.with(|cell| {
+        let stack = cell.borrow();
+        let mut out = Vec::new();
+        for level in stack.iter() {
+            for hook in level {
+                if let BddHook::Closure(block) = hook {
+                    super::objects::rt_closure_retain(RuntimeValue(*block as u64));
+                }
+                out.push(hook.clone());
+            }
+        }
+        out
+    });
+    RetainedHooks(hooks)
+}
+
+/// Snapshot and retain all active `after_each` hooks (innermost to outermost
+/// group, matching interpreter `bdd.rs`) while holding the stack borrow.
+fn snapshot_after_each_hooks() -> RetainedHooks {
+    let hooks = BDD_AFTER_EACH.with(|cell| {
+        let stack = cell.borrow();
+        let mut out = Vec::new();
+        for level in stack.iter().rev() {
+            for hook in level {
+                if let BddHook::Closure(block) = hook {
+                    super::objects::rt_closure_retain(RuntimeValue(*block as u64));
+                }
+                out.push(hook.clone());
+            }
+        }
+        out
+    });
+    RetainedHooks(hooks)
+}
+
+/// Run all active `before_each` hooks from outermost to innermost group (registration order within each group).
+fn run_before_each_hooks() {
+    let guard = snapshot_before_each_hooks();
+    for hook in &guard.0 {
+        invoke_bdd_hook(hook);
+    }
+}
+
+/// Run all active `after_each` hooks from innermost to outermost group (matching interpreter `bdd.rs`).
+fn run_after_each_hooks() {
+    let guard = snapshot_after_each_hooks();
+    for hook in &guard.0 {
+        invoke_bdd_hook(hook);
+    }
 }
 
 // ============================================================================
@@ -164,8 +298,28 @@ pub extern "C" fn rt_bdd_describe_end() {
     BDD_COUNTS.with(|cell| *cell.borrow_mut() = (outer_passed + passed, outer_failed + failed));
 
     BDD_DESCRIBE_STACK.with(|cell| cell.borrow_mut().pop());
-    BDD_BEFORE_EACH.with(|cell| cell.borrow_mut().pop());
-    BDD_AFTER_EACH.with(|cell| cell.borrow_mut().pop());
+    let popped_before = BDD_BEFORE_EACH.with(|cell| {
+        let mut stack = cell.borrow_mut();
+        if stack.len() > 1 {
+            stack.pop()
+        } else {
+            None
+        }
+    });
+    let popped_after = BDD_AFTER_EACH.with(|cell| {
+        let mut stack = cell.borrow_mut();
+        if stack.len() > 1 {
+            stack.pop()
+        } else {
+            None
+        }
+    });
+    if let Some(hooks) = popped_before {
+        release_bdd_hooks(hooks);
+    }
+    if let Some(hooks) = popped_after {
+        release_bdd_hooks(hooks);
+    }
 }
 
 /// Start an it-block. Resets expectation state.
@@ -197,10 +351,7 @@ pub extern "C" fn rt_bdd_failed_total() -> i64 {
     BDD_TOTAL_FAILED.load(Ordering::SeqCst)
 }
 
-#[no_mangle]
-pub extern "C" fn rt_bdd_it_start(name_ptr: i64, name_len: i64) {
-    let name = unsafe { read_str(name_ptr, name_len) };
-
+fn bdd_it_start_inner(name: String, run_hooks: bool) {
     BDD_EXPECT_FAILED.with(|cell| *cell.borrow_mut() = false);
     BDD_FAILURE_MSG.with(|cell| cell.borrow_mut().clear());
     BDD_INSIDE_IT.with(|cell| *cell.borrow_mut() = true);
@@ -209,13 +360,17 @@ pub extern "C" fn rt_bdd_it_start(name_ptr: i64, name_len: i64) {
         let indent = *cell.borrow();
         print!("{}  {}", indent_str(indent), name);
     });
+
+    if run_hooks {
+        run_before_each_hooks();
+    }
 }
 
-/// End an it-block. Updates counts and prints pass/fail indicator.
-/// `passed` is 1 if the test passed (no expect failures), 0 if failed.
-#[no_mangle]
-#[inline(never)] // a mixed link redirects this symbol to the C owner
-pub extern "C" fn rt_bdd_it_end(passed: i64) {
+fn bdd_it_end_inner(passed: i64, run_hooks: bool) {
+    if run_hooks {
+        run_after_each_hooks();
+    }
+
     BDD_INSIDE_IT.with(|cell| *cell.borrow_mut() = false);
 
     let expect_failed = BDD_EXPECT_FAILED.with(|cell| *cell.borrow());
@@ -245,6 +400,20 @@ pub extern "C" fn rt_bdd_it_end(passed: i64) {
             *f += 1;
         }
     });
+}
+
+#[no_mangle]
+pub extern "C" fn rt_bdd_it_start(name_ptr: i64, name_len: i64) {
+    let name = unsafe { read_str(name_ptr, name_len) };
+    bdd_it_start_inner(name, true);
+}
+
+/// End an it-block. Runs active after_each hooks, then updates counts and prints pass/fail indicator.
+/// `passed` is 1 if the test passed (no expect failures), 0 if failed.
+#[no_mangle]
+#[inline(never)] // a mixed link redirects this symbol to the C owner
+pub extern "C" fn rt_bdd_it_end(passed: i64) {
+    bdd_it_end_inner(passed, true);
 }
 
 /// Check if current it-block's expect has failed.
@@ -287,24 +456,48 @@ pub extern "C" fn rt_bdd_expect_truthy(value: i64) {
     }
 }
 
-/// Register a before_each callback (as function pointer).
+/// Register a before_each callback (as a tagged zero-arg RuntimeClosure value).
+/// Invalid or non-zero-arity values are recorded as failing hooks so examples
+/// in this group fail closed rather than silently passing or mis-calling.
 #[no_mangle]
 pub extern "C" fn rt_bdd_before_each(block: i64) {
+    let entry = match validate_bdd_hook_closure(block) {
+        Ok(_) => {
+            super::objects::rt_closure_retain(RuntimeValue(block as u64));
+            BddHook::Closure(block)
+        }
+        Err(msg) => BddHook::Invalid(msg),
+    };
     BDD_BEFORE_EACH.with(|cell| {
         let mut stack = cell.borrow_mut();
+        if stack.is_empty() {
+            stack.push(vec![]);
+        }
         if let Some(last) = stack.last_mut() {
-            last.push(block);
+            last.push(entry);
         }
     });
 }
 
-/// Register an after_each callback (as function pointer).
+/// Register an after_each callback (as a tagged zero-arg RuntimeClosure value).
+/// Invalid or non-zero-arity values are recorded as failing hooks so examples
+/// in this group fail closed rather than silently passing or mis-calling.
 #[no_mangle]
 pub extern "C" fn rt_bdd_after_each(block: i64) {
+    let entry = match validate_bdd_hook_closure(block) {
+        Ok(_) => {
+            super::objects::rt_closure_retain(RuntimeValue(block as u64));
+            BddHook::Closure(block)
+        }
+        Err(msg) => BddHook::Invalid(msg),
+    };
     BDD_AFTER_EACH.with(|cell| {
         let mut stack = cell.borrow_mut();
+        if stack.is_empty() {
+            stack.push(vec![]);
+        }
         if let Some(last) = stack.last_mut() {
-            last.push(block);
+            last.push(entry);
         }
     });
 }
@@ -367,13 +560,14 @@ pub fn skip_tag_rejected() -> bool {
 
 #[no_mangle]
 pub extern "C" fn rt_bdd_skip_tag_rv(name: i64) {
+    let name_str = unsafe { rv_to_string(RuntimeValue(name as u64)) };
     if skip_tag_rejected() {
-        rt_bdd_it_start_rv(name);
+        bdd_it_start_inner(name_str, false);
         push_bdd_failure("Skip tag requires a tracked reason under critical".to_string());
-        rt_bdd_it_end(0);
+        bdd_it_end_inner(0, false);
     } else {
         rt_bdd_note_skip();
-        println!("  {} (skipped)", unsafe { rv_to_string(RuntimeValue(name as u64)) });
+        println!("  {} (skipped)", name_str);
     }
 }
 
@@ -396,8 +590,14 @@ pub extern "C" fn rt_bdd_clear_state() {
     BDD_DESCRIBE_STACK.with(|cell| cell.borrow_mut().clear());
     BDD_RESULTS.with(|cell| cell.borrow_mut().clear());
     BDD_SKIPPED.with(|cell| *cell.borrow_mut() = 0);
-    BDD_BEFORE_EACH.with(|cell| *cell.borrow_mut() = vec![vec![]]);
-    BDD_AFTER_EACH.with(|cell| *cell.borrow_mut() = vec![vec![]]);
+    let old_before = BDD_BEFORE_EACH.with(|cell| cell.replace(vec![vec![]]));
+    let old_after = BDD_AFTER_EACH.with(|cell| cell.replace(vec![vec![]]));
+    for level in old_before {
+        release_bdd_hooks(level);
+    }
+    for level in old_after {
+        release_bdd_hooks(level);
+    }
 }
 
 // ============================================================================
@@ -442,15 +642,7 @@ pub extern "C" fn rt_bdd_describe_start_rv(name_rv: i64) {
 #[inline(never)] // a mixed link redirects this symbol to the C owner
 pub extern "C" fn rt_bdd_it_start_rv(name_rv: i64) {
     let name = unsafe { rv_to_string(RuntimeValue(name_rv as u64)) };
-
-    BDD_EXPECT_FAILED.with(|cell| *cell.borrow_mut() = false);
-    BDD_FAILURE_MSG.with(|cell| cell.borrow_mut().clear());
-    BDD_INSIDE_IT.with(|cell| *cell.borrow_mut() = true);
-
-    BDD_INDENT.with(|cell| {
-        let indent = *cell.borrow();
-        print!("{}  {}", indent_str(indent), name);
-    });
+    bdd_it_start_inner(name, true);
 }
 
 /// Render a RuntimeValue as a human-readable string for failure messages.
@@ -784,5 +976,196 @@ mod tests {
             assert_eq!(failures.msgs.len(), BDD_FAILURE_CAP);
             assert_eq!(failures.overflow, 4);
         });
+    }
+
+    #[test]
+    fn test_bdd_before_each_and_after_each_order_failure_and_scoping() {
+        use std::sync::Mutex;
+        static LOG: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+        extern "C" fn outer_before(_: RuntimeValue) -> RuntimeValue {
+            LOG.lock().unwrap().push("outer_before");
+            RuntimeValue::NIL
+        }
+        extern "C" fn inner_before(_: RuntimeValue) -> RuntimeValue {
+            LOG.lock().unwrap().push("inner_before");
+            RuntimeValue::NIL
+        }
+        extern "C" fn inner_after(_: RuntimeValue) -> RuntimeValue {
+            LOG.lock().unwrap().push("inner_after");
+            RuntimeValue::NIL
+        }
+        extern "C" fn outer_after(_: RuntimeValue) -> RuntimeValue {
+            LOG.lock().unwrap().push("outer_after");
+            RuntimeValue::NIL
+        }
+        extern "C" fn failing_before(_: RuntimeValue) -> RuntimeValue {
+            LOG.lock().unwrap().push("failing_before");
+            rt_bdd_expect_eq(1, 2);
+            RuntimeValue::NIL
+        }
+        extern "C" fn failing_after(_: RuntimeValue) -> RuntimeValue {
+            LOG.lock().unwrap().push("failing_after");
+            rt_bdd_expect_eq(3, 4);
+            RuntimeValue::NIL
+        }
+
+        LOG.lock().unwrap().clear();
+        rt_bdd_clear_state();
+        let (_, _, pins_before) = crate::value::objects::closure_pin_stats();
+
+        let ob = crate::value::objects::rt_closure_new(outer_before as *const u8, 0);
+        let ib = crate::value::objects::rt_closure_new(inner_before as *const u8, 0);
+        let ia = crate::value::objects::rt_closure_new(inner_after as *const u8, 0);
+        let oa = crate::value::objects::rt_closure_new(outer_after as *const u8, 0);
+        let fb = crate::value::objects::rt_closure_new(failing_before as *const u8, 0);
+        let fa = crate::value::objects::rt_closure_new(failing_after as *const u8, 0);
+
+        group("outer");
+        rt_bdd_before_each(ob.0 as i64);
+        rt_bdd_after_each(oa.0 as i64);
+
+        group("inner");
+        rt_bdd_before_each(ib.0 as i64);
+        rt_bdd_after_each(ia.0 as i64);
+        rt_bdd_it_start("nested_ex".as_ptr() as i64, 9);
+        LOG.lock().unwrap().push("body_nested");
+        rt_bdd_it_end(1);
+        rt_bdd_describe_end(); // pops inner hooks
+
+        rt_bdd_it_start("outer_ex".as_ptr() as i64, 8);
+        LOG.lock().unwrap().push("body_outer");
+        rt_bdd_it_end(1);
+        rt_bdd_describe_end(); // pops outer hooks
+
+        // Sibling group sees no leaked hooks from outer; failing before_each fails example,
+        // and after_each still runs when example fails.
+        group("sibling_fail_before");
+        rt_bdd_before_each(fb.0 as i64);
+        rt_bdd_after_each(oa.0 as i64);
+        rt_bdd_it_start("ex_fb".as_ptr() as i64, 5);
+        LOG.lock().unwrap().push("body_fb");
+        rt_bdd_it_end(1);
+        rt_bdd_describe_end();
+
+        // Failing after_each fails a passing example.
+        group("sibling_fail_after");
+        rt_bdd_after_each(fa.0 as i64);
+        rt_bdd_it_start("ex_fa".as_ptr() as i64, 5);
+        LOG.lock().unwrap().push("body_fa");
+        rt_bdd_it_end(1);
+        rt_bdd_describe_end();
+
+        assert_eq!(
+            *LOG.lock().unwrap(),
+            vec![
+                "outer_before",
+                "inner_before",
+                "body_nested",
+                "inner_after",
+                "outer_after",
+                "outer_before",
+                "body_outer",
+                "outer_after",
+                "failing_before",
+                "body_fb",
+                "outer_after",
+                "body_fa",
+                "failing_after",
+            ]
+        );
+        assert_eq!(rt_bdd_snapshot_results(), vec![(2, 0), (1, 1), (1, 1)]);
+        let (_, _, pins_after) = crate::value::objects::closure_pin_stats();
+        assert_eq!(pins_after, pins_before, "describe_end must release all retained hook pins");
+
+        rt_bdd_clear_state();
+    }
+
+    #[test]
+    fn test_bdd_reentrant_clear_and_describe_end_retain_snapshot_without_uaf_or_pin_leak() {
+        use std::sync::Mutex;
+        static LOG: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+        extern "C" fn hook_calls_describe_end(_: RuntimeValue) -> RuntimeValue {
+            LOG.lock().unwrap().push("hook1_describe_end");
+            rt_bdd_describe_end();
+            RuntimeValue::NIL
+        }
+        extern "C" fn hook_calls_clear(_: RuntimeValue) -> RuntimeValue {
+            LOG.lock().unwrap().push("hook1_clear");
+            rt_bdd_clear_state();
+            RuntimeValue::NIL
+        }
+        extern "C" fn queued_hook(_: RuntimeValue) -> RuntimeValue {
+            LOG.lock().unwrap().push("queued_hook");
+            RuntimeValue::NIL
+        }
+
+        LOG.lock().unwrap().clear();
+        rt_bdd_clear_state();
+        let (_, _, pins_before) = crate::value::objects::closure_pin_stats();
+
+        let h_end = crate::value::objects::rt_closure_new(hook_calls_describe_end as *const u8, 0);
+        let h_clear = crate::value::objects::rt_closure_new(hook_calls_clear as *const u8, 0);
+        let h_q1 = crate::value::objects::rt_closure_new(queued_hook as *const u8, 0);
+        let h_q2 = crate::value::objects::rt_closure_new(queued_hook as *const u8, 0);
+
+        // Case 1: hook #1 calls rt_bdd_describe_end() while hook #2 is still queued.
+        group("reentrant_end");
+        rt_bdd_before_each(h_end.0 as i64);
+        rt_bdd_before_each(h_q1.0 as i64);
+        rt_bdd_it_start("ex1".as_ptr() as i64, 3);
+        rt_bdd_it_end(1);
+
+        // Case 2: hook #1 calls rt_bdd_clear_state() while hook #2 is still queued.
+        group("reentrant_clear");
+        rt_bdd_after_each(h_clear.0 as i64);
+        rt_bdd_after_each(h_q2.0 as i64);
+        rt_bdd_it_start("ex2".as_ptr() as i64, 3);
+        rt_bdd_it_end(1);
+
+        assert_eq!(
+            *LOG.lock().unwrap(),
+            vec!["hook1_describe_end", "queued_hook", "hook1_clear", "queued_hook"]
+        );
+        let (_, _, pins_after) = crate::value::objects::closure_pin_stats();
+        assert_eq!(
+            pins_after, pins_before,
+            "reentrant snapshot guard must release all pins without leak or UAF"
+        );
+        rt_bdd_clear_state();
+    }
+
+    #[test]
+    fn test_bdd_invalid_and_nonzero_arity_hooks_fail_closed() {
+        extern "C" fn dummy_one_arg(_: RuntimeValue) -> RuntimeValue {
+            unreachable!("non-zero-arity closure must never be invoked")
+        }
+
+        rt_bdd_clear_state();
+        let (_, _, pins_before) = crate::value::objects::closure_pin_stats();
+
+        // 1. Null and non-closure (tagged int 42) fail the example rather than passing silently.
+        group("invalid_handles");
+        rt_bdd_before_each(0);
+        rt_bdd_after_each(RuntimeValue::from_int(42).0 as i64);
+        rt_bdd_it_start("bad_handles".as_ptr() as i64, 11);
+        rt_bdd_it_end(1);
+        rt_bdd_describe_end();
+
+        // 2. Closure stamped with arity=1 (`(1 + 1) << ARITY_SHIFT`) is rejected without invoking.
+        let one_arg = crate::value::objects::rt_closure_new(dummy_one_arg as *const u8, 0);
+        let arity_one_facts = 2 << crate::value::objects::CLOSURE_FACTS_ARITY_SHIFT;
+        crate::value::objects::rt_closure_set_boundary_facts(one_arg, arity_one_facts);
+        group("bad_arity");
+        rt_bdd_before_each(one_arg.0 as i64);
+        rt_bdd_it_start("bad_arity_ex".as_ptr() as i64, 12);
+        rt_bdd_it_end(1);
+        rt_bdd_describe_end();
+
+        assert_eq!(rt_bdd_snapshot_results(), vec![(1, 1), (1, 1)]);
+        let (_, _, pins_after) = crate::value::objects::closure_pin_stats();
+        assert_eq!(pins_after, pins_before, "rejected hooks must not leak closure pins");
+        rt_bdd_clear_state();
     }
 }

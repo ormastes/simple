@@ -1,0 +1,69 @@
+# @req REQ-SSPEC-UNIT
+# @tag: unit, compiler, seed, jit
+# @cover src/compiler_rust/compiler/src/hir/lower/lowerer.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/module_lowering/module_pass.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/calls.rs
+# Prevention spec for seed_jit_check_refuses_every_file_with_a_type_name_2026-12-31.
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run, file_write, dir_create_all}
+use app.io.sysinfo_ops.{getpid}
+
+describe "Owner-scoped extern parameter types preserve rt_tuple_get extraction on Seed JIT":
+    it "extracts named type names via parser_type_kind_named_name even when rt_prims is co-compiled":
+        val bin = simple_binary()
+        val root = "build/tmp/jit_check_type_name_prev_{getpid()}"
+        expect(dir_create_all(root)).to_equal(true)
+        val direct_probe = root + "/direct_probe.spl"
+        val direct_src = "use compiler.frontend.parser_types_expr.{TypeKind, parser_type_kind_named_name}\n" +
+            "fn main() -> i64:\n" +
+            "    val k1 = TypeKind.Named(\"i64\", [])\n" +
+            "    val k2 = TypeKind.Named(\"text\", [])\n" +
+            "    val k3 = TypeKind.Infer\n" +
+            "    if parser_type_kind_named_name(k1) != \"i64\":\n" +
+            "        return 1\n" +
+            "    if parser_type_kind_named_name(k2) != \"text\":\n" +
+            "        return 2\n" +
+            "    if parser_type_kind_named_name(k3) != \"\":\n" +
+            "        return 3\n" +
+            "    0\n"
+        expect(file_write(direct_probe, direct_src)).to_equal(true)
+
+        val (_, _, code_jit) = process_run(
+            "env",
+            ["SIMPLE_LIB=src", "SIMPLE_EXECUTION_MODE=jit", bin, "run", direct_probe]
+        )
+        expect(code_jit).to_equal(0)
+
+        val (_, _, code_interp) = process_run(
+            "env",
+            ["SIMPLE_LIB=src", "SIMPLE_EXECUTION_MODE=interpreter", bin, "run", direct_probe]
+        )
+        expect(code_interp).to_equal(0)
+
+    it "passes src/app/check/main.spl on a file with struct, enum, array, and optional type annotations":
+        val bin = simple_binary()
+        val root = "build/tmp/jit_check_type_name_prev2_{getpid()}"
+        expect(dir_create_all(root)).to_equal(true)
+        val probe = root + "/typed_file.spl"
+        val src = "struct Boxed:\n" +
+            "    count: i64\n" +
+            "    label: text\n" +
+            "enum Mode:\n" +
+            "    Fast(i64)\n" +
+            "    Idle\n" +
+            "fn summarize(items: [Boxed], opt: i64?) -> i64:\n" +
+            "    val n: i64 = items.len()\n" +
+            "    n\n" +
+            "fn main() -> i64:\n" +
+            "    val m: Mode = Mode.Fast(1)\n" +
+            "    0\n"
+        expect(file_write(probe, src)).to_equal(true)
+
+        val (out_jit, err_jit, code_jit) = process_run(
+            "env",
+            ["SIMPLE_LIB=src", "SIMPLE_EXECUTION_MODE=jit", bin, "run", "src/app/check/main.spl", probe]
+        )
+        val combined = out_jit + "\n" + err_jit
+        expect(code_jit).to_equal(0)
+        expect(combined.contains("failed to extract named type")).to_equal(false)

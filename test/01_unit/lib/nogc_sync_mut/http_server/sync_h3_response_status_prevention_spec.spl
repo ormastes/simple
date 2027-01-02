@@ -1,0 +1,37 @@
+# @cover src/lib/nogc_sync_mut/http_server/h3_server.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Synchronous HTTP/3 Response `:status` Encoding Prevention
+
+Prevention suite for `sync_h3_response_drops_status_2027-01-02`:
+- Verifies valid lowercase pseudo-headers (`:status`) are encoded and distinct
+  across statuses (200, 204, 404, 500) while malformed pseudo-headers (`:`,
+  `::status`, `:Status`, CRLF/NUL injection) and hostile extra headers remain
+  dropped.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.http_server.h3_server.{h3_encode_response, h3_frame_encode_headers}
+
+describe "Synchronous H3 response :status encoding prevention":
+    it "distinguishes status codes while dropping invalid pseudo-headers and injections":
+        step("Verify distinct bytes across 200/204/404/500 and rejection of bad pseudo-headers")
+        val r200 = h3_encode_response(200, [], [("x-ok", "1")])
+        val r204 = h3_encode_response(204, [], [("x-ok", "1")])
+        val r404 = h3_encode_response(404, [], [("x-ok", "1")])
+        val r500 = h3_encode_response(500, [], [("x-ok", "1")])
+        expect(r200 == r204).to_equal(false)
+        expect(r200 == r404).to_equal(false)
+        expect(r200 == r500).to_equal(false)
+        expect(r404 == r500).to_equal(false)
+
+        val clean = h3_frame_encode_headers([(":status", "200")])
+        val with_bad_pseudo = h3_frame_encode_headers([
+            (":status", "200"),
+            (":", "empty"),
+            ("::status", "404"),
+            (":Status", "404"),
+            (":status", "200\r\nx: 1"),
+            ("X-Upper", "bad")
+        ])
+        expect(with_bad_pseudo).to_equal(clean)

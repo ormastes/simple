@@ -1031,7 +1031,7 @@ impl Lowerer {
                 self.flatten_extern_owner_returns
                     .entry(e.name.clone())
                     .or_default()
-                    .push((owner, ret_ty));
+                    .push((owner.clone(), ret_ty));
                 // Calls consult the callable return-type table before falling
                 // back to the ABI-sized value type. Preserve the declaration's
                 // semantic return type just as imported externs do.
@@ -1049,6 +1049,10 @@ impl Lowerer {
                     .iter()
                     .map(|p| self.resolve_type_opt(&p.ty))
                     .collect::<Result<Vec<_>, _>>()?;
+                self.flatten_extern_owner_params
+                    .entry(e.name.clone())
+                    .or_default()
+                    .push((owner, param_types.clone(), ret_ty));
                 // Preserve the extern's function value type (`fn(params) -> ret`)
                 // so `val f = some_extern; f(x)` types `f` as a function instead
                 // of falling back to `self.globals` (which stores `ret_ty`).
