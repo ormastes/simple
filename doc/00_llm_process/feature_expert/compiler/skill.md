@@ -101,6 +101,8 @@ Follow-up: the design-required cfg fields in `hir_declaration_summary_v1` are no
   too (`field_holds_tagged_option_v1`). A class with `T` only in optionals or containers holds plain values.
 - A `u64?` and a `text?` (also a `char` stored as a one-character text) keep their word: `??`,
   `if val` and print unbox it. Do not add a conversion for them at the read or the write.
+- A float payload there is a boxed float: build the Option with `rt_enum_new`. `rt_enum_new_raw_f64` is only
+  for raw f64 bits; with a box under that mark `==` and `contains` compare addresses.
 - An argument a method fixes itself (`i64` in `-> Box<i64, T>`) is stored plain.
 - Spec: `generic_method_result_values_prevention_spec.spl`. A new kind of payload needs the
   constructor, a generic method, `??` and the print in one program.
