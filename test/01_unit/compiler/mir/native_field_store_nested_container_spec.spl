@@ -1,0 +1,241 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/struct_refill_v2.spl
+"""
+# A field store keeps the nested lists and dicts of the old value
+
+`c.q = x` may reuse the block of the old struct `c.q`. It must not overwrite the
+lists and dicts inside that struct: a running loop, a call argument or a binding,
+in this function or in a caller, may still read them.
+
+Each program prints what the interpreter prints.
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_set}
+use test.helpers.native_program_run.{native_program_output}
+
+val FIELD_STORE_TYPES = r"""struct S:
+    a: i64
+    t: text
+
+struct Q:
+    ys: [S]
+    zs: [i64]
+    d: Dict<text, i64>
+    n: i64
+
+class K:
+    q: Q
+    k: Q
+
+fn mk(k: i64) -> S: S(a: k, t: "t{k}")
+fn mq(k: i64) -> Q: Q(ys: [mk(k), mk(k + 1)], zs: [k, k + 1], d: {"a": k}, n: k)
+fn mk1(k: i64) -> Q: Q(ys: [mk(k)], zs: [k], d: {}, n: k)
+fn mkk(k: i64) -> K: K(q: mq(k), k: mq(k))
+fn shw(s: S) -> text: "{s.a}/{s.t}"
+"""
+
+val LOOP_PROGRAM = FIELD_STORE_TYPES + r"""
+impl K:
+    me reset():
+        self.q = mq(60)
+    me walk() -> text:
+        var out = ""
+        for w in self.q.ys:
+            self.reset()
+            out = out + shw(w) + " "
+        out
+
+fn same_length() -> text:
+    val c = mkk(1)
+    var out = ""
+    for w in c.q.ys:
+        c.q = mq(20)
+        out = out + shw(w) + " "
+    out
+
+fn shorter() -> text:
+    val c = mkk(1)
+    var out = ""
+    for w in c.q.ys:
+        c.q = mk1(20)
+        out = out + shw(w) + " "
+    out
+
+fn from_place() -> text:
+    val c = mkk(1)
+    val nq = mq(30)
+    var out = ""
+    for w in c.q.zs:
+        c.q = nq
+        out = out + "{w} "
+    out
+
+fn main() -> i64:
+    print "same {same_length()}"
+    print "shorter {shorter()}"
+    print "place {from_place()}"
+    print "method {mkk(1).walk()}"
+    0
+"""
+
+val READER_PROGRAM = FIELD_STORE_TYPES + r"""
+fn list_arg(xs: [S], c: K) -> text:
+    c.q = mq(70)
+    shw(xs[0])
+
+fn scalar_list_arg(xs: [i64], c: K) -> text:
+    c.q = mq(71)
+    "{xs[1]}"
+
+fn dict_arg(d: Dict<text, i64>, c: K) -> text:
+    c.q = mk1(72)
+    "{d["a"]} {d.len()}"
+
+fn binding() -> text:
+    val c = mkk(5)
+    val d = c.q.d
+    c.q = mk1(73)
+    "{d["a"]} {d.len()} {c.q.d.len()}"
+
+fn main() -> i64:
+    val a = mkk(1)
+    print "list {list_arg(a.q.ys, a)} {a.q.n}"
+    val b = mkk(2)
+    print "scalars {scalar_list_arg(b.q.zs, b)} {b.q.n}"
+    val c = mkk(3)
+    print "dict {dict_arg(c.q.d, c)} {c.q.n}"
+    print "binding {binding()}"
+    0
+"""
+
+val VALUE_PROGRAM = FIELD_STORE_TYPES + r"""
+fn main() -> i64:
+    val c = mkk(1)
+    val src = mq(40)
+    var i = 0
+    while i < 50:
+        c.q = src
+        c.q.ys[0].a = i
+        c.q.zs.push(i)
+        c.q.d["b"] = i
+        c.q = c.q
+        c.k = c.q
+        c.q = mq(i)
+        i = i + 1
+    print "source {src.ys[0].a} {src.zs.len()} {src.d.len()}"
+    print "fields {c.q.ys[0].a} {c.q.zs.len()} {c.k.ys[0].a} {c.k.zs.len()} {c.k.d.len()}"
+    0
+"""
+
+val PARAM_PROGRAM = FIELD_STORE_TYPES + r"""
+impl K:
+    me set_q(x: Q):
+        self.q = x
+    me set_both(x: Q):
+        self.q = x
+        self.k = x
+    me set_loop(x: Q):
+        for i in 0..2:
+            self.q = x
+            self.q.zs.push(i)
+    me set_if(x: Q, f: bool):
+        if f: self.q = x
+
+fn main() -> i64:
+    val c = mkk(1)
+    val src = mq(40)
+    var out = ""
+    for w in c.q.ys:
+        c.set_q(src)
+        out = out + shw(w) + " "
+    c.q.ys[0].a = 7
+    c.q.zs.push(8)
+    c.q.d["b"] = 9
+    print "loop {out}"
+    print "one {c.q.ys[0].a} {c.q.zs.len()} {c.q.d.len()} {src.ys[0].a} {src.zs.len()} {src.d.len()}"
+    c.set_both(src)
+    c.q.zs.push(1)
+    c.q.ys[1].a = 2
+    print "both {c.q.zs.len()} {c.k.zs.len()} {c.k.ys[1].a} {src.zs.len()}"
+    c.set_loop(src)
+    print "again {c.q.zs.len()} {src.zs.len()}"
+    c.set_if(mq(3), false)
+    c.set_if(mq(4), true)
+    c.set_q(c.k)
+    c.q.zs.push(5)
+    print "field {c.q.zs.len()} {c.k.zs.len()} {c.q.ys[0].a} {c.q.d["a"]}"
+    0
+"""
+
+val NUMBER_LIST_PROGRAM = r"""struct L:
+    xs: [i64]
+    n: i64
+
+class K:
+    l: L
+
+fn mk(k: i64) -> L: L(xs: [k, k + 1], n: k)
+fn arg(xs: [i64], c: K) -> i64:
+    c.l = mk(70)
+    xs[0]
+fn loop() -> text:
+    val c = K(l: mk(1))
+    var out = ""
+    for w in c.l.xs:
+        c.l = mk(80)
+        out = out + "{w} "
+    out
+fn bind() -> i64:
+    val c = K(l: mk(5))
+    val xs = c.l.xs
+    c.l = mk(90)
+    xs[0]
+fn main() -> i64:
+    val c = K(l: mk(3))
+    print "arg {arg(c.l.xs, c)} {c.l.n}"
+    print "loop {loop()}"
+    print "bind {bind()}"
+    0
+"""
+
+describe "Field store of a struct with nested lists and dicts":
+    it "keeps the list a running loop reads":
+        env_set("SIMPLE_MEM_HARDEN", "1")
+        val out = native_program_output(LOOP_PROGRAM, "field_store_loop")
+        expect(out).to_contain("same 1/t1 2/t2 \n")
+        expect(out).to_contain("shorter 1/t1 2/t2 \n")
+        expect(out).to_contain("place 1 2 \n")
+        expect(out).to_contain("method 1/t1 2/t2 \n")
+
+    it "keeps the list or dict a call argument or a binding reads":
+        env_set("SIMPLE_MEM_HARDEN", "1")
+        val out = native_program_output(READER_PROGRAM, "field_store_reader")
+        expect(out).to_contain("list 1/t1 70\n")
+        expect(out).to_contain("scalars 3 71\n")
+        expect(out).to_contain("dict 3 1 72\n")
+        expect(out).to_contain("binding 5 1 0\n")
+
+    it "still stores an independent copy":
+        env_set("SIMPLE_MEM_HARDEN", "1")
+        val out = native_program_output(VALUE_PROGRAM, "field_store_value")
+        expect(out).to_contain("source 40 2 1\n")
+        expect(out).to_contain("fields 49 2 49 3 2\n")
+
+    it "keeps a list of numbers that a call argument, a loop or a binding reads":
+        env_set("SIMPLE_MEM_HARDEN", "1")
+        val out = native_program_output(NUMBER_LIST_PROGRAM, "field_store_numbers")
+        expect(out).to_contain("arg 3 70\n")
+        expect(out).to_contain("loop 1 2 \n")
+        expect(out).to_contain("bind 5\n")
+
+    it "stores a by-value parameter as an independent copy":
+        env_set("SIMPLE_MEM_HARDEN", "1")
+        val out = native_program_output(PARAM_PROGRAM, "field_store_param")
+        expect(out).to_contain("loop 1/t1 2/t2 \n")
+        expect(out).to_contain("one 7 3 2 40 2 1\n")
+        expect(out).to_contain("both 3 2 41 2\n")
+        expect(out).to_contain("again 3 2\n")
+        expect(out).to_contain("field 3 2 40 40\n")
