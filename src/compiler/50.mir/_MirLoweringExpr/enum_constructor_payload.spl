@@ -34,6 +34,33 @@ use compiler.mir._MirLoweringExpr.calls_erased_payload_v1.*
 use compiler.mir._MirLoweringExpr.calls_lambda_lift_v1.*
 use compiler.mir._MirLoweringExpr.calls_direct_invoke_v1.*
 
+# @allow(primitive_api) internal package-scoped carrier enum key predicate
+pub(package) fn is_pointer_identity_carrier_enum_key_v1(key: text) -> bool:
+    if key == "":
+        return false
+    val sep = key.last_index_of("::")
+    var owner = key
+    if sep >= 0:
+        val after_sep = if sep + 2 < key.byte_len(): key.substring(sep + 2) else: ""
+        if after_sep != "HirPhaseMemoRoot" and after_sep != "ModuleSurfaceRoot":
+            owner = key.substring(0, sep)
+    val lt = owner.index_of("<")
+    if lt >= 0:
+        owner = owner.substring(0, lt)
+    if owner == "HirPhaseMemoRoot" or owner == "ModuleSurfaceRoot":
+        return true
+    var tail = owner
+    val dcol = tail.rfind("::")
+    if dcol >= 0 and dcol + 2 < tail.byte_len():
+        tail = tail.substring(dcol + 2)
+    val dot = tail.rfind(".")
+    if dot >= 0 and dot + 1 < tail.byte_len():
+        tail = tail.substring(dot + 1)
+    val dunder = tail.rfind("__")
+    if dunder >= 0 and dunder + 2 < tail.byte_len():
+        tail = tail.substring(dunder + 2)
+    tail == "HirPhaseMemoRoot" or tail == "ModuleSurfaceRoot"
+
 fn _ecp_unsuffixed_int_lit_value_v1(expr: HirExpr) -> i64?:
     match expr.kind:
         case HirExprKind.IntLit(v, suffix):
@@ -450,6 +477,16 @@ impl MirLowering:
         single-field, multi-field, and method-call constructors.
         `Full(idg(n))` stores the scalar, as `Full(n)` does, not its tagged word
         (native_generic_result_merge_leftovers_2026-12-24)."""
+        val slot_sep = slot_key.last_index_of("::")
+        val slot_owner = if slot_sep < 0: slot_key else: slot_key.substring(0, slot_sep)
+        val untyped_sep = untyped_owner.last_index_of("::")
+        val untyped_head = if untyped_sep < 0: untyped_owner else: untyped_owner.substring(0, untyped_sep)
+        val is_ptr_carrier = (
+            is_pointer_identity_carrier_enum_key_v1(slot_key) or
+            is_pointer_identity_carrier_enum_key_v1(self.enum_bare_of(slot_owner)) or
+            is_pointer_identity_carrier_enum_key_v1(untyped_owner) or
+            is_pointer_identity_carrier_enum_key_v1(self.enum_bare_of(untyped_head))
+        )
         if val expected = self.declared_enum_payload_slot_for_construct(slot_key, slot_index, typed_slots):
             val value = self.some_of_optional_v1(given, expected)
             val lowered = self.lower_declared_enum_payload_expression(expected, value)
@@ -459,7 +496,7 @@ impl MirLowering:
                 self.error_fatal(self.enum_payload_mismatch_message(err_loc, slot_index, expected, value), Some(err_span))
                 return None
             var adapted = self.adapt_declared_enum_payload(expected, local)
-            if self.copies_stored_structs_v1():
+            if not is_ptr_carrier and self.copies_stored_structs_v1():
                 if self.local_is_runtime_array(adapted):
                     adapted = self.m6_materialize_stored_array_v1(given, adapted, None)
                 else:
@@ -467,7 +504,7 @@ impl MirLowering:
             return Some(adapted)
         val untyped = self.lower_untyped_enum_payload_expression(untyped_owner, given)
         var untyped_decoded = self.decode_scalar_call_arm_v1(untyped, [], None, true)
-        if self.copies_stored_structs_v1():
+        if not is_ptr_carrier and self.copies_stored_structs_v1():
             if self.local_is_runtime_array(untyped_decoded):
                 untyped_decoded = self.m6_materialize_stored_array_v1(given, untyped_decoded, None)
             else:
