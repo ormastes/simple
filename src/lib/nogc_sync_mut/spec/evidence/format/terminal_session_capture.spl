@@ -1,0 +1,171 @@
+# Live terminal session capture: host-I/O adapter for `format/terminal_grid`.
+#
+# Starts a real program in a real pseudo terminal, sends keys turn by turn and
+# takes the screen after each turn. `std.common.term.screen` interprets the
+# output, so cursor movement and clearing count.
+#
+# Each turn names a text that the program draws last. The turn is over when that
+# text is on the screen and the program is quiet. Silence alone proves nothing:
+# a program that has not read the key yet is silent too. So the text must be
+# absent before the keys are sent, and the keys must not contain it, because a
+# terminal can echo them.
+#
+# The program is ended and reaped before the capture returns, in every case. No
+# check can run while it lives.
+#
+# When a turn fails, the result is `Unavailable(reason)`. Its evidence does not
+# parse, so no oracle can pass on it.
+#
+# Limits: colours and attributes are not in the snapshot. The screen ignores
+# escape sequences that it does not know. A process that the program leaves
+# behind and that ignores SIGHUP is not ended.
+
+use std.common.spec.evidence.model.{CanonicalEvidence, canonical_evidence_parse_error}
+use std.common.spec.evidence.format.terminal_grid.{
+    TerminalCursor, TerminalRegion, TerminalSnapshot, terminal_snapshot_from_rows, terminal_snapshot_to_evidence
+}
+use std.common.term.grid.{GRID_MAX_COLS, GRID_MAX_ROWS}
+use std.common.term.screen.{TerminalScreen}
+use std.common.text_bytes.{text_to_bytes}
+use std.common.types.{DurationMs}
+use std.nogc_sync_mut.io_runtime.{time_now_monotonic_ms}
+use std.sosix.pty.{
+    PtyLaunchV1, PtyLaunchModeV1, PtyEnvironmentChangeV1, sosix_pty_open, sosix_pty_spawn_configured_v1,
+    sosix_pty_write_literal_some_v1, sosix_pty_read, sosix_pty_exit_code, sosix_pty_close
+}
+
+val TERMINAL_CAPTURE_MAX_OUTPUT_BYTES: i64 = 1048576
+val TERMINAL_CAPTURE_MAX_TIMEOUT_MS: i64 = 3600000
+# One read waits this long; a read without output means that the program is quiet.
+val QUIET_MS: i32 = 50
+
+pub struct TerminalTurn:
+    # Sent as they are; empty to only wait, as for the first screen.
+    keys: text
+    # The text that the program draws last in this turn.
+    shows: text
+
+pub struct TerminalSessionRequest:
+    command: text
+    args: [text]
+    columns: i64
+    rows: i64
+    turns: [TerminalTurn]
+    # For each turn. The first one includes the start of the program.
+    timeout: DurationMs
+
+pub enum TerminalSessionResult:
+    # One snapshot for each turn.
+    Captured([TerminalSnapshot])
+    Unavailable(text)
+
+fn screen_rows(screen: TerminalScreen) -> [text]:
+    var rows: [text] = []
+    var row = 0
+    while row < screen.grid.rows:
+        rows.push(screen.grid.row_text(row))
+        row = row + 1
+    rows
+
+fn screen_shows(screen: TerminalScreen, wanted: text) -> bool:
+    for row in screen_rows(screen):
+        if row.contains(wanted):
+            return true
+    false
+
+# What the program said last, for the reason of a failure.
+fn last_line(screen: TerminalScreen) -> text:
+    var found = ""
+    for row in screen_rows(screen):
+        if row != "":
+            found = row
+    "; its last line: '{found}'"
+
+fn screen_snapshot(screen: TerminalScreen) -> TerminalSnapshot:
+    var snapshot = terminal_snapshot_from_rows(screen_rows(screen), screen.grid.cols)
+    snapshot.cursor = TerminalCursor(row: screen.cursor_row, col: screen.cursor_col, visible: screen.cursor_visible)
+    snapshot
+
+fn request_problem(request: TerminalSessionRequest) -> text:
+    val timeout_ms = request.timeout.value.to_i64()
+    if timeout_ms <= 0 or timeout_ms > TERMINAL_CAPTURE_MAX_TIMEOUT_MS:
+        return "timeout must be 1 to {TERMINAL_CAPTURE_MAX_TIMEOUT_MS} ms: {timeout_ms}"
+    if request.columns < 1 or request.columns > GRID_MAX_COLS or request.rows < 1 or request.rows > GRID_MAX_ROWS:
+        return "terminal must be 1x1 to {GRID_MAX_COLS}x{GRID_MAX_ROWS}: {request.columns}x{request.rows}"
+    if request.turns.len() == 0:
+        return "the session has no turn"
+    for turn in request.turns:
+        if turn.shows == "":
+            return "a turn names no text to wait for"
+        if turn.keys.contains(turn.shows):
+            return "the echo of the keys would show '{turn.shows}'"
+    ""
+
+fn run_turns(handle: i32, request: TerminalSessionRequest) -> TerminalSessionResult:
+    var screen = TerminalScreen.sized(request.columns, request.rows, 0)
+    var snapshots: [TerminalSnapshot] = []
+    var received = 0
+    var ended = false
+    for turn in request.turns:
+        val number = snapshots.len() + 1
+        if screen_shows(screen, turn.shows):
+            return TerminalSessionResult.Unavailable("turn {number}: '{turn.shows}' is on the screen before the keys are sent")
+        var outgoing = text_to_bytes(turn.keys)
+        val deadline = time_now_monotonic_ms() + request.timeout.value.to_i64()
+        var settled = false
+        while not settled:
+            if outgoing.len() > 0 and not ended:
+                val sent = sosix_pty_write_literal_some_v1(handle, outgoing)
+                if sent.is_err():
+                    return TerminalSessionResult.Unavailable("turn {number}: {sent.unwrap_err()}")
+                outgoing = outgoing.slice(sent.unwrap(), outgoing.len())
+            val output = sosix_pty_read(handle, QUIET_MS)
+            if output != "":
+                received = received + output.byte_len()
+                if received > TERMINAL_CAPTURE_MAX_OUTPUT_BYTES:
+                    return TerminalSessionResult.Unavailable("turn {number}: {request.command} wrote more than {TERMINAL_CAPTURE_MAX_OUTPUT_BYTES} bytes of output")
+                screen.feed_text(output)
+                # Answers to questions of the program, such as the cursor position.
+                outgoing = outgoing + screen.take_reply()
+            elif outgoing.len() == 0 and not screen.mid_sequence() and screen_shows(screen, turn.shows):
+                settled = true
+            elif ended:
+                # Nothing was left to read after the end.
+                return TerminalSessionResult.Unavailable("turn {number}: {request.command} ended with {sosix_pty_exit_code(handle) ?? -1} before the screen showed '{turn.shows}'{last_line(screen)}")
+            else:
+                ended = sosix_pty_exit_code(handle).is_ok()
+            if not settled and time_now_monotonic_ms() >= deadline:
+                return TerminalSessionResult.Unavailable("turn {number}: the screen did not settle with '{turn.shows}' within {request.timeout.value} ms{last_line(screen)}")
+        snapshots.push(screen_snapshot(screen))
+    TerminalSessionResult.Captured(snapshots)
+
+pub fn capture_terminal_session(request: TerminalSessionRequest) -> TerminalSessionResult:
+    val problem = request_problem(request)
+    if problem != "":
+        return TerminalSessionResult.Unavailable(problem)
+    val handle = sosix_pty_open(request.rows.to_i32(), request.columns.to_i32())
+    if handle < 0:
+        return TerminalSessionResult.Unavailable("no pseudo terminal")
+    val spawned = sosix_pty_spawn_configured_v1(handle, PtyLaunchV1(
+        mode: PtyLaunchModeV1.Exec(request.command, request.args), cwd: nil,
+        environment: [PtyEnvironmentChangeV1.Set("TERM", "xterm-256color")]
+    ))
+    val result = match spawned:
+        case Ok(_): run_turns(handle, request)
+        case Err(reason): TerminalSessionResult.Unavailable("{request.command} could not be run: {reason}")
+    # Hangs up, kills after one second, and reaps.
+    if not sosix_pty_close(handle):
+        return TerminalSessionResult.Unavailable("the pseudo terminal of {request.command} could not be closed")
+    result
+
+# Evidence of turn `index`, counted from 0, with the regions to look at.
+pub fn terminal_turn_to_evidence(result: TerminalSessionResult, index: i64, regions: [TerminalRegion], profile_id: text) -> CanonicalEvidence:
+    match result:
+        case TerminalSessionResult.Captured(snapshots):
+            if index < 0 or index >= snapshots.len():
+                return canonical_evidence_parse_error("terminal_grid", profile_id, "unavailable: no turn {index}")
+            var snapshot = snapshots[index]
+            snapshot.semantic_regions = regions
+            terminal_snapshot_to_evidence(snapshot, profile_id)
+        case TerminalSessionResult.Unavailable(reason):
+            canonical_evidence_parse_error("terminal_grid", profile_id, "unavailable: {reason}")
