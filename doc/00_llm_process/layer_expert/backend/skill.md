@@ -701,8 +701,8 @@ Nothing in it is implemented yet. Pointers that save a search:
   (`src/lib/nogc_sync_mut/jit/tiered_jit.spl:86`,
   `src/lib/common/js/engine/jit.spl:21`); do not add a fourth.
 - `JitTier.Fast` is the top tier that really runs: no Tier-2 compiler exists
-  (`tiered_jit_manager.spl:194`). `safe_deopt` is a caller-supplied boolean, not
-  a deoptimizer; no OSR, frame-state or stack-map code exists.
+  (`_promote_slot` in `tiered_jit_manager.spl`). `safe_deopt` is gone (TODO 661);
+  the unit's `RecoveryCapability` decides; no OSR, frame-state or stack-map code exists.
 - Seed JIT externs are `rt_jit_*` in
   `src/compiler_rust/compiler/src/interpreter_extern/jit_native.rs`. The only
   compile entry is `rt_jit_compile_source` (`:128`): parse -> HIR -> MIR ->

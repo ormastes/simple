@@ -106,8 +106,7 @@ Lookup providers must declare how they find rules:
 `jit-hotspot` providers use the same metadata contract as compiler optimization
 providers, but their required facts come from runtime profiling and guard
 analysis rather than compile-only analysis. A hotspot provider is eligible only
-when facts such as `profile.hot_count`, `typed_mir`, and `safe_deopt` are
-available.
+when facts such as `profile.hot_count` and `typed_mir` are available.
 
 The provider output is a plan, not an unconditional rewrite. The JIT execution
 manager may compile or specialize the hot region, while the interpreter/native
@@ -118,8 +117,7 @@ runtime planning.
 
 The tiered JIT manager derives the initial runtime facts from function profiles:
 when a function reaches its tier threshold it may emit `profile.hot_count`; type
-lowering contributes `typed_mir`; deoptimization analysis contributes
-`safe_deopt`. These facts form a `JitHotspotPlan`, which is pure planning data
+lowering contributes `typed_mir`. These facts form a `JitHotspotPlan`, which is pure planning data
 until a runtime backend chooses to compile or specialize the function.
 
 ## Compression Provider

@@ -1,0 +1,73 @@
+# Interactive task list for `live_terminal_session_capture_spec.spl`.
+#
+# usage: simple run task_list.spl <task> ...    (stdin and stdout are a terminal)
+#
+# Keys: j moves down, space marks the task, d deletes it, q quits. Only the
+# first screen is drawn as a whole. Later ones move the cursor to the changed
+# places, so the output makes sense only on a terminal that keeps its cells.
+# Each frame is one write and ends with the number of keys handled so far.
+# A read waits 20 ms, so the program ends by itself after about a minute without keys.
+
+use std.nogc_sync_mut.io_runtime.{get_args}
+use std.nogc_sync_mut.tui.terminal.{terminal_write, terminal_flush}
+use std.sosix.terminal_console.{sosix_console_open, sosix_console_read, sosix_console_close}
+
+val STATUS_ROW = 8
+
+fn at(row: i64, col: i64) -> text:
+    "\x1b[{row};{col}H"
+
+# Row 1 is the title; task 0 is in row 2.
+fn cursor_mark(task: i64, shown: text) -> text:
+    at(task + 2, 1) + shown
+
+fn main() -> i64:
+    var tasks: [text] = []
+    for arg in get_args():
+        if arg.ends_with(".spl"):
+            tasks = []
+        else:
+            tasks.push(arg)
+    val console = match sosix_console_open():
+        case Ok(handle): handle
+        case Err(reason):
+            print reason
+            return 2
+    var frame = "\x1b[2J" + at(1, 1) + "Tasks"
+    var i = 0
+    while i < tasks.len():
+        frame = frame + at(i + 2, 1) + "  [ ] " + tasks[i]
+        i = i + 1
+    frame = frame + cursor_mark(0, ">")
+    var current = 0
+    var handled = 0
+    var idle = 0
+    var running = true
+    while running and idle < 3000:
+        if idle == 0:
+            terminal_write(frame + at(STATUS_ROW, 1) + "keys {handled}")
+            terminal_flush()
+            frame = ""
+        val keys = sosix_console_read(console, 1) ?? []
+        if keys.len() == 0:
+            idle = idle + 1
+            continue
+        idle = 0
+        handled = handled + 1
+        val key = keys[0].to_i64()
+        if key == 106 and current + 1 < tasks.len():
+            frame = cursor_mark(current, " ") + cursor_mark(current + 1, ">")
+            current = current + 1
+        elif key == 32:
+            frame = at(current + 2, 4) + "x"
+        elif key == 100 and tasks.len() > 1:
+            # Deletes the line: the rows below move up, and the status row with them.
+            frame = at(STATUS_ROW, 1) + "\x1b[2K" + at(current + 2, 1) + "\x1b[M"
+            tasks.remove(current)
+            if current == tasks.len():
+                current = current - 1
+            frame = frame + cursor_mark(current, ">")
+        elif key == 113:
+            running = false
+    val _closed = sosix_console_close(console)
+    0
