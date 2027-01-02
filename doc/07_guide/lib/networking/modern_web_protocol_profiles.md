@@ -62,8 +62,9 @@ for its address and 10 seconds. At most 1000 Retry packets go out in a second. A
 gets at most 25 datagrams read before its address is proven. What a stranger's datagram
 allocates goes into a scratch scope (`std.nogc_async_mut.sffi.transient`) and is given
 back at once, also in a compiled program. The application must not have such a scope open
-around `h3_server_process`: what the server keeps would be freed with it, and a later
-request would crash the process.
+around a call of the server (`h3_server_new`, `h3_server_process`, `h3_server_respond`,
+`h3_server_close`): what the server keeps would be freed with it, and a later request
+would crash the process.
 Before a Handshake packet arrives, the server sends at most three times the bytes
 it got. A connection keeps at most 16 KiB of ClientHello and 128 gaps for each
 stream. The peer may send 64 KiB on a stream and 1 MiB in all ahead of what the
@@ -119,7 +120,18 @@ has checked such a handshake and its certificate. Our own client also checks P-2
 certificates, with ECDSA and SHA-256; it refuses chains with RSA or P-384 keys, which
 most public authorities use.
 
+A compiled program gives back what a client made the server allocate, except small
+objects: up to 28 KB for a connection with one request, 4 KB for each further small
+request, 0.1 to 0.5 MB for each MB of uploads and 0.1 MB for each MB of answers, and up to
+230 MB a day without any client (measured with the Rust seed on x86_64). The process also
+has about 4 billion scratch scopes, by estimate enough for years when idle but only for days
+under a flood of packets; after that the server works on but gives nothing back. So restart
+a server now and then. The body in an `H3DataEvent` belongs to the application. The server keeps
+nothing of it, so give it back with `heap_release_sole_u8_array`
+(`std.nogc_sync_mut.sffi.host_heap`) after the last use, when no other value holds it;
+otherwise each upload stays in memory.
+
 Do not put `H3Server` or `QuicServer` in front of clients, and do not advertise H3.
-Missing are key updates, a change of the client's address, and memory that a compiled program gives back when
-a client leaves. The list is kept in the tracking row
-`http3_server_is_not_complete_2026-12-26`. Use the HTTP/1.1 and HTTP/2 servers.
+Missing are key updates and a change of the client's address. The list is kept in the
+tracking row `http3_server_is_not_complete_2026-12-26`. Use the HTTP/1.1 and HTTP/2
+servers.
