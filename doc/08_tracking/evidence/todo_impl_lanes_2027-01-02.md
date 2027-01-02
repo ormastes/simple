@@ -17,14 +17,16 @@ Source: release/1.0.0 at `69818d00668c58e10e82d897e6f887f555f754f4`.
 Both open parts of the row are built (PR #22751). No loader path calls the migration yet: that is the bug
 `hot_swap_state_migration_has_no_loader_caller_2027-01-02`.
 
-Not run here, and outside the row: the end-to-end `hot_swap_lazy_wiring_spec` and `hot_swap_autopin_spec`, both tagged in-development.
+Not run here, and outside the row: the end-to-end `hot_swap_lazy_wiring_spec` and `hot_swap_autopin_spec`.
 
-## 709 UI libraries: closed
+## 709 UI libraries: stays open
 
 Same source. PR #22848 moved the in-development cases into a normal spec; it loads the real library in a
 Simple page and compares the result with the value Chrome returned for the same script.
 `test/03_system/feature/js/libs/ui_libs_sanity_spec.spl` (React, ReactDOM, Preact, jQuery, Vue, Alpine): 8/8 in
-1531 s on a busy machine.
+1531 s on a busy machine. React, Preact and Vue render and jQuery edits the DOM; the Alpine case checks only that
+the library loads. Missing: an Alpine component, and feature groups L1 to L5 of
+`web_framework_and_new_feature_todo_plan_2026-12-31.md`, which does not count a successful load.
 
 ## 710 Chart.js: stays open
 
