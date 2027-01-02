@@ -203,6 +203,25 @@ impl MirLowering:
             i = i + 1
         false
 
+    me rsf_struct_holds_container_v5(layout: text, depth: i64) -> bool:
+        """True if `layout` (or a value struct nested in it) has a field that is not a
+        scalar, text or value struct: a list or dict another reader may still hold."""
+        if depth > 4:
+            return true
+        val eff = self.rsf_effective_struct_layout_v1(layout)
+        if eff == "" or not self.struct_field_hir_type.has(eff):
+            return true
+        val types = self.struct_field_hir_type[eff]
+        var i = 0
+        while i < types.len():
+            val fty = self.rsf_rebound_field_type_v1(eff, i, types[i])
+            if not rsf_type_is_scalar_char_or_str_v2(fty):
+                val sub = self.rsf_value_struct_layout_key_v1(fty)
+                if sub == "" or self.rsf_struct_holds_container_v5(sub, depth + 1):
+                    return true
+            i = i + 1
+        false
+
     me rsf_struct_deep_refill_ok_v2(layout: text, depth: i64, visited: [text], container_depth: i64 = 0) -> bool:
         """True when `layout` is a non-generic value struct whose fields are scalars,
         texts, recursively valid nested value structs (depth <= 4), or (under AOT M6
@@ -2174,12 +2193,13 @@ impl MirLowering:
             fi = fi + 1
         self.builder = b
 
-    me emit_inplace_struct_refill_core_v3(held: LocalId, value: LocalId, value_kind: HirExprKind, layout: text, is_deep: bool, span: Span, label_prefix: text, copy_block: BlockId, done_block: BlockId):
+    me emit_inplace_struct_refill_core_v3(held: LocalId, value: LocalId, value_kind: HirExprKind, layout: text, is_deep: bool, span: Span, label_prefix: text, copy_block: BlockId, done_block: BlockId, free_moved_shell: bool = false):
         """Shared runtime guard + in-place refill core for `self.s = x`, `xs[i] = e`, and `d[k] = e`.
         - If `(held & -8) == (value & -8) != 0`: no-op -> `done_block`.
         - If both are valid struct pointers (and deep probe passes when `is_deep`):
           refill `held` in place from `value`, free fresh temporary literal/call RHS if safe -> `done_block`.
-        - Otherwise: jump to `copy_block`."""
+        - Otherwise: jump to `copy_block`.
+        `free_moved_shell`: `value` is an owned block whose fields moved into `held`; free only the block."""
         val word = MirType.i64()
         val tags_structs = self.target_context.backend.trim().lower() == "cranelift"
         var b = self.builder
@@ -2228,7 +2248,12 @@ impl MirLowering:
             b.switch_to_block(refill_blk)
             self.builder = b
             self.emit_flat_struct_field_copy_v3(held_w, val_w, layout)
-        if not self.local_is_symbol_bound(value) and not rsf_expr_kind_is_place_v2(value_kind):
+        if free_moved_shell:
+            self.emit_guarded_struct_free_v1(value)
+            if self.last_literal_object_local == value.id:
+                self.last_literal_object_local = -1
+            self.consume_temp_object_mark_v1(value.id)
+        elif not self.local_is_symbol_bound(value) and not rsf_expr_kind_is_place_v2(value_kind):
             val rhs_expr = HirExpr(kind: value_kind, span: span, type_: rsf_dummy_type_v1(), has_type_: false)
             val fresh_lit = self.last_literal_object_local == value.id and self.rsf_fresh_ctor_layout_key_v1(rhs_expr) != ""
             val fresh_call = self.is_plain_fresh_struct_call_v1(rhs_expr, value)
@@ -2245,6 +2270,28 @@ impl MirLowering:
         var br = self.builder
         br.terminate_goto(done_block)
         self.builder = br
+
+    me rsf_entry_copy_moves_into_field_v5(value_kind: HirExprKind, layout: text) -> bool:
+        """True when the stored value is the entry copy of a by-value parameter and the store is its only
+        use: its lists and dicts can move into the field, a second copy would only be dropped.
+        A nested value struct is excluded: the exit free of the entry copy may free that block."""
+        val sid = match value_kind:
+            case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _): sym.id
+            case _: -1
+        if sid < 0 or not (self.active_entry_copied_param_syms.get(sid) ?? false) or self.loop_stack.len() > 0:
+            return false
+        if (mir_lower_env_get("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3":
+            return false
+        if val active_fn = self.active_return_hir_fn:
+            if active_fn.has_suspension or active_fn.is_async or self.rsf_fn_has_lambda_v1(active_fn):
+                return false
+            if rsf_count_symbol_mentions_block_v1(active_fn.body, sid) != 1:
+                return false
+            for fty in self.struct_field_hir_type[self.rsf_effective_struct_layout_v1(layout)]:
+                if self.rsf_value_struct_layout_key_v1(fty) != "":
+                    return false
+            return true
+        false
 
     me try_emit_field_inplace_refill_v3(base: HirExpr, receiver: LocalId, field_index: i64, value: LocalId, value_kind: HirExprKind, span: Span) -> bool:
         """Step Three Form 1: in-place refill for `self.s = x` (class/struct `me` receiver),
@@ -2292,11 +2339,21 @@ impl MirLowering:
         self.builder = b
         val rhs_expr = HirExpr(kind: value_kind, span: span, type_: rsf_dummy_type_v1(), has_type_: false)
         val rhs_already_fresh = not self.local_is_symbol_bound(value) and (self.last_struct_value_copy_local == value.id or (self.last_literal_object_local == value.id and self.rsf_fresh_ctor_layout_key_v1(rhs_expr) != "") or self.is_plain_fresh_struct_call_v1(rhs_expr, value))
-        self.emit_inplace_struct_refill_core_v3(held, value, value_kind, field_layout, is_deep, span, f_prefix, copy_blk, done_blk)
+        # A list or dict inside the field may still be read through a running loop, a call
+        # argument or a binding of a caller. Keep it: move an owned copy's fields into the block.
+        val moves_containers = is_deep and self.rsf_struct_holds_container_v5(field_layout, 0)
+        val moves_entry = moves_containers and self.rsf_entry_copy_moves_into_field_v5(value_kind, field_layout)
+        var owned = value
+        if moves_containers:
+            if not rhs_already_fresh and not moves_entry:
+                owned = self.ensure_owned_struct_for_slot_v3(rhs_expr, value, false, false)
+            self.emit_inplace_struct_refill_core_v3(held, owned, value_kind, field_layout, false, span, f_prefix, copy_blk, done_blk, rhs_already_fresh or owned.id != value.id)
+        else:
+            self.emit_inplace_struct_refill_core_v3(held, value, value_kind, field_layout, is_deep, span, f_prefix, copy_blk, done_blk)
         var bc = self.builder
         bc.switch_to_block(copy_blk)
         self.builder = bc
-        val copied = if rhs_already_fresh: value else: self.ensure_owned_struct_for_slot_v3(rhs_expr, value, false, false)
+        val copied = if (moves_containers and not moves_entry) or rhs_already_fresh: owned else: self.ensure_owned_struct_for_slot_v3(rhs_expr, value, false, false)
         self.last_struct_value_copy_local = -1
         var bd = self.builder
         bd.emit_set_field(mir_operand_copy(receiver), field_index, mir_operand_copy(copied))

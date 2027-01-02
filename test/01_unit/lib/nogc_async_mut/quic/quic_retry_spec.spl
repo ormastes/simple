@@ -1,0 +1,73 @@
+# @timeout_secs 300
+# The check of a client's address before the handshake (RFC 9000 §8.1.2), and the
+# connection ids that the two sides tell each other (§7.3).
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, process_run_timeout}
+use std.io.quic.quic_cert_verify.{QuicUnixTime}
+use std.io.quic.quic_crypto.{QuicCryptoState}
+use std.io.quic.quic_tls13.{QuicTls13Config, _qtls_decode_tp}
+use nogc_async_mut.quic.quic_connection.{_qfac_is_for, _qfac_payload, _qfac_session}
+
+val CID: [u8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+val FIRST: [u8] = [9u8, 9u8, 9u8]
+val CFG = QuicTls13Config(
+    is_server: true, server_name: "", alpn: "h3", cert_chain: [], private_key_der_or_seed: [], trust_anchors: [],
+    now: QuicUnixTime(seconds: 1735689600), local_cid: CID, expected_peer_cid: [], max_idle_timeout_ms: 30000, initial_max_data: 0,
+    initial_max_stream_data: 0, initial_max_streams_bidi: 0, initial_max_streams_uni: 0, require_client_cert: false)
+
+fn long_packet(first: i64, cid: [u8]) -> [u8]:
+    [first as u8, 0u8, 0u8, 0u8, 1u8, cid.len() as u8] + cid
+
+describe "QUIC Retry":
+    it "makes the packet of RFC 9001, binds the token, and is followed once":
+        val compiler = env_get("SIMPLE_BINARY") ?? "bin/simple"
+        val (out, err, code) = process_run_timeout("env", ["SIMPLE_EXECUTION_MODE=jit", compiler, "run", "test/fixtures/http3/retry_packets.spl"], 120000)
+        expect((if code != 0: "{code} {out}{err}" else: out.trim()).split("\n")).to_equal([
+            # Appendix A.4
+            "ff000000010008f067a5502a4262b5746f6b656e04a265ba2eff4d829058fb3f0f2496ba",
+            "ff000000010008f067a5502a4262b5746f6b656e04a265ba2eff4d829058fb3f0f2496ba",
+            "the schedule is kept: true",
+            "token: 48 bytes, 8394c8f03e515708",
+            # Found again for 10 seconds, with the same address, connection id and secret.
+            "after 10000 ms: 8, 10001: 0, before: 0",
+            "another port: 0, id: 0, secret: 0",
+            "one bit changed: 0 accepted, cut: 0, none: 0",
+            "first: 8 bytes of id, token of 0 bytes",
+            "for another packet: 0 packets",
+            "no token: 0 packets",
+            "retried: to 0909090909090909, token of 32 bytes, 1200 bytes",
+            "once more: 0 packets",
+            # A client that has seen another Retry packet than the server tells of ends.
+            "ids changed false: server connected true",
+            "ids changed true: server connected false",
+            # CONNECTION_CLOSE with CONNECTION_REFUSED
+            "refusal: from 8394c8f03e515708, 1c020000"
+        ])
+
+    it "reads the connection ids that a server tells":
+        val told = _qtls_decode_tp([0u8, 2u8, 7u8, 8u8, 0x10u8, 1u8, 5u8, 0x0fu8, 1u8, 6u8], false).unwrap()
+        expect(told.original_cid).to_equal([7u8, 8u8])
+        expect(told.retry_cid).to_equal([5u8])
+        expect(told.scid).to_equal([6u8])
+        expect(_qtls_decode_tp([0x10u8, 0u8], false).unwrap_err()).to_equal("tp 16: a wrong length")
+
+    it "takes the first connection id of a client in Initial packets only":
+        val s = _qfac_session(CFG, [], QuicCryptoState.create(), None)
+        s.first_cid = FIRST
+        expect([_qfac_is_for(s, long_packet(0xc0, FIRST), 0, true), _qfac_is_for(s, long_packet(0xe0, FIRST), 0, true)]).to_equal([true, false])
+        expect([_qfac_is_for(s, long_packet(0xc0, CID), 0, true), _qfac_is_for(s, long_packet(0xe0, CID), 0, true)]).to_equal([true, true])
+        expect([_qfac_is_for(s, [0x40u8] + CID, 0, false), _qfac_is_for(s, [0x40u8] + FIRST + CID, 0, false)]).to_equal([true, false])
+        # Another length, and a packet that ends before.
+        expect([_qfac_is_for(s, long_packet(0xc0, FIRST + [9u8]), 0, true), _qfac_is_for(s, [0xc0u8, 0u8, 0u8, 0u8, 1u8], 0, true)]).to_equal([false, false])
+        # Without a first one an empty id names nobody.
+        s.first_cid = []
+        expect(_qfac_is_for(s, long_packet(0xc0, []), 0, true)).to_equal(false)
+
+    it "sends more than three times the bytes that came only after a token":
+        for has_token in [false, true]:
+            val s = _qfac_session(CFG, [9u8], QuicCryptoState.create(), None)
+            s.has_token = has_token
+            s.bytes_received = 100
+            s.initial.unsent = [[1u8]]
+            expect(_qfac_payload(s, s.initial).0.len() > 0).to_equal(has_token)

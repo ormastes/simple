@@ -2393,6 +2393,8 @@ it at every `char`-typed sink via `mir_single_scalar_code_point` / `lower_expr_f
   `map`, `first`, `get` and `values` share the element blocks, and only the caller knows that it holds one. The old block stays
   allocated: row `native_mut_param_element_store_grows_2027-01-02`.
 - A borrow summary that counts `p[k]` as safe must look at its parent: `return p[k]` as `S?` hands the block itself to the caller.
+- `c.q = x` uses the block of the old struct again, but never the lists and dicts inside it (2027-01-02): a loop, an argument or
+  a binding of a caller may still read them. Row `native_field_store_nested_container_grows_2027-01-02`.
 
 ### Struct slots of builtin-made tuples (2026-12-31)
 
