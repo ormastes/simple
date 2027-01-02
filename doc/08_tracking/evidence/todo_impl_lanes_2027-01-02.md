@@ -17,6 +17,8 @@ Source: release/1.0.0 at `69818d00668c58e10e82d897e6f887f555f754f4`.
 Both open parts of the row are built (PR #22751). No loader path calls the migration yet: that is the bug
 `hot_swap_state_migration_has_no_loader_caller_2027-01-02`.
 
+Not run here, and outside the row: the end-to-end `hot_swap_lazy_wiring_spec` and `hot_swap_autopin_spec`, both tagged in-development.
+
 ## Still open
 
 Each row names what landed and what is missing in its own note.
