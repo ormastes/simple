@@ -1,0 +1,134 @@
+# `simple container image-plan <recipe>`: turn an explicit file list into one canonical
+# image build plan and its USTAR context. Nothing is built, started or sent.
+#
+# The image depends only on the recipe and the listed bytes: modes come from the recipe,
+# rows are sorted, and file bytes are packed unchanged, so every client gets one digest.
+use std.cli.cli_util.{get_cli_args}
+use std.common.archive.ustar.{UstarFile, ustar_write}
+use std.common.contracts.container.image_build_plan_v1.{ImageBuildPlanV1, ImagePlanFileV1,
+    IMAGE_PLAN_MAX_CONTEXT_BYTES_V1, IMAGE_PLAN_PLATFORM_V1, image_build_plan_encode_v1, image_plan_argv_field_v1,
+    image_plan_env_field_v1, image_plan_object_v1, image_plan_path_check_v1, image_plan_paths_check_v1,
+    image_plan_text_field_v1}
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use std.common.path_pure.{path_dirname}
+use std.common.sdn.encode.{sdn_canonical_key_order}
+use std.common.sdn.value.SdnValue
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded, file_read_regular_no_follow_bounded_bytes}
+
+val IMAGE_RECIPE_MAX_BYTES = 524288
+
+struct ImageRecipeRow:
+    source: text
+    path: text
+    mode: text
+
+pub struct ImagePlanPackV1:
+    plan: ImageBuildPlanV1
+    context: [u8]
+
+fn _recipe_cell(cell: SdnValue, number: text) -> Result<text, text>:
+    match cell:
+        case SdnValue.String(value): Ok(value)
+        case _: Err("image-plan-recipe-files" + number)
+
+# Every name is checked before the first listed file is opened.
+fn _recipe_rows(value: SdnValue) -> Result<[ImageRecipeRow], text>:
+    var rows: [ImageRecipeRow] = []
+    match value:
+        case SdnValue.Table(headers, cells):
+            if headers != ["source", "path", "mode"]: return Err("image-plan-recipe-files")
+            for row in cells:
+                val number = " (files row {rows.len() + 1})"
+                val source = _recipe_cell(row[0], number)?
+                val path = _recipe_cell(row[1], number)?
+                for name in [source, path]:
+                    match image_plan_path_check_v1(name):
+                        case Ok(_): pass
+                        case Err(reason): return Err(reason + number)
+                rows.push(ImageRecipeRow(source: source, path: path, mode: _recipe_cell(row[2], number)?))
+        case _: return Err("image-plan-recipe-files")
+    Ok(rows)
+
+# Byte order of image paths. A path listed twice keeps both rows and is refused next.
+fn _sorted_rows(rows: [ImageRecipeRow]) -> [ImageRecipeRow]:
+    var by_path: Dict<text, [ImageRecipeRow]> = {}
+    for row in rows:
+        by_path[row.path] = (by_path.get(row.path) ?? []) + [row]
+    var sorted: [ImageRecipeRow] = []
+    for path in sdn_canonical_key_order(by_path.keys()):
+        for row in by_path[path]:
+            sorted.push(row)
+    sorted
+
+# Every folder between the recipe and the file must be a real directory. The recipe's own
+# folder is the caller's choice and may be reached through a link.
+fn _read_source(root: text, source: text, budget: i64) -> Result<[u8], text>:
+    val parts = source.split("/")
+    var current = root
+    for index in 0..parts.len() - 1:
+        current = current + parts[index]
+        if not dir_is_real_no_follow(current): return Err("image-plan-source-parent:" + source)
+        current = current + "/"
+    if budget < 0: return Err("image-plan-context-size")
+    match file_read_regular_no_follow_bounded_bytes(root + source, budget):
+        case Ok(bytes): Ok(bytes)
+        case Err(reason): Err("image-plan-read:{source} ({reason})")
+
+fn _mode_bits(mode: text) -> Result<i64, text>:
+    match mode:
+        case "0444": Ok(292)
+        case "0555": Ok(365)
+        case "0644": Ok(420)
+        case "0755": Ok(493)
+        case _: Err("image-plan-file-mode")
+
+pub fn image_plan_pack_v1(recipe_path: text) -> Result<ImagePlanPackV1, text>:
+    val fields = image_plan_object_v1(file_read_regular_no_follow_bounded(recipe_path, IMAGE_RECIPE_MAX_BYTES)?,
+        "image-build-recipe", 7)?
+    if image_plan_text_field_v1(fields, "platform")? != IMAGE_PLAN_PLATFORM_V1: return Err("image-plan-platform")
+    if not fields.contains_key("files"): return Err("image-plan-field:files")
+    val rows = _sorted_rows(_recipe_rows(fields["files"])?)
+    image_plan_paths_check_v1(rows.map(_1.path))?
+    val folder = path_dirname(recipe_path)
+    val root = if folder == "" or folder.ends_with("/"): folder else: folder + "/"
+    var budget: i64 = IMAGE_PLAN_MAX_CONTEXT_BYTES_V1 - 1024 # the two end blocks
+    var files: [ImagePlanFileV1] = []
+    var members: [UstarFile] = []
+    for row in rows:
+        val mode = match _mode_bits(row.mode):
+            case Ok(value): value
+            case Err(reason): return Err(reason + ":" + row.path)
+        budget = budget - 512
+        val bytes = _read_source(root, row.source, budget)?
+        budget = budget - bytes.len()
+        files.push(ImagePlanFileV1(path: row.path, mode: row.mode, digest: sha256_u8_hex(bytes), size_bytes: bytes.len()))
+        members.push(UstarFile(path: row.path, mode: mode, data: bytes))
+    val context = ustar_write(members, IMAGE_PLAN_MAX_CONTEXT_BYTES_V1)?
+    val plan = ImageBuildPlanV1(platform: IMAGE_PLAN_PLATFORM_V1,
+        runtime_digest: image_plan_text_field_v1(fields, "runtimeDigest")?, argv: image_plan_argv_field_v1(fields)?,
+        env: image_plan_env_field_v1(fields)?, files: files, context_digest: sha256_u8_hex(context),
+        context_bytes: context.len())
+    image_build_plan_encode_v1(plan)?
+    Ok(ImagePlanPackV1(plan: plan, context: context))
+
+# Prints the canonical plan on one line and its digest on the next.
+@allow(primitive_api) # reason: process exit code
+pub fn cli_container_image_plan(args: [text]) -> i64:
+    if args.len() != 1 or args[0].starts_with("-"):
+        print "Usage: simple container image-plan <recipe.sdn>"
+        return if args == ["--help"] or args == ["-h"]: 0 else: 1
+    val source = match image_plan_pack_v1(args[0]):
+        case Ok(packed): image_build_plan_encode_v1(packed.plan)
+        case Err(reason): Err(reason)
+    match source:
+        case Ok(text_value):
+            print text_value.trim_end()
+            print "image-plan sha256:{sha256_text(text_value)}"
+            0
+        case Err(reason):
+            eprint("error: {reason}")
+            1
+
+fn main() -> i64:
+    cli_container_image_plan(get_cli_args())
