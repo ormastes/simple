@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 6 | 6 | 0 | 0 |
+| 7 | 7 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -24,7 +24,7 @@ Build a 3D scene, draw it and read the figures that tell where the time goes.
 | Design | doc/05_design/simple_3d_graph_ir.md |
 | Research | doc/01_research/ui/graphics/3d/game_engine_3d_integration.md |
 | Source | `test/03_system/engine/render_3d_performance_spec.spl` |
-| Updated | 2026-12-31 |
+| Updated | 2027-01-02 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
@@ -40,7 +40,8 @@ This manual is for people who draw 3D scenes with the engine and want them fast.
 1. Put a camera, a light and meshes into a node store and a component registry.
 2. Draw with ForwardRenderer3D for Phong and unlit materials, or with
    ReferenceRenderer3D for physically based ones.
-3. Read `vertices_shaded` and `pixels_tested`, or `pixels_shaded`, after a frame.
+3. Read `vertices_shaded` and `pixels_tested`, or `meshes_drawn` and `pixels_shaded`, after
+   a frame.
 4. Time a native build with test/05_perf/graphics_3d/bench_forward_reference_3d.spl.
 
 ## Compatibility and limitations
@@ -57,6 +58,7 @@ Timings from an interpreted run say nothing about a compiled program.
 |---|---|---|
 | `vertices_shaded` near three times the triangle count | Triangles do not share vertices | Index the mesh so that neighbours use the same vertex |
 | `pixels_tested` far above the size of the image | Forward meshes cover each other | Use ReferenceRenderer3D, which shades only what is visible, or leave hidden meshes out |
+| `meshes_drawn` near the number of all meshes | One mesh holds much that is out of view | Split large meshes; a mesh is skipped only when all of it is outside the view |
 | `pixels_shaded` is 0 | Nothing is in front of the camera | The camera looks along +Z; check positions and the near plane |
 | An empty image | The scene was drawn without its camera node | Pass the node that carries the Camera component |
 
@@ -276,6 +278,53 @@ expect(count_differences(image_of(one), image_of(seven))).to_equal(NO_PIXELS)
 
 </details>
 
+#### goes through the meshes in view only, and draws the same picture
+
+- Put one ball in front of the camera and draw it with physically based lighting
+- Add one ball behind the camera, one beyond its range and one on each of the four sides
+- Read meshes_drawn: one of seven, and not a pixel differs
+   - Exec capture: after_step
+   - Evidence: execution result verified by 2 expected checks
+   - Expected: crowd.meshes_drawn equals `ONE_MESH`
+   - Expected: count_differences(image_of(alone), image_of(crowd)) equals `NO_PIXELS`
+- Add a ball at the edge, and one whose stored bounding box is out of date: both are drawn
+   - Expected: more.meshes_drawn equals `3`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 23 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-RENDER3D-PERF-007
+step("Put one ball in front of the camera and draw it with physically based lighting")
+var scene = scene_with_camera_and_sun()
+val ball = create_sphere(1.0, 16, 8)
+put_mesh(scene, ball, pbr_material(EngineColor.red(), 0.0, 0.5), Vec3(x: 0.0, y: 0.0, z: 5.0))
+val alone = draw_reference(scene)
+step("Add one ball behind the camera, one beyond its range and one on each of the four sides")
+for at in [Vec3(x: 0.0, y: 0.0, z: -5.0), Vec3(x: 0.0, y: 0.0, z: 150.0), Vec3(x: 9.0, y: 0.0, z: 5.0),
+           Vec3(x: -9.0, y: 0.0, z: 5.0), Vec3(x: 0.0, y: 9.0, z: 5.0), Vec3(x: 0.0, y: -9.0, z: 5.0)]:
+    put_mesh(scene, ball, pbr_material(EngineColor.red(), 0.0, 0.5), at)
+val crowd = draw_reference(scene)
+step("Read meshes_drawn: one of seven, and not a pixel differs")
+print "meshes={crowd.objects.len()} meshes_drawn={crowd.meshes_drawn}"
+expect(crowd.meshes_drawn).to_equal(ONE_MESH)
+expect(crowd.pixels_shaded).to_be_greater_than(NO_PIXELS)
+expect(count_differences(image_of(alone), image_of(crowd))).to_equal(NO_PIXELS)
+step("Add a ball at the edge, and one whose stored bounding box is out of date: both are drawn")
+put_mesh(scene, ball, pbr_material(EngineColor.red(), 0.0, 0.5), Vec3(x: 3.0, y: 0.0, z: 5.0))
+val stale = MeshData(vertices: ball.vertices, indices: ball.indices, aabb_min: Vec3(x: 90.0, y: 0.0, z: 0.0), aabb_max: Vec3(x: 91.0, y: 1.0, z: 1.0))
+put_mesh(scene, stale, pbr_material(EngineColor.white(), 0.0, 0.5), Vec3(x: 0.0, y: 0.0, z: 3.0))
+val more = draw_reference(scene)
+expect(more.meshes_drawn).to_equal(3)
+expect(more.pixels_shaded).to_be_greater_than(crowd.pixels_shaded)
+```
+
+</details>
+
 #### ignores invalid and invisible triangles without spending pixels
 
 - Attach a triangle without area, one outside the image and one with a missing vertex
@@ -315,8 +364,8 @@ expect(drawn_pixels(renderer.pixels)).to_equal(NO_PIXELS)
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 6 |
-| Active scenarios | 6 |
+| Total scenarios | 7 |
+| Active scenarios | 7 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

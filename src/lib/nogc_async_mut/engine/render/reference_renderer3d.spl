@@ -20,7 +20,8 @@
 # by Schlick's Fresnel term. A mirror seen in a mirror shows no reflection.
 #
 # Drawing first finds the nearest triangle of every pixel and then shades each
-# pixel once, so hidden surfaces cost no shading. This is the visibility buffer
+# pixel once, so hidden surfaces cost no shading. Meshes that lie outside the view
+# as a whole are skipped there, and still cast shadows and show in mirrors. This is the visibility buffer
 # of Burns and Hunt, "The Visibility Buffer: A Cache-Friendly Approach to
 # Deferred Shading", JCGT 2(2), 2013.
 #
@@ -43,7 +44,7 @@ use std.nogc_async_mut.engine.render.pbr_shading3d.{
 }
 use std.nogc_async_mut.engine.render.post_process.{HdrImage3D}
 use std.nogc_async_mut.engine.render.renderer3d.{
-    LightIncidence, LightInstance, PhongShader3D, collect_light_instances, empty_depth
+    LightIncidence, LightInstance, PhongShader3D, collect_light_instances, empty_depth, is_in_frustum
 }
 use std.nogc_async_mut.engine.render.shadow_map.{DirectionalShadowMap3D, ShadowMapConfig}
 use std.nogc_async_mut.engine.render.software_backend3d.{CpuTexture}
@@ -187,6 +188,9 @@ class ReferenceRenderer3D:
     triangles: [_RefTriangle]
     # Pixels shaded by the last render_scene. Hidden surfaces cost none.
     pixels_shaded: i64
+    # Meshes the last render_scene went through, those in mirrors included. The
+    # others lie outside the view.
+    meshes_drawn: i64
 
 impl ReferenceRenderer3D:
     static fn create(width: i64, height: i64) -> ReferenceRenderer3D:
@@ -210,7 +214,8 @@ impl ReferenceRenderer3D:
             refused_mirrors: [],
             visible: [],
             triangles: [],
-            pixels_shaded: 0
+            pixels_shaded: 0,
+            meshes_drawn: 0
         )
         renderer.clear()
         renderer
@@ -254,6 +259,7 @@ impl ReferenceRenderer3D:
         self.clear()
         self.refused_mirrors = []
         self.pixels_shaded = 0
+        self.meshes_drawn = 0
         var stats = DrawStats.zero()
         if val Some(camera) = components.get_camera(camera_node_id):
             val view = _ref_view(nodes, camera, camera_node_id)
@@ -300,7 +306,9 @@ impl ReferenceRenderer3D:
                 phong: PhongShader3D.create(material, lights, view.position),
                 reflection: None
             )
-            self._draw_mesh(item.mesh, item.model, draw)
+            if _may_be_seen(item, view):
+                self._draw_mesh(item.mesh, item.model, draw)
+                self.meshes_drawn = self.meshes_drawn + 1
             draws.push(draw)
         draws
 
@@ -333,6 +341,7 @@ impl ReferenceRenderer3D:
         other._draw_instances(others, lights, _reflected_view(view, facing), shadow_map)
         other._shade_visible()
         self.pixels_shaded = self.pixels_shaded + other.pixels_shaded
+        self.meshes_drawn = self.meshes_drawn + other.meshes_drawn
         Some(other.color)
 
     me _draw_mesh(mesh: MeshData, model: Mat4, draw: _RefDraw):
@@ -592,6 +601,38 @@ fn _holds_node(nodes: [NodeId], node: NodeId) -> bool:
 val _FLAT = 1.0e-5
 # The most, in metres, that is cut off what stands on a mirror
 val _MIRROR_GAP = 0.001
+
+fn _may_be_seen(item: _RefInstance, view: _RefView) -> bool:
+    """False if the whole mesh is outside the view. Measured on its vertices, since
+    the stored box of a mesh that changes its shape may be out of date."""
+    if item.mesh.vertices.len() == 0:
+        return false
+    val first = item.mesh.vertices[0].position
+    var min_x = first.x
+    var min_y = first.y
+    var min_z = first.z
+    var max_x = first.x
+    var max_y = first.y
+    var max_z = first.z
+    # Sums up to something else than zero if a coordinate is not finite
+    var odd = 0.0
+    for v in item.mesh.vertices:
+        val x = v.position.x
+        val y = v.position.y
+        val z = v.position.z
+        if x < min_x: min_x = x
+        if x > max_x: max_x = x
+        if y < min_y: min_y = y
+        if y > max_y: max_y = y
+        if z < min_z: min_z = z
+        if z > max_z: max_z = z
+        odd = odd + (x - x) + (y - y) + (z - z)
+    if odd != 0.0:
+        return true
+    is_in_frustum(
+        view.view_proj.mul(item.model),
+        Vec3(x: min_x, y: min_y, z: min_z), Vec3(x: max_x, y: max_y, z: max_z)
+    )
 
 fn _mirror_plane(item: _RefInstance) -> _RefPlane?:
     """The plane of a flat PBR mesh, None for any other mesh."""
