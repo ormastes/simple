@@ -39,8 +39,8 @@ Own process knowledge for the two renderers behind `Engine3D` windows:
 4. **The reference renderer shades after visibility.** It keeps the index of the
    nearest triangle per pixel, then shades each pixel once. Hidden layers cost a
    depth test only. `HdrImage3D.texels` still holds one object per shaded pixel.
-5. **Work counters are the regression test.** `vertices_shaded`, `pixels_tested`
-   and `pixels_shaded` are the same on every machine. Wall-clock limits are not.
+5. **Work counters are the regression test.** `vertices_shaded`, `pixels_tested`,
+   `meshes_drawn` and `pixels_shaded` are the same on every machine. Wall-clock limits are not.
 
 ## The GPU path
 
@@ -89,6 +89,13 @@ also from those hidden or outside the view; keep it so when adding culling.
 `test/03_system/engine/rendering_3d/hidden_object_shadows_manual_spec.spl` checks it: the two
 cases outside the view fail as soon as casters are culled with the camera. The GPU
 forward renderer has neither shadows nor mirrors.
+
+Whole meshes outside the view are skipped in the camera's own picture and in each mirror's
+(`_may_be_seen`), never in the shadow map. The bounds come from the vertices, not from
+`aabb_min` and `aabb_max`, which are out of date in meshes that deform; a box of a mesh with
+a coordinate that is not finite proves nothing, so such a mesh is always drawn.
+The test has a margin for rounding: without one, flat meshes exactly on the near or far plane
+vanished in some views. Perspective cameras with near <= 0 or far <= near skip nothing.
 
 Mirrors (`ReferenceRenderer3D.mirrors`, flat PBR meshes) draw the scene again from the
 camera's mirror image into a second renderer whose depth is preset to "nearest" outside the

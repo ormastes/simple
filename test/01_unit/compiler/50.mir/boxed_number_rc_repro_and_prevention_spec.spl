@@ -529,6 +529,54 @@ fn sim_run_fn(s: NumRcSim, fns: Dict<text, MirFunction>, fname: text, args: [i64
     sim_fail(s, "step limit exceeded in {fname}")
     0
 
+# A dict read whose number is tested in block 0 and decoded in blocks 1 and 2, which
+# join in block 3. `free_in` puts a dict write in that block before its decode (4: in block 2 after it),
+# `late` decodes once more in the join, `back` sends the join back to block 1.
+fn looked_at_read(free_in: i64, late: bool, back: bool, read_fn: text, op: MirBinOp = MirBinOp.BitAnd, mask: i64 = 7) -> MirFunction:
+    val w = MirType.i64()
+    val sig = MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [w], return_type: w, is_variadic: false)))
+    val get = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str(read_fn), sig), call_origin: MirCallOrigin.Runtime)
+    val put = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_dict_set"), sig), call_origin: MirCallOrigin.Runtime)
+    val is_f = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_value_is_float"), sig), call_origin: MirCallOrigin.Runtime)
+    val as_f = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_value_as_float"), sig), call_origin: MirCallOrigin.Runtime)
+    val as_u = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_value_as_u64"), sig), call_origin: MirCallOrigin.Runtime)
+    val n = mir_operand_copy(LocalId(id: 1))
+    val key = mir_operand_const_int(8)
+    val write = MirInst(kind: MirInstKind.Call(None, put, [mir_operand_copy(LocalId(id: 0)), key, key]), span: None)
+    var b0: [MirInst] = [MirInst(kind: MirInstKind.Call(Some(LocalId(id: 1)), get, [mir_operand_copy(LocalId(id: 0)), key]), span: None)]
+    b0.push(MirInst(kind: MirInstKind.Call(Some(LocalId(id: 2)), is_f, [n]), span: None))
+    var b1: [MirInst] = []
+    var b2: [MirInst] = []
+    var b3: [MirInst] = []
+    if free_in == 0: b0.push(write)
+    if free_in == 1: b1.push(write)
+    if free_in == 2: b2.push(write)
+    b1.push(MirInst(kind: MirInstKind.Call(Some(LocalId(id: 3)), as_f, [n]), span: None))
+    # The tag test of `any` to f64 reads the bare word as well.
+    b2.push(MirInst(kind: MirInstKind.BinOp(LocalId(id: 6), op, n, mir_operand_const_int(mask)), span: None))
+    b2.push(MirInst(kind: MirInstKind.Call(Some(LocalId(id: 4)), as_u, [n]), span: None))
+    if free_in == 4: b2.push(write)
+    if late: b3.push(MirInst(kind: MirInstKind.Call(Some(LocalId(id: 5)), as_f, [n]), span: None))
+    if free_in == 3: b3.push(write)
+    val leave = MirTerminator.Ret(None)
+    val cond = mir_operand_copy(LocalId(id: 2))
+    val join = if back: MirTerminator.If(cond, BlockId(id: 1), BlockId(id: 4)) else: MirTerminator.Goto(BlockId(id: 4))
+    var locals: [MirLocal] = [MirLocal(id: LocalId(id: 0), name: Some("d"), type_: w, kind: LocalKind.Temp, is_ghost: false)]
+    for i in 1..7:
+        val ty = if i == 3 or i == 5: MirType.f64() else: w
+        locals.push(MirLocal(id: LocalId(id: i), name: None, type_: ty, kind: LocalKind.Temp, is_ghost: false))
+    boxed_number_rc_v1(MirFunction(
+        symbol: SymbolId(id: 903), name: "looked_at", signature: MirSignature(params: [], return_type: MirType.unit(), is_variadic: false),
+        locals: locals,
+        blocks: [
+            MirBlock(id: BlockId(id: 0), label: None, instructions: b0, terminator: MirTerminator.If(cond, BlockId(id: 1), BlockId(id: 2))),
+            MirBlock(id: BlockId(id: 1), label: None, instructions: b1, terminator: MirTerminator.Goto(BlockId(id: 3))),
+            MirBlock(id: BlockId(id: 2), label: None, instructions: b2, terminator: MirTerminator.Goto(BlockId(id: 3))),
+            MirBlock(id: BlockId(id: 3), label: None, instructions: b3, terminator: join),
+            MirBlock(id: BlockId(id: 4), label: None, instructions: [], terminator: leave)
+        ],
+        entry_block: BlockId(id: 0), span: Span.empty(), generic_params: [], is_generic_template: false, specialization_of: None, type_bindings: {}))
+
 describe "boxed_number_rc_v1 MIR pass (reproducer, prevention, and aliasing)":
     val fns = lower_default_aot()
 
@@ -784,3 +832,25 @@ describe "boxed_number_rc_v1 MIR pass (reproducer, prevention, and aliasing)":
         expect(sim.err).to_equal("")
         expect(res).to_equal(550)
         expect(sim.live_nums).to_equal(0)
+
+    it "counts nothing for a dict number that is only tested and decoded":
+        for f in [looked_at_read(-1, false, false, "rt_dict_get"), looked_at_read(-1, true, false, "rt_dict_get"), looked_at_read(3, false, false, "rt_dict_get"), looked_at_read(3, true, false, "rt_dict_get")]:
+            expect(count_calls(f, "rt_num_box_rc_retain")).to_equal(0)
+            expect(count_calls(f, "rt_num_box_rc_release")).to_equal(0)
+
+    it "keeps counting when the dict may change before a decode":
+        expect(count_calls(looked_at_read(0, false, false, "rt_dict_get"), "rt_num_box_rc_retain")).to_equal(1)
+        expect(count_calls(looked_at_read(1, false, false, "rt_dict_get"), "rt_num_box_rc_retain")).to_equal(1)
+        expect(count_calls(looked_at_read(2, true, false, "rt_dict_get"), "rt_num_box_rc_retain")).to_equal(1)
+        # Only one way into block 3 has the write, and it comes after that block's decode.
+        expect(count_calls(looked_at_read(4, true, false, "rt_dict_get"), "rt_num_box_rc_retain")).to_equal(1)
+        # Around the loop the write in block 3 comes before the decode in block 1.
+        expect(count_calls(looked_at_read(3, false, true, "rt_dict_get"), "rt_num_box_rc_retain")).to_equal(1)
+
+    it "keeps counting a number that no dict holds":
+        expect(count_calls(looked_at_read(-1, false, false, "rt_unwrap_or_trap"), "rt_num_box_rc_retain")).to_equal(1)
+
+    it "keeps counting when the word itself goes on":
+        expect(count_calls(looked_at_read(-1, false, false, "rt_dict_get", MirBinOp.Add), "rt_num_box_rc_retain")).to_equal(1)
+        # `w & -8` is the address of the box.
+        expect(count_calls(looked_at_read(-1, false, false, "rt_dict_get", MirBinOp.BitAnd, -8), "rt_num_box_rc_retain")).to_equal(1)

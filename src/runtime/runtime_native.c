@@ -68,6 +68,8 @@ const volatile int rt_alloc_observer_native_owner_v1 = 1;
 #if defined(__GLIBC__)
 #include <malloc.h>
 #include <gnu/libc-version.h>
+#elif defined(__APPLE__)
+#include <malloc/malloc.h>
 #endif
 #include <string.h>
 #include <limits.h>
@@ -2711,24 +2713,31 @@ int8_t rt_transient_array_scope_end(void) {
     rt_core_transient_array_scope_active = 0;
     rt_core_transient_array_scope_paused = 0;
 
-    size_t reclaimed = rt_core_reclaim_transient_immortal(scope_id);
+    size_t reclaimed_immortal = rt_core_reclaim_transient_immortal(scope_id);
+    size_t reclaimed_raw = 0;
 #if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
-    reclaimed += rt_core_reclaim_transient_raw();
+    reclaimed_raw += rt_core_reclaim_transient_raw();
     if (!rt_transient_raw_scope_end()) return 0;
     /* runtime_memory.c owns the bytes, but all owner-mode registrations live
      * in this canonical table. Its scope-end only closes the allocator-side
      * lifecycle; reclaim and clear this table here so a later scope can begin. */
-    reclaimed += rt_core_reclaim_transient_raw();
+    reclaimed_raw += rt_core_reclaim_transient_raw();
 #else
-    reclaimed += rt_core_reclaim_transient_raw();
+    reclaimed_raw += rt_core_reclaim_transient_raw();
 #endif
+    size_t reclaimed = reclaimed_immortal + reclaimed_raw;
     atomic_store_explicit(&rt_core_transient_scope_owner, 0, memory_order_release);
 #if defined(__GLIBC__)
-    if (reclaimed >= 4096) {
+    if (reclaimed >= 4096 || reclaimed_raw >= 256) {
         (void)malloc_trim(0);
+    }
+#elif defined(__APPLE__)
+    if (reclaimed >= 4096 || reclaimed_raw >= 256) {
+        (void)malloc_zone_pressure_relief(NULL, 0);
     }
 #else
     (void)reclaimed;
+    (void)reclaimed_raw;
 #endif
     return 1;
 }
@@ -5237,6 +5246,8 @@ int8_t rt_session_heap_end(uint32_t s) {
      * Return those unused pages at this coarse epoch boundary. Trimming does
      * not change live object ownership; run outside the lifecycle lock. */
     (void)malloc_trim(0);
+#elif defined(__APPLE__)
+    (void)malloc_zone_pressure_relief(NULL, 0);
 #endif
     return 1;
 }
@@ -14581,13 +14592,17 @@ int8_t rt_rc_release(int64_t value) {
         rt_free(dead_items[i].ptr);
 #endif
     }
-#if defined(__GLIBC__)
+#if defined(__GLIBC__) || defined(__APPLE__)
     size_t freed_nodes = dead.len;
 #endif
     core_rc_walk_free(&dead);
 #if defined(__GLIBC__)
     if (freed_nodes >= 256) {
         (void)malloc_trim(0);
+    }
+#elif defined(__APPLE__)
+    if (freed_nodes >= 256) {
+        (void)malloc_zone_pressure_relief(NULL, 0);
     }
 #endif
     return 1;
@@ -30496,10 +30511,16 @@ int32_t rt_sysctlbyname_i32(int64_t name) {
 #endif
 }
 
+/* Bytes of one vector register, 0 without the V extension. On Linux the kernel
+ * says whether it is there, so a build without V (rv64gc) measures it too. */
 int32_t rt_riscv_read_vlenb(void) {
-#if defined(__riscv) && defined(__riscv_vector)
+#if defined(__riscv) && (defined(__riscv_vector) || defined(__linux__))
+#if !defined(__riscv_vector)
+    if (!rt_riscv_has_v_ext()) return 0;
+#endif
     uintptr_t value = 0;
-    __asm__ volatile("csrr %0, vlenb" : "=r"(value));
+    /* 0xc22 is vlenb; the assembler knows the name only when V is enabled. */
+    __asm__ volatile("csrr %0, 0xc22" : "=r"(value));
     return value <= INT32_MAX ? (int32_t)value : 0;
 #else
     return 0;

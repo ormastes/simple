@@ -34,6 +34,41 @@ the library loads. Missing: an Alpine component, and feature groups L1 to L5 of
 page: Chart.js logs "Failed to create chart: can't acquire context from the given item", `ch.ctx` is null,
 `ch.attached` is false and the dataset has no bars. Chart.js logs this instead of throwing. Nothing is drawn.
 
+## 0 RISC-V feature detection: run on emulated RISC-V Linux
+
+`sh scripts/check/check-riscv-vector-probe-qemu.shs` builds `runtime_native.c` for rv64gc and runs its probes as RISC-V
+Linux programs under qemu-riscv64 10.2.1 (user mode, so qemu answers the hwprobe syscall, not a RISC-V kernel):
+
+| CPU | V | vlenb | Zvfh | Zvfbfmin |
+|---|---|---|---|---|
+| rv64 | 0 | 0 | 0 | 0 |
+| rv64,v | 1 | 16 | 0 | 0 |
+| rv64,v,vlen=256 | 1 | 32 | 0 | 0 |
+| rv64,v,zvfh | 1 | 16 | 1 | 0 |
+| rv64,v,zvfbfmin | 1 | 16 | 0 | 1 |
+| rv64,v,vlen=1024,zvfh,zvfbfmin | 1 | 128 | 1 | 1 |
+
+The run found an error: `rt_riscv_read_vlenb` returned 0 on every CPU with V, because it read the register only in a
+build for V. Both runtimes now read it when Linux reports V. Before the fix 5 of the 6 rows failed.
+The row stays open: `detect_riscv_capabilities` itself has to run, in a compiled Simple program on a RISC-V Linux kernel
+that knows the Zvfbfmin bit (qemu-system will do), with the extensions on and off.
+Not run: that, the Rust copy on RISC-V (its instruction was assembled for riscv64gc and decodes to
+`csrr a0, vlenb`), and a real RISC-V kernel or board.
+
+## 713 GUI effects: stays open
+
+| Spec | Passed | Time | Source |
+|---|---|---|---|
+| css_effects_sanity_spec: transition, keyframes, transform, CSS variable, sticky, flex, grid, fade | 8/8 | 1328 s | 69818d00668 |
+| interaction_effects_sanity_spec: focus, drag, classList, DOM, delegation, rAF, smooth scroll, tooltip | 12/12 | 813 s | 69818d00668 |
+| widget_effects_sanity_spec: details, tabs, dialog, carousel, dropdown | 9/9 | 1975 s | 69818d00668 |
+| css_interaction_session_spec, _host_style_spec, _pseudo_spec: :hover, :active, :focus and the transitions they start | 12/12, 4/4, 15/15 | | d8b637543de |
+
+Missing: smooth scroll. `window.scrollTo` ignores `behavior` and jumps; its case reads only the end position. The
+carousel and dropdown cases read back their own inline style or class, and the tooltip case sends a synthetic event.
+Most effects cases carry the value that Chrome returned; the pseudo spec compares with rows recorded in Chromium 148
+and 156. All ran in the interpreter. The tree of d8b637543de also had an unrelated change of the driver (TODO 1213).
+
 ## Still open
 
 Each row names what landed and what is missing in its own note.

@@ -1,0 +1,112 @@
+"""
+# Live 2D readback capture
+
+## Purpose and audience
+
+For authors of rendering evidence. The spec draws rectangles with the software
+backend of Engine2D, reads the pixels back, and measures the visible part of
+each colour. Only the pixels give the evidence: what was asked of the engine is
+not in it. The oracles are worked out by hand from the rectangles.
+
+`live_scene_capture_spec.spl` covers the draw commands before rendering.
+"""
+
+use std.spec.*
+use std.common.spec.evidence.model.{CanonicalEvidence, EvidenceStatus, OracleSpec, check_exact, oracle_spec}
+use std.common.spec.evidence.evidence_comparator.{compare_evidence}
+use std.common.spec.evidence.format.scene_profile.{DrawNode, DrawScene, draw_node_default, draw_scene_to_evidence}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+
+val PROFILE = "scene2d/live-readback"
+val WIDTH = 16
+val HEIGHT = 12
+val GREY: u32 = 0xFF202020u32
+val RED: u32 = 0xFFFF0000u32
+val GREEN: u32 = 0xFF00FF00u32
+val BLUE: u32 = 0xFF0000FFu32
+
+fn colour_name(pixel: u32) -> text:
+    if pixel == GREY: "grey"
+    elif pixel == RED: "red"
+    elif pixel == GREEN: "green"
+    elif pixel == BLUE: "blue"
+    else: "colour-{pixel}"
+
+# One node for each colour in the pixels: its bounds and its number of pixels.
+fn visible_colours(pixels: [u32]) -> CanonicalEvidence:
+    var nodes: [DrawNode] = []
+    var counts: [i64] = []
+    var i = 0
+    while i < pixels.len():
+        val name = colour_name(pixels[i])
+        val x = i % WIDTH
+        val y = i / WIDTH
+        var at = 0
+        while at < nodes.len() and nodes[at].id != name:
+            at = at + 1
+        if at == nodes.len():
+            var first = draw_node_default(name)
+            first.kind = "pixels"
+            first.x = x
+            first.y = y
+            nodes.push(first)
+            counts.push(0)
+        # Rows come from top to bottom, so only the left side can still move.
+        var node = nodes[at]
+        val right = if x + 1 > node.x + node.width: x + 1 else: node.x + node.width
+        node.x = if x < node.x: x else: node.x
+        node.width = right - node.x
+        node.height = y + 1 - node.y
+        nodes[at] = node
+        counts[at] = counts[at] + 1
+        i = i + 1
+    var n = 0
+    while n < nodes.len():
+        var counted = nodes[n]
+        counted.style = "count={counts[n]}"
+        nodes[n] = counted
+        n = n + 1
+    draw_scene_to_evidence(DrawScene(scene_id: "readback", nodes: nodes), PROFILE)
+
+# Red is 6x5 at (2,1), blue is 8x4 at (5,3), green is 8x8 at (13,9).
+fn rendered(red_last: bool) -> [u32]:
+    var engine = Engine2D.create_requested_backend(WIDTH.to_i32(), HEIGHT.to_i32(), "software").unwrap()
+    expect(engine.backend_name()).to_equal("software")
+    engine.clear(GREY)
+    if not red_last:
+        engine.draw_rect_filled(2, 1, 6, 5, RED)
+    engine.draw_rect_filled(5, 3, 8, 4, BLUE)
+    if red_last:
+        engine.draw_rect_filled(2, 1, 6, 5, RED)
+    engine.draw_rect_filled(13, 9, 8, 8, GREEN)
+    engine.present()
+    val pixels = engine.read_pixels()
+    engine.shutdown()
+    pixels
+
+fn node(x: i64, y: i64, width: i64, height: i64, count: i64) -> text:
+    "kind=pixels parent= z=0 x={x} y={y} w={width} h={height} clip=[0,0,0,0] style=count={count} hit_testable=false"
+
+# Red and blue share 3x3 pixels; the picture ends 3x3 pixels into green.
+fn oracle(red: i64, blue: i64) -> OracleSpec:
+    oracle_spec(PROFILE, [
+        check_exact("draw.grey", node(0, 0, 16, 12, 130)),
+        check_exact("draw.red", node(2, 1, 6, 5, red)),
+        check_exact("draw.blue", node(5, 3, 8, 4, blue)),
+        check_exact("draw.green", node(13, 9, 3, 3, 9))
+    ])
+
+describe "live 2D readback through the Engine2D facade":
+    it "measures the visible part of each rectangle in the rendered pixels":
+        step("Draw blue over red, and green over the edge of the picture")
+        val blue_on_top = rendered(false)
+        expect(blue_on_top.len()).to_equal(WIDTH * HEIGHT)
+        val blue_evidence = visible_colours(blue_on_top)
+        expect(compare_evidence(blue_evidence, oracle(21, 32)).summary).to_equal("4 check(s) passed")
+
+        step("Draw red over blue")
+        val red_evidence = visible_colours(rendered(true))
+        expect(compare_evidence(red_evidence, oracle(30, 23)).summary).to_equal("4 check(s) passed")
+
+        step("The evidence of one picture does not pass for the other")
+        expect(compare_evidence(blue_evidence, oracle(30, 23)).status).to_equal(EvidenceStatus.failed)

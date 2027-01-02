@@ -84,8 +84,8 @@ PRs numbered from 527 independently: renumber into the range before landing.
   in the deployed seed. No page path may call it before then.
 - JS and WASM do not emit Simple source to reach native code; they wait for the
   IR entry (TODO 584, design R.4 a).
-- "Tier 2", `safe_deopt` and a selected backend are policy values today, not a
-  running optimizing compiler (`tiered_jit_manager.spl:194`).
+- "Tier 2" and a selected backend are policy values today, not a running
+  optimizing compiler (`_promote_slot` in `tiered_jit_manager.spl`).
 
 ## Shared execution contracts (lane L10, TODO 660-666)
 

@@ -190,9 +190,9 @@ Start with the smallest built-in provider that proves the optimization is genera
 
    Do not rewrite unless the required facts are present. Do not attach stronger LLVM or MIR facts than Simple semantics prove. In particular, do not invent `noalias`, `nonnull`, `noundef`, `nsw`, `nuw`, or fast-math behavior to get a benchmark win.
 
-   JIT hotspot providers also need runtime guard facts. A hotspot provider must require facts such as `profile.hot_count`, `typed_mir`, and `safe_deopt`; it may produce a plan such as `jit.hotspot_plan`, but it must preserve the interpreter/native fallback path and invalidate the plan when guards fail.
+   JIT hotspot providers also need runtime guard facts. A hotspot provider must require facts such as `profile.hot_count` and `typed_mir`; it may produce a plan such as `jit.hotspot_plan`, but it must preserve the interpreter/native fallback path and invalidate the plan when guards fail.
 
-   In the tiered JIT path, call counts and thresholds produce `profile.hot_count`; typed MIR availability produces `typed_mir`; safe deoptimization analysis produces `safe_deopt`. The resulting hotspot plan is data until a runtime backend compiles or specializes it.
+   In the tiered JIT path, call counts and thresholds produce `profile.hot_count`; typed MIR availability produces `typed_mir`. Whether a unit may reach a tier that needs a deopt exit is decided by its `RecoveryCapability`, not by a fact. The resulting hotspot plan is data until a runtime backend compiles or specializes it.
 
    Tiered JIT promotion consumes eligible plans before native compilation. The first consumer is deliberately conservative: it records that the plan was accepted and selects the compile input, but falls back to the original source when the provider is disabled or facts are incomplete.
 
@@ -350,7 +350,6 @@ This is a valid Simple Optimization Plugin because the rule applies to many prog
 ## Related Docs
 
 - [Compiler Optimization Levels](compiler_optimization_levels.md)
-- [LLVM Optimization Workflow](backend/llvm_optimization_workflow.md)
-- [Dynamic Library API Guide](dynlib_api.md)
-- [Simple Optimization Plugin Architecture](../04_architecture/simple_optimization_plugin.md)
-- [Simple Optimization Plugin Spec](../06_spec/app/compiler/feature/simple_optimization_plugin_spec.md)
+- [LLVM Optimization Workflow](../llvm/llvm_optimization_workflow.md)
+- [Dynamic Library API Guide](../../lib/api/dynlib_api.md)
+- [Simple Optimization Plugin Architecture](../../../04_architecture/compiler/perf/simple_optimization_plugin.md)
