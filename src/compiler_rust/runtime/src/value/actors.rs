@@ -4,9 +4,10 @@ use std::cell::RefCell;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
+use super::channels::{decode_actor_graph_bytes, encode_actor_graph_bytes};
 use super::core::RuntimeValue;
 use super::heap::{get_typed_ptr_mut, HeapHeader, HeapObjectType};
-use super::transfer::{RuntimeTransferPacket, TransferDomain};
+use super::transfer::{RuntimeEncodedCopy, RuntimeTransferPacket, TransferDomain};
 use crate::concurrency::{clear_scheduler, get_active_actor_handle, join_actor, spawn_actor, ActorHandle, Message};
 
 thread_local! {
@@ -57,6 +58,37 @@ fn decode_inline_actor_message(message: Message) -> Option<RuntimeValue> {
         return None;
     };
     RuntimeTransferPacket::decode(&bytes)?.runtime_value_for_target(TransferDomain::Actor)
+}
+
+/// Admit any transferable actor message: inline scalars (fast zero-alloc
+/// 48-byte packet), single encoded heap leaves (text, boxed float/u64), or
+/// deep-isolated acyclic value graphs (lists, tuples, dicts, structs, objects,
+/// enums, wide ints). Non-transferable values (forged pointers, closures,
+/// cyclic graphs) return `None` so checked send fails closed.
+fn encode_actor_message(
+    value: RuntimeValue,
+    source_domain: TransferDomain,
+    target_domain: TransferDomain,
+) -> Option<Message> {
+    if let Some(msg) = encode_inline_actor_message(value, source_domain, target_domain) {
+        return Some(msg);
+    }
+    if let Some(copy) = RuntimeEncodedCopy::from_value(value, source_domain, target_domain) {
+        return Some(Message::EncodedTransfer(copy.encode()?));
+    }
+    encode_actor_graph_bytes(value, source_domain, target_domain).map(Message::EncodedTransfer)
+}
+
+fn decode_actor_message(message: Message, target_domain: TransferDomain) -> Option<RuntimeValue> {
+    match message {
+        Message::TransferPacket(bytes) => {
+            RuntimeTransferPacket::decode(&bytes)?.runtime_value_for_target(target_domain)
+        }
+        Message::EncodedTransfer(bytes) => RuntimeEncodedCopy::decode_for_target(&bytes, target_domain)
+            .and_then(|copy| copy.materialize_for_target(target_domain))
+            .or_else(|| decode_actor_graph_bytes(&bytes, target_domain)),
+        Message::Value(_) | Message::Bytes(_) => None,
+    }
 }
 
 /// Spawn a new actor. `body_func` is a pointer to the actor body.
@@ -128,11 +160,11 @@ pub extern "C" fn rt_actor_try_send(actor: RuntimeValue, message: RuntimeValue) 
             let actor_id = (*actor_ptr).actor_id;
             if let Some(handle) = get_actor_handle(actor_id) {
                 let source_domain = if CURRENT_ACTOR_INBOX.with(|cell| cell.borrow().is_some()) {
-                    TransferDomain::Actor
+                    TransferDomain::Thread
                 } else {
                     TransferDomain::Parent
                 };
-                if let Some(payload) = encode_inline_actor_message(message, source_domain, TransferDomain::Actor) {
+                if let Some(payload) = encode_actor_message(message, source_domain, TransferDomain::Actor) {
                     return i64::from(handle.send(payload).is_ok());
                 }
             }
@@ -174,7 +206,8 @@ pub extern "C" fn rt_actor_recv() -> RuntimeValue {
             .and_then(|guard| guard.recv_timeout(Duration::from_secs(5)).ok())
     });
 
-    msg.and_then(decode_inline_actor_message).unwrap_or(RuntimeValue::NIL)
+    msg.and_then(|m| decode_actor_message(m, TransferDomain::Actor))
+        .unwrap_or(RuntimeValue::NIL)
 }
 
 /// Reply to parent actor by sending a message through the outbox.
@@ -183,7 +216,7 @@ pub extern "C" fn rt_actor_recv() -> RuntimeValue {
 pub extern "C" fn rt_actor_reply(message: RuntimeValue) -> RuntimeValue {
     CURRENT_ACTOR_OUTBOX.with(|cell| {
         if let Some(tx) = cell.borrow().as_ref() {
-            if let Some(payload) = encode_inline_actor_message(message, TransferDomain::Actor, TransferDomain::Parent) {
+            if let Some(payload) = encode_actor_message(message, TransferDomain::Actor, TransferDomain::Parent) {
                 let _ = tx.try_send(payload);
             }
         }

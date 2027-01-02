@@ -152,6 +152,10 @@ pub struct Lowerer {
     pub(super) global_init_functions: HashMap<String, String>,
     /// Set of globals that are defined locally in this module (not imported).
     pub(super) local_globals: HashSet<String>,
+    /// Set of module-level value bindings (`val`/`var`/`const`/`static`), as
+    /// opposed to declared functions or type constructors. Calling one with
+    /// named arguments is refused per Decision 35 (`[E-NAMED-ARG-FUNCTION-VALUE]`).
+    pub(super) module_value_globals: HashSet<String>,
     /// Set of globals that are immutable (val/const, not var).
     pub(super) immutable_globals: HashSet<String>,
     /// Set of function names that are marked with #[pure] (CTR-031)
@@ -830,6 +834,7 @@ impl Lowerer {
             global_init_structs: HashMap::new(),
             global_init_functions: HashMap::new(),
             local_globals: HashSet::new(),
+            module_value_globals: HashSet::new(),
             immutable_globals: HashSet::new(),
             pure_functions: HashSet::new(),
             proven_nonescaping_functions: HashSet::new(),
@@ -1016,6 +1021,7 @@ impl Lowerer {
             global_init_structs: HashMap::new(),
             global_init_functions: HashMap::new(),
             local_globals: HashSet::new(),
+            module_value_globals: HashSet::new(),
             immutable_globals: HashSet::new(),
             pure_functions: HashSet::new(),
             proven_nonescaping_functions: HashSet::new(),
@@ -1225,6 +1231,7 @@ impl Lowerer {
             global_init_structs: HashMap::new(),
             global_init_functions: HashMap::new(),
             local_globals: HashSet::new(),
+            module_value_globals: HashSet::new(),
             immutable_globals: HashSet::new(),
             pure_functions: HashSet::new(),
             proven_nonescaping_functions: HashSet::new(),

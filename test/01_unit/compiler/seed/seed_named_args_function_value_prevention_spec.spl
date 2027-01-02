@@ -1,0 +1,110 @@
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/calls.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/mod.rs
+# @cover src/compiler_rust/compiler/src/interpreter_call/mod.rs
+# @cover src/compiler_rust/compiler/src/interpreter_method/mod.rs
+# @cover src/compiler_rust/driver/src/exec_core.rs
+# @req REQ-SSPEC-COMPILER
+"""Prevention spec for `seed_named_args_of_function_value_bound_by_position_2026-12-31`.
+
+Verifies every function-value callee shape (`fn(..)` literal, immediate lambda,
+alias of declared `fn`, alias of nested `fn`, callback parameter, struct field,
+list element, call result, module-level `val`) is refused with
+`[E-NAMED-ARG-FUNCTION-VALUE]` in interpreter, default, and JIT modes, while
+nested `fn`s (typed and untyped), declared functions, methods, constructors,
+and positional calls on function values continue to work identically across all
+three modes.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_exists, file_write, file_delete, env_set, getpid}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+var PREV_RUNS: i64 = 0
+
+fn prev_seed_bin() -> text:
+    var b = env_get("SIMPLE_SEED_BIN") ?? ""
+    if b == "":
+        b = env_get("SIMPLE_BINARY") ?? ""
+    if b == "" or not file_exists(b):
+        return ""
+    val prev = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+    env_set("SIMPLE_RUST_SEED_WARNING", "1")
+    val (out, err, _code) = process_run_bounded(b, ["--version"], 30000, 4096)
+    env_set("SIMPLE_RUST_SEED_WARNING", prev)
+    if (out + err).contains("bootstrap seed"): b else: ""
+
+fn run_seed(bin: text, mode: text, source: text) -> (i64, text, text):
+    PREV_RUNS = PREV_RUNS + 1
+    val path = "/tmp/seed_named_arg_prev_{getpid()}_{PREV_RUNS}.spl"
+    file_write(path, source)
+    val args = if mode == "jit":
+        ["SIMPLE_RUST_SEED_WARNING=0", "SIMPLE_EXECUTION_MODE=jit", "SIMPLE_JIT_STRICT=1", bin, "run", path]
+    elif mode == "interpreter":
+        ["SIMPLE_RUST_SEED_WARNING=0", "SIMPLE_EXECUTION_MODE=interpreter", bin, "run", path]
+    else:
+        ["SIMPLE_RUST_SEED_WARNING=0", bin, "run", path]
+    val (out, err, code) = process_run_bounded("/usr/bin/env", args, 60000, 65536)
+    file_delete(path)
+    (code, out.trim(), err.trim())
+
+val TOTAL_FN: text = "fn total(x: i64, y: i64) -> i64:\n    x * 10 + y\n"
+
+fn expect_refused_all_modes(bin: text, prog: text):
+    for mode in ["interpreter", "default", "jit"]:
+        val (code, out, err) = run_seed(bin, mode, prog)
+        expect(code != 0).to_equal(true)
+        expect(out + " " + err).to_contain("[E-NAMED-ARG-FUNCTION-VALUE]")
+
+describe "seed named args on function values prevention":
+    it "refuses named arguments on fn literals, aliases, callback parameters, fields, list elements, call results, and module globals":
+        val bin = prev_seed_bin()
+        if bin == "":
+            print("no seed binary: set SIMPLE_SEED_BIN to run this case")
+        else:
+            expect_refused_all_modes(bin, "fn main():\n    val f = fn(x: i64, y: i64) -> i64:\n        x * 10 + y\n    print f(y: 5, x: 1)\n")
+            expect_refused_all_modes(bin, "fn main():\n    print (\\x, y: x * 10 + y)(y: 5, x: 1)\n")
+            expect_refused_all_modes(bin, TOTAL_FN + "fn main():\n    val g = total\n    print g(y: 5, x: 1)\n")
+            expect_refused_all_modes(bin, "fn main():\n    fn inner(x: i64, y: i64) -> i64:\n        x * 10 + y\n    val g = inner\n    print g(y: 5, x: 1)\n")
+            expect_refused_all_modes(bin, TOTAL_FN + "fn ap(cb: fn(i64, i64) -> i64) -> i64:\n    cb(y: 5, x: 1)\nfn main():\n    print ap(total)\n")
+            expect_refused_all_modes(bin, TOTAL_FN + "struct H:\n    f: fn(i64, i64) -> i64\nfn main():\n    val h = H(f: total)\n    print h.f(y: 5, x: 1)\n")
+            expect_refused_all_modes(bin, TOTAL_FN + "fn main():\n    val fs = [total]\n    print fs[0](y: 5, x: 1)\n")
+            expect_refused_all_modes(bin, TOTAL_FN + "fn pick() -> fn(i64, i64) -> i64:\n    total\nfn main():\n    print pick()(y: 5, x: 1)\n")
+            expect_refused_all_modes(bin, "val gf = \\x, y: x * 10 + y\nfn main():\n    print gf(y: 5, x: 1)\n")
+            expect_refused_all_modes(bin, TOTAL_FN + "val gf = total\nfn main():\n    print gf(y: 5, x: 1)\n")
+
+    it "preserves named args for nested fns (typed and untyped), declared fns, methods, constructors, and positional calls on function values":
+        val bin = prev_seed_bin()
+        if bin == "":
+            print("no seed binary: set SIMPLE_SEED_BIN to run this case")
+        else:
+            val ok_prog = TOTAL_FN +
+                "struct S:\n" +
+                "    k: i64\n" +
+                "impl S:\n" +
+                "    fn m(a: i64, b: i64) -> i64:\n" +
+                "        self.k * 100 + a * 10 + b\n" +
+                "struct H:\n" +
+                "    f: fn(i64, i64) -> i64\n" +
+                "fn ap(cb: fn(i64, i64) -> i64) -> i64:\n" +
+                "    cb(1, 5)\n" +
+                "fn main():\n" +
+                "    val base = 100\n" +
+                "    fn inner_t(x: i64, y: i64) -> i64:\n" +
+                "        x * 10 + y\n" +
+                "    fn inner_u(x, y):\n" +
+                "        x * 10 + y\n" +
+                "    fn inner_c(x: i64, y: i64) -> i64:\n" +
+                "        base + x * 10 + y\n" +
+                "    val s = S(k: 2)\n" +
+                "    val lam = \\x, y: x * 10 + y\n" +
+                "    val g = total\n" +
+                "    val h = H(f: total)\n" +
+                "    val fs = [total]\n" +
+                "    val a = total(y: 5, x: 1) + s.m(b: 3, a: 4) + inner_t(y: 5, x: 1) + inner_u(y: 5, x: 1) + inner_c(y: 5, x: 1)\n" +
+                "    val b = lam(1, 5) + g(1, 5) + ap(total) + h.f(1, 5) + fs[0](1, 5)\n" +
+                "    print \"{{a}} {{b}}\"\n"
+            for mode in ["interpreter", "default", "jit"]:
+                val (code, out, err) = run_seed(bin, mode, ok_prog)
+                expect(code).to_equal(0)
+                expect(out).to_equal("403 75")

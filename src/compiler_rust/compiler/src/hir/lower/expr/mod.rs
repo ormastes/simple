@@ -3242,6 +3242,11 @@ impl Lowerer {
             }
         };
         if let Some((index, field_ty)) = labeled_field {
+            if let Some(named) = args.iter().find_map(|a| a.name.as_deref()) {
+                return Err(LowerError::Unsupported(
+                    crate::hir::lower::named_arg_function_value_message(&format!("the field `{method}`"), named),
+                ));
+            }
             let ret_ty = match self.module.types.get(field_ty) {
                 Some(HirType::Function { ret, .. }) => *ret,
                 _ => TypeId::ANY,
@@ -3366,6 +3371,54 @@ impl Lowerer {
             }
         } else if !args.iter().any(|arg| matches!(arg.value, Expr::Spread(_))) {
             let owner = self.module.types.get_type_name(receiver_hir.ty).map(|s| s.to_string());
+            if let Some(named) = args.iter().find_map(|a| a.name.as_deref()) {
+                let is_callable_field = self.callable_struct_field_fn_type(&receiver_hir, method).is_some() || {
+                    let mut owner_ty = receiver_hir.ty;
+                    while let Some(HirType::Pointer { inner, .. }) = self.module.types.get(owner_ty) {
+                        owner_ty = *inner;
+                    }
+                    let has_any_or_opt_fn_field = match self.module.types.get(owner_ty) {
+                        Some(HirType::Struct { fields, .. }) => fields.iter().find(|(n, _)| n == method).is_some_and(
+                            |(_, fty)| {
+                                *fty == TypeId::ANY
+                                    || matches!(
+                                        self.module.types.get(*fty),
+                                        Some(HirType::Pointer { inner, .. })
+                                            if matches!(self.module.types.get(*inner), Some(HirType::Function { .. }))
+                                    )
+                                    || matches!(
+                                        self.module.types.get(*fty),
+                                        Some(HirType::Enum { name, type_bindings, .. })
+                                            if name == "Option"
+                                                && type_bindings
+                                                    .get("T")
+                                                    .and_then(|p| self.module.types.get(*p))
+                                                    .is_some_and(|t| matches!(t, HirType::Function { .. }))
+                                    )
+                            },
+                        ),
+                        _ => false,
+                    };
+                    if has_any_or_opt_fn_field {
+                        let has_declared_method = owner.as_deref().is_some_and(|o| {
+                            let key = format!("{o}.{method}");
+                            let bare = o.split('<').next().unwrap_or(o);
+                            let bare = bare.rsplit('.').next().unwrap_or(bare);
+                            let bare_key = format!("{bare}.{method}");
+                            self.method_param_names.contains_key(&key)
+                                || self.method_param_names.contains_key(&bare_key)
+                        });
+                        !has_declared_method
+                    } else {
+                        false
+                    }
+                };
+                if is_callable_field {
+                    return Err(LowerError::Unsupported(
+                        crate::hir::lower::named_arg_function_value_message(&format!("the field `{method}`"), named),
+                    ));
+                }
+            }
             let (bound, reordered) = self.bind_named_method_args(owner.as_deref(), method, args, hir_args, ctx)?;
             hir_args = bound;
             if reordered {

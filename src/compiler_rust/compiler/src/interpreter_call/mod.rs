@@ -1991,6 +1991,15 @@ pub(crate) fn call_value_as_callable_once(
             body,
             env: captured,
         } => {
+            if let Some(named) = args.iter().find_map(|a| a.name.as_deref()) {
+                let ctx = ErrorContext::new()
+                    .with_code(codes::ARGUMENT_COUNT_MISMATCH)
+                    .with_help("pass arguments positionally to function values");
+                return Err(CompileError::semantic_with_context(
+                    crate::hir::named_arg_function_value_message("a lambda", named),
+                    ctx,
+                ));
+            }
             let mut captured_clone = Env::clone(&captured);
             let result = match pre.take() {
                 Some((values, _)) => core::exec_lambda_with_values(
@@ -2218,6 +2227,26 @@ pub(crate) fn evaluate_identifier_user_call(
     // Bug: seed_test_typed_fn_local_shadowed_by_global_2026-10-04.
     if env.is_local(name) && matches!(env.get(name), Some(Value::Function { .. } | Value::Lambda { .. })) {
         if let Some(val) = env.get(name).cloned() {
+            if let Some(named) = args.iter().find_map(|a| a.name.as_deref()) {
+                let is_fn_value = match &val {
+                    Value::Lambda { .. } => true,
+                    // A local/parameter holding a declared function (has a
+                    // module owner) or an alias of a nested `fn` (called under
+                    // a different name) is a function value per Decision 35.
+                    // A nested `fn` called by its own name stays bound by name.
+                    Value::Function { def, .. } => function_module_owner(def).is_some() || def.name != *name,
+                    _ => false,
+                };
+                if is_fn_value {
+                    let ctx = ErrorContext::new()
+                        .with_code(codes::ARGUMENT_COUNT_MISMATCH)
+                        .with_help("pass arguments positionally to function values");
+                    return Err(CompileError::semantic_with_context(
+                        crate::hir::named_arg_function_value_message(&format!("`{name}`"), named),
+                        ctx,
+                    ));
+                }
+            }
             if let Some(result) = call_value_as_callable(val, args, env, functions, classes, enums, impl_methods)? {
                 return Ok(result);
             }
@@ -2485,6 +2514,21 @@ pub(crate) fn evaluate_identifier_user_call(
             // name; nested fns have no owner and pass.
             let mut dsl = None;
             if let Value::Function { def, .. } = &val {
+                if !env.is_local(name)
+                    && def.name != *name
+                    && !functions.contains_key(name)
+                    && aliased_function_target(name, functions).is_none()
+                {
+                    if let Some(named) = args.iter().find_map(|a| a.name.as_deref()) {
+                        let ctx = ErrorContext::new()
+                            .with_code(codes::ARGUMENT_COUNT_MISMATCH)
+                            .with_help("pass arguments positionally to function values");
+                        return Err(CompileError::semantic_with_context(
+                            crate::hir::named_arg_function_value_message(&format!("`{name}`"), named),
+                            ctx,
+                        ));
+                    }
+                }
                 gate_private_call(&def.name, def)?;
                 if !env.is_local(name) {
                     dsl = bdd::begin_spec_dsl_def(def);
@@ -2601,6 +2645,23 @@ pub(crate) fn evaluate_identifier_user_call(
     // Priority 6: Check env for decorated functions and closures (decorators store
     // the decorated version in env while the original remains in functions)
     if let Some(val) = env.get(name).cloned() {
+        if let Value::Function { def, .. } = &val {
+            if !env.is_local(name)
+                && def.name != *name
+                && !functions.contains_key(name)
+                && aliased_function_target(name, functions).is_none()
+            {
+                if let Some(named) = args.iter().find_map(|a| a.name.as_deref()) {
+                    let ctx = ErrorContext::new()
+                        .with_code(codes::ARGUMENT_COUNT_MISMATCH)
+                        .with_help("pass arguments positionally to function values");
+                    return Err(CompileError::semantic_with_context(
+                        crate::hir::named_arg_function_value_message(&format!("`{name}`"), named),
+                        ctx,
+                    ));
+                }
+            }
+        }
         if debug_dupdispatch() {
             eprintln!(
                 "[dupdispatch] P6-env name={name} current={:?}",
@@ -3246,6 +3307,17 @@ pub(crate) fn evaluate_call(
             // Evaluate the field and dispatch it through the same callable path a
             // bare `f(x)` uses; fall through to the error if it is not callable.
             if let Ok(field_val) = evaluate_expr(callee.as_ref(), env, functions, classes, enums, impl_methods) {
+                if matches!(field_val, Value::Lambda { .. } | Value::Function { .. }) {
+                    if let Some(named) = args.iter().find_map(|a| a.name.as_deref()) {
+                        let ctx = ErrorContext::new()
+                            .with_code(codes::ARGUMENT_COUNT_MISMATCH)
+                            .with_help("pass arguments positionally to function values");
+                        return Err(CompileError::semantic_with_context(
+                            crate::hir::named_arg_function_value_message(&format!("the field `{field}`"), named),
+                            ctx,
+                        ));
+                    }
+                }
                 if let Some(result) =
                     call_value_as_callable(field_val, args, env, functions, classes, enums, impl_methods)?
                 {
@@ -3814,6 +3886,22 @@ pub(crate) fn evaluate_call(
             body,
             env: captured,
         } => {
+            if let Some(named) = args.iter().find_map(|a| a.name.as_deref()) {
+                let what = match callee.as_ref() {
+                    Expr::Lambda { .. } => "a lambda".to_string(),
+                    Expr::Index { .. } => "an element".to_string(),
+                    Expr::FieldAccess { field, .. } => format!("the field `{field}`"),
+                    Expr::Call { .. } | Expr::MethodCall { .. } => "a call result".to_string(),
+                    _ => "the function value".to_string(),
+                };
+                let ctx = ErrorContext::new()
+                    .with_code(codes::ARGUMENT_COUNT_MISMATCH)
+                    .with_help("pass arguments positionally to function values");
+                return Err(CompileError::semantic_with_context(
+                    crate::hir::named_arg_function_value_message(&what, named),
+                    ctx,
+                ));
+            }
             let mut captured_clone = Env::clone(&captured);
             core::exec_lambda(
                 &params,
@@ -3853,6 +3941,21 @@ pub(crate) fn evaluate_call(
             result
         }
         Value::Function { def, captured_env, .. } => {
+            if let Some(named) = args.iter().find_map(|a| a.name.as_deref()) {
+                let what = match callee.as_ref() {
+                    Expr::Index { .. } => "an element".to_string(),
+                    Expr::FieldAccess { field, .. } => format!("the field `{field}`"),
+                    Expr::Call { .. } | Expr::MethodCall { .. } => "a call result".to_string(),
+                    _ => "the function value".to_string(),
+                };
+                let ctx = ErrorContext::new()
+                    .with_code(codes::ARGUMENT_COUNT_MISMATCH)
+                    .with_help("pass arguments positionally to function values");
+                return Err(CompileError::semantic_with_context(
+                    crate::hir::named_arg_function_value_message(&what, named),
+                    ctx,
+                ));
+            }
             let mut captured_env_clone = Env::clone(&captured_env);
             core::exec_function_with_captured_env(
                 &def,
