@@ -295,6 +295,22 @@ describe "SimpleHttpServer per-request memory reclamation and UAF safety":
             expect(_wire_body(w)).to_equal("ok")
             fg = fg + 1
 
+        # A blank other than SP and HTAB stays in the value, in one read and, behind
+        # more than the 8192 bytes of one read, in several.
+        val pad = "0123456789".repeat(500)
+        for padding in ["", "X-Pad-1: {pad}\r\nX-Pad-2: {pad}\r\n"]:
+            for escaped in ["%01", "%0A", "%7f"]:
+                val path = _exchange_one(listener, addr, server, "GET /ok{escaped} HTTP/1.1\r\nHost: {addr}\r\n{padding}Connection: close\r\n\r\n")
+                expect(path).to_start_with("HTTP/1.1 400 ")
+            for blank in ["\u{a0}", "\u{3000}"]:
+                val kept = _exchange_one(listener, addr, server, "POST /echo HTTP/1.1\r\nHost: {addr}\r\n{padding}X-Req-Tag: \t{blank}v{blank} \r\nConnection: close\r\n\r\n")
+                expect(kept).to_contain("X-Resp-Echo: {blank}v{blank}\r\n")
+                for field in ["Content-Length: 5{blank}", "Content-Length: {blank}5"]:
+                    val refused = _exchange_one(listener, addr, server, "POST /echo HTTP/1.1\r\nHost: {addr}\r\n{padding}{field}\r\nConnection: close\r\n\r\nhello")
+                    expect(refused).to_start_with("HTTP/1.1 400 ")
+                val host = _exchange_one(listener, addr, server, "GET /ok HTTP/1.1\r\nHost: {addr}{blank}\r\n{padding}Connection: close\r\n\r\n")
+                expect(host).to_start_with("HTTP/1.1 400 ")
+
         # Fallback-500 paths inside active session-heap write (header injection + oversized response).
         var f5 = 0
         while f5 < frag_iters:

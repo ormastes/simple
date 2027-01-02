@@ -1,7 +1,7 @@
 # codex-impl
 # Pure reverse-proxy policy helpers for the async worker.
 
-use std.common.net.http_core.{request_path_refusal, request_path_form}
+use std.common.net.http_core.{request_path_refusal, request_path_form, header_value_trim}
 use std.http_server.types.{HttpRequestData, LocationConfig, UpstreamConfig, UpstreamServer}
 use std.http_server.types.{LoadBalanceStrategy}
 
@@ -326,7 +326,7 @@ fn async_proxy_parse_header_request(data: text, peer_addr: text) -> AsyncProxyHe
             val hname = raw_line.slice(0, colon)
             if hname.trim() == "" or hname.contains(" ") or hname.contains("\t"):
                 return async_proxy_empty_header_request("malformed-header-line")
-            val hval = raw_line.slice(colon + 1, raw_line.byte_len()).trim()
+            val hval = header_value_trim(raw_line.slice(colon + 1, raw_line.byte_len()))
             headers.push((hname, hval))
         i = i + 1
     AsyncProxyHeaderRequest(
@@ -577,15 +577,18 @@ fn async_proxy_tunnel_mark_setup_sent(conn: AsyncProxyTunnelConnection,
     next.last_activity_ms = now
     next
 
+fn _proxy_token_eq(part: text, wanted: text) -> bool:
+    # The same length in bytes: to_lower() also turns U+212A into "k".
+    part.byte_len() == wanted.byte_len() and part.to_lower() == wanted
+
 fn async_proxy_header_value_has_token(value: text, token: text) -> bool:
     val wanted = token.to_lower()
-    val lower = value.to_lower()
-    val llen = lower.byte_len()
+    val llen = value.byte_len()
     var start = 0
     var i = 0
     while i <= llen:
-        if i == llen or lower.slice(i, i + 1) == ",":
-            if lower.slice(start, i).trim() == wanted:
+        if i == llen or value.byte_at(i) == 44:
+            if _proxy_token_eq(header_value_trim(value.slice(start, i)), wanted):
                 return true
             start = i + 1
         i = i + 1
@@ -593,17 +596,16 @@ fn async_proxy_header_value_has_token(value: text, token: text) -> bool:
 
 fn async_proxy_header_value_has_only_token(value: text, token: text) -> bool:
     val wanted = token.to_lower()
-    val lower = value.to_lower()
-    val llen = lower.byte_len()
+    val llen = value.byte_len()
     var found = false
     var start = 0
     var i = 0
     while i <= llen:
-        if i == llen or lower.slice(i, i + 1) == ",":
-            val part = lower.slice(start, i).trim()
+        if i == llen or value.byte_at(i) == 44:
+            val part = header_value_trim(value.slice(start, i))
             if part == "":
                 return false
-            if part != wanted:
+            if not _proxy_token_eq(part, wanted):
                 return false
             found = true
             start = i + 1
@@ -1233,10 +1235,7 @@ fn async_proxy_request_transfer_chunked(request: HttpRequestData) -> bool:
     while i < request.headers.len():
         val h = request.headers[i]
         if h.0.to_lower() == "transfer-encoding":
-            val value = h.1.to_lower().trim()
-            if value == "chunked":
-                return true
-            if async_proxy_header_value_has_token(value, "chunked"):
+            if async_proxy_header_value_has_token(h.1, "chunked"):
                 return true
         i = i + 1
     false
@@ -1257,7 +1256,7 @@ fn async_proxy_request_has_content_length(request: HttpRequestData) -> bool:
     async_proxy_request_has_header(request, "content-length")
 
 fn async_proxy_parse_nonnegative_i64(value: text) -> i64:
-    val trimmed: text = "{value.trim()}"
+    val trimmed: text = "{header_value_trim(value)}"
     if trimmed == "":
         return -1
     var out = 0
@@ -1331,11 +1330,7 @@ fn async_proxy_request_unsupported_transfer_encoding(request: HttpRequestData) -
     while i < request.headers.len():
         val h = request.headers[i]
         if h.0.to_lower() == "transfer-encoding":
-            val value = h.1.to_lower().trim()
-            if value == "chunked":
-                i = i + 1
-                continue
-            if not async_proxy_header_value_has_only_token(value, "chunked"):
+            if not async_proxy_header_value_has_only_token(h.1, "chunked"):
                 return true
         i = i + 1
     false
@@ -1641,7 +1636,7 @@ fn _proxy_collect_request_connection_tokens(headers: [(text, text)]) -> [text]:
         val h = headers[i]
         if h.0.to_lower() == "connection" and not _proxy_has_cr_lf_or_ctrl(h.1):
             for part in h.1.split(","):
-                val tok = part.trim().to_lower()
+                val tok = header_value_trim(part).to_lower()
                 if tok != "":
                     tokens.push(tok)
         i = i + 1
@@ -1901,7 +1896,7 @@ fn async_proxy_hex_value(ch: text) -> i64:
 fn async_proxy_parse_chunk_size(line: text) -> i64:
     if _proxy_has_cr_lf_or_ctrl(line):
         return -1
-    val size_text = line.split(";")[0].trim()
+    val size_text = header_value_trim(line.split(";")[0])
     if size_text == "":
         return -1
     # RFC 7230 §4.1: reject a chunk-size that does not fit i64 rather than
@@ -2299,7 +2294,7 @@ fn _proxy_collect_connection_tokens(lines: [text]) -> [text]:
             if async_proxy_header_name(line).to_lower() == "connection":
                 val value = async_proxy_header_value(line)
                 for part in value.split(","):
-                    val tok = part.trim().to_lower()
+                    val tok = header_value_trim(part).to_lower()
                     if tok != "":
                         tokens.push(tok)
         i = i + 1
