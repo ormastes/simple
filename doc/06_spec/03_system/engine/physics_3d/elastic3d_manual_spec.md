@@ -64,8 +64,13 @@ hole, or the part or a piece of it is free to move or turn. Hold it in all three
 and against turning. `lowest_frequency` answers None for the same reasons. `hold`,
 `hold_side` and `push_side` answer false for a corner, side or axis that does not exist.
 
-Blocks up to about 20 x 10 x 10 or 40 x 40 x 2 cells are solved directly. Bigger ones are solved step by
-step: slow or refused when they are thin or slender, and without `lowest_frequency`.
+Both also refuse parts so long or thin that rounding would spoil the answer: steel sheet of
+1 mm from about 1.5 m on, a rod of 0.1 m from about 100 m on. Take shorter pieces or a beam
+formula there.
+
+Blocks up to about 20 x 10 x 10 or 40 x 40 x 2 cells are solved directly, within seconds.
+Bigger ones are solved step by step: that takes up to a minute or more, refuses many thin or
+slender parts, and has no `lowest_frequency`.
 
 ## Scenarios
 
@@ -350,12 +355,16 @@ expect(beam.shift[3 * beam.corner(8, 0, 0) + 1]).to_equal(0.001)
 - A rod of 50 m and 0.1 m square, 1 N at its end: 25 mm
    - Expected: rod.settle() is true
    - Expected: near(rod.shift[3 * rod.corner(50, 1, 1) + 2], 0.025, 0.001) is true
+- Too long and thin to be worked out: refused, whichever end is held
+   - Expected: long.settle() is false
+   - Expected: long.shift[1] equals `0.0`
+   - Expected: long.lowest_frequency(7800.0).is_none() is true
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 12 lines folded for reproduction.
+Runnable source: 21 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -371,35 +380,47 @@ for axis in 0..3: rod.hold_side(ELASTIC_X_LOW, axis, 0.0)
 rod.push_side(ELASTIC_X_HIGH, 2, 1.0)
 expect(rod.settle()).to_equal(true)
 expect(near(rod.shift[3 * rod.corner(50, 1, 1) + 2], 0.025, 0.001)).to_equal(true)
+
+step("Too long and thin to be worked out: refused, whichever end is held")
+for side in [ELASTIC_X_LOW, ELASTIC_X_HIGH]:
+    val long = elastic_grid3d(40, 1, 1, 0.1, 0.0005, 0.2, 2.0e11, 0.0).unwrap()
+    for axis in 0..3: long.hold_side(side, axis, 0.0)
+    long.push_side(1 - side, 1, 0.001)
+    expect(long.settle()).to_equal(false)
+    expect(long.shift[1]).to_equal(0.0)
+    expect(long.lowest_frequency(7800.0).is_none()).to_equal(true)
 ```
 
 </details>
 
 #### notices a part that is free to swing
 
-- A block held along one edge only, as by a hinge, under its own weight
-- With {edges - 1} more points held it must be {edges == 2} that it stays
-   - Expected: door.settle() equals `edges == 2`
-   - Expected: door.lowest_frequency(7800.0).is_some() equals `edges == 2`
+- A block held along one edge only, as by a hinge, under its own weight; then also
+- at one more point. Of one material, and with a soft far end
+   - Expected: door.settle() equals `stopped`
+   - Expected: door.lowest_frequency(1000.0).is_some() equals `stopped`
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 10 lines folded for reproduction.
+Runnable source: 13 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-step("A block held along one edge only, as by a hinge, under its own weight")
-for edges in 1..3:
-    val door = elastic_grid3d(1, 1, 1, 0.1, 0.07, 0.05, 2.0e11, 0.3).unwrap()
-    for k in 0..2:
-        for axis in 0..3: door.hold(door.corner(0, 0, k), axis, 0.0)
-    if edges == 2: door.hold(door.corner(1, 0, 0), 1, 0.0)
-    door.add_weight(7800.0, 0.0, -9.81, 0.0)
-    step("With {edges - 1} more points held it must be {edges == 2} that it stays")
-    expect(door.settle()).to_equal(edges == 2)
-    expect(door.lowest_frequency(7800.0).is_some()).to_equal(edges == 2)
+step("A block held along one edge only, as by a hinge, under its own weight; then also")
+step("at one more point. Of one material, and with a soft far end")
+for soft in [1.0, 100.0, 200000.0]:
+    for count in 1..4:
+        for stopped in [false, true]:
+            val door = elastic_grid3d(count, 1, 1, 0.1, 0.03, 0.05, 2.0e11, 0.3).unwrap()
+            if count > 1: door.young[count - 1] = 2.0e11 / soft
+            for k in 0..2:
+                for axis in 0..3: door.hold(door.corner(0, 0, k), axis, 0.0)
+            if stopped: door.hold(door.corner(1, 0, 0), 1, 0.0)
+            door.add_weight(1000.0, 0.0, -9.81, 0.0)
+            expect(door.settle()).to_equal(stopped)
+            expect(door.lowest_frequency(1000.0).is_some()).to_equal(stopped)
 ```
 
 </details>

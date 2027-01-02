@@ -220,7 +220,9 @@ Template: `.spipe/spipe/doc/00_llm_process/template/feature_skill.md`
   too stiff. Keep `elastic_cell` exact for constant stress: the rod and shear cases check it.
 - Solved directly (`factor`, `find_line`) up to `MAX_BAND_WORK`, by conjugate gradients
   above it. Gradients alone called a hinged, swinging block solved and refused sheet metal.
-  The number of negative pivots proves that no lower frequency exists; inverse iteration
+  The number of negative pivots shows whether a lower frequency exists; inverse iteration
   alone found a wrong mode.
+- `is_sure` refuses answers that rounding decides (swinging parts, very long or thin ones).
+  A limit on single pivots was not enough: steel with a rubber end still swung.
 - Gel and rubber under large strain need another material law; this solver does not do them.
 - Manual and cases: `test/03_system/engine/physics_3d/elastic3d_manual_spec.spl`.
