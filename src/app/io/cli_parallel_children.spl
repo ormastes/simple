@@ -21,6 +21,10 @@ use std.nogc_sync_mut.io_runtime.{time_now_monotonic_ms}
 # a wide margin for large inputs).
 val CLI_CHILD_RSS_ESTIMATE_KB: i64 = 524288
 val CLI_CHILD_POLL_MS: i64 = 1
+val CLI_TIMEOUT_KILL_GRACE_S: i64 = 1
+val CLI_TIMEOUT_KILL_GRACE_MS: i64 = 1000
+val CLI_TIMEOUT_CLOCK_SLACK_MS: i64 = 50
+val CLI_TIMEOUT_MAX_LIMIT_S: i64 = 9223372036854775
 
 struct CliChildBudget:
     max_workers: i64
@@ -33,6 +37,9 @@ struct CliChildResult:
     stderr: text
     exit: i64
     spawned: bool
+    timed_out: bool
+    forced_timeout_kill: bool
+    elapsed_ms: i64
 
 # `--jobs N` / `--jobs=N` -> N (0 when absent or not a positive integer).
 # `bad` is true when the flag is present with an invalid value.
@@ -174,6 +181,60 @@ fn cli_child_duration(child_s: i64, remaining_ms: i64) -> text:
     val pad = if ms < 10: "00" elif ms < 100: "0" else: ""
     "{secs}.{pad}{ms}"
 
+# Effective child timeout limit in milliseconds, matching cli_child_duration.
+# reason: CLI supervisor timeout arithmetic operates on scalar millisecond bounds
+@allow(primitive_api)
+pub fn cli_child_limit_ms(child_s: i64, remaining_ms: i64) -> i64:
+    if remaining_ms <= 0 or (child_s > 0 and child_s <= remaining_ms / 1000):
+        if child_s <= 0:
+            return 0
+        if child_s > CLI_TIMEOUT_MAX_LIMIT_S:
+            return CLI_TIMEOUT_MAX_LIMIT_S * 1000
+        return child_s * 1000
+    remaining_ms
+
+# Distinguish forced timeout SIGKILL cleanup (`timeout -k <grace>` -> exit 137)
+# from unrelated hard failures (OOM kill or external `kill -9` -> exit 137).
+# Exit 137 counts as forced timeout cleanup ONLY when `/usr/bin/timeout -k`
+# was active with positive child limit and kill grace, AND the child actually
+# ran through the limit + kill-grace window.
+# reason: pure timeout exit-code classifier operating on scalar exit/duration inputs
+@allow(primitive_api)
+pub fn cli_child_is_forced_timeout_kill_v1(
+    exit_code: i64,
+    has_timeout: bool,
+    child_limit_ms: i64,
+    kill_after_ms: i64,
+    elapsed_ms: i64
+) -> bool:
+    if exit_code != 137 or not has_timeout or child_limit_ms <= 0 or kill_after_ms <= 0:
+        return false
+    val max_i64: i64 = 9223372036854775807
+    if child_limit_ms > max_i64 - kill_after_ms:
+        return false
+    val total_window_ms = child_limit_ms + kill_after_ms
+    val slack = if total_window_ms > CLI_TIMEOUT_CLOCK_SLACK_MS: CLI_TIMEOUT_CLOCK_SLACK_MS else: 0
+    elapsed_ms >= total_window_ms - slack
+
+# Classify whether a child result represents a supervisor-enforced timeout
+# (unstarted deadline-expired 124, supervised exit 124, or forced timeout
+# cleanup 137). Never treats arbitrary SIGKILL (137) or SIGTERM (143) as timeout.
+# reason: pure timeout exit-code classifier operating on scalar exit/duration inputs
+@allow(primitive_api)
+pub fn cli_child_is_timeout_v1(
+    exit_code: i64,
+    spawned: bool,
+    has_timeout: bool,
+    child_limit_ms: i64,
+    kill_after_ms: i64,
+    elapsed_ms: i64
+) -> bool:
+    if not spawned:
+        return exit_code == 124
+    if exit_code == 124 and has_timeout:
+        return true
+    cli_child_is_forced_timeout_kill_v1(exit_code, has_timeout, child_limit_ms, kill_after_ms, elapsed_ms)
+
 # A wall budget applies to the entire queue, including time spent waiting
 # for slots. An expired slot retains its index without launching a process.
 pub fn cli_run_children_bounded(exe: text, argvs: [[text]], budget: CliChildBudget) -> [CliChildResult]:
@@ -190,13 +251,21 @@ pub fn cli_run_children_bounded(exe: text, argvs: [[text]], budget: CliChildBudg
     var outs: [text] = []
     var errs: [text] = []
     var done: [bool] = []
+    var launch_ms: [i64] = []
+    var limit_ms: [i64] = []
+    var kill_after_ms: [i64] = []
     var i = 0
     while i < n:
-        results.push(CliChildResult(stdout: "", stderr: "", exit: -1, spawned: false))
+        results.push(CliChildResult(
+            stdout: "", stderr: "", exit: -1, spawned: false,
+            timed_out: false, forced_timeout_kill: false, elapsed_ms: 0))
         pids.push(0)
         outs.push("{tmp}/simple_cli_fan_{stamp}_{i}.out")
         errs.push("{tmp}/simple_cli_fan_{stamp}_{i}.err")
         done.push(false)
+        launch_ms.push(0)
+        limit_ms.push(0)
+        kill_after_ms.push(0)
         i = i + 1
     val cap = if max_workers < 1: 1 else: max_workers
     var next = 0
@@ -211,21 +280,30 @@ pub fn cli_run_children_bounded(exe: text, argvs: [[text]], budget: CliChildBudg
             if wall_ms > 0:
                 remaining_ms = wall_ms - (time_now_monotonic_ms() - started_ms)
                 if remaining_ms <= 0 or not has_timeout:
-                    results[next] = CliChildResult(stdout: "", stderr: "", exit: 124, spawned: false)
+                    results[next] = CliChildResult(
+                        stdout: "", stderr: "", exit: 124, spawned: false,
+                        timed_out: true, forced_timeout_kill: false, elapsed_ms: 0)
                     done[next] = true
                     finished = finished + 1
                     next = next + 1
                     continue
+            var slot_limit_ms: i64 = 0
+            var slot_kill_ms: i64 = 0
             if has_timeout:
                 sh_args.push("/usr/bin/timeout")
                 if wall_ms > 0:
                     # Allow cleanup after TERM, but a stalled child cannot hold the queue forever.
                     sh_args.push("-k")
-                    sh_args.push("1")
+                    sh_args.push(CLI_TIMEOUT_KILL_GRACE_S.to_text())
+                    slot_kill_ms = CLI_TIMEOUT_KILL_GRACE_MS
                 sh_args.push(cli_child_duration(child_s, remaining_ms))
+                slot_limit_ms = cli_child_limit_ms(child_s, remaining_ms)
             sh_args.push(exe)
             for a in argvs[next]:
                 sh_args.push(a)
+            launch_ms[next] = time_now_monotonic_ms()
+            limit_ms[next] = slot_limit_ms
+            kill_after_ms[next] = slot_kill_ms
             val pid = process_spawn_async("sh", sh_args)
             if pid > 0:
                 pids[next] = pid
@@ -245,6 +323,12 @@ pub fn cli_run_children_bounded(exe: text, argvs: [[text]], budget: CliChildBudg
                     finished = finished + 1
                     running = running - 1
                     reaped = true
+                    val reap_ms = time_now_monotonic_ms()
+                    val elapsed = if reap_ms >= launch_ms[k]: reap_ms - launch_ms[k] else: 0
+                    val forced_kill = cli_child_is_forced_timeout_kill_v1(
+                        code, has_timeout, limit_ms[k], kill_after_ms[k], elapsed)
+                    val is_to = cli_child_is_timeout_v1(
+                        code, true, has_timeout, limit_ms[k], kill_after_ms[k], elapsed)
                     var so = ""
                     var se = ""
                     if file_exists(outs[k]):
@@ -253,7 +337,9 @@ pub fn cli_run_children_bounded(exe: text, argvs: [[text]], budget: CliChildBudg
                     if file_exists(errs[k]):
                         se = file_read(errs[k])
                         file_delete(errs[k])
-                    results[k] = CliChildResult(stdout: so, stderr: cli_strip_gc_warnings(se), exit: code, spawned: true)
+                    results[k] = CliChildResult(
+                        stdout: so, stderr: cli_strip_gc_warnings(se), exit: code, spawned: true,
+                        timed_out: is_to, forced_timeout_kill: forced_kill, elapsed_ms: elapsed)
             k = k + 1
         if reaped:
             idle_rounds = 0
