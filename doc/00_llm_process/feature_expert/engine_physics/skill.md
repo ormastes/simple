@@ -78,7 +78,7 @@ hardening — physics items in the phased plan below.
 - Joints that share a moving body are one group, solved at once in `linked_rows3d.spl`
   (LU in the envelope; rows are objects, since arrays of numbers were read 5 times
   slower). A joint alone keeps the path of its own, as do groups over `MAX_ENTRIES`
-  (a hub with about 30 arms): what this list says of passes, `hold_drive`, `grip` and
+  (a hub with about 40 hinges or 65 balls): what this list says of passes, `hold_drive`, `grip` and
   `closed_rate` holds for those only.
 - In a group the matrix is J(new) W J(old)^T and is made anew in every pass; made once
   it blows chains up. Motors and stops are its last row. At its limit one becomes
