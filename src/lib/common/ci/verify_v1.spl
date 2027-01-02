@@ -1,0 +1,104 @@
+"""Offline verifier for signed CI results. It reads no clock, file or network.
+
+The caller supplies the installed trust bundle, the time, and the job it asked
+for. An offline check cannot detect a replay by itself: only the caller knows
+which job, attempt, nonce and revision it expects.
+
+The verdict keeps three questions apart. `Refused`: the bundle is not an
+authentic result for this job. `Ineligible`: the trusted key signed it, but it
+must not decide anything now. `AuthenticPass` and `AuthenticFail`: the tests'
+own outcome. Only `AuthenticPass` may open a gate.
+"""
+
+use std.common.binary_inspect.{hex_to_bytes}
+use std.common.crypto.ed25519.{pure_ed25519_verify}
+use std.common.contracts.ci.record_v1.{CiTimeMsV1, CiGenerationV1, CiAttemptV1}
+use std.common.contracts.ci.result_v1.{
+    CIResultV1, CiOutcomeV1, CI_PURPOSE_RESULT_CENTRAL_V1, CI_RESULT_PAYLOAD_TYPE_V1,
+    ci_result_decode_v1, ci_signed_result_decode_v1, ci_signing_bytes_v1
+}
+use std.common.contracts.ci.trust_bundle_v1.{
+    CiTrustBundleV1, CiTrustKeyV1, CiKeyStatusV1, ci_trust_bundle_decode_v1
+}
+
+pub struct CiExpectationV1:
+    project: text
+    job_id: text
+    attempt: CiAttemptV1
+    nonce: text
+    revision: text
+    # The newest trust generation the caller has seen; at least 1.
+    min_trust_generation: CiGenerationV1
+
+pub enum CiVerificationV1:
+    AuthenticPass(result: CIResultV1)
+    AuthenticFail(result: CIResultV1)
+    Ineligible(result: CIResultV1, reason: text)
+    Refused(reason: text)
+
+pub fn ci_verify_result_v1(signed_result: [u8], trust_bundle: [u8], expected: CiExpectationV1,
+                           now: CiTimeMsV1) -> CiVerificationV1:
+    if expected.min_trust_generation.value < 1:
+        return CiVerificationV1.Refused("CI_VERIFY_EXPECTATION_INVALID")
+    val trust = match ci_trust_bundle_decode_v1(trust_bundle):
+        case Ok(bundle): bundle
+        case Err(_): return CiVerificationV1.Refused("CI_VERIFY_TRUST_INVALID")
+    val authentic = match authenticate(signed_result, trust):
+        case Ok(found): found
+        case Err(reason): return CiVerificationV1.Refused(reason)
+    val result = authentic.0
+    val mismatch = binding_error(result, trust, expected)
+    if mismatch != "": return CiVerificationV1.Refused(mismatch)
+    val stale = eligibility_error(result, authentic.1, trust, expected.min_trust_generation, now)
+    if stale != "": return CiVerificationV1.Ineligible(result, stale)
+    match result.outcome:
+        case CiOutcomeV1.Pass: CiVerificationV1.AuthenticPass(result)
+        case CiOutcomeV1.Fail: CiVerificationV1.AuthenticFail(result)
+
+# The payload is not parsed before its signature holds. The envelope key ID is
+# only a lookup hint; the signed fields must name the same key.
+fn authenticate(signed_result: [u8], trust: CiTrustBundleV1) -> Result<(CIResultV1, CiTrustKeyV1), text>:
+    val envelope = ci_signed_result_decode_v1(signed_result)?
+    for key in trust.keys:
+        if key.key_id != envelope.key_id: continue
+        if key.purpose != CI_PURPOSE_RESULT_CENTRAL_V1: return Err("CI_VERIFY_KEY_PURPOSE")
+        val signed = ci_signing_bytes_v1(CI_RESULT_PAYLOAD_TYPE_V1, envelope.payload)
+        if not pure_ed25519_verify(hex_u8(key.public_key_hex), signed, hex_u8(envelope.signature_hex)):
+            return Err("CI_VERIFY_SIGNATURE_INVALID")
+        val result = ci_result_decode_v1(envelope.payload)?
+        if result.key_id != key.key_id or result.key_generation.value != key.key_generation.value or
+                result.signer_host_id != key.signer_host_id:
+            return Err("CI_VERIFY_KEY_BINDING")
+        return Ok((result, key))
+    Err("CI_VERIFY_KEY_UNKNOWN")
+
+fn binding_error(result: CIResultV1, trust: CiTrustBundleV1, expected: CiExpectationV1) -> text:
+    if result.realm != trust.realm: return "CI_VERIFY_REALM_MISMATCH"
+    if result.project != expected.project: return "CI_VERIFY_PROJECT_MISMATCH"
+    if result.job_id != expected.job_id: return "CI_VERIFY_JOB_MISMATCH"
+    if result.attempt.value != expected.attempt.value: return "CI_VERIFY_ATTEMPT_MISMATCH"
+    if result.nonce != expected.nonce: return "CI_VERIFY_NONCE_MISMATCH"
+    if result.revision != expected.revision: return "CI_VERIFY_REVISION_MISMATCH"
+    ""
+
+fn eligibility_error(result: CIResultV1, key: CiTrustKeyV1, trust: CiTrustBundleV1,
+                     min_trust_generation: CiGenerationV1, now: CiTimeMsV1) -> text:
+    # A signing time cannot prove that a signature precedes the revocation, so
+    # a revoked key makes every result it signed ineligible.
+    match key.status:
+        case CiKeyStatusV1.Revoked: return "CI_VERIFY_KEY_REVOKED"
+        case CiKeyStatusV1.Retired: return "CI_VERIFY_KEY_RETIRED"
+        case CiKeyStatusV1.Active: pass
+    if trust.generation.value < min_trust_generation.value or
+            trust.generation.value < result.trust_generation.value:
+        return "CI_VERIFY_TRUST_STALE"
+    if now.value < trust.issued_at_ms.value or now.value >= trust.expires_at_ms.value: return "CI_VERIFY_TRUST_NOT_VALID"
+    if now.value < result.signed_at_ms.value: return "CI_VERIFY_RESULT_NOT_YET_VALID"
+    if now.value >= result.expires_at_ms.value: return "CI_VERIFY_RESULT_EXPIRED"
+    if result.signed_at_ms.value < key.not_before_ms.value or now.value >= key.not_after_ms.value: return "CI_VERIFY_KEY_NOT_VALID"
+    ""
+
+fn hex_u8(hex: text) -> [u8]:
+    var out: [u8] = []
+    for b in hex_to_bytes(hex): out.push(b as u8)
+    out
