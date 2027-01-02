@@ -14,6 +14,11 @@ worker orchestration, and the `ormastes/simply` release-tag CI status receiver.
   - `src/app/ci/execution_receipt_v1.spl` — `ExecutionReceiptV1` wrapping `RunReceiptV1`/`JobReceiptV1`, `validate_signing_state_v1` (`unsigned` only; a caller cannot claim `advisory-1a`), fail-closed KMS/SCI request check (digest only: `verify-receipt` prints `status: digest-consistent`, `signature: none`), `SimplyTagEventV1` matching `ormastes/simply#51`.
   - `src/app/ci/server_v1.spl` and `src/app/ci/main.spl` — CLI (`validate-policy`, `plan-pr`, `slot-status`, `slot-acquire`, `slot-release`, `select-tag`, `verify-receipt`, `emit-simply-event`, `run-pipeline`).
   - `test/01_unit/app/ci/ci_server_v1_spec.spl` — 14/14 PASS on `rc-1.0.0-rc.86` (`windows-x86_64`).
+- **Signed CI result records (format only; nothing in this repository signs them yet):**
+  - `src/lib/common/contracts/ci/record_v1.spl` — one strict canonical SDN mapping per record: exact fields, no unknown field, bytes equal their re-encoding, 64 KiB limit.
+  - `src/lib/common/contracts/ci/result_v1.spl` — `CIResultV1` (pass or fail, mode `central` only), its signed envelope, and the DSSE pre-authentication bytes that are signed.
+  - `src/lib/common/contracts/ci/trust_bundle_v1.spl` — `CiTrustBundleV1`: installed public keys with one purpose each, status, generation and validity.
+  - `test/fixtures/ci/signed_result_fixture_v1.spl` — golden bytes made outside Simple with the published RFC 8032 keys. Test only.
 - **4-set Cache Gateway (PR #22861, `c30f4eb5c35c`):**
   - `src/app/cache_gateway/{gateway,sets,publish,request,main}.spl` — retained sets `main_1`/`main_2`/`release_1`/`release_2`, atomic swap, rollback, active-reader lease protection, fail-closed GC, branch TTL pruning, Mode A publish.
   - `scripts/ci/cache-{preflight,publish-main,promote}.shs`.
