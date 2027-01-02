@@ -11,6 +11,7 @@ released with its elements.
 # @tag: unit, compiler, mir, memory
 
 use std.spec.{describe, it, expect}
+use std.io_runtime.{env_set}
 use test.helpers.native_program_run.{native_program_output}
 
 val TAIL_RECORD_PROGRAM = r"""struct T:
@@ -90,6 +91,126 @@ fn main() -> i64:
     0
 """
 
+val NON_STRUCT_RETURN_RECORD_PROGRAM = r"""trait Label:
+    fn label_a() -> i64
+    fn label_t() -> text
+
+struct T:
+    a: i64
+    t: text
+
+impl Label for T:
+    fn label_a() -> i64: self.a
+    fn label_t() -> text: self.t
+
+struct P:
+    x: i64
+    y: i64
+
+struct Q:
+    items: [T]
+    d: Dict<text, T>
+
+fn mt(k: i64) -> T: T(a: k, t: "t{k}")
+
+fn pad(k: i64) -> i64:
+    var ts: [T] = []
+    for i in 0..8:
+        ts.push(T(a: 700 + i + k, t: "pad{i}"))
+    var ps: [P] = []
+    for i in 0..8:
+        ps.push(P(x: 600 + i, y: k))
+    ts[1].a + ps[1].x
+
+fn opt_arr(k: i64) -> T?:
+    var xs: [T] = [mt(k), mt(k + 1)]
+    return xs[0]
+
+fn opt_arr_early(k: i64, f: bool) -> T?:
+    var xs: [T] = [mt(k), mt(k + 1)]
+    if f:
+        return xs[0]
+    return xs[1]
+
+fn opt_dict(k: i64) -> T?:
+    var d: Dict<text, T> = {}
+    d["x"] = mt(k + 10)
+    return d["x"]
+
+fn tr_arr(k: i64) -> Label:
+    var xs: [T] = [mt(k + 20), mt(k + 21)]
+    return xs[0]
+
+fn tr_dict(k: i64) -> Label:
+    var d: Dict<text, T> = {}
+    d["x"] = mt(k + 30)
+    return d["x"]
+
+fn local_tr_let(k: i64) -> text:
+    var xs: [T] = [mt(k + 40)]
+    val tr: Label = xs[0]
+    xs[0] = mt(999)
+    xs.clear()
+    val z = pad(k)
+    "{tr.label_a()}:{tr.label_t()}:{z}"
+
+fn deep_opt_arr(p: Q) -> T?:
+    var q = Q(items: [mt(0)], d: {"x": mt(0)})
+    q = p
+    return q.items[0]
+
+fn deep_opt_dict(p: Q) -> T?:
+    var q = Q(items: [mt(0)], d: {"x": mt(0)})
+    q = p
+    return q.d["x"]
+
+fn deep_tail_arr(p: Q) -> T:
+    var q = Q(items: [mt(0)], d: {"x": mt(0)})
+    q = p
+    q.items[0]
+
+fn deep_tail_dict(p: Q) -> T:
+    var q = Q(items: [mt(0)], d: {"x": mt(0)})
+    q = p
+    q.d["x"]
+
+fn deep_tr_arr(p: Q) -> Label:
+    var q = Q(items: [mt(0)], d: {"x": mt(0)})
+    q = p
+    return q.items[0]
+
+fn deep_concrete_ret_arr(p: Q) -> T:
+    var q = Q(items: [mt(0)], d: {"x": mt(0)})
+    q = p
+    return q.items[0]
+
+fn main() -> i64:
+    for k in 1..4:
+        val oa_opt = opt_arr(k)
+        val ob_opt = opt_arr_early(k, k == 2)
+        val od_opt = opt_dict(k)
+        val ta = tr_arr(k)
+        val td = tr_dict(k)
+        val tl = local_tr_let(k)
+        val seed = Q(items: [mt(k + 50), mt(k + 70)], d: {"x": mt(k + 60)})
+        val dqa_opt = deep_opt_arr(seed)
+        val dqd_opt = deep_opt_dict(seed)
+        val dta = deep_tail_arr(seed)
+        val dtd = deep_tail_dict(seed)
+        val dtra = deep_tr_arr(seed)
+        val dcra = deep_concrete_ret_arr(seed)
+        val z = pad(k)
+        val oa = oa_opt ?? mt(-1)
+        val ob = ob_opt ?? mt(-1)
+        val od = od_opt ?? mt(-1)
+        val dqa = dqa_opt ?? mt(-1)
+        val dqd = dqd_opt ?? mt(-1)
+        print "opt{k}: {oa.a} {oa.t} {ob.a} {ob.t} {od.a} {od.t}"
+        print "tr{k}: {ta.label_a()} {ta.label_t()} {td.label_a()} {td.label_t()} {tl}"
+        print "deep{k}: {dqa.a} {dqa.t} {dqd.a} {dqd.t} {dta.a} {dta.t} {dtd.a} {dtd.t} {dtra.label_a()} {dtra.label_t()} {dcra.a} {dcra.t} {z}"
+    0
+"""
+
 describe "A record read from a local container as the tail value":
     it "keeps its fields after the container is gone":
         val out = native_program_output(TAIL_RECORD_PROGRAM, "returned_container_tail_record")
@@ -99,3 +220,17 @@ describe "A record read from a local container as the tail value":
         expect(out).to_contain("2 t2 2 t2 3 2 3 2 t3 t2 t3 1304\n")
         expect(out).to_contain("3 t3 4 t4 4 t4 3 t3 3 t3\n")
         expect(out).to_contain("4 t4 5 t5 4 2 4 2 t4 t3 t4 1305\n")
+
+    it "keeps its fields on explicit return through optional, trait, and #deep4 field containers":
+        env_set("SIMPLE_MEM_HARDEN", "1")
+        val out = native_program_output(NON_STRUCT_RETURN_RECORD_PROGRAM, "returned_container_non_struct_ret")
+        expect(out).to_contain("opt1: 1 t1 2 t2 11 t11\n")
+        expect(out).to_contain("tr1: 21 t21 31 t31 41:t41:1303\n")
+        expect(out).to_contain("deep1: 51 t51 61 t61 51 t51 61 t61 51 t51 51 t51 1303\n")
+        expect(out).to_contain("opt2: 2 t2 2 t2 12 t12\n")
+        expect(out).to_contain("tr2: 22 t22 32 t32 42:t42:1304\n")
+        expect(out).to_contain("deep2: 52 t52 62 t62 52 t52 62 t62 52 t52 52 t52 1304\n")
+        expect(out).to_contain("opt3: 3 t3 4 t4 13 t13\n")
+        expect(out).to_contain("tr3: 23 t23 33 t33 43:t43:1305\n")
+        expect(out).to_contain("deep3: 53 t53 63 t63 53 t53 63 t63 53 t53 53 t53 1305\n")
+
