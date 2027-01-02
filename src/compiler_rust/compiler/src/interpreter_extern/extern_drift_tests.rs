@@ -465,7 +465,7 @@ fn posix_abi_serves_path_identity_externs() {
             "{name} must be served by posix_abi on Linux only"
         );
     }
-    for name in ["_NSGetExecutablePath", "proc_listallpids", "proc_pidinfo"] {
+    for name in ["_NSGetExecutablePath", "proc_listallpids", "proc_pidinfo", "proc_pid_rusage"] {
         assert_eq!(
             super::posix_abi::is_supported_name(name),
             cfg!(target_os = "macos"),

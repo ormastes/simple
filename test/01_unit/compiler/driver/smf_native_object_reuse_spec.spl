@@ -1,0 +1,328 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/80.driver/driver_build/smf_object_spool_v1.spl 0%
+# @cover src/compiler/80.driver/driver_build/smf_staged_parts_v1.spl 0%
+# @cover src/compiler/80.driver/driver_aot_smf_output.spl 0%
+"""
+# Zero-duplicate native `.o` reuse in OutputFormat.Both (`emit_both_smf_half_v1`)
+
+**Category:** Compiler / driver / performance (Wave Opt-3 P2c)
+
+## Purpose and Audience
+
+In `OutputFormat.Both`, `compile_to_native` emits (or cache-hits) a verified
+native `.o` per module before `emit_both_smf_half_v1` / `smf_record_module_parts_v1`
+packages the SMF sidecar. Previously, `_smf_record_module_parts_inner_v1`
+re-compiled every module through `compile_module_for_smf_part_scoped_v1` (spawning
+`clang`/`llc` and `nm` a second time). Now it reuses eligible native `.o` files
+on disk by borrowed reference through `smf_object_spool_put_ref_v1`.
+
+## Expected Outcome
+
+- Eligibility predicate admits standard `OutputFormat.Both` lanes and refuses
+  incompatible configurations (non-Both, opt-out knob, empty bootstrap stub,
+  non-empty `SIMPLE_NATIVE_CPU`, external backend plugin, thin/full LTO, custom
+  native backend).
+- Borrowed spool references keep `live_bytes == 0`, copy zero bytes to disk,
+  read back identically to owned spool entries, and are preserved on release.
+- `CompilerDriver.smf_record_module_parts_v1` reuses an existing native `.o`
+  without invoking backend codegen, produces byte-identical SMF output via
+  `collect_smf_bytes()`, preserves the native `.o` file after spool release,
+  and falls back cleanly when no valid native `.o` is available.
+"""
+use std.spec.step
+use std.spec.{describe, it, expect}
+use std.io_runtime.{dir_create_all, file_exists, file_write_bytes, file_delete}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.common.driver_core_modes.{driver_output_format_both, driver_output_format_native, driver_output_format_smf}
+use compiler.driver.driver_compiler_type.{CompilerDriver}
+use compiler.driver.driver_aot_smf_output.*
+use compiler.driver.driver_empty_object.{driver_empty_object_bytes, driver_empty_object_target}
+use compiler.driver.driver_build.native_staged_codegen.{NativeStagedCodegenStateV1}
+use compiler.driver.driver_build.smf_staged_parts_v1.{
+    SmfNativeObjectReuseContextV1, smf_native_object_reuse_eligible_v1,
+    smf_native_object_reuse_refusal_v1}
+use compiler.driver.driver_build.smf_object_spool_v1.{
+    smf_object_spool_begin_v1, smf_object_spool_put_v1, smf_object_spool_put_ref_v1,
+    smf_object_spool_get_v1, smf_object_spool_assemble_v1, smf_object_spool_release_v1,
+    smf_object_spool_count_v1, smf_object_spool_is_borrowed_v1}
+use compiler.mir.mir_instruction_graph.{MirModule}
+
+fn _reuse_tmp_dir(tag: text) -> text:
+    "build/tmp/smf_native_object_reuse_spec/{tag}"
+
+fn _default_reuse_ctx() -> SmfNativeObjectReuseContextV1:
+    SmfNativeObjectReuseContextV1(
+        output_format: driver_output_format_both(),
+        emit_smf_env: "",
+        effective_backend: "llvm",
+        ctx_native_target: "",
+        opt_native_target: "",
+        native_target_env: "",
+        native_cpu: "",
+        lto_mode: "off",
+        lto_env: "",
+        backend_plugin_path: "",
+        bootstrap_empty_native_obj: "",
+        reuse_knob: ""
+    )
+
+fn _empty_mir(name: text) -> MirModule:
+    MirModule(name, {}, {}, {}, {}, [], [], [], [], None, false)
+
+fn _valid_elf_object_bytes(sym: text) -> [u8]:
+    val target = driver_empty_object_target("x86_64-unknown-linux-gnu", "linux", "x86_64")
+    val maybe = driver_empty_object_bytes(target, sym)
+    maybe.unwrap()
+
+describe "SMF native object reuse eligibility policy":
+    it "admits standard OutputFormat.Both builds on llvm, llvm-lib, and cranelift":
+        # @req REQ-SSPEC-COMPILER
+        step("verify standard Both configurations are eligible")
+        val llvm_ctx = _default_reuse_ctx()
+        expect(smf_native_object_reuse_eligible_v1(llvm_ctx)).to_equal(true)
+
+        var llvmlib_ctx = _default_reuse_ctx()
+        llvmlib_ctx.effective_backend = "llvm-lib"
+        expect(smf_native_object_reuse_eligible_v1(llvmlib_ctx)).to_equal(true)
+
+        var cranelift_ctx = _default_reuse_ctx()
+        cranelift_ctx.effective_backend = "cranelift"
+        expect(smf_native_object_reuse_eligible_v1(cranelift_ctx)).to_equal(true)
+
+        var matched_cross_ctx = _default_reuse_ctx()
+        matched_cross_ctx.ctx_native_target = "x86_64-unknown-linux-gnu"
+        matched_cross_ctx.opt_native_target = "x86_64-unknown-linux-gnu"
+        matched_cross_ctx.native_target_env = "x86_64-unknown-linux-gnu"
+        expect(smf_native_object_reuse_eligible_v1(matched_cross_ctx)).to_equal(true)
+        expect(smf_native_object_reuse_refusal_v1(matched_cross_ctx)).to_equal("")
+
+    it "refuses non-Both, opt-out, LTO, custom CPU, plugin, bootstrap stub, and native backend":
+        # @req REQ-SSPEC-COMPILER
+        step("verify every incompatible configuration fails closed to fallback compile")
+        var non_both = _default_reuse_ctx()
+        non_both.output_format = driver_output_format_native()
+        expect(smf_native_object_reuse_eligible_v1(non_both)).to_equal(false)
+        expect(smf_native_object_reuse_refusal_v1(non_both)).to_equal("output-format-not-both")
+
+        var smf_only = _default_reuse_ctx()
+        smf_only.output_format = driver_output_format_smf()
+        smf_only.emit_smf_env = "1"
+        expect(smf_native_object_reuse_eligible_v1(smf_only)).to_equal(false)
+
+        var opted_out = _default_reuse_ctx()
+        opted_out.reuse_knob = "0"
+        expect(smf_native_object_reuse_eligible_v1(opted_out)).to_equal(false)
+        expect(smf_native_object_reuse_refusal_v1(opted_out)).to_equal("opt-out-env")
+
+        var empty_stub = _default_reuse_ctx()
+        empty_stub.bootstrap_empty_native_obj = "1"
+        expect(smf_native_object_reuse_eligible_v1(empty_stub)).to_equal(false)
+        expect(smf_native_object_reuse_refusal_v1(empty_stub)).to_equal("bootstrap-empty-native-obj")
+
+        var custom_cpu = _default_reuse_ctx()
+        custom_cpu.native_cpu = "x86-64-v3"
+        expect(smf_native_object_reuse_eligible_v1(custom_cpu)).to_equal(false)
+        expect(smf_native_object_reuse_refusal_v1(custom_cpu)).to_equal("custom-native-cpu")
+
+        var plugin = _default_reuse_ctx()
+        plugin.backend_plugin_path = "/tmp/custom_backend.so"
+        expect(smf_native_object_reuse_eligible_v1(plugin)).to_equal(false)
+        expect(smf_native_object_reuse_refusal_v1(plugin)).to_equal("external-backend-plugin")
+
+        var thin_lto = _default_reuse_ctx()
+        thin_lto.lto_mode = "thin"
+        expect(smf_native_object_reuse_eligible_v1(thin_lto)).to_equal(false)
+        expect(smf_native_object_reuse_refusal_v1(thin_lto)).to_equal("lto-bitcode")
+
+        var full_lto_env = _default_reuse_ctx()
+        full_lto_env.lto_env = "FULL"
+        expect(smf_native_object_reuse_eligible_v1(full_lto_env)).to_equal(false)
+        expect(smf_native_object_reuse_refusal_v1(full_lto_env)).to_equal("lto-bitcode")
+
+        var native_backend = _default_reuse_ctx()
+        native_backend.effective_backend = "native"
+        expect(smf_native_object_reuse_eligible_v1(native_backend)).to_equal(false)
+        expect(smf_native_object_reuse_refusal_v1(native_backend)).to_equal("custom-native-backend")
+
+        var ctx_opt_mismatch = _default_reuse_ctx()
+        ctx_opt_mismatch.ctx_native_target = "aarch64-unknown-linux-gnu"
+        ctx_opt_mismatch.opt_native_target = "x86_64-unknown-linux-gnu"
+        ctx_opt_mismatch.native_target_env = "x86_64-unknown-linux-gnu"
+        expect(smf_native_object_reuse_eligible_v1(ctx_opt_mismatch)).to_equal(false)
+        expect(smf_native_object_reuse_refusal_v1(ctx_opt_mismatch)).to_equal("target-env-mismatch")
+
+        var unset_env_cross = _default_reuse_ctx()
+        unset_env_cross.ctx_native_target = "x86_64-unknown-linux-gnu"
+        unset_env_cross.opt_native_target = "x86_64-unknown-linux-gnu"
+        unset_env_cross.native_target_env = ""
+        expect(smf_native_object_reuse_eligible_v1(unset_env_cross)).to_equal(false)
+        expect(smf_native_object_reuse_refusal_v1(unset_env_cross)).to_equal("target-env-mismatch")
+
+        var diff_env_cross = _default_reuse_ctx()
+        diff_env_cross.ctx_native_target = "x86_64-unknown-linux-gnu"
+        diff_env_cross.opt_native_target = "x86_64-unknown-linux-gnu"
+        diff_env_cross.native_target_env = "aarch64-unknown-linux-gnu"
+        expect(smf_native_object_reuse_eligible_v1(diff_env_cross)).to_equal(false)
+        expect(smf_native_object_reuse_refusal_v1(diff_env_cross)).to_equal("target-env-mismatch")
+
+describe "SMF object spool borrowed native object references":
+    it "references existing native .o with zero copy and preserves it on release":
+        # @req REQ-SSPEC-COMPILER
+        step("stage a native object file and an owned spool entry")
+        val dir = _reuse_tmp_dir("spool_ref")
+        val _mk = dir_create_all(dir)
+        val native_obj_path = "{dir}/native_cached.o"
+        val elf_bytes = _valid_elf_object_bytes("simple_reuse_ref_sym")
+        expect(file_write_bytes(native_obj_path, elf_bytes)).to_equal(true)
+
+        var spool = smf_object_spool_begin_v1("{dir}/spool")
+        spool = smf_object_spool_put_ref_v1(spool, "mod.a", native_obj_path)
+        spool = smf_object_spool_put_v1(spool, "mod.b", elf_bytes)
+        expect(spool.error).to_equal("")
+        expect(smf_object_spool_count_v1(spool)).to_equal(2)
+        expect(smf_object_spool_is_borrowed_v1(spool, "mod.a")).to_equal(true)
+        expect(smf_object_spool_is_borrowed_v1(spool, "mod.b")).to_equal(false)
+        expect(spool.live_bytes).to_equal(0)
+
+        step("borrowed entry reads identically to owned entry")
+        val borrowed_read = smf_object_spool_get_v1(spool, "mod.a")
+        val owned_read = smf_object_spool_get_v1(spool, "mod.b")
+        expect(borrowed_read.is_ok()).to_equal(true)
+        expect(owned_read.is_ok()).to_equal(true)
+        expect(borrowed_read.unwrap()).to_equal(elf_bytes)
+        expect(borrowed_read.unwrap()).to_equal(owned_read.unwrap())
+
+        val owned_spool_path = spool.paths["mod.b"]
+        expect(file_exists(owned_spool_path)).to_equal(true)
+
+        step("release deletes owned spool files while preserving borrowed native .o")
+        spool = smf_object_spool_release_v1(spool)
+        expect(smf_object_spool_count_v1(spool)).to_equal(0)
+        expect(file_exists(native_obj_path)).to_equal(true)
+        expect(file_exists(owned_spool_path)).to_equal(false)
+        val _cleanup = file_delete(native_obj_path)
+
+    it "fails closed when borrowed path is missing or empty":
+        # @req REQ-SSPEC-COMPILER
+        val dir = _reuse_tmp_dir("spool_missing")
+        var spool = smf_object_spool_begin_v1("{dir}/spool")
+        spool = smf_object_spool_put_ref_v1(spool, "mod.missing", "{dir}/does_not_exist.o")
+        expect(spool.error.len() > 0).to_equal(true)
+        expect(smf_object_spool_assemble_v1(spool).is_err()).to_equal(true)
+
+    it "handles owned-to-borrowed and borrowed-to-owned overwrites cleanly on the same module":
+        # @req REQ-SSPEC-COMPILER
+        step("owned -> borrowed deletes the superseded owned spool file and preserves the borrowed file")
+        val dir = _reuse_tmp_dir("spool_overwrite")
+        val _mk = dir_create_all(dir)
+        val borrowed_path_a = "{dir}/native_a.o"
+        val borrowed_path_b = "{dir}/native_b.o"
+        val bytes_a = _valid_elf_object_bytes("simple_overwrite_a")
+        val bytes_b = _valid_elf_object_bytes("simple_overwrite_b_longer")
+        expect(file_write_bytes(borrowed_path_a, bytes_a)).to_equal(true)
+        expect(file_write_bytes(borrowed_path_b, bytes_b)).to_equal(true)
+
+        var spool = smf_object_spool_begin_v1("{dir}/spool")
+        spool = smf_object_spool_put_v1(spool, "mod.flip", bytes_a)
+        val first_owned_path = spool.paths["mod.flip"]
+        expect(file_exists(first_owned_path)).to_equal(true)
+        expect(smf_object_spool_is_borrowed_v1(spool, "mod.flip")).to_equal(false)
+
+        spool = smf_object_spool_put_ref_v1(spool, "mod.flip", borrowed_path_b)
+        expect(spool.error).to_equal("")
+        expect(smf_object_spool_is_borrowed_v1(spool, "mod.flip")).to_equal(true)
+        expect(spool.spooled_bytes).to_equal(bytes_b.len())
+        expect(file_exists(first_owned_path)).to_equal(false)
+        expect(smf_object_spool_get_v1(spool, "mod.flip").unwrap()).to_equal(bytes_b)
+
+        step("borrowed -> owned preserves the original borrowed file and cleans up the new owned file on release")
+        spool = smf_object_spool_put_v1(spool, "mod.flip", bytes_a)
+        val second_owned_path = spool.paths["mod.flip"]
+        expect(spool.error).to_equal("")
+        expect(smf_object_spool_is_borrowed_v1(spool, "mod.flip")).to_equal(false)
+        expect(spool.spooled_bytes).to_equal(bytes_a.len())
+        expect(file_exists(borrowed_path_b)).to_equal(true)
+        expect(file_exists(second_owned_path)).to_equal(true)
+        expect(smf_object_spool_get_v1(spool, "mod.flip").unwrap()).to_equal(bytes_a)
+
+        spool = smf_object_spool_release_v1(spool)
+        expect(file_exists(second_owned_path)).to_equal(false)
+        expect(file_exists(borrowed_path_b)).to_equal(true)
+        val _del_a = file_delete(borrowed_path_a)
+        val _del_b = file_delete(borrowed_path_b)
+
+describe "CompilerDriver zero-duplicate SMF object reuse and byte parity":
+    it "reuses native .o without invoking backend codegen and emits byte-identical SMF":
+        # @req REQ-SSPEC-COMPILER
+        step("stage a valid ELF64 relocatable object on disk")
+        val dir = _reuse_tmp_dir("driver_parity")
+        val _mk = dir_create_all(dir)
+        val native_obj_path = "{dir}/unit_native.o"
+        val elf_bytes = _valid_elf_object_bytes("simple_driver_reuse_parity_sym")
+        expect(file_write_bytes(native_obj_path, elf_bytes)).to_equal(true)
+
+        step("configure driver A with an uninvocable backend name + reusable native .o")
+        var opts_a = driver_core_compile_options_default()
+        opts_a.backend = "nonexistent-backend-must-not-run"
+        opts_a.native_target = "x86_64-unknown-linux-gnu"
+        opts_a.smf_output_mode = "object_image"
+        val driver_a = CompilerDriver.create(opts_a)
+        driver_a.native_staged_codegen = NativeStagedCodegenStateV1.begin(0)
+        driver_a.native_staged_codegen.smf_part_objects.dir = "{dir}/spool_a"
+        driver_a.ctx.mir_modules["mod.unit"] = _empty_mir("mod.unit")
+        driver_a.native_staged_codegen.smf_reusable_native_objects["mod.unit"] = native_obj_path
+
+        val record_err = driver_a.smf_record_module_parts_v1(["mod.unit"])
+        expect(record_err).to_equal("")
+        expect(driver_a.native_staged_codegen.smf_reused_native_object_names).to_equal(["mod.unit"])
+        expect(smf_object_spool_is_borrowed_v1(driver_a.native_staged_codegen.smf_part_objects, "mod.unit")).to_equal(true)
+
+        val smf_reused = driver_a.collect_smf_bytes()
+        expect(smf_reused.is_ok()).to_equal(true)
+        expect(file_exists(native_obj_path)).to_equal(true)
+
+        step("configure driver B with the same bytes spooled via the owned path")
+        var opts_b = driver_core_compile_options_default()
+        opts_b.backend = "nonexistent-backend-must-not-run"
+        opts_b.native_target = "x86_64-unknown-linux-gnu"
+        opts_b.smf_output_mode = "object_image"
+        val driver_b = CompilerDriver.create(opts_b)
+        driver_b.native_staged_codegen = NativeStagedCodegenStateV1.begin(0)
+        driver_b.native_staged_codegen.smf_part_objects.dir = "{dir}/spool_b"
+        driver_b.native_staged_codegen.smf_part_objects = smf_object_spool_put_v1(
+            driver_b.native_staged_codegen.smf_part_objects, "mod.unit", elf_bytes)
+        driver_b.native_staged_codegen.smf_part_manifests["mod.unit"] = []
+
+        val smf_owned = driver_b.collect_smf_bytes()
+        expect(smf_owned.is_ok()).to_equal(true)
+        expect(smf_reused.unwrap()).to_equal(smf_owned.unwrap())
+
+        val _cleanup = file_delete(native_obj_path)
+
+    it "falls back to scoped backend compile when reusable native .o is absent or truncated":
+        # @req REQ-SSPEC-COMPILER
+        step("missing entry and truncated <4-byte file both fall back to backend compile")
+        val dir = _reuse_tmp_dir("driver_fallback")
+        val _mk = dir_create_all(dir)
+        val tiny_path = "{dir}/tiny.o"
+        expect(file_write_bytes(tiny_path, [0x7F, 0x45])).to_equal(true)
+
+        var opts = driver_core_compile_options_default()
+        opts.backend = "nonexistent-backend-must-not-run"
+        val driver = CompilerDriver.create(opts)
+        driver.native_staged_codegen = NativeStagedCodegenStateV1.begin(0)
+        driver.native_staged_codegen.smf_part_objects.dir = "{dir}/spool_fb"
+        driver.ctx.mir_modules["mod.absent"] = _empty_mir("mod.absent")
+        driver.ctx.mir_modules["mod.tiny"] = _empty_mir("mod.tiny")
+        driver.native_staged_codegen.smf_reusable_native_objects["mod.tiny"] = tiny_path
+
+        val err_absent = driver.smf_record_module_parts_v1(["mod.absent"])
+        expect(err_absent).to_contain("PLUG-E-NOTFOUND")
+        expect(driver.native_staged_codegen.smf_reused_native_object_names.len()).to_equal(0)
+
+        val err_tiny = driver.smf_record_module_parts_v1(["mod.tiny"])
+        expect(err_tiny).to_contain("PLUG-E-NOTFOUND")
+        expect(driver.native_staged_codegen.smf_reused_native_object_names.len()).to_equal(0)
+
+        val _cleanup = file_delete(tiny_path)
