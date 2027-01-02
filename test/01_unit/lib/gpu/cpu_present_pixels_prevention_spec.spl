@@ -1,0 +1,60 @@
+# Prevention spec for rt_cpu_present_pixels_has_no_implementation_2026-12-31.
+#
+# Guards `cpu_present_pixels` dimension/buffer validation and full
+# `CpuBackend3D` create -> init -> render -> present -> shutdown lifecycle
+# against regressions and reintroduction of unbacked runtime extern symbols.
+
+use std.spec.{describe, it, expect, assert_false, assert_true, assert_equal}
+use app.io.mod.{file_read}
+use std.nogc_sync_mut.gpu.present_hooks.{cpu_present_pixels}
+use std.gc_async_mut.gpu.engine3d.backend_cpu.{CpuBackend3D}
+
+describe "cpu_present_pixels dimension validation and CpuBackend3D lifecycle (prevention)":
+
+    it "refuses empty, zero, and negative dimensions cleanly":
+        val empty: [u32] = []
+        val one: [u32] = [0xFFFFFFFFu32]
+        assert_false(cpu_present_pixels(empty, 0, 0))
+        assert_false(cpu_present_pixels(empty, 4, 4))
+        assert_false(cpu_present_pixels(one, 0, 1))
+        assert_false(cpu_present_pixels(one, 1, 0))
+        assert_false(cpu_present_pixels(one, -2, 2))
+        assert_false(cpu_present_pixels(one, 2, -2))
+        assert_false(cpu_present_pixels(one, -4, -4))
+
+    it "refuses undersized, exact, and oversized pixel buffers without panicking":
+        val small: [u32] = [1u32, 2u32]
+        val exact: [u32] = [1u32, 2u32, 3u32, 4u32]
+        val large: [u32] = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32]
+        assert_false(cpu_present_pixels(small, 2, 2))
+        assert_false(cpu_present_pixels(exact, 2, 2))
+        assert_false(cpu_present_pixels(large, 2, 2))
+
+    it "completes CpuBackend3D create/init/frame/present/shutdown lifecycle safely":
+        var cpu = CpuBackend3D.create()
+        assert_equal(cpu.name(), "cpu3d")
+        assert_false(cpu.initialized)
+        # Calling present() before init() must be safe on empty buffer.
+        cpu.present()
+        assert_true(cpu.init(4, 3))
+        assert_equal(cpu.width(), 4)
+        assert_equal(cpu.height(), 3)
+        cpu.begin_frame()
+        cpu.clear(0xFF224466u32)
+        cpu.clear_depth()
+        cpu.end_frame()
+        cpu.present()
+        val px = cpu.read_pixels()
+        assert_equal(px.len(), 12)
+        assert_equal(px[0], 0xFF224466u32)
+        assert_equal(px[11], 0xFF224466u32)
+        cpu.shutdown()
+        assert_false(cpu.initialized)
+        # Calling present() after shutdown() must also be safe.
+        cpu.present()
+
+    it "keeps backend_cpu routed through cpu_present_pixels with zero rt_cpu_present_pixels refs":
+        val backend_src = file_read("src/lib/gc_async_mut/gpu/engine3d/backend_cpu.spl")
+        expect(backend_src).to_contain(r"use std.nogc_sync_mut.gpu.present_hooks.{cpu_present_pixels}")
+        expect(backend_src).to_contain("cpu_present_pixels(self.buf, self.w, self.h)")
+        assert_false(backend_src.contains("rt_cpu_present_pixels"))
