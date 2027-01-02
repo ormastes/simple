@@ -1,0 +1,121 @@
+"""
+## Purpose and audience
+
+Reproducer specification for TODO #912: distinguishing forced `/usr/bin/timeout -k`
+cleanup (exit 137 after the child timeout + kill-grace window) from unrelated
+SIGKILL hard failures (OOM / external `kill -9` -> exit 137 before the forced-kill
+window), plus live CLI `--jobs 2 --budget-ms 1 --json` incomplete counter
+verification. Audience: CLI lint and parallel fan-out maintainers.
+"""
+# @cover src/app/io/cli_parallel_children.spl 80%
+# @cover src/app/io/cli_lint_commands.spl 80%
+# @cover src/compiler/90.tools/lint/_LintMain/legacy_adapter.spl 80%
+# @tag:linux
+# @req REQ-LINT-SCAN-001
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io_runtime.{time_now_monotonic_ms}
+use app.io.cli_ops.{cli_kernel_executable_path, _cli_process_run}
+use app.io.cli_parallel_children.{CliChildBudget, cli_run_children_bounded}
+use app.io.cli_lint_commands.{
+    cli_lint_parse_child_stats_with_timeout_v1,
+    cli_lint_evaluate_run_receipt_v1
+}
+use compiler.tools.lint.main.{LintCliPolicy}
+
+val FX_CLEAN_A = "test/01_unit/app/fixtures/lint_fanout/a_clean.spl"
+val FX_CLEAN_C = "test/01_unit/app/fixtures/lint_fanout/c_clean.spl"
+
+describe "TODO #912 forced timeout exit-137 vs hard-failure reproducer":
+    it "classifies forced timeout -k cleanup (exit 137 after grace window) as timeout, not crash":
+        # @req REQ-LINT-SCAN-001
+        step("Run a worker that ignores SIGTERM under wall_ms=200 so timeout -k 1 escalates to SIGKILL")
+        val start = time_now_monotonic_ms()
+        val runs = cli_run_children_bounded("sh", [["-c", "trap '' TERM; exec sleep 6"]], CliChildBudget(
+            max_workers: 1, started_ms: start, wall_ms: 200, child_s: 30))
+        expect(runs.len()).to_equal(1)
+        expect(runs[0].spawned).to_equal(true)
+        expect(runs[0].exit).to_equal(137)
+        expect(runs[0].forced_timeout_kill).to_equal(true)
+        expect(runs[0].timed_out).to_equal(true)
+
+        step("Parse child stats with supervisor forced_timeout_kill evidence")
+        val parsed = cli_lint_parse_child_stats_with_timeout_v1(
+            runs[0].stdout, runs[0].exit, runs[0].forced_timeout_kill)
+        expect(parsed.has_stats).to_equal(false)
+        expect(parsed.timed_out).to_equal(true)
+        expect(parsed.crashed).to_equal(false)
+        expect(parsed.failed_files).to_equal(0)
+        expect(parsed.timed_out_files).to_equal(1u32)
+        expect(parsed.budget_exhausted).to_equal(true)
+
+        step("Verify receipt evaluates forced timeout cleanup as timed_out/partial")
+        val policy = LintCliPolicy.from_args(["lint"])
+        val receipt = cli_lint_evaluate_run_receipt_v1(
+            policy, false, 1u32, 0u32, 1u32, parsed.timed_out_files, 0u32,
+            0u32, 0u32, 0u32, 0, 0, parsed.budget_exhausted, "repro:forced-137")
+        expect(receipt.completeness).to_equal("timed_out")
+        expect(receipt.status).to_equal("partial")
+        expect(receipt.timed_out_files).to_equal(1u32)
+        expect(receipt.budget_exhausted).to_equal(true)
+        expect(receipt.exit_code).to_equal(1)
+
+    it "classifies unrelated early exit-137 and OS SIGKILL (before timeout window) as hard failure":
+        # @req REQ-LINT-SCAN-001
+        step("Run a worker that exits 137 immediately well inside a 3000ms wall budget")
+        val start = time_now_monotonic_ms()
+        val runs = cli_run_children_bounded("sh", [["-c", "exit 137"]], CliChildBudget(
+            max_workers: 1, started_ms: start, wall_ms: 3000, child_s: 30))
+        expect(runs.len()).to_equal(1)
+        expect(runs[0].spawned).to_equal(true)
+        expect(runs[0].exit).to_equal(137)
+        expect(runs[0].forced_timeout_kill).to_equal(false)
+        expect(runs[0].timed_out).to_equal(false)
+
+        step("Verify real OS SIGKILL (kill -9) before timeout window is also classified as hard failure")
+        val sig_start = time_now_monotonic_ms()
+        val sig_runs = cli_run_children_bounded("sh", [["-c", "kill -9 $$"]], CliChildBudget(
+            max_workers: 1, started_ms: sig_start, wall_ms: 3000, child_s: 30))
+        expect(sig_runs.len()).to_equal(1)
+        expect(sig_runs[0].spawned).to_equal(true)
+        val is_sigkill_code = sig_runs[0].exit == 137 or sig_runs[0].exit == -137
+        expect(is_sigkill_code).to_equal(true)
+        expect(sig_runs[0].forced_timeout_kill).to_equal(false)
+        expect(sig_runs[0].timed_out).to_equal(false)
+
+        step("Parse child stats without forced_timeout_kill and verify hard-failure classification")
+        val parsed = cli_lint_parse_child_stats_with_timeout_v1(
+            runs[0].stdout, runs[0].exit, runs[0].forced_timeout_kill)
+        expect(parsed.has_stats).to_equal(false)
+        expect(parsed.timed_out).to_equal(false)
+        expect(parsed.crashed).to_equal(true)
+        expect(parsed.failed_files).to_equal(1)
+        expect(parsed.timed_out_files).to_equal(0u32)
+        expect(parsed.budget_exhausted).to_equal(false)
+
+        step("Verify receipt evaluates unrelated SIGKILL 137 as fail, never timed_out")
+        val policy = LintCliPolicy.from_args(["lint"])
+        val receipt = cli_lint_evaluate_run_receipt_v1(
+            policy, false, 1u32, 0u32, 1u32, 0u32, 1u32,
+            0u32, 0u32, 0u32, 0, 0, false, "repro:oom-137")
+        expect(receipt.completeness).to_equal("fail")
+        expect(receipt.timed_out_files).to_equal(0u32)
+        expect(receipt.exit_code).to_equal(1)
+
+    it "emits honest incomplete JSON counters for lint --jobs 2 --budget-ms 1 --json":
+        # @req REQ-LINT-SCAN-001
+        step("Invoke lint CLI with --jobs 2 --budget-ms 1 --json on two clean fixtures")
+        val (stdout, _stderr, code) = _cli_process_run(
+            cli_kernel_executable_path(),
+            ["lint", FX_CLEAN_A, FX_CLEAN_C, "--jobs", "2", "--budget-ms", "1", "--json"]
+        )
+        expect(code).to_equal(1)
+        expect(stdout).to_contain("\"type\":\"lint-summary\"")
+        expect(stdout).to_contain("\"status\":\"partial\"")
+        expect(stdout).to_contain("\"failed_files\":0")
+        expect(stdout).to_contain("\"not_linted_files\":2")
+        expect(stdout).to_contain("\"completed_files\":0")
+        expect(stdout).to_contain("\"budget_exhausted\":true")
+        val honest_completeness = stdout.contains("\"completeness\":\"incomplete\"") or stdout.contains("\"completeness\":\"timed_out\"")
+        expect(honest_completeness).to_equal(true)

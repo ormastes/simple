@@ -1,0 +1,136 @@
+"""
+## Purpose and audience
+
+Prevention specification for TODO #912: guards the boundary predicates,
+backward-compatible parser behavior, non-timeout signal exits (137 without `-k`,
+early 137 under tight budget, external SIGTERM 143, SIGSEGV 139), mixed-chunk
+receipt precedence, and source wiring in `cli_lint_commands.spl` so exit 137 is
+never blindly assumed to be a timeout. Audience: CLI lint maintainers.
+"""
+# @cover src/app/io/cli_parallel_children.spl 80%
+# @cover src/app/io/cli_lint_commands.spl 80%
+# @cover src/compiler/90.tools/lint/_LintMain/legacy_adapter.spl 80%
+# @tag:linux
+# @req REQ-LINT-SCAN-001
+
+use std.spec.*
+use std.spec.step
+use std.fs.{read_file}
+use std.nogc_sync_mut.io_runtime.{time_now_monotonic_ms}
+use app.io.cli_parallel_children.{
+    CliChildBudget, cli_run_children_bounded,
+    cli_child_limit_ms, cli_child_is_forced_timeout_kill_v1, cli_child_is_timeout_v1
+}
+use app.io.cli_lint_commands.{
+    cli_lint_parse_child_stats_v1,
+    cli_lint_parse_child_stats_with_timeout_v1,
+    cli_lint_evaluate_run_receipt_v1
+}
+use compiler.tools.lint.main.{LintCliPolicy}
+
+describe "TODO #912 forced timeout exit-137 classification prevention":
+    it "enforces exact window and supervisor preconditions for forced timeout 137":
+        # @req REQ-LINT-SCAN-001
+        step("Verify cli_child_limit_ms matches cli_child_duration capping rules")
+        expect(cli_child_limit_ms(30, 1)).to_equal(1)
+        expect(cli_child_limit_ms(30, 1250)).to_equal(1250)
+        expect(cli_child_limit_ms(1, 1250)).to_equal(1000)
+        expect(cli_child_limit_ms(30, 0)).to_equal(30000)
+        expect(cli_child_limit_ms(0, 0)).to_equal(0)
+
+        step("Reject exit 137 when timeout supervisor or -k kill-grace was inactive")
+        expect(cli_child_is_forced_timeout_kill_v1(137, false, 500, 1000, 5000)).to_equal(false)
+        expect(cli_child_is_forced_timeout_kill_v1(137, true, 500, 0, 5000)).to_equal(false)
+        expect(cli_child_is_forced_timeout_kill_v1(137, true, 0, 1000, 5000)).to_equal(false)
+
+        step("Reject exit 137 when elapsed_ms is below the child_limit_ms + kill_after_ms - slack threshold")
+        expect(cli_child_is_forced_timeout_kill_v1(137, true, 500, 1000, 10)).to_equal(false)
+        expect(cli_child_is_forced_timeout_kill_v1(137, true, 500, 1000, 500)).to_equal(false)
+        expect(cli_child_is_forced_timeout_kill_v1(137, true, 500, 1000, 1449)).to_equal(false)
+        expect(cli_child_is_forced_timeout_kill_v1(137, true, 50, 1000, 20)).to_equal(false)
+
+        step("Accept exit 137 once elapsed_ms reaches the forced timeout cleanup window")
+        expect(cli_child_is_forced_timeout_kill_v1(137, true, 500, 1000, 1450)).to_equal(true)
+        expect(cli_child_is_forced_timeout_kill_v1(137, true, 500, 1000, 1520)).to_equal(true)
+        expect(cli_child_is_forced_timeout_kill_v1(137, true, 1, 1000, 1001)).to_equal(true)
+
+        step("Never classify non-137 signals (143, 139, 1) as forced timeout kills")
+        expect(cli_child_is_forced_timeout_kill_v1(143, true, 500, 1000, 5000)).to_equal(false)
+        expect(cli_child_is_forced_timeout_kill_v1(139, true, 500, 1000, 5000)).to_equal(false)
+        expect(cli_child_is_forced_timeout_kill_v1(1, true, 500, 1000, 5000)).to_equal(false)
+        expect(cli_child_is_timeout_v1(143, true, true, 500, 1000, 5000)).to_equal(false)
+        expect(cli_child_is_timeout_v1(124, true, true, 500, 0, 500)).to_equal(true)
+        expect(cli_child_is_timeout_v1(124, true, false, 0, 0, 500)).to_equal(false)
+        expect(cli_child_is_timeout_v1(124, false, false, 0, 0, 0)).to_equal(true)
+
+    it "keeps legacy cli_lint_parse_child_stats_v1 conservative for exit 137 and non-124 signals":
+        # @req REQ-LINT-SCAN-001
+        step("Legacy 2-arg parser treats exit 137 as crash without supervisor proof")
+        val raw_137 = cli_lint_parse_child_stats_v1("", 137)
+        expect(raw_137.has_stats).to_equal(false)
+        expect(raw_137.timed_out).to_equal(false)
+        expect(raw_137.crashed).to_equal(true)
+        expect(raw_137.failed_files).to_equal(1)
+
+        step("3-arg parser ignores forced_timeout_kill=true for non-137 exits like 143 or 139")
+        val sigterm_143 = cli_lint_parse_child_stats_with_timeout_v1("", 143, true)
+        expect(sigterm_143.timed_out).to_equal(false)
+        expect(sigterm_143.crashed).to_equal(true)
+        val sigsegv_139 = cli_lint_parse_child_stats_with_timeout_v1("", 139, true)
+        expect(sigsegv_139.timed_out).to_equal(false)
+        expect(sigsegv_139.crashed).to_equal(true)
+
+        step("3-arg parser keeps exit 124 as timeout even when forced_timeout_kill is false")
+        val term_124 = cli_lint_parse_child_stats_with_timeout_v1("", 124, false)
+        expect(term_124.timed_out).to_equal(true)
+        expect(term_124.crashed).to_equal(false)
+
+    it "distinguishes live early exit-137/SIGKILL, no-kill-grace 137, and external SIGTERM from timeout":
+        # @req REQ-LINT-SCAN-001
+        step("Early exit-137 under tight wall_ms=50 still finishes well before the 1000ms -k grace")
+        val t_tight = time_now_monotonic_ms()
+        val tight_runs = cli_run_children_bounded("sh", [["-c", "exit 137"]], CliChildBudget(
+            max_workers: 1, started_ms: t_tight, wall_ms: 50, child_s: 30))
+        expect(tight_runs[0].exit).to_equal(137)
+        expect(tight_runs[0].forced_timeout_kill).to_equal(false)
+        expect(tight_runs[0].timed_out).to_equal(false)
+
+        step("Exit 137 when wall_ms=0 (no -k kill-grace passed to timeout) is never a forced timeout")
+        val no_wall_runs = cli_run_children_bounded("sh", [["-c", "exit 137"]], CliChildBudget(
+            max_workers: 1, started_ms: 0, wall_ms: 0, child_s: 30))
+        expect(no_wall_runs[0].exit).to_equal(137)
+        expect(no_wall_runs[0].forced_timeout_kill).to_equal(false)
+        expect(no_wall_runs[0].timed_out).to_equal(false)
+
+        step("Real OS SIGKILL without -k kill-grace is also never a forced timeout")
+        val sigkill_runs = cli_run_children_bounded("sh", [["-c", "kill -9 $$"]], CliChildBudget(
+            max_workers: 1, started_ms: 0, wall_ms: 0, child_s: 30))
+        val sigkill_code_ok = sigkill_runs[0].exit == 137 or sigkill_runs[0].exit == -137
+        expect(sigkill_code_ok).to_equal(true)
+        expect(sigkill_runs[0].forced_timeout_kill).to_equal(false)
+        expect(sigkill_runs[0].timed_out).to_equal(false)
+
+        step("External SIGTERM (exit 143 / -143) before timeout is classified as hard failure, not timeout")
+        val t_term = time_now_monotonic_ms()
+        val term_runs = cli_run_children_bounded("sh", [["-c", "kill -TERM $$"]], CliChildBudget(
+            max_workers: 1, started_ms: t_term, wall_ms: 3000, child_s: 30))
+        val sigterm_code_ok = term_runs[0].exit == 143 or term_runs[0].exit == -143
+        expect(sigterm_code_ok).to_equal(true)
+        expect(term_runs[0].forced_timeout_kill).to_equal(false)
+        expect(term_runs[0].timed_out).to_equal(false)
+
+    it "never masks a hard-failed chunk behind a sibling timed-out chunk and wires forced_timeout_kill in CLI":
+        # @req REQ-LINT-SCAN-001
+        step("Verify mixed timed-out + hard-failed chunks reduce to fail completeness")
+        val policy = LintCliPolicy.from_args(["lint"])
+        val mixed = cli_lint_evaluate_run_receipt_v1(
+            policy, false, 2u32, 0u32, 2u32, 1u32, 1u32,
+            0u32, 0u32, 0u32, 0, 0, true, "prev:mixed-137")
+        expect(mixed.completeness).to_equal("fail")
+        expect(mixed.exit_code).to_equal(1)
+
+        step("Verify cli_lint_commands.spl delegates forced_timeout_kill instead of blanket exit == 137")
+        val src = read_file("src/app/io/cli_lint_commands.spl")
+        expect(src).to_contain("cli_lint_parse_child_stats_with_timeout_v1(")
+        expect(src).to_contain("fan_run.forced_timeout_kill")
+        expect(src.contains("exit == 137")).to_equal(false)
