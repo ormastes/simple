@@ -20,7 +20,8 @@
 # by Schlick's Fresnel term. A mirror seen in a mirror shows no reflection.
 #
 # Drawing first finds the nearest triangle of every pixel and then shades each
-# pixel once, so hidden surfaces cost no shading. This is the visibility buffer
+# pixel once, so hidden surfaces cost no shading. Meshes that lie outside the view
+# as a whole are skipped there, and still cast shadows and show in mirrors. This is the visibility buffer
 # of Burns and Hunt, "The Visibility Buffer: A Cache-Friendly Approach to
 # Deferred Shading", JCGT 2(2), 2013.
 #
@@ -32,7 +33,7 @@
 
 use std.common.engine.ids.{NodeId}
 use std.common.engine.math3d.{Vec3, Vec4, Mat4}
-use std.common.math.math.{math_clamp, math_lerp}
+use std.common.math.math.{math_abs, math_clamp, math_lerp}
 use std.nogc_async_mut.engine.component.camera3d.{Camera3DData}
 use std.nogc_async_mut.engine.component.mesh.{MeshData, Vertex3D}
 use std.nogc_async_mut.engine.component.registry3d.{Component3D, ComponentRegistry3D}
@@ -89,6 +90,9 @@ class _RefView:
     fixed_to_view: Vec3?
     # Only what lies in front of this plane is drawn. Set for reflections.
     cut: _RefPlane?
+    # False for a camera whose range is not one in front of it. What such a one
+    # draws does not end at the edges of the view.
+    bounded: bool
 
 class _RefPlane:
     point: Vec3
@@ -187,6 +191,9 @@ class ReferenceRenderer3D:
     triangles: [_RefTriangle]
     # Pixels shaded by the last render_scene. Hidden surfaces cost none.
     pixels_shaded: i64
+    # Meshes the last render_scene went through, those in mirrors included. The
+    # others lie outside the view.
+    meshes_drawn: i64
 
 impl ReferenceRenderer3D:
     static fn create(width: i64, height: i64) -> ReferenceRenderer3D:
@@ -210,7 +217,8 @@ impl ReferenceRenderer3D:
             refused_mirrors: [],
             visible: [],
             triangles: [],
-            pixels_shaded: 0
+            pixels_shaded: 0,
+            meshes_drawn: 0
         )
         renderer.clear()
         renderer
@@ -254,6 +262,7 @@ impl ReferenceRenderer3D:
         self.clear()
         self.refused_mirrors = []
         self.pixels_shaded = 0
+        self.meshes_drawn = 0
         var stats = DrawStats.zero()
         if val Some(camera) = components.get_camera(camera_node_id):
             val view = _ref_view(nodes, camera, camera_node_id)
@@ -300,7 +309,9 @@ impl ReferenceRenderer3D:
                 phong: PhongShader3D.create(material, lights, view.position),
                 reflection: None
             )
-            self._draw_mesh(item.mesh, item.model, draw)
+            if _may_be_seen(item, view):
+                self._draw_mesh(item.mesh, item.model, draw)
+                self.meshes_drawn = self.meshes_drawn + 1
             draws.push(draw)
         draws
 
@@ -333,6 +344,7 @@ impl ReferenceRenderer3D:
         other._draw_instances(others, lights, _reflected_view(view, facing), shadow_map)
         other._shade_visible()
         self.pixels_shaded = self.pixels_shaded + other.pixels_shaded
+        self.meshes_drawn = self.meshes_drawn + other.meshes_drawn
         Some(other.color)
 
     me _draw_mesh(mesh: MeshData, model: Mat4, draw: _RefDraw):
@@ -578,7 +590,8 @@ fn _ref_view(nodes: NodeStore3D, camera: Camera3DData, camera_id: NodeId) -> _Re
         view_proj: camera.projection_matrix().mul(camera.view_matrix(pose)),
         position: pose.position,
         fixed_to_view: fixed,
-        cut: None
+        cut: None,
+        bounded: camera.is_orthographic or (camera.near_plane > 0.0 and camera.far_plane > camera.near_plane)
     )
 
 fn _holds_node(nodes: [NodeId], node: NodeId) -> bool:
@@ -592,6 +605,71 @@ fn _holds_node(nodes: [NodeId], node: NodeId) -> bool:
 val _FLAT = 1.0e-5
 # The most, in metres, that is cut off what stands on a mirror
 val _MIRROR_GAP = 0.001
+
+val _ROUNDING = 1.0e-12
+
+fn _may_be_seen(item: _RefInstance, view: _RefView) -> bool:
+    """False if the whole mesh is outside the view. Measured on its vertices, since
+    the stored box of a mesh that changes its shape may be out of date."""
+    if item.mesh.vertices.len() == 0:
+        return false
+    if not view.bounded:
+        return true
+    val first = item.mesh.vertices[0].position
+    var min_x = first.x
+    var min_y = first.y
+    var min_z = first.z
+    var max_x = first.x
+    var max_y = first.y
+    var max_z = first.z
+    # Sums up to something else than zero if a coordinate is not finite
+    var odd = 0.0
+    for v in item.mesh.vertices:
+        val x = v.position.x
+        val y = v.position.y
+        val z = v.position.z
+        if x < min_x: min_x = x
+        if x > max_x: max_x = x
+        if y < min_y: min_y = y
+        if y > max_y: max_y = y
+        if z < min_z: min_z = z
+        if z > max_z: max_z = z
+        odd = odd + (x - x) + (y - y) + (z - z)
+    if odd != 0.0:
+        return true
+    _box_may_be_seen(
+        item.model.data, view.view_proj.data,
+        0.5 * (min_x + max_x), 0.5 * (min_y + max_y), 0.5 * (min_z + max_z),
+        0.5 * (max_x - min_x), 0.5 * (max_y - min_y), 0.5 * (max_z - min_z)
+    )
+
+# The box has its middle at c and half widths h. The matrices are arguments because
+# native code copies an array that gets a name from a field.
+fn _box_may_be_seen(m: [f64], p: [f64], cx: f64, cy: f64, cz: f64, hx: f64, hy: f64, hz: f64) -> bool:
+    # In the world: middle, half widths and how far the numbers behind them reach
+    val mid_x = m[0] * cx + m[1] * cy + m[2] * cz + m[3]
+    val mid_y = m[4] * cx + m[5] * cy + m[6] * cz + m[7]
+    val mid_z = m[8] * cx + m[9] * cy + m[10] * cz + m[11]
+    val half_x = math_abs(m[0]) * hx + math_abs(m[1]) * hy + math_abs(m[2]) * hz
+    val half_y = math_abs(m[4]) * hx + math_abs(m[5]) * hy + math_abs(m[6]) * hz
+    val half_z = math_abs(m[8]) * hx + math_abs(m[9]) * hy + math_abs(m[10]) * hz
+    val reach_x = math_abs(m[0] * cx) + math_abs(m[1] * cy) + math_abs(m[2] * cz) + math_abs(m[3]) + half_x
+    val reach_y = math_abs(m[4] * cx) + math_abs(m[5] * cy) + math_abs(m[6] * cz) + math_abs(m[7]) + half_y
+    val reach_z = math_abs(m[8] * cx) + math_abs(m[9] * cy) + math_abs(m[10] * cz) + math_abs(m[11]) + half_z
+    # Inside is -w <= x, y, z <= w. The box is outside if its middle lies further beyond
+    # one of these planes than half the box reaches.
+    var row = 0
+    while row < 12:
+        val a = p[row] * mid_x + p[row + 1] * mid_y + p[row + 2] * mid_z + p[row + 3]
+        val w = p[12] * mid_x + p[13] * mid_y + p[14] * mid_z + p[15]
+        # Far more than rounding moves a corner. What lies on a plane is drawn.
+        val slack = _ROUNDING * ((math_abs(p[12]) + math_abs(p[row])) * reach_x + (math_abs(p[13]) + math_abs(p[row + 1])) * reach_y + (math_abs(p[14]) + math_abs(p[row + 2])) * reach_z + math_abs(p[15]) + math_abs(p[row + 3]))
+        val low = math_abs(p[12] + p[row]) * half_x + math_abs(p[13] + p[row + 1]) * half_y + math_abs(p[14] + p[row + 2]) * half_z
+        val high = math_abs(p[12] - p[row]) * half_x + math_abs(p[13] - p[row + 1]) * half_y + math_abs(p[14] - p[row + 2]) * half_z
+        if 0.0 - w - a - low > slack or a - w - high > slack:
+            return false
+        row = row + 4
+    true
 
 fn _mirror_plane(item: _RefInstance) -> _RefPlane?:
     """The plane of a flat PBR mesh, None for any other mesh."""
@@ -642,7 +720,8 @@ fn _reflected_view(view: _RefView, plane: _RefPlane) -> _RefView:
         position: reflection.transform_point(view.position),
         fixed_to_view: fixed,
         # A little in front, so that a wall flush with the mirror is not in it
-        cut: Some(_RefPlane(point: plane.point.add(n.scale(if wide < _MIRROR_GAP: wide else: _MIRROR_GAP)), normal: n, size: plane.size))
+        cut: Some(_RefPlane(point: plane.point.add(n.scale(if wide < _MIRROR_GAP: wide else: _MIRROR_GAP)), normal: n, size: plane.size)),
+        bounded: view.bounded
     )
 
 fn _ref_vertex(v: Vertex3D, model: Mat4, normals: _NormalMatrix, view_proj: Mat4) -> _RefVertex:

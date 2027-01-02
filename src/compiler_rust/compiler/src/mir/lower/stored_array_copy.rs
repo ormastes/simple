@@ -206,7 +206,6 @@ struct Frame<'h> {
 
 pub(super) struct StoredArrayCopyPlanner<'p> {
     pub is_array: &'p dyn Fn(TypeId) -> bool,
-    pub is_deep_array: &'p dyn Fn(TypeId) -> bool,
     pub is_plain_array: &'p dyn Fn(TypeId) -> bool,
     pub is_scalar_array: &'p dyn Fn(TypeId) -> bool,
     pub is_dict: &'p dyn Fn(TypeId) -> bool,
@@ -314,16 +313,9 @@ pub(super) struct StoredArrayCopyPlanner<'p> {
     external_sink_cache: std::cell::RefCell<HashMap<(usize, usize), bool>>,
     /// Addresses of the stored value expressions that get `rt_array_copy`.
     pub out: HashSet<usize>,
-    /// Addresses of array place expressions that require deep element copying
-    /// (`copy_container_value_with_depth`) instead of 1-level `rt_array_copy`.
-    pub out_deep: HashSet<usize>,
     /// Stored value-struct locals (expression address) and the array-field
     /// paths their copy gives a private buffer.
     pub out_struct: HashMap<usize, Vec<Vec<usize>>>,
-    /// Active duplicate-origin tracker while walking an escaping aggregate
-    /// literal tree (`Two(p: d, q: d)`, `[d, d]`, `(d, d)`, `{"a": d, "b": d}`,
-    /// `TwoNested(p: d, q: [d])`, etc.).
-    escaping_agg_seen: Option<Vec<(usize, Vec<Pat>)>>,
     /// Active exempted takes `b = P`: `b -> (P, exempt_start, exempt_end)`.
     takes: HashMap<usize, (HirExpr, usize, usize)>,
     /// Places mutated in place through a take-and-put-back window, and the
@@ -554,7 +546,6 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                     .checked_sub(self.param_count)
                     .and_then(|i| self.local_tys.get(i).copied())
                     .unwrap_or(*ty);
-                let let_array_ty = if (self.is_array)(copy_ty) { copy_ty } else { value.ty };
                 if let Some((r, paths)) = self
                     .struct_local(value)
                     .filter(|(r, p)| r != local_index && (self.struct_arrays)(copy_ty) == *p)
@@ -563,13 +554,6 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                         self.take(*local_index, value);
                     } else {
                         self.decide_struct(value, r, &paths, Some((*local_index, Vec::new())), rest, frames);
-                    }
-                } else if let Some(paths) = self
-                    .struct_global(value)
-                    .filter(|p| (self.struct_arrays)(copy_ty) == *p)
-                {
-                    if !self.counting {
-                        self.add_out_struct(value, paths);
                     }
                 } else if let Some((r, base, alias, paths)) = self
                     .getter_place(value)
@@ -591,12 +575,6 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                     .filter(|(r, _)| (self.is_dict)(value.ty) && r != local_index)
                 {
                     self.decide(value, r, Some((*local_index, Vec::new())), false, rest, frames);
-                } else if (self.is_dict)(value.ty) && self.array_global(value) {
-                    if !self.counting {
-                        self.out.insert(value as *const HirExpr as usize);
-                    }
-                } else if (self.is_deep_array)(let_array_ty) && is_direct_place(value) {
-                    self.plan_let_deep_array(value, *local_index, rest, frames);
                 } else if (self.is_array)(value.ty) || (self.is_dict)(value.ty) {
                     if let Some(src_expr) = extracted_container_place(value) {
                         if let Some((r_orig, src_pats)) = self.resolve_place_origin(src_expr) {
@@ -672,9 +650,6 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 let holder = assign_holder(target);
                 let target_place = place_pats(target);
                 let ext_target = self.is_external_sink_target(target);
-                let global_target = Self::global_place_pats(target);
-                let is_non_field_global_target =
-                    global_target.is_some() && !matches!(target.kind, HirExprKind::FieldAccess { .. });
                 // Lowering copies as `target.ty` (or `value.ty` when `ANY`) for a
                 // local target, and as `value.ty` for field/index targets
                 // (`lowering_stmt.rs` sites H / index).
@@ -690,9 +665,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                         target.kind,
                         HirExprKind::Local(b) if put_back(value, b, rest, frames, self).is_some()
                     );
-                    if is_non_field_global_target && !stored_back {
-                        self.decide_struct_for_global(value, r, &paths, rest, frames);
-                    } else if !is_local(target, r) && !taken && !stored_back {
+                    if !is_local(target, r) && !taken && !stored_back {
                         if ext_target {
                             self.decide_struct(
                                 value,
@@ -709,29 +682,11 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                     if let (Some(b), true) = (rebound, taken) {
                         self.take(b, value);
                     }
-                } else if let Some(paths) = self
-                    .struct_global(value)
-                    .filter(|p| !(self.is_tuple_field)(target) && (self.struct_arrays)(copy_ty) == *p)
-                {
-                    let same_global = is_non_field_global_target && global_target == Self::global_place_pats(value);
-                    if !same_global && (is_non_field_global_target || target_place.is_some()) && !self.counting {
-                        self.add_out_struct(value, paths);
-                    }
                 } else if let Some((r, base, alias, paths)) = self
                     .getter_place(value)
                     .filter(|(_, _, _, p)| !(self.is_tuple_field)(target) && (self.struct_arrays)(copy_ty) == *p)
                 {
-                    if is_non_field_global_target {
-                        self.decide_struct_parts_for_global(
-                            value,
-                            r,
-                            &base,
-                            alias.as_ref().map(|(c, s)| (*c, s.as_slice())),
-                            &paths,
-                            rest,
-                            frames,
-                        );
-                    } else if !is_local(target, r) {
+                    if !is_local(target, r) {
                         if ext_target {
                             self.decide_struct_parts(
                                 value,
@@ -776,14 +731,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                         (holder, target_place.map(|(_, p)| p).unwrap_or_default())
                     };
                     // `x = x` creates no second holder.
-                    if is_non_field_global_target {
-                        self.decide_for_global(value, r, target.ty, rest, frames);
-                    } else if matches!(target.kind, HirExprKind::FieldAccess { .. })
-                        && !(self.is_tuple_field)(target)
-                        && ((self.is_deep_array)(value.ty) || (self.is_deep_array)(target.ty))
-                    {
-                        self.plan_field_store_deep_array(value, r, rest, frames);
-                    } else if arr_holder.is_some() && !is_local(target, r) {
+                    if arr_holder.is_some() && !is_local(target, r) {
                         // Direct local field-take (`b = r.f` immediately followed
                         // by `r.f = []`) proven clean by `collect_clean_direct_class_field_takes`:
                         // unaliased class receiver, not inside a loop, zero sibling
@@ -797,25 +745,8 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                             self.decide(value, r, arr_holder.map(|h| (h, slot)), false, rest, frames);
                         }
                     }
-                } else if self.array_global(value) {
-                    let same_global = is_non_field_global_target && global_target == Self::global_place_pats(value);
-                    if !same_global && !self.counting {
-                        let key = value as *const HirExpr as usize;
-                        let is_deep = (self.is_deep_array)(value.ty) || (self.is_deep_array)(target.ty);
-                        if is_non_field_global_target || holder.is_some() {
-                            self.out.insert(key);
-                            if is_deep {
-                                self.out_deep.insert(key);
-                            }
-                        } else if matches!(target.kind, HirExprKind::FieldAccess { .. })
-                            && !(self.is_tuple_field)(target)
-                            && is_deep
-                        {
-                            self.out_deep.insert(key);
-                        }
-                    }
                 } else if ((self.is_array)(value.ty) || (self.is_dict)(value.ty))
-                    && (holder.is_some() || ext_target || is_non_field_global_target)
+                    && (holder.is_some() || ext_target)
                     && extracted_container_place(value).is_some()
                 {
                     let eff_holder = if ext_target {
@@ -825,16 +756,14 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                     };
                     if let Some(src_expr) = extracted_container_place(value) {
                         if let Some((r_orig, src_pats)) = self.resolve_place_origin(src_expr) {
-                            let alias = self.alias_key(src_expr);
-                            let alias = alias.as_ref().map(|(c, s)| (*c, s.as_slice()));
-                            if is_non_field_global_target {
-                                self.decide_for_global_with_src(value, r_orig, &src_pats, alias, target.ty, rest, frames);
-                            } else if eff_holder.is_some_and(|h| h != r_orig) {
+                            if eff_holder.is_some_and(|h| h != r_orig) {
                                 let slot = if ext_target {
                                     Vec::new()
                                 } else {
                                     target_place.as_ref().map(|(_, p)| p.clone()).unwrap_or_default()
                                 };
+                                let alias = self.alias_key(src_expr);
+                                let alias = alias.as_ref().map(|(c, s)| (*c, s.as_slice()));
                                 self.decide_with_src(
                                     value,
                                     r_orig,
@@ -974,20 +903,88 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             HirExprKind::Call { func, .. } if is_wrap_ctor(func) || (self.enum_ctor)(e.ty, func) => true,
             _ => false,
         };
-        // Track duplicate places across an entire escaping aggregate literal tree
-        // (`Two(p: d, q: d)`, `[d, d]`, `(d, d)`, `{"a": d, "b": d}`,
-        // `TwoNested(p: d, q: [d])`, `Outer(a: Inner(xs: d), b: Inner(xs: d))`,
-        // `Two(p: if c: d else: e, q: d)`, `var t = Two(p: d, q: d); return t`, etc.).
-        let opened_escaping_agg = !slots.is_empty()
-            && self.escaping_agg_seen.is_none()
-            && self.is_escaping_aggregate(holder, prefix.as_deref(), rest, frames);
-        if opened_escaping_agg {
-            self.escaping_agg_seen = Some(Vec::new());
-        }
+        let struct_init_origins: Vec<Option<(usize, Vec<Pat>)>> = if matches!(e.kind, HirExprKind::StructInit { .. }) {
+            slots
+                .iter()
+                .enumerate()
+                .map(|(i, (v, _))| {
+                    if struct_copied(i) && self.struct_local(v).is_some() {
+                        self.resolve_place_origin(v)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut struct_init_escapes: Option<bool> = None;
         for (i, (v, slot)) in slots.iter().enumerate() {
-            let allow_struct_copy = struct_copied(i);
-            let slot_pats = slot.clone().unwrap_or_else(|| vec![Pat::Any]);
-            self.plan_aggregate_slot(v, &slot_pats, allow_struct_copy, holder, rest, frames);
+            // An unknown path watches every write below the holder.
+            if let Some(r) = self.array_local(v) {
+                let slot = slot.clone().unwrap_or_else(|| vec![Pat::Any]);
+                self.decide(v, r, holder.map(|h| (h, slot)), false, rest, frames);
+            } else if let Some((r, paths)) = self.struct_local(v).filter(|_| struct_copied(i)) {
+                let is_dup_in_escaping_struct = matches!(&e.kind, HirExprKind::StructInit { .. })
+                    && struct_init_origins.get(i).and_then(|o| o.as_ref()).is_some_and(|(ri, pi)| {
+                        struct_init_origins[..i].iter().any(|prev| {
+                            prev.as_ref().is_some_and(|(rj, pj)| {
+                                ri == rj && (pats_prefix(pi, pj) || pats_prefix(pj, pi))
+                            })
+                        })
+                    })
+                    && *struct_init_escapes.get_or_insert_with(|| {
+                        holder.is_none()
+                            || holder.as_ref().is_some_and(|h| {
+                                let slot = prefix.as_deref().unwrap_or(&[]);
+                                holder_names(*h, slot, rest, frames, self.is_array).map_or(true, |names| {
+                                    let mut lists = || {
+                                        std::iter::once(rest).chain(
+                                            frames.iter().flat_map(|f| {
+                                                f.loop_body.into_iter().chain(std::iter::once(f.rest))
+                                            }),
+                                        )
+                                    };
+                                    names.iter().any(|(n, _)| lists().any(|l| self.list_escapes(l, *n)))
+                                })
+                            })
+                    });
+                if is_dup_in_escaping_struct {
+                    if !self.counting {
+                        self.cur = self.site;
+                        self.site += 1;
+                        self.out_struct.insert(*v as *const HirExpr as usize, paths);
+                        continue;
+                    }
+                }
+                let slot = slot.clone().unwrap_or_else(|| vec![Pat::Any]);
+                self.decide_struct(v, r, &paths, holder.map(|h| (h, slot)), rest, frames);
+                // Repeated value-struct places within an escaping (`holder.is_none()`)
+                // returned array literal (`[x, x]` in `pair(x) -> [V]: [x, x]`) must not
+                // alias each other's array fields after the call returns (`holder = None`).
+                let dup_in_literal = !self.counting
+                    && holder.is_none()
+                    && i > 0
+                    && matches!(&e.kind, HirExprKind::Array(_))
+                    && slots[..i].iter().enumerate().any(|(j, (prev, _))| {
+                        struct_copied(j) && place_pats(prev).is_some() && place_pats(prev) == place_pats(v)
+                    });
+                if dup_in_literal {
+                    self.add_out_struct(v, paths);
+                }
+            } else if let Some((r, base, alias, paths)) = self.getter_place(v).filter(|_| struct_copied(i)) {
+                let slot = slot.clone().unwrap_or_else(|| vec![Pat::Any]);
+                self.decide_struct_parts(
+                    v,
+                    r,
+                    &base,
+                    alias.as_ref().map(|(c, s)| (*c, s.as_slice())),
+                    &paths,
+                    holder.map(|h| (h, slot)),
+                    rest,
+                    frames,
+                );
+            }
         }
         // `rows.push(a)` / `d.set(k, a)`: the receiver becomes a holder of `a`.
         if let HirExprKind::MethodCall {
@@ -996,7 +993,6 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         {
             let ext_recv = self.is_external_sink_collection_receiver(receiver);
             if (self.is_array)(receiver.ty) && matches!(method.as_str(), "push" | "append" | "insert" | "unshift") {
-                let recv_is_global = Self::global_place_pats(receiver).is_some();
                 let recv_holder = if ext_recv {
                     Some((EXTERNAL_SINK_HOLDER, vec![Pat::Index]))
                 } else {
@@ -1012,158 +1008,45 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                         (h, s)
                     })
                 });
-                let in_loop = frames.iter().any(|f| f.loop_body.is_some());
                 for v in args {
                     if let Some(r) = self.array_local(v) {
-                        if recv_is_global {
-                            self.decide_for_global(v, r, v.ty, rest, frames);
-                        } else {
-                            self.decide(v, r, recv_holder.clone(), false, rest, frames);
-                            let (orig_r, orig_src) = self
-                                .resolve_place_origin(v)
-                                .unwrap_or_else(|| (r, place_pats(v).map(|(_, p)| p).unwrap_or_default()));
-                            let alias = self.alias_key(v);
-                            let alias_ref = alias.as_ref().map(|(c, s)| (*c, s.as_slice()));
-                            let repeated_in_loop =
-                                in_loop && self.read_after(orig_r, &orig_src, alias_ref, None, false, rest, frames);
-                            if !self.counting
-                                && (self.stores.get(&orig_r).is_some_and(|sites| {
-                                    sites.iter().any(|s| *s != self.cur && *s < self.site_end[self.cur])
-                                }) || repeated_in_loop)
-                                && recv_holder.as_ref().is_some_and(|(h, s)| {
-                                    self.is_escaping_aggregate(Some(*h), Some(s), rest, frames)
-                                })
-                            {
-                                let key = v as *const HirExpr as usize;
-                                self.out.insert(key);
-                                if (self.is_deep_array)(v.ty) {
-                                    self.out_deep.insert(key);
-                                }
-                            }
-                        }
-                    } else if self.array_global(v) && !self.counting {
-                        let key = v as *const HirExpr as usize;
-                        self.out.insert(key);
-                        if (self.is_deep_array)(v.ty) {
-                            self.out_deep.insert(key);
-                        }
+                        self.decide(v, r, recv_holder.clone(), false, rest, frames);
                     }
                 }
                 if matches!(method.as_str(), "push" | "append") && args.len() == 1 {
                     let v = &args[0];
                     if let Some((r, paths)) = self.struct_local(v) {
-                        if recv_is_global {
-                            self.decide_struct_for_global(v, r, &paths, rest, frames);
-                        } else {
-                            let target_holder = recv_holder.or(res_holder);
-                            self.decide_struct(v, r, &paths, target_holder.clone(), rest, frames);
-                            let (orig_r, orig_src) = self
-                                .resolve_place_origin(v)
-                                .unwrap_or_else(|| (r, place_pats(v).map(|(_, p)| p).unwrap_or_default()));
-                            let alias = self.alias_key(v);
-                            let alias_ref = alias.as_ref().map(|(c, s)| (*c, s.as_slice()));
-                            let repeated_in_loop =
-                                in_loop && self.read_after(orig_r, &orig_src, alias_ref, None, false, rest, frames);
-                            if !self.counting
-                                && (self.stores.get(&r).is_some_and(|sites| {
-                                    sites.iter().any(|s| *s != self.cur && *s < self.site_end[self.cur])
-                                }) || self.stores.get(&orig_r).is_some_and(|sites| {
-                                    sites.iter().any(|s| *s != self.cur && *s < self.site_end[self.cur])
-                                }) || repeated_in_loop)
-                                && target_holder.as_ref().is_some_and(|(h, s)| {
-                                    self.is_escaping_aggregate(Some(*h), Some(s), rest, frames)
-                                })
-                            {
-                                self.add_out_struct(v, paths);
-                            }
-                        }
-                    } else if let Some(paths) = self.struct_global(v) {
-                        if !self.counting {
-                            self.add_out_struct(v, paths);
-                        }
+                        self.decide_struct(v, r, &paths, recv_holder.or(res_holder), rest, frames);
                     } else if let Some((r, base, alias, paths)) = self.getter_place(v) {
-                        if recv_is_global {
-                            self.decide_struct_parts_for_global(
-                                v,
-                                r,
-                                &base,
-                                alias.as_ref().map(|(c, s)| (*c, s.as_slice())),
-                                &paths,
-                                rest,
-                                frames,
-                            );
-                        } else {
-                            self.decide_struct_parts(
-                                v,
-                                r,
-                                &base,
-                                alias.as_ref().map(|(c, s)| (*c, s.as_slice())),
-                                &paths,
-                                recv_holder.or(res_holder),
-                                rest,
-                                frames,
-                            );
-                        }
+                        self.decide_struct_parts(
+                            v,
+                            r,
+                            &base,
+                            alias.as_ref().map(|(c, s)| (*c, s.as_slice())),
+                            &paths,
+                            recv_holder.or(res_holder),
+                            rest,
+                            frames,
+                        );
                     }
                 } else if method == "insert" && args.len() == 2 {
                     let v = &args[1];
                     if let Some((r, paths)) = self.struct_local(v) {
-                        if recv_is_global {
-                            self.decide_struct_for_global(v, r, &paths, rest, frames);
-                        } else {
-                            let target_holder = res_holder.or(recv_holder);
-                            self.decide_struct(v, r, &paths, target_holder.clone(), rest, frames);
-                            let (orig_r, orig_src) = self
-                                .resolve_place_origin(v)
-                                .unwrap_or_else(|| (r, place_pats(v).map(|(_, p)| p).unwrap_or_default()));
-                            let alias = self.alias_key(v);
-                            let alias_ref = alias.as_ref().map(|(c, s)| (*c, s.as_slice()));
-                            let repeated_in_loop =
-                                in_loop && self.read_after(orig_r, &orig_src, alias_ref, None, false, rest, frames);
-                            if !self.counting
-                                && (self.stores.get(&r).is_some_and(|sites| {
-                                    sites.iter().any(|s| *s != self.cur && *s < self.site_end[self.cur])
-                                }) || self.stores.get(&orig_r).is_some_and(|sites| {
-                                    sites.iter().any(|s| *s != self.cur && *s < self.site_end[self.cur])
-                                }) || repeated_in_loop)
-                                && target_holder.as_ref().is_some_and(|(h, s)| {
-                                    self.is_escaping_aggregate(Some(*h), Some(s), rest, frames)
-                                })
-                            {
-                                self.add_out_struct(v, paths);
-                            }
-                        }
-                    } else if let Some(paths) = self.struct_global(v) {
-                        if !self.counting {
-                            self.add_out_struct(v, paths);
-                        }
+                        self.decide_struct(v, r, &paths, res_holder.or(recv_holder), rest, frames);
                     } else if let Some((r, base, alias, paths)) = self.getter_place(v) {
-                        if recv_is_global {
-                            self.decide_struct_parts_for_global(
-                                v,
-                                r,
-                                &base,
-                                alias.as_ref().map(|(c, s)| (*c, s.as_slice())),
-                                &paths,
-                                rest,
-                                frames,
-                            );
-                        } else {
-                            self.decide_struct_parts(
-                                v,
-                                r,
-                                &base,
-                                alias.as_ref().map(|(c, s)| (*c, s.as_slice())),
-                                &paths,
-                                res_holder.or(recv_holder),
-                                rest,
-                                frames,
-                            );
-                        }
+                        self.decide_struct_parts(
+                            v,
+                            r,
+                            &base,
+                            alias.as_ref().map(|(c, s)| (*c, s.as_slice())),
+                            &paths,
+                            res_holder.or(recv_holder),
+                            rest,
+                            frames,
+                        );
                     }
                 }
             } else if (self.is_dict)(receiver.ty) && matches!(method.as_str(), "insert" | "set") && args.len() == 2 {
-                let recv_is_global = Self::global_place_pats(receiver).is_some();
                 let recv_holder = if ext_recv {
                     Some((EXTERNAL_SINK_HOLDER, vec![Pat::Any]))
                 } else {
@@ -1172,95 +1055,22 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                         (h, p)
                     })
                 };
-                let in_loop = frames.iter().any(|f| f.loop_body.is_some());
                 let v = &args[1];
                 if let Some(r) = self.array_local(v) {
-                    if recv_is_global {
-                        self.decide_for_global(v, r, v.ty, rest, frames);
-                    } else {
-                        self.decide(v, r, recv_holder.clone(), false, rest, frames);
-                        let (orig_r, orig_src) = self
-                            .resolve_place_origin(v)
-                            .unwrap_or_else(|| (r, place_pats(v).map(|(_, p)| p).unwrap_or_default()));
-                        let alias = self.alias_key(v);
-                        let alias_ref = alias.as_ref().map(|(c, s)| (*c, s.as_slice()));
-                        let repeated_in_loop =
-                            in_loop && self.read_after(orig_r, &orig_src, alias_ref, None, false, rest, frames);
-                        if !self.counting
-                            && (self.stores.get(&r).is_some_and(|sites| {
-                                sites.iter().any(|s| *s != self.cur && *s < self.site_end[self.cur])
-                            }) || self.stores.get(&orig_r).is_some_and(|sites| {
-                                sites.iter().any(|s| *s != self.cur && *s < self.site_end[self.cur])
-                            }) || repeated_in_loop)
-                            && recv_holder.as_ref().is_some_and(|(h, s)| {
-                                self.is_escaping_aggregate(Some(*h), Some(s), rest, frames)
-                            })
-                        {
-                            let key = v as *const HirExpr as usize;
-                            self.out.insert(key);
-                            if (self.is_deep_array)(v.ty) {
-                                self.out_deep.insert(key);
-                            }
-                        }
-                    }
-                } else if self.array_global(v) && !self.counting {
-                    let key = v as *const HirExpr as usize;
-                    self.out.insert(key);
-                    if (self.is_deep_array)(v.ty) {
-                        self.out_deep.insert(key);
-                    }
+                    self.decide(v, r, recv_holder, false, rest, frames);
                 } else if let Some((r, paths)) = self.struct_local(v) {
-                    if recv_is_global {
-                        self.decide_struct_for_global(v, r, &paths, rest, frames);
-                    } else {
-                        self.decide_struct(v, r, &paths, recv_holder.clone(), rest, frames);
-                        let (orig_r, orig_src) = self
-                            .resolve_place_origin(v)
-                            .unwrap_or_else(|| (r, place_pats(v).map(|(_, p)| p).unwrap_or_default()));
-                        let alias = self.alias_key(v);
-                        let alias_ref = alias.as_ref().map(|(c, s)| (*c, s.as_slice()));
-                        let repeated_in_loop =
-                            in_loop && self.read_after(orig_r, &orig_src, alias_ref, None, false, rest, frames);
-                        if !self.counting
-                            && (self.stores.get(&r).is_some_and(|sites| {
-                                sites.iter().any(|s| *s != self.cur && *s < self.site_end[self.cur])
-                            }) || self.stores.get(&orig_r).is_some_and(|sites| {
-                                sites.iter().any(|s| *s != self.cur && *s < self.site_end[self.cur])
-                            }) || repeated_in_loop)
-                            && recv_holder.as_ref().is_some_and(|(h, s)| {
-                                self.is_escaping_aggregate(Some(*h), Some(s), rest, frames)
-                            })
-                        {
-                            self.add_out_struct(v, paths);
-                        }
-                    }
-                } else if let Some(paths) = self.struct_global(v) {
-                    if !self.counting {
-                        self.add_out_struct(v, paths);
-                    }
+                    self.decide_struct(v, r, &paths, recv_holder, rest, frames);
                 } else if let Some((r, base, alias, paths)) = self.getter_place(v) {
-                    if recv_is_global {
-                        self.decide_struct_parts_for_global(
-                            v,
-                            r,
-                            &base,
-                            alias.as_ref().map(|(c, s)| (*c, s.as_slice())),
-                            &paths,
-                            rest,
-                            frames,
-                        );
-                    } else {
-                        self.decide_struct_parts(
-                            v,
-                            r,
-                            &base,
-                            alias.as_ref().map(|(c, s)| (*c, s.as_slice())),
-                            &paths,
-                            recv_holder,
-                            rest,
-                            frames,
-                        );
-                    }
+                    self.decide_struct_parts(
+                        v,
+                        r,
+                        &base,
+                        alias.as_ref().map(|(c, s)| (*c, s.as_slice())),
+                        &paths,
+                        recv_holder,
+                        rest,
+                        frames,
+                    );
                 }
             }
         }
@@ -1344,11 +1154,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             if let Some(r) = self.array_local(v) {
                 if *force_copy {
                     if !self.next_site(r) {
-                        let key = *v as *const HirExpr as usize;
-                        self.out.insert(key);
-                        if (self.is_deep_array)(v.ty) {
-                            self.out_deep.insert(key);
-                        }
+                        self.out.insert(*v as *const HirExpr as usize);
                     }
                     continue;
                 }
@@ -1357,11 +1163,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                     continue;
                 }
                 if !self.counting && places[i].is_some() && places[..i].contains(&places[i]) {
-                    let key = *v as *const HirExpr as usize;
-                    self.out.insert(key);
-                    if (self.is_deep_array)(v.ty) {
-                        self.out_deep.insert(key);
-                    }
+                    self.out.insert(*v as *const HirExpr as usize);
                     self.site += 1;
                     continue;
                 }
@@ -1384,18 +1186,14 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                     continue;
                 }
                 self.decide_struct(v, r, &paths, result_holder.clone(), rest, frames);
-            } else if (*force_copy || *reach) && !self.counting {
+            } else if *force_copy && !self.counting {
                 if (self.is_array)(v.ty) || (self.is_dict)(v.ty) {
                     if Self::global_place_pats(v).is_some() {
-                        let key = *v as *const HirExpr as usize;
-                        self.out.insert(key);
-                        if (self.is_deep_array)(v.ty) {
-                            self.out_deep.insert(key);
-                        }
+                        self.out.insert(*v as *const HirExpr as usize);
                     }
                 } else {
                     let paths = (self.struct_arrays)(v.ty);
-                    if !paths.is_empty() && (Self::global_place_pats(v).is_some() || (*force_copy && self.getter_place(v).is_some())) {
+                    if !paths.is_empty() && (Self::global_place_pats(v).is_some() || self.getter_place(v).is_some()) {
                         self.add_out_struct(v, paths);
                     }
                 }
@@ -1507,38 +1305,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             e.kind,
             HirExprKind::Lambda { .. } | HirExprKind::Block(_) | HirExprKind::UnsafeBlock { .. }
         ) {
-            if opened_escaping_agg {
-                self.escaping_agg_seen = None;
-            }
             return;
-        }
-        if self.escaping_agg_seen.is_some() {
-            if let HirExprKind::If {
-                condition,
-                then_branch,
-                else_branch,
-            } = &e.kind
-            {
-                self.plan_expr(condition, holder, None, rest, frames);
-                let before = self.escaping_agg_seen.clone();
-                self.plan_expr(then_branch, holder, prefix.clone(), rest, frames);
-                let after_then = self.escaping_agg_seen.clone();
-                if let Some(eb) = else_branch {
-                    self.escaping_agg_seen = before;
-                    self.plan_expr(eb, holder, prefix, rest, frames);
-                    if let (Some(seen), Some(then_seen)) = (self.escaping_agg_seen.as_mut(), after_then) {
-                        for item in then_seen {
-                            if !seen.contains(&item) {
-                                seen.push(item);
-                            }
-                        }
-                    }
-                }
-                if opened_escaping_agg {
-                    self.escaping_agg_seen = None;
-                }
-                return;
-            }
         }
         let mut children = Vec::new();
         expr_children(e, &mut children);
@@ -1667,9 +1434,6 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             };
             self.plan_expr(c, child_holder, child_prefix, rest, frames);
         }
-        if opened_escaping_agg {
-            self.escaping_agg_seen = None;
-        }
     }
 
     fn decide(
@@ -1713,11 +1477,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 sites.iter().any(|s| *s != self.cur && *s < self.site_end[self.cur])
             });
         if copy {
-            let key = v as *const HirExpr as usize;
-            self.out.insert(key);
-            if (self.is_deep_array)(v.ty) {
-                self.out_deep.insert(key);
-            }
+            self.out.insert(v as *const HirExpr as usize);
         }
     }
 
@@ -1737,526 +1497,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             return;
         }
         if self.needs_copy(r, src, alias, holder.as_ref(), false, false, past_exits, rest, frames) {
-            let key = v as *const HirExpr as usize;
-            self.out.insert(key);
-            if (self.is_deep_array)(v.ty)
-                && self.needs_deep_copy_for_array(r, src, alias, holder.as_ref(), rest, frames)
-            {
-                self.out_deep.insert(key);
-            }
-        }
-    }
-
-    /// Plan one slot expression of an aggregate literal (`StructInit`, `Array`,
-    /// `Tuple`, `Dict`, wrap/enum ctor), recursively walking `HirExprKind::If`
-    /// branches with save/restore + union of `escaping_agg_seen` so bare places
-    /// (`Local`, `Global`) inside conditional slots participate in both
-    /// duplicate detection and global-source copying.
-    #[allow(clippy::too_many_arguments)]
-    fn plan_aggregate_slot(
-        &mut self,
-        v: &HirExpr,
-        slot_pats: &[Pat],
-        allow_struct_copy: bool,
-        holder: Option<usize>,
-        rest: &[HirStmt],
-        frames: &[Frame<'_>],
-    ) {
-        if let HirExprKind::If {
-            then_branch,
-            else_branch,
-            ..
-        } = &v.kind
-        {
-            let before = self.escaping_agg_seen.clone();
-            self.plan_aggregate_slot(then_branch, slot_pats, allow_struct_copy, holder, rest, frames);
-            let after_then = self.escaping_agg_seen.clone();
-            if let Some(eb) = else_branch {
-                self.escaping_agg_seen = before;
-                self.plan_aggregate_slot(eb, slot_pats, allow_struct_copy, holder, rest, frames);
-                if let (Some(seen), Some(then_seen)) = (self.escaping_agg_seen.as_mut(), after_then) {
-                    for item in then_seen {
-                        if !seen.contains(&item) {
-                            seen.push(item);
-                        }
-                    }
-                }
-            }
-            return;
-        }
-        if let Some(r) = self.array_local(v) {
-            let dup_in_escaping = self.record_or_detect_escaping_dup(v);
-            self.decide(v, r, holder.map(|h| (h, slot_pats.to_vec())), false, rest, frames);
-            if dup_in_escaping && !self.counting {
-                let key = v as *const HirExpr as usize;
-                self.out.insert(key);
-                if (self.is_deep_array)(v.ty) {
-                    self.out_deep.insert(key);
-                }
-            }
-        } else if self.array_global(v) {
-            if !self.counting {
-                let key = v as *const HirExpr as usize;
-                self.out.insert(key);
-                if (self.is_deep_array)(v.ty) {
-                    self.out_deep.insert(key);
-                }
-            }
-        } else if let Some((r, paths)) = self.struct_local(v).filter(|_| allow_struct_copy) {
-            let dup_in_escaping = self.record_or_detect_escaping_dup(v);
-            self.decide_struct(v, r, &paths, holder.map(|h| (h, slot_pats.to_vec())), rest, frames);
-            if dup_in_escaping && !self.counting {
-                self.add_out_struct(v, paths);
-            }
-        } else if let Some(paths) = self.struct_global(v).filter(|_| allow_struct_copy) {
-            if !self.counting {
-                self.add_out_struct(v, paths);
-            }
-        } else if let Some((r, base, alias, paths)) = self.getter_place(v).filter(|_| allow_struct_copy) {
-            self.decide_struct_parts(
-                v,
-                r,
-                &base,
-                alias.as_ref().map(|(c, s)| (*c, s.as_slice())),
-                &paths,
-                holder.map(|h| (h, slot_pats.to_vec())),
-                rest,
-                frames,
-            );
-        }
-    }
-
-    fn is_escaping_aggregate(
-        &self,
-        holder: Option<usize>,
-        prefix: Option<&[Pat]>,
-        rest: &[HirStmt],
-        frames: &[Frame<'_>],
-    ) -> bool {
-        holder.is_none()
-            || holder.is_some_and(|h| {
-                if h == EXTERNAL_SINK_HOLDER {
-                    return true;
-                }
-                let slot = prefix.unwrap_or(&[]);
-                holder_names(h, slot, rest, frames, self.is_array).map_or(true, |names| {
-                    let mut lists = || {
-                        std::iter::once(rest).chain(
-                            frames
-                                .iter()
-                                .flat_map(|f| f.loop_body.into_iter().chain(std::iter::once(f.rest))),
-                        )
-                    };
-                    names.iter().any(|(n, _)| lists().any(|l| self.list_escapes(l, *n)))
-                })
-            })
-    }
-
-    fn record_or_detect_escaping_dup(&mut self, v: &HirExpr) -> bool {
-        if self.escaping_agg_seen.is_none() {
-            return false;
-        }
-        let Some((r, p)) = self.resolve_place_origin(v) else {
-            return false;
-        };
-        let seen = self.escaping_agg_seen.as_mut().unwrap();
-        let is_dup = seen
-            .iter()
-            .any(|(pr, pp)| *pr == r && (pats_prefix(&p, pp) || pats_prefix(pp, &p)));
-        if !is_dup {
-            seen.push((r, p));
-        }
-        is_dup
-    }
-
-    fn needs_deep_copy_for_array(
-        &self,
-        r: usize,
-        src: &[Pat],
-        alias: Alias<'_>,
-        holder: Option<&(usize, Vec<Pat>)>,
-        rest: &[HirStmt],
-        frames: &[Frame<'_>],
-    ) -> bool {
-        let Some((h, slot)) = holder else {
-            return true;
-        };
-        if *h == EXTERNAL_SINK_HOLDER {
-            return true;
-        }
-        let mut src_inner = src.to_vec();
-        src_inner.push(Pat::Index);
-        let alias_inner = alias.map(|(c, s)| {
-            let mut p = s.to_vec();
-            p.push(Pat::Index);
-            (c, p)
-        });
-        let alias_inner_ref = alias_inner.as_ref().map(|(c, s)| (*c, s.as_slice()));
-        if self.taken_place_overlaps(r, &src_inner, alias_inner_ref)
-            || self.after(r, Probe::Changes(&src_inner, false, alias_inner_ref), rest, frames)
-        {
-            return true;
-        }
-        let mut h_inner = slot.clone();
-        h_inner.push(Pat::Index);
-        holder_names(*h, &h_inner, rest, frames, self.is_array).map_or(true, |names| {
-            self.holder_reaches_external_sink(&names, rest, frames)
-                || names.iter().any(|(n, s)| {
-                    self.after(*n, Probe::Changes(s, true, None), rest, frames)
-                        || self.holder_returns_or_globals(*n, rest, frames)
-                })
-        })
-    }
-
-    /// For `var a = buf` (`HirStmt::Let`) where the array element type holds
-    /// nested lists/dicts/value-structs (`is_deep_array`), decide whether the
-    /// `Let`'s existing 1-level `rt_array_copy` must be upgraded to a deep
-    /// `copy_container_value_with_depth`. Flat lists (`[i64]`, `[text]`, etc.)
-    /// and read-only / outer-only-mutated aliases stay on 1-level `rt_array_copy`.
-    /// Registers a store site for local deep-array places so a prior shallow
-    /// read-only alias (`var b = buf`) is visible to subsequent dead-source
-    /// deep-array copies, field stores, or global assignments (`var a = buf;
-    /// a[0].push(2)`, `h.rows = buf`, `g = buf`).
-    fn plan_let_deep_array(&mut self, value: &HirExpr, local_index: usize, rest: &[HirStmt], frames: &[Frame<'_>]) {
-        let root_key = value as *const HirExpr as usize;
-        self.plan_let_deep_array_arm(value, root_key, local_index, rest, frames);
-    }
-
-    fn plan_let_deep_array_arm(
-        &mut self,
-        value: &HirExpr,
-        root_key: usize,
-        local_index: usize,
-        rest: &[HirStmt],
-        frames: &[Frame<'_>],
-    ) {
-        match &value.kind {
-            HirExprKind::If {
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                self.plan_let_deep_array_arm(then_branch, root_key, local_index, rest, frames);
-                if let Some(eb) = else_branch {
-                    self.plan_let_deep_array_arm(eb, root_key, local_index, rest, frames);
-                }
-                return;
-            }
-            HirExprKind::LetIn { body, .. } => {
-                self.plan_let_deep_array_arm(body, root_key, local_index, rest, frames);
-                return;
-            }
-            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
-                if let Some(HirStmt::Expr(tail)) = stmts.last() {
-                    self.plan_let_deep_array_arm(tail, root_key, local_index, rest, frames);
-                }
-                return;
-            }
-            HirExprKind::ContractOld(inner) => {
-                self.plan_let_deep_array_arm(inner, root_key, local_index, rest, frames);
-                return;
-            }
-            _ => {}
-        }
-        if let Some(r) = self.array_local(value).or_else(|| place_pats(value).map(|(r, _)| r)) {
-            if r == local_index {
-                return;
-            }
-            let (r, src_base) = self
-                .resolve_place_origin(value)
-                .unwrap_or_else(|| (r, place_pats(value).map(|(_, p)| p).unwrap_or_default()));
-            if self.next_site(r) {
-                return;
-            }
-            let holder_writes_or_escapes =
-                holder_names(local_index, &[Pat::Index], rest, frames, self.is_array).map_or(true, |names| {
-                    self.holder_reaches_external_sink(&names, rest, frames)
-                        || names.iter().any(|(n, s)| {
-                            self.after(*n, Probe::Changes(s, true, None), rest, frames)
-                                || self.holder_returns_or_globals(*n, rest, frames)
-                        })
-                });
-            let alias = self.alias_key(value);
-            let alias_ref = alias.as_ref().map(|(c, s)| (*c, s.as_slice()));
-            let mut src_inner = src_base.clone();
-            src_inner.push(Pat::Index);
-            let alias_inner = alias.as_ref().map(|(c, s)| {
-                let mut p = s.clone();
-                p.push(Pat::Index);
-                (*c, p)
-            });
-            let alias_inner_ref = alias_inner.as_ref().map(|(c, s)| (*c, s.as_slice()));
-            let source_inner_writes = self.taken_place_overlaps(r, &src_inner, alias_inner_ref)
-                || self.after(r, Probe::Changes(&src_inner, false, alias_inner_ref), rest, frames);
-            let earlier_or_looping_store = self.stores.get(&r).is_some_and(|sites| {
-                sites.iter().any(|&s| s != self.cur && s < self.site_end[self.cur])
-            });
-            let source_live = self.read_after(
-                r,
-                &src_base,
-                alias_ref,
-                Some(&(local_index, vec![Pat::Index])),
-                false,
-                rest,
-                frames,
-            ) || earlier_or_looping_store;
-            if source_inner_writes || (source_live && holder_writes_or_escapes) {
-                self.out_deep.insert(root_key);
-            }
-        } else if let Some((gname, _)) = Self::global_place_pats(value) {
-            if self.counting {
-                return;
-            }
-            let holder_writes_or_escapes =
-                holder_names(local_index, &[Pat::Index], rest, frames, self.is_array).map_or(true, |names| {
-                    self.holder_reaches_external_sink(&names, rest, frames)
-                        || names.iter().any(|(n, s)| {
-                            self.after(*n, Probe::Changes(s, true, None), rest, frames)
-                                || self.holder_returns_or_globals(*n, rest, frames)
-                        })
-                });
-            if holder_writes_or_escapes || self.global_mutated_or_called_after(gname, rest, frames) {
-                self.out_deep.insert(root_key);
-            }
-        }
-    }
-
-    /// Upgrade a field store `obj.xs = buf` from 1-level `rt_array_copy` to
-    /// `copy_container_value_with_depth` when `buf` is a nested array whose
-    /// source remains live, already has another shallow alias, or is mutated in place.
-    fn plan_field_store_deep_array(&mut self, value: &HirExpr, r: usize, rest: &[HirStmt], frames: &[Frame<'_>]) {
-        let (r, src_base) = self
-            .resolve_place_origin(value)
-            .unwrap_or_else(|| (r, place_pats(value).map(|(_, p)| p).unwrap_or_default()));
-        if self.next_site(r) {
-            return;
-        }
-        let alias = self.alias_key(value);
-        let alias_ref = alias.as_ref().map(|(c, s)| (*c, s.as_slice()));
-        let earlier_or_looping_store = self.stores.get(&r).is_some_and(|sites| {
-            sites.iter().any(|&s| s != self.cur && s < self.site_end[self.cur])
-        });
-        let live = self.taken_place_overlaps(r, &src_base, alias_ref)
-            || alias_ref.is_some()
-            || self.after(r, Probe::Changes(&src_base, false, alias_ref), rest, frames)
-            || self.read_after(r, &src_base, alias_ref, None, false, rest, frames)
-            || earlier_or_looping_store;
-        if live {
-            self.out_deep.insert(value as *const HirExpr as usize);
-        }
-    }
-
-    /// Storing a local/place array into a module global (`g = a`, `g[i] = a`,
-    /// `g.push(a)`): a module variable outlives the function and can be written
-    /// anywhere, so copy unless `v` is a dead, uniquely owned local whose last
-    /// use is this store.
-    fn decide_for_global(
-        &mut self,
-        v: &HirExpr,
-        r: usize,
-        target_ty: TypeId,
-        rest: &[HirStmt],
-        frames: &[Frame<'_>],
-    ) {
-        let (r, src) = self
-            .resolve_place_origin(v)
-            .unwrap_or_else(|| (r, place_pats(v).map(|(_, p)| p).unwrap_or_default()));
-        let alias = self.alias_key(v);
-        let alias = alias.as_ref().map(|(c, s)| (*c, s.as_slice()));
-        self.decide_for_global_with_src(v, r, &src, alias, target_ty, rest, frames);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn decide_for_global_with_src(
-        &mut self,
-        v: &HirExpr,
-        r: usize,
-        src: &[Pat],
-        alias: Alias<'_>,
-        target_ty: TypeId,
-        rest: &[HirStmt],
-        frames: &[Frame<'_>],
-    ) {
-        if self.next_site(r) {
-            return;
-        }
-        let copy = self.taken_place_overlaps(r, src, alias)
-            || alias.is_some()
-            || self.after(r, Probe::Changes(src, false, alias), rest, frames)
-            || self.read_after(r, src, alias, None, false, rest, frames)
-            || self.stores.get(&r).is_some_and(|sites| {
-                sites.iter().any(|s| *s != self.cur && *s < self.site_end[self.cur])
-            });
-        if copy {
-            let key = v as *const HirExpr as usize;
-            self.out.insert(key);
-            if (self.is_deep_array)(v.ty) || (self.is_deep_array)(target_ty) {
-                self.out_deep.insert(key);
-            }
-        }
-    }
-
-    fn decide_struct_for_global(
-        &mut self,
-        v: &HirExpr,
-        r: usize,
-        paths: &[Vec<usize>],
-        rest: &[HirStmt],
-        frames: &[Frame<'_>],
-    ) {
-        let base = place_pats(v).map(|(_, p)| p).unwrap_or_default();
-        let alias = self.alias_key(v);
-        self.decide_struct_parts_for_global(
-            v,
-            r,
-            &base,
-            alias.as_ref().map(|(c, s)| (*c, s.as_slice())),
-            paths,
-            rest,
-            frames,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn decide_struct_parts_for_global(
-        &mut self,
-        v: &HirExpr,
-        r: usize,
-        base: &[Pat],
-        alias: Alias<'_>,
-        paths: &[Vec<usize>],
-        rest: &[HirStmt],
-        frames: &[Frame<'_>],
-    ) {
-        if self.next_site(r) {
-            return;
-        }
-        let mut hit = Vec::new();
-        for path in paths {
-            let below =
-                |p: &[Pat]| -> Vec<Pat> { p.iter().copied().chain(path.iter().map(|i| Pat::Field(*i))).collect() };
-            let src = below(base);
-            let path_alias = alias.map(|(c, s)| (c, below(s)));
-            let alias_ref = path_alias.as_ref().map(|(c, s)| (*c, s.as_slice()));
-            let copy = self.taken_place_overlaps(r, &src, alias_ref)
-                || alias_ref.is_some()
-                || self.after(r, Probe::Changes(&src, false, alias_ref), rest, frames)
-                || self.read_after(r, &src, alias_ref, None, false, rest, frames)
-                || self.stores.get(&r).is_some_and(|sites| {
-                    sites.iter().any(|s| *s != self.cur && *s < self.site_end[self.cur])
-                });
-            if copy {
-                hit.push(path.clone());
-            }
-        }
-        if !hit.is_empty() {
-            self.add_out_struct(v, hit);
-        }
-    }
-
-    fn holder_returns_or_globals(&self, h: usize, rest: &[HirStmt], frames: &[Frame<'_>]) -> bool {
-        let lists = || {
-            std::iter::once(rest).chain(
-                frames
-                    .iter()
-                    .flat_map(|f| f.loop_body.into_iter().chain(std::iter::once(f.rest))),
-            )
-        };
-        lists().any(|l| self.list_returns_or_globals(l, h))
-    }
-
-    fn list_returns_or_globals(&self, list: &[HirStmt], h: usize) -> bool {
-        list.iter().enumerate().any(|(at, stmt)| {
-            let carries = |v: &HirExpr| mentions(v, h) && !(self.no_buffer)(v.ty);
-            let escapes = match stmt {
-                HirStmt::Return(Some(v)) => carries(v),
-                HirStmt::Expr(v) => {
-                    (at + 1 == list.len() && carries(v)) || self.expr_restores_holder(v, h)
-                }
-                HirStmt::Assign { target, value } => {
-                    ((Self::global_place_pats(target).is_some()
-                        || matches!(target.kind, HirExprKind::FieldAccess { .. } | HirExprKind::Index { .. }))
-                        && carries(value))
-                        || self.expr_restores_holder(value, h)
-                }
-                _ => stmt_direct_exprs(stmt)
-                    .into_iter()
-                    .any(|e| self.expr_restores_holder(e, h)),
-            };
-            escapes || child_stmt_lists(stmt).into_iter().any(|l| self.list_returns_or_globals(l, h))
-        })
-    }
-
-    fn expr_restores_holder(&self, e: &HirExpr, h: usize) -> bool {
-        let carries = |v: &HirExpr| mentions(v, h) && !(self.no_buffer)(v.ty);
-        if let HirExprKind::MethodCall {
-            receiver, method, args, ..
-        } = &e.kind
-        {
-            let is_store_method = ((self.is_array)(receiver.ty)
-                && matches!(method.as_str(), "push" | "append" | "insert" | "unshift"))
-                || ((self.is_dict)(receiver.ty) && matches!(method.as_str(), "insert" | "set"));
-            if is_store_method && args.iter().any(carries) {
-                return true;
-            }
-        }
-        let mut children = Vec::new();
-        expr_children(e, &mut children);
-        children.into_iter().any(|c| self.expr_restores_holder(c, h))
-    }
-
-    fn global_mutated_or_called_after(&self, gname: &str, rest: &[HirStmt], frames: &[Frame<'_>]) -> bool {
-        let lists = || {
-            std::iter::once(rest).chain(
-                frames
-                    .iter()
-                    .flat_map(|f| f.loop_body.into_iter().chain(std::iter::once(f.rest))),
-            )
-        };
-        lists().any(|l| self.list_mutates_global_or_calls(l, gname))
-    }
-
-    fn list_mutates_global_or_calls(&self, list: &[HirStmt], gname: &str) -> bool {
-        list.iter().any(|stmt| {
-            let mutates = match stmt {
-                HirStmt::Assign { target, .. } => {
-                    Self::global_place_pats(target).is_some_and(|(g, steps)| g == gname && !steps.is_empty())
-                }
-                _ => false,
-            };
-            mutates
-                || stmt_direct_exprs(stmt)
-                    .into_iter()
-                    .any(|e| self.expr_mutates_global_or_calls(e, gname))
-                || child_stmt_lists(stmt)
-                    .into_iter()
-                    .any(|l| self.list_mutates_global_or_calls(l, gname))
-        })
-    }
-
-    fn expr_mutates_global_or_calls(&self, e: &HirExpr, gname: &str) -> bool {
-        match &e.kind {
-            HirExprKind::Call { func, .. } if !is_wrap_ctor(func) && !(self.enum_ctor)(e.ty, func) => true,
-            HirExprKind::MethodCall {
-                receiver, method, args, ..
-            } => {
-                let mutates_g = Self::global_place_pats(receiver).is_some_and(|(g, _)| g == gname)
-                    && (MUTATING_METHODS.contains(&method.as_str()) || !(self.builtin_receiver)(receiver.ty));
-                mutates_g
-                    || !(self.builtin_receiver)(receiver.ty)
-                    || self.expr_mutates_global_or_calls(receiver, gname)
-                    || args.iter().any(|a| self.expr_mutates_global_or_calls(a, gname))
-            }
-            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
-                self.list_mutates_global_or_calls(stmts, gname)
-            }
-            _ => {
-                let mut children = Vec::new();
-                expr_children(e, &mut children);
-                children
-                    .into_iter()
-                    .any(|c| self.expr_mutates_global_or_calls(c, gname))
-            }
+            self.out.insert(v as *const HirExpr as usize);
         }
     }
 
@@ -3793,25 +3034,6 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         }
     }
 
-    /// An array- or dict-typed place rooted at a module global (`g`, `g.xs`, `g[0]`).
-    fn array_global(&self, v: &HirExpr) -> bool {
-        ((self.is_array)(v.ty) || (self.is_dict)(v.ty)) && Self::global_place_pats(v).is_some()
-    }
-
-    /// A value-struct place rooted at a module global (`g`, `g.rec`, `g[0]`)
-    /// whose copy holds array/dict fields.
-    fn struct_global(&self, v: &HirExpr) -> Option<Vec<Vec<usize>>> {
-        if !matches!(
-            v.kind,
-            HirExprKind::Global(_) | HirExprKind::FieldAccess { .. } | HirExprKind::Index { .. }
-        ) || Self::global_place_pats(v).is_none()
-        {
-            return None;
-        }
-        let paths = (self.struct_arrays)(v.ty);
-        (!paths.is_empty()).then_some(paths)
-    }
-
     fn is_pure_field_getter(&self, recv_ty: TypeId, method: &str) -> bool {
         !(self.method_self_mut)(recv_ty, method)
             && (self.method_self)(recv_ty, method)
@@ -4305,7 +3527,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 None => false,
             },
             HirStmt::Assign { target, value } => {
-                if let Probe::Changes(watch, is_holder, alias) = probe {
+                if let Probe::Changes(watch, _, alias) = probe {
                     // A write strictly below the watched place writes its buffer,
                     // through `r` or through any place holding its class object.
                     if self
@@ -4317,11 +3539,6 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                                 .any(|w| w.len() > s.len() && pats_prefix(s, w))
                         })
                     {
-                        return true;
-                    }
-                    // Storing a holder into a module global lets the global mutate
-                    // it anywhere after this function.
-                    if is_holder && Self::global_place_pats(target).is_some() && self.arg_reaches(value, r, probe) {
                         return true;
                     }
                 }
@@ -4372,16 +3589,6 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         // stores into other holders and read-only hand-offs are not writes.
         match &e.kind {
             HirExprKind::MethodCall { receiver, method, .. } if self.alias_method_writes(receiver, method, probe) => {
-                true
-            }
-            HirExprKind::MethodCall {
-                receiver, method, args, ..
-            } if matches!(probe, Probe::Changes(_, true, _))
-                && (self.is_array)(receiver.ty)
-                && Self::global_place_pats(receiver).is_some()
-                && matches!(method.as_str(), "push" | "append" | "insert" | "unshift")
-                && args.iter().any(|a| self.arg_reaches(a, r, probe)) =>
-            {
                 true
             }
             // A user method writing its by-value parameter writes the
@@ -5136,16 +4343,11 @@ impl<'a> MirLowerer<'a> {
         has_contract_or_suspension: bool,
         hoisted_by_stmt: &std::collections::HashMap<usize, Vec<usize>>,
         entry_copied_params: &HashSet<usize>,
-    ) -> (HashSet<usize>, std::collections::HashMap<usize, Vec<Vec<usize>>>, HashSet<usize>) {
+    ) -> (HashSet<usize>, std::collections::HashMap<usize, Vec<Vec<usize>>>) {
         let Some(registry) = self.type_registry else {
             return Default::default();
         };
         let is_array = |ty: TypeId| registry.get_array_element(ty).is_some();
-        let is_deep_array = |ty: TypeId| {
-            registry
-                .get_array_element(ty)
-                .is_some_and(|elem| type_holds_copyable_aggregate(registry, &self.type_value_kinds, elem))
-        };
         let is_plain_array = |ty: TypeId| {
             registry
                 .get_array_element(ty)
@@ -5343,7 +4545,6 @@ impl<'a> MirLowerer<'a> {
         };
         let mut planner = StoredArrayCopyPlanner {
             is_array: &is_array,
-            is_deep_array: &is_deep_array,
             is_plain_array: &is_plain_array,
             is_scalar_array: &is_scalar_array,
             is_dict: &is_dict,
@@ -5458,9 +4659,7 @@ impl<'a> MirLowerer<'a> {
             non_retaining_cache: Default::default(),
             external_sink_cache: Default::default(),
             out: HashSet::new(),
-            out_deep: HashSet::new(),
             out_struct: Default::default(),
-            escaping_agg_seen: None,
             takes: Default::default(),
             exempt: Vec::new(),
             step: 0,
@@ -5497,7 +4696,7 @@ impl<'a> MirLowerer<'a> {
             preplanned_callee_copies: &self.preplanned_callee_copies,
         };
         planner.plan(body);
-        (planner.out, planner.out_struct, planner.out_deep)
+        (planner.out, planner.out_struct)
     }
 
     /// For a value struct ([`Self::copies_as_value_struct`]): the field-index
@@ -5644,7 +4843,7 @@ impl<'a> MirLowerer<'a> {
             return false;
         };
         if let Some(elem_ty) = registry.get_array_element(ty) {
-            return !type_holds_copyable_aggregate(registry, &self.type_value_kinds, elem_ty);
+            return !type_holds_mutable_container(registry, &self.type_value_kinds, elem_ty);
         }
         matches!(registry.get(ty), Some(HirType::Dict { .. }))
     }
@@ -5654,33 +4853,33 @@ impl<'a> MirLowerer<'a> {
             return false;
         };
         if let Some(elem_ty) = registry.get_array_element(ty) {
-            return type_holds_copyable_aggregate(registry, &self.type_value_kinds, elem_ty);
+            return type_holds_mutable_container(registry, &self.type_value_kinds, elem_ty);
         }
         if matches!(registry.get(ty), Some(HirType::Dict { .. })) {
             return false;
         }
         if let Some(inner_ty) = optional_container_inner(registry, ty) {
-            return type_holds_copyable_aggregate(registry, &self.type_value_kinds, inner_ty)
+            return type_holds_mutable_container(registry, &self.type_value_kinds, inner_ty)
                 && !self.is_flat_leaf_container(inner_ty);
         }
         match registry.get(ty) {
             Some(HirType::Tuple(elem_tys)) => elem_tys.iter().any(|&t| {
-                type_holds_copyable_aggregate(registry, &self.type_value_kinds, t) && !self.is_flat_leaf_container(t)
+                type_holds_mutable_container(registry, &self.type_value_kinds, t) && !self.is_flat_leaf_container(t)
             }),
             Some(HirType::LabeledTuple(fields)) => fields.iter().any(|&(_, t)| {
-                type_holds_copyable_aggregate(registry, &self.type_value_kinds, t) && !self.is_flat_leaf_container(t)
+                type_holds_mutable_container(registry, &self.type_value_kinds, t) && !self.is_flat_leaf_container(t)
             }),
             Some(HirType::Enum { name, variants, .. }) => {
                 if name == "Result" || name.starts_with("Result<") {
                     variants.iter().any(|(v_name, payload)| {
                         matches!(v_name.as_str(), "Ok" | "Err")
-                            && matches!(payload.as_deref(), Some([pty]) if type_holds_copyable_aggregate(registry, &self.type_value_kinds, *pty))
+                            && matches!(payload.as_deref(), Some([pty]) if type_holds_mutable_container(registry, &self.type_value_kinds, *pty))
                     })
                 } else {
                     variants.iter().any(|(_, payload)| {
                         payload.as_ref().is_some_and(|ptys| {
                             ptys.iter()
-                                .any(|&t| type_holds_copyable_aggregate(registry, &self.type_value_kinds, t))
+                                .any(|&t| type_holds_mutable_container(registry, &self.type_value_kinds, t))
                         })
                     })
                 }
@@ -5713,7 +4912,6 @@ impl<'a> MirLowerer<'a> {
         helper_name: String,
     ) -> MirLowerResult<MirFunction> {
         self.pending_struct_array_copies.clear();
-        self.fresh_value_struct_regs.clear();
         self.object_token_addresses.clear();
         let mut mir_func = MirFunction::new(helper_name.clone(), TypeId::ANY, Visibility::Private);
         mir_func.module_path = self.current_module_path();
@@ -5810,7 +5008,7 @@ impl<'a> MirLowerer<'a> {
             return Ok(value);
         };
         if let Some(elem_ty) = registry.get_array_element(ty) {
-            if type_holds_copyable_aggregate(registry, &self.type_value_kinds, elem_ty) {
+            if type_holds_mutable_container(registry, &self.type_value_kinds, elem_ty) {
                 return self.copy_array_container_with_depth(value, ty, elem_ty, Some(next_depth));
             }
             return self.copy_stored_array(value, ty);
@@ -5819,7 +5017,7 @@ impl<'a> MirLowerer<'a> {
             return self.copy_stored_array(value, ty);
         }
         if let Some(inner_ty) = optional_container_inner(registry, ty) {
-            if !type_holds_copyable_aggregate(registry, &self.type_value_kinds, inner_ty) {
+            if !type_holds_mutable_container(registry, &self.type_value_kinds, inner_ty) {
                 return Ok(value);
             }
             return self.copy_optional_container_with_depth(value, inner_ty, Some(next_depth));
@@ -6000,7 +5198,7 @@ impl<'a> MirLowerer<'a> {
             return self.copy_stored_array(value, ty);
         }
         if let Some(inner_ty) = optional_container_inner(registry, ty) {
-            if !type_holds_copyable_aggregate(registry, &self.type_value_kinds, inner_ty) {
+            if !type_holds_mutable_container(registry, &self.type_value_kinds, inner_ty) {
                 return Ok(value);
             }
             return self.copy_optional_container_with_depth(value, inner_ty, remaining_depth_arg);
@@ -6325,7 +5523,7 @@ impl<'a> MirLowerer<'a> {
         if elem_tys.is_empty()
             || !elem_tys
                 .iter()
-                .any(|t| type_holds_copyable_aggregate(registry, &self.type_value_kinds, *t))
+                .any(|t| type_holds_mutable_container(registry, &self.type_value_kinds, *t))
         {
             return Ok(value);
         }
@@ -6383,7 +5581,7 @@ impl<'a> MirLowerer<'a> {
             })?;
             let needs_copy = self
                 .type_registry
-                .is_some_and(|r| type_holds_copyable_aggregate(r, &self.type_value_kinds, elem_ty));
+                .is_some_and(|r| type_holds_mutable_container(r, &self.type_value_kinds, elem_ty));
             let stored = if needs_copy {
                 self.copy_container_value_with_depth(raw_elem, elem_ty, remaining_depth_arg)?
             } else {
@@ -6578,7 +5776,7 @@ impl<'a> MirLowerer<'a> {
             };
             if ptys
                 .iter()
-                .any(|t| type_holds_copyable_aggregate(registry, &self.type_value_kinds, *t))
+                .any(|t| type_holds_mutable_container(registry, &self.type_value_kinds, *t))
             {
                 let v_disc = self.owned_variant_discriminant(enum_name, v_name, ty);
                 active.push((v_name.clone(), v_disc, ptys.clone()));
@@ -6693,7 +5891,7 @@ impl<'a> MirLowerer<'a> {
                 for (i, &pty) in ptys.iter().enumerate() {
                     let needs = self
                         .type_registry
-                        .is_some_and(|r| type_holds_copyable_aggregate(r, &self.type_value_kinds, pty));
+                        .is_some_and(|r| type_holds_mutable_container(r, &self.type_value_kinds, pty));
                     if !needs {
                         continue;
                     }
@@ -6787,65 +5985,6 @@ fn is_alias_param(registry: &crate::hir::TypeRegistry, p: &crate::hir::LocalVar)
                 ..
             })
         )
-}
-
-pub(super) fn type_holds_copyable_aggregate(
-    registry: &crate::hir::TypeRegistry,
-    kinds: &std::collections::HashMap<String, bool>,
-    ty: TypeId,
-) -> bool {
-    fn walk(
-        registry: &crate::hir::TypeRegistry,
-        kinds: &std::collections::HashMap<String, bool>,
-        ty: TypeId,
-        visited: &mut HashSet<TypeId>,
-    ) -> bool {
-        if !visited.insert(ty) {
-            return false;
-        }
-        if let Some(inner) = optional_container_inner(registry, ty) {
-            return walk(registry, kinds, inner, visited);
-        }
-        match registry.get(ty) {
-            Some(HirType::Array { .. } | HirType::Dict { .. }) => true,
-            Some(HirType::Struct { name, fields, .. }) => {
-                kinds.get(name) == Some(&true) && !fields.is_empty()
-            }
-            Some(HirType::Enum { variants, .. }) => variants
-                .iter()
-                .flat_map(|(_, p)| p.iter().flatten())
-                .any(|t| walk(registry, kinds, *t, visited)),
-            Some(HirType::Tuple(ts) | HirType::Union { variants: ts }) => {
-                ts.iter().any(|t| walk(registry, kinds, *t, visited))
-            }
-            Some(HirType::LabeledTuple(ts)) => ts.iter().any(|(_, t)| walk(registry, kinds, *t, visited)),
-            _ => false,
-        }
-    }
-    walk(registry, kinds, ty, &mut HashSet::new())
-}
-
-fn is_direct_place(e: &HirExpr) -> bool {
-    match &e.kind {
-        HirExprKind::Local(_)
-        | HirExprKind::Global(_)
-        | HirExprKind::FieldAccess { .. }
-        | HirExprKind::Index { .. } => true,
-        HirExprKind::If {
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            is_direct_place(then_branch)
-                || else_branch.as_deref().is_some_and(is_direct_place)
-        }
-        HirExprKind::LetIn { body, .. } => is_direct_place(body),
-        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => stmts
-            .last()
-            .is_some_and(|stmt| matches!(stmt, HirStmt::Expr(expr) if is_direct_place(expr))),
-        HirExprKind::ContractOld(inner) => is_direct_place(inner),
-        _ => false,
-    }
 }
 
 pub(super) fn type_holds_mutable_container(
@@ -9222,7 +8361,6 @@ mod exit_read_after_tests {
     ) -> StoredArrayCopyPlanner<'p> {
         StoredArrayCopyPlanner {
             is_array: &|ty| ty == TEST_ARRAY_TY,
-            is_deep_array: &|_| false,
             is_plain_array: &|ty| ty == TEST_ARRAY_TY,
             is_scalar_array: &|_| false,
             is_dict: &|_| false,
@@ -9261,9 +8399,7 @@ mod exit_read_after_tests {
             non_retaining_cache: Default::default(),
             external_sink_cache: Default::default(),
             out,
-            out_deep: HashSet::new(),
             out_struct,
-            escaping_agg_seen: None,
             takes: Default::default(),
             exempt: Vec::new(),
             step: 0,

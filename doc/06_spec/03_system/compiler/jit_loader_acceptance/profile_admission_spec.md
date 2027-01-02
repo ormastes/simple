@@ -20,7 +20,7 @@ The [retained diagnostic receipt](../../../../../doc/09_report/compiler/evidence
 2. Retain the observation and select its original source for later validation.
    - Expected: name `observed`, count `21`, exact original source, and one advisory fact, `profile.hot_count`.
 3. Require analysis independently of source availability and frequency.
-   - Expected: `typed_mir`, `safe_deopt` and `hotspot_semantic_proof` are false; plan reason is `missing typed_mir`; eligibility is false.
+   - Expected: `typed_mir` and `hotspot_semantic_proof` are false; plan reason is `missing typed_mir`; eligibility is false.
 
 ### should keep baseline source selection separate from optional optimization
 
@@ -64,7 +64,7 @@ The [retained diagnostic receipt](../../../../../doc/09_report/compiler/evidence
 
 1. Supply true Boolean claims through both legacy registration surfaces.
 2. Require each registration and query to keep compiler evidence unknown.
-   - Expected: proof flags remain false; plan facts contain neither `typed_mir` nor `safe_deopt`; optimization is refused with `missing compiler analysis handle`, zero passes and no JIT creation.
+   - Expected: proof flags remain false; plan facts do not contain `typed_mir`; optimization is refused with `missing compiler analysis handle`, zero passes and no JIT creation.
 
 ### should refuse a claimed specialization that changes the original result
 
