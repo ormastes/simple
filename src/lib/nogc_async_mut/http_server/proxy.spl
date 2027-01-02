@@ -1,7 +1,7 @@
 # codex-impl
 # Pure reverse-proxy policy helpers for the async worker.
 
-use std.common.net.http_core.{request_path_refusal, request_path_form, header_value_trim}
+use std.common.net.http_core.{request_path_refusal, request_path_form, header_value_trim, header_field_name_is_token}
 use std.http_server.types.{HttpRequestData, LocationConfig, UpstreamConfig, UpstreamServer}
 use std.http_server.types.{LoadBalanceStrategy}
 
@@ -324,7 +324,7 @@ fn async_proxy_parse_header_request(data: text, peer_addr: text) -> AsyncProxyHe
             if colon <= 0:
                 return async_proxy_empty_header_request("malformed-header-line")
             val hname = raw_line.slice(0, colon)
-            if hname.trim() == "" or hname.contains(" ") or hname.contains("\t"):
+            if not header_field_name_is_token(hname):
                 return async_proxy_empty_header_request("malformed-header-line")
             val hval = header_value_trim(raw_line.slice(colon + 1, raw_line.byte_len()))
             headers.push((hname, hval))
@@ -643,7 +643,7 @@ fn async_proxy_tunnel_upgrade_response_valid(header_block: text) -> bool:
     val lines = header_block.split("\r\n")
     if lines.len() == 0:
         return false
-    val status = lines[0].trim()
+    val status = lines[0]
     if status.byte_len() < 12:
         return false
     if not status.starts_with("HTTP/1."):
@@ -661,10 +661,11 @@ fn async_proxy_tunnel_upgrade_response_valid(header_block: text) -> bool:
         val line = lines[i]
         if _proxy_has_cr_lf_or_ctrl(line):
             return false
-        val trimmed = line.trim()
-        if trimmed != "":
-            val name = async_proxy_header_name(trimmed).to_lower()
-            val value = async_proxy_header_value(trimmed)
+        if line != "":
+            val name = async_proxy_header_name(line).to_lower()
+            if name == "":
+                return false
+            val value = async_proxy_header_value(line)
             if name == "upgrade" and value != "":
                 has_upgrade_value = true
             if name == "connection":
@@ -763,19 +764,20 @@ fn async_proxy_tunnel_upgrade_response_valid_bytes(data: [u8], header_len: i64) 
             trimmed_end = trimmed_end - 1
         var colon = line_start
         while colon < trimmed_end and (data[colon] as i64) != 58:
+            val name_byte = data[colon] as i64
+            if name_byte <= 32 or name_byte >= 127:
+                return false
             colon = colon + 1
-        if colon < trimmed_end:
-            var name_end = colon
-            while name_end > line_start and async_proxy_byte_is_ows(data[name_end - 1]):
-                name_end = name_end - 1
-            var value_start = colon + 1
-            while value_start < trimmed_end and async_proxy_byte_is_ows(data[value_start]):
-                value_start = value_start + 1
-            if async_proxy_header_name_is_upgrade_bytes(data, line_start, name_end) and value_start < trimmed_end:
-                has_upgrade_value = true
-            if async_proxy_header_name_is_connection_bytes(data, line_start, name_end):
-                if async_proxy_header_value_has_upgrade_token_bytes(data, value_start, trimmed_end):
-                    has_connection_upgrade = true
+        if colon == line_start or colon == trimmed_end:
+            return false
+        var value_start = colon + 1
+        while value_start < trimmed_end and async_proxy_byte_is_ows(data[value_start]):
+            value_start = value_start + 1
+        if async_proxy_header_name_is_upgrade_bytes(data, line_start, colon) and value_start < trimmed_end:
+            has_upgrade_value = true
+        if async_proxy_header_name_is_connection_bytes(data, line_start, colon):
+            if async_proxy_header_value_has_upgrade_token_bytes(data, value_start, trimmed_end):
+                has_connection_upgrade = true
         line_start = line_end + 1
     has_upgrade_value and has_connection_upgrade
 
@@ -1763,23 +1765,26 @@ fn async_proxy_serialize_tunnel_request(req: HttpRequestData, upstream_addr: tex
 fn async_proxy_response_headers_complete(buffer: text) -> bool:
     buffer.index_of("\r\n\r\n") >= 0
 
+# The name of an upstream response field as it stands on the line, or "" when
+# it is no token: a folded line, or a blank before the colon.
 fn async_proxy_header_name(line: text) -> text:
     val colon = line.index_of(":")
     if colon <= 0:
         return ""
-    line.slice(0, colon).trim()
+    val name = line.slice(0, colon)
+    if header_field_name_is_token(name): name else: ""
 
 fn async_proxy_header_value(line: text) -> text:
     val colon = line.index_of(":")
     if colon <= 0:
         return ""
-    line.slice(colon + 1, line.byte_len()).trim()
+    header_value_trim(line.slice(colon + 1, line.byte_len()))
 
 fn async_proxy_content_length(header_block: text) -> i64:
     val lines = header_block.split("\r\n")
     var i = 1
     while i < lines.len():
-        val line = lines[i].trim()
+        val line = lines[i]
         if async_proxy_header_name(line).to_lower() == "content-length":
             val parsed = async_proxy_parse_nonnegative_i64(async_proxy_header_value(line))
             if parsed >= 0:
@@ -1792,7 +1797,7 @@ fn async_proxy_response_content_length_invalid(header_block: text) -> bool:
     val lines = header_block.split("\r\n")
     var i = 1
     while i < lines.len():
-        val line = lines[i].trim()
+        val line = lines[i]
         if async_proxy_header_name(line).to_lower() == "content-length":
             val parsed = async_proxy_parse_nonnegative_i64(async_proxy_header_value(line))
             if parsed < 0:
@@ -1806,7 +1811,7 @@ fn async_proxy_response_content_length_conflict(header_block: text) -> bool:
     var expected = -1
     var i = 1
     while i < lines.len():
-        val line = lines[i].trim()
+        val line = lines[i]
         if async_proxy_header_name(line).to_lower() == "content-length":
             val parsed = async_proxy_parse_nonnegative_i64(async_proxy_header_value(line))
             if parsed < 0:
@@ -1822,7 +1827,7 @@ fn async_proxy_transfer_chunked(header_block: text) -> bool:
     val lines = header_block.split("\r\n")
     var i = 1
     while i < lines.len():
-        val line = lines[i].trim()
+        val line = lines[i]
         if async_proxy_header_name(line).to_lower() == "transfer-encoding":
             if async_proxy_header_value_has_token(async_proxy_header_value(line), "chunked"):
                 return true
@@ -1834,7 +1839,7 @@ fn async_proxy_response_has_header(header_block: text, name: text) -> bool:
     val lines = header_block.split("\r\n")
     var i = 1
     while i < lines.len():
-        val line = lines[i].trim()
+        val line = lines[i]
         if async_proxy_header_name(line).to_lower() == wanted:
             return true
         i = i + 1
@@ -1850,7 +1855,7 @@ fn async_proxy_response_unsupported_transfer_encoding(header_block: text) -> boo
     val lines = header_block.split("\r\n")
     var i = 1
     while i < lines.len():
-        val line = lines[i].trim()
+        val line = lines[i]
         if async_proxy_header_name(line).to_lower() == "transfer-encoding":
             if not async_proxy_header_value_has_only_token(async_proxy_header_value(line), "chunked"):
                 return true
@@ -2168,11 +2173,11 @@ fn async_proxy_response_allows_reuse(header_block: text) -> bool:
     val lines = header_block.split("\r\n")
     if lines.len() == 0:
         return false
-    if not lines[0].trim().starts_with("HTTP/1.1"):
+    if not lines[0].starts_with("HTTP/1.1"):
         return false
     var i = 1
     while i < lines.len():
-        val line = lines[i].trim()
+        val line = lines[i]
         if async_proxy_header_name(line).to_lower() == "connection":
             val value = async_proxy_header_value(line).to_lower()
             if async_proxy_header_value_has_token(value, "close"):
@@ -2196,7 +2201,7 @@ fn async_proxy_status_line_valid(line: text) -> bool:
         return false
     if not async_proxy_status_digit(third):
         return false
-    true
+    line.byte_len() == 12 or line.slice(12, 13) == " "
 
 fn async_proxy_status_digit(ch: text) -> bool:
     if ch == "0":
@@ -2224,8 +2229,7 @@ fn async_proxy_status_digit(ch: text) -> bool:
 fn async_proxy_status_code(line: text) -> i64:
     if not async_proxy_status_line_valid(line):
         return -1
-    val trimmed: text = "{line.trim()}"
-    val parts = trimmed.split(" ")
+    val parts = line.split(" ")
     parts[1].parse_int() ?? -1
 
 fn async_proxy_response_has_no_body(header_block: text) -> bool:
@@ -2250,7 +2254,7 @@ fn async_proxy_validate_response_headers(header_block: text, max_header_line: i6
         return async_proxy_target_error(502, "Proxy upstream header line budget invalid")
     if max_headers <= 0:
         return async_proxy_target_error(502, "Proxy upstream header count budget invalid")
-    if lines[0].trim() == "":
+    if lines[0] == "":
         return async_proxy_target_error(502, "Proxy upstream response missing status")
     if lines[0].byte_len() > max_header_line:
         return async_proxy_target_error(502, "Proxy upstream status line too large")
@@ -2264,7 +2268,7 @@ fn async_proxy_validate_response_headers(header_block: text, max_header_line: i6
     while i < lines.len():
         if _proxy_has_cr_lf_or_ctrl(lines[i]):
             return async_proxy_target_error(502, "Proxy upstream response header contains control byte")
-        val line = lines[i].trim()
+        val line = lines[i]
         if line != "":
             count = count + 1
             if count > max_headers:
@@ -2290,7 +2294,7 @@ fn _proxy_collect_connection_tokens(lines: [text]) -> [text]:
     while i < lines.len():
         val raw_line = lines[i]
         if not _proxy_has_cr_lf_or_ctrl(raw_line):
-            val line = raw_line.trim()
+            val line = raw_line
             if async_proxy_header_name(line).to_lower() == "connection":
                 val value = async_proxy_header_value(line)
                 for part in value.split(","):
@@ -2313,7 +2317,7 @@ fn async_proxy_filter_response_headers(header_block: text) -> text:
         if _proxy_has_cr_lf_or_ctrl(raw_line):
             i = i + 1
             continue
-        val line = raw_line.trim()
+        val line = raw_line
         if line != "":
             val name = async_proxy_header_name(line)
             val lname = name.to_lower()

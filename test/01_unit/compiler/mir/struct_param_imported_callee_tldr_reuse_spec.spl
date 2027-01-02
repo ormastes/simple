@@ -1,0 +1,444 @@
+# @cover src/compiler/20.hir/hir_lowering/module_surface_rsf_harmless_v1.spl
+# @cover src/compiler/80.driver/cache/module_rsf_summary_cache_v1.spl
+# @cover src/compiler/80.driver/driver_unit_tldr_imports_v1.spl
+# @cover src/compiler/80.driver/driver_build/native_file_worker_incremental_io_v1.spl
+"""
+Reproducer & prevention spec for Wave Q Lane 2 (`struct_param_copied_when_callee_is_imported_2026-12-31`):
+exercises the real Stage-2 `file-worker` boundaries that failed closed in `S2_WO`:
+1. TLDR-imported surface path (`unit_tldr_plan_with_sources_v1`) with NO foreign HIR module
+   (`import_hir_lowered = 0`) and `SIMPLE_FILE_WORKER_REUSE` active: populates
+   `rsf_summary_digest_v1` + `MODULE_SURFACE_CALLEE_RSF_HARMLESS_V1`, caches `<tldr_root>/.rsf/`,
+   and elides `__simple_m6_clone_*` (`rt_dict_new = 0`, `m6_arrfield_clone = 0`) in `reader`.
+2. Skeleton-parsed surface path (`module_surface_skeleton_v1` + `encoded_source_index = -2`)
+   overlaid with `module_rsf_cache_ensure_encoded_v1` + `module_surface_apply_rsf_encoded_v1`:
+   certifies harmless callees, refuses stateful callees, and fails closed on corrupted wire data.
+3. Soundness / cache-invalidation proof on `file-worker-unit-reuse`:
+   - Harmless body edit (`k + 1` -> `k + 2`) preserves `file_worker_inc_iface_digest_for_text_v1`
+     and consumer `main.spl` unit-reuse `cache_key` (`file_worker_inc_unit_cache_key_for_input_v1`).
+   - Flipping `qty.bump` from harmless to global-mutating (`G = G + k; k + 1`, identical
+     signature and globals) CHANGES `qty.spl`'s `iface_digest`, CHANGES `main.spl`'s unit-reuse
+     `cache_key`, forces `file_worker_inc_select_v1` to rebuild `main.spl`, and keeps entry
+     clones (`rt_dict_new + m6_arrfield_clone > 0`) in `reader`.
+4. Collision poisoning across two modules exporting same-named `bump` with conflicting states
+   fails closed and preserves the entry clone.
+"""
+
+# @tag: unit, compiler, mir
+
+use std.spec.{describe, it, expect}
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{file_exists, file_write, file_delete, env_get_opt, env_set_process, env_remove_process, getpid}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{
+    ModuleSurfaceBuilder,
+    ModuleSurfacesByName,
+    ModuleSurfaceParserOwner,
+    module_surface_from_owner,
+    MODULE_SURFACE_CALLEE_RSF_HARMLESS_V1
+}
+use compiler.hir.hir_lowering.module_surface_rsf_harmless_v1.{
+    module_surface_rsf_encoded_valid_v1,
+    module_surface_rsf_digest_from_encoded_v1,
+    module_surface_apply_rsf_encoded_v1
+}
+use compiler.driver.cache.module_rsf_summary_cache_v1.{
+    module_rsf_cache_path_v1,
+    module_rsf_cache_lookup_encoded_v1,
+    module_rsf_cache_ensure_encoded_v1
+}
+use compiler.driver.cache.module_surface_skeleton_v1.{module_surface_skeleton_v1}
+use compiler.driver.driver_unit_tldr_imports_v1.{
+    unit_tldr_plan_with_sources_v1,
+    unit_tldr_plan_with_packs_v1
+}
+use compiler.driver.driver_hir_cache.{hir_shard_key_sidecar_write_v1}
+use compiler.driver.driver_surface_call_origin_rows_v1.{
+    surface_call_origin_rows_capture_v1,
+    surface_callee_summary_rows_capture_v1
+}
+use compiler.driver.driver_build.native_file_worker_incremental_v1.{
+    FileWorkerIncRowV1,
+    file_worker_inc_select_v1
+}
+use compiler.driver.driver_build.native_file_worker_incremental_io_v1.{
+    file_worker_inc_iface_digest_for_text_v1
+}
+use compiler.driver.driver_build.native_file_worker_incremental_receipt_io.{
+    FileWorkerUnitCacheInputV1,
+    file_worker_inc_unit_cache_key_for_input_v1
+}
+use compiler.driver.cache.macro_forward_candidate_contract_v1.{macro_forward_candidate_unknown_v1}
+use compiler.hir.hir_definitions.{HirModule}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_data.{MirInstKind, MirOperandKind, MirConstValue, MirModule, MirFunction}
+use test.helpers.native_program_run.{native_program_settings}
+
+val TR_QTY_PURE_HARMLESS = """
+pub fn bump(k: i64) -> i64:
+    k + 1
+"""
+
+val TR_QTY_HARMLESS_V1 = """
+var G_MARK: i64 = 0
+
+pub fn bump(k: i64) -> i64:
+    k + 1
+"""
+
+val TR_QTY_HARMLESS_V2 = """
+var G_MARK: i64 = 0
+
+pub fn bump(k: i64) -> i64:
+    k + 2
+"""
+
+val TR_QTY_MUTATING = """
+var G_MARK: i64 = 0
+
+pub fn bump(k: i64) -> i64:
+    G_MARK = G_MARK + k
+    k + 1
+"""
+
+val TR_MAIN_SRC = """
+use qty.{bump}
+
+struct Pair:
+    a: i64
+    b: i64
+
+struct Scope:
+    at: Dict<text, i64>
+    values: [Pair]
+
+fn reader(names: Scope, i: i64) -> i64:
+    var stack: [Pair] = []
+    stack.push(names.values[i])
+    stack[0].a + bump(i)
+
+fn main() -> i64:
+    var names = Scope(at: {}, values: [])
+    names.values.push(Pair(a: 10, b: 3))
+    reader(names, 0)
+"""
+
+fn tr_clone_helpers(mfn: MirFunction) -> [text]:
+    var names: [text] = []
+    for blk in mfn.blocks:
+        for inst in blk.instructions:
+            match inst.kind:
+                case MirInstKind.Call(_, func_op, _):
+                    match func_op.kind:
+                        case MirOperandKind.Const(MirConstValue.Str(name), _):
+                            if name.starts_with("__simple_m6_clone_"):
+                                names.push(name)
+                        case _: ()
+                case _: ()
+    names
+
+fn tr_count_calls(mir: MirModule, fn_name: text, callee_name: text) -> i64:
+    var count = -1
+    for mfn in mir.functions.values():
+        if mfn.name == fn_name or mfn.name.ends_with(".{fn_name}") or mfn.name.ends_with("__{fn_name}") or mfn.name.ends_with("::{fn_name}"):
+            count = 0
+            for blk in mfn.blocks:
+                for inst in blk.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, func_op, _):
+                            match func_op.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == callee_name:
+                                        count = count + 1
+                                case _: ()
+                        case _: ()
+            for helper in tr_clone_helpers(mfn):
+                count = count + tr_count_calls(mir, helper, callee_name)
+    count
+
+fn tr_count_blocks(mir: MirModule, fn_name: text, label_prefix: text) -> i64:
+    var count = -1
+    for mfn in mir.functions.values():
+        if mfn.name == fn_name or mfn.name.ends_with(".{fn_name}") or mfn.name.ends_with("__{fn_name}") or mfn.name.ends_with("::{fn_name}"):
+            count = 0
+            for blk in mfn.blocks:
+                if val label = blk.label:
+                    if label.starts_with(label_prefix):
+                        count = count + 1
+            for helper in tr_clone_helpers(mfn):
+                count = count + tr_count_blocks(mir, helper, label_prefix)
+    count
+
+fn tr_lower_main_with_tldr_qty_v1(qty_src: text, root: text, publish_hirkey: bool) -> (MirModule, text, i64):
+    val qty_path = root + "/qty.spl"
+    val main_path = root + "/main.spl"
+    val hir_queue = root + "/hir_q"
+    var module_paths: Dict<text, text> = {}
+    module_paths["qty"] = qty_path
+    module_paths["main"] = main_path
+    var sources: Dict<text, text> = {}
+    sources[qty_path] = qty_src
+    sources[main_path] = TR_MAIN_SRC
+    # 1. Exact PM3 unit-TLDR planning pass for `main.spl` (qty has NO foreign HIR!)
+    val plan = if publish_hirkey:
+        val _mk_q = dir_create_all(hir_queue)
+        expect(hir_shard_key_sidecar_write_v1(hir_queue, qty_path, "hirkey-qty-v1", sha256_text("binding"))).to_equal(true)
+        unit_tldr_plan_with_packs_v1("unit-main", root + "/tldr", [main_path], module_paths, sources, [], {}, hir_queue)
+    else:
+        unit_tldr_plan_with_sources_v1("unit-main", root + "/tldr", [main_path], module_paths, sources)
+    expect(plan.summaries).to_equal(1)
+    expect(plan.surfaces.len()).to_equal(1)
+    val qty_surf = plan.surfaces[0]
+    val qty_rsf_digest = qty_surf.rsf_summary_digest_v1
+
+    # 2. Build frozen surface registry with TLDR `qty` surface + parsed `main` surface.
+    val main_parsed = parse_full_frontend(TR_MAIN_SRC, main_path, "main", Logger(level: 0))
+    val main_surf = module_surface_from_owner(
+        ModuleSurfaceParserOwner.new(main_parsed),
+        SourceFile(path: main_path, content: TR_MAIN_SRC, module_name: "main"),
+        1
+    ).unwrap()
+    var builder = ModuleSurfaceBuilder.new("")
+    expect(builder.add_surface_canonical_identity(qty_surf, "qty", qty_surf.canonical_path).is_ok()).to_equal(true)
+    expect(builder.add_surface_canonical_identity(main_surf, "main", main_surf.canonical_path).is_ok()).to_equal(true)
+    val surfaces = ModuleSurfacesByName.empty()
+    expect(builder.finish_into(surfaces)).to_equal("")
+
+    # 3. Lower ONLY `main` to HIR (zero foreign HIR modules, exact PM3 boundary!).
+    var hl = hirlowering_for_module("main", surfaces)
+    val main_hir = hl.lower_module(main_parsed)
+    val call_origins = surface_call_origin_rows_capture_v1(surfaces)
+    val summary_rows = surface_callee_summary_rows_capture_v1(surfaces)
+
+    # 4. Lower `main` to MIR under `mir_unit_scoped = true` + `SIMPLE_FILE_WORKER_REUSE`.
+    val prev_reuse = env_get_opt("SIMPLE_FILE_WORKER_REUSE")
+    env_set_process("SIMPLE_FILE_WORKER_REUSE", root + "/reuse.plan")
+    var lowering = MirLowering.new(main_hir.symbols)
+    lowering.use_build_settings(native_program_settings(false))
+    lowering.mir_unit_scoped = true
+    var main_only_closure: Dict<text, HirModule> = {}
+    main_only_closure["main"] = main_hir
+    lowering.prescan_module_struct_names(main_only_closure, "main")
+    val _co = lowering.register_surface_callable_origin_rows_v1(
+        call_origins.owners, call_origins.names, call_origins.externs,
+        call_origins.methods, call_origins.statics, call_origins.unmangled_abis,
+        call_origins.extern_link_names)
+    val reg_count = lowering.register_surface_rsf_harmless_rows_v1(
+        summary_rows.rsf_harmless_owners,
+        summary_rows.rsf_harmless_names,
+        summary_rows.rsf_harmless_is_methods,
+        summary_rows.rsf_harmless_flags)
+    val mir = lowering.lower_module(main_hir, [main_hir], true)
+    if val old_r = prev_reuse:
+        env_set_process("SIMPLE_FILE_WORKER_REUSE", old_r)
+    else:
+        env_remove_process("SIMPLE_FILE_WORKER_REUSE")
+    (mir, qty_rsf_digest, reg_count)
+
+describe "RSF harmlessness across TLDR, skeleton, and file-worker-unit-reuse":
+    it "elides reader clones via TLDR surface + SIMPLE_FILE_WORKER_REUSE with zero foreign HIR and caches .rsf sidecar":
+        val tmp = secure_temp_dir(get_temp_dir(), "rsf-tldr-reuse-")
+        val root = match tmp:
+            case Ok(p): p
+            case Err(e): fail("temp dir failed: " + e)
+        # First pass (cold .rsf, pure-fn 2-file benchmark without .hirkey): builds surface,
+        # publishes `<tldr>/.rsf/<sha>.rsf`, and elides clones under SIMPLE_FILE_WORKER_REUSE.
+        val (mir_cold, digest_cold, reg_cold) = tr_lower_main_with_tldr_qty_v1(TR_QTY_PURE_HARMLESS, root, false)
+        expect(digest_cold.len()).to_equal(64)
+        expect(reg_cold).to_be_greater_than(0)
+        expect(tr_count_calls(mir_cold, "reader", "rt_dict_new")).to_equal(0)
+        expect(tr_count_blocks(mir_cold, "reader", "m6_arrfield_clone")).to_equal(0)
+        val rsf_path = module_rsf_cache_path_v1(root + "/tldr", sha256_text(TR_QTY_PURE_HARMLESS))
+        expect(file_exists(rsf_path)).to_equal(true)
+        expect(module_rsf_cache_lookup_encoded_v1(root + "/tldr", TR_QTY_PURE_HARMLESS).is_some()).to_equal(true)
+
+        # Second pass (warm .rsf hit -> fast TLDR stub + overlay): identical digest and 0 clones.
+        val (mir_warm, digest_warm, reg_warm) = tr_lower_main_with_tldr_qty_v1(TR_QTY_PURE_HARMLESS, root, false)
+        expect(digest_warm).to_equal(digest_cold)
+        expect(reg_warm).to_equal(reg_cold)
+        expect(tr_count_calls(mir_warm, "reader", "rt_dict_new")).to_equal(0)
+        expect(tr_count_blocks(mir_warm, "reader", "m6_arrfield_clone")).to_equal(0)
+
+        # Module with top-level `var G_MARK` + `.hirkey`: harmless callee elides clones.
+        val (mir_g_ok, digest_g_ok, reg_g_ok) = tr_lower_main_with_tldr_qty_v1(TR_QTY_HARMLESS_V1, root, true)
+        expect(digest_g_ok.len()).to_equal(64)
+        expect(reg_g_ok).to_be_greater_than(0)
+        expect(tr_count_calls(mir_g_ok, "reader", "rt_dict_new")).to_equal(0)
+        expect(tr_count_blocks(mir_g_ok, "reader", "m6_arrfield_clone")).to_equal(0)
+
+        # Mutating callee on the exact same TLDR + `.hirkey` + reuse path MUST fail closed and keep clones.
+        val (mir_mut, digest_mut, _reg_mut) = tr_lower_main_with_tldr_qty_v1(TR_QTY_MUTATING, root, true)
+        expect(digest_mut).to_equal("")
+        val mut_clones = tr_count_calls(mir_mut, "reader", "rt_dict_new") + tr_count_blocks(mir_mut, "reader", "m6_arrfield_clone")
+        expect(mut_clones).to_be_greater_than(0)
+
+    it "overlays verified RSF summaries onto skeleton surfaces and fails closed on corrupted wire payloads":
+        val tmp = secure_temp_dir(get_temp_dir(), "rsf-skel-overlay-")
+        val root = match tmp:
+            case Ok(p): p
+            case Err(e): fail("temp dir failed: " + e)
+        val skel_text = module_surface_skeleton_v1(TR_QTY_HARMLESS_V1)
+        expect(skel_text.contains("pass_do_nothing")).to_equal(true)
+        val skel_parsed = parse_full_frontend(skel_text, "qty.spl", "qty", Logger(level: 0))
+        val raw_skel_surf = module_surface_from_owner(
+            ModuleSurfaceParserOwner.new(skel_parsed),
+            SourceFile(path: "qty.spl", content: TR_QTY_HARMLESS_V1, module_name: "qty"),
+            -2
+        ).unwrap()
+        # Raw skeleton without overlay MUST stay empty (fail closed).
+        expect(raw_skel_surf.rsf_summary_digest_v1).to_equal("")
+        expect(raw_skel_surf.callables["bump"].callee_summary_flags_v1 & MODULE_SURFACE_CALLEE_RSF_HARMLESS_V1).to_equal(0)
+
+        # Overlay from verified full-source RSF cache populates digest + flag.
+        val encoded_ok = module_rsf_cache_ensure_encoded_v1(root + "/tldr", "qty.spl", "qty", TR_QTY_HARMLESS_V1)
+        expect(module_surface_rsf_encoded_valid_v1(encoded_ok)).to_equal(true)
+        expect(module_surface_rsf_digest_from_encoded_v1(encoded_ok).len()).to_equal(64)
+        val overlaid_ok = module_surface_apply_rsf_encoded_v1(raw_skel_surf, encoded_ok)
+        expect(overlaid_ok.rsf_summary_digest_v1).to_equal(module_surface_rsf_digest_from_encoded_v1(encoded_ok))
+        expect(overlaid_ok.callables["bump"].callee_summary_flags_v1 & MODULE_SURFACE_CALLEE_RSF_HARMLESS_V1).to_equal(MODULE_SURFACE_CALLEE_RSF_HARMLESS_V1)
+
+        # Mutating source produces empty RSF summary -> overlay keeps RSF_HARMLESS == 0.
+        val encoded_mut = module_rsf_cache_ensure_encoded_v1(root + "/tldr", "qty.spl", "qty", TR_QTY_MUTATING)
+        expect(module_surface_rsf_digest_from_encoded_v1(encoded_mut)).to_equal("")
+        val overlaid_mut = module_surface_apply_rsf_encoded_v1(raw_skel_surf, encoded_mut)
+        expect(overlaid_mut.rsf_summary_digest_v1).to_equal("")
+        expect(overlaid_mut.callables["bump"].callee_summary_flags_v1 & MODULE_SURFACE_CALLEE_RSF_HARMLESS_V1).to_equal(0)
+
+        # Corrupted / forged wire payload MUST be rejected (fail closed).
+        expect(module_surface_rsf_encoded_valid_v1("rsf-summary-v9\nfn:bump\t1\t4\t\n")).to_equal(false)
+        expect(module_surface_rsf_encoded_valid_v1("rsf-summary-v1\nfn:bump\t1\t12\t\n")).to_equal(false)
+        expect(module_surface_rsf_encoded_valid_v1("rsf-summary-v1\nfn:bump\t1\t4\timp:leaf:f\n")).to_equal(false)
+        val forged_surf = module_surface_apply_rsf_encoded_v1(raw_skel_surf, "rsf-summary-v1\nfn:bump\t1\t12\t\n")
+        expect(forged_surf.rsf_summary_digest_v1).to_equal("")
+        expect(forged_surf.callables["bump"].callee_summary_flags_v1 & MODULE_SURFACE_CALLEE_RSF_HARMLESS_V1).to_equal(0)
+
+    it "invalidates file-worker-unit-reuse cache key and rebuild plan when callee flips from harmless to mutating":
+        val tmp = secure_temp_dir(get_temp_dir(), "rsf-unit-reuse-key-")
+        val root = match tmp:
+            case Ok(p): p
+            case Err(e): fail("temp dir failed: " + e)
+        val tldr = root + "/tldr"
+        val qty_p = root + "/qty.spl"
+        val main_p = root + "/main.spl"
+        val qty_iface_v1 = file_worker_inc_iface_digest_for_text_v1(qty_p, TR_QTY_HARMLESS_V1, tldr)
+        val qty_iface_v2 = file_worker_inc_iface_digest_for_text_v1(qty_p, TR_QTY_HARMLESS_V2, tldr)
+        val qty_iface_mut = file_worker_inc_iface_digest_for_text_v1(qty_p, TR_QTY_MUTATING, tldr)
+        val main_iface = file_worker_inc_iface_digest_for_text_v1(main_p, TR_MAIN_SRC, tldr)
+
+        # Harmless body edit keeps identical iface_digest (cache hit).
+        expect(qty_iface_v1).to_equal(qty_iface_v2)
+        # Flipping harmless -> mutating with identical signature + globals MUST change iface_digest!
+        expect(qty_iface_v1 == qty_iface_mut).to_equal(false)
+
+        # Unit-reuse cache key for consumer `main.spl` stays stable on harmless edit,
+        # and changes on harmless -> mutating flip!
+        val main_input = FileWorkerUnitCacheInputV1(
+            unit_path: main_p,
+            source_digest: sha256_text(TR_MAIN_SRC),
+            iface_digest: main_iface,
+            imports_known: "known",
+            imports: [qty_p],
+            object_digest: "obj-main"
+        )
+        var map_v1: Dict<text, text> = {}
+        map_v1[qty_p] = qty_iface_v1
+        map_v1[main_p] = main_iface
+        var map_v2: Dict<text, text> = {}
+        map_v2[qty_p] = qty_iface_v2
+        map_v2[main_p] = main_iface
+        var map_mut: Dict<text, text> = {}
+        map_mut[qty_p] = qty_iface_mut
+        map_mut[main_p] = main_iface
+
+        val key_v1 = file_worker_inc_unit_cache_key_for_input_v1("prod-v1", main_input, map_v1)
+        val key_v2 = file_worker_inc_unit_cache_key_for_input_v1("prod-v1", main_input, map_v2)
+        val key_mut = file_worker_inc_unit_cache_key_for_input_v1("prod-v1", main_input, map_mut)
+        expect(key_v1).to_equal(key_v2)
+        expect(key_v1 == key_mut).to_equal(false)
+
+        # Incremental rebuild selector (`file_worker_inc_select_v1`) MUST recompile `main.spl`
+        # when `qty.spl` flips from harmless to mutating, while reusing `main.spl` on harmless edit!
+        val prev_rows = [
+            FileWorkerIncRowV1(
+                path: qty_p, source_digest: sha256_text(TR_QTY_HARMLESS_V1),
+                iface_digest: qty_iface_v1, imports_known: true, imports: [],
+                object_digest: "o-qty", cached_object: "/cache/qty.o",
+                functions: 1, statics: 1, capsule: "",
+                macro_candidate: macro_forward_candidate_unknown_v1()),
+            FileWorkerIncRowV1(
+                path: main_p, source_digest: sha256_text(TR_MAIN_SRC),
+                iface_digest: main_iface, imports_known: true, imports: [qty_p],
+                object_digest: "o-main", cached_object: "/cache/main.o",
+                functions: 2, statics: 0, capsule: "",
+                macro_candidate: macro_forward_candidate_unknown_v1())
+        ]
+        var src_v2: Dict<text, text> = {}
+        src_v2[qty_p] = sha256_text(TR_QTY_HARMLESS_V2)
+        src_v2[main_p] = sha256_text(TR_MAIN_SRC)
+        val sel_harmless = file_worker_inc_select_v1(prev_rows, src_v2, map_v2, [])
+        expect(sel_harmless.rebuild).to_equal([qty_p])
+        expect(sel_harmless.reuse.len()).to_equal(1)
+
+        var src_mut: Dict<text, text> = {}
+        src_mut[qty_p] = sha256_text(TR_QTY_MUTATING)
+        src_mut[main_p] = sha256_text(TR_MAIN_SRC)
+        val sel_mut = file_worker_inc_select_v1(prev_rows, src_mut, map_mut, [])
+        expect(sel_mut.rebuild.contains(qty_p)).to_equal(true)
+        expect(sel_mut.rebuild.contains(main_p)).to_equal(true)
+        expect(sel_mut.reuse.len()).to_equal(0)
+
+    it "poisons colliding RSF summary rows with conflicting states and keeps entry clone":
+        val tmp = secure_temp_dir(get_temp_dir(), "rsf-coll-poison-")
+        val root = match tmp:
+            case Ok(p): p
+            case Err(e): fail("temp dir failed: " + e)
+        val qty_path = root + "/qty.spl"
+        val main_path = root + "/main.spl"
+        var module_paths: Dict<text, text> = {}
+        module_paths["qty"] = qty_path
+        module_paths["main"] = main_path
+        var sources: Dict<text, text> = {}
+        sources[qty_path] = TR_QTY_PURE_HARMLESS
+        sources[main_path] = TR_MAIN_SRC
+        val plan = unit_tldr_plan_with_sources_v1("unit-coll", root + "/tldr", [main_path], module_paths, sources)
+        val qty_surf = plan.surfaces[0]
+        val main_parsed = parse_full_frontend(TR_MAIN_SRC, main_path, "main", Logger(level: 0))
+        val main_surf = module_surface_from_owner(
+            ModuleSurfaceParserOwner.new(main_parsed),
+            SourceFile(path: main_path, content: TR_MAIN_SRC, module_name: "main"),
+            1
+        ).unwrap()
+        var builder = ModuleSurfaceBuilder.new("")
+        expect(builder.add_surface_canonical_identity(qty_surf, "qty", qty_surf.canonical_path).is_ok()).to_equal(true)
+        expect(builder.add_surface_canonical_identity(main_surf, "main", main_surf.canonical_path).is_ok()).to_equal(true)
+        val surfaces = ModuleSurfacesByName.empty()
+        expect(builder.finish_into(surfaces)).to_equal("")
+        var hl = hirlowering_for_module("main", surfaces)
+        val main_hir = hl.lower_module(main_parsed)
+        val call_origins = surface_call_origin_rows_capture_v1(surfaces)
+        var lowering = MirLowering.new(main_hir.symbols)
+        lowering.use_build_settings(native_program_settings(false))
+        lowering.mir_unit_scoped = true
+        var main_only: Dict<text, HirModule> = {}
+        main_only["main"] = main_hir
+        lowering.prescan_module_struct_names(main_only, "main")
+        val _co = lowering.register_surface_callable_origin_rows_v1(
+            call_origins.owners, call_origins.names, call_origins.externs,
+            call_origins.methods, call_origins.statics, call_origins.unmangled_abis,
+            call_origins.extern_link_names)
+        # Register conflicting states (state 1 vs state 2) for `qty::bump` -> MUST poison!
+        val _reg = lowering.register_surface_rsf_harmless_rows_v1(
+            ["qty", "qty"],
+            ["bump", "bump"],
+            [false, false],
+            [MODULE_SURFACE_CALLEE_RSF_HARMLESS_V1, MODULE_SURFACE_CALLEE_RSF_HARMLESS_V1 | 8])
+        val mir = lowering.lower_module(main_hir, [main_hir], true)
+        val coll_clones = tr_count_calls(mir, "reader", "rt_dict_new") + tr_count_blocks(mir, "reader", "m6_arrfield_clone")
+        expect(coll_clones).to_be_greater_than(0)

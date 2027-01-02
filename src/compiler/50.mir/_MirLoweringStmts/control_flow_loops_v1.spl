@@ -1993,10 +1993,12 @@ impl MirLowering:
             if not owns_pairs:
                 return self.lower_for_array_indexed(var_, array_iter_local, element_type, body, source_span, declared_element_type, erased_element_hir, collection_sym_id, for_needs_snapshot, zipped_sym_id, slot_layouts)
             # Freed with its pairs after the loop, and by a `return` or `?` inside it (negative: a pair list).
+            val pair_inner = self.rsf_pair_list_free_inner_v1(collection_local.id, body, -1, var_.id)
+            self.rsf_set_loop_pair_inner_v1(collection_local.id, pair_inner)
             self.loop_list_copies.push(-1 - collection_local.id)
             val pairs_done = self.lower_for_array_indexed(var_, array_iter_local, element_type, body, source_span, declared_element_type, erased_element_hir, collection_sym_id, for_needs_snapshot, zipped_sym_id, slot_layouts)
             self.loop_list_copies = self.loop_list_copies[0:self.loop_list_copies.len() - 1]
-            self.emit_fresh_array_release_v1(collection_local, true)
+            self.emit_fresh_array_release_v1(collection_local, true, pair_inner)
             return pairs_done
 
         # Erased-collection lane: `for x in v` where v's declared type is the
@@ -2107,7 +2109,16 @@ impl MirLowering:
             else:
                 self.builtin_dict_entries_array(collection_local, entry_fields, dict_key_hir, dict_value_hir)
             self.tuple_slot_copy_elided = false
-            return self.lower_for_array_indexed(var_, native_entries, MirType(kind: MirTypeKind.Tuple(entry_fields)), body, source_span, entry_declared_hir, None, collection_sym_id)
+            val dict_owns_pairs = self.frees_dict_pairs_after_loop_v1(body, var_)
+            if not dict_owns_pairs:
+                return self.lower_for_array_indexed(var_, native_entries, MirType(kind: MirTypeKind.Tuple(entry_fields)), body, source_span, entry_declared_hir, None, collection_sym_id)
+            val dict_pair_inner = self.rsf_pair_list_free_inner_v1(native_entries.id, body, -1, var_.id)
+            self.rsf_set_loop_pair_inner_v1(native_entries.id, dict_pair_inner)
+            self.loop_list_copies.push(-1 - native_entries.id)
+            val dict_pairs_done = self.lower_for_array_indexed(var_, native_entries, MirType(kind: MirTypeKind.Tuple(entry_fields)), body, source_span, entry_declared_hir, None, collection_sym_id)
+            self.loop_list_copies = self.loop_list_copies[0:self.loop_list_copies.len() - 1]
+            self.emit_fresh_array_release_v1(native_entries, true, dict_pair_inner)
+            return dict_pairs_done
 
         # Non-array iterable: no supported lowering (#143). Fail loudly.
         # Diagnostics: `body.span` is frequently (0,0) on this pipeline, which
@@ -2441,15 +2452,20 @@ impl MirLowering:
         # Lower the loop body
         var elided_destr_syms: [i64] = []
         var saved_destr_elided: [bool] = []
-        if not for_has_real_struct_name and collection_sym_id >= 0 and loop_var_id >= 0:
-            elided_destr_syms = self.rsf_collect_for_destructure_elidable_syms_v1(body, loop_var_id, collection_sym_id, slot_layouts)
-            if zipped_sym_id >= 0 and elided_destr_syms.len() > 0:
-                # `xs.zip(ys)`: the pair may hold a struct of either list.
-                val with_zipped = self.rsf_collect_for_destructure_elidable_syms_v1(body, loop_var_id, zipped_sym_id, slot_layouts)
-                var both: [i64] = []
-                for dsid in elided_destr_syms:
-                    if with_zipped.contains(dsid): both.push(dsid)
-                elided_destr_syms = both
+        if not for_has_real_struct_name and loop_var_id >= 0:
+            if collection_sym_id >= 0:
+                elided_destr_syms = self.rsf_collect_for_destructure_elidable_syms_v1(body, loop_var_id, collection_sym_id, slot_layouts)
+                if zipped_sym_id >= 0 and elided_destr_syms.len() > 0:
+                    # `xs.zip(ys)`: the pair may hold a struct of either list.
+                    val with_zipped = self.rsf_collect_for_destructure_elidable_syms_v1(body, loop_var_id, zipped_sym_id, slot_layouts)
+                    var both: [i64] = []
+                    for dsid in elided_destr_syms:
+                        if with_zipped.contains(dsid): both.push(dsid)
+                    elided_destr_syms = both
+            val copied_pair_elided = self.rsf_collect_copied_pair_destr_elidable_syms_v1(iter_collection.id, body, loop_var_id)
+            for csid in copied_pair_elided:
+                if not elided_destr_syms.contains(csid):
+                    elided_destr_syms.push(csid)
             for dsid in elided_destr_syms:
                 saved_destr_elided.push(self.for_destructure_elided_syms.get(dsid) ?? false)
                 self.for_destructure_elided_syms[dsid] = true

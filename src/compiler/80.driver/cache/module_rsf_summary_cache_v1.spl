@@ -1,0 +1,228 @@
+# Content-addressed RSF harmlessness summary cache (`<tldr_root>/.rsf/<sha256>.rsf`)
+# for TLDR-imported, skeleton-parsed, and file-worker incremental-reuse surfaces
+# (bug `struct_param_copied_when_callee_is_imported_2026-12-31`).
+#
+# Invariants:
+# 1. Every entry is keyed by full-source SHA-256 (`sha256_text(source_content)`)
+#    and stores ONLY the wire-encoded AST-derived RSF summary from
+#    `module_surface_rsf_harmless_v1.spl` (never text heuristics, never blanked
+#    stubs or skeletons).
+# 2. On disk: `<tldr_root>/.rsf/<source_sha256>.rsf`, published atomically via
+#    `tldr_publish_v1` and verified by header + exact `source: <sha256>` +
+#    `module_surface_rsf_encoded_valid_v1` (fail-closed on any mismatch/corruption).
+# 3. Process-lifetime memos are updated ONLY when `transient_array_scope_state_v1() == 0`
+#    so a transient-scope string is never stashed into a global dictionary.
+
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{file_exists, file_read}
+use std.nogc_async_mut.sffi.transient.{
+    transient_array_scope_state_v1,
+    transient_scope_begin,
+    transient_scope_pause,
+    transient_scope_end,
+    transient_promote
+}
+use compiler.common.config.{Logger}
+use compiler.core.ast.{ast_reset, ast_prepare_persistent_owner_v1}
+use compiler.core.ast_coverage_inventory.{compiler_coverage_inventory_release_parse_scratch}
+use compiler.core.parser.{
+    par_had_error_get,
+    par_had_error_clear_v1,
+    par_had_error_mirror_get,
+    par_had_error_mirror_clear,
+    parser_initialization_generation_v1
+}
+use compiler.frontend.desugar.placeholder_lambda.{placeholder_release_parse_scratch}
+use compiler.frontend.core.lexer.{lexer_release_parse_source_globals}
+use compiler.frontend.core.lexer_struct.{core_token_text_intern_reset}
+use compiler.frontend.core.string_interpolation_expand.{interp_brace_warnings_reset}
+use compiler.frontend.core.parser_preprocessor.{pp_release_parse_scratch}
+use compiler.frontend.core.representation_declarations_v1.{representation_parser_release_frames_v1}
+use compiler.frontend.core._Ast.decl_nodes.{decl_pools_release_parse_scratch_v1}
+use compiler.frontend.retained_parse_owners_v1.{frontend_promote_retained_parse_owners_v1}
+use compiler.frontend.flat_ast_bridge.{
+    flat_pool_capture_registry_promote_transient_owner_v1,
+    flat_pool_capture_release_parse_scratch_v1
+}
+use compiler.frontend.frontend.{parse_full_frontend_in_borrowed_scope}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface}
+use compiler.hir.hir_lowering.module_surface_rsf_harmless_v1.{
+    module_surface_rsf_encode_from_module_v1,
+    module_surface_rsf_encode_from_surface_v1,
+    module_surface_rsf_encoded_valid_v1,
+    module_surface_rsf_digest_from_encoded_v1
+}
+use compiler.driver.cache.tldr_layout_v1.{tldr_publish_v1}
+
+val _RSF_CACHE_HEADER_V1: text = "rsf-cache-v1"
+val _RSF_EMPTY_ENCODED_V1: text = "rsf-summary-v1\n"
+val _RSF_MEMO_LIMIT_V1: i64 = 4096
+
+var _rsf_memo_encoded_v1: Dict<text, text> = {}
+var _rsf_memo_digest_v1: Dict<text, text> = {}
+
+pub fn module_rsf_cache_path_v1(tldr_root: text, source_sha: text) -> text:
+    if tldr_root == "" or source_sha == "":
+        return ""
+    "{tldr_root}/.rsf/{source_sha}.rsf"
+
+fn _rsf_memo_put_v1(source_sha: text, encoded: text):
+    if source_sha == "" or transient_array_scope_state_v1() != 0:
+        return
+    if _rsf_memo_encoded_v1.len() >= _RSF_MEMO_LIMIT_V1:
+        _rsf_memo_encoded_v1 = {}
+        _rsf_memo_digest_v1 = {}
+    _rsf_memo_encoded_v1[source_sha] = encoded
+    _rsf_memo_digest_v1[source_sha] = module_surface_rsf_digest_from_encoded_v1(encoded)
+
+fn _rsf_disk_read_v1(tldr_root: text, source_sha: text) -> text?:
+    val path = module_rsf_cache_path_v1(tldr_root, source_sha)
+    if path == "" or not file_exists(path):
+        return None
+    val raw = file_read(path)
+    val prefix = "{_RSF_CACHE_HEADER_V1}\nsource: {source_sha}\n"
+    if not raw.starts_with(prefix):
+        return None
+    val body = raw.substring(prefix.byte_len())
+    if not module_surface_rsf_encoded_valid_v1(body):
+        return None
+    Some(body)
+
+fn _rsf_disk_publish_v1(tldr_root: text, source_sha: text, encoded: text) -> bool:
+    if tldr_root == "" or source_sha == "" or not module_surface_rsf_encoded_valid_v1(encoded):
+        return false
+    val path = module_rsf_cache_path_v1(tldr_root, source_sha)
+    if path == "":
+        return false
+    if file_exists(path):
+        return true
+    val wire = "{_RSF_CACHE_HEADER_V1}\nsource: {source_sha}\n{encoded}"
+    tldr_publish_v1(path, wire)
+
+fn _rsf_end_transient_scope_v1() -> bool:
+    val ended = transient_scope_end()
+    flat_pool_capture_release_parse_scratch_v1()
+    compiler_coverage_inventory_release_parse_scratch()
+    placeholder_release_parse_scratch()
+    lexer_release_parse_source_globals()
+    interp_brace_warnings_reset()
+    pp_release_parse_scratch()
+    core_token_text_intern_reset()
+    ast_reset()
+    ended
+
+pub fn module_rsf_cache_lookup_encoded_v1(tldr_root: text, source_content: text) -> text?:
+    if source_content == "":
+        return Some(_RSF_EMPTY_ENCODED_V1)
+    val source_sha = sha256_text(source_content)
+    if _rsf_memo_encoded_v1.contains_key(source_sha):
+        return Some(_rsf_memo_encoded_v1[source_sha])
+    if val disk_hit = _rsf_disk_read_v1(tldr_root, source_sha):
+        _rsf_memo_put_v1(source_sha, disk_hit)
+        return Some(disk_hit)
+    None
+
+# reason: boolean publish confirmation matching tldr_publish_v1 contract
+@allow(primitive_api)
+pub fn module_rsf_cache_publish_encoded_v1(tldr_root: text, source_content: text, encoded: text) -> bool:
+    if source_content == "" or not module_surface_rsf_encoded_valid_v1(encoded):
+        return false
+    val source_sha = sha256_text(source_content)
+    _rsf_memo_put_v1(source_sha, encoded)
+    _rsf_disk_publish_v1(tldr_root, source_sha, encoded)
+
+# reason: boolean publish confirmation matching tldr_publish_v1 contract
+@allow(primitive_api)
+pub fn module_rsf_cache_publish_from_surface_v1(tldr_root: text, source_content: text, surface: ModuleSurface) -> bool:
+    if source_content == "":
+        return false
+    val encoded = module_surface_rsf_encode_from_surface_v1(surface)
+    module_rsf_cache_publish_encoded_v1(tldr_root, source_content, encoded)
+
+# reason: boolean publish confirmation matching tldr_publish_v1 contract
+@allow(primitive_api)
+pub fn module_rsf_cache_publish_from_parsed_v1(tldr_root: text, source_content: text, parsed: ParserModule) -> bool:
+    if source_content == "":
+        return false
+    val encoded = module_surface_rsf_encode_from_module_v1(parsed)
+    module_rsf_cache_publish_encoded_v1(tldr_root, source_content, encoded)
+
+fn _rsf_parse_and_encode_in_active_scope_v1(source_path: text, module_name: text, source_content: text) -> text?:
+    val eff_path = if source_path != "": source_path else: "rsf_source.spl"
+    val eff_mod = if module_name != "": module_name else: "rsf_source"
+    par_had_error_clear_v1()
+    par_had_error_mirror_clear()
+    val parsed = parse_full_frontend_in_borrowed_scope(source_content, eff_path, eff_mod, Logger(level: 0))
+    val failed = parsed.name == "" or par_had_error_get() or par_had_error_mirror_get()
+    par_had_error_clear_v1()
+    par_had_error_mirror_clear()
+    if failed:
+        return None
+    Some(module_surface_rsf_encode_from_module_v1(parsed))
+
+pub fn module_rsf_cache_ensure_encoded_v1(tldr_root: text, source_path: text, module_name: text, source_content: text) -> text:
+    """Return validated wire-encoded RSF harmlessness summaries for `source_content`,
+    reading memo/disk cache first and parsing once in an isolated scope on miss.
+    Fails closed to empty summary payload on parse errors (without caching errors)."""
+    if source_content == "":
+        return _RSF_EMPTY_ENCODED_V1
+    val source_sha = sha256_text(source_content)
+    if _rsf_memo_encoded_v1.contains_key(source_sha):
+        return _rsf_memo_encoded_v1[source_sha]
+    if val disk_hit = _rsf_disk_read_v1(tldr_root, source_sha):
+        _rsf_memo_put_v1(source_sha, disk_hit)
+        return disk_hit
+    if not source_content.contains("fn "):
+        _rsf_memo_put_v1(source_sha, _RSF_EMPTY_ENCODED_V1)
+        val _pub_empty = _rsf_disk_publish_v1(tldr_root, source_sha, _RSF_EMPTY_ENCODED_V1)
+        return _RSF_EMPTY_ENCODED_V1
+    var encoded_opt: text? = None
+    if transient_array_scope_state_v1() != 0:
+        encoded_opt = _rsf_parse_and_encode_in_active_scope_v1(source_path, module_name, source_content)
+    else:
+        ast_prepare_persistent_owner_v1()
+        val parser_gen = parser_initialization_generation_v1()
+        if transient_scope_begin():
+            val local_opt = _rsf_parse_and_encode_in_active_scope_v1(source_path, module_name, source_content)
+            val parser_entered = parser_initialization_generation_v1() != parser_gen
+            if parser_entered:
+                representation_parser_release_frames_v1()
+            decl_pools_release_parse_scratch_v1()
+            if transient_scope_pause():
+                val _fe_ok = frontend_promote_retained_parse_owners_v1(parser_entered)
+                val _cap_ok = flat_pool_capture_registry_promote_transient_owner_v1()
+                if val enc = local_opt:
+                    if transient_promote(enc):
+                        encoded_opt = Some(enc)
+            val _ended = _rsf_end_transient_scope_v1()
+        else:
+            encoded_opt = _rsf_parse_and_encode_in_active_scope_v1(source_path, module_name, source_content)
+    match encoded_opt:
+        case Some(encoded):
+            _rsf_memo_put_v1(source_sha, encoded)
+            val _pub = _rsf_disk_publish_v1(tldr_root, source_sha, encoded)
+            encoded
+        case None:
+            _RSF_EMPTY_ENCODED_V1
+
+pub fn module_rsf_cache_summary_digest_for_source_v1(tldr_root: text, source_path: text, source_content: text) -> text:
+    """Return the deterministic RSF summary digest for `source_content` (\"\" when
+    the module has no proven-harmless callables), using memo and `<tldr_root>/.rsf/`."""
+    if source_content == "":
+        return ""
+    val source_sha = sha256_text(source_content)
+    if _rsf_memo_digest_v1.contains_key(source_sha):
+        return _rsf_memo_digest_v1[source_sha]
+    val encoded = module_rsf_cache_ensure_encoded_v1(tldr_root, source_path, "", source_content)
+    val digest = module_surface_rsf_digest_from_encoded_v1(encoded)
+    if transient_array_scope_state_v1() == 0:
+        if _rsf_memo_digest_v1.len() >= _RSF_MEMO_LIMIT_V1:
+            _rsf_memo_encoded_v1 = {}
+            _rsf_memo_digest_v1 = {}
+        _rsf_memo_digest_v1[source_sha] = digest
+    digest
+
+export module_rsf_cache_path_v1, module_rsf_cache_lookup_encoded_v1
+export module_rsf_cache_publish_encoded_v1, module_rsf_cache_publish_from_surface_v1, module_rsf_cache_publish_from_parsed_v1
+export module_rsf_cache_ensure_encoded_v1, module_rsf_cache_summary_digest_for_source_v1
