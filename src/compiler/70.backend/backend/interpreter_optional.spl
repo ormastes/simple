@@ -705,28 +705,46 @@ impl InterpreterBackendImpl:
                 Some(backend_value_result_v1(none_v, some_v))
             case _: None
 
+    fn eval_optional_probe_expr_v1(expr: HirExpr, ctx: EvalContext) -> Result<Value, BackendError>:
+        """Evaluate an operand of `??`, `.?`, `?.`, `if val`, or `?`: a dict index
+        miss yields `Value.Nil` (coalesceable/absent) instead of raising `dict key
+        not found`, while plain `d[k]` outside optional contexts still errors."""
+        match expr.kind:
+            case HirExprKind.Index(idx_base, idx_key):
+                val (v, _missed) = self.eval_index_expr_allow_dict_miss_v1(idx_base, idx_key, expr.span, ctx)?
+                Ok(v)
+            case HirExprKind.NullCoalesce(inner_l, inner_r):
+                self.eval_null_coalesce_inner(inner_l, inner_r, true, ctx)
+            case HirExprKind.OptionalChain(inner_base, inner_field):
+                self.eval_optional_chain(inner_base, inner_field, ctx, expr.span)
+            case _:
+                self.eval_expr(expr, ctx)
+
     fn eval_null_coalesce(left: HirExpr, right: HirExpr, ctx: EvalContext) -> Result<Value, BackendError>:
+        self.eval_null_coalesce_inner(left, right, false, ctx)
+
+    fn eval_null_coalesce_inner(left: HirExpr, right: HirExpr, probe_right: bool, ctx: EvalContext) -> Result<Value, BackendError>:
         # A naked .? supplies a payload to ??, while a standalone .? is a
         # presence predicate here. Evaluate the operand only once.
         match left.kind:
             case HirExprKind.ExistsCheck(base):
-                val value = self.eval_expr(base, ctx)?
+                val value = self.eval_optional_probe_expr_v1(base, ctx)?
                 if self.interp_exists_present_optional_result_v1(base, value, ctx):
                     return Ok(interp_present_inner(value))
                 if interp_exists_absent(value):
-                    return self.eval_expr(right, ctx)
+                    return if probe_right: self.eval_optional_probe_expr_v1(right, ctx) else: self.eval_expr(right, ctx)
                 match value:
                     case Value.Result(ok, _):
                         if val payload = ok: return Ok(payload)
                     case _: ()
                 return Ok(interp_present_inner(value))
             case _: ()
-        val lv = self.eval_expr(left, ctx)?
+        val lv = self.eval_optional_probe_expr_v1(left, ctx)?
         if ctx.env.array_accessor != "":
             ctx.env.take_array_accessor()
         val right_is_opt = self.expr_is_optional_coalesce_rhs(right, ctx)
         if interp_absent(lv):
-            val rv = self.eval_expr(right, ctx)?
+            val rv = if probe_right: self.eval_optional_probe_expr_v1(right, ctx)? else: self.eval_expr(right, ctx)?
             if right_is_opt:
                 return Ok(interp_box_optional_v1(rv))
             return Ok(rv)
@@ -749,7 +767,7 @@ impl InterpreterBackendImpl:
                         payload_mode = init.implicit_option_binding or not declared_slot
                     case _: ()
                 if payload_mode:
-                    val bv = self.eval_expr(base, ctx)?
+                    val bv = self.eval_optional_probe_expr_v1(base, ctx)?
                     if ctx.env.array_accessor != "":
                         ctx.env.take_array_accessor()
                     # A bare optional binding checks the tag. Only a written
@@ -797,7 +815,7 @@ impl InterpreterBackendImpl:
         false
 
     fn eval_exists(base: HirExpr, ctx: EvalContext) -> Result<Value, BackendError>:
-        val v = self.eval_expr(base, ctx)?
+        val v = self.eval_optional_probe_expr_v1(base, ctx)?
         if ctx.env.array_accessor != "":
             ctx.env.take_array_accessor()
         if self.interp_exists_present_optional_result_v1(base, v, ctx):
@@ -809,7 +827,7 @@ impl InterpreterBackendImpl:
         payload (or `nil` when absent, filtering empty text/collections like
         `eval_null_coalesce`), matching native fix `ecd299cff3f`. Debug form
         wraps the result in `Value.Option`."""
-        val v = self.eval_expr(base, ctx)?
+        val v = self.eval_optional_probe_expr_v1(base, ctx)?
         val present_opt_res = self.interp_exists_present_optional_result_v1(base, v, ctx)
         if not present_opt_res and interp_exists_absent(v):
             if debug:
@@ -833,7 +851,7 @@ impl InterpreterBackendImpl:
 
     fn eval_try(inner: HirExpr, ctx: EvalContext) -> Result<Value, BackendError>:
         """`expr?`: an Err/None returns from the enclosing function."""
-        val v = self.eval_expr(inner, ctx)?
+        val v = self.eval_optional_probe_expr_v1(inner, ctx)?
         match v:
             case Value.Result(ok, _err):
                 if val o = ok:
@@ -871,7 +889,7 @@ impl InterpreterBackendImpl:
 
     fn eval_optional_chain(base: HirExpr, field: text, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         """`b?.f`: None when b is absent, else Some(b.f). A Result is `(b?).f`."""
-        val bv = self.eval_expr(base, ctx)?
+        val bv = self.eval_optional_probe_expr_v1(base, ctx)?
         match bv:
             case Value.Result(ok, _):
                 if val opened = ok: return self.read_field(opened, field, span, ctx)

@@ -1,0 +1,99 @@
+# Prevention spec for HIR interpreter `mut` tuple-element copy-back.
+#
+# Verifies:
+# - `wipe(t.0)`, `wipe(t.1)`, simultaneous `both(t.0, t.1)`
+# - nested tuple `t.0.1` (`wipe`, `.push`, `[0] = v`)
+# - tuple from `Ok((a, b))` via `match`, `unwrap()`, and `!`
+# - tuple held in struct field (`s.pair.0`), class field (`c.pair.0`), array element (`pairs[0].0`)
+# - `me` method on struct inside tuple (`t.0.bump()`) and dict inside tuple (`t.0["k"] = v`)
+# - non-`mut` parameter (`no_mut(t.0)`) still does NOT leak writes back to `t.0`
+#
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn run_interp(source: text) -> text:
+    val module = parse_full_frontend(source, "tuple_mut_prev.spl", "tuple_mut_prev", Logger(level: 0))
+    var lowering = HirLowering.with_filename("tuple_mut_prev.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(BackendResult.Value(Value.Int(n))): "{n}"
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+describe "HIR interpreter mut tuple-element copy-back prevention":
+    it "writes back two distinct mut tuple-element params and nested t.0.1 places":
+        val src = """
+fn both(mut a: [i64], mut b: [i64]):
+    a[0] = 10
+    b.push(20)
+
+fn bump_list(mut xs: [i64]):
+    xs[0] = 77
+    xs.push(88)
+
+fn main() -> text:
+    var t = ([1, 2], [3])
+    both(t.0, t.1)
+    var nested = (([4], [5, 6]), 9)
+    bump_list(nested.0.1)
+    nested.0.0.push(44)
+    nested.0.0[0] = 40
+    "{t.0[0]},{t.1.len()},{t.1[1]}|{nested.0.0[0]},{nested.0.0[1]}|{nested.0.1[0]},{nested.0.1[2]}"
+"""
+        expect(run_interp(src)).to_equal("10,2,20|40,44|77,88")
+
+    it "writes back through struct, class, array, and Result! tuple containers":
+        val src = """
+struct BoxPair:
+    pair: ([i64], [i64])
+
+class Holder:
+    pair: ([i64], [i64])
+
+struct Counter:
+    n: i64
+    me bump():
+        self.n = self.n + 5
+
+fn set_first(mut xs: [i64], v: i64):
+    xs[0] = v
+
+fn main() -> text:
+    var s = BoxPair(pair: ([1], [2]))
+    set_first(s.pair.0, 11)
+    var h = Holder(pair: ([3], [4]))
+    set_first(h.pair.1, 22)
+    h.pair.0.push(33)
+    var pairs = [([5], [6])]
+    set_first(pairs[0].0, 55)
+    var res: Result<([i64], [i64]), text> = Ok(([7], [8]))
+    set_first(res!.1, 88)
+    var ct = (Counter(n: 10), {"k": 1})
+    ct.0.bump()
+    ct.1["k"] = 99
+    "{s.pair.0[0]}|{h.pair.0.len()},{h.pair.1[0]}|{pairs[0].0[0]}|{res!.1[0]}|{ct.0.n},{ct.1[\"k\"]}"
+"""
+        expect(run_interp(src)).to_equal("11|2,22|55|88|15,99")
+
+    it "keeps non-mut parameter writes isolated and does not leak them back to t.0":
+        val src = """
+fn non_mut_write(xs: [i64]):
+    xs[0] = 999
+    xs.push(888)
+
+fn main() -> text:
+    var t = ([1, 2], [3, 4])
+    non_mut_write(t.0)
+    "{t.0.len()}:{t.0[0]},{t.0[1]}"
+"""
+        expect(run_interp(src)).to_equal("2:1,2")

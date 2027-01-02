@@ -724,14 +724,222 @@ fn _extract_symbols_macho64_bytes_v1(bytes: [u8]) -> [CompiledSymbol]?:
         idx = idx + 1
     Some(symbols)
 
+fn _coff_section_is_idata_v1(bytes: [u8], sh_off: i64, strtab_off: i64, strtab_size: i64) -> bool:
+    if bytes[sh_off] == 0x2f:
+        var off: i64 = 0
+        var has_digit = false
+        var di: i64 = 1
+        while di < 8:
+            val b = bytes[sh_off + di] as i64
+            if b == 0:
+                break
+            if b < 0x30 or b > 0x39:
+                return false
+            has_digit = true
+            off = off * 10 + (b - 0x30)
+            di = di + 1
+        if not has_digit or off < 4 or off + 6 >= strtab_size:
+            return false
+        val base = strtab_off + off
+        return (bytes[base] == 0x2e and bytes[base + 1] == 0x69 and bytes[base + 2] == 0x64 and
+            bytes[base + 3] == 0x61 and bytes[base + 4] == 0x74 and bytes[base + 5] == 0x61 and
+            (bytes[base + 6] == 0 or bytes[base + 6] == 0x24))
+    (bytes[sh_off] == 0x2e and bytes[sh_off + 1] == 0x69 and bytes[sh_off + 2] == 0x64 and
+        bytes[sh_off + 3] == 0x61 and bytes[sh_off + 4] == 0x74 and bytes[sh_off + 5] == 0x61 and
+        (bytes[sh_off + 6] == 0 or bytes[sh_off + 6] == 0x24))
+
+fn _coff_symbol_name_v1(bytes: [u8], sb: i64, strtab_off: i64, strtab_size: i64) -> text?:
+    val zeroes = _elf_u32_le_v1(bytes, sb)
+    if zeroes == 0:
+        val name_off = _elf_u32_le_v1(bytes, sb + 4)
+        if name_off < 4 or name_off >= strtab_size:
+            return None
+        var end_off = name_off
+        while end_off < strtab_size and bytes[strtab_off + end_off] != 0:
+            end_off = end_off + 1
+        if end_off >= strtab_size:
+            return None
+        return _elf_ascii_name_v1(bytes, strtab_off + name_off, strtab_off + end_off)
+    _macho_fixed_ascii_v1(bytes, sb, 8)
+
+fn _extract_symbols_coff_bytes_v1(bytes: [u8]) -> [CompiledSymbol]?:
+    """Extract defined COFF relocatable object symbols directly from object bytes.
+
+    Matches `llvm-nm` + `extract_symbols_nm_output_v1` filtering without spawning `nm`:
+    `IMAGE_SCN_CNT_CODE` -> Function (`T`/`t`),
+    `IMAGE_SCN_CNT_INITIALIZED_DATA` + `IMAGE_SCN_MEM_WRITE` -> Data (`D`/`d`),
+    `IMAGE_SCN_CNT_INITIALIZED_DATA` read-only -> Const (`R`/`r`),
+    `IMAGE_SCN_CNT_UNINITIALIZED_DATA` -> Data (`B`/`b`).
+    `.idata` sections, `IMAGE_SCN_LNK_INFO`, undefined (`U`), common (`C`), absolute (`A`/`a`),
+    and section/file records are skipped to match `extract_symbols_nm_output_v1`.
+    Allows `-ffunction-sections`/`-fdata-sections` COMDAT sections with `Selection == 1`
+    (`IMAGE_COMDAT_SELECT_NODUPLICATES`), and fails closed (`None`) on weak externals
+    (`IMAGE_SYM_CLASS_WEAK_EXTERNAL = 105`), deduplicating/ambiguous COMDAT sections,
+    bigobj, archives, PE executables, unsupported storage classes, or malformed tables.
+    """
+    val n = bytes.len()
+    if n < 20:
+        return None
+    val machine = _elf_u16_le_v1(bytes, 0)
+    if machine != 0x8664 and machine != 0xaa64 and machine != 0x014c and machine != 0x5064:
+        return None
+    val num_sections = _elf_u16_le_v1(bytes, 2)
+    val sym_off = _elf_u32_le_v1(bytes, 8)
+    val num_syms = _elf_u32_le_v1(bytes, 12)
+    val opt_hdr_size = _elf_u16_le_v1(bytes, 16)
+    val file_chars = _elf_u16_le_v1(bytes, 18)
+    if opt_hdr_size != 0 or num_sections == 0xffff or (file_chars & 0x2002) != 0:
+        return None
+    if num_sections > (n - 20) / 40:
+        return None
+    val sec_end = 20 + num_sections * 40
+
+    if num_syms == 0:
+        if sym_off == 0:
+            return Some([])
+        return None
+    if sym_off < sec_end or sym_off > n:
+        return None
+    if num_syms > (n - sym_off) / 18:
+        return None
+    val strtab_off = sym_off + num_syms * 18
+    if strtab_off > n - 4:
+        return None
+    val strtab_size = _elf_u32_le_v1(bytes, strtab_off)
+    if strtab_size < 4 or strtab_size > n - strtab_off:
+        return None
+
+    # Pre-classify sections: 1=Function (T/t), 2=Data (D/d/B/b), 3=Const (R/r), 0=skip
+    var sec_kinds: [i64] = []
+    var sec_comdat: [bool] = []
+    var sec_selection: [i64] = []
+    var sec_used: [bool] = []
+    var si: i64 = 0
+    while si < num_sections:
+        val sh_off = 20 + si * 40
+        if bytes[sh_off] == 0x2f and bytes[sh_off + 1] == 0x2f:
+            return None
+        val is_idata = _coff_section_is_idata_v1(bytes, sh_off, strtab_off, strtab_size)
+        val sh_chars = _elf_u32_le_v1(bytes, sh_off + 36)
+        sec_comdat.push((sh_chars & 0x00001000) != 0)
+        sec_selection.push(-1)
+        sec_used.push(false)
+        if is_idata:
+            sec_kinds.push(0)
+        elif (sh_chars & 0x00000020) != 0:
+            sec_kinds.push(1)
+        elif (sh_chars & 0x00000040) != 0:
+            if (sh_chars & 0x80000000) != 0:
+                sec_kinds.push(2)
+            else:
+                sec_kinds.push(3)
+        elif (sh_chars & 0x00000080) != 0:
+            sec_kinds.push(2)
+        else:
+            sec_kinds.push(0)
+        si = si + 1
+
+    var symbols: [CompiledSymbol] = []
+    var idx: i64 = 0
+    while idx < num_syms:
+        val sb = sym_off + idx * 18
+        val aux_count = bytes[sb + 17] as i64
+        if aux_count < 0 or aux_count > num_syms - 1 - idx:
+            return None
+        val sec_raw = _elf_u16_le_v1(bytes, sb + 12)
+        val sec_num = if sec_raw >= 0x8000: sec_raw - 0x10000 else: sec_raw
+        if sec_num < -2 or sec_num > num_sections:
+            return None
+        val sym_val = _elf_u32_le_v1(bytes, sb + 8)
+        val sym_type = _elf_u16_le_v1(bytes, sb + 14)
+        val storage_class = bytes[sb + 16] as i64
+
+        if storage_class == 105:
+            # Fail-closed to host nm for IMAGE_SYM_CLASS_WEAK_EXTERNAL.
+            return None
+        elif storage_class == 103:
+            # IMAGE_SYM_CLASS_FILE debug record.
+            if sec_num != -2:
+                return None
+        elif storage_class == 3:
+            # IMAGE_SYM_CLASS_STATIC
+            val name_opt = _coff_symbol_name_v1(bytes, sb, strtab_off, strtab_size)
+            if name_opt.is_none():
+                return None
+            if aux_count > 0:
+                if sec_num < 1 or sym_val != 0 or sym_type != 0 or aux_count != 1:
+                    return None
+                val sec_idx = sec_num - 1
+                if sec_selection[sec_idx] != -1:
+                    return None
+                # AuxSectionDef.Selection lives at offset 14 of the 18-byte aux record.
+                sec_selection[sec_idx] = bytes[sb + 32] as i64
+            elif sec_num == -1:
+                # IMAGE_SYM_ABSOLUTE (e.g. feat.00): emitted as 'a' by nm and skipped.
+                ()
+            elif sec_num >= 1:
+                val sym_name = name_opt.unwrap()
+                if sym_name.contains(" "):
+                    return None
+                val sec_idx = sec_num - 1
+                sec_used[sec_idx] = true
+                val sk = sec_kinds[sec_idx]
+                if sk != 0 and sym_name != "":
+                    val kind = if sk == 1:
+                        CompiledSymbolKind.Function
+                    elif sk == 2:
+                        CompiledSymbolKind.Data
+                    else:
+                        CompiledSymbolKind.Const
+                    symbols.push(CompiledSymbol(name: sym_name, kind: kind, address: 0, size: 0))
+            else:
+                return None
+        elif storage_class == 2:
+            # IMAGE_SYM_CLASS_EXTERNAL
+            val name_opt = _coff_symbol_name_v1(bytes, sb, strtab_off, strtab_size)
+            if name_opt.is_none():
+                return None
+            if sec_num == 0 or sec_num == -1:
+                # Undefined (U), common (C), or absolute (A): skipped by extract_symbols_nm_output_v1.
+                ()
+            elif sec_num >= 1:
+                val sym_name = name_opt.unwrap()
+                if sym_name.contains(" "):
+                    return None
+                val sec_idx = sec_num - 1
+                sec_used[sec_idx] = true
+                val sk = sec_kinds[sec_idx]
+                if sk != 0 and sym_name != "":
+                    val kind = if sk == 1:
+                        CompiledSymbolKind.Function
+                    elif sk == 2:
+                        CompiledSymbolKind.Data
+                    else:
+                        CompiledSymbolKind.Const
+                    symbols.push(CompiledSymbol(name: sym_name, kind: kind, address: 0, size: 0))
+            else:
+                return None
+        else:
+            return None
+        idx = idx + 1 + aux_count
+
+    var ci: i64 = 0
+    while ci < num_sections:
+        if sec_used[ci] and sec_comdat[ci] and sec_selection[ci] != 1:
+            return None
+        ci = ci + 1
+    Some(symbols)
+
 fn _extract_symbols_object_bytes_v1(bytes: [u8]) -> [CompiledSymbol]?:
-    """Extract defined symbols directly from ELF64/ELF32 or Mach-O64 object bytes."""
+    """Extract defined symbols directly from ELF64/ELF32, Mach-O64, or COFF object bytes."""
     if val elf_syms = _extract_symbols_elf_bytes_v1(bytes):
         return Some(elf_syms)
-    _extract_symbols_macho64_bytes_v1(bytes)
+    if val macho_syms = _extract_symbols_macho64_bytes_v1(bytes):
+        return Some(macho_syms)
+    _extract_symbols_coff_bytes_v1(bytes)
 
 fn extract_symbols_nm(obj_path: text) -> [CompiledSymbol]:
-    """Extract defined symbols from an object file (in-memory ELF/Mach-O64 fast path with nm fallback).
+    """Extract defined symbols from an object file (in-memory ELF/Mach-O64/COFF fast path with nm fallback).
 
     Identifies function, data, and constant symbols.
     Skips undefined (U) and weak (W/w) symbols.
