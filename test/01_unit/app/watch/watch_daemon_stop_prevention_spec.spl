@@ -1,0 +1,196 @@
+"""
+## Purpose and audience
+Purpose: Prevention and hygiene specification for the watch daemon stop protocol.
+Pins generation isolation across restarts, clock-skew-safe unique request IDs,
+clean withdrawal when no daemon answers, NotRunning handling, malformed lock
+input rejection, and zero leaked spool files across repeated stop cycles.
+Audience: watch daemon and daemon_sdk maintainers.
+"""
+
+use std.spec.*
+use std.io_runtime.{dir_create_all, dir_remove_all, time_now_unix_micros}
+use std.nogc_sync_mut.io.dir_ops.{dir_list}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_exists}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.daemon_sdk.types.{DaemonConfig, daemon_config_new, daemon_request_new}
+use std.daemon_sdk.daemon.{DaemonOwnedResponseV1, daemon_runner_start}
+use std.daemon_sdk.client.{daemon_submit}
+use std.daemon_sdk.protocol.{write_daemon_request}
+use app.watch.watcher_stop_protocol.{
+    WATCHER_STOP_REQUEST_KIND, WATCHER_STOP_STATUS_ACCEPTED, WATCHER_STOP_STATUS_REJECTED_STALE,
+    WATCHER_STOP_FIELD_TARGET_GENERATION,
+    watcher_lock_path_valid, watcher_lock_generation_from_record, watcher_read_lock_generation,
+    watcher_stop_guard_acquire, watcher_stop_guard_release, watcher_stop_guard_wait_secs,
+    watcher_stop_request_build, watcher_stop_handle_request, watcher_stop_try_consume_response,
+    watcher_stop_request_daemon, watcher_stop_outcome_is_stopped, watcher_stop_outcome_text
+}
+
+fn prev_config(tag: text) -> DaemonConfig:
+    val base = "build/test/watch_stop_prev_{getpid()}_{tag}"
+    dir_create_all(base)
+    daemon_config_new("{base}/watcher.lock", "{base}/requests", "{base}/responses")
+
+fn prev_cleanup(tag: text):
+    val base = "build/test/watch_stop_prev_{getpid()}_{tag}"
+    val _ = dir_remove_all(base)
+
+describe "watch daemon stop protocol prevention":
+    it "withdraws cleanly with zero leaked spool files when lock holder never answers":
+        val tag = "unanswered_withdraw"
+        prev_cleanup(tag)
+        val config = prev_config(tag)
+        # Current live PID holds the lock, but no daemon polls request_dir.
+        file_atomic_write(config.lock_path, "{getpid()}\n1\nowned_generation_v1: non_daemon_holder")
+
+        val outcome = watcher_stop_request_daemon(config, 100)
+        expect(watcher_stop_outcome_text(outcome)).to_equal("withdrawn")
+        expect(watcher_stop_outcome_is_stopped(outcome)).to_equal(false)
+        expect(dir_list(config.request_dir)).to_equal([])
+        expect(dir_list(config.response_dir)).to_equal([])
+        prev_cleanup(tag)
+
+    it "reports not_running without touching spool directories when no lock is held":
+        val tag = "not_running"
+        prev_cleanup(tag)
+        val config = prev_config(tag)
+
+        val outcome = watcher_stop_request_daemon(config, 100)
+        expect(watcher_stop_outcome_text(outcome)).to_equal("not_running")
+        expect(watcher_stop_outcome_is_stopped(outcome)).to_equal(false)
+        expect(file_exists(config.request_dir)).to_equal(false)
+        expect(file_exists(config.response_dir)).to_equal(false)
+        prev_cleanup(tag)
+
+    it "isolates daemon generations across restarts even when request timestamp is newer":
+        val tag = "restart_gen_isolation"
+        prev_cleanup(tag)
+        val config = prev_config(tag)
+
+        # Start daemon 1, capture a stop request bound to daemon 1, then shut daemon 1 down.
+        var runner1 = daemon_runner_start(config)
+        val gen1 = watcher_lock_generation_from_record(runner1.lock_receipt.record)
+        var stale_for_d1 = watcher_stop_request_build(config.lock_path)
+        expect(stale_for_d1.get_field(WATCHER_STOP_FIELD_TARGET_GENERATION)).to_equal(gen1)
+        runner1.shutdown()
+        expect(file_exists(config.lock_path)).to_equal(false)
+
+        # Start daemon 2 with a fresh generation; force request timestamp >= daemon 2 start.
+        var runner2 = daemon_runner_start(config)
+        val gen2 = watcher_lock_generation_from_record(runner2.lock_receipt.record)
+        val d2_started_at = time_now_unix_micros()
+        expect(gen2 != "").to_equal(true)
+        expect(gen2 != gen1).to_equal(true)
+        stale_for_d1.timestamp = d2_started_at + 1_000_000
+        expect(write_daemon_request(stale_for_d1, config.request_dir) != "").to_equal(true)
+
+        val guard = watcher_stop_guard_acquire(config.lock_path, 5)
+        val d2_stop_requested = runner2.run_poll_cycle_owned_v1(false, \stopped, incoming:
+            val decision = watcher_stop_handle_request(incoming, gen2, d2_started_at)
+            DaemonOwnedResponseV1(owner: stopped or decision.accepted, response: decision.response)
+        )
+        watcher_stop_guard_release(guard)
+
+        # Daemon 2 MUST reject daemon 1's stop request despite newer timestamp.
+        expect(d2_stop_requested).to_equal(false)
+        expect(runner2.is_running()).to_equal(true)
+        val check = watcher_stop_try_consume_response(stale_for_d1.id, config.response_dir)
+        expect(check.found).to_equal(true)
+        expect(watcher_stop_outcome_text(check.outcome)).to_equal("rejected")
+
+        runner2.shutdown()
+        expect(dir_list(config.request_dir)).to_equal([])
+        expect(dir_list(config.response_dir)).to_equal([])
+        prev_cleanup(tag)
+
+    it "assigns distinct nonce-suffixed request IDs for back-to-back stop requests":
+        val tag = "unique_ids"
+        prev_cleanup(tag)
+        val config = prev_config(tag)
+        file_atomic_write(config.lock_path, "{getpid()}\n100\nowned_generation_v1: gen_alpha")
+
+        val r1 = watcher_stop_request_build(config.lock_path)
+        val r2 = watcher_stop_request_build(config.lock_path)
+        expect(r1.id != "").to_equal(true)
+        expect(r2.id != "").to_equal(true)
+        expect(r1.id != r2.id).to_equal(true)
+        expect(r1.get_field(WATCHER_STOP_FIELD_TARGET_GENERATION)).to_equal("gen_alpha")
+        expect(r2.get_field(WATCHER_STOP_FIELD_TARGET_GENERATION)).to_equal("gen_alpha")
+        prev_cleanup(tag)
+
+    it "preserves legacy untargeted stop compatibility while rejecting stale ones with non-zero status":
+        val started_at: i64 = 10_000
+        var stale = daemon_request_new(WATCHER_STOP_REQUEST_KIND)
+        stale.timestamp = 9_999
+        val d_stale = watcher_stop_handle_request(stale, "live_gen", started_at)
+        expect(d_stale.accepted).to_equal(false)
+        expect(d_stale.response.status).to_equal(WATCHER_STOP_STATUS_REJECTED_STALE)
+
+        var fresh = daemon_request_new(WATCHER_STOP_REQUEST_KIND)
+        fresh.timestamp = 10_000
+        val d_fresh = watcher_stop_handle_request(fresh, "live_gen", started_at)
+        expect(d_fresh.accepted).to_equal(true)
+        expect(d_fresh.response.status).to_equal(WATCHER_STOP_STATUS_ACCEPTED)
+
+    it "validates lock paths, generation records, and guard wait bounds fail-closed":
+        expect(watcher_lock_path_valid("")).to_equal(false)
+        expect(watcher_lock_path_valid("bad\npath")).to_equal(false)
+        expect(watcher_lock_path_valid("bad\rpath")).to_equal(false)
+        expect(watcher_lock_path_valid("ok/watcher.lock")).to_equal(true)
+
+        expect(watcher_lock_generation_from_record("123\n456\nowned_generation_v1: abc123")).to_equal("abc123")
+        expect(watcher_lock_generation_from_record("123\n456\nowned_generation_v1: bad=token")).to_equal("")
+        expect(watcher_lock_generation_from_record("123\n456")).to_equal("")
+        expect(watcher_read_lock_generation("")).to_equal("")
+        expect(watcher_stop_guard_acquire("", 1)).to_equal(-1)
+
+        expect(watcher_stop_guard_wait_secs(0)).to_equal(1)
+        expect(watcher_stop_guard_wait_secs(500)).to_equal(1)
+        expect(watcher_stop_guard_wait_secs(3000)).to_equal(3)
+        expect(watcher_stop_guard_wait_secs(30000)).to_equal(5)
+
+    it "leaves zero orphaned spool files across rejected-then-accepted stop cycles":
+        val tag = "storage_hygiene"
+        prev_cleanup(tag)
+        val config = prev_config(tag)
+        var runner = daemon_runner_start(config)
+        val daemon_gen = watcher_lock_generation_from_record(runner.lock_receipt.record)
+        val started_at = time_now_unix_micros()
+
+        # Cycle 1: submit mismatched-generation stop -> rejected, daemon stays alive.
+        var bad = watcher_stop_request_build(config.lock_path)
+        bad.set_field(WATCHER_STOP_FIELD_TARGET_GENERATION, "wrong_gen_1")
+        val bad_id = daemon_submit(bad, config)
+        val g1 = watcher_stop_guard_acquire(config.lock_path, 5)
+        val stop_requested_1 = runner.run_poll_cycle_owned_v1(false, \stopped, incoming:
+            val d = watcher_stop_handle_request(incoming, daemon_gen, started_at)
+            DaemonOwnedResponseV1(owner: stopped or d.accepted, response: d.response)
+        )
+        watcher_stop_guard_release(g1)
+        expect(stop_requested_1).to_equal(false)
+        expect(runner.is_running()).to_equal(true)
+        val bad_res = watcher_stop_try_consume_response(bad_id, config.response_dir)
+        expect(bad_res.found).to_equal(true)
+        expect(watcher_stop_outcome_text(bad_res.outcome)).to_equal("rejected")
+        expect(dir_list(config.request_dir)).to_equal([])
+        expect(dir_list(config.response_dir)).to_equal([])
+
+        # Cycle 2: submit valid stop -> accepted, daemon shuts down cleanly.
+        val good = watcher_stop_request_build(config.lock_path)
+        val good_id = daemon_submit(good, config)
+        val g2 = watcher_stop_guard_acquire(config.lock_path, 5)
+        val stop_requested_2 = runner.run_poll_cycle_owned_v1(false, \stopped, incoming:
+            val d = watcher_stop_handle_request(incoming, daemon_gen, started_at)
+            DaemonOwnedResponseV1(owner: stopped or d.accepted, response: d.response)
+        )
+        if stop_requested_2:
+            runner.shutdown()
+        watcher_stop_guard_release(g2)
+        expect(stop_requested_2).to_equal(true)
+        expect(runner.is_running()).to_equal(false)
+        expect(file_exists(config.lock_path)).to_equal(false)
+        val good_res = watcher_stop_try_consume_response(good_id, config.response_dir)
+        expect(good_res.found).to_equal(true)
+        expect(watcher_stop_outcome_text(good_res.outcome)).to_equal("stopped")
+        expect(dir_list(config.request_dir)).to_equal([])
+        expect(dir_list(config.response_dir)).to_equal([])
+        prev_cleanup(tag)

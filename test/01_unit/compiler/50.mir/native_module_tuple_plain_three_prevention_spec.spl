@@ -1,0 +1,104 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_collection_literals_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/typed_slots_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/module_lowering.spl
+# @req REQ-SSPEC-UNIT
+"""
+Prevention spec for `native_module_tuple_plain_three_optional_member_nil_2026-12-31`:
+Guards sibling module-level and default-slot tuple optional-member forms on native LLVM:
+1. Explicit `Some(3)`, `None`, `nil`, and `0` in module `var` tuples
+2. `text?` and `f64?` optional members in module `val` and `var` tuples
+3. Nested module `val` tuple `val x: (i64, (i64?, i64)) = (1, (3, 2))` and list `val xs: [(i64?, i64)] = [(3, 2), (nil, 4)]`
+4. Directly-initialized `var x: (i64?, i64) = (3, 2)` and parameter default `fn f(t: (i64?, i64) = (3, 2))`
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "Prevention: module tuple optional members (Some, None, nil, text?, f64?, nested val, defaults)":
+    if host_os() != "linux":
+        skip("native module tuple optional members prevention", "the link line uses Linux linker flags")
+    else:
+        it "preserves Some(3), None, nil, 0, and plain 3 across reassignments on module var tuple":
+            val src = r"""
+fn opt() -> i64?:
+    Some(1)
+
+var x = (opt(), 1)
+
+fn main() -> i64:
+    x = (Some(3), 2)
+    print "{x.0} {x.1} {x.0.is_none()}"
+    x = (None, 3)
+    print "{x.0} {x.1} {x.0.is_none()}"
+    x = (nil, 4)
+    print "{x.0} {x.1} {x.0.is_none()}"
+    x = (0, 5)
+    print "{x.0} {x.1} {x.0.is_none()}"
+    x = (3, 6)
+    print "{x.0} {x.1} {x.0.is_none()}"
+    0
+"""
+            val out = native_program_output(src, "wh1_mod_tuple_prev_states").trim()
+            expect(out).to_equal("3 2 false\nnil 3 true\nnil 4 true\n0 5 false\n3 6 false")
+
+        it "preserves text? and f64? optional members in module val and var tuples":
+            val src = r"""
+fn opt_t() -> text?:
+    Some("1")
+
+fn opt_f() -> f64?:
+    Some(1.5)
+
+val vt: (text?, i64) = ("3", 2)
+val vf: (f64?, i64) = (3.5, 2)
+var mt = (opt_t(), 1)
+var mf = (opt_f(), 1)
+
+fn main() -> i64:
+    mt = ("3", 2)
+    mf = (3.5, 2)
+    print "{vt.0} {vt.1} {vt.0.is_none()}"
+    print "{vf.0} {vf.1} {vf.0.is_none()}"
+    print "{mt.0} {mt.1} {mt.0.is_none()}"
+    print "{mf.0} {mf.1} {mf.0.is_none()}"
+    mt = (nil, 9)
+    mf = (None, 8)
+    print "{mt.0.is_none()} {mf.0.is_none()}"
+    0
+"""
+            val out = native_program_output(src, "wh1_mod_tuple_prev_text_f64").trim()
+            expect(out).to_equal("3 2 false\n3.5 2 false\n3 2 false\n3.5 2 false\ntrue true")
+
+        it "preserves nested module val tuple and module val list of optional-member tuples":
+            val src = r"""
+val nested: (i64, (i64?, i64)) = (1, (3, 2))
+val items: [(i64?, i64)] = [(3, 2), (nil, 4), (0, 5)]
+
+fn main() -> i64:
+    val inner = nested.1
+    print "{nested.0} {inner.0} {inner.1} {inner.0.is_none()}"
+    val a = items[0]
+    val b = items[1]
+    val c = items[2]
+    print "{a.0} {a.0.is_none()} | {b.0} {b.0.is_none()} | {c.0} {c.0.is_none()}"
+    0
+"""
+            val out = native_program_output(src, "wh1_mod_tuple_prev_nested_val").trim()
+            expect(out).to_equal("1 3 2 false\n3 false | nil true | 0 false")
+
+        it "preserves directly initialized typed module var and parameter default tuple with optional member":
+            val src = r"""
+var direct: (i64?, i64) = (3, 2)
+
+fn use_default(t: (i64?, i64) = (3, 2)) -> text:
+    "{t.0} {t.1} {t.0.is_none()}"
+
+fn main() -> i64:
+    print "{direct.0} {direct.1} {direct.0.is_none()}"
+    print use_default()
+    0
+"""
+            val out = native_program_output(src, "wh1_mod_tuple_prev_direct_default").trim()
+            expect(out).to_equal("3 2 false\n3 2 false")

@@ -1,0 +1,284 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/struct_refill_v2.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/assignments_v1.spl
+"""
+# Step Four struct-store refill and release prevention spec
+
+Owning bug: doc/08_tracking/bug/native_struct_store_leaks_old_block_2026-12-30.md
+
+Guards all soundness boundaries of Step Four under `SIMPLE_MEM_HARDEN=1` and
+`mallopt(M_PERTURB, 165)`:
+- untyped `list` (local and `mut` parameter) stands down from in-place refill
+- a store through a `mut` container parameter is never in place, also when the caller
+  passes `xs[0]` / `d["k"]` itself as a value argument
+- `Dict<K, Struct>` passed to a mutating callee, `.values()`-returning callee, or
+  `S?`-returning `.get()` callee stands down from `dict_s4_refill` and exit-free
+- `Dict<K, Struct>?` optional return stands down from `struct_refill_s4_exit_free`
+- `#deep` structs whose nested `[Struct]` or `Dict` field is replaced as a whole
+  stand down from both `struct_deep_refill` and `struct_deep_s4_refill`
+- deep dict copy isolation (`var`, `val`, reassignment, `box.ds.m`), copy-on-read
+  `val b = xs[0]` / `val b = d["k"]` isolation across `mut` param calls and `.clear()`,
+  `#deep` element `val` read release, and transient memory scope safety.
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_set}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{CompileOptions, CompileMode}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use test.helpers.native_program_run.{native_program_output}
+
+val PREV4_MIR_SOURCE = r"""struct S:
+    a: i64
+    b: i64
+
+struct SArr:
+    items: [S]
+    n: i64
+
+struct SDictS:
+    m: Dict<text, S>
+    n: i64
+
+fn mutate_dict_callee(d: Dict<text, S>) -> i64:
+    var alias = d
+    alias["k"] = S(a: 1, b: 1)
+    d.values().len()
+
+fn leak_dict_values(d: Dict<text, S>) -> [S]:
+    d.values()
+
+fn leak_dict_opt_get(d: Dict<text, S>) -> S?:
+    d.get("k")
+
+fn untyped_list_store(e: S) -> i64:
+    var any_xs: list = [S(a: 1, b: 2)]
+    any_xs[0] = e
+    any_xs.len()
+
+fn mut_param_untyped_list_store(mut any_xs: list, e: S):
+    any_xs[0] = e
+
+fn mut_param_live_second_struct(mut xs: [S], w: S, live_after: S) -> i64:
+    xs[0] = w
+    live_after.a
+
+fn values_escaped_dict_store(e: S) -> i64:
+    var d: Dict<text, S> = {}
+    d["k"] = e
+    leak_dict_values(d).len()
+
+fn opt_get_escaped_dict_store(e: S) -> i64:
+    var d: Dict<text, S> = {}
+    d["k"] = e
+    if val s = leak_dict_opt_get(d):
+        return s.a
+    0
+
+fn return_optional_copied_dict(d0: Dict<text, S>, e: S, flag: bool) -> Dict<text, S>?:
+    var d = d0
+    d["k"] = e
+    if flag:
+        return None
+    d
+
+fn deep_sarr_replaced(p: SArr, alt: [S]) -> i64:
+    var q = SArr(items: [], n: 0)
+    q = p
+    q.items = alt
+    q.items.len()
+
+fn deep_sdicts_replaced(p: SDictS, alt: Dict<text, S>) -> i64:
+    var q = SDictS(m: {}, n: 0)
+    q = p
+    q.m = alt
+    q.m.len()
+
+fn main() -> i64: 0
+"""
+
+fn lower_prev4_aot(source: text) -> MirModule:
+    val ast = parse_full_frontend(source, "prev4.spl", "prev4", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("prev4.spl")
+    val hir = hir_lowering.lower_module(ast)
+    var options = CompileOptions.default()
+    options.mode = CompileMode.Aot
+    options.backend = "llvm"
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.use_release_passes(driver_mir_release_passes(options))
+    var closure: Dict<text, HirModule> = {}
+    closure["prev4"] = hir
+    mir_lowering.prescan_module_struct_names(closure, "prev4")
+    mir_lowering.prescan_literal_lend_closure_v1(closure)
+    mir_lowering.lower_module(hir)
+
+fn prev4_has_label(module: MirModule, fn_name: text, needle: text) -> bool:
+    for f in module.functions.values():
+        if f.name == "prev4." + fn_name or f.name.ends_with("." + fn_name):
+            for b in f.blocks:
+                if (b.label ?? "").contains(needle):
+                    return true
+    false
+
+val PREV4_MIR = lower_prev4_aot(PREV4_MIR_SOURCE)
+
+val PREV4_NATIVE_PROGRAM = r"""extern fn rt_transient_array_scope_begin() -> bool
+extern fn rt_transient_array_scope_end() -> bool
+
+struct S:
+    a: i64
+    b: i64
+
+struct Outer:
+    s: S
+    xs: [i64]
+
+struct SDictS:
+    m: Dict<text, S>
+    n: i64
+
+class DictBox:
+    var ds: SDictS
+
+impl DictBox:
+    me set_ds(x: SDictS):
+        self.ds = x
+
+fn opened() -> bool: rt_transient_array_scope_begin()
+fn closed() -> bool: rt_transient_array_scope_end()
+
+fn param_list_store(mut xs: [S], i: i64, e: S):
+    xs[i] = e
+
+fn param_dict_store(mut d: Dict<text, S>, k: text, e: S):
+    d[k] = e
+
+fn tricky_list_self_arg(mut xs: [S], e: S) -> i64:
+    xs[0] = e
+    xs[0].a = 9
+    e.a * 10 + xs[0].a
+
+fn tricky_dict_self_arg(mut d: Dict<text, S>, e: S) -> i64:
+    d["k"] = e
+    d["k"].a = 8
+    e.a * 10 + d["k"].a
+
+fn mut_param_live_second_struct(mut xs: [S], w: S, live_after: S) -> i64:
+    xs[0] = w
+    live_after.a
+
+fn check_dict_copy_isolation() -> i64:
+    var e = S(a: 1, b: 2)
+    var d1: Dict<text, S> = {"k": S(a: 3, b: 4)}
+    var d2 = d1
+    val d3 = d1
+    var d4: Dict<text, S> = {"k": S(a: 0, b: 0)}
+    d4 = d1
+    d1["k"] = e
+    d1["k"].a = 9
+    d1.clear()
+    d2["k"] = S(a: 7, b: 8)
+    d2["k"].a * 1000 + d3["k"].a * 100 + d4["k"].a * 10 + e.a + d1.len()
+
+fn check_box_sdicts_field_read_isolation() -> i64:
+    var box = DictBox(ds: SDictS(m: {"k": S(a: 3, b: 4)}, n: 1))
+    val m_val = box.ds.m
+    var m_var = box.ds.m
+    box.set_ds(SDictS(m: {"k": S(a: 9, b: 8)}, n: 2))
+    box.ds.m["k"].a = 7
+    m_val["k"].a * 100 + m_var["k"].a * 10 + box.ds.m["k"].a
+
+fn check_caller_borrow_across_mut_params() -> i64:
+    var e = S(a: 1, b: 2)
+    var xs: [S] = [S(a: 3, b: 4)]
+    val bx = xs[0]
+    param_list_store(xs, 0, e)
+    xs[0].a = 9
+    val after_x = xs[0].a
+    xs.clear()
+    var d: Dict<text, S> = {"k": S(a: 5, b: 6)}
+    val bd = d["k"]
+    param_dict_store(d, "k", e)
+    d["k"].a = 8
+    val after_d = d["k"].a
+    d.clear()
+    bx.a * 10000 + after_x * 1000 + bd.a * 100 + after_d * 10 + e.a
+
+fn check_self_arg_and_two_param_safety() -> i64:
+    var xs: [S] = [S(a: 4, b: 5)]
+    val r1 = tricky_list_self_arg(xs, xs[0])
+    var d: Dict<text, S> = {"k": S(a: 6, b: 7)}
+    val r2 = tricky_dict_self_arg(d, d["k"])
+    var xs2: [S] = [S(a: 3, b: 4)]
+    val r3 = mut_param_live_second_struct(xs2, S(a: 9, b: 9), xs2[0])
+    r1 * 1000 + r2 * 10 + r3
+
+fn scope_s4_round() -> i64:
+    val b_open = opened()
+    var d1: Dict<text, S> = {"k": S(a: 2, b: 3)}
+    var d2 = d1
+    val b = d2["k"]
+    d2["k"] = S(a: 7, b: 8)
+    val sum = d1["k"].a + b.a + d2["k"].a
+    val b_close = closed()
+    val after = S(a: 10, b: 20)
+    if b_open and b_close: sum + after.a - 10 else: -1
+
+fn check_deep_elem_val_read_and_scope() -> i64:
+    var os: [Outer] = [Outer(s: S(a: 3, b: 4), xs: [10, 20])]
+    val bo = os[0]
+    os[0] = Outer(s: S(a: 8, b: 9), xs: [30])
+    os.clear()
+    bo.s.a * 1000 + bo.xs[1] * 10 + scope_s4_round()
+
+fn main() -> i64:
+    print "dict_iso: {check_dict_copy_isolation()}"
+    print "box_iso: {check_box_sdicts_field_read_isolation()}"
+    print "mut_borrow: {check_caller_borrow_across_mut_params()}"
+    print "self_arg: {check_self_arg_and_two_param_safety()}"
+    print "deep_scope: {check_deep_elem_val_read_and_scope()} {scope_s4_round()}"
+    0
+"""
+
+describe "Step Four struct-store refill and release prevention":
+    it "stands down on untyped list (local and mut param) and mut param with live second Struct param":
+        expect(prev4_has_label(PREV4_MIR, "untyped_list_store", "arr_struct_refill")).to_equal(false)
+        expect(prev4_has_label(PREV4_MIR, "untyped_list_store", "arr_s4_refill")).to_equal(false)
+        expect(prev4_has_label(PREV4_MIR, "mut_param_untyped_list_store", "arr_struct_refill")).to_equal(false)
+        expect(prev4_has_label(PREV4_MIR, "mut_param_untyped_list_store", "arr_s4_refill")).to_equal(false)
+        expect(prev4_has_label(PREV4_MIR, "mut_param_live_second_struct", "arr_s4_refill")).to_equal(false)
+
+    it "stands down when Dict<K, Struct> values escape through .values() or non-primitive .get() or Optional return":
+        expect(prev4_has_label(PREV4_MIR, "values_escaped_dict_store", "dict_s4_refill")).to_equal(false)
+        expect(prev4_has_label(PREV4_MIR, "values_escaped_dict_store", "owned_dict_s4_free_do")).to_equal(false)
+        expect(prev4_has_label(PREV4_MIR, "opt_get_escaped_dict_store", "dict_s4_refill")).to_equal(false)
+        expect(prev4_has_label(PREV4_MIR, "opt_get_escaped_dict_store", "owned_dict_s4_free_do")).to_equal(false)
+        expect(prev4_has_label(PREV4_MIR, "return_optional_copied_dict", "dict_s4_refill")).to_equal(true)
+        expect(prev4_has_label(PREV4_MIR, "return_optional_copied_dict", "struct_refill_s4_exit_free")).to_equal(false)
+        expect(prev4_has_label(PREV4_MIR, "return_optional_copied_dict", "struct_refill_exit_free")).to_equal(false)
+
+    it "stands down from deep refill when nested [Struct] or Dict<K, Struct> field is replaced whole":
+        expect(prev4_has_label(PREV4_MIR, "deep_sarr_replaced", "struct_deep_refill")).to_equal(false)
+        expect(prev4_has_label(PREV4_MIR, "deep_sarr_replaced", "struct_deep_s4_refill")).to_equal(false)
+        expect(prev4_has_label(PREV4_MIR, "deep_sdicts_replaced", "struct_deep_refill")).to_equal(false)
+        expect(prev4_has_label(PREV4_MIR, "deep_sdicts_replaced", "struct_deep_s4_refill")).to_equal(false)
+
+    it "preserves deep dict copy isolation, caller val-borrow safety, self-arg safety, and transient scope safety under SIMPLE_MEM_HARDEN=1":
+        env_set("SIMPLE_MEM_HARDEN", "1")
+        val out = native_program_output(PREV4_NATIVE_PROGRAM, "struct_store_step4_prevention_native")
+        expect(out).to_contain("dict_iso: 7331\n")
+        expect(out).to_contain("box_iso: 337\n")
+        expect(out).to_contain("mut_borrow: 39581\n")
+        expect(out).to_contain("self_arg: 49683\n")
+        expect(out).to_contain("deep_scope: 3211 11\n")

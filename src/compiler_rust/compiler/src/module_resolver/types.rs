@@ -359,6 +359,22 @@ impl ModuleResolver {
         &self.project_root
     }
 
+    /// The project root and the directories above it up to the enclosing
+    /// repository (`.git` or `.jj`), nearest first. Only the project root when
+    /// no repository encloses it: a folder above it is then unrelated.
+    /// Bug: seed_import_binds_to_unrelated_src_without_repository_2026-12-24.
+    pub(super) fn enclosing_roots(&self) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        for dir in self.project_root.ancestors() {
+            roots.push(dir.to_path_buf());
+            if p_exists(&dir.join(".git")) || p_is_dir(&dir.join(".jj")) {
+                return roots;
+            }
+        }
+        roots.truncate(1);
+        roots
+    }
+
     /// Get the source root
     pub fn source_root(&self) -> &std::path::Path {
         &self.source_root

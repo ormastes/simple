@@ -749,6 +749,10 @@ impl MirLowering:
         erased `RuntimeValue`, allocate a 24-byte `RT_VALUE_HEAP_UNIT` ("UNT1")
         box carrying `(unit_type_id, inner_tagged_val)`.
         Typed unit/newtype hot paths stay 100% unboxed (zero overhead)."""
+        # An option of a scalar holds the raw payload, which a reader of an `any` takes
+        # for a tagged word: the `any` gets the tagged value or nil, as an argument does.
+        if self.scalar_option_handle_type_v1(local).is_some():
+            return self.scalar_option_word_v1(local, false)
         if self.is_runtime_value_local(local.id) and not self.local_is_str(local):
             return local
         val unit_layout = self.local_unit_layout_v1(local)
@@ -1605,6 +1609,9 @@ impl MirLowering:
         # word of unknown kind, a u64 above the i64 range was negative.
         val read_operand = if self.is_plain_accessor_place_v1(target): self.lower_plain_operand_v1(operand) else: self.lower_expr(operand)
         var operand_local = self.decode_scalar_call_arm_v1(read_operand, [], None, true)
+        val opened_tuple = self.tuple_of_any_v1(operand_local, target)
+        if opened_tuple.id != operand_local.id:
+            return opened_tuple
         self.emit_unit_range_check_v1(operand_local, target)
         # `e as Trait`: a trait object is two words (data, vtable); a raw
         # scalar cast of it drops the trait type and the next method call
@@ -1635,6 +1642,10 @@ impl MirLowering:
                         return self.unit_word_v1(operand_local, unwrap_layout)
         operand_local = self.unit_cast_operand_v1(operand, operand_local, target)
         val mir_target = self.lower_type(target)
+        match target.kind:
+            case HirTypeKind.Float(_):
+                operand_local = self.decode_erased_word_v1(operand_local, mir_target, true)
+            case _: ()
         var target_is_integer = false
         match target.kind:
             case HirTypeKind.Int(_, _): target_is_integer = true

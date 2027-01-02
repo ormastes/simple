@@ -85,3 +85,10 @@ record — latest `unit_sweep_language_and_interpreter_gaps_2026-08-26.md`.
 - Design: [`doc/03_plan/app/universal_platform/simply_portfolio_shared_components.md`](../../03_plan/app/universal_platform/simply_portfolio_shared_components.md)
 - Group rule: other repos import its code -> `lib`; other repos call it as a service -> `infra`; otherwise -> `app`.
 - Shared logic goes to the SDK or a lib repo first, never copied into an app repo.
+
+## Release-tag CI status receiver (2027-01-01)
+
+- **`ormastes/simply` PR #51 (`f1800e9c5e98`, `main`):** Adds `.github/workflows/ci-tag-status.yml`, `scripts/ingest_release_tag_ci.sh`, and `test/ci_tag_status_test.sh` (82/82 PASS; existing `ci_status_test.sh` PASS). Hosted dry-run `53095526410` (`ref=main`, `dry_run=true`) completed `success`.
+- **Envelope rule:** GitHub `repository_dispatch` caps `client_payload` at 10 top-level properties, so emitters wrap the 16-key event object inside `client_payload.payload`.
+- **Emitters in `ormastes/simple`:** `scripts/ci/emit-simply-tag-event.shs` (PR #22857, synced to `main` via PR #22870) and `SimplyTagEventV1` in `src/app/ci/execution_receipt_v1.spl` (PR #22869, `release/1.0.0`).
+- **Admin gate:** Live cross-repo dispatch from `ormastes/simple` requires provisioning the `SIMPLY_DISPATCH_TOKEN` repository secret.

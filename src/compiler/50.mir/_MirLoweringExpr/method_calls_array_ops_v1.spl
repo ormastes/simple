@@ -54,6 +54,7 @@ use compiler.mir._MirLoweringExpr.method_calls_option_result_v1.*
 use compiler.mir._MirLoweringExpr.method_calls_resolution_v1.*
 use compiler.mir._MirLoweringExpr.method_calls_collection_literals_v1.*
 use compiler.mir._MirLoweringExpr.method_calls_array_hofs_v1.*
+use compiler.mir._MirLowering.struct_refill_v2.*
 
 
 impl MirLowering:
@@ -232,9 +233,21 @@ impl MirLowering:
         val push_u8_receiver = self.array_push_receiver_is_u8_v1(actual_recv)
         var push_is_char_elem = false
         var push_is_opt_char_lit = false
-        if val push_arr_hir = self.find_local_hir_type(actual_recv.id):
-            match push_arr_hir.kind:
+        var push_fn_elem: HirType? = None
+        var push_elem_slot_opt: HirType? = None
+        var push_arr_hir_opt = self.find_local_hir_type(actual_recv.id)
+        if push_arr_hir_opt == None:
+            push_arr_hir_opt = self.receiver_declared_type(receiver)
+        if val push_arr_hir = push_arr_hir_opt:
+            var unwrapped_push_arr = push_arr_hir
+            match unwrapped_push_arr.kind:
+                case HirTypeKind.Ref(inner_ref, _): unwrapped_push_arr = inner_ref
+                case _: ()
+            match unwrapped_push_arr.kind:
                 case HirTypeKind.Array(push_elem_hir, _) | HirTypeKind.Slice(push_elem_hir):
+                    push_elem_slot_opt = Some(push_elem_hir)
+                    if self.slot_holds_function_v1(push_elem_hir):
+                        push_fn_elem = Some(push_elem_hir)
                     if push_elem_hir.kind == HirTypeKind.Char:
                         push_is_char_elem = true
                     else:
@@ -247,7 +260,9 @@ impl MirLowering:
                                         case _: ()
                             case _: ()
                 case _: ()
-        var push_val_raw = if push_is_char_elem:
+        var push_val_raw = if val fn_elem_slot = push_fn_elem:
+            self.lower_expr_for_slot(push_value, fn_elem_slot)
+        elif push_is_char_elem:
             self.lower_expr_for_char_slot_v1(push_value)
         elif push_is_opt_char_lit:
             match push_value.kind:
@@ -261,6 +276,10 @@ impl MirLowering:
                     self.option_record_element_payload_v1(actual_recv, push_value, self.lower_stored_element_v1(actual_recv, push_value))
         else:
             self.option_record_element_payload_v1(actual_recv, push_value, self.lower_stored_element_v1(actual_recv, push_value))
+        if val push_elem_slot = push_elem_slot_opt:
+            if not self.place_is_list_v1(receiver) and not self.local_is_untyped_list_v1(actual_recv.id) and not self.inferred_array_elem_state.contains(actual_recv.id):
+                self.check_list_for_slot_v1(push_value, push_val_raw, push_elem_slot)
+                self.check_list_at_integer_list_v1(push_val_raw, push_elem_slot)
         if val push_float_literal = self.packed_f64_int_literal_v1(actual_recv, push_value.kind):
             push_val_raw = push_float_literal
         elif val push_opt_elem = self.scalar_optional_element_type(actual_recv):
@@ -270,7 +289,7 @@ impl MirLowering:
             self.remember_local_hir_type(push_val_raw.id, HirType(kind: HirTypeKind.Any, span: push_value.span), 0, 0)
         elif self.place_is_list_v1(receiver) or self.local_is_untyped_list_v1(actual_recv.id):
             self.warn_any_record_local_v1(push_val_raw, "push", Some(push_value.span))
-            push_val_raw = self.box_unit_for_any_v1(push_val_raw)
+            push_val_raw = self.box_value_for_any_v1(push_val_raw, push_value)
         # Decision 49 step (3): read the current content of the fixed place
         # AFTER the pushed argument expression has finished running.
         if wb_deferred:
@@ -355,7 +374,7 @@ impl MirLowering:
             if self.local_is_runtime_array(push_val_raw):
                 push_val_raw = self.m6_materialize_stored_array_v1(push_value, push_val_raw, None)
             else:
-                push_val_raw = self.m6_materialize_stored_record_v1(push_value, push_val_raw)
+                push_val_raw = self.ensure_owned_pushed_struct_v3(push_value, push_val_raw)
         val push_val_tagged = self.stored_element_word_v1(push_val_raw)
         val push_op = MirOperand(kind: MirOperandKind.Const(
             MirConstValue.Str("rt_array_push"),
@@ -404,7 +423,24 @@ impl MirLowering:
                     return self.reject_runtime_array_slice("array insert requires a signed-representable index", Some(args[0].value.span))
                 case _: ()
         val insert_is_u64 = self.array_receiver_is_u64_v1(receiver_local)
-        var raw_value = self.option_record_element_payload_v1(receiver_local, args[1].value, self.lower_expr(args[1].value))
+        var insert_fn_elem: HirType? = None
+        var insert_arr_hir_opt = self.find_local_hir_type(receiver_local.id)
+        if insert_arr_hir_opt == None:
+            insert_arr_hir_opt = self.receiver_declared_type(receiver)
+        if val insert_arr_hir = insert_arr_hir_opt:
+            var unwrapped_ins_arr = insert_arr_hir
+            match unwrapped_ins_arr.kind:
+                case HirTypeKind.Ref(inner_ref, _): unwrapped_ins_arr = inner_ref
+                case _: ()
+            match unwrapped_ins_arr.kind:
+                case HirTypeKind.Array(ins_elem_hir, _) | HirTypeKind.Slice(ins_elem_hir):
+                    if self.slot_holds_function_v1(ins_elem_hir) or self.tuple_needs_slot_types_v1(ins_elem_hir):
+                        insert_fn_elem = Some(ins_elem_hir)
+                case _: ()
+        var raw_value = if val ins_fn_slot = insert_fn_elem:
+            self.lower_expr_for_slot(args[1].value, ins_fn_slot)
+        else:
+            self.option_record_element_payload_v1(receiver_local, args[1].value, self.lower_expr(args[1].value))
         if val insert_float_literal = self.packed_f64_int_literal_v1(receiver_local, args[1].value.kind):
             raw_value = insert_float_literal
         elif val ins_opt_elem = self.scalar_optional_element_type(receiver_local):
@@ -414,7 +450,7 @@ impl MirLowering:
             self.remember_local_hir_type(raw_value.id, HirType(kind: HirTypeKind.Any, span: args[1].value.span), 0, 0)
         elif self.place_is_list_v1(receiver) or self.local_is_untyped_list_v1(receiver_local.id):
             self.warn_any_record_local_v1(raw_value, "insert", Some(args[1].value.span))
-            raw_value = self.box_unit_for_any_v1(raw_value)
+            raw_value = self.box_value_for_any_v1(raw_value, args[1].value)
         if wb_deferred:
             val loaded_ins = self.emit_wb_receiver_load_v1(receiver, wb_kind, wb_base, wb_index, wb_field_idx, true, receiver_local)
             receiver_local = loaded_ins.recv
@@ -431,7 +467,7 @@ impl MirLowering:
             if self.local_is_runtime_array(raw_value):
                 raw_value = self.m6_materialize_stored_array_v1(args[1].value, raw_value, None)
             else:
-                raw_value = self.m6_materialize_stored_record_v1(args[1].value, raw_value)
+                raw_value = self.ensure_owned_pushed_struct_v3(args[1].value, raw_value)
         val value_operand = if insert_is_u64:
             mir_operand_copy(u64_raw_bits)
         else:
@@ -1531,8 +1567,9 @@ impl MirLowering:
         Bug: doc/08_tracking/bug/hir_interp_desugared_merge_unresolved_2026-12-01.md"""
         if self.option_inner_hir_type_for_local(dpm_receiver, dpm_recv).is_some():
             # `x = x + y` with `x: T?` is `x += y`.
+            val (dpm_was_cloned, dpm_depth) = if wb_deferred: self.path_cow_take_wb_base_v1(dpm_recv.id) else: (false, 0)
             val dpm_rhs = self.open_operand_v1(dpm_src, self.lower_plain_operand_v1(dpm_src))
-            self.lower_assign_with_fixed_place_v1(dpm_receiver, Some(HirAssignOp.Add), dpm_rhs, dpm_src.kind, if wb_kind == 1 or wb_kind == 2 or wb_kind == 3: wb_kind else: 0, wb_base, wb_index)
+            self.lower_assign_with_fixed_place_v1(dpm_receiver, Some(HirAssignOp.Add), dpm_rhs, dpm_src.kind, if wb_kind == 1 or wb_kind == 2 or wb_kind == 3: wb_kind else: 0, wb_base, wb_index, dpm_was_cloned, dpm_depth)
             return dpm_recv
         var dpm_owner = self.binary_struct_owner(dpm_receiver, dpm_recv, "")
         if dpm_owner == "":
@@ -1761,7 +1798,8 @@ impl MirLowering:
         # producer can leave a tagged RuntimeValue in an i64 MIR local.
         # Decode by producer provenance, never by the integer's low bits:
         # a raw index of 3 is valid, and wide tagged integers need unboxing.
-        val lowered = self.lower_expr(value)
+        val lowered = self.option_payload_for_int_sink(
+            self.lower_expr(value), HirType(kind: HirTypeKind.Int(64, true), span: value.span))
         if self.is_runtime_value_local(lowered.id):
             return self.decode_runtime_value(lowered, MirType.i64())
         lowered
@@ -2139,7 +2177,7 @@ impl MirLowering:
                 break
             index = index - 1
         if self.inferred_array_elem_state.contains(receiver_local.id):
-            self.inferred_array_elem_state[result.id] = self.inferred_array_elem_state[receiver_local.id]
+            self.set_inferred_array_elem_state_v1(result.id, self.inferred_array_elem_state[receiver_local.id])
         val noted_elem = self.noted_runtime_elem_type(receiver_local)
         if val elem_hir = copied_elem_hir:
             self.note_enum_array_element_metadata_v1(result.id, elem_hir)

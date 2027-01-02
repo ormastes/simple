@@ -1069,6 +1069,10 @@ impl HirLowering:
                             case HirTypeKind.Function(_, returned, _):
                                 return self.named_owner_for_hir_type(returned)
                             case _: ()
+                    else:
+                        val fn_ret_key = "#fn_ret#" + callee_symbol.id.to_text()
+                        if self.class_method_return_types_by_name.has(fn_ret_key):
+                            return self.named_owner_for_hir_type(self.class_method_return_types_by_name[fn_ret_key])
             case HirExprKind.MethodCall(_, _, _, mc_res):
                 val mc_method_id = match mc_res:
                     case MethodResolution.StaticMethod(_, mid): mid
@@ -1572,6 +1576,9 @@ impl HirLowering:
                         return None
                     return Some(substituted)
                 if val fn_sym = self.symbols.get_symbol_raw(callee_symbol.id):
+                    if fn_sym.kind == SymbolKind.Function and fn_sym.generic_param_count == 0 and fn_sym.type_.is_none():
+                        if self.class_method_return_types_by_name.has(ret_key):
+                            return Some(self.class_method_return_types_by_name[ret_key])
                     if fn_sym.kind == SymbolKind.Function and fn_sym.generic_param_count > 0:
                         if val fn_sig = fn_sym.type_:
                             val tp_names = if self.struct_type_param_names_by_name.has(tp_key): self.struct_type_param_names_by_name[tp_key] else: []
@@ -1854,11 +1861,21 @@ impl HirLowering:
         # Iterate through a typed parameter so native lowering reads the
         # runtime array elements rather than indexing the enum binder.
         var hir_arms: [HirIfArm] = []
+        var saw_const_true = false
         for arm_value in arms:
             val arm: IfArm = arm_value
+            val arm_bool = self.ast_const_bool_v1(arm.cond)
+            if saw_const_true: self.dead_branch_depth_v1 = self.dead_branch_depth_v1 + 1
+            val lowered_cond = self.lower_if_condition_v1(arm.cond, binds and hir_arms.is_empty())
+            if saw_const_true: self.dead_branch_depth_v1 = self.dead_branch_depth_v1 - 1
+            val body_dead = saw_const_true or arm_bool == 0
+            if body_dead: self.dead_branch_depth_v1 = self.dead_branch_depth_v1 + 1
+            val lowered_then = self.lower_hir_block(arm.then_)
+            if body_dead: self.dead_branch_depth_v1 = self.dead_branch_depth_v1 - 1
+            if arm_bool == 1: saw_const_true = true
             hir_arms = hir_arms.push(HirIfArm(
-                cond: self.lower_if_condition_v1(arm.cond, binds and hir_arms.is_empty()),
-                then_: self.lower_hir_block(arm.then_),
+                cond: lowered_cond,
+                then_: lowered_then,
                 span: arm.span
             ))
             if binds and hir_arms.len() == 1: self.leave_if_val_scope_v1()
@@ -1909,6 +1926,7 @@ impl HirLowering:
         # `e` itself is corrupted upstream (bug doc iteration 17).
         val expr_kind_value: ExprKind = e.kind
         val expr_kind_discriminant: i64 = hir_expr_kind_disc(expr_kind_value)
+        self.require_operand_values_v1(e)
         val host_gpu_lane = self.try_lower_host_gpu_lane_expr(e)
         if val lowered_host_gpu_lane = host_gpu_lane:
             return lowered_host_gpu_lane
@@ -2313,6 +2331,7 @@ impl HirLowering:
                                     case _:
                                         ()
                     val mc_arity_sym_id = self.resolve_method_call_arity_symbol_id(mc_resolution, mc_lowered_receiver, method_name_t)
+                    self.settle_method_value_v1(mc_arity_sym_id, method_name_t, e.span)
                     hir_args = self.check_call_arity_by_symbol_id(mc_arity_sym_id, hir_args, e.span, true)
                     self.check_builtin_method_placeholder_args(mc_lowered_receiver, method_name_t, mc_arity_sym_id, hir_args, e.span)
                     self.flag_immutable_view_method_call(mc_lowered_receiver, method_name_t, mc_resolution, e.span)
@@ -2423,7 +2442,13 @@ impl HirLowering:
                     # before the if-val destructure (p2_add cycle-65/66 class).
                     val else_opt: Block? = else_
                     if val else_block_src = else_opt:
+                        var else_dead = false
+                        for arm_check in if_arms_t:
+                            val chk: IfArm = arm_check
+                            if self.ast_const_bool_v1(chk.cond) == 1: else_dead = true
+                        if else_dead: self.dead_branch_depth_v1 = self.dead_branch_depth_v1 + 1
                         val chain_else = self.lower_hir_block(else_block_src)
+                        if else_dead: self.dead_branch_depth_v1 = self.dead_branch_depth_v1 - 1
                         self.symbols.current_scope = block_scope
                         return self.literal_arms_expr_v1(self.accessor_arms_v1(HirExprKind.IfChain(hir_arms, chain_else), e.span), e.span)
                     self.symbols.current_scope = block_scope
@@ -2439,13 +2464,18 @@ impl HirLowering:
                         val single_else: Block? = else_
                         return self.lower_cfg_when_chain([single_arm], single_else, e.span)
                     val binds = self.take_if_val_scope_v1()
+                    val cond_bool = self.ast_const_bool_v1(marker_cond_expr)
                     val hir_cond = self.lower_if_condition_v1(cond, binds)
+                    if cond_bool == 0: self.dead_branch_depth_v1 = self.dead_branch_depth_v1 + 1
                     val hir_then = self.lower_hir_block(then_)
+                    if cond_bool == 0: self.dead_branch_depth_v1 = self.dead_branch_depth_v1 - 1
                     val else_opt: Block? = else_
                     if val else_block_src = else_opt:
                         val block_scope = self.symbols.current_scope
                         if binds: self.leave_if_val_scope_v1()
+                        if cond_bool == 1: self.dead_branch_depth_v1 = self.dead_branch_depth_v1 + 1
                         val hir_else = self.lower_hir_block(else_block_src)
+                        if cond_bool == 1: self.dead_branch_depth_v1 = self.dead_branch_depth_v1 - 1
                         self.symbols.current_scope = block_scope
                         return self.literal_arms_expr_v1(self.accessor_arms_v1(HirExprKind.If(hir_cond, hir_then, hir_else), e.span), e.span)
                     return HirExpr(
@@ -2485,7 +2515,13 @@ impl HirLowering:
                     # `Enum.Variant` is never hijacked by a same-module symbol.
                     val fld_base_sym = _hir_expr_symbol_or_invalid(fld_lowered_base.kind)
                     if fld_base_sym.is_valid():
-                        if not self.symbols.symbol_is_type_declaration_scalar_raw(fld_base_sym.id):
+                        if self.symbols.symbol_is_type_declaration_scalar_raw(fld_base_sym.id):
+                            if val static_method_sym = self.symbols.lookup_method_in_type_raw(fld_base_sym.id, fld_name_t):
+                                if val static_sym_info = self.symbols.get_symbol_raw(static_method_sym.id):
+                                    if static_sym_info.kind == SymbolKind.Function and static_sym_info.generic_param_count == 0 and self.owner_type_param_names_raw(fld_base_sym.id).len() == 0:
+                                        val static_callable_name = self.symbols.symbol_display_name(static_method_sym, fld_name_t)
+                                        return HirExpr(kind: _hir_callable_named_var_payload(static_method_sym, static_callable_name), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: e.span), span: e.span)
+                        else:
                             if val fld_base_symbol = self.symbols.get_symbol_raw(fld_base_sym.id):
                                 if val module_name = fld_base_symbol.defining_module:
                                     val module_callable = self.module_member_callable_v1(fld_base_symbol, module_name, fld_name_t)
@@ -2529,11 +2565,6 @@ impl HirLowering:
                         if val fld_tuple_found = fld_tuple_elem_type:
                             fld_tuple_has_type = true
                             fld_tuple_type = HirType(kind: fld_tuple_found.kind, span: e.span)
-                        # The index literal carries the BASE's span: MIR
-                        # (index_is_tuple_positional) reads that as "positional
-                        # `t.N`", so an `Any` receiver keeps the native tuple
-                        # word read instead of rt_index_get. A source `x[N]`
-                        # literal always has its own token span.
                         return HirExpr(
                             kind: HirExprKind.Index(fld_lowered_base, HirExpr(kind: HirExprKind.IntLit(fld_tuple_idx, None), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: e.span), span: fld_lowered_base.span)),
                             has_type_: fld_tuple_has_type,
@@ -2680,6 +2711,7 @@ impl HirLowering:
                             self.warning("use of deprecated alias `" + ident_name_t + "`", e.span)
                     ident_name_t = self.builtin_function_aliases[ident_name_t]
                 if val found_symbol = resolved_ident_symbol:
+                    self.read_binding_v1(found_symbol, e.span)
                     if self.deprecated_symbol_ids.contains_key(found_symbol.id):
                         val dep_msg = self.deprecated_symbol_ids[found_symbol.id]
                         if dep_msg != "":
@@ -3192,6 +3224,7 @@ impl HirLowering:
                     return enum_constructor
                 hir_args = self.float_slot_enum_args_v1(lowered_method_receiver, method_name_t, hir_args)
                 val fb_arity_sym_id = self.resolve_method_call_arity_symbol_id(fallback_resolution, lowered_method_receiver, method_name_t)
+                self.settle_method_value_v1(fb_arity_sym_id, method_name_t, e.span)
                 hir_args = self.check_call_arity_by_symbol_id(fb_arity_sym_id, hir_args, e.span, true)
                 self.check_builtin_method_placeholder_args(lowered_method_receiver, method_name_t, fb_arity_sym_id, hir_args, e.span)
                 self.flag_immutable_view_method_call(lowered_method_receiver, method_name_t, fallback_resolution, e.span)

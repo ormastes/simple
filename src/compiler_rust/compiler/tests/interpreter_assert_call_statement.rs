@@ -26,7 +26,8 @@ fn run_program(main: &str) -> Result<i32, String> {
     interpreter::set_current_file(Some(main_path.to_path_buf()));
     let result = interpreter::evaluate_module(&module.items);
     interpreter::set_current_file(None);
-    result.map_err(|e| format!("{e:?}"))
+    // The program's folder is new on each run; its name is not part of the error.
+    result.map_err(|e| format!("{e:?}").replace(&dir.path().display().to_string(), "DIR"))
 }
 
 #[test]
@@ -63,7 +64,27 @@ fn failing_assert_call_message_is_any_expression_evaluated_on_failure() {
 fn keyword_and_call_spellings_fail_identically() {
     let keyword = run_program("fn main() -> i64:\n    assert 1 == 2, \"same\"\n    return 7\n").unwrap_err();
     let call = run_program("fn main() -> i64:\n    assert(1 == 2, \"same\")\n    return 7\n").unwrap_err();
-    assert_eq!(keyword, call, "both spellings must raise one identical error");
+    // The keyword has the position of the statement, the call that of its
+    // condition. The line is the same and so is everything else.
+    assert!(keyword.contains("line: 2") && call.contains("line: 2"), "{keyword}\n{call}");
+    assert_eq!(without_span(&keyword), without_span(&call), "both spellings must raise one identical error");
+}
+
+fn without_span(error: &str) -> String {
+    let start = error.find("Span {").expect("the error has a span");
+    let end = start + error[start..].find('}').unwrap() + 1;
+    format!("{}{}", &error[..start], &error[end..])
+}
+
+/// The error names the line of the assertion, also when the condition called a
+/// function and the statement executed last is a line of that function.
+#[test]
+fn a_failed_assert_names_its_own_line() {
+    for spelling in ["assert no()", "assert(no())", "assert(no(), \"why\")"] {
+        let src = format!("fn no() -> bool:\n    val x = 1\n    return x == 2\nfn main() -> i64:\n    {spelling}\n    return 7\n");
+        let err = run_program(&src).expect_err("a false assert must fail the program");
+        assert!(err.contains("line: 5"), "{spelling}: {err}");
+    }
 }
 
 #[test]

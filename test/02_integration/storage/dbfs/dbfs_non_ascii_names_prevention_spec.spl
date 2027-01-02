@@ -1,0 +1,101 @@
+# @cover src/lib/nogc_sync_mut/db/dbfs_driver/device_commit_owner.spl
+# @req REQ-SSPEC-LOCAL-001
+"""
+# DBFS: non-ASCII UTF-8 name prevention suite
+
+Distinct prevention spec for `dbfs_non_ascii_name_makes_volume_corrupt_2026-12-31`:
+exercises 2-byte, 3-byte, and 4-byte UTF-8 paths in nested directories, unlink
+and recreate across multiple remount generations, rejection of truncated
+multi-byte UTF-8 sequences during mkdir/rename, and multi-generation survival
+of invalid-byte replacement names alongside valid UTF-8 siblings.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.db.dbfs_driver.{DbFsDriver}
+use std.fs_driver.block_device.{BlockDevice}
+use std.fs_driver.mem_block_device.{MemBlockDevice}
+use std.fs_driver.types.{Path, OpenFlags}
+use std.fs_driver.error.{FsError}
+use std.common.hash.adler32.{adler32}
+use std.common.string_core.{text_to_bytes}
+
+fn _na_put(driver: DbFsDriver, path: text, content: text):
+    val handle = driver.open_path(Path(raw: path), OpenFlags.create_write()).unwrap()
+    driver.write_handle(handle, content).unwrap()
+    driver.fsync(handle).unwrap()
+    driver.close_handle(handle).unwrap()
+
+fn _na_get(driver: DbFsDriver, path: text) -> text:
+    val opened = driver.open_path(Path(raw: path), OpenFlags.read_only())
+    if opened.is_err(): return "missing"
+    val content = driver.read_handle(opened.unwrap(), 64).unwrap()
+    driver.close_handle(opened.unwrap()).unwrap()
+    content
+
+fn _na_write_sector(dev: MemBlockDevice, lba: i64, data: [u8]):
+    var target = dev
+    var sector: [u8] = []
+    for i in 0..512: sector.push(if i < data.len(): data[i] else: 0u8)
+    target.write_sector(lba as u64, sector).unwrap()
+
+describe "DBFS non-ASCII UTF-8 name prevention":
+    it "preserves 2-byte, 3-byte, and 4-byte UTF-8 names through unlink, recreate, and remounts":
+        val dev = MemBlockDevice.new(32u64, 512u32)
+        val d1 = DbFsDriver.open_on_device(dev, 0, 32).unwrap()
+        d1.mkdir_path("/\u{00FC}ber", 0o755).unwrap()
+        d1.mkdir_path("/\u{65E5}\u{672C}", 0o755).unwrap()
+        _na_put(d1, "/\u{00FC}ber/r\u{00E9}sum\u{00E9}.txt", "v1")
+        _na_put(d1, "/\u{65E5}\u{672C}/\u{1F680}.bin", "rocket")
+
+        step("Remount, unlink the 2-byte path, recreate it, and remount again")
+        val d2 = DbFsDriver.open_on_device(dev, 0, 32).unwrap()
+        expect(_na_get(d2, "/\u{00FC}ber/r\u{00E9}sum\u{00E9}.txt")).to_equal("v1")
+        expect(_na_get(d2, "/\u{65E5}\u{672C}/\u{1F680}.bin")).to_equal("rocket")
+        d2.unlink_path("/\u{00FC}ber/r\u{00E9}sum\u{00E9}.txt").unwrap()
+        _na_put(d2, "/\u{00FC}ber/r\u{00E9}sum\u{00E9}.txt", "v2")
+
+        val d3 = DbFsDriver.open_on_device(dev, 0, 32).unwrap()
+        expect(_na_get(d3, "/\u{00FC}ber/r\u{00E9}sum\u{00E9}.txt")).to_equal("v2")
+        expect(_na_get(d3, "/\u{65E5}\u{672C}/\u{1F680}.bin")).to_equal("rocket")
+
+    it "rejects invalid UTF-8 in mkdir and rename without corrupting existing UTF-8 siblings":
+        val dev = MemBlockDevice.new(32u64, 512u32)
+        val d1 = DbFsDriver.open_on_device(dev, 0, 32).unwrap()
+        _na_put(d1, "/\u{D55C}\u{AE00}.txt", "keep")
+        val bad_name = "/\u{1F600}".substring(0, 3)
+        expect(bad_name.byte_len()).to_equal(3)
+
+        step("Both mkdir_path and rename_path refuse the truncated UTF-8 sequence")
+        expect(d1.mkdir_path(bad_name, 0o755).unwrap_err()).to_equal(FsError.InvalidArg)
+        expect(d1.rename_path("/\u{D55C}\u{AE00}.txt", bad_name).unwrap_err()).to_equal(FsError.InvalidArg)
+
+        val d2 = DbFsDriver.open_on_device(dev, 0, 32).unwrap()
+        expect(_na_get(d2, "/\u{D55C}\u{AE00}.txt")).to_equal("keep")
+
+    it "mounts legacy checkpoint combining valid UTF-8 and multiple invalid-byte names":
+        val dev = MemBlockDevice.new(32u64, 512u32)
+        val payload = text_to_bytes("data")
+        _na_write_sector(dev, 1, payload)
+        val sum = adler32(payload)
+        var body = text_to_bytes("F|2|1|4|0|4|{sum}|/caf\u{E9}\nF|3|1|4|0|4|{sum}|/x")
+        body.push(0xFEu8)
+        body.push(10u8)
+        for byte in text_to_bytes("F|4|1|4|0|4|{sum}|/y"): body.push(byte)
+        body.push(0x80u8)
+        body.push(10u8)
+        var root = text_to_bytes("DBFSNS3|1|{adler32(body)}\n")
+        for byte in body: root.push(byte)
+        for byte in text_to_bytes("DBFSEND\n"): root.push(byte)
+        _na_write_sector(dev, 30, root)
+
+        val d1 = DbFsDriver.open_on_device(dev, 0, 32).unwrap()
+        expect(_na_get(d1, "/caf\u{E9}")).to_equal("data")
+        expect(_na_get(d1, "/invalid-name-3")).to_equal("data")
+        expect(_na_get(d1, "/invalid-name-4")).to_equal("data")
+
+        _na_put(d1, "/\u{1F600}", "smile")
+        val d2 = DbFsDriver.open_on_device(dev, 0, 32).unwrap()
+        expect(_na_get(d2, "/caf\u{E9}")).to_equal("data")
+        expect(_na_get(d2, "/invalid-name-3")).to_equal("data")
+        expect(_na_get(d2, "/invalid-name-4")).to_equal("data")
+        expect(_na_get(d2, "/\u{1F600}")).to_equal("smile")

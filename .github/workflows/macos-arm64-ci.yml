@@ -1,0 +1,291 @@
+name: Simple CI on Apple Silicon (aarch64-apple-darwin)
+
+# Thin GitHub Actions wrapper over the shared Apple Silicon SHS entry point
+# (`scripts/ci/macos-arm64-ci.shs` + `config/ci/macos_arm64_ci.sdn`).
+#
+# - Public/fork PRs: fast Linux selector evaluates BASE-pinned policy first so
+#   an untrusted PR cannot bypass ownership checks or spoof policy_digest.
+#   Portable PRs select 0 Mac jobs and never allocate a `macos-15` runner.
+#   Admitted Darwin PRs run on the PR merge ref within a 10-minute hosted job
+#   limit (480s inner budget, 120s receipt/cleanup margin).
+# - Protected refs (`main_mac_1`, `release_mac_1`): run the exact same SHS
+#   entry point, wire the logical cache set (`cache-restore`/`cache-commit`),
+#   enforce slot timeouts, and execute `debug` then `release` sequentially.
+
+on:
+  pull_request:
+    types: [labeled]  # PR runs only when the ci:full label is added (2026-09-27)
+    branches: [main, release/*]
+  workflow_dispatch:
+    inputs:
+      slot:
+        description: "Named Apple Silicon CI slot"
+        required: true
+        default: main_mac_1
+        type: choice
+        options:
+          - pr_mac_1
+          - pr_mac_2
+          - main_mac_1
+          - release_mac_1
+      sha:
+        description: "Exact 40-hex commit SHA (empty = ref HEAD)"
+        required: false
+        default: ""
+        type: string
+      tag:
+        description: "Optional protected release tag (alphanumeric/._- only; required for release_mac_1 Simply receipt)"
+        required: false
+        default: ""
+        type: string
+      variant:
+        description: "Build variant (release_mac_1 runs debug then release sequentially when both)"
+        required: false
+        default: both
+        type: choice
+        options:
+          - debug
+          - release
+          - both
+      cache_set:
+        description: "Logical ARM64 cache set"
+        required: false
+        default: main_1
+        type: choice
+        options:
+          - main_1
+          - main_2
+          - release_1
+          - release_2
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-arm64-ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', inputs.slot || 'main_mac_1', github.ref_name) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  select:
+    name: Select Darwin ARM64 PR Ownership
+    if: github.event_name != 'pull_request' || github.event.label.name == 'ci:full'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      run_mac: ${{ steps.plan.outputs.run_mac }}
+      selected_checks: ${{ steps.plan.outputs.selected_checks }}
+      policy_digest: ${{ steps.plan.outputs.policy_digest }}
+      target_sha: ${{ steps.plan.outputs.target_sha }}
+      slot: ${{ steps.plan.outputs.slot }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Evaluate base-pinned Apple Silicon CI policy
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha || '' }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha || '' }}
+          PR_IS_FORK: ${{ github.event.pull_request.head.repo.fork == true && 'true' || 'false' }}
+          INPUT_SLOT: ${{ inputs.slot || 'main_mac_1' }}
+          INPUT_SHA: ${{ inputs.sha || '' }}
+          INPUT_TAG: ${{ inputs.tag || '' }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_TAG" ]; then
+            printf '%s' "$INPUT_TAG" | grep -Eqx '[A-Za-z0-9._-]+' || { echo "invalid tag: $INPUT_TAG" >&2; exit 2; }
+          fi
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            # Pin selector script and policy config to PR_BASE so an untrusted PR cannot
+            # weaken ownership rules or bypass macOS checks. Fall back to HEAD only if
+            # PR_BASE predates config/ci/macos_arm64_ci.sdn.
+            sel_script="scripts/ci/macos-arm64-ci.shs"
+            sel_cfg="config/ci/macos_arm64_ci.sdn"
+            if git cat-file -e "$PR_BASE:config/ci/macos_arm64_ci.sdn" 2>/dev/null && \
+               git cat-file -e "$PR_BASE:scripts/ci/macos-arm64-ci.shs" 2>/dev/null && \
+               git cat-file -e "$PR_BASE:scripts/lib/host.shs" 2>/dev/null; then
+              base_dir="$RUNNER_TEMP/base-policy"
+              mkdir -p "$base_dir/scripts/ci" "$base_dir/scripts/lib" "$base_dir/config/ci"
+              git show "$PR_BASE:config/ci/macos_arm64_ci.sdn" > "$base_dir/config/ci/macos_arm64_ci.sdn"
+              git show "$PR_BASE:scripts/ci/macos-arm64-ci.shs" > "$base_dir/scripts/ci/macos-arm64-ci.shs"
+              git show "$PR_BASE:scripts/lib/host.shs" > "$base_dir/scripts/lib/host.shs"
+              sel_script="$base_dir/scripts/ci/macos-arm64-ci.shs"
+              sel_cfg="$base_dir/config/ci/macos_arm64_ci.sdn"
+            fi
+            trust="public"
+            [ "$PR_IS_FORK" = "true" ] && trust="fork"
+            # Compute changed files relative to the repo checkout, evaluated by base-pinned selector.
+            if git merge-base "$PR_BASE" "$PR_HEAD" >/dev/null 2>&1; then
+              git diff --name-only "$PR_BASE...$PR_HEAD" > "$RUNNER_TEMP/pr-changed.txt"
+            else
+              git diff --name-only "$PR_BASE" "$PR_HEAD" > "$RUNNER_TEMP/pr-changed.txt"
+            fi
+            SIMPLE_MACOS_CI_CONFIG="$sel_cfg" sh "$sel_script" select-pr \
+              --changed-files "$RUNNER_TEMP/pr-changed.txt" \
+              --pr-trust "$trust" \
+              --capabilities darwin_sdk_loader \
+              --out "$RUNNER_TEMP/selection.sdn"
+            cat "$RUNNER_TEMP/selection.sdn"
+            cnt=$(awk '/^selected_count:/ { print $2; exit }' "$RUNNER_TEMP/selection.sdn")
+            checks=$(awk -F'"' '/^selected_checks:/ { print $2; exit }' "$RUNNER_TEMP/selection.sdn")
+            pol_touched=$(awk '/^policy_file_touched:/ { print $2; exit }' "$RUNNER_TEMP/selection.sdn")
+            # Keep base policy digest unless the PR explicitly edits config/ci/macos_arm64_ci.sdn.
+            if [ "${pol_touched:-0}" = "1" ]; then
+              pdig=$(SIMPLE_MACOS_CI_CONFIG="config/ci/macos_arm64_ci.sdn" sh "$sel_script" policy-digest)
+            else
+              pdig=$(SIMPLE_MACOS_CI_CONFIG="$sel_cfg" sh "$sel_script" policy-digest)
+            fi
+            if [ "${cnt:-0}" -gt 0 ]; then
+              echo "run_mac=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "run_mac=false" >> "$GITHUB_OUTPUT"
+            fi
+            echo "selected_checks=$checks" >> "$GITHUB_OUTPUT"
+            echo "target_sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            echo "slot=pr_mac_1" >> "$GITHUB_OUTPUT"
+          else
+            sha="$INPUT_SHA"
+            [ -n "$sha" ] || sha=$(git rev-parse HEAD)
+            printf '%s' "$sha" | grep -Eqx '[0-9a-f]{40}' || { echo "invalid sha: $sha" >&2; exit 2; }
+            pdig=$(sh scripts/ci/macos-arm64-ci.shs policy-digest)
+            echo "run_mac=true" >> "$GITHUB_OUTPUT"
+            echo "selected_checks=darwin_ci_selftest,darwin_sdk_loader_smoke" >> "$GITHUB_OUTPUT"
+            echo "target_sha=$sha" >> "$GITHUB_OUTPUT"
+            echo "slot=$INPUT_SLOT" >> "$GITHUB_OUTPUT"
+          fi
+          echo "policy_digest=$pdig" >> "$GITHUB_OUTPUT"
+
+  macos-arm64-pr:
+    name: Apple Silicon PR (${{ needs.select.outputs.slot }})
+    needs: select
+    if: github.event_name == 'pull_request' && needs.select.outputs.run_mac == 'true'
+    runs-on: macos-15
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Omit ref so actions/checkout uses the exact same refs/pull/<N>/merge commit as select.
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Run shared SHS Apple Silicon PR checks (480s inner budget)
+        env:
+          TARGET_SHA: ${{ needs.select.outputs.target_sha }}
+          POLICY_DIGEST: ${{ needs.select.outputs.policy_digest }}
+          SELECTED_CHECKS: ${{ needs.select.outputs.selected_checks }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$SELECTED_CHECKS" | grep -Eqx '[A-Za-z0-9_,]+' || { echo "invalid selected checks: $SELECTED_CHECKS" >&2; exit 2; }
+          out_dir="$RUNNER_TEMP/mac-ci-out"
+          mkdir -p "$out_dir"
+          sh scripts/ci/macos-arm64-ci.shs inventory --worker-id "gh-macos15-${GITHUB_RUN_ID}" --out "$out_dir/inventory.sdn"
+          sh scripts/ci/macos-arm64-ci.shs capacity-guard --profile hosted_macos_15 --temp-dir "$RUNNER_TEMP" --out "$out_dir/capacity.sdn"
+          cat > "$RUNNER_TEMP/job.sdn" <<EOF
+          slot: pr_mac_1
+          sha: $TARGET_SHA
+          policy_digest: $POLICY_DIGEST
+          target: aarch64-apple-darwin
+          variant: debug
+          deadline_seconds: 480
+          command: "sh scripts/ci/macos-arm64-ci.shs run-checks --checks $SELECTED_CHECKS --variant debug --out $out_dir/checks"
+          EOF
+          sh scripts/ci/macos-arm64-ci.shs run-job \
+            --job-file "$RUNNER_TEMP/job.sdn" \
+            --out "$out_dir/job" \
+            --worker-class hosted_macos_15 \
+            --deadline-seconds 480
+      - name: Upload Apple Silicon PR evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: macos-arm64-pr-${{ github.run_id }}
+          path: ${{ runner.temp }}/mac-ci-out
+          retention-days: 14
+          if-no-files-found: warn
+
+  macos-arm64-protected:
+    name: Apple Silicon ${{ inputs.slot }} (${{ inputs.variant }})
+    needs: select
+    if: github.event_name == 'workflow_dispatch' && needs.select.outputs.run_mac == 'true'
+    runs-on: macos-15
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.select.outputs.target_sha }}
+          persist-credentials: false
+      - name: Restore ARM64 cache set (${{ inputs.cache_set }})
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/mac-ci-cache
+          key: macci-arm64-${{ inputs.cache_set }}-${{ needs.select.outputs.target_sha }}
+          restore-keys: macci-arm64-${{ inputs.cache_set }}-
+      - name: Execute shared SHS Apple Silicon job (sequential debug/release on release_mac_1)
+        env:
+          TARGET_SHA: ${{ needs.select.outputs.target_sha }}
+          POLICY_DIGEST: ${{ needs.select.outputs.policy_digest }}
+          SLOT: ${{ inputs.slot }}
+          TAG: ${{ inputs.tag || '' }}
+          VARIANT: ${{ inputs.variant }}
+          CACHE_SET: ${{ inputs.cache_set }}
+          SELECTED_CHECKS: ${{ needs.select.outputs.selected_checks }}
+        run: |
+          set -euo pipefail
+          [ -z "$TAG" ] || printf '%s' "$TAG" | grep -Eqx '[A-Za-z0-9._-]+' || { echo "invalid tag: $TAG" >&2; exit 2; }
+          printf '%s' "$SELECTED_CHECKS" | grep -Eqx '[A-Za-z0-9_,]+' || { echo "invalid selected checks: $SELECTED_CHECKS" >&2; exit 2; }
+          out_dir="$RUNNER_TEMP/mac-ci-out"
+          cache_store="$RUNNER_TEMP/mac-ci-cache"
+          warm_dir="$RUNNER_TEMP/mac-ci-warm"
+          mkdir -p "$out_dir" "$cache_store" "$warm_dir"
+          sh scripts/ci/macos-arm64-ci.shs inventory --worker-id "gh-macos15-${GITHUB_RUN_ID}" --out "$out_dir/inventory.sdn"
+          sh scripts/ci/macos-arm64-ci.shs capacity-guard --profile hosted_macos_15 --temp-dir "$RUNNER_TEMP" --out "$out_dir/capacity.sdn"
+          sh scripts/ci/macos-arm64-ci.shs cache-restore --store "$cache_store" --set "$CACHE_SET" --dest "$warm_dir" || true
+          slot_tmo=$(sh scripts/ci/macos-arm64-ci.shs slot-timeout "$SLOT")
+          # Bound inner deadline below hosted job timeout (120m -> 6900s max).
+          if [ "$slot_tmo" -gt 6900 ]; then slot_tmo=6900; fi
+          variants="$VARIANT"
+          [ "$VARIANT" = "both" ] && variants="debug release"
+          for v in $variants; do
+            cat > "$RUNNER_TEMP/job_${v}.sdn" <<EOF
+          slot: $SLOT
+          sha: $TARGET_SHA
+          tag: $TAG
+          policy_digest: $POLICY_DIGEST
+          target: aarch64-apple-darwin
+          variant: $v
+          deadline_seconds: $slot_tmo
+          artifact_path: "$out_dir/checks_${v}/sdk_loader_smoke_${v}/darwin_smoke"
+          command: "sh scripts/ci/macos-arm64-ci.shs run-checks --checks $SELECTED_CHECKS --variant $v --out $out_dir/checks_${v}"
+          EOF
+            rc=0
+            sh scripts/ci/macos-arm64-ci.shs run-job \
+              --job-file "$RUNNER_TEMP/job_${v}.sdn" \
+              --out "$out_dir/${v}" \
+              --worker-class hosted_macos_15 \
+              --deadline-seconds "$slot_tmo" || rc=$?
+            # Exit 3 means build/checks passed and candidate is honestly waiting_signer.
+            if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then
+              exit "$rc"
+            fi
+          done
+          sh scripts/ci/macos-arm64-ci.shs cache-commit --store "$cache_store" --set "$CACHE_SET" --gen "run-${GITHUB_RUN_ID}" --src "$out_dir"
+      - name: Save ARM64 cache set (${{ inputs.cache_set }})
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/mac-ci-cache
+          key: macci-arm64-${{ inputs.cache_set }}-${{ needs.select.outputs.target_sha }}
+      - name: Upload Apple Silicon protected evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: macos-arm64-${{ inputs.slot }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/mac-ci-out
+          retention-days: 14
+          if-no-files-found: warn

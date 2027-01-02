@@ -20,6 +20,9 @@ pub enum Message {
     /// Fixed native ownership-transfer packet; avoids one heap allocation per
     /// inline actor message while preserving exact packet length.
     TransferPacket([u8; 48]),
+    /// Variable-length encoded native transfer packet (leaf copy or acyclic
+    /// value graph) carrying a verified `TransferEnvelopeV1` prefix.
+    EncodedTransfer(Vec<u8>),
 }
 
 /// Explicit actor lifecycle state for formal verification.
@@ -186,6 +189,12 @@ impl ActorHandle {
     /// Get the inbox sender for registering with scheduler.
     pub fn inbox_sender(&self) -> Option<mpsc::SyncSender<Message>> {
         self.inbox.lock().ok()?.as_ref().cloned()
+    }
+
+    /// Return a lightweight handle to the actor's lifecycle without retaining
+    /// its inbox/outbox channel buffers.
+    pub fn lifecycle_handle(&self) -> Arc<Mutex<ActorLifecycle>> {
+        Arc::clone(&self.lifecycle)
     }
 }
 

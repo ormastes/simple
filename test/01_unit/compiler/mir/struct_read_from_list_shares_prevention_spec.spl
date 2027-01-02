@@ -1,15 +1,21 @@
 # @cover src/compiler/50.mir/_MirLoweringStmts/value_copy_resources_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/assignments_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_collection_literals_v1.spl
 # @cover src/compiler/50.mir/_MirLoweringExpr/switch_try_construct_v1.spl
 # @cover src/compiler/50.mir/_MirLowering/returned_struct_free_arrays_v1.spl
 """
 Prevention spec for `struct_read_from_list_shares_with_its_place_2026-12-31`:
 covers an optional struct constructor from a list entry, empty recursive
-lists, and class reference sharing preservation. The recursive trees are in
-`struct_recursive_copy_shares_inner_nodes_spec.spl`.
+lists, class reference sharing preservation (including a class holding a
+recursive value struct), compound assignments, side-effecting index
+expressions evaluated once, nested list push/clear/index-replace, optional
+child nested-list mutation, and dict-of-recursive-struct mutation.
 """
 
 use std.spec.{describe, it, expect}
-use test.helpers.native_program_run.{native_program_output}
+use std.io_runtime.{cwd_process, process_run_timeout, env_get_opt, env_set_process, env_remove_process}
+use test.helpers.native_program_run.{native_program_output, native_program_build}
+use test.helpers.native_modules_run.{native_modules_output}
 
 val PREVENTION_PROGRAM = """
 struct Item:
@@ -20,10 +26,20 @@ struct Node:
     num: i64
     kids: [Node]
     next: Node?
+struct DNode:
+    num: i64
+    children: Dict<text, DNode>
 class CBox:
     num: i64
 class CHold:
     it: CBox
+class RBox:
+    node: Node
+
+var IDX_CALLS: i64 = 0
+fn pick_zero() -> i64:
+    IDX_CALLS = IDX_CALLS + 1
+    0
 
 fn copy_node(n: Node) -> Node:
     var out = n
@@ -59,8 +75,287 @@ fn main() -> i64:
     val ch = CHold(it: cs[0])
     ch.it.num = 55
     print "class_ref={cs[0].num}"
+
+    # Compound assignment (+= / -=) on nested recursive paths
+    val g1 = Node(num: 30, kids: [], next: None)
+    val c1 = Node(num: 20, kids: [g1], next: None)
+    val r1 = Node(num: 10, kids: [c1], next: None)
+    var s1: [Node] = []
+    s1.push(r1)
+    s1[0].kids[0].num += 5
+    s1[0].kids[0].kids[0].num -= 3
+    print "compound={r1.kids[0].num},{r1.kids[0].kids[0].num}|mut={s1[0].kids[0].num},{s1[0].kids[0].kids[0].num}"
+
+    # Side-effecting index expressions evaluated ONCE per assignment / method call
+    IDX_CALLS = 0
+    var s2: [Node] = []
+    s2.push(r1)
+    s2[pick_zero()].kids[pick_zero()].num = 77
+    val calls_after_assign = IDX_CALLS
+    s2[pick_zero()].kids[pick_zero()].num += 3
+    val calls_after_compound = IDX_CALLS
+    s2[pick_zero()].kids.push(Node(num: 88, kids: [], next: None))
+    val calls_after_push = IDX_CALLS
+    print "sidefx={calls_after_assign},{calls_after_compound},{calls_after_push}|orig={r1.kids[0].num},{r1.kids.len()}|mut={s2[0].kids[0].num},{s2[0].kids.len()}"
+
+    # Multi-level [Node] mutation via push / clear / index-store
+    var out3 = r1
+    out3.kids.push(Node(num: 99, kids: [], next: None))
+    out3.kids[0].kids.push(Node(num: 101, kids: [], next: None))
+    var out4 = r1
+    out4.kids[0].kids.clear()
+    var out5 = r1
+    out5.kids[0] = Node(num: 222, kids: [], next: None)
+    var out6 = r1
+    out6.kids[0].kids[0] = Node(num: 333, kids: [], next: None)
+    print "listops={r1.kids.len()},{r1.kids[0].kids.len()},{r1.kids[0].num},{r1.kids[0].kids[0].num}|out3={out3.kids.len()},{out3.kids[0].kids.len()}|out4={out4.kids[0].kids.len()}|out5={out5.kids[0].num}|out6={out6.kids[0].kids[0].num}"
+
+    # Optional child nested-list mutation: m.kids[0].num = 94
+    val sib_kid = Node(num: 41, kids: [], next: None)
+    val sib = Node(num: 40, kids: [sib_kid], next: None)
+    val r_opt = Node(num: 1, kids: [], next: Some(sib))
+    var out_opt = r_opt
+    if val nxt = out_opt.next:
+        var m = nxt
+        m.kids[0].num = 94
+        out_opt.next = Some(m)
+    val orig_sib_kid = if val ox = r_opt.next: ox.kids[0].num else: -1
+    val mut_sib_kid = if val mx = out_opt.next: mx.kids[0].num else: -1
+    print "opt_nested={orig_sib_kid}|mut={mut_sib_kid}"
+
+    # Class holding recursive value struct: class alias shares mutation, original struct untouched
+    val rb = RBox(node: r1)
+    val rb2 = rb
+    rb.node.kids[0].num = 555
+    print "class_rec={rb2.node.kids[0].num}|orig={r1.kids[0].num}"
+
+    # Dict of recursive value structs
+    val d_leaf = DNode(num: 7, children: {})
+    val d_root = DNode(num: 1, children: {"a": d_leaf})
+    var d_copy = d_root
+    d_copy.children["a"].num = 70
+    print "dict_rec={d_root.children["a"].num}|mut={d_copy.children["a"].num}"
     0
 """
+
+val PASS2_EDGE_CASES_PROGRAM = """
+struct Pair:
+    x: i64
+    y: i64
+struct Node:
+    num: i64
+    kids: [Node]
+    next: Node?
+struct Box<T>:
+    val_: T
+struct Many<T>:
+    xs: [T]
+
+fn main() -> i64:
+    # [P0-1] Generic struct field projections: Dict, nested Array, Pair, recursive Node
+    var b_dict = Box(val_: {"k": 1})
+    b_dict.val_["k"] = 2
+    var b_mat = Box(val_: [[1, 2]])
+    b_mat.val_[0][0] = 9
+    b_mat.val_[0].push(7)
+    var b_pair = Box(val_: Pair(x: 1, y: 2))
+    b_pair.val_.y = 99
+    var m_pair = Many(xs: [Pair(x: 1, y: 2)])
+    m_pair.xs[0].y = 88
+    print "gen_basic={b_dict.val_["k"]},{b_mat.val_[0][0]},{b_mat.val_[0].len()},{b_pair.val_.y},{m_pair.xs[0].y}"
+
+    val leaf = Node(num: 2, kids: [], next: None)
+    val root = Node(num: 1, kids: [leaf], next: None)
+    val b1 = Box(val_: root)
+    var b2 = b1
+    b2.val_.kids[0].num = 99
+    val m1 = Many(xs: [root])
+    var m2 = m1
+    m2.xs[0].kids[0].num = 97
+    print "gen_rec={b1.val_.kids[0].num},{b2.val_.kids[0].num}|{m1.xs[0].kids[0].num},{m2.xs[0].kids[0].num}"
+
+    # [P1-2] Direct flow-narrowed Optional record field mutations
+    val sib_kid = Node(num: 41, kids: [], next: None)
+    val sib = Node(num: 40, kids: [sib_kid], next: None)
+    val r_opt = Node(num: 1, kids: [], next: Some(sib))
+    var out_opt = r_opt
+    if out_opt.next != None:
+        out_opt.next.num = 93
+    if out_opt.next != None:
+        out_opt.next.kids[0].num = 94
+    val orig_n = if val ox = r_opt.next: ox.num else: -1
+    val orig_k = if val ox2 = r_opt.next: ox2.kids[0].num else: -1
+    val mut_n = if val mx = out_opt.next: mx.num else: -1
+    val mut_k = if val mx2 = out_opt.next: mx2.kids[0].num else: -1
+    print "opt_direct={orig_n},{orig_k}|{mut_n},{mut_k}"
+
+    # [P1-3] Tuple & array-of-tuple paths
+    val pair = (root, 1)
+    var st = [pair]
+    st[0].0.num = 99
+    st[0].0.kids[0].num = 98
+    val p_arr = ([1, 2], 10)
+    var t_arr: [([i64], i64)] = [p_arr]
+    t_arr[0].0.push(9)
+    print "tup_rec={pair.0.num},{pair.0.kids[0].num}|{st[0].0.num},{st[0].0.kids[0].num}|tarr={p_arr.0.len()},{t_arr[0].0.len()}"
+    0
+"""
+
+val XMOD_PROVIDER = """
+pub struct Inner:
+    num: i64
+    kids: [Inner]
+
+pub struct Holder:
+    top: Inner
+
+pub fn make_holder() -> Holder:
+    val leaf = Inner(num: 2, kids: [])
+    val root = Inner(num: 1, kids: [leaf])
+    Holder(top: root)
+"""
+
+val XMOD_CONSUMER = """
+use xmod_provider.{Holder, make_holder}
+
+# Same-named unrelated consumer struct with a different layout (4 fields vs 2)
+struct Inner:
+    a: i64
+    b: i64
+    c: i64
+    d: i64
+
+fn main() -> i64:
+    val local_in = Inner(a: 10, b: 20, c: 30, d: 40)
+    val h1 = make_holder()
+    var h2 = h1
+    h2.top.kids[0].num = 55
+    print "xmod={h1.top.kids[0].num}|{h2.top.kids[0].num}|local={local_in.a},{local_in.d}"
+    0
+"""
+
+val PASS3_COMPOUND_EXTEND_PROGRAM = """
+struct Node:
+    num: i64
+    kids: [Node]
+    next: Node?
+
+struct Box<T>:
+    val_: T
+
+struct WrapRec:
+    num: i64
+    kids: [WrapRec]
+    boxed_items: Box<[i64]>
+    mat: [[i64]]
+
+struct DictBag:
+    lists: Dict<text, [i64]>
+
+class ClsBox:
+    items: [i64]
+
+fn cow_first_fn(roots: [Node]) -> i64:
+    var s = roots
+    s[0].kids[0].num = 99
+    s[0].kids[0].num
+
+fn opt_class_extend_fn() -> text:
+    val c = ClsBox(items: [1, 2])
+    val alias_cls = c
+    val opt_cls: ClsBox? = Some(c)
+    if opt_cls != None:
+        opt_cls.items += [9, 10]
+    "cls={c.items.len()},{c.items[3]}|alias={alias_cls.items.len()},{alias_cls.items[3]}"
+
+fn more_nodes() -> [Node]:
+    [Node(num: 71, kids: [], next: None), Node(num: 72, kids: [], next: None)]
+
+fn main() -> i64:
+    # 1. Cross-function Option<Class> extend after a prior function ran path-COW
+    val leaf = Node(num: 2, kids: [], next: None)
+    val root = Node(num: 1, kids: [leaf], next: None)
+    val cf = cow_first_fn([root])
+    val cls_line = opt_class_extend_fn()
+    print "{cls_line}|cf={cf},{root.kids[0].num}"
+
+    # 2. Flow-narrowed Option<Node> compound += (multi-element & call RHS)
+    val sib_kid = Node(num: 41, kids: [], next: None)
+    val sib = Node(num: 40, kids: [sib_kid], next: None)
+    val r_opt = Node(num: 1, kids: [], next: Some(sib))
+    var out_opt = r_opt
+    if out_opt.next != None:
+        out_opt.next.kids += [Node(num: 61, kids: [], next: None), Node(num: 62, kids: [], next: None)]
+    if out_opt.next != None:
+        out_opt.next.kids += more_nodes()
+    val orig_klen = if val ox = r_opt.next: ox.kids.len() else: -1
+    val mut_klen = if val mx = out_opt.next: mx.kids.len() else: -1
+    val mut_last = if val mx2 = out_opt.next: mx2.kids[4].num else: -1
+    print "opt_ext={orig_klen}|{mut_klen},{mut_last}"
+
+    # 3. Generic Box<[i64]> and nested Index compound += on recursive struct
+    val w0 = WrapRec(num: 1, kids: [], boxed_items: Box(val_: [1, 2]), mat: [[10, 20]])
+    val ws = [w0]
+    var s = ws
+    s[0].boxed_items.val_ += [3, 4]
+    s[0].mat[0] += [30, 40]
+    print "gen_mat_ext={ws[0].boxed_items.val_.len()},{s[0].boxed_items.val_.len()},{s[0].boxed_items.val_[3]}|{ws[0].mat[0].len()},{s[0].mat[0].len()},{s[0].mat[0][3]}"
+
+    # 4. Dict compound += on copied struct
+    val d_orig = DictBag(lists: {"a": [1, 2]})
+    var d_copy = d_orig
+    d_copy.lists["a"] += [3, 4]
+    print "dict_ext={d_orig.lists["a"].len()},{d_copy.lists["a"].len()},{d_copy.lists["a"][3]}"
+    0
+"""
+
+val PASS4_REFILL_THUNK_CLASS_PROGRAM = """
+struct Pair:
+    x: i64
+    y: i64
+
+class SharedBag:
+    items: [i64]
+
+struct RichNode:
+    num: i64
+    pair: Pair
+    cls: SharedBag
+    kids: [RichNode]
+
+enum Tag:
+    Empty
+    Num(v: i64)
+
+fn main() -> i64:
+    # 1. Step-3 in-place refill guard on path-COW shallow-cloned receiver
+    val bag = SharedBag(items: [1, 2])
+    val child = RichNode(num: 2, pair: Pair(x: 10, y: 20), cls: bag, kids: [])
+    val root = RichNode(num: 1, pair: Pair(x: 1, y: 2), cls: bag, kids: [child])
+    val orig = [root]
+    var s = orig
+    s[0].kids[0].pair = Pair(x: 99, y: 88)
+    print "refill_guard={orig[0].kids[0].pair.x},{orig[0].kids[0].pair.y}|{s[0].kids[0].pair.x},{s[0].kids[0].pair.y}"
+
+    # 2. Mid-expression payload-enum == thunk synthesis inside deferred-writeback .push(...)
+    val f1 = Tag.Num(v: 7)
+    val f2 = Tag.Num(v: 7)
+    val n1 = RichNode(num: 55, pair: Pair(x: 5, y: 6), cls: bag, kids: [])
+    val n2 = RichNode(num: 66, pair: Pair(x: 7, y: 8), cls: bag, kids: [])
+    s[0].kids.push(if f1 == f2: n1 else: n2)
+    print "thunk_push={orig[0].kids.len()}|{s[0].kids.len()},{s[0].kids[1].num}"
+
+    # 3. Crossing a reference-typed Class inside a nested recursive struct preserves class sharing
+    s[0].kids[0].cls.items.push(9)
+    print "class_cross={bag.items.len()},{bag.items[2]}|{orig[0].kids[0].cls.items.len()},{s[0].kids[0].cls.items.len()}"
+    0
+"""
+
+fn restore_env_opt(name: text, prev: text?):
+    if val v = prev:
+        env_set_process(name, v)
+    else:
+        env_remove_process(name)
 
 describe "struct read from list value semantics (prevention)":
     it "copies an optional and an empty recursive struct while preserving class sharing":
@@ -68,3 +363,46 @@ describe "struct read from list value semantics (prevention)":
         expect(out).to_contain("empty=7|copy=90")
         expect(out).to_contain("opt_ctor=6|hold=77")
         expect(out).to_contain("class_ref=55")
+        expect(out).to_contain("compound=20,30|mut=25,27")
+        expect(out).to_contain("sidefx=2,4,5|orig=20,1|mut=80,2")
+        expect(out).to_contain("listops=1,1,20,30|out3=2,2|out4=0|out5=222|out6=333")
+        expect(out).to_contain("opt_nested=41|mut=94")
+        expect(out).to_contain("class_rec=555|orig=20")
+        expect(out).to_contain("dict_rec=7|mut=70")
+
+    it "preserves generic fields, direct optional writes, and tuple paths":
+        val out = native_program_output(PASS2_EDGE_CASES_PROGRAM, "struct_read_list_prev_pass2")
+        expect(out).to_contain("gen_basic=2,9,3,99,88")
+        expect(out).to_contain("gen_rec=2,99|2,97")
+        expect(out).to_contain("opt_direct=40,41|93,94")
+        expect(out).to_contain("tup_rec=1,2|99,98|tarr=2,3")
+
+    it "isolates cross-module same-named and unimported transitive recursive structs":
+        val out = native_modules_output(["xmod_provider", "xmod_consumer"], [XMOD_PROVIDER, XMOD_CONSUMER], "struct_read_list_prev_xmod")
+        expect(out).to_contain("xmod=2|55|local=10,40")
+
+    it "isolates nested compound += extends without cross-function COW leakage":
+        val out = native_program_output(PASS3_COMPOUND_EXTEND_PROGRAM, "struct_read_list_prev_pass3")
+        expect(out).to_contain("cls=4,10|alias=4,10|cf=99,2")
+        expect(out).to_contain("opt_ext=1|5,72")
+        expect(out).to_contain("gen_mat_ext=2,4,4|2,4,40")
+        expect(out).to_contain("dict_ext=2,4,4")
+
+    it "guards Step-3 refill, mid-expression thunk synthesis, and nested class crossing":
+        val out = native_program_output(PASS4_REFILL_THUNK_CLASS_PROGRAM, "struct_read_list_prev_pass4")
+        expect(out).to_contain("refill_guard=10,20|99,88")
+        expect(out).to_contain("thunk_push=1|2,55")
+        expect(out).to_contain("class_cross=3,9|3,3")
+
+    it "stays memory-safe under SIMPLE_MEM_HARDEN=1":
+        expect(native_program_build(PREVENTION_PROGRAM, "struct_read_list_prevention_hardened")).to_equal("")
+        val prev_harden = env_get_opt("SIMPLE_MEM_HARDEN")
+        env_set_process("SIMPLE_MEM_HARDEN", "1")
+        val exe = cwd_process() + "/build/test/native_program_run/struct_read_list_prevention_hardened/main.exe"
+        val (out, err, rc) = process_run_timeout(exe, [], 60000)
+        restore_env_opt("SIMPLE_MEM_HARDEN", prev_harden)
+        expect(rc).to_equal(0)
+        expect(out).to_contain("compound=20,30|mut=25,27")
+        expect(out).to_contain("listops=1,1,20,30|out3=2,2|out4=0|out5=222|out6=333")
+        expect(out).to_contain("class_rec=555|orig=20")
+        expect(out).to_contain("dict_rec=7|mut=70")

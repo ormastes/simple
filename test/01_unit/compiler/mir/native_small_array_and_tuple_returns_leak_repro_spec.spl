@@ -1,0 +1,331 @@
+# Covers: src/compiler/50.mir/_MirLoweringStmts/typed_slots_v1.spl
+# Covers: src/compiler/50.mir/_MirLowering/returned_struct_free_objects_v1.spl
+# Covers: src/compiler/50.mir/_MirLowering/returned_struct_free_structs_v1.spl
+# Covers: src/compiler/50.mir/array_move/mir_m6_ownership_v1.spl
+"""
+Reproducer spec for `native_small_array_and_tuple_returns_leak_2026_12_31`:
+verifies O(1) flat peak RSS and exact results across 300,000 and 600,000 rounds
+for native LLVM loops returning small arrays, tuples, and structs:
+  - `[f64]` / `[i64]` / `[text]` returned arrays (bound to `val`, inline `[0]`,
+    discarded, reassigned `var`, static & instance methods)
+  - `(f64, f64, f64)` / `(i64, i64, i64)` returned tuples (bound to `val`,
+    destructured `val (x, y, z)`, inline `.0`, discarded, reassigned `var`,
+    static & instance methods)
+  - mixed returned tuples `(text, f64, i64)`, `([f64], f64)`, `(Vec3, f64)`
+    (destructured, `val`, unextracted owned slot, multi-read owned slot)
+  - returned small struct `Vec3` (`val`, inline `.x`, discarded, reassigned `var`)
+  - cross-module calls (`provider` module defines small array/tuple/struct
+    factories, entry module calls them in a 300k/600k loop).
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{cwd_process, host_os, process_run_timeout}
+use test.helpers.native_program_run.{native_program_build}
+use test.helpers.native_modules_run.{native_modules_output}
+
+fn peak_rss_kb(stderr_text: text) -> i64:
+    val linux_marker = "Maximum resident set size (kbytes):"
+    if stderr_text.contains(linux_marker):
+        return stderr_text.split(linux_marker)[1].split("\n")[0].trim().to_int() ?? -1
+    val bsd_marker = "maximum resident set size"
+    for line in stderr_text.split("\n"):
+        if line.contains(bsd_marker):
+            val trimmed = line.trim()
+            val num_str = trimmed.split(" ")[0].trim()
+            val raw = num_str.to_int() ?? -1
+            if raw > 0:
+                return if host_os() == "macos": raw / 1024 else: raw
+    -1
+
+val REPRO_SRC = """
+struct Vec3:
+    x: f64
+    y: f64
+    z: f64
+
+fn mk_arr_f64(a: f64, b: f64, c: f64) -> [f64]:
+    [a, b, c]
+
+fn mk_arr_i64(a: i64, b: i64, c: i64) -> [i64]:
+    [a, b, c]
+
+fn mk_arr_text(i: i64) -> [text]:
+    ["a_" + i.to_text(), "b", "c"]
+
+fn mk_tup_f64(a: f64, b: f64, c: f64) -> (f64, f64, f64):
+    (a, b, c)
+
+fn mk_tup_i64(a: i64, b: i64, c: i64) -> (i64, i64, i64):
+    (a, b, c)
+
+fn mk_tup_mixed(i: i64) -> (text, f64, i64):
+    ("s_" + i.to_text(), 1.5, i)
+
+fn mk_tup_with_arr(a: f64, b: f64) -> ([f64], f64):
+    ([a, b, a + b], a * b)
+
+fn mk_tup_with_struct(a: f64, b: f64) -> (Vec3, f64):
+    (Vec3(x: a, y: b, z: a + b), a * b)
+
+fn mk_struct_f64(a: f64, b: f64, c: f64) -> Vec3:
+    Vec3(x: a, y: b, z: c)
+
+struct MathOps:
+    scale: f64
+
+impl MathOps:
+    static fn s_arr(a: f64, b: f64, c: f64) -> [f64]:
+        [a, b, c]
+    fn m_arr(a: f64, b: f64, c: f64) -> [f64]:
+        [a * self.scale, b * self.scale, c * self.scale]
+    static fn s_tup(a: f64, b: f64, c: f64) -> (f64, f64, f64):
+        (a, b, c)
+    fn m_tup(a: f64, b: f64, c: f64) -> (f64, f64, f64):
+        (a * self.scale, b * self.scale, c * self.scale)
+
+extern fn native_program_case() -> i64
+
+fn run_case(mode: i64, rounds: i64) -> i64:
+    var acc_f: f64 = 0.0
+    var acc_i: i64 = 0
+    if mode == 0:
+        for i in 0..rounds:
+            val v = mk_arr_f64(1.0, 2.0, 3.0)
+            acc_f = acc_f + v[0] + v[1] + v[2]
+    elif mode == 1:
+        for i in 0..rounds:
+            acc_f = acc_f + mk_arr_f64(1.0, 2.0, 3.0)[0]
+    elif mode == 2:
+        for i in 0..rounds:
+            mk_arr_f64(1.0, 2.0, 3.0)
+            acc_i = acc_i + 1
+    elif mode == 3:
+        var v = mk_arr_f64(0.0, 0.0, 0.0)
+        for i in 0..rounds:
+            v = mk_arr_f64(1.0, 2.0, 3.0)
+            acc_f = acc_f + v[0]
+    elif mode == 4:
+        for i in 0..rounds:
+            val v = mk_arr_i64(i, i + 1, i + 2)
+            acc_i = acc_i + v[0] + v[1] + v[2]
+    elif mode == 5:
+        for i in 0..rounds:
+            val v = mk_arr_text(i)
+            acc_i = acc_i + v[0].len()
+    elif mode == 6:
+        for i in 0..rounds:
+            val t = mk_tup_f64(1.0, 2.0, 3.0)
+            acc_f = acc_f + t.0 + t.1 + t.2
+    elif mode == 7:
+        for i in 0..rounds:
+            val (x, y, z) = mk_tup_f64(1.0, 2.0, 3.0)
+            acc_f = acc_f + x + y + z
+    elif mode == 8:
+        for i in 0..rounds:
+            acc_f = acc_f + mk_tup_f64(1.0, 2.0, 3.0).0
+    elif mode == 9:
+        for i in 0..rounds:
+            mk_tup_f64(1.0, 2.0, 3.0)
+            acc_i = acc_i + 1
+    elif mode == 10:
+        var t = mk_tup_f64(0.0, 0.0, 0.0)
+        for i in 0..rounds:
+            t = mk_tup_f64(1.0, 2.0, 3.0)
+            acc_f = acc_f + t.0
+    elif mode == 11:
+        for i in 0..rounds:
+            val t = mk_tup_i64(i, i + 1, i + 2)
+            acc_i = acc_i + t.0 + t.1 + t.2
+    elif mode == 12:
+        for i in 0..rounds:
+            val (x, y, z) = mk_tup_i64(i, i + 1, i + 2)
+            acc_i = acc_i + x + y + z
+    elif mode == 13:
+        for i in 0..rounds:
+            val (s, f, n) = mk_tup_mixed(i)
+            acc_i = acc_i + s.len() + n
+            acc_f = acc_f + f
+    elif mode == 14:
+        for i in 0..rounds:
+            val t = mk_tup_mixed(i)
+            acc_i = acc_i + t.0.len() + t.2
+    elif mode == 15:
+        for i in 0..rounds:
+            val (xs, v) = mk_tup_with_arr(1.0, 2.0)
+            acc_f = acc_f + xs[0] + v
+    elif mode == 16:
+        for i in 0..rounds:
+            val s = mk_struct_f64(1.0, 2.0, 3.0)
+            acc_f = acc_f + s.x + s.y + s.z
+    elif mode == 17:
+        for i in 0..rounds:
+            val (_, f, n) = mk_tup_mixed(i)
+            acc_i = acc_i + n
+            acc_f = acc_f + f
+    elif mode == 18:
+        for i in 0..rounds:
+            val t = mk_tup_mixed(i)
+            acc_i = acc_i + t.0.len() + t.0.len()
+    elif mode == 19:
+        for i in 0..rounds:
+            val (_, v) = mk_tup_with_arr(1.0, 2.0)
+            acc_f = acc_f + v
+    elif mode == 20:
+        for i in 0..rounds:
+            val v = MathOps.s_arr(1.0, 2.0, 3.0)
+            acc_f = acc_f + v[0]
+    elif mode == 21:
+        val ops = MathOps(scale: 2.0)
+        for i in 0..rounds:
+            val v = ops.m_arr(1.0, 2.0, 3.0)
+            acc_f = acc_f + v[0]
+    elif mode == 22:
+        for i in 0..rounds:
+            val (x, y, z) = MathOps.s_tup(1.0, 2.0, 3.0)
+            acc_f = acc_f + x + y + z
+    elif mode == 23:
+        val ops = MathOps(scale: 2.0)
+        for i in 0..rounds:
+            val (x, y, z) = ops.m_tup(1.0, 2.0, 3.0)
+            acc_f = acc_f + x + y + z
+    elif mode == 24:
+        for i in 0..rounds:
+            val (v, s) = mk_tup_with_struct(1.0, 2.0)
+            acc_f = acc_f + v.z + s
+    elif mode == 25:
+        for i in 0..rounds:
+            val (_, s) = mk_tup_with_struct(1.0, 2.0)
+            acc_f = acc_f + s
+    acc_i + acc_f.to_int()
+
+fn main() -> i64:
+    val c = native_program_case()
+    val rounds: i64 = if c >= 100: 600000 else: 300000
+    val mode = if c >= 100: c - 100 else: c
+    val ans = run_case(mode, rounds)
+    print "{c}:{ans}"
+    0
+"""
+
+val XMOD_PROVIDER_SRC = """
+pub struct Vec3X:
+    x: f64
+    y: f64
+    z: f64
+
+pub fn x_arr_f64(a: f64, b: f64, c: f64) -> [f64]:
+    [a, b, c]
+
+pub fn x_tup_f64(a: f64, b: f64, c: f64) -> (f64, f64, f64):
+    (a, b, c)
+
+pub fn x_tup_mixed(i: i64) -> (text, f64, i64):
+    ("xm_" + i.to_text(), 1.5, i)
+
+pub fn x_tup_arr(a: f64, b: f64) -> ([f64], f64):
+    ([a, b, a + b], a * b)
+
+pub fn x_struct(a: f64, b: f64, c: f64) -> Vec3X:
+    Vec3X(x: a, y: b, z: c)
+"""
+
+val XMOD_ENTRY_SRC = """
+use xmod_small_ret_prov.{Vec3X, x_arr_f64, x_tup_f64, x_tup_mixed, x_tup_arr, x_struct}
+
+extern fn native_program_case() -> i64
+
+fn main() -> i64:
+    val c = native_program_case()
+    val rounds: i64 = if c >= 100: 600000 else: 300000
+    val mode = if c >= 100: c - 100 else: c
+    var acc_f: f64 = 0.0
+    var acc_i: i64 = 0
+    if mode == 0:
+        for i in 0..rounds:
+            val v = x_arr_f64(1.0, 2.0, 3.0)
+            acc_f = acc_f + v[0] + v[1] + v[2]
+    elif mode == 1:
+        for i in 0..rounds:
+            val (x, y, z) = x_tup_f64(1.0, 2.0, 3.0)
+            acc_f = acc_f + x + y + z
+    elif mode == 2:
+        for i in 0..rounds:
+            val (s, f, n) = x_tup_mixed(i)
+            acc_i = acc_i + s.len() + n
+            acc_f = acc_f + f
+    elif mode == 3:
+        for i in 0..rounds:
+            val (xs, v) = x_tup_arr(1.0, 2.0)
+            acc_f = acc_f + xs[0] + v
+    elif mode == 4:
+        for i in 0..rounds:
+            val s = x_struct(1.0, 2.0, 3.0)
+            acc_f = acc_f + s.x + s.y + s.z
+    val ans = acc_i + acc_f.to_int()
+    print "{c}:{ans}"
+    0
+"""
+
+fn run_timed_case(exe: text, case_id: i64, label: text, expected: text, limit_kb: i64):
+    val time_flag = if host_os() == "macos" or host_os() == "freebsd": "-l" else: "-v"
+    val (out, err, rc) = process_run_timeout("/usr/bin/time", [time_flag, exe, case_id.to_text()], 60000)
+    expect(rc).to_equal(0)
+    expect(out.trim()).to_equal(expected)
+    val peak = peak_rss_kb(err)
+    print "[repro {label}] peak_rss_kb={peak} limit_kb={limit_kb}"
+    expect(peak).to_be_greater_than(0)
+    expect(peak).to_be_less_than(limit_kb)
+
+describe "native small array and tuple returns stay O(1) memory (repro)":
+    it "keeps peak RSS flat across 300k and 600k rounds for arrays, tuples, mixed tuples, methods, and structs":
+        val prog_name = "native_small_ret_repro_v1"
+        expect(native_program_build(REPRO_SRC, prog_name)).to_equal("")
+        val exe = cwd_process() + "/build/test/native_program_run/" + prog_name + "/main.exe"
+        # 300,000 rounds (baseline leaked 30-197 MB; fixed stays ~2.0-2.5 MB)
+        run_timed_case(exe, 0, "val_arr_f64_300k", "0:1800000", 12288)
+        run_timed_case(exe, 1, "inline_arr_f64_300k", "1:300000", 12288)
+        run_timed_case(exe, 2, "discard_arr_f64_300k", "2:300000", 12288)
+        run_timed_case(exe, 3, "var_arr_f64_300k", "3:300000", 12288)
+        run_timed_case(exe, 4, "val_arr_i64_300k", "4:135000450000", 12288)
+        run_timed_case(exe, 5, "val_arr_text_300k", "5:2288890", 12288)
+        run_timed_case(exe, 6, "val_tup_f64_300k", "6:1800000", 12288)
+        run_timed_case(exe, 7, "destr_tup_f64_300k", "7:1800000", 12288)
+        run_timed_case(exe, 8, "inline_tup_f64_300k", "8:300000", 12288)
+        run_timed_case(exe, 9, "discard_tup_f64_300k", "9:300000", 12288)
+        run_timed_case(exe, 10, "var_tup_f64_300k", "10:300000", 12288)
+        run_timed_case(exe, 11, "val_tup_i64_300k", "11:135000450000", 12288)
+        run_timed_case(exe, 12, "destr_tup_i64_300k", "12:135000450000", 12288)
+        run_timed_case(exe, 13, "destr_tup_mixed_300k", "13:45002588890", 12288)
+        run_timed_case(exe, 14, "val_tup_mixed_300k", "14:45002138890", 12288)
+        run_timed_case(exe, 15, "destr_tup_arr_300k", "15:900000", 12288)
+        run_timed_case(exe, 16, "val_struct_f64_300k", "16:1800000", 12288)
+        run_timed_case(exe, 17, "unextracted_tup_mixed_300k", "17:45000300000", 12288)
+        run_timed_case(exe, 18, "multiread_tup_mixed_300k", "18:4577780", 12288)
+        run_timed_case(exe, 19, "unextracted_tup_arr_300k", "19:600000", 12288)
+        run_timed_case(exe, 20, "static_arr_f64_300k", "20:300000", 12288)
+        run_timed_case(exe, 21, "inst_arr_f64_300k", "21:600000", 12288)
+        run_timed_case(exe, 22, "static_destr_tup_300k", "22:1800000", 12288)
+        run_timed_case(exe, 23, "inst_destr_tup_300k", "23:3600000", 12288)
+        run_timed_case(exe, 24, "destr_tup_struct_300k", "24:1500000", 12288)
+        run_timed_case(exe, 25, "unextracted_tup_struct_300k", "25:600000", 12288)
+        # 600,000 rounds: doubling iteration count must stay flat O(1) RSS
+        run_timed_case(exe, 100, "val_arr_f64_600k", "100:3600000", 12288)
+        run_timed_case(exe, 107, "destr_tup_f64_600k", "107:3600000", 12288)
+        run_timed_case(exe, 110, "var_tup_f64_600k", "110:600000", 12288)
+        run_timed_case(exe, 113, "destr_tup_mixed_600k", "113:180005288890", 12288)
+        run_timed_case(exe, 115, "destr_tup_arr_600k", "115:1800000", 12288)
+
+    it "keeps peak RSS flat across cross-module calls at 300k and 600k rounds":
+        val prog_name = "native_small_ret_xmod_repro_v1"
+        val out0 = native_modules_output(["xmod_small_ret_prov", "xmod_small_ret_main"], [XMOD_PROVIDER_SRC, XMOD_ENTRY_SRC], prog_name)
+        expect(out0.trim()).to_equal("0:1800000")
+        val exe = cwd_process() + "/build/test/native_program_run/" + prog_name + "/main.exe"
+        run_timed_case(exe, 0, "xmod_arr_f64_300k", "0:1800000", 12288)
+        run_timed_case(exe, 1, "xmod_tup_f64_300k", "1:1800000", 12288)
+        run_timed_case(exe, 2, "xmod_tup_mixed_300k", "2:45002888890", 12288)
+        run_timed_case(exe, 3, "xmod_tup_arr_300k", "3:900000", 12288)
+        run_timed_case(exe, 4, "xmod_struct_300k", "4:1800000", 12288)
+        run_timed_case(exe, 100, "xmod_arr_f64_600k", "100:3600000", 12288)
+        run_timed_case(exe, 101, "xmod_tup_f64_600k", "101:3600000", 12288)
+        run_timed_case(exe, 102, "xmod_tup_mixed_600k", "102:180005888890", 12288)
+        run_timed_case(exe, 103, "xmod_tup_arr_600k", "103:1800000", 12288)

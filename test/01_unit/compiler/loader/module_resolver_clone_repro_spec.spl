@@ -1,0 +1,102 @@
+"""Reproducer spec for module_resolver explicit clone() methods on DirectoryManifest and ModulePath.
+
+Bug: module_resolver_clone_unresolved_native_2026-12-31
+Previously `manifest.spl` called `cached.clone()` / `manifest.clone()` on
+`DirectoryManifest` and `resolution.spl` called `original_path.clone()` on
+`ModulePath` (and `manifest.common_uses.clone()`) with no `clone()` method
+defined anywhere in `src/compiler/99.loader/module_resolver/`. Native MIR
+lowering failed with `unresolved method call: clone`.
+@req: REQ-SSPEC-UNIT
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use compiler.loader.module_resolver.types.{
+    ModuleResolver, ModulePath, DirectoryManifest,
+    moduleresolver_new, directorymanifest_new
+}
+use compiler.loader.module_resolver.manifest
+use compiler.loader.module_resolver.resolution
+
+extern fn rt_getpid() -> i64
+
+fn _tmp_root(tag: text) -> text:
+    val base = get_temp_dir().replace("\\", "/")
+    "{base}/modres_clone_repro_{tag}_{rt_getpid()}"
+
+describe "module_resolver explicit clone() methods (reproducer)":
+    it "clones ModulePath and DirectoryManifest with independent copies":
+        val orig_path = ModulePath(segments: ["crate", "dom", "leaf"])
+        var cloned_path = orig_path.clone()
+        cloned_path.segments.push("extra")
+        expect(orig_path.segments.len()).to_equal(3)
+        expect(cloned_path.segments.len()).to_equal(4)
+        expect(orig_path.segments[2]).to_equal("leaf")
+        expect(cloned_path.segments[3]).to_equal("extra")
+
+        val orig_manifest = directorymanifest_new("dom")
+        val cloned_manifest = orig_manifest.clone()
+        expect(cloned_manifest.name).to_equal("dom")
+        expect(cloned_manifest.is_bypass).to_equal(false)
+
+    it "loads, caches, resolves, and reads exports using DirectoryManifest.clone and ModulePath.clone":
+        val root = _tmp_root("end2end")
+        dir_remove_all(root)
+        dir_create_all(root + "/src/dom")
+        file_write(
+            root + "/src/dom/__init__.spl",
+            "mod dom\npub mod open_child\nmod hidden_child\ncommon use core.prelude\nexport use inner.{A, B}\n"
+        )
+        file_write(root + "/src/leaf.spl", "export X, Y\nfn x():\n    pass\n")
+
+        var r = moduleresolver_new(root, root + "/src")
+
+        # First load populates cache via manifest.clone()
+        match r.load_manifest(root + "/src/dom"):
+            case Ok(m1):
+                expect(m1.name).to_equal("dom")
+                expect(m1.common_uses.len()).to_equal(1)
+            case Err(e):
+                expect("load1 failed: " + e.message).to_equal("")
+
+        # Second load hits cache via cached.clone()
+        match r.load_manifest(root + "/src/dom"):
+            case Ok(m2):
+                expect(m2.name).to_equal("dom")
+                expect(m2.is_child_public("open_child")).to_equal(true)
+                expect(m2.is_child_private("hidden_child")).to_equal(true)
+            case Err(e):
+                expect("load2 failed: " + e.message).to_equal("")
+
+        # Child module access checks
+        match r.check_child_module_access(root + "/src/dom", "open_child"):
+            case Ok(allowed): expect(allowed).to_equal(true)
+            case Err(e): expect("open_child failed: " + e.message).to_equal("")
+
+        match r.check_child_module_access(root + "/src/dom", "hidden_child"):
+            case Ok(_): expect("hidden_child should fail").to_equal("")
+            case Err(_): expect(true).to_equal(true)
+
+        # Resolve exercises original_path.clone()
+        match r.resolve(ModulePath(segments: ["crate", "leaf"]), root + "/src/a.spl"):
+            case Ok(resolved):
+                expect(resolved.path).to_end_with("/src/leaf.spl")
+                expect(resolved.module_path.segments).to_equal(["crate", "leaf"])
+                match r.get_exports(resolved):
+                    case Ok(exports):
+                        expect(exports.len()).to_equal(3)
+                        expect(exports[0]).to_equal("X")
+                        expect(exports[1]).to_equal("Y")
+                        expect(exports[2]).to_equal("x")
+                    case Err(e):
+                        expect("exports failed: " + e.message).to_equal("")
+            case Err(e):
+                expect("resolve failed: " + e.message).to_equal("")
+
+        # Common uses exercises CommonUseStmt.clone()
+        val common_uses = r.get_common_uses(root + "/src/dom/child.spl")
+        expect(common_uses.len()).to_equal(1)
+
+        dir_remove_all(root)

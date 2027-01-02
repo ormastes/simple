@@ -1,0 +1,131 @@
+# @req REQ-SSPEC-LIB
+# @cover src/lib/nogc_sync_mut/js/engine/interpreter_exec.spl
+# @cover src/lib/nogc_sync_mut/js/engine/interpreter_eval.spl
+# @cover src/lib/nogc_sync_mut/js/engine/interpreter_eval_member.spl
+# @cover src/lib/nogc_sync_mut/js/engine/parser.spl
+# @cover src/lib/nogc_sync_mut/js/engine/jobs/coroutine.spl
+"""
+Prevention spec for js_with_statement_semantic_gaps_2026-12-31.
+
+Guards edge cases and negative invariants around `with`, `in`, `delete`,
+`for-in`, generator suspension, and `EnvironmentStack.has_with`:
+1. `let v = 7` inside `with (o)` is block-scoped and must NOT overwrite `o.v`.
+2. `var u = 9` inside `with (o)` when `u` is absent from `o` writes outer `var u`
+   without adding `u` to `o`.
+3. `for (let a in ...)` inside `with (o)` shadows `a` locally without mutating `o.a`,
+   while `for (var a in ...)` writes `o.a` when `o` has `a`.
+4. `delete` of a non-configurable property on `o` returns `false` and keeps it.
+5. A closure capturing a `with` scope keeps `has_with == true` and resolves `o.x`
+   even after the `with` block exits; nested non-captured `with` blocks clear
+   `has_with` once the outermost exits.
+6. Setter-only and prototype-inherited getter properties satisfy `'k' in obj`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+
+fn eval_prev(source: text) -> (text, bool):
+    val logger = JsLogger.new("js-with-prev", LogLevel.Error)
+    val interp = JsInterpreter.new(logger)
+    match JsParser.new(source, logger).parse_program():
+        Ok(stmts):
+            match interp.execute(stmts):
+                Ok(v): (js_to_string(v), interp.env_stack.has_with)
+                Err(e): ("ERR: {e.message}", interp.env_stack.has_with)
+        Err(e): ("PARSE: {e.message}", interp.env_stack.has_with)
+
+describe "JS with statement edge-case prevention":
+    it "keeps let block-scoped and routes absent var to outer var scope":
+        val res = eval_prev(r"""
+            var u = 1;
+            var o = { v: 2 };
+            var inside_let = 0;
+            with (o) {
+                let v = 7;
+                inside_let = v;
+                var u = 9;
+            }
+            "" + inside_let + ":" + o.v + ":" + u + ":" + ("u" in o);
+        """)
+        expect(res.0).to_equal("7:2:9:false")
+        expect(res.1).to_equal(false)
+
+    it "preserves let isolation in for-in while routing var for-in to with object":
+        val res = eval_prev(r"""
+            var o1 = { a: "orig" };
+            var seen_let = [];
+            with (o1) {
+                for (let a in { m: 1, n: 2 }) {
+                    seen_let.push(a);
+                }
+            }
+            var o2 = { a: "orig" };
+            with (o2) {
+                for (var a in { x: 1, y: 2 }) {}
+            }
+            seen_let.join(",") + ":" + o1.a + ":" + o2.a;
+        """)
+        expect(res.0).to_equal("m,n:orig:y")
+        expect(res.1).to_equal(false)
+
+    it "returns false when deleting a non-configurable property inside with":
+        val res = eval_prev(r"""
+            var o = {};
+            Object.defineProperty(o, "locked", { value: 55, configurable: false });
+            var ok = true;
+            with (o) { ok = delete locked; }
+            "" + ok + ":" + o.locked;
+        """)
+        expect(res.0).to_equal("false:55")
+        expect(res.1).to_equal(false)
+
+    it "keeps has_with active when a closure captures the with frame, and clears nested non-captured withs":
+        val captured = eval_prev(r"""
+            var o = { x: 10 };
+            var read;
+            with (o) {
+                read = function() { return x; };
+            }
+            o.x = 77;
+            "" + read();
+        """)
+        expect(captured.0).to_equal("77")
+        expect(captured.1).to_equal(true)
+
+        val nested = eval_prev(r"""
+            var a = { x: 1 };
+            var b = { y: 2 };
+            var sum = 0;
+            with (a) {
+                with (b) {
+                    sum = x + y;
+                }
+                sum = sum + x;
+            }
+            "" + sum;
+        """)
+        expect(nested.0).to_equal("4")
+        expect(nested.1).to_equal(false)
+
+    it "detects setter-only and inherited getter properties with the in operator":
+        val res = eval_prev(r"""
+            var base = {};
+            Object.defineProperty(base, "g", { get: function() { return 12; } });
+            var child = Object.create(base);
+            var last = 0;
+            Object.defineProperty(child, "s", { set: function(v) { last = v; } });
+            var has_g = ("g" in child);
+            var has_s = ("s" in child);
+            var got_g = 0;
+            with (child) {
+                got_g = g;
+                s = 34;
+            }
+            "" + has_g + ":" + has_s + ":" + got_g + ":" + last;
+        """)
+        expect(res.0).to_equal("true:true:12:34")
+        expect(res.1).to_equal(false)

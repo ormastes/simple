@@ -40,6 +40,15 @@ pub(crate) fn call_callable_field(
             body,
             env: captured_env,
         } => {
+            if let Some(named) = args.iter().find_map(|a| a.name.as_deref()) {
+                let ctx = ErrorContext::new()
+                    .with_code(codes::ARGUMENT_COUNT_MISMATCH)
+                    .with_help("pass arguments positionally to function values");
+                return Err(CompileError::semantic_with_context(
+                    crate::hir::named_arg_function_value_message("the field", named),
+                    ctx,
+                ));
+            }
             // Route through `exec_lambda` so field-stored lambda calls share the
             // exact parameter local-marking, DoBlock execution, and write-back
             // semantics of direct lambda calls (`val f = obj.cb; f(...)`).
@@ -57,6 +66,15 @@ pub(crate) fn call_callable_field(
             .map(Some)
         }
         Value::Function { def, captured_env, .. } => {
+            if let Some(named) = args.iter().find_map(|a| a.name.as_deref()) {
+                let ctx = ErrorContext::new()
+                    .with_code(codes::ARGUMENT_COUNT_MISMATCH)
+                    .with_help("pass arguments positionally to function values");
+                return Err(CompileError::semantic_with_context(
+                    crate::hir::named_arg_function_value_message("the field", named),
+                    ctx,
+                ));
+            }
             // Call the function stored in the field
             exec_function_with_captured_env(
                 def,
@@ -606,7 +624,7 @@ fn try_exec_ufcs_method(
     }
     crate::interpreter::interpreter_call::gate_private_call(&func.name, &func)?;
     if let Some(rest) = func.params.get(1..) {
-        crate::interpreter::interpreter_call::reject_accessor_args(&func.name, rest, args, env, classes, enums)?;
+        crate::interpreter::interpreter_call::reject_accessor_args(&func.name, rest, args, env, functions, classes, enums)?;
         crate::interpreter::interpreter_call::reject_typed_literal_args_for_slice(rest, args)
             .map_err(|e| crate::interpreter::interpreter_call::name_callee(e, &func))?;
     }
@@ -1569,12 +1587,12 @@ fn evaluate_method_call_inner(
         // callable field of an object -- once no builtin tuple method took
         // the name, the same order as HIR lowering.
         Value::LabeledTuple { labels, values } => {
+            if let Some(result) =
+                collections::handle_tuple_methods(values, method, args, env, functions, classes, enums, impl_methods)?
+            {
+                return Ok(result);
+            }
             if let Some(index) = labels.iter().position(|label| label == method) {
-                if let Some(result) =
-                    collections::handle_tuple_methods(values, method, args, env, functions, classes, enums, impl_methods)?
-                {
-                    return Ok(result);
-                }
                 if let Some(element) = values.get(index) {
                     if let Some(result) =
                         call_callable_field(element, args, env, functions, classes, enums, impl_methods)?
@@ -1835,7 +1853,7 @@ fn evaluate_method_call_inner(
                 let variant_opt = enum_def.variants.iter().find(|v| v.name == method);
                 if let Some(variant) = variant_opt {
                     super::interpreter_call::validate_enum_variant_arity(&enum_def, method, args.len())?;
-                    super::interpreter_call::reject_accessor_payload(&enum_def, method, args, env, classes, enums)?;
+                    super::interpreter_call::reject_accessor_payload(&enum_def, method, args, env, functions, classes, enums)?;
                     // Construct enum variant with payload
                     let has_fields = variant.fields.as_ref().is_some_and(|f| !f.is_empty());
                     if !has_fields && args.is_empty() {
@@ -2240,6 +2258,7 @@ fn evaluate_method_call_inner(
                         )?;
                         return crate::interpreter::interpreter_helpers::eval_lambda_body(
                             &body,
+                            params.return_type(),
                             &mut local_env,
                             functions,
                             classes,
@@ -2283,6 +2302,7 @@ fn evaluate_method_call_inner(
                         )?;
                         return crate::interpreter::interpreter_helpers::eval_lambda_body(
                             &body,
+                            params.return_type(),
                             &mut local_env,
                             functions,
                             classes,
@@ -2373,7 +2393,7 @@ fn evaluate_method_call_inner(
             | Value::FrozenByteArray(_)
             | Value::FixedSizeArray { .. } => &["array", "Array"],
             Value::Dict(_) | Value::FrozenDict(_) => &["dict", "Dict"],
-            Value::Tuple(_) => &["tuple", "Tuple"],
+            Value::Tuple(_) | Value::LabeledTuple { .. } => &["tuple", "Tuple"],
             _ => &[],
         };
 
@@ -2765,6 +2785,15 @@ pub(crate) fn evaluate_method_call_with_self_update(
                     body,
                     env: captured_env,
                 } => {
+                    if let Some(named) = args.iter().find_map(|a| a.name.as_deref()) {
+                        let ctx = ErrorContext::new()
+                            .with_code(codes::ARGUMENT_COUNT_MISMATCH)
+                            .with_help("pass arguments positionally to function values");
+                        return Err(CompileError::semantic_with_context(
+                            crate::hir::named_arg_function_value_message(&format!("the field `{method}`"), named),
+                            ctx,
+                        ));
+                    }
                     let result = crate::interpreter::interpreter_call::exec_lambda(
                         params,
                         body,
@@ -2779,6 +2808,15 @@ pub(crate) fn evaluate_method_call_with_self_update(
                     return Ok((result, None));
                 }
                 Value::Function { def, captured_env, .. } => {
+                    if let Some(named) = args.iter().find_map(|a| a.name.as_deref()) {
+                        let ctx = ErrorContext::new()
+                            .with_code(codes::ARGUMENT_COUNT_MISMATCH)
+                            .with_help("pass arguments positionally to function values");
+                        return Err(CompileError::semantic_with_context(
+                            crate::hir::named_arg_function_value_message(&format!("the field `{method}`"), named),
+                            ctx,
+                        ));
+                    }
                     let result = exec_function_with_captured_env(
                         def,
                         args,

@@ -1,0 +1,39 @@
+# TODO implementation lanes, 2026-12-31 to 2027-01-02
+
+Host: linux x86_64. Compiler: Rust seed, sha256 `182372e453b1f4fb7e29da6f04c42bbd4507d8ad56781e8d6e41612a4a673818`.
+Nothing here was run on a self-hosted compiler.
+
+## 990 hot swap: closed
+
+Source: release/1.0.0 at `69818d00668c58e10e82d897e6f887f555f754f4`.
+
+| Spec (test/01_unit/compiler/loader) | Passed |
+|---|---|
+| hot_swap_pinning_spec | 5/5 |
+| hot_swap_image_spec | 5/5 |
+| hot_swap_migration_spec (state across one named ABI change) | 7/7 |
+| hot_swap_stress_spec (OS threads; 0/3 with the pin check removed) | 3/3 |
+
+Both open parts of the row are built (PR #22751). No loader path calls the migration yet: that is the bug
+`hot_swap_state_migration_has_no_loader_caller_2027-01-02`.
+
+Not run here, and outside the row: the end-to-end `hot_swap_lazy_wiring_spec` and `hot_swap_autopin_spec`.
+
+## 709 UI libraries: stays open
+
+Same source. PR #22848 moved the in-development cases into a normal spec; it loads the real library in a
+Simple page and compares the result with the value Chrome returned for the same script.
+`test/03_system/feature/js/libs/ui_libs_sanity_spec.spl` (React, ReactDOM, Preact, jQuery, Vue, Alpine): 8/8 in
+1531 s on a busy machine. React, Preact and Vue render and jQuery edits the DOM; the Alpine case checks only that
+the library loads. Missing: an Alpine component, and feature groups L1 to L5 of
+`web_framework_and_new_feature_todo_plan_2026-12-31.md`, which does not count a successful load.
+
+## 710 Chart.js: stays open
+
+`chart_libs_sanity_spec` passes 3/3, but its bar case returns only the length of its own input. A probe of the same
+page: Chart.js logs "Failed to create chart: can't acquire context from the given item", `ch.ctx` is null,
+`ch.attached` is false and the dataset has no bars. Chart.js logs this instead of throwing. Nothing is drawn.
+
+## Still open
+
+Each row names what landed and what is missing in its own note.

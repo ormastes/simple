@@ -1,0 +1,144 @@
+# @cover src/compiler/50.mir/mir_coverage_probe_admission.spl
+# @cover src/compiler/50.mir/_MirLowering/struct_refill_v2.spl
+# Bug: native_struct_store_leaks_old_block_2026-12-30
+# Bug: native_struct_refill_exit_frees_add_blocks_2026-12-31
+"""
+1. Plain struct refill exit frees lower to one straight-line block per `Ret`
+   (`rt_free((own_ptr * ok) as *i8)`), adding zero basic blocks per live local
+   at early returns, four instructions per plain exit release, one `rt_free`
+   per live local on each way out, and keeping 20 locals x 5 early returns
+   under `mir_m6_drop_insertion_v1`'s 256-block cap.
+2. The admission scan for coverage probes checks instruction kind before
+   passing function locals to diagnostics, and still refuses probes.
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_coverage_probe_admission.{mir_coverage_probe_admission_diagnostic_module_v1}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_program_options}
+
+fn program(locals: i64, returns: i64) -> text:
+    var out = "struct S:\n    a: i64\n    b: i64\nfn big(xs: [S], i: i64) -> i64:\n    var t = 0\n"
+    for k in 0..locals:
+        out = out + "    var f{k} = S(a: i, b: {k})\n    f{k} = xs[{k}]\n    t = t + f{k}.a\n"
+    for r in 0..returns:
+        out = out + "    if t == {1000 + r}: return {r}\n"
+    out + "    t\nfn main():\n    print \"\"\n"
+
+fn lowered(locals: i64, returns: i64) -> MirModule:
+    val name = "release_size"
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val hir = hir_lowering.lower_module(parse_full_frontend(program(locals, returns), name + ".spl", name, Logger(level: 0)))
+    var lowering = MirLowering.new(hir.symbols)
+    lowering.use_release_passes(driver_mir_release_passes(native_program_options()))
+    var closure: Dict<text, HirModule> = {}
+    closure[name] = hir
+    lowering.prescan_module_struct_names(closure, name)
+    lowering.prescan_literal_lend_closure_v1(closure)
+    lowering.lower_module(hir)
+
+fn big_fn_of(mir: MirModule) -> MirFunction?:
+    for key in mir.functions.keys():
+        val f: MirFunction = mir.functions[key]
+        if f.name.ends_with("big"):
+            return Some(f)
+    nil
+
+fn exit_release_stats(f: MirFunction) -> (i64, i64, i64):
+    """Returns (exit_block_count, exit_release_inst_count, exit_rt_free_count)
+    across all `struct_refill_exit_free` blocks, excluding post-pass
+    `rt_num_box_rc_release` and unified-epilogue `Copy` instructions."""
+    var blocks = 0
+    var insts = 0
+    var frees = 0
+    for blk in f.blocks:
+        if blk.label == Some("struct_refill_exit_free"):
+            blocks = blocks + 1
+            for inst in blk.instructions:
+                var is_post_pass = false
+                match inst.kind:
+                    case MirInstKind.Copy(_, _):
+                        is_post_pass = true
+                    case MirInstKind.Call(_, func_op, _):
+                        match func_op.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(cname), _):
+                                if cname == "rt_num_box_rc_release":
+                                    is_post_pass = true
+                                elif cname == "rt_free":
+                                    frees = frees + 1
+                            case _: ()
+                    case _: ()
+                if not is_post_pass:
+                    insts = insts + 1
+    (blocks, insts, frees)
+
+fn with_probe(at_end: MirInst) -> text:
+    """The admission answer for a module whose first function got one more instruction."""
+    val mir = lowered(1, 0)
+    for key in mir.functions.keys():
+        var f: MirFunction = mir.functions[key]
+        if f.name.ends_with("big"):
+            var blocks = f.blocks
+            blocks[0].instructions = blocks[0].instructions.push(at_end)
+            f.blocks = blocks
+            mir.functions[key] = f
+    mir_coverage_probe_admission_diagnostic_module_v1(mir)
+
+describe "struct refill exit release size":
+    it "early returns add no block for each live local":
+        val f20 = big_fn_of(lowered(2, 0)).unwrap()
+        val f24 = big_fn_of(lowered(2, 4)).unwrap()
+        val f60 = big_fn_of(lowered(6, 0)).unwrap()
+        val f64 = big_fn_of(lowered(6, 4)).unwrap()
+        val f20_5 = big_fn_of(lowered(20, 5)).unwrap()
+
+        val added_with_two = f24.blocks.len() - f20.blocks.len()
+        val added_with_six = f64.blocks.len() - f60.blocks.len()
+        expect(added_with_six).to_equal(added_with_two)
+
+        # 20 locals and 5 early returns stay under mir_m6_drop_insertion_v1's 256-block cap.
+        expect(f20_5.blocks.len()).to_be_less_than(257)
+
+        val stats_2_4 = exit_release_stats(f24)
+        val stats_6_4 = exit_release_stats(f64)
+        val stats_20_5 = exit_release_stats(f20_5)
+
+        # One exit-free block per return edge, one rt_free per live local per way out,
+        # and at most four instructions per plain exit release.
+        expect(stats_2_4.0).to_equal(5)
+        expect(stats_2_4.2).to_equal(10)
+        expect(stats_2_4.1).to_equal(40)
+
+        expect(stats_6_4.0).to_equal(5)
+        expect(stats_6_4.2).to_equal(30)
+        expect(stats_6_4.1).to_equal(120)
+
+        expect(stats_20_5.0).to_equal(6)
+        expect(stats_20_5.2).to_equal(120)
+        expect(stats_20_5.1).to_equal(480)
+
+describe "coverage probe admission":
+    it "still refuses each kind of probe, and a malformed one with its own reason":
+        val yes = MirOperand(kind: MirOperandKind.Const(MirConstValue.Bool(true), MirType.bool()))
+        expect(mir_coverage_probe_admission_diagnostic_module_v1(lowered(1, 0))).to_equal("")
+        expect(with_probe(MirInst(kind: MirInstKind.DecisionProbe(7, "decision:a", yes, "src/a.spl", 3, 0), span: nil))).to_contain("MIRCOV-PROBE-E-UNLOWERED: DecisionProbe 'decision:a'")
+        expect(with_probe(MirInst(kind: MirInstKind.ConditionProbe(8, "condition:a", 7, "decision:a", yes, "src/a.spl", 3, 0), span: nil))).to_contain("MIRCOV-PROBE-E-UNLOWERED: ConditionProbe 'condition:a'")
+        expect(with_probe(MirInst(kind: MirInstKind.DecisionProbe(7, "decision:a", yes, "src/a.spl", 0, 0), span: nil))).to_contain("MIRCOV-PROBE-E-LINE")
+
+    it "looks at the kind of an instruction before it passes the locals of the function on":
+        val source = file_read("src/compiler/50.mir/mir_coverage_probe_admission.spl").split("\n")
+        var scans = 0
+        for i in 0..source.len():
+            if source[i].trim() == "for inst in block.instructions:":
+                scans = scans + 1
+                expect(source[i + 1].trim()).to_equal("if not mir_coverage_probe_kind_is_probe_v1(inst.kind): continue")
+        expect(scans).to_equal(3)

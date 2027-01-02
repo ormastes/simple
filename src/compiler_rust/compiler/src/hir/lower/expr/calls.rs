@@ -10,7 +10,7 @@ use crate::hir::lower::deprecation_warning::DeprecationWarning;
 use crate::hir::lower::error::{LowerError, LowerResult};
 use crate::hir::lower::lowerer::{BorrowedParam, LiteralRange, Lowerer};
 use crate::hir::types::*;
-use crate::value::{BUILTIN_JOIN, BUILTIN_REPLY, BUILTIN_SPAWN};
+use crate::value::{BUILTIN_JOIN, BUILTIN_RECV, BUILTIN_REPLY, BUILTIN_SEND, BUILTIN_SPAWN};
 
 impl Lowerer {
     /// Pick which of the two visible definitions of `name`
@@ -1368,30 +1368,35 @@ impl Lowerer {
             return self.lower_ctor_with_spread(callee, args, ctx);
         }
         // A direct call of a local closure that leaves out defaulted arguments.
+        // Calls with named arguments skip this branch so nested `fn`s bind by
+        // name (including defaults) below and function values hit the
+        // compile-time `[E-NAMED-ARG-FUNCTION-VALUE]` refusal.
         if let Expr::Identifier(name) = callee {
-            let defaults = ctx.lookup(name).and_then(|slot| ctx.closure_param_defaults.get(&slot));
-            if let Some(omitted) = defaults.and_then(|d| d.get(args.len()..)).filter(|d| !d.is_empty()) {
-                let positional = args.iter().all(|a| a.name.is_none() && !matches!(a.value, Expr::Spread(_)));
-                let filled: Option<Vec<ast::Argument>> = omitted
-                    .iter()
-                    .map(|d| d.clone().filter(Self::is_constant_default).map(|d| ast::Argument::new(None, d)))
-                    .collect();
-                if !positional {
-                    return Err(LowerError::Unsupported(format!(
-                        "call to closure `{name}` leaves out a defaulted argument beside a named or spread one; \
-                         pass every argument by position"
-                    )));
+            if args.iter().all(|a| a.name.is_none()) {
+                let defaults = ctx.lookup(name).and_then(|slot| ctx.closure_param_defaults.get(&slot));
+                if let Some(omitted) = defaults.and_then(|d| d.get(args.len()..)).filter(|d| !d.is_empty()) {
+                    let positional = args.iter().all(|a| !matches!(a.value, Expr::Spread(_)));
+                    let filled: Option<Vec<ast::Argument>> = omitted
+                        .iter()
+                        .map(|d| d.clone().filter(Self::is_constant_default).map(|d| ast::Argument::new(None, d)))
+                        .collect();
+                    if !positional {
+                        return Err(LowerError::Unsupported(format!(
+                            "call to closure `{name}` leaves out a defaulted argument beside a named or spread one; \
+                             pass every argument by position"
+                        )));
+                    }
+                    let Some(filled) = filled else {
+                        return Err(LowerError::Unsupported(format!(
+                            "call to closure `{name}` omits an argument whose default is not a call-site constant; \
+                             pass the argument explicitly"
+                        )));
+                    };
+                    let mut full_args = args.to_vec();
+                    full_args.extend(filled);
+                    self.expected_target_type = call_expected_target;
+                    return self.lower_call(orig_callee, &full_args, ctx);
                 }
-                let Some(filled) = filled else {
-                    return Err(LowerError::Unsupported(format!(
-                        "call to closure `{name}` omits an argument whose default is not a call-site constant; \
-                         pass the argument explicitly"
-                    )));
-                };
-                let mut full_args = args.to_vec();
-                full_args.extend(filled);
-                self.expected_target_type = call_expected_target;
-                return self.lower_call(orig_callee, &full_args, ctx);
             }
         }
         // Check for special builtins: generator, future, spawn, await, print, etc.
@@ -1541,6 +1546,7 @@ impl Lowerer {
             // local, declared, imported, or aliased callable of the same name.
             // Bug: imported_spawn_binds_language_builtin_in_run_2026-12-01.
             let has_user_binding = ctx.lookup(name).is_some()
+                || self.module_value_globals.contains(name)
                 || self.declared_function_returns.contains_key(name)
                 || self.imported_function_names.contains(name)
                 || self
@@ -1565,10 +1571,40 @@ impl Lowerer {
 
             // Check for spawn
             if name == BUILTIN_SPAWN && args.len() == 1 && !has_user_binding {
-                let body_hir = Box::new(self.lower_expr(&args[0].value, ctx)?);
+                return self.lower_spawn(&args[0].value, ctx);
+            }
+
+            // Check for send
+            if name == BUILTIN_SEND
+                && args.len() == 2
+                && args.iter().all(|a| a.name.is_none())
+                && !has_user_binding
+                && !self.extern_fn_names.contains(name)
+            {
+                let actor_hir = self.lower_expr(&args[0].value, ctx)?;
+                let message_hir = self.lower_expr(&args[1].value, ctx)?;
                 return Ok(HirExpr {
-                    kind: HirExprKind::ActorSpawn { body: body_hir },
-                    ty: TypeId::I64,
+                    kind: HirExprKind::BuiltinCall {
+                        name: "send".to_string(),
+                        args: vec![actor_hir, message_hir],
+                    },
+                    ty: TypeId::NIL,
+                });
+            }
+
+            // Check for recv
+            if name == BUILTIN_RECV
+                && args.is_empty()
+                && args.iter().all(|a| a.name.is_none())
+                && !has_user_binding
+                && !self.extern_fn_names.contains(name)
+            {
+                return Ok(HirExpr {
+                    kind: HirExprKind::BuiltinCall {
+                        name: "recv".to_string(),
+                        args: vec![],
+                    },
+                    ty: TypeId::ANY,
                 });
             }
 
@@ -1685,6 +1721,18 @@ impl Lowerer {
                 self.lower_expr(callee, ctx)?
             }
         });
+        // Decision 35: a function value carries no parameter names in its type,
+        // so named arguments on lambdas, `fn(..)` literals, aliases, callback
+        // parameters, fields, list elements, or call results are refused at
+        // compile time with `[E-NAMED-ARG-FUNCTION-VALUE]`. A nested `fn`
+        // called by its own name stays allowed and is bound by name below.
+        if let Some(named) = args.iter().find_map(|a| a.name.as_deref()) {
+            if let Some(what) = self.function_value_named_arg_label(callee, &func_hir, ctx) {
+                return Err(LowerError::Unsupported(
+                    crate::hir::lower::named_arg_function_value_message(&what, named),
+                ));
+            }
+        }
         // Direct call through a bound closure local (`val e = \x: x; api(e); e(2.5)`):
         // judge arguments and return type against the canonical bound signature.
         let mut bound_closure_call = None;
@@ -1944,6 +1992,20 @@ impl Lowerer {
         if let Some(checkpoint) = extern_callee_capability_checkpoint {
             self.capability_env = checkpoint;
         }
+        // Decision 35: a nested `fn` called by its own name retains its
+        // declared parameter names; reorder named arguments into slot order
+        // (and fill any omitted constant defaults) once here so every lane
+        // evaluates and binds them identically.
+        let mut nested_fn_named_bound = false;
+        if args.iter().any(|a| a.name.is_some()) && !args.iter().any(|a| matches!(a.value, Expr::Spread(_))) {
+            if let (Expr::Identifier(name), HirExprKind::Local(local_idx)) = (callee, &func_hir.kind) {
+                if let Some(names) = ctx.nested_fn_param_names.get(local_idx).cloned() {
+                    let defaults = ctx.closure_param_defaults.get(local_idx).cloned().unwrap_or_default();
+                    args_hir = self.bind_named_call_args(name, &names, &defaults, args, args_hir, ctx)?;
+                    nested_fn_named_bound = true;
+                }
+            }
+        }
         // todo 1123: a function value passed to a fn-typed parameter.
         {
             let callee_name = match callee {
@@ -1957,7 +2019,7 @@ impl Lowerer {
                 own != bound || args_hir.iter().any(|arg| self.value_has_unproven_array(arg, ctx)
                     || matches!(self.module.types.get(arg.ty), Some(HirType::Array { .. })))
             }) {
-                if args.iter().any(|arg| arg.name.is_some()) {
+                if !nested_fn_named_bound && args.iter().any(|arg| arg.name.is_some()) {
                     let names = ctx.fn_local_param_names.get(&origin).cloned().ok_or_else(|| {
                         LowerError::Unsupported(format!(
                             "{} type mismatch: parameter names of lambda `{callee_name}` are unknown",
@@ -2067,7 +2129,7 @@ impl Lowerer {
         // at the call site is a compile error (`fill_omitted_default_args`):
         // codegen would otherwise pad the slot with tagged nil.
         // True once `args_hir` is known to be in declared slot order.
-        let mut args_in_slot_order = args.iter().all(|a| a.name.is_none());
+        let mut args_in_slot_order = nested_fn_named_bound || args.iter().all(|a| a.name.is_none());
         if let (Expr::Identifier(name), HirExprKind::Global(symbol)) = (callee, &func_hir.kind) {
             let own = self.own_declared_function_names.contains(name);
             let params = self.fn_param_defaults.get(symbol).or_else(|| {
@@ -2268,9 +2330,97 @@ impl Lowerer {
     /// of `p` in the runtime's out slots, and the caller stores it into `place`
     /// after the call. A list or a value struct needs none of this: the callee
     /// writes the caller's own block.
+    /// Human-readable label for a function-value callee that must refuse named
+    /// arguments per Decision 35 (`[E-NAMED-ARG-FUNCTION-VALUE]`), or `None`
+    /// when the callee is a declared function, nested `fn` called by its own
+    /// name, or non-function callable object.
+    fn function_value_named_arg_label(
+        &self,
+        callee: &Expr,
+        func_hir: &HirExpr,
+        ctx: &FunctionContext,
+    ) -> Option<String> {
+        let ty_is_function_value = |ty: TypeId| -> bool {
+            if ty == TypeId::ANY {
+                return true;
+            }
+            match self.module.types.get(ty) {
+                Some(HirType::Function { .. }) => true,
+                Some(HirType::Pointer { inner, .. }) => {
+                    matches!(self.module.types.get(*inner), Some(HirType::Function { .. }))
+                }
+                Some(HirType::Enum { name, type_bindings, .. }) if name == "Option" => type_bindings
+                    .get("T")
+                    .and_then(|p| self.module.types.get(*p))
+                    .is_some_and(|t| matches!(t, HirType::Function { .. })),
+                _ => false,
+            }
+        };
+        match &func_hir.kind {
+            HirExprKind::Lambda { .. } => Some("a lambda".to_string()),
+            HirExprKind::Local(local_idx) => {
+                if matches!(callee, Expr::Identifier(_)) && ctx.nested_fn_param_names.contains_key(local_idx) {
+                    return None;
+                }
+                let origin = ctx.canonical_fn_local(*local_idx);
+                let is_fn_val = ty_is_function_value(func_hir.ty)
+                    || ctx.fn_local_resolved_sigs.contains_key(&origin)
+                    || ctx.fn_local_param_names.contains_key(&origin)
+                    || ctx.closure_param_defaults.contains_key(local_idx)
+                    || ctx.stable_named_fn_locals.contains(local_idx);
+                if !is_fn_val {
+                    return None;
+                }
+                match callee {
+                    Expr::Identifier(name) => Some(format!("`{name}`")),
+                    _ => Some("the function value".to_string()),
+                }
+            }
+            HirExprKind::Global(symbol) => {
+                if !self.module_value_globals.contains(symbol) {
+                    return None;
+                }
+                if !ty_is_function_value(func_hir.ty) && !self.global_init_functions.contains_key(symbol) {
+                    return None;
+                }
+                match callee {
+                    Expr::Identifier(name) => Some(format!("`{name}`")),
+                    _ => Some(format!("`{symbol}`")),
+                }
+            }
+            HirExprKind::Index { .. } => {
+                if !ty_is_function_value(func_hir.ty) {
+                    return None;
+                }
+                Some("an element".to_string())
+            }
+            HirExprKind::FieldAccess { .. } => {
+                if !ty_is_function_value(func_hir.ty) {
+                    return None;
+                }
+                match callee {
+                    Expr::FieldAccess { field, .. } => Some(format!("the field `{field}`")),
+                    _ => Some("the field".to_string()),
+                }
+            }
+            HirExprKind::Call { .. } | HirExprKind::MethodCall { .. } => {
+                if !ty_is_function_value(func_hir.ty) {
+                    return None;
+                }
+                Some("a call result".to_string())
+            }
+            _ => {
+                if !ty_is_function_value(func_hir.ty) {
+                    return None;
+                }
+                Some("the function value".to_string())
+            }
+        }
+    }
+
     /// `HirType::Function` type of a callable struct field (`holder.cb`), if
     /// `call`'s receiver is a struct whose field named `method` holds a function.
-    fn callable_struct_field_fn_type(&self, receiver: &HirExpr, method: &str) -> Option<TypeId> {
+    pub(super) fn callable_struct_field_fn_type(&self, receiver: &HirExpr, method: &str) -> Option<TypeId> {
         let mut owner = receiver.ty;
         while let Some(HirType::Pointer { inner, .. }) = self.module.types.get(owner) {
             owner = *inner;
@@ -3331,7 +3481,7 @@ impl Lowerer {
         // Reorder named args to declared field slots and fill defaulted/omitted fields.
         let provided: Vec<(Option<&str>, &Expr)> = args.iter().map(|a| (a.name.as_deref(), &a.value)).collect();
         let (fields_hir, binding) = self.lower_struct_init_fields(name, struct_ty, &provided, None, ctx)?;
-        Ok(Self::finish_struct_init(struct_ty, fields_hir, binding))
+        Ok(self.instantiate_constructed(Self::finish_struct_init(struct_ty, fields_hir, binding)))
     }
 
     /// `T(args)` runs `T.__init__`, or a `new` of that arity without a return type
@@ -3408,7 +3558,7 @@ impl Lowerer {
             .map(|a| (a.name.as_deref(), &a.value))
             .collect();
         let (fields_hir, binding) = self.lower_struct_init_fields(name, struct_ty, &provided, Some(base), ctx)?;
-        Ok(Self::finish_struct_init(struct_ty, fields_hir, binding))
+        Ok(self.instantiate_constructed(Self::finish_struct_init(struct_ty, fields_hir, binding)))
     }
 
     pub(super) fn lower_bitfield_constructor(

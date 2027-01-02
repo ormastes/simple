@@ -239,7 +239,7 @@ impl MirLowering:
                     self.remember_local_hir_type(value.id, HirType(kind: HirTypeKind.Optional(payload), span: payload.span), 0, 0)
             case _: ()
 
-    me render_optional_interp_operand(local: LocalId, debug: bool) -> MirOperand?:
+    me render_optional_interp_operand(local: LocalId, debug: bool, bare_none: bool = false) -> MirOperand?:
         """`"{x}"` with `x` typed Optional renders BARE: the payload, or `nil`
         when absent (owner decision 2026-12-05, Ruby-like; matches the seed's
         `d.get(k)` and jit_parity/primitive_method_parity_spec). `"{x:?}"`
@@ -333,7 +333,7 @@ impl MirLowering:
             val compound_present = b_compound.emit_unary(MirUnaryOp.Not, mir_operand_copy(compound_absent), MirType.bool())
             self.builder = b_compound
             val compound_payload_kind = if inner_kind == 9: 8 elif inner_kind == 10: 9 else: 10
-            return Some(mir_operand_copy(self.render_option_by_presence(compound_present, local, compound_payload_kind, bare, "", -1, compound_inner)))
+            return Some(mir_operand_copy(self.render_option_by_presence(compound_present, local, compound_payload_kind, bare, "", -1, compound_inner, bare_none)))
         if inner_kind == 8:
             # A `char?` Option handle holds RT_CHAR, a raw code point, or (with
             # the lexer gate OFF) a 1-char text handle. Unwrap and decode inside
@@ -343,7 +343,7 @@ impl MirLowering:
             var b_char_opt = self.builder
             val char_present = b_char_opt.emit_unary(MirUnaryOp.Not, mir_operand_copy(char_absent), MirType.bool())
             self.builder = b_char_opt
-            return Some(mir_operand_copy(self.render_option_by_presence(char_present, local, 7, bare, "")))
+            return Some(mir_operand_copy(self.render_option_by_presence(char_present, local, 7, bare, "", -1, None, bare_none)))
         if inner_kind == 6 or inner_kind == 7:
             # A container renders like a plain one, from the unwrapped handle;
             # the payload of an option of `Any` is a tagged word.
@@ -363,7 +363,7 @@ impl MirLowering:
                             case _: self.runtime_array_locals[container.id] = true
                     case _:
                         self.runtime_array_locals[container.id] = true
-            return Some(mir_operand_copy(self.render_option_by_presence(container_present, container, 3, bare, "")))
+            return Some(mir_operand_copy(self.render_option_by_presence(container_present, container, 3, bare, "", -1, None, bare_none)))
         if inner_kind == 5:
             # A struct / class / user-enum Optional (TODO 889). Its MIR type is the
             # `(bool, T)` tuple, so the generic render read fields off the
@@ -380,10 +380,10 @@ impl MirLowering:
             val nominal_present = b_nominal.emit_unary(MirUnaryOp.Not, mir_operand_copy(nominal_absent), MirType.bool())
             self.builder = b_nominal
             if enum_owner >= 0:
-                return Some(mir_operand_copy(self.render_option_by_presence(nominal_present, local, 6, bare, "", enum_owner, enum_instance)))
+                return Some(mir_operand_copy(self.render_option_by_presence(nominal_present, local, 6, bare, "", enum_owner, enum_instance, bare_none)))
             if unit_layout != "":
-                return Some(mir_operand_copy(self.render_option_by_presence(nominal_present, local, 11, bare, nominal_label, -1, enum_instance)))
-            return Some(mir_operand_copy(self.render_option_by_presence(nominal_present, local, 4, bare, nominal_label, -1, enum_instance)))
+                return Some(mir_operand_copy(self.render_option_by_presence(nominal_present, local, 11, bare, nominal_label, -1, enum_instance, bare_none)))
+            return Some(mir_operand_copy(self.render_option_by_presence(nominal_present, local, 4, bare, nominal_label, -1, enum_instance, bare_none)))
         if inner_kind == 4:
             # A typed `bool?` / `f64?` Option HANDLE: the generic render read
             # it as a (tag, payload) tuple and printed `(false, false)` for
@@ -443,7 +443,7 @@ impl MirLowering:
                         var b_f64_p = self.builder
                         scalar_payload = b_f64_p.emit_bitcast(mir_operand_copy(local), MirType.f64())
                         self.builder = b_f64_p
-                return Some(mir_operand_copy(self.render_option_by_presence(present, scalar_payload, scalar_kind, bare, "")))
+                return Some(mir_operand_copy(self.render_option_by_presence(present, scalar_payload, scalar_kind, bare, "", -1, None, bare_none)))
             # An already-decoded scalar word (a plain f64 / f32 / bool local)
             # is not an Optional handle.
             if val word_ty = self.local_mir_type_of(local):
@@ -453,23 +453,21 @@ impl MirLowering:
             val handle = local
             val is_handle = self.option_value_locals.has(local.id) or (self.local_declared_hir_type_is_optional(local.id) and not self.is_runtime_value_local(local.id))
             var flat_bool = false
+            var flat_float = false
             if not is_handle:
-                # A flat tagged runtime `bool?` word (`d.get(k)` over bool
-                # keeps the raw 11 / 19 / 3 word; a present false printed 19).
-                # Read it in place, allocating nothing: rt_is_none answers 3
-                # (and a None handle), rt_unwrap_or_self leaves the flat word
-                # (or unwraps a handle's 0/1), and enum_payload_value takes
-                # both true forms (1, 11). A `d.get(k)` over f64 / f32 is a
-                # handle (dict_get_f64_option_handle), never a flat word.
+                # A flat tagged runtime `bool?` or `f64?`/`f32?` word (e.g.
+                # `d.get(k)` over bool or generic `mk_pair<A, B>` returning a
+                # flattened scalar-Option tuple slot).
                 if not self.is_runtime_value_local(local.id):
                     return None
                 match option_type.kind:
                     case HirTypeKind.Optional(flat_inner):
                         match flat_inner.kind:
                             case HirTypeKind.Bool: flat_bool = true
+                            case HirTypeKind.Float(_): flat_float = true
                             case _: ()
                     case _: ()
-                if not flat_bool:
+                if not flat_bool and not flat_float:
                     return None
             val scalar_absent = self.scalar_optional_is_none_v1(handle)
             var b_scalar = self.builder
@@ -486,6 +484,10 @@ impl MirLowering:
                 val flat_word = b_flat.emit_call(flat_unwrap_fn, [mir_operand_copy(handle)], MirType.i64()) ?? handle
                 self.builder = b_flat
                 scalar_payload = self.enum_payload_value(flat_word, MirType.bool())
+            elif flat_float:
+                scalar_payload = self.decode_runtime_value(handle, MirType.f64())
+                if is_f32:
+                    scalar_kind = 5
             elif is_f32:
                 # An `f32?` handle stores its payload as f64 bits (the
                 # construction widens before the bitcast); an F32 bitcast of
@@ -504,7 +506,7 @@ impl MirLowering:
                 scalar_kind = 5
             else:
                 scalar_payload = self.option_scalar_payload_of(handle)
-            return Some(mir_operand_copy(self.render_option_by_presence(scalar_present, scalar_payload, scalar_kind, bare, "")))
+            return Some(mir_operand_copy(self.render_option_by_presence(scalar_present, scalar_payload, scalar_kind, bare, "", -1, None, bare_none)))
         if inner_kind == 3:
             if self.is_decoded_text_option_local(local.id):
                 var present = LocalId(id: self.presence_word_bit(local.id))
@@ -513,7 +515,7 @@ impl MirLowering:
                     val nil_word = b_cmp.emit_const_int(3)
                     present = b_cmp.emit_binop(MirBinOp.Ne, mir_operand_copy(local), mir_operand_copy(nil_word), MirType.bool())
                     self.builder = b_cmp
-                return Some(mir_operand_copy(self.render_option_by_presence(present, local, 0, bare, "")))
+                return Some(mir_operand_copy(self.render_option_by_presence(present, local, 0, bare, "", -1, None, bare_none)))
             # A text payload-or-nil word that carries its own presence bool
             # and is still typed `text?`: the value of `x.?` bound to a name
             # (`val held = x.?`). It is not a boxed handle. Returning None
@@ -523,8 +525,8 @@ impl MirLowering:
             # bug let_bound_exists_present_text_native_segv_2026-12-23
             val text_word_present = self.presence_word_bit(local.id)
             if text_word_present >= 0:
-                return Some(mir_operand_copy(self.render_option_by_presence(LocalId(id: text_word_present), local, 0, bare, "")))
-            return Some(mir_operand_copy(self.render_boxed_option_text(local, bare)))
+                return Some(mir_operand_copy(self.render_option_by_presence(LocalId(id: text_word_present), local, 0, bare, "", -1, None, bare_none)))
+            return Some(mir_operand_copy(self.render_boxed_option_text(local, bare, bare_none)))
         # Integer payload.
         if self.presence_word_bit(local.id) >= 0 and self.presence_scalar_word_bit(local) < 0:
             return None
@@ -532,8 +534,13 @@ impl MirLowering:
         var b_not = self.builder
         val present = b_not.emit_unary(MirUnaryOp.Not, mir_operand_copy(absent), MirType.bool())
         self.builder = b_not
-        val payload = self.option_scalar_payload_of(local)
-        Some(mir_operand_copy(self.render_option_by_presence(present, payload, inner_kind, bare, "")))
+        val is_flat_int = self.is_runtime_value_local(local.id) and not self.option_value_locals.contains(local.id) and self.presence_word_bit(local.id) < 0
+        val payload = if is_flat_int:
+            val target_int_ty = if inner_kind == 2: MirType(kind: MirTypeKind.U64) else: MirType.i64()
+            self.decode_runtime_value(local, target_int_ty)
+        else:
+            self.option_scalar_payload_of(local)
+        Some(mir_operand_copy(self.render_option_by_presence(present, payload, inner_kind, bare, "", -1, None, bare_none)))
 
     me nominal_interp_label(hir_type: HirType) -> text:
         """The interpreter's interpolation text of a record value: `<Name>`
@@ -761,7 +768,7 @@ impl MirLowering:
             return Some(text_local)
         None
 
-    me render_boxed_option_text(local: LocalId, bare: bool) -> LocalId:
+    me render_boxed_option_text(local: LocalId, bare: bool, bare_none: bool = false) -> LocalId:
         """A boxed `text?` handle: presence from rt_is_none (decided FIRST,
         never from the payload word), payload text from rt_unwrap_or_self."""
         val absent = self.scalar_optional_is_none_v1(local)
@@ -774,7 +781,7 @@ impl MirLowering:
         val payload_res = b.emit_call(unwrap_fn, [mir_operand_copy(local)], MirType.i64())
         self.builder = b
         val payload = payload_res ?? local
-        self.render_option_by_presence(present, payload, 0, bare, "")
+        self.render_option_by_presence(present, payload, 0, bare, "", -1, None, bare_none)
 
     me render_tuple_from_word_v1(tuple_word: LocalId, elem_hir_types: [HirType], debug: bool) -> LocalId:
         """Fresh tagged `(e0, e1, ...)` of a native heap tuple word
@@ -920,7 +927,7 @@ impl MirLowering:
         self.emit_text_temp_free(close.id)
         closed
 
-    me render_option_by_presence(present: LocalId, payload: LocalId, payload_kind: i64, bare: bool, label: text, enum_owner: i64 = -1, enum_instance: HirType? = None) -> LocalId:
+    me render_option_by_presence(present: LocalId, payload: LocalId, payload_kind: i64, bare: bool, label: text, enum_owner: i64 = -1, enum_instance: HirType? = None, bare_none: bool = false) -> LocalId:
         """Fresh tagged `Option::Some(<payload>)` when `present`, else
         `Option::None`. payload_kind: 0 = the payload word is text, 1 = a
         signed integer, 2 = an unsigned integer, 3 = a typed bool/f64 payload
@@ -949,10 +956,11 @@ impl MirLowering:
         self.builder = b
         var payload_text = mir_operand_copy(payload)
         var payload_text_id = -1
+        val child_debug = (not bare) and (not bare_none)
         if payload_kind == 4:
             if val rec_hir = enum_instance:
                 val rec_word = self.option_payload_or_self(payload)
-                val rec_text = self.render_enum_payload_slot_text(rec_word, rec_hir, false, not bare)
+                val rec_text = self.render_enum_payload_slot_text(rec_word, rec_hir, false, child_debug)
                 payload_text = mir_operand_copy(rec_text)
                 payload_text_id = rec_text.id
             else:
@@ -980,7 +988,7 @@ impl MirLowering:
             if val tup_hir = enum_instance:
                 match tup_hir.kind:
                     case HirTypeKind.Tuple(elems):
-                        tup_rendered = self.render_tuple_from_word_v1(tup_word, elems, not bare)
+                        tup_rendered = self.render_tuple_from_word_v1(tup_word, elems, child_debug)
                     case _: ()
             if tup_rendered.id < 0:
                 tup_rendered = self.emit_interpolation_segment("<tuple>")
@@ -992,7 +1000,7 @@ impl MirLowering:
             if val inner_opt_hir = enum_instance:
                 self.option_value_locals[inner_word.id] = true
                 self.remember_local_hir_type(inner_word.id, inner_opt_hir, 2, 0)
-                if val inner_op = self.render_optional_interp_operand(inner_word, not bare):
+                if val inner_op = self.render_optional_interp_operand(inner_word, not bare, bare_none):
                     match inner_op.kind:
                         case MirOperandKind.Copy(l):
                             inner_rendered = l
@@ -1018,7 +1026,7 @@ impl MirLowering:
                     else:
                         val unit_word = self.option_payload_or_self(payload)
                         self.decode_declared_enum_payload_slot(unit_word, unit_hir)
-                    unit_rendered = self.render_unit_interp_text_v1(decoded_unit, opt_unit_layout, not bare, Some(unit_hir))
+                    unit_rendered = self.render_unit_interp_text_v1(decoded_unit, opt_unit_layout, child_debug, Some(unit_hir))
             if unit_rendered.id < 0:
                 unit_rendered = self.emit_interpolation_segment(label)
             payload_text = mir_operand_copy(unit_rendered)
@@ -1047,7 +1055,7 @@ impl MirLowering:
                         payload_text_id = l.id
                 case _: ()
         elif payload_kind == 3:
-            payload_text = self.coerce_concat_operand(payload)
+            payload_text = self.coerce_concat_operand_formatted_v1(payload, not bare)
             match payload_text.kind:
                 case MirOperandKind.Copy(l):
                     if l.id != payload.id:
@@ -1088,7 +1096,7 @@ impl MirLowering:
         b_some.terminate_goto(merge_block)
         b_some.switch_to_block(none_block)
         self.builder = b_some
-        val none_text = self.emit_interpolation_segment(if bare: "nil" else: "Option::None")
+        val none_text = self.emit_interpolation_segment(if bare or bare_none: "nil" else: "Option::None")
         self.fresh_text_temps[none_text.id] = false
         var b_none = self.builder
         b_none.emit_copy(result, none_text)
@@ -1239,7 +1247,9 @@ impl MirLowering:
         while k < slot_count:
             val interp_item: HirInterpolation = interps[k]
             val interp_expr = self.interp_presence_operand_v1(interp_item.expr)
+            val interp_open = self.unit_value_expect_v1(interp_expr, "a string interpolation")
             val interp_local = self.lower_expr(interp_expr)
+            self.unit_value_done_v1(interp_open)
             self.type_presence_hole_v1(interp_expr, interp_local)
             # Separate mutable receiver calls; nested calls can rewind builder state.
             # Counted NUL literals may have an I64 MIR ABI despite being text.

@@ -28,7 +28,8 @@ use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
 use compiler.hir.hir_definitions.{HirModule}
 use compiler.mir.mir_lowering.{MirLowering}
 use compiler.mir._MirLowering.module_lowering.*
-use compiler.mir.mir_data.{MirInstKind, MirOperandKind, MirConstValue, MirModule}
+use compiler.mir.mir_data.{MirInstKind, MirOperandKind, MirConstValue, MirModule, MirFunction}
+use compiler.mir.array_move.mir_m6_ownership_v1.{m6_term_succs}
 use compiler.driver.driver_mir_target.{driver_mir_release_passes}
 use test.helpers.native_program_run.{native_program_options, native_program_output}
 
@@ -127,15 +128,56 @@ fn repro_mir() -> MirModule:
     _FREE_REPRO_MIR = Some(mir)
     mir
 
+fn blocks_on_each_exit(mfn: MirFunction) -> [i64]:
+    """Block positions in `mfn`; a cleanup that several returns share is listed once for each return that enters it."""
+    var position: Dict<i64, i64> = {}
+    var labels: [text] = []
+    for blk in mfn.blocks:
+        position[blk.id.id] = labels.len()
+        labels.push(blk.label ?? "")
+    var cleanup: Dict<i64, bool> = {}
+    var out: [i64] = []
+    for bi in 0..mfn.blocks.len():
+        if labels[bi].starts_with("param_"): continue
+        for entry in m6_term_succs(mfn.blocks[bi].terminator):
+            if labels[position[entry]] != "param_copy_free_check": continue
+            var walk: [i64] = [position[entry]]
+            var wi = 0
+            while wi < walk.len():
+                cleanup[walk[wi]] = true
+                out.push(walk[wi])
+                for next in m6_term_succs(mfn.blocks[walk[wi]].terminator):
+                    if not walk.contains(position[next]): walk.push(position[next])
+                wi = wi + 1
+    for bi in 0..mfn.blocks.len():
+        if not cleanup.has(bi): out.push(bi)
+    out
+
+fn clone_helpers_called(mfn: MirFunction) -> [text]:
+    """A struct clone is made in place or in a shared `__simple_m6_clone_*` function: one name for each call of one."""
+    var names: [text] = []
+    for blk in mfn.blocks:
+        for inst in blk.instructions:
+            match inst.kind:
+                case MirInstKind.Call(_, func_op, _):
+                    match func_op.kind:
+                        case MirOperandKind.Const(MirConstValue.Str(name), _):
+                            if name.starts_with("__simple_m6_clone_"): names.push(name)
+                        case _: ()
+                case _: ()
+    names
+
 fn count_mir_block_prefix(mir: MirModule, fn_name: text, label_prefix: text) -> i64:
     var count = -1
     for mfn in mir.functions.values():
         if mfn.name == fn_name or mfn.name.ends_with(".{fn_name}") or mfn.name.ends_with("__{fn_name}") or mfn.name.ends_with("::{fn_name}"):
             count = 0
-            for blk in mfn.blocks:
-                if val label = blk.label:
+            for bi in blocks_on_each_exit(mfn):
+                if val label = mfn.blocks[bi].label:
                     if label.starts_with(label_prefix):
                         count = count + 1
+            for helper in clone_helpers_called(mfn):
+                count = count + count_mir_block_prefix(mir, helper, label_prefix)
     count
 
 fn count_mir_calls(mir: MirModule, fn_name: text, callee_name: text) -> i64:
@@ -143,8 +185,8 @@ fn count_mir_calls(mir: MirModule, fn_name: text, callee_name: text) -> i64:
     for mfn in mir.functions.values():
         if mfn.name == fn_name or mfn.name.ends_with(".{fn_name}") or mfn.name.ends_with("__{fn_name}") or mfn.name.ends_with("::{fn_name}"):
             count = 0
-            for blk in mfn.blocks:
-                for inst in blk.instructions:
+            for bi in blocks_on_each_exit(mfn):
+                for inst in mfn.blocks[bi].instructions:
                     match inst.kind:
                         case MirInstKind.Call(_, func_op, _):
                             match func_op.kind:

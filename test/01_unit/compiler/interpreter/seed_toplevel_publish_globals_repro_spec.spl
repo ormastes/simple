@@ -1,0 +1,169 @@
+# Regression guard for seed_per_call_env_rebuild_o_globals_regression_2026-08-21.
+#
+# Verifies two invariants on the Rust seed interpreter:
+# 1. Cross-module calls from module top-level with N declared `var`/`val`
+#    globals keep `PUBLISH_GLOBALS_SCANNED` flat O(1) (0 per call, instead of
+#    O(N) per call) while `PUBLISH_GLOBALS_CALLS` proves the publish path ran.
+# 2. Module-global read/write semantics stay exact across top-level writes,
+#    cross-module writes, closures, nested calls, and shadowed locals.
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{file_write, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+
+extern fn rt_process_run(cmd: text, args: [text]) -> (text, text, i64)
+
+fn _sh(script: text) -> (text, text, i64):
+    rt_process_run("/bin/sh", ["-c", script])
+
+fn _path_is_exec(p: text) -> bool:
+    if p.len() == 0:
+        return false
+    val (_o, _e, code) = _sh("test -x '" + p + "'")
+    code == 0
+
+fn _simple_binary() -> text:
+    val (env_out, _e, _c) = _sh("printf %s \"$SIMPLE_PERF_SELF_BIN\"")
+    val override = env_out.trim()
+    if _path_is_exec(override):
+        return override
+    val (env2, _e2, _c2) = _sh("printf %s \"$SIMPLE_BINARY\"")
+    val override2 = env2.trim()
+    if _path_is_exec(override2):
+        return override2
+    val candidates = [
+        "src/compiler_rust/target/release/simple",
+        "bin/local/simple",
+        "bin/release/x86_64-unknown-linux-gnu/simple",
+        "bin/release/aarch64-unknown-linux-gnu/simple",
+        "bin/simple",
+    ]
+    for c in candidates:
+        if _path_is_exec(c):
+            return c
+    ""
+
+struct ProbeResult:
+    rc: i64
+    out: text
+    calls: i64
+    scanned: i64
+    nonlocal: i64
+    published: i64
+
+fn _run_pkg_probe(binary: text, dir: text, main_path: text) -> ProbeResult:
+    val counters_file = dir + "/counters.txt"
+    val script = "SIMPLE_LIB='" + dir + "/src:src' SIMPLE_EXECUTION_MODE=interpreter "
+        + "SIMPLE_PERF_COUNTERS=1 SIMPLE_PERF_COUNTERS_OUT='" + counters_file + "' "
+        + "'" + binary + "' '" + main_path + "' > '" + dir + "/out.txt' 2> '" + dir + "/err.txt'; rc=$?; "
+        + "cl=$(sed -nE 's/^ +PUBLISH_GLOBALS_CALLS +([0-9]+) *$/\\1/p' '" + counters_file + "' 2>/dev/null); "
+        + "sc=$(sed -nE 's/^ +PUBLISH_GLOBALS_SCANNED +([0-9]+) *$/\\1/p' '" + counters_file + "' 2>/dev/null); "
+        + "nl=$(sed -nE 's/^ +PUBLISH_GLOBALS_NONLOCAL +([0-9]+) *$/\\1/p' '" + counters_file + "' 2>/dev/null); "
+        + "pu=$(sed -nE 's/^ +PUBLISH_GLOBALS_PUBLISHED +([0-9]+) *$/\\1/p' '" + counters_file + "' 2>/dev/null); "
+        + "out=$(tr '\\n' ' ' < '" + dir + "/out.txt' | sed 's/ *$//'); "
+        + "[ -n \"$cl\" ] || cl=-1; [ -n \"$sc\" ] || sc=-1; "
+        + "[ -n \"$nl\" ] || nl=-1; [ -n \"$pu\" ] || pu=-1; "
+        + "printf '%s|%s|%s|%s|%s|%s' \"$rc\" \"$cl\" \"$sc\" \"$nl\" \"$pu\" \"$out\""
+    val (res, _err, _c) = _sh(script)
+    val parts = res.trim().split("|")
+    if parts.len() < 6:
+        return ProbeResult(rc: -1, out: res, calls: -1, scanned: -1, nonlocal: -1, published: -1)
+    ProbeResult(
+        rc: parts[0].trim().to_int() ?? -1,
+        calls: parts[1].trim().to_int() ?? -1,
+        scanned: parts[2].trim().to_int() ?? -1,
+        nonlocal: parts[3].trim().to_int() ?? -1,
+        published: parts[4].trim().to_int() ?? -1,
+        out: parts[5].trim(),
+    )
+
+fn _build_scaling_probe(kind: text, n_globals: i64, n_calls: i64) -> text:
+    var lines = [r"use pkg.helper.{bump}"]
+    var i: i64 = 0
+    while i < n_globals:
+        lines.push(kind + " g_" + i.to_text() + " = " + i.to_text())
+        i = i + 1
+    lines.push("var idx = 0")
+    lines.push("var last = 0")
+    lines.push("while idx < " + n_calls.to_text() + ":")
+    lines.push("    last = bump(1)")
+    lines.push("    idx = idx + 1")
+    lines.push("print last")
+    lines.join("\n") + "\n"
+
+describe "seed interpreter top-level call-entry publish scaling":
+    it "keeps PUBLISH_GLOBALS_SCANNED O(1) across 0 and 1024 top-level var and val globals":
+        val binary = _simple_binary()
+        expect(_path_is_exec(binary)).to_equal(true)
+        val dir = get_temp_dir() + "/seed_toplevel_pub_{getpid()}_{time_now_unix_micros()}"
+        val pkg_dir = dir + "/src/pkg"
+        val _ = dir_create_all(pkg_dir)
+        val helper_src = "var counter = 0\n\nfn bump(x: i64) -> i64:\n    counter = counter + x\n    counter\n"
+        val _ = file_write(pkg_dir + "/helper.spl", helper_src)
+
+        val n_calls: i64 = 1000
+        val var0_path = pkg_dir + "/var0.spl"
+        val var1024_path = pkg_dir + "/var1024.spl"
+        val val1024_path = pkg_dir + "/val1024.spl"
+        val _ = file_write(var0_path, _build_scaling_probe("var", 0, n_calls))
+        val _ = file_write(var1024_path, _build_scaling_probe("var", 1024, n_calls))
+        val _ = file_write(val1024_path, _build_scaling_probe("val", 1024, n_calls))
+
+        val r_var0 = _run_pkg_probe(binary, dir, var0_path)
+        val r_var1024 = _run_pkg_probe(binary, dir, var1024_path)
+        val r_val1024 = _run_pkg_probe(binary, dir, val1024_path)
+        val _ = dir_remove_all(dir)
+
+        expect(r_var0.rc).to_equal(0)
+        expect(r_var0.out).to_equal("1000")
+        expect(r_var0.calls >= n_calls).to_equal(true)
+        expect(r_var0.scanned).to_equal(0)
+
+        expect(r_var1024.rc).to_equal(0)
+        expect(r_var1024.out).to_equal("1000")
+        expect(r_var1024.calls >= n_calls).to_equal(true)
+        expect(r_var1024.nonlocal >= 1024 * n_calls).to_equal(true)
+        expect(r_var1024.scanned).to_equal(0)
+
+        expect(r_val1024.rc).to_equal(0)
+        expect(r_val1024.out).to_equal("1000")
+        expect(r_val1024.calls >= n_calls).to_equal(true)
+        expect(r_val1024.nonlocal >= 1024 * n_calls).to_equal(true)
+        expect(r_val1024.scanned).to_equal(0)
+
+    it "preserves top-level and cross-module global visibility with closures and shadowing":
+        val binary = _simple_binary()
+        expect(_path_is_exec(binary)).to_equal(true)
+        val dir = get_temp_dir() + "/seed_toplevel_sem_{getpid()}_{time_now_unix_micros()}"
+        val pkg_dir = dir + "/src/pkg"
+        val _ = dir_create_all(pkg_dir)
+        val mod_a_src = "var x = 10\n\nfn read_x() -> i64:\n    x\n\nfn set_x(v: i64):\n    x = v\n"
+        val main_src = r"use pkg.mod_a.{x, read_x, set_x}" + "\n"
+            + "var g = 1\n"
+            + "val k = 7\n"
+            + "fn read_g() -> i64:\n    g\n"
+            + "fn shadow(g: i64) -> i64:\n    var inner = g + 1\n    inner\n"
+            + "g = 2\n"
+            + "x = 25\n"
+            + "val r1 = read_g()\n"
+            + "val r2 = read_x()\n"
+            + "set_x(99)\n"
+            + "val r3 = x\n"
+            + "val r4 = shadow(50)\n"
+            + "val rd = \\: g\n"
+            + "val wr = \\v:\n"
+            + "    g = v\n"
+            + "g = 42\n"
+            + "val r5 = rd()\n"
+            + "wr(77)\n"
+            + "val r6 = read_g()\n"
+            + "print r1.to_text() + \":\" + r2.to_text() + \":\" + r3.to_text() + \":\" + r4.to_text() + \":\" + r5.to_text() + \":\" + r6.to_text() + \":\" + k.to_text()\n"
+        val _ = file_write(pkg_dir + "/mod_a.spl", mod_a_src)
+        val main_path = pkg_dir + "/main.spl"
+        val _ = file_write(main_path, main_src)
+
+        val r = _run_pkg_probe(binary, dir, main_path)
+        val _ = dir_remove_all(dir)
+
+        expect(r.rc).to_equal(0)
+        expect(r.out).to_equal("2:25:99:51:42:77:7")

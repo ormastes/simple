@@ -34,6 +34,12 @@ pub class Node3:
     # Three corners for each triangle, for boxes and meshes alike.
     corners: [Vec3]
     vertex_count: i64
+    # Nodes that go where this one goes: their places are relative to its centre. Sizes do
+    # not depend on it. Scene files have no children; programs add them with `embed`.
+    children: [Node3]
+
+# Levels below a top node that are drawn and searched
+val MAX_NODE_DEPTH: i64 = 8
 
 pub class Scene3:
     name: text
@@ -44,6 +50,46 @@ pub class Scene3:
     # Name of the length unit, or "" when the file states none.
     unit: text
     nodes: [Node3]
+
+    # Puts `child` under the first node that is called `parent_name` (its own name, not the
+    # "parent/child" name of its part), parents before their children. Nodes too deep for their
+    # children to be drawn are passed over. False when none is left.
+    # The changed nodes are copies: other scenes with the same nodes stay as they are.
+    me embed(parent_name: text, child: Node3) -> bool:
+        val changed = _with_child(self.nodes, parent_name, child, 0)
+        if changed.is_none(): return false
+        self.nodes = changed.unwrap()
+        true
+
+fn _with_child(nodes: [Node3], parent_name: text, child: Node3, depth: i64) -> [Node3]?:
+    if depth >= MAX_NODE_DEPTH: return None
+    for i in 0..nodes.len():
+        val n = nodes[i]
+        val below = if n.name == parent_name: Some(n.children + [child]) else: _with_child(n.children, parent_name, child, depth + 1)
+        if below.is_some():
+            val copy = Node3(name: n.name, shape: n.shape, center: n.center, size: n.size, color: n.color, corners: n.corners, vertex_count: n.vertex_count, children: below.unwrap())
+            return Some(nodes.slice(0, i) + [copy] + nodes.slice(i + 1, nodes.len()))
+    None
+
+pub class NodeWorldPos:
+    name: text
+    pos: Vec3
+
+# Every node with the place of its centre in the world, parents before their children.
+pub fn node_world_positions(scene: Scene3) -> [NodeWorldPos]:
+    var out: [NodeWorldPos] = []
+    _add_positions(out, scene.nodes, vec3(0.0, 0.0, 0.0), 0)
+    out
+
+fn _add_positions(mut out: [NodeWorldPos], nodes: [Node3], from: Vec3, depth: i64):
+    if depth > MAX_NODE_DEPTH: return
+    for n in nodes:
+        val at = vec3(from.x + n.center.x, from.y + n.center.y, from.z + n.center.z)
+        out.push(NodeWorldPos(name: n.name, pos: at))
+        _add_positions(out, n.children, at, depth + 1)
+
+pub fn box_node(name: text, center: Vec3, size: Vec3, color: u32) -> Node3:
+    Node3(name: name, shape: "box", center: center, size: size, color: color, corners: _box_corners(center, size), vertex_count: 36, children: [])
 
 # ============================================================================
 # Scene loading + validation (trust boundary)
@@ -160,7 +206,7 @@ fn _mesh_node(v: SdnValue, name: text, at: text, color: u32) -> Result<Node3, te
             if n < 0 or n >= vertices.len():
                 return Err("{at}.triangles[{i}]: element {k} is not a vertex number in 0..{vertices.len() - 1}")
             corners.push(vertices[n])
-    Ok(Node3(name: name, shape: "mesh", center: vec3(0.0, 0.0, 0.0), size: vec3(0.0, 0.0, 0.0), color: color, corners: corners, vertex_count: vertices.len()))
+    Ok(Node3(name: name, shape: "mesh", center: vec3(0.0, 0.0, 0.0), size: vec3(0.0, 0.0, 0.0), color: color, corners: corners, vertex_count: vertices.len(), children: []))
 
 fn _node_of(v: SdnValue, idx: i64) -> Result<Node3, text>:
     if not v.is_dict():
@@ -220,12 +266,16 @@ fn _node_of(v: SdnValue, idx: i64) -> Result<Node3, text>:
         return Err("nodes[{idx}] \"{name}\": missing required field `color`")
     if not _in_range(center) or not _in_range(size):
         return Err("nodes[{idx}] \"{name}\": a coordinate is out of range")
-    Ok(Node3(name: name, shape: shape, center: center, size: size, color: color, corners: _box_corners(center, size), vertex_count: 36))
+    Ok(box_node(name, center, size, color))
 
 pub fn load_scene(path: text) -> Result<Scene3, text>:
     if not file_exists(path):
         return Err("scene file not found: {path}")
-    val src = file_read(path)
+    parse_scene(path, file_read(path))
+
+# Apply the file reader's validation to a provider response. The path is
+# diagnostic context only. No provider is invoked by the scene library.
+pub fn parse_scene(path: text, src: text) -> Result<Scene3, text>:
     val parsed = parse(src)
     if val Err(e) = parsed:
         return Err("{path}: invalid SDN: {e}")
@@ -303,8 +353,24 @@ pub fn load_scene(path: text) -> Result<Scene3, text>:
         i = i + 1
     Ok(Scene3(name: name, background: background, eye: eye, target: target, fov_deg: fov_deg, unit: unit, nodes: nodes))
 
+# The parts of all nodes in the world, parents before their children.
+# The part of a nested node is called "parent/child", so hiding the parent hides it too.
 pub fn scene_parts(scene: Scene3) -> [Part3]:
-    scene.nodes.map(\n: Part3(name: n.name, color: n.color, corners: n.corners))
+    var out: [Part3] = []
+    _add_parts(out, scene.nodes, "", vec3(0.0, 0.0, 0.0), 0)
+    out
+
+fn _add_parts(mut out: [Part3], nodes: [Node3], path: text, from: Vec3, depth: i64):
+    if depth > MAX_NODE_DEPTH: return
+    for n in nodes:
+        out.push(Part3(name: path + n.name, color: n.color, corners: if depth == 0: n.corners else: n.corners.map(\c: vec3(c.x + from.x, c.y + from.y, c.z + from.z))))
+        if n.children.len() > 0: _add_parts(out, n.children, path + n.name + "/", vec3(from.x + n.center.x, from.y + n.center.y, from.z + n.center.z), depth + 1)
+
+fn _has_mesh(nodes: [Node3], depth: i64) -> bool:
+    if depth <= MAX_NODE_DEPTH:
+        for n in nodes:
+            if n.shape == "mesh" or _has_mesh(n.children, depth + 1): return true
+    false
 
 # ============================================================================
 # Drawing
@@ -398,9 +464,7 @@ pub fn show_scene(scene: Scene3, state: ViewState) -> Result<Shown3, text>:
     val box = bounds_of(parts)
     if val Some(whole) = box:
         var shown = state
-        for n in scene.nodes:
-            if n.shape == "mesh":
-                shown.shaded = true
+        if _has_mesh(scene.nodes, 0): shown.shaded = true
         return Ok(Shown3(scene: scene, parts: parts, whole: whole, state: shown))
     Err("scene has no geometry")
 

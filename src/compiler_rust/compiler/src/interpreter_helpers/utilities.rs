@@ -132,8 +132,13 @@ where
     collect_pattern_binding_names(pattern, &mut names);
 
     for item in items {
-        // Create a new scope with the pattern binding
+        // Create a new scope with the pattern binding; discard any outer
+        // local-`use` metadata on the clone BEFORE binding so `mark_local`
+        // never flushes a comprehension item into an outer module global.
         let mut inner_env = env.clone();
+        for name in &names {
+            inner_env.discard_local_use_override(name);
+        }
         if !bind_pattern(pattern, &item, &mut inner_env) {
             continue;
         }
@@ -263,6 +268,7 @@ fn execute_callable_with_arg(
             ).map_err(|e| format!("{:?}", e))?;
             super::lambda_body::eval_lambda_body(
                 body,
+                params.return_type(),
                 &mut local_env,
                 &mut ctx.functions,
                 &mut ctx.classes,

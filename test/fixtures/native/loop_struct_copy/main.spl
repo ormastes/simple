@@ -1,0 +1,158 @@
+# `for v in list` over structs: v is a value of its own, and its copy lives as long as somebody holds it.
+struct P:
+    id: i64
+    w: i64
+    name: text
+struct In:
+    a: i64
+struct Deep:
+    id: i64
+    inner: In
+    items: [i64]
+class Holder:
+    kept: P
+class Shelf:
+    ps: [P]
+    fn total() -> i64:
+        var s = 0
+        for p in self.ps:
+            s = s + weigh(p)
+        s
+    me drop_all_into(other: Shelf):
+        for p in self.ps:
+            other.ps.push(p)
+trait Weigher:
+    fn of(p: P) -> i64
+class Plain:
+    k: i64
+impl Weigher for Plain:
+    fn of(p: P) -> i64:
+        p.w + self.k
+
+var seen: [P] = []
+
+fn weigh(p: P) -> i64:
+    p.w + p.id
+fn weigh_deep(d: Deep) -> i64:
+    d.id + d.inner.a + d.items[0]
+fn keep_global(p: P) -> i64:
+    seen.push(p)
+    seen.len()
+fn change_own(p: P) -> i64:
+    var q = p
+    q.w = 100
+    q.w + p.w
+fn hand_back(p: P) -> P:
+    p
+fn check(p: P) -> Result<i64, text>:
+    if p.w > 2: return Err("heavy {p.name}")
+    Ok(p.w)
+fn make(n: i64) -> [P]:
+    var out: [P] = []
+    for i in 0..n: out.push(P(id: i, w: i + 1, name: "p{i}"))
+    out
+fn show(ps: [P]) -> text:
+    var t = ""
+    for p in ps: t = t + "{p.id}:{p.w}:{p.name} "
+    t.trim()
+
+fn stop_early(ps: [P]) -> text:
+    var s = 0
+    for p in ps:
+        if p.id == 1: continue
+        var q = p
+        s = s + weigh(p) + q.w
+        if weigh(p) > 6: break
+    "{s}"
+fn return_early(ps: [P], limit: i64) -> i64:
+    for p in ps:
+        if weigh(p) > limit: return p.w * 1000
+    -1
+fn error_early(ps: [P]) -> Result<i64, text>:
+    var s = 0
+    for p in ps:
+        s = s + check(p)?
+    Ok(s)
+fn changed_variable(ps: [P]) -> text:
+    var s = 0
+    var qs = ps
+    for p in qs:
+        p.w = p.w + 10
+        s = s + weigh(p)
+    "{s} {show(qs)}"
+fn changed_list(ps: [P]) -> text:
+    var qs = ps
+    var s = 0
+    for p in qs:
+        qs[0] = P(id: 9, w: 9, name: "new")
+        if qs.len() < 6: qs.push(p)
+        s = s + weigh(p)
+    "{s} {show(qs)}"
+fn nested(ps: [P]) -> i64:
+    var s = 0
+    for a in ps:
+        for b in ps:
+            if b.id > a.id: continue
+            s = s + weigh(a) * weigh(b)
+    s
+fn kept_last(ps: [P]) -> text:
+    var last = P(id: -1, w: 0, name: "none")
+    var firsts: [P] = []
+    for p in ps:
+        last = hand_back(p)
+        firsts.push(hand_back(p))
+    "{last.id}:{last.name} {show(firsts)}"
+fn kept_in_object(ps: [P]) -> text:
+    val h = Holder(kept: P(id: -1, w: 0, name: "none"))
+    for p in ps:
+        if p.w < 3: h.kept = p
+    "{h.kept.id}:{h.kept.name}"
+fn by_lambda(ps: [P]) -> i64:
+    val f = \p: p.w * 2
+    var s = 0
+    for p in ps: s = s + f(p)
+    s
+fn by_trait(ps: [P], w: Weigher) -> i64:
+    var s = 0
+    for p in ps: s = s + w.of(p)
+    s
+fn deep(ds: [Deep]) -> text:
+    var s = 0
+    var taken: [In] = []
+    var lists: [[i64]] = []
+    for d in ds:
+        d.id = d.id + 1
+        s = s + weigh_deep(d)
+        taken.push(d.inner)
+        lists.push(d.items)
+    "{s} {taken[0].a},{taken[1].a} {lists[0]},{lists[1]} {ds[0].id},{ds[1].inner.a}"
+fn optional_elements() -> i64:
+    val os: [P?] = [Some(P(id: 1, w: 2, name: "a")), None, Some(P(id: 3, w: 4, name: "b"))]
+    var s = 0
+    for round in 0..3:
+        for o in os:
+            if val p = o: s = s + weigh(p)
+    s
+
+fn main() -> i64:
+    val ps = make(5)
+    print "call {Shelf(ps: ps).total()} {show(ps)}"
+    print "early {stop_early(ps)} {return_early(ps, 4)} {return_early(ps, 99)}"
+    print "error {error_early(ps).is_err()} {error_early(make(2)) ?? -1}"
+    print "changed {changed_variable(ps)} | {show(ps)}"
+    print "list {changed_list(ps)} | {show(ps)}"
+    print "nested {nested(ps)}"
+    print "kept {kept_last(ps)} {kept_in_object(ps)}"
+    var n = 0
+    for p in ps: n = n + keep_global(p) + change_own(p)
+    print "global {n} {show(seen)}"
+    var m = 0
+    for p in make(4): m = m + weigh(p)
+    print "result {m}"
+    print "dynamic {by_lambda(ps)} {by_trait(ps, Plain(k: 1))}"
+    val other = Shelf(ps: [])
+    Shelf(ps: ps).drop_all_into(other)
+    print "moved {show(other.ps)}"
+    print "deep {deep([Deep(id: 1, inner: In(a: 5), items: [1, 2]), Deep(id: 2, inner: In(a: 6), items: [3])])}"
+    print "optional {optional_elements()}"
+    0

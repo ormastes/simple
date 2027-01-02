@@ -445,6 +445,96 @@ host_ncpu() {
   return 1
 }
 
+host_cpu_brand() {
+  [ "$#" -eq 0 ] || { printf '%s\n' 'host.shs: usage: host_cpu_brand' >&2; return 2; }
+  _host_fixture_validate || return $?
+  if [ "${_host_dry:-0}" = 1 ]; then
+    _host_get_os || return $?
+    case "${_host_v_os}" in
+      macos)
+        if _host_have sysctl; then
+          _host_last_provider=sysctl; _host_last_cmd='sysctl -n machdep.cpu.brand_string'
+          printf '%s\n' 'Apple M-series'
+          return 0
+        fi
+        ;;
+      freebsd)
+        if _host_have sysctl; then
+          _host_last_provider=sysctl; _host_last_cmd='sysctl -n hw.model'
+          printf '%s\n' 'Generic CPU'
+          return 0
+        fi
+        ;;
+      linux)
+        if _host_have proc_cpuinfo; then
+          _host_last_provider=proc_cpuinfo; _host_last_cmd='/proc/cpuinfo'
+          printf '%s\n' 'Generic CPU'
+          return 0
+        fi
+        ;;
+    esac
+    host_unsupported host_cpu_brand
+    return $?
+  fi
+  _host_get_os || return $?
+  _host_cb_val=""
+  _host_cb_probed=0
+  case "${_host_v_os}" in
+    macos)
+      if command -v sysctl >/dev/null 2>&1; then
+        _host_cb_probed=1
+        _host_cb_val=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || :)
+      fi
+      ;;
+    freebsd)
+      if command -v sysctl >/dev/null 2>&1; then
+        _host_cb_probed=1
+        _host_cb_val=$(sysctl -n hw.model 2>/dev/null || :)
+      fi
+      ;;
+    linux)
+      if [ "${SIMPLE_HOST_FIXTURE:-0}" != 1 ] && [ -r /proc/cpuinfo ]; then
+        _host_cb_probed=1
+        _host_cb_val=$(awk '/^(model name|Hardware|Processor)[[:space:]]*:/ { sub(/^[^:]*:[[:space:]]*/, ""); print; exit }' /proc/cpuinfo 2>/dev/null || :)
+      fi
+      ;;
+  esac
+  if [ "${_host_cb_probed}" -eq 0 ]; then
+    host_unsupported host_cpu_brand
+    return $?
+  fi
+  if [ -n "${_host_cb_val}" ]; then
+    printf '%s\n' "${_host_cb_val}"
+    return 0
+  fi
+  return 1
+}
+
+host_rosetta_translated() {
+  [ "$#" -eq 0 ] || { printf '%s\n' 'host.shs: usage: host_rosetta_translated' >&2; return 2; }
+  _host_fixture_validate || return $?
+  if [ "${_host_dry:-0}" = 1 ]; then
+    _host_get_os || return $?
+    if [ "${_host_v_os}" = macos ] && _host_have sysctl; then
+      _host_last_provider=sysctl; _host_last_cmd='sysctl -in sysctl.proc_translated'
+    else
+      _host_last_provider=none; _host_last_cmd='none'
+    fi
+    printf '%s\n' 0
+    return 0
+  fi
+  _host_get_os || return $?
+  if [ "${_host_v_os}" = macos ] && command -v sysctl >/dev/null 2>&1; then
+    _host_rt_val=$(sysctl -in sysctl.proc_translated 2>/dev/null || printf '0')
+    case "${_host_rt_val}" in
+      1) printf '%s\n' 1; return 0 ;;
+      *) printf '%s\n' 0; return 0 ;;
+    esac
+  fi
+  printf '%s\n' 0
+  return 0
+}
+
 host_mem_total() {
   [ "$#" -eq 0 ] || { printf '%s\n' 'host.shs: usage: host_mem_total' >&2; return 2; }
   _host_fixture_validate || return $?
@@ -527,6 +617,36 @@ host_mem_free() {
   fi
   printf '%s\n' 0
   return 1
+}
+
+# MiB held by the macOS memory compressor; 0 and status 1 where vm_stat is absent.
+host_mem_compressed() {
+  [ "$#" -eq 0 ] || { printf '%s\n' 'host.shs: usage: host_mem_compressed' >&2; return 2; }
+  command -v vm_stat >/dev/null 2>&1 || { printf '%s\n' 0; return 1; }
+  vm_stat 2>/dev/null | awk '
+    /page size of [0-9]+ bytes/ {
+      for (i = 1; i <= NF; i++) if ($i == "of") { ps = $(i+1) + 0; break }
+    }
+    /Pages occupied by compressor:/ { gsub(/\./, "", $NF); comp = $NF + 0 }
+    END {
+      if (ps <= 0) ps = 16384
+      printf "%d\n", int((comp * ps) / 1048576)
+    }'
+}
+
+# MiB of swap in use on macOS; 0 and status 1 where vm.swapusage is absent.
+host_swap_used() {
+  [ "$#" -eq 0 ] || { printf '%s\n' 'host.shs: usage: host_swap_used' >&2; return 2; }
+  _host_su_raw=$(sysctl -n vm.swapusage 2>/dev/null) || _host_su_raw=""
+  [ -n "${_host_su_raw}" ] || { printf '%s\n' 0; return 1; }
+  printf '%s\n' "${_host_su_raw}" | awk '
+    {
+      for (i = 1; i <= NF; i++) if ($i == "used" && $(i+1) == "=") {
+        v = $(i+2) + 0
+        if ($(i+2) ~ /G$/) v = v * 1024
+      }
+      printf "%d\n", int(v)
+    }'
 }
 
 _host_stat_field() {
@@ -1387,6 +1507,10 @@ _host_st_run_fixtures() {
   [ "${_host_last_cmd}" = "cygpath -u C:\\dev\\foo" ] && _host_st_ok || _host_st_bad "mingw64_path_posix(${_host_last_cmd})"
   host_ncpu >/dev/null 2>&1
   [ "${_host_last_provider}" = "nproc" ] && _host_st_ok || _host_st_bad "mingw64_ncpu(${_host_last_provider})"
+  _host_st_expect_eq "mingw64_cpu_brand_unsup" 3 "" host_cpu_brand
+  _host_st_expect_eq "mingw64_rosetta_dry" 0 "0" host_rosetta_translated
+  _host_st_expect_eq "cpu_brand_arity_rc2" 2 "" host_cpu_brand extra
+  _host_st_expect_eq "rosetta_arity_rc2" 2 "" host_rosetta_translated extra
   host_stat_mtime "f" >/dev/null 2>&1
   [ "${_host_last_cmd}" = "stat -c %Y f" ] && _host_st_ok || _host_st_bad "mingw64_stat_mtime(${_host_last_cmd})"
   host_symlink "src" "dst" >/dev/null 2>&1
@@ -1416,6 +1540,10 @@ _host_st_run_fixtures() {
 /tmp/b" ]; } && _host_st_ok || _host_st_bad "linux_path_native_many(rc=${_h_rc}, out='${_h_out}')"
   host_ncpu >/dev/null 2>&1
   [ "${_host_last_provider}" = "getconf" ] && _host_st_ok || _host_st_bad "linux_ncpu(${_host_last_provider})"
+  _host_st_expect_eq "linux_cpu_brand_no_proc_rc3" 3 "" host_cpu_brand
+  SIMPLE_HOST_FIXTURE_HAVE="proc_cpuinfo"
+  _host_st_expect_eq "linux_cpu_brand_proc" 0 "Generic CPU" host_cpu_brand
+  SIMPLE_HOST_FIXTURE_HAVE="getconf,nproc,stat,sha256sum,timeout"
   host_stat_size "f" >/dev/null 2>&1
   [ "${_host_last_cmd}" = "stat -c %s f" ] && _host_st_ok || _host_st_bad "linux_stat_size(${_host_last_cmd})"
   host_sha256_file "f" >/dev/null 2>&1
@@ -1441,6 +1569,11 @@ _host_st_run_fixtures() {
   _host_st_expect_eq "darwin_proc_smaps_unsup" 3 "" host_proc_smaps_sample 1
   host_ncpu >/dev/null 2>&1
   [ "${_host_last_provider}" = "sysctl" ] && _host_st_ok || _host_st_bad "darwin_ncpu(${_host_last_provider})"
+  host_cpu_brand >/dev/null 2>&1
+  [ "${_host_last_cmd}" = "sysctl -n machdep.cpu.brand_string" ] && _host_st_ok || _host_st_bad "darwin_cpu_brand(${_host_last_cmd})"
+  _host_st_expect_eq "darwin_cpu_brand_dry" 0 "Apple M-series" host_cpu_brand
+  _host_st_expect_eq "darwin_rosetta_dry" 0 "0" host_rosetta_translated
+  [ "${_host_last_cmd}" = "sysctl -in sysctl.proc_translated" ] && _host_st_ok || _host_st_bad "darwin_rosetta_cmd(${_host_last_cmd})"
   host_stat_mtime "f" >/dev/null 2>&1
   [ "${_host_last_cmd}" = "stat -f %m f" ] && _host_st_ok || _host_st_bad "darwin_stat_mtime(${_host_last_cmd})"
   host_sha256_file "f" >/dev/null 2>&1
@@ -1463,6 +1596,8 @@ _host_st_run_fixtures() {
   SIMPLE_HOST_FIXTURE_HAVE="sysctl,stat,sha256,timeout"
   _host_st_expect_eq "freebsd_amd64_os" 0 "freebsd" host_os
   _host_st_expect_eq "freebsd_amd64_arch" 0 "x86_64" host_arch
+  _host_st_expect_eq "freebsd_cpu_brand_dry" 0 "Generic CPU" host_cpu_brand
+  [ "${_host_last_cmd}" = "sysctl -n hw.model" ] && _host_st_ok || _host_st_bad "freebsd_cpu_brand_cmd(${_host_last_cmd})"
   host_stat_size "f" >/dev/null 2>&1
   [ "${_host_last_cmd}" = "stat -f %z f" ] && _host_st_ok || _host_st_bad "freebsd_stat_size(${_host_last_cmd})"
   host_sha256_file "f" >/dev/null 2>&1
@@ -1484,6 +1619,7 @@ _host_st_run_fixtures() {
   _host_st_expect_eq "simpleos_arch" 0 "x86_64" host_arch
   _host_st_expect_eq "simpleos_exe" 0 "" host_exe_suffix
   _host_st_expect_eq "simpleos_ncpu_fallback" 1 "1" host_ncpu
+  _host_st_expect_eq "simpleos_cpu_brand_unsup" 3 "" host_cpu_brand
   _host_st_expect_eq "simpleos_stat_unsup" 3 "" host_stat_mtime f
   _host_st_expect_eq "simpleos_sha_unsup" 3 "" host_sha256_file f
   _host_st_expect_eq "simpleos_timeout_unsup" 3 "" host_timeout 5 echo ok

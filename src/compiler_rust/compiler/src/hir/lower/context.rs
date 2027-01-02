@@ -70,6 +70,9 @@ pub(super) struct FunctionContext {
     /// lowering needs this metadata to preserve Result<T, E>.ok / .err.
     /// Slots keep shadowed bindings distinct.
     pub result_projection_types: HashMap<usize, (TypeId, TypeId)>,
+    /// `val`s that hold a top-level function, or a lambda whose captures no two
+    /// threads can share a part of. Any other function value is refused by `spawn`.
+    pub thread_safe_functions: std::collections::HashSet<usize>,
     /// Declared trait identity of the PAYLOAD of an `Option<Trait>` local
     /// (`reducer: Ident?`), keyed by local slot. Never stored on the optional
     /// local itself (`reducer.is_some()` must not qualify as `Ident.is_some`);
@@ -138,6 +141,11 @@ pub(super) struct FunctionContext {
     pub stable_named_fn_locals: std::collections::HashSet<usize>,
     /// Parameter names of each known lambda local for named argument binding.
     pub fn_local_param_names: HashMap<usize, Vec<String>>,
+    /// Parameter names of locals declared directly by a nested `fn` statement
+    /// (not propagated to aliases). Per Decision 35, a nested `fn` called by
+    /// its own name stays bound by name, while lambdas and aliases refuse named
+    /// arguments with `[E-NAMED-ARG-FUNCTION-VALUE]`.
+    pub nested_fn_param_names: HashMap<usize, Vec<String>>,
     /// Immutable locals bound directly to a lambda whose body is an array
     /// literal: what proves each element's type (todo 1146,
     /// `closure_open_array_result_fits`), keyed by local slot (aliases look
@@ -148,6 +156,9 @@ pub(super) struct FunctionContext {
     /// - `Some(None)`: inside a lambda with no contextual `fn(...) -> R` slot.
     /// - `Some(Some(ret))`: inside a lambda whose contextual slot expects `ret`.
     pub lambda_return_expected: Option<Option<TypeId>>,
+    /// The active lambda declares its own result type (`fn(..) -> T: ..`):
+    /// `lambda_return_expected` is that type and its values are converted to it.
+    pub lambda_return_declared: bool,
     /// Immutable locals bound directly to an `x.?` exists-check (`val e = f().?`).
     /// They keep the 2026-11-09 nil-safe `.? == true/false` comparison, which
     /// the Optional-vs-bare E1003 rule exempts.
@@ -173,6 +184,10 @@ pub(super) struct FunctionContext {
     /// `if`/`match` arm of it), where a final bare expression is the implicit
     /// return value of the function.
     pub in_tail_block: bool,
+    /// True when the enclosing function declares an explicit non-void return
+    /// type (`-> T` where `T` is neither `()` nor `nil`), so a trailing
+    /// `if`/`elif`/`else` chain in `in_tail_block` yields a value.
+    pub has_declared_value_return: bool,
     /// True when the enclosing function carries a GPU device-kernel attribute
     /// (`@gpu`, `@gpu_kernel`, `@kernel`, `@cuda_kernel`, `@opencl_kernel`).
     pub is_gpu_kernel: bool,
@@ -202,6 +217,7 @@ impl FunctionContext {
             local_type_names: HashMap::new(),
             local_lambda_unit_sigs: HashMap::new(),
             result_projection_types: HashMap::new(),
+            thread_safe_functions: std::collections::HashSet::new(),
             optional_trait_payloads: HashMap::new(),
             narrowed_option_views: HashMap::new(),
             narrowed_view_payloads: HashMap::new(),
@@ -217,8 +233,10 @@ impl FunctionContext {
             unproven_value_locals: std::collections::HashSet::new(),
             stable_named_fn_locals: std::collections::HashSet::new(),
             fn_local_param_names: HashMap::new(),
+            nested_fn_param_names: HashMap::new(),
             fn_local_array_proofs: HashMap::new(),
             lambda_return_expected: None,
+            lambda_return_declared: false,
             exists_check_locals: std::collections::HashSet::new(),
             inferred_lambda_sigs: HashMap::new(),
             tested_accessor_lets: HashSet::new(),
@@ -226,6 +244,7 @@ impl FunctionContext {
             tested_accessor_reads: HashSet::new(),
             initialized_val_locals: std::collections::HashSet::new(),
             in_tail_block: false,
+            has_declared_value_return: false,
             is_gpu_kernel: false,
             erased_runtime_value_locals: std::collections::HashSet::new(),
         }
@@ -251,6 +270,7 @@ impl FunctionContext {
             local_type_names: HashMap::new(),
             local_lambda_unit_sigs: HashMap::new(),
             result_projection_types: HashMap::new(),
+            thread_safe_functions: std::collections::HashSet::new(),
             optional_trait_payloads: HashMap::new(),
             narrowed_option_views: HashMap::new(),
             narrowed_view_payloads: HashMap::new(),
@@ -266,8 +286,10 @@ impl FunctionContext {
             unproven_value_locals: std::collections::HashSet::new(),
             stable_named_fn_locals: std::collections::HashSet::new(),
             fn_local_param_names: HashMap::new(),
+            nested_fn_param_names: HashMap::new(),
             fn_local_array_proofs: HashMap::new(),
             lambda_return_expected: None,
+            lambda_return_declared: false,
             exists_check_locals: std::collections::HashSet::new(),
             inferred_lambda_sigs: HashMap::new(),
             tested_accessor_lets: HashSet::new(),
@@ -275,6 +297,7 @@ impl FunctionContext {
             tested_accessor_reads: HashSet::new(),
             initialized_val_locals: std::collections::HashSet::new(),
             in_tail_block: false,
+            has_declared_value_return: false,
             is_gpu_kernel: false,
             erased_runtime_value_locals: std::collections::HashSet::new(),
         }

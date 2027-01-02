@@ -1,0 +1,245 @@
+#![allow(primitive_api)] # Raw WebAssembly bytes, opcodes and value types
+# Purpose and audience: what the WebAssembly to JIR producer accepts and
+# refuses, for engineers extending the native tier.
+# @cover src/lib/nogc_sync_mut/js/wasm/wasm_jir_lower.spl
+# @cover src/lib/nogc_sync_mut/js/wasm/wasm_jir_tier.spl
+# @req REQ-SSPEC-LIB
+# design: doc/05_design/compiler/jit/shared_hotspot_execution_service.md (section 8.7)
+
+"""
+WebAssembly to JIR Producer Specification
+
+The producer either returns a module that the JIR validator accepts, or a named
+reason. No case here enters native code, so this spec does not depend on the
+seed's memory opcodes.
+
+Run: `simple test test/01_unit/lib/nogc_sync_mut/js/wasm/wasm_jir_lower_spec.spl`.
+"""
+
+use std.spec.step
+use std.spec.*
+use std.common.exec_contract.jir_v1.*
+use std.nogc_sync_mut.js.wasm.wasm_module.*
+use std.nogc_sync_mut.js.wasm.wasm_decode.{wasm_decode_module}
+use std.nogc_sync_mut.js.wasm.wasm_exec.*
+use std.nogc_sync_mut.js.wasm.wasm_jir_lower.*
+use std.nogc_sync_mut.js.wasm.wasm_jir_tier.*
+
+val I32: i64 = 0x7F
+val I64: i64 = 0x7E
+val F32: i64 = 0x7D
+val F64: i64 = 0x7C
+
+struct Body:
+    params: [i64]
+    results: [i64]
+    locals: [i64]      # one local each
+    code: [i64]        # without the final end
+
+fn body(params: [i64], results: [i64], locals: [i64], code: [i64]) -> Body:
+    Body(params: params, results: results, locals: locals, code: code)
+
+fn leb(value: i64) -> [i64]:
+    var out: [i64] = []
+    var rest = value
+    while rest > 127:
+        out.push(((rest & 127) | 128))
+        rest = rest >> 7
+    out.push(rest)
+    out
+
+fn sleb(value: i64) -> [i64]:
+    var out: [i64] = []
+    var rest = value
+    while rest < -64 or rest > 63:
+        out.push(((rest & 127) | 128))
+        rest = rest >> 7
+    out.push(rest & 127)
+    out
+
+fn joined(parts: [[i64]]) -> [i64]:
+    var out: [i64] = []
+    for part in parts:
+        for byte in part:
+            out.push(byte)
+    out
+
+fn section(id: i64, payload: [i64]) -> [i64]:
+    joined([[id], leb(payload.len()), payload])
+
+# A module that exports every function as "f". `pages` < 0: no memory.
+# `globals`: value types, all mutable, initialised to zero.
+fn module_of(bodies: [Body], pages: i64, globals: [i64]) -> WasmModule:
+    var types = leb(bodies.len())
+    var functions = leb(bodies.len())
+    var exports = leb(bodies.len())
+    var code = leb(bodies.len())
+    for index in 0..bodies.len():
+        val one = bodies[index]
+        types = joined([types, [0x60], leb(one.params.len()), one.params, leb(one.results.len()), one.results])
+        functions = joined([functions, leb(index)])
+        exports = joined([exports, [1, 0x66, 0], leb(index)])
+        var text_bytes = leb(one.locals.len())
+        for kind in one.locals:
+            text_bytes = joined([text_bytes, [1, kind]])
+        text_bytes = joined([text_bytes, one.code, [0x0B]])
+        code = joined([code, leb(text_bytes.len()), text_bytes])
+    var out = joined([[0, 0x61, 0x73, 0x6D, 1, 0, 0, 0], section(1, types), section(3, functions)])
+    if pages >= 0: out = joined([out, section(5, joined([[1, 0], leb(pages)]))])
+    if globals.len() > 0:
+        var payload = leb(globals.len())
+        for kind in globals:
+            val zero = if kind == 0x7C: [0x44, 0, 0, 0, 0, 0, 0, 0, 0, 0x0B] elif kind == 0x7E: [0x42, 0, 0x0B] elif kind == 0x7D: [0x43, 0, 0, 0, 0, 0x0B] else: [0x41, 0, 0x0B]
+            payload = joined([payload, [kind, 1], zero])
+        out = joined([out, section(6, payload)])
+    wasm_decode_module(joined([out, section(7, exports), section(10, code)]))
+
+# Why function 0 of a module is refused.
+fn refusal(bodies: [Body], pages: i64, globals: [i64]) -> text:
+    val m = module_of(bodies, pages, globals)
+    expect(m.error).to_equal("")
+    wasm_jir_lower(m, 0, if pages < 0: 0 else: pages).error
+
+fn repeated(part: [i64], count: i64) -> [i64]:
+    var out: [i64] = []
+    for _index in 0..count:
+        for byte in part:
+            out.push(byte)
+    out
+
+describe "WebAssembly to JIR producer":
+    it "lowers a loop over memory to a module the validator accepts":
+        # @req REQ-SSPEC-LIB
+        # sum of the i32 at 0, 4, ... below the argument
+        val m = module_of([body([I32], [I32], [I32, I32], [
+            0x03, 0x40, 0x20, 2, 0x20, 1, 0x28, 2, 0, 0x6A, 0x21, 2, 0x20, 1, 0x41, 4, 0x6A, 0x22, 1, 0x20, 0, 0x49, 0x0D, 0, 0x0B, 0x20, 2])], 3, [])
+        val program = wasm_jir_lower(m, 0, 3)
+        expect(program.error).to_equal("")
+        expect(jir_validate_with_memory(program.module, [], program.memories, jir_limits_hard())).to_equal(0)
+        # the guest's three pages above one mailbox page
+        expect(program.memories[0].min_pages).to_equal(4)
+        # the function, its entry thunk, the read and the write accessor
+        expect(program.module.functions.len()).to_equal(4)
+        expect(program.entries.len()).to_equal(1)
+        expect(program.entries[0].packed).to_equal(true)
+        expect(program.entries[0].stores).to_equal(false)
+
+    it "names the reason for each construct that stays in the interpreter":
+        # @req REQ-SSPEC-LIB
+        step("instructions")
+        expect(refusal([body([], [I32], [], [0x41, 1, 0x40, 0])], 1, [])).to_equal("wasm-jir-memory-grow")
+        expect(refusal([body([F32], [F32], [], [0x20, 0])], -1, [])).to_equal("wasm-jir-value-type")
+        expect(refusal([body([], [], [], [0x43, 0, 0, 0, 0, 0x1A])], -1, [])).to_equal("wasm-jir-value-type")
+        expect(refusal([body([I32], [I32], [], [0x20, 0, 0xB2, 0xBC])], -1, [])).to_equal("wasm-jir-f32")
+        expect(refusal([body([I32], [I32], [], [0x20, 0, 0x67])], -1, [])).to_equal("wasm-jir-opcode-103")
+        expect(refusal([body([], [], [], [0x41, 0, 0x41, 0, 0x41, 0, 0xFC, 11, 0])], 1, [])).to_equal("wasm-jir-bulk-or-table-op")
+        expect(refusal([body([], [], [], [0x23, 0, 0x1A])], -1, [F32])).to_equal("wasm-jir-global-type")
+        step("signatures")
+        expect(refusal([body([], [I32, I32], [], [0x41, 1, 0x41, 2])], -1, [])).to_equal("wasm-jir-multi-value")
+        expect(refusal([body([I32, I32, I32, I32, I32, I32], [], [], [])], -1, [])).to_equal("wasm-jir-too-many-params")
+        step("a callee's reason reaches the caller")
+        expect(refusal([body([], [I32], [], [0x10, 1]), body([], [I32], [], [0x41, 1, 0x40, 0])], 1, [])).to_equal("wasm-jir-callee(wasm-jir-memory-grow)")
+
+    it "refuses bodies whose types do not check, which the decoder accepts":
+        # @req REQ-SSPEC-LIB
+        step("i64 operand of i32.add")
+        expect(refusal([body([I64], [I32], [], [0x20, 0, 0x41, 1, 0x6A])], -1, [])).to_equal("wasm-jir-type-mismatch")
+        step("f64 as an address, i64 as a condition, wrong result")
+        expect(refusal([body([F64], [I32], [], [0x20, 0, 0x28, 2, 0])], 1, [])).to_equal("wasm-jir-type-mismatch")
+        expect(refusal([body([I64], [], [], [0x20, 0, 0x04, 0x40, 0x0B])], -1, [])).to_equal("wasm-jir-type-mismatch")
+        expect(refusal([body([I64], [I32], [], [0x20, 0])], -1, [])).to_equal("wasm-jir-type-mismatch")
+        step("branches that disagree at their target")
+        expect(refusal([body([I32], [I32], [], [
+            0x02, I32, 0x41, 1, 0x20, 0, 0x0D, 0, 0x1A, 0x42, 1, 0x0B])], -1, [])).to_equal("wasm-jir-type-mismatch")
+        step("a fused i32 pair over i64 locals")
+        expect(refusal([body([I64, I64], [I32], [], [0x20, 0, 0x20, 1, 0x6A])], -1, [])).to_equal("wasm-jir-type-mismatch")
+
+    it "never lowers a module that did not decode":
+        # @req REQ-SSPEC-LIB
+        # the second body reads local 9; the first one is fine
+        val m = module_of([body([], [I32], [], [0x41, 1]), body([], [I32], [], [0x20, 9])], -1, [])
+        expect(m.error).to_equal("unknown local")
+        expect(wasm_jir_lower(m, 0, 0).error).to_equal("wasm-jir-invalid-module")
+        var tier = WasmJirTier.create(true)
+        var inst = wasm_instance_new(m)
+        expect(wasm_tier_invoke(tier, inst, 0, [])).to_equal(WASM_STATUS_TRAP)
+        expect(tier.lowerings).to_equal(0)
+
+    it "bounds code size, blocks, registers, frames and tables":
+        # @req REQ-SSPEC-LIB
+        step("20000 instructions")
+        expect(refusal([body([I32], [I32], [], joined([[0x20, 0], repeated([0x41, 3, 0x73], 20000)]))], -1, [])).to_equal("wasm-jir-code-too-large")
+        step("a store is six slots of code: 170 stay below the cap of 1024, 171 do not")
+        expect(refusal([body([I32], [], [], repeated([0x20, 0, 0x20, 0, 0x36, 0, 0], 170))], 1, [])).to_equal("")
+        expect(refusal([body([I32], [], [], repeated([0x20, 0, 0x20, 0, 0x36, 0, 0], 171))], 1, [])).to_equal("wasm-jir-code-too-large")
+        step("110 branches that move 60 operands each, more than the instruction cap once lowered")
+        val sixty = repeated([I32], 60)
+        val moves = body([I32], [], [], joined([[0x02, 1, 0x41, 7], repeated([0x41, 1], 60), repeated([0x20, 0, 0x0D, 0], 110), [0x0F, 0x0B], repeated([0x1A], 60)]))
+        expect(refusal([moves, body([], sixty, [], repeated([0x41, 1], 60))], -1, [])).to_equal("wasm-jir-too-many-instructions")
+        step("three functions of 170 stores: the exports that do not fit stay out")
+        val stores = body([I32], [], [], repeated([0x20, 0, 0x20, 0, 0x36, 0, 0], 170))
+        val shared = wasm_jir_lower(module_of([stores, stores, stores], 1, []), 0, 1)
+        expect(shared.error).to_equal("")
+        expect(shared.entries.len()).to_equal(1)
+        expect(shared.refusals).to_equal(["", "wasm-jir-code-budget", "wasm-jir-code-budget"])
+        step("254 conditionals")
+        expect(refusal([body([I32], [], [], repeated([0x20, 0, 0x04, 0x40, 0x0B], 254))], -1, [])).to_equal("wasm-jir-too-many-blocks")
+        step("2000 nested blocks cost nothing")
+        expect(refusal([body([I32], [I32], [], joined([repeated([0x02, 0x40], 2000), repeated([0x0B], 2000), [0x20, 0]]))], -1, [])).to_equal("")
+        step("operands: 250 deep, then past the frame cap")
+        expect(refusal([body([I32], [], [], joined([repeated([0x41, 1], 250), repeated([0x1A], 250)]))], -1, [])).to_equal("wasm-jir-too-many-registers")
+        expect(refusal([body([I32], [], [], joined([repeated([0x41, 1], 400), repeated([0x1A], 400)]))], -1, [])).to_equal("wasm-jir-frame-too-large")
+        step("a branch table of 300 arms")
+        expect(refusal([body([I32], [], [], joined([[0x20, 0, 0x0E], leb(300), repeated([0], 301)]))], -1, [])).to_equal("wasm-jir-br-table-too-large")
+        step("memory")
+        expect(wasm_jir_lower(module_of([body([], [], [], [])], 257, []), 0, 257).error).to_equal("wasm-jir-memory-too-large")
+
+    it "reads no more code than it is allowed and reports the work, refused or not":
+        # @req REQ-SSPEC-LIB
+        # 20 and 21 slots with the final return; the first one calls the second
+        val first = body([I32], [I32], [], joined([[0x20, 0, 0x10, 1], repeated([0x41, 3, 0x73], 5)]))
+        val second = body([I32], [I32], [], joined([[0x20, 0], repeated([0x41, 3, 0x73], 6)]))
+        val m = module_of([first, second, second], -1, [])
+        val sizes = [m.funcs[0].code.len(), m.funcs[1].code.len()]
+        expect(sizes).to_equal([20, 21])
+        step("all three")
+        val all = wasm_jir_lower(m, 0, 0)
+        expect(all.refusals).to_equal(["", "", ""])
+        expect(all.spent > 62).to_equal(true)
+        step("the hot function and its callee come before the other export")
+        val two = wasm_jir_lower(m, 0, 0, 41)
+        expect(two.error).to_equal("")
+        expect(two.refusals).to_equal(["", "", "wasm-jir-code-budget"])
+        step("without room for the callee nothing is lowered, and the reading is charged")
+        val one = wasm_jir_lower(m, 0, 0, 30)
+        expect(one.error).to_equal("wasm-jir-callee(wasm-jir-code-budget)")
+        expect(one.spent >= 20).to_equal(true)
+        expect(one.spent < two.spent).to_equal(true)
+
+    it "keeps out an export whose globals do not fit, and no other":
+        # @req REQ-SSPEC-LIB
+        fn reads(from_index: i64, count: i64) -> Body:
+            var code: [i64] = []
+            for index in from_index..from_index + count:
+                code.push(0x23)
+                code.push(index)
+                code.push(0x1A)
+            body([], [], [], code)
+        val program = wasm_jir_lower(module_of([reads(0, 10), reads(10, 10), reads(5, 10)], -1, repeated([I32], 20)), 0, 0)
+        expect(program.error).to_equal("")
+        expect(program.refusals).to_equal(["", "wasm-jir-too-many-globals", ""])
+        expect(program.used_globals.len()).to_equal(15)
+        expect(refusal([reads(0, 17)], -1, repeated([I32], 17))).to_equal("wasm-jir-too-many-globals")
+
+    it "leaves a refused function to the interpreter":
+        # @req REQ-SSPEC-LIB
+        val m = module_of([body([I32], [I32], [], [0x20, 0, 0x67])], -1, [])
+        var tier = WasmJirTier.create(true)
+        var inst = wasm_instance_new(m)
+        for _call in 0..3:
+            expect(wasm_tier_invoke(tier, inst, 0, [1])).to_equal(WASM_STATUS_OK)
+            expect(inst.results[0]).to_equal(31)
+        expect(tier.native_calls).to_equal(0)
+        expect(tier.lowerings).to_equal(1)
+        expect(tier.refusal(0)).to_equal("wasm-jir-opcode-103")
+        tier.close("done")

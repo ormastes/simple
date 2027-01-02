@@ -1,0 +1,113 @@
+# @req REQ-SSPEC-PERF
+# @cover src/compiler_rust/compiler/src/value.rs
+# @cover src/compiler_rust/compiler/src/interpreter_call/core/function_exec.rs
+"""
+# Global writes stay visible across calls from module top level
+
+Prevention for doc/08_tracking/bug/seed_per_call_env_rebuild_o_globals_regression_2026-08-21.md
+
+The publish before a call may skip a global only when nothing changed it. If the
+set that it walks loses a name, a write is lost without a message. Each example
+writes a global on one side of a call and reads it on the other, among 300
+globals that nothing touches, so that the short walk is taken.
+"""
+
+# @tag: unix, seed
+
+use std.spec.*
+use std.io_runtime.{file_write, dir_create_all, cwd_process, process_run_timeout, env_get}
+
+val LIB = r"""var shared: i64 = 1
+var items: [i64] = []
+var table: Dict<text, i64> = {}
+pub fn read_shared() -> i64: shared
+pub fn write_shared(v: i64):
+    shared = v
+pub fn add_item(v: i64):
+    items.push(v)
+pub fn item_count() -> i64: items.len()
+pub fn put(k: text, v: i64):
+    table[k] = v
+pub fn look(k: text) -> i64: table[k] ?? -1
+"""
+
+fn seed_binary() -> text:
+    val named = env_get("SIMPLE_BINARY") ?? ""
+    if named != "": named else: cwd_process() + "/bin/simple"
+
+fn output_of(name: text, body: text) -> text:
+    val dir = cwd_process() + "/build/test/toplevel_call_publish_semantics/" + name
+    var lines = ["use globlib.*"]
+    for i in 0..300:
+        lines.push("var unused_{i}: i64 = {i}")
+    if not dir_create_all(dir) or not file_write(dir + "/globlib.spl", LIB) or not file_write(dir + "/main.spl", lines.join("\n") + "\n" + body):
+        return "cannot write to " + dir
+    val (out, err, rc) = process_run_timeout("/bin/sh", ["-c", "cd \"$1\" && SIMPLE_EXECUTION_MODE=interpreter \"$2\" run main.spl", "sh", dir, seed_binary()], 120000)
+    if rc != 0: "exit {rc}: " + out + err else: out.trim()
+
+describe "a global written on one side of a call from module top level":
+    it "own global: the callee reads the last top-level write":
+        expect(output_of("own_write", r"""var mine: i64 = 0
+fn read_mine() -> i64: mine
+var seen: i64 = 0
+for i in 0..5:
+    mine = i * 10
+    seen = seen + read_mine()
+print seen
+""")).to_equal("100")
+
+    it "own global: the top level reads the last write of the callee":
+        expect(output_of("callee_write", r"""var mine: i64 = 0
+fn set_mine(v: i64):
+    mine = v
+var seen: i64 = 0
+for i in 0..5:
+    set_mine(i + 1)
+    seen = seen + mine
+print seen
+""")).to_equal("15")
+
+    it "writes from both sides take turns":
+        expect(output_of("turns", r"""var mine: i64 = 0
+fn double_mine() -> i64:
+    mine = mine * 2
+    mine
+for i in 0..4:
+    mine = mine + 1
+    double_mine()
+print mine
+""")).to_equal("30")
+
+    it "a global of another module is read after its owner changed it":
+        expect(output_of("imported", r"""write_shared(5)
+val first = read_shared()
+write_shared(first + 2)
+print "{first} {read_shared()}"
+""")).to_equal("5 7")
+
+    it "lists and dicts change in place on both sides":
+        expect(output_of("containers", r"""var mine: [i64] = [1]
+var names: Dict<text, i64> = {}
+fn grow(v: i64):
+    mine.push(v)
+    names["k{v}"] = v
+for i in 0..3:
+    mine.push(100)
+    grow(i)
+    add_item(i)
+    put("p", i)
+print "{mine.len()} {mine[6]} {names.len()} {item_count()} {look("p")}"
+""")).to_equal("7 2 3 3 2")
+
+    it "a nested call and a closure see the write":
+        expect(output_of("nested", r"""var mine: i64 = 1
+fn inner() -> i64: mine
+fn outer() -> i64:
+    mine = mine + 1
+    inner()
+val reader = \x: mine + x
+mine = 10
+val a = outer()
+mine = mine + 5
+print "{a} {inner()} {reader(0)}"
+""")).to_equal("11 16 16")

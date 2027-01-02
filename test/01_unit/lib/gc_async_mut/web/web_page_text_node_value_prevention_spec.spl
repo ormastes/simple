@@ -1,0 +1,65 @@
+# @cover src/lib/gc_async_mut/web/browser_session.spl
+# Prevention for web_page_text_node_value_lost_across_scripts_2026-12-31.
+# Verifies data-only, textContent-only, empty-string, repeated-reference, and
+# sibling text node edits across multiple scripts.
+
+use std.spec.*
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+
+describe "Web page text node mutation sync across scripts (prevention)":
+    it "syncs data-only and textContent-only edits on text nodes across scripts":
+        var session = BrowserSession.new()
+        val html = "<html><body><p id='a'>initA</p><p id='b'>initB</p></body></html>"
+        match session.open_html("https://example.test/nv-prev-1.html", html):
+            Ok(_): pass_do_nothing
+            Err(err): fail("open failed: {err}")
+        match session.eval_script("document.getElementById('a').firstChild.data = 'DA'; document.getElementById('b').firstChild.textContent = 'TB';"):
+            Ok(_): pass_do_nothing
+            Err(err): fail("script 1 failed: {err}")
+        match session.eval_script("[document.getElementById('a').firstChild.nodeValue, document.getElementById('a').textContent, document.getElementById('b').firstChild.nodeValue, document.getElementById('b').firstChild.data, document.getElementById('b').textContent].join('|')"):
+            Ok(JsValue.String(s)): expect(s).to_equal("DA|DA|TB|TB|TB")
+            Ok(other): fail("expected string, got {other}")
+            Err(err): fail("script 2 failed: {err}")
+        expect(session.current_body_html).to_contain("<p id=\"a\">DA</p>")
+        expect(session.current_body_html).to_contain("<p id=\"b\">TB</p>")
+
+    it "keeps a saved text node reference editable across three scripts and supports clearing to empty":
+        var session = BrowserSession.new()
+        val html = "<html><body><div id='x'>one</div></body></html>"
+        match session.open_html("https://example.test/nv-prev-2.html", html):
+            Ok(_): pass_do_nothing
+            Err(err): fail("open failed: {err}")
+        match session.eval_script("window.__tn = document.getElementById('x').firstChild; window.__tn.nodeValue = 'two';"):
+            Ok(_): pass_do_nothing
+            Err(err): fail("script 1 failed: {err}")
+        match session.eval_script("window.__tn.nodeValue = 'three';"):
+            Ok(_): pass_do_nothing
+            Err(err): fail("script 2 failed: {err}")
+        match session.eval_script("document.getElementById('x').textContent + '|' + (window.__tn === document.getElementById('x').firstChild)"):
+            Ok(JsValue.String(s)): expect(s).to_equal("three|true")
+            Ok(other): fail("expected string, got {other}")
+            Err(err): fail("script 3 failed: {err}")
+        match session.eval_script("window.__tn.nodeValue = '';"):
+            Ok(_): pass_do_nothing
+            Err(err): fail("script 4 failed: {err}")
+        match session.eval_script("document.getElementById('x').textContent"):
+            Ok(JsValue.String(s)): expect(s).to_equal("")
+            Ok(other): fail("expected string, got {other}")
+            Err(err): fail("script 5 failed: {err}")
+        expect(session.current_body_html).to_equal("<div id=\"x\"></div>")
+
+    it "syncs mixed text and element siblings without losing element children":
+        var session = BrowserSession.new()
+        val html = "<html><body><div id='m'>pre<span>mid</span>post</div></body></html>"
+        match session.open_html("https://example.test/nv-prev-3.html", html):
+            Ok(_): pass_do_nothing
+            Err(err): fail("open failed: {err}")
+        match session.eval_script("document.getElementById('m').firstChild.nodeValue = 'PRE'; document.getElementById('m').lastChild.nodeValue = 'POST';"):
+            Ok(_): pass_do_nothing
+            Err(err): fail("script 1 failed: {err}")
+        match session.eval_script("document.getElementById('m').innerHTML + '|' + document.getElementById('m').textContent"):
+            Ok(JsValue.String(s)): expect(s).to_equal("PRE<span>mid</span>POST|PREmidPOST")
+            Ok(other): fail("expected string, got {other}")
+            Err(err): fail("script 2 failed: {err}")

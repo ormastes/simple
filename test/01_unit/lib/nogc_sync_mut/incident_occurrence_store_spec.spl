@@ -72,6 +72,29 @@ describe "OccurrenceStoreV1 redaction, idempotency, quotas and quarantine":
         expect(listed.records.len()).to_equal(0)
         expect(is_dir(dir)).to_equal(false)
 
+    it "keeps the file and byte quota exact while another writer adds files":
+        # @req REPORT-02
+        val dir = _scratch_dir("writers")
+        val config = OccurrenceStoreConfigV1(spool_dir: dir, max_record_bytes: IncidentBytesV1(value: 16384),
+            max_spool_files: IncidentCountV1(value: 5), max_spool_bytes: IncidentBytesV1(value: 1000000))
+        var first = OccurrenceStoreV1.open(config)
+        var second = OccurrenceStoreV1.open(config)
+        for id in ["occ_1", "occ_2"]:
+            expect(first.write_occurrence(_make_record(id + "_a", "x", "")).is_ok()).to_equal(true)
+            expect(second.write_occurrence(_make_record(id + "_b", "x", "")).is_ok()).to_equal(true)
+        expect(second.write_occurrence(_make_record("occ_3", "x", "")).is_ok()).to_equal(true)
+        # Both have written files; neither goes past the fifth one.
+        expect(first.write_occurrence(_make_record("occ_4", "x", "")).unwrap_err()).to_equal("spool file quota reached (5)")
+        expect(second.write_occurrence(_make_record("occ_5", "x", "")).unwrap_err()).to_equal("spool file quota reached (5)")
+        val used = first.spool_stats_readonly().total_bytes.value
+        # A file of another writer counts with its size.
+        var tight = OccurrenceStoreV1.open(OccurrenceStoreConfigV1(spool_dir: dir, max_record_bytes: IncidentBytesV1(value: 16384),
+            max_spool_files: IncidentCountV1(value: 50), max_spool_bytes: IncidentBytesV1(value: used + 5000)))
+        expect(tight.write_occurrence(_make_record("occ_6", "x", "")).is_ok()).to_equal(true)
+        file_write(dir + "/occ_other.sdn", "y".repeat(5000))
+        expect(tight.write_occurrence(_make_record("occ_7", "x", "")).unwrap_err()).to_equal("spool byte quota exceeded ({used + 5000})")
+        dir_remove_all(dir)
+
     it "redacts secrets before writing to disk and rejects conflicting duplicate IDs":
         # @req REPORT-01 REPORT-02
         step("Write record containing secret token through SpoolIncidentSinkV1")

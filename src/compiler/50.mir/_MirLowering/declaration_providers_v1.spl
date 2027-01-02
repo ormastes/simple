@@ -171,6 +171,69 @@ impl MirLowering:
                 provider.symbols, constants, demanded, found, callables, provider.needs_initialization)
         self.reject_missing_global_providers(demanded, found)
 
+    me register_declaration_provider_untyped_callable_returns_v1(module: HirModule):
+        """Fill any remaining `self.fn_return_types` entries for imported
+        non-generic callables whose surface symbol carries no `type_`, reading
+        lowered `return_type` from `self.declaration_repository` when
+        body-free declaration records replace full provider `HirModule`s."""
+        if self.declaration_repository == None:
+            return
+        val repository: MirHirDeclarationRepositoryV1 = self.declaration_repository.unwrap()
+        val consumer_owner = self.canonical_module_owner_v1(module.name)
+        var wanted_by_key: Dict<text, [i64]> = {}
+        var wanted_owners: Dict<text, bool> = {}
+        for raw_sid in module.symbols.symbols.keys():
+            val sid: i64 = raw_sid
+            if self.fn_return_types.contains(sid):
+                continue
+            val sym: HirSymbol = module.symbols.symbols[sid]
+            match sym.kind:
+                case SymbolKind.Function | SymbolKind.Method: ()
+                case _: continue
+            if sym.type_.? or sym.generic_param_count > 0:
+                continue
+            val raw_owner = sym.defining_module ?? ""
+            if raw_owner == "":
+                continue
+            val owner = self.canonical_module_owner_v1(raw_owner)
+            if owner == "" or owner == consumer_owner:
+                continue
+            val key = mir_provider_callable_key(owner, sym.name)
+            var ids = if wanted_by_key.has(key): wanted_by_key[key] else: []
+            ids.push(sid)
+            wanted_by_key[key] = ids
+            wanted_owners[owner] = true
+        if wanted_by_key.len() == 0:
+            return
+        for name in repository.ordered_modules:
+            val provider: MirHirModuleDeclarationsV1 = repository.modules[name]
+            val provider_owner = self.canonical_module_owner_v1(provider.name)
+            if not wanted_owners.has(provider_owner):
+                continue
+            for raw_fn in provider.functions:
+                val fn_: MirHirFunctionDeclarationV1 = raw_fn
+                if fn_.type_params.len() > 0:
+                    continue
+                val display = provider.symbols.symbol_display_name(fn_.symbol, fn_.name)
+                val key_display = mir_provider_callable_key(provider_owner, display)
+                val key_name = mir_provider_callable_key(provider_owner, fn_.name)
+                var matched_ids: [i64] = []
+                if wanted_by_key.has(key_display):
+                    for mid in wanted_by_key[key_display]:
+                        matched_ids.push(mid)
+                if key_name != key_display and wanted_by_key.has(key_name):
+                    for mid in wanted_by_key[key_name]:
+                        matched_ids.push(mid)
+                if matched_ids.len() == 0:
+                    continue
+                val relocated = self.relocate_provider_type(fn_.return_type, provider.symbols)
+                match relocated.kind:
+                    case HirTypeKind.Infer(_, _) | HirTypeKind.Error: continue
+                    case _: ()
+                for mid in matched_ids:
+                    if not self.fn_return_types.contains(mid):
+                        self.fn_return_types[mid] = relocated
+
     me register_declaration_provider_layouts_v1(module: HirModule):
         val repository: MirHirDeclarationRepositoryV1 = self.declaration_repository.unwrap()
         var consumer_names: Dict<text, bool> = {}
@@ -522,8 +585,11 @@ impl MirLowering:
                     var local = self.lower_expr_for_slot(remapped, declared)
                     match declared.kind:
                         case HirTypeKind.Any:
+                            local = self.box_runtime_value(self.box_value_for_any_v1(local, remapped))
+                        case HirTypeKind.TypeParam(_, _):
                             local = self.box_runtime_value(local)
-                        case _: ()
+                        case _:
+                            local = self.module_slot_value_v1(local, declared)
                     mir_operand_copy(local)
                 result.push(operand)
                 self.declaration_default_bind_parameter_v1(param, operand, frame, false)

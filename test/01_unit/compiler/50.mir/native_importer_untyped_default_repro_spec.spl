@@ -1,0 +1,164 @@
+# @cover src/compiler/20.hir/hir_lowering/module_surface_declarations.spl 15%
+# @cover src/compiler/20.hir/hir_lowering/module_surface_registry_index.spl 15%
+# @cover src/compiler/20.hir/hir_lowering/_Items/trait_impl_lowering.spl 10%
+# @cover src/compiler/50.mir/mir_data.spl 5%
+#
+# Reproducer spec for native_importer_untyped_default_param_wrong_value_2026-12-31:
+# remaining importer cases after #22698:
+#   1. method-call defaults (`[1, 2].len()`, `"a".upper()`, `[1.0, 2.0].len()`, `S.trim()`,
+#      chained methods, user struct methods)
+#   2. calls to functions without a written result type (`fn f(a: i64): a`,
+#      `fn f(a): a` for both untyped `n = f(4)` and typed `n: i64 = f(4)`,
+#      `fn f(): "x"`, and void/docstring `fn f(): "just docs"`)
+#   3. constants imported by `own` from `own2` (`K = 10u8` -> text, `K = 1.5` -> f64)
+
+use std.spec.{describe, it, expect}
+use test.helpers.native_modules_run.{native_modules_output}
+
+fn run_two(name: text, own: text, app: text) -> text:
+    val module = "own_rep_" + name
+    native_modules_output([module, "app_rep_" + name], [own, app.replace("use own.", "use " + module + ".")], "imp_def_repro_" + name)
+
+fn run_three(name: text, own2: text, own: text, app: text) -> text:
+    val m2 = "own2_rep_" + name
+    val m1 = "own_rep_" + name
+    native_modules_output(
+        [m2, m1, "app_rep_" + name],
+        [own2, own.replace("use own2.", "use " + m2 + "."), app.replace("use own.", "use " + m1 + ".")],
+        "imp_def_repro_" + name
+    )
+
+val METHOD_OWN = r"""
+val S = "  hi  "
+
+pub struct Box:
+    v: f64
+
+impl Box:
+    fn get() -> f64:
+        self.v
+
+pub fn k_len(n = [1, 2].len()) -> text:
+    "<{n}>"
+
+pub fn k_flen(n = [1.0, 2.0].len()) -> text:
+    "<{n}>"
+
+pub fn k_upper(n = "a".upper()) -> text:
+    "<{n}>"
+
+pub fn k_trim(n = S.trim()) -> text:
+    "<{n}>"
+
+pub fn k_chain(n = "  hi  ".trim().upper()) -> text:
+    "<{n}>"
+
+pub fn k_box(n = Box(v: 2.5).get()) -> f64:
+    n + 1.0
+"""
+
+val METHOD_APP = r"""
+use own.{k_len, k_flen, k_upper, k_trim, k_chain, k_box}
+
+fn main():
+    print(k_len())
+    print(k_len(9))
+    print(k_flen())
+    print(k_upper())
+    print(k_upper("z"))
+    print(k_trim())
+    print(k_chain())
+    print(k_box())
+    print(k_box(4.5))
+"""
+
+val UNTYPED_FN_OWN = r"""
+fn fi(a: i64):
+    a
+
+fn fa(a):
+    a
+
+fn fx(): "x"
+
+fn fdoc():
+    "just docs"
+
+pub fn k_fi(n = fi(4)) -> text:
+    "<{n}>"
+
+pub fn k_fa(n = fa(4)) -> text:
+    "<{n}>"
+
+pub fn k_fa_i64(n: i64 = fa(4)) -> text:
+    "<{n}>"
+
+pub fn k_fa_f64(n: f64 = fa(4.5)) -> f64:
+    n + 1.0
+
+pub fn k_fa_text(n: text = fa("hi")) -> text:
+    "<{n}>"
+
+pub fn k_fa_bool(n: bool = fa(true)) -> text:
+    if n: "T" else: "F"
+
+pub fn k_fx(n = fx()) -> text:
+    "<{n}>"
+
+pub fn k_fdoc(n = fdoc()) -> text:
+    "<{n}>"
+"""
+
+val UNTYPED_FN_APP = r"""
+use own.{k_fi, k_fa, k_fa_i64, k_fa_f64, k_fa_text, k_fa_bool, k_fx, k_fdoc}
+
+fn main():
+    print("{k_fi()} {k_fi(9)} {k_fa()} {k_fa(9)} {k_fa_i64()} {k_fa_i64(9)} {k_fa_f64()} {k_fa_f64(2.5)} {k_fa_text()} {k_fa_text("ok")} {k_fa_bool()} {k_fa_bool(false)} {k_fx()} {k_fx("y")} {k_fdoc("ok")}")
+"""
+
+val IMP_CONST_OWN2 = r"""
+pub val K8 = 10u8
+pub val KF = 1.5
+pub val KS = "hi"
+pub val KB = true
+"""
+
+val IMP_CONST_OWN = r"""
+use own2.{K8, KF, KS, KB}
+
+pub fn k8(n = K8) -> text:
+    "<{n}>"
+
+pub fn kf(n = KF) -> f64:
+    n + 1.0
+
+pub fn ks(n = KS) -> text:
+    "<{n}>"
+
+pub fn kb(n = KB) -> text:
+    if n: "yes" else: "no"
+"""
+
+val IMP_CONST_APP = r"""
+use own.{k8, kf, ks, kb}
+
+fn main():
+    print(k8())
+    print(k8(5u8))
+    print(kf())
+    print(kf(3.5))
+    print(ks())
+    print(ks("z"))
+    print(kb())
+    print(kb(false))
+"""
+
+describe "native importer untyped default reproducer (2026-12-31)":
+    it "handles method-call defaults including builtins, chains, and user methods":
+        expect(run_two("methods", METHOD_OWN, METHOD_APP)).to_equal("<2>\n<9>\n<2>\n<A>\n<z>\n<hi>\n<HI>\n3.5\n5.5\n")
+
+    it "handles untyped-return function call defaults without double-boxing, raw-word leaks, or void-param errors":
+        expect(run_two("untyped_fn", UNTYPED_FN_OWN, UNTYPED_FN_APP)).to_equal("<4> <9> <4> <9> <4> <9> 5.5 3.5 <hi> <ok> T F <x> <y> <ok>\n")
+
+    it "handles defaults naming constants imported by the declaring module":
+        expect(run_three("imp_const", IMP_CONST_OWN2, IMP_CONST_OWN, IMP_CONST_APP)).to_equal("<10>\n<5>\n2.5\n4.5\n<hi>\n<z>\nyes\nno\n")

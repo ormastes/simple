@@ -200,14 +200,14 @@ fn mir_expr_env_get(key: text) -> text?:
     env_get_opt(key)
 
 # ADR-005 / Decision 2026-12-23: `text[i]` -> `char` codegen switch
-# (`SIMPLE_TEXT_INDEX_CHAR`; default ON after build-closure migration; set
-# `0`/`false`/`off` for legacy `rt_index_get` + `Opaque("str")` rollback).
+# (`SIMPLE_TEXT_INDEX_CHAR=1`/`true`/`on`; default OFF: `rt_index_get` +
+# `Opaque("str")`). ON stores a bare code point where a `text` is declared
+# (return, field, list, dict key, parameter): see
+# native_text_index_char_lost_in_text_slot_2027-01-02 before turning it on.
 # @allow(primitive_api)  # reason: internal MIR lowering env-gate predicate exposed for held-verify unit specs
 pub fn mir_text_index_char_enabled() -> bool:
     val raw = (mir_expr_env_get("SIMPLE_TEXT_INDEX_CHAR") ?? "").trim().to_lower()
-    if raw == "0" or raw == "false" or raw == "off":
-        return false
-    true
+    raw == "1" or raw == "true" or raw == "on"
 
 # ----------------------------------------------------------------------------
 # Garbage-HirExpr breadcrumb (stage-3 self-host blocker #8, 2026-08-05)
@@ -846,22 +846,31 @@ impl MirLowering:
                     if generic_owner != "":
                         bare_param = self.generic_field_param_name(generic_owner, field_idx)
                         if bare_param != "" or self.generic_field_is_over_param(generic_owner, field_idx):
-                            if bare_param == "":
-                                # `items: [T]` / `first: T?` read off a base whose
-                                # HIR type carries the instance's arguments: prefer
-                                # substituting the declared field type with the
-                                # base's concrete type arguments over `expr_value.type_`
-                                # (HIR can stamp an erased `[i64]` on `m.items` for
-                                # `Many<Rec>` when `Rec` itself has an `[i64]` field,
-                                # which would decode the `Rec` pointer with `>> 3`).
-                                val substituted_field: HirType? = self.generic_instance_field_substituted(generic_owner, base_local, field_idx)
-                                if val present_substituted = substituted_field:
-                                    val substituted_t: HirType = present_substituted
-                                    val (sub_type, sub_nested) = self.instance_field_mir_type(substituted_t)
+                            # Prefer the receiver's own instantiated HIR type
+                            # arguments first (both `items: [T]` and bare
+                            # `val_: T`), then the receiver's own construct-site
+                            # `generic_instance_field_types`, and only fall back
+                            # to `instance_field_stamp(expr_value)` when the
+                            # receiver carries no instance metadata: HIR can
+                            # stamp an erased/unrelated type from another
+                            # construct site onto `expr_value.type_` (e.g.
+                            # `[i64]` on `Box<[[i64]]>.val_` or a later
+                            # `Box<Pair>.val_`).
+                            val substituted_field: HirType? = self.generic_instance_field_substituted(generic_owner, base_local, field_idx)
+                            if val present_substituted = substituted_field:
+                                val substituted_t: HirType = present_substituted
+                                val (sub_type, sub_nested) = self.instance_field_mir_type(substituted_t)
+                                generic_field_resolved = true
+                                generic_field_hir = substituted_field
+                                field_type = sub_type
+                                generic_field_nested_name = sub_nested
+                            if not generic_field_resolved and bare_param != "":
+                                val (gf_resolved, gf_type, gf_nested) = self.generic_instance_field_type(generic_owner, base_local, field_idx)
+                                if gf_resolved:
                                     generic_field_resolved = true
-                                    generic_field_hir = substituted_field
-                                    field_type = sub_type
-                                    generic_field_nested_name = sub_nested
+                                    field_type = gf_type
+                                    generic_field_nested_name = gf_nested
+                                    generic_field_hir = self.generic_instance_field_hir_arg(generic_owner, base_local, field_idx)
                             if not generic_field_resolved:
                                 # In the erased body of `fn f<T>` the field is `T` or
                                 # `[T]` still; a stamp that names a type there (`[i64]`)
@@ -875,14 +884,7 @@ impl MirLowering:
                                     field_type = st_type
                                     generic_field_nested_name = st_nested
                                 elif bare_param != "":
-                                    val (gf_resolved, gf_type, gf_nested) = self.generic_instance_field_type(generic_owner, base_local, field_idx)
-                                    if gf_resolved:
-                                        generic_field_resolved = true
-                                        field_type = gf_type
-                                        generic_field_nested_name = gf_nested
-                                        generic_field_hir = self.generic_instance_field_hir_arg(generic_owner, base_local, field_idx)
-                                    else:
-                                        generic_field_unknown_param = bare_param
+                                    generic_field_unknown_param = bare_param
                     var read_field_type = field_type
                     # A bare `T` field of a generic struct holds the tagged word
                     # (see the constructor): a read through a known instance
@@ -897,7 +899,8 @@ impl MirLowering:
                             var instance_is_handle = false
                             var instance_is_scalar_opt = false
                             if val instance_hir = generic_field_hir:
-                                instance_is_bare = self.hir_type_is_bare_type_param(instance_hir)
+                                # An `any` is the tagged word itself.
+                                instance_is_bare = instance_hir.kind == HirTypeKind.Any or self.hir_type_is_bare_type_param(instance_hir)
                                 match instance_hir.kind:
                                     case HirTypeKind.Optional(inst_o_inner):
                                         instance_is_handle = true
@@ -943,7 +946,7 @@ impl MirLowering:
                             val gf_hir_t: HirType = present_gf_hir
                             if bare_param != "" and self.is_class_erased_container_owner_v1(generic_owner):
                                 final_field_result = self.decode_class_erased_raw_value_v1(field_result, gf_hir_t)
-                            elif bare_param != "" and self.hir_type_is_bare_type_param(gf_hir_t):
+                            elif bare_param != "" and (gf_hir_t.kind == HirTypeKind.Any or self.hir_type_is_bare_type_param(gf_hir_t)):
                                 self.mark_runtime_value_local(final_field_result.id)
                             elif bare_param != "" and not self.is_class_erased_container_owner_v1(generic_owner):
                                 # A bare `T` field instantiated to a scalar Optional (`W<f64?>`,
@@ -989,6 +992,19 @@ impl MirLowering:
                                     case HirTypeKind.Optional(_):
                                         self.native_trait_concrete_option_locals[final_field_result.id] = true
                                     case _: ()
+                        else:
+                            match field_type.kind:
+                                case MirTypeKind.Array(ft_elem, _) | MirTypeKind.Slice(ft_elem):
+                                    self.runtime_array_locals[final_field_result.id] = true
+                                    self.mark_runtime_value_local(final_field_result.id)
+                                    match ft_elem.kind:
+                                        case MirTypeKind.Array(_, _) | MirTypeKind.Slice(_):
+                                            self.array_element_struct_syms[final_field_result.id] = "__runtime_array__"
+                                        case _: ()
+                                case MirTypeKind.Dict(_, _):
+                                    self.runtime_dict_locals[final_field_result.id] = true
+                                    self.mark_runtime_value_local(final_field_result.id)
+                                case _: ()
                         self.release_field_temp_object_v1(base, lowered_field_base, base_local, field_temp_suppressed)
                         return final_field_result
                     # Keep chained aggregate and array-field identity on the
@@ -1249,13 +1265,17 @@ impl MirLowering:
             if self.is_known_top_level_function(named_var_name, named_var_symbol):
                 val fn_value_name = self.provider_callable_symbol_name(named_var_symbol, named_var_name)
                 val declared_fn_type = self.function_value_type_v1(named_var_symbol, fn_value_name)
-                val fn_value_type = MirType(kind: MirTypeKind.FuncPtr(MirSignature(
-                    params: [], return_type: MirType.i64(), is_variadic: false
-                )))
+                var fn_value_origin = self.provider_callable_call_origin_v1(named_var_symbol)
+                if fn_value_origin == MirCallOrigin.Unknown:
+                    fn_value_origin = MirCallOrigin.Source
+                val fn_value_operand = MirOperand(
+                    kind: MirOperandKind.Const(MirConstValue.Str(fn_value_name), declared_fn_type),
+                    call_origin: fn_value_origin)
                 var b_fn_value = self.builder
-                val fn_value_local = b_fn_value.new_temp(fn_value_type)
-                b_fn_value.emit_const(fn_value_local, MirConstValue.Str(fn_value_name), declared_fn_type)
+                val fn_value_local = b_fn_value.emit_cast(fn_value_operand, declared_fn_type)
                 self.builder = b_fn_value
+                if val fn_hir_ty = self.function_value_hir_type_v1(named_var_symbol, expr_value.span):
+                    self.remember_local_hir_type(fn_value_local.id, fn_hir_ty, 0, 0)
                 return fn_value_local
             self.error_fatal("undefined variable " + named_var_name, Some(expr_value.span))
             var b_missing_named_var = self.builder
@@ -1657,7 +1677,11 @@ impl MirLowering:
 
             case Try(try_base):
                 # `expr?` — Err propagates via early return, Ok yields payload.
-                self.lower_try_expr(try_base)
+                val outer_edge = self.release_edge_end
+                self.release_edge_end = expr_value.span.end
+                val tried = self.lower_try_expr(try_base)
+                self.release_edge_end = outer_edge
+                tried
 
             case HostGpuLane(lane_code, payload_size, marker, body):
                 self.lower_host_gpu_lane(lane_code, payload_size, marker, body)
@@ -1676,7 +1700,10 @@ impl MirLowering:
 
             case Break(break_label, break_value):
                 if self.loop_stack.len() > 0:
+                    val outer_edge = self.release_edge_end
+                    self.release_edge_end = expr_value.span.end
                     self.emit_pending_struct_releases_for_loop_exit_v1()
+                    self.release_edge_end = outer_edge
                     val (loop_continue_block, break_block) = self.loop_stack[self.loop_stack.len() - 1]
                     var b = self.builder
                     if not b.current_block_has_explicit_terminator():
@@ -1689,7 +1716,10 @@ impl MirLowering:
 
             case Continue(cont_label):
                 if self.loop_stack.len() > 0:
+                    val outer_edge = self.release_edge_end
+                    self.release_edge_end = expr_value.span.end
                     self.emit_pending_struct_releases_for_loop_exit_v1()
+                    self.release_edge_end = outer_edge
                     val (continue_block, loop_break_block) = self.loop_stack[self.loop_stack.len() - 1]
                     var b = self.builder
                     if not b.current_block_has_explicit_terminator():

@@ -202,6 +202,41 @@ impl MirLowering:
         self.global_statics_by_id[symbol_id] = static_
         Some(static_)
 
+    fn module_variable_is_its_slot_v1(symbol_id: i64, stored_type: MirType) -> bool:
+        """True when the value itself stands in the slot of this module variable (numbers,
+        `bool`, `char`, raw pointers), false when the slot holds the handle of a value."""
+        if val global_symbol = self.symbols.get_symbol_raw(symbol_id):
+            if val declared = global_symbol.type_:
+                match declared.kind:
+                    case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Ptr(_, _): return true
+                    case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
+                    case _: return false
+        match stored_type.kind:
+            case MirTypeKind.I8 | MirTypeKind.I16 | MirTypeKind.I32 | MirTypeKind.I64 |
+                 MirTypeKind.U8 | MirTypeKind.U16 | MirTypeKind.U32 | MirTypeKind.U64 |
+                 MirTypeKind.F32 | MirTypeKind.F64 | MirTypeKind.Bool | MirTypeKind.Char: true
+            case _: false
+
+    fn lent_module_variable_argument_v1(value: HirExpr, declared: HirType) -> HirExpr:
+        """`&G` and `&mut G` as the argument of a `&T` or `&mut T` parameter, `G` a module
+        variable: `G` itself, as `f(G)` passes it. Any other argument as it is."""
+        match declared.kind:
+            case HirTypeKind.Ref(_, _): ()
+            case _: return value
+        match value.kind:
+            case HirExprKind.Unary(op, operand):
+                match op:
+                    case HirUnaryOp.Ref | HirUnaryOp.RefMut:
+                        val symbol_id = match operand.kind:
+                            case HirExprKind.Var(symbol): mir_expr_symbol_id_value(symbol)
+                            case HirExprKind.NamedVar(symbol, _): mir_expr_symbol_id_value(symbol)
+                            case _: -1
+                        if symbol_id >= 0 and self.find_local(symbol_id).id < 0 and self.global_symbol_ids.contains(symbol_id):
+                            return operand
+                    case _: ()
+            case _: ()
+        value
+
     me try_lower_global_addr(operand: HirExpr, mutable: bool) -> LocalId?:
         """Lower a resolved module-static identifier without first loading it."""
         var symbol_id = -1
@@ -216,10 +251,20 @@ impl MirLowering:
             return None
         var static_ = self.find_global_static(symbol_id)
         if not static_.?:
+            if self.global_constants_by_id.contains(symbol_id):
+                val constant: MirConstant = self.global_constants_by_id[symbol_id]
+                if not self.module_variable_is_its_slot_v1(symbol_id, folded_global_scalar_type(constant)):
+                    return self.try_lower_global_read(symbol_id)
             static_ = self.materialize_folded_global_static_for_address(symbol_id)
         if not static_.?:
             return None
         val target = static_.unwrap()
+        # A record, a list, a text and every other value behind a handle: the callee of
+        # a lent local gets the handle, so it gets the stored handle here. With the
+        # address of the slot it read and wrote the handle word and what lies after it.
+        # Bug: native_lent_module_variable_slot_address_2027-01-02
+        if not self.module_variable_is_its_slot_v1(symbol_id, target.type_):
+            return self.try_lower_global_read(symbol_id)
         self.ensure_imported_global_initialized(symbol_id)
         var b = self.builder
         val dest = b.emit_global_addr(target.symbol, target.type_, mutable)
@@ -575,13 +620,17 @@ impl MirLowering:
                 self.builder = b_generic
                 return Some(generic_tmp)
             val callable_name = self.provider_callable_symbol_name(declared_resolved, sym.name)
+            var fn_origin = self.provider_callable_call_origin_v1(declared_resolved)
+            if fn_origin == MirCallOrigin.Unknown:
+                fn_origin = MirCallOrigin.Source
             val fn_operand = MirOperand(kind: MirOperandKind.Const(
                 MirConstValue.Str(callable_name),
                 MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: mir_params, return_type: mir_ret, is_variadic: false)))
-            ))
+            ), call_origin: fn_origin)
             var b_fn = self.builder
             val fn_local = b_fn.emit_cast(fn_operand, MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: mir_params, return_type: mir_ret, is_variadic: false))))
             self.builder = b_fn
+            self.remember_local_hir_type(fn_local.id, fn_type, 0, 0)
             Some(fn_local)
         else:
             None

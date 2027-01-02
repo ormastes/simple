@@ -1,6 +1,31 @@
 # Piece Table — gap-buffer-style text storage for the editor buffer.
 #
-# Provides: PieceTable.
+# Provides: PieceTable, text_column_byte.
+#
+# Columns are character columns everywhere (`text.len()` units, as the cursor
+# has them), never byte positions.
+
+fn text_column_byte(line: text, from: i64, columns: i64) -> i64:
+    """The byte position `columns` characters after the byte position `from`. The
+    only place where a column becomes a position inside the text.
+
+    It returns the position, not the finished line, and callers cut with `slice`
+    in one expression: rc.87 keeps one more copy of the line at every key when a
+    function returns the new text."""
+    val size = line.byte_len()
+    val start = if from < 0: 0 elif from > size: size else: from
+    if columns <= 0:
+        return start
+    if line.len() == size:
+        val end = start + columns
+        return if end > size: size else: end
+    var pos = start
+    var left = columns
+    while left > 0 and pos < size:
+        val lead = line.byte_at(pos)
+        pos = pos + (if lead < 0x80: 1 elif lead < 0xC0: 1 elif lead < 0xE0: 2 elif lead < 0xF0: 3 else: 4)
+        left = left - 1
+    if pos > size: size else: pos
 
 class PieceTable:
     # Simplified implementation: backed by a flat text with lines split on demand.
@@ -15,32 +40,10 @@ class PieceTable:
             me.content = me.content + text_to_insert
             return
         val target_line = lines[line]
-        val line_bytes = target_line.byte_len()
-        val safe_col = if col < 0: 0 elif col > line_bytes: line_bytes else: col
-        val before = target_line.slice(0, safe_col)
-        val after = target_line.slice(safe_col, line_bytes)
-        var new_lines: [text] = []
-        var i = 0
-        while i < lines.len():
-            if i == line:
-                new_lines.push(before + text_to_insert + after)
-            else:
-                new_lines.push(lines[i])
-            i = i + 1
-        me.content = new_lines.join("\n")
-
-    me delete(line: i64, col: i64, count: i64):
-        if count <= 0:
-            return
-        val lines = me.content.split("\n")
-        if line < 0 or line >= lines.len():
-            return
-        val target_line = lines[line]
-        val line_bytes = target_line.byte_len()
-        if col < 0 or col >= line_bytes:
-            return
-        val end = if count > line_bytes - col: line_bytes else: col + count
-        val new_line = target_line.slice(0, col) + target_line.slice(end, line_bytes)
+        val line_len = target_line.len()
+        val safe_col = if col < 0: 0 elif col > line_len: line_len else: col
+        val at = text_column_byte(target_line, 0, safe_col)
+        val new_line = target_line.slice(0, at) + text_to_insert + target_line.slice(at, target_line.byte_len())
         var new_lines: [text] = []
         var i = 0
         while i < lines.len():
@@ -50,6 +53,28 @@ class PieceTable:
                 new_lines.push(lines[i])
             i = i + 1
         me.content = new_lines.join("\n")
+
+    me delete(line: i64, col: i64, count: i64):
+        if count <= 0 or line < 0 or col < 0:
+            return
+        val lines = me.content.split("\n")
+        if line >= lines.len():
+            return
+        val target_line = lines[line]
+        val line_len = target_line.len()
+        if col > line_len:
+            return
+        var line_byte = 0
+        var i = 0
+        while i < line:
+            line_byte = line_byte + lines[i].byte_len() + 1
+            i = i + 1
+        val from = line_byte + text_column_byte(target_line, 0, col)
+        val size = me.content.byte_len()
+        if from >= size:
+            return
+        val to = text_column_byte(me.content, from, count)
+        me.content = me.content.slice(0, from) + me.content.slice(to, size)
 
     fn line_count() -> i64:
         me.content.split("\n").len()

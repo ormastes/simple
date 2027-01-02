@@ -158,8 +158,7 @@ const ALLOWED_KNOWN_GAPS: &[(&str, &str)] = &[
     ("rt_log_set_scope_level", "see rt_log_clear_scope_levels"),
     ("rt_madvise", "page advice; memory.rs registers mmap/munmap/mprotect/page_size but not madvise"),
     ("rt_path_parent", "path helper; interp exposes rt_path_* subset without parent"),
-    ("rt_print_value", "MIR-lowering print builtins; the interpreter implements print/println natively and registers rt_print and rt_print_err only"),
-    ("rt_println", "see rt_print_value"),
+    ("rt_print_value", "MIR-lowering print builtins; the interpreter implements print/println natively and registers rt_print, rt_println and rt_print_err only"),
     ("rt_println_value", "see rt_print_value"),
     ("rt_process_run_with_limits", "rlimit-bounded run (Rust unix-only, audit item 9); interp registers run/run_timeout/run_bounded"),
     ("rt_process_spawn", "raw spawn; the interpreter registers spawn_async/spawn_piped/spawn_guarded but not spawn/spawn_inherit (audit item 5)"),
@@ -466,7 +465,7 @@ fn posix_abi_serves_path_identity_externs() {
             "{name} must be served by posix_abi on Linux only"
         );
     }
-    for name in ["_NSGetExecutablePath", "proc_listallpids", "proc_pidinfo"] {
+    for name in ["_NSGetExecutablePath", "proc_listallpids", "proc_pidinfo", "proc_pid_rusage"] {
         assert_eq!(
             super::posix_abi::is_supported_name(name),
             cfg!(target_os = "macos"),

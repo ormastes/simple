@@ -162,21 +162,39 @@ impl MirLowering:
                     case _: ()
         if agrees:
             if state == 0:
-                self.inferred_array_elem_state[container.id] = 1
+                self.set_inferred_array_elem_state_v1(container.id, 1)
                 self.remember_local_hir_type(container.id, HirType(kind: HirTypeKind.Array(elem_type, None), span: Span.empty()), 0, 0)
             return
-        self.inferred_array_elem_state[container.id] = 2
+        self.set_inferred_array_elem_state_v1(container.id, 2)
         if state == 1:
             self.remember_local_hir_type(container.id, HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Error, span: Span.empty()), None), span: Span.empty()), 0, 0)
 
+    me set_inferred_array_elem_state_v1(local_id: i64, next_state: i64):
+        val prev = if self.inferred_array_elem_state.contains(local_id): self.inferred_array_elem_state[local_id] else: 0
+        if prev < 3 and next_state >= 3:
+            self.active_typed_declared_list_count = self.active_typed_declared_list_count + 1
+        elif prev >= 3 and next_state < 3:
+            self.active_typed_declared_list_count = self.active_typed_declared_list_count - 1
+        self.inferred_array_elem_state[local_id] = next_state
+
     fn hir_is_untyped_list_v1(t: HirType) -> bool:
         """`list` or `[Any]`: every element is a tagged word of any kind."""
+        if t == None:
+            return false
         match t.kind:
-            case HirTypeKind.Array(element, _): element.kind == HirTypeKind.Any
+            case HirTypeKind.Array(element, _): element != None and element.kind == HirTypeKind.Any
             case _: false
 
     fn local_is_untyped_list_v1(local_id: i64) -> bool:
         if val known = self.find_local_hir_type(local_id): self.hir_is_untyped_list_v1(known) else: false
+
+    fn local_holds_any_values_v1(local_id: i64) -> bool:
+        """An untyped list, or a dict declared with `any` values."""
+        if val known = self.find_local_hir_type(local_id):
+            match known.kind:
+                case HirTypeKind.Dict(_, value): return value.kind == HirTypeKind.Any
+                case _: return self.hir_is_untyped_list_v1(known)
+        false
 
     fn literal_element_word_v1(local: LocalId) -> text:
         """What a lowered element is, as far as its local tells."""
@@ -198,26 +216,38 @@ impl MirLowering:
 
     me note_declared_list_literal_v1(local: LocalId, init: HirExpr, declared: HirType):
         """`var d: list = [1, 2]` has the type its elements show until a store of
-        another kind (state 3 of `inferred_array_elem_state`, 4 when it starts empty)."""
+        another kind or a branch/loop mutation (state 3 of `inferred_array_elem_state`,
+        4 when it starts empty)."""
         if self.hir_is_untyped_list_v1(declared):
             match init.kind:
-                case HirExprKind.ArrayLit(elements, _): 
-                    self.inferred_array_elem_state[local.id] = if elements.len() == 0: 4 else: 3
+                case HirExprKind.ArrayLit(elements, _):
+                    self.set_inferred_array_elem_state_v1(local.id, if elements.len() == 0: 4 else: 3)
                     if val shown = self.local_mir_type_of(local):
                         match shown.kind:
                             case MirTypeKind.Array(element, _):
                                 # `[u64]` promises raw words to every store and read; these are tagged.
                                 if element.kind == MirTypeKind.U64: self.read_as_list_of_any_v1(local)
                             case _: ()
-                case _: ()
+                case _:
+                    if not self.local_is_untyped_list_v1(local.id):
+                        self.set_inferred_array_elem_state_v1(local.id, 3)
+
+    fn symbol_is_declared_list_v1(symbol_id: i64) -> bool:
+        if symbol_id < 0: return false
+        if val declared = self.symbols.get_symbol_type_raw(symbol_id):
+            return self.hir_is_untyped_list_v1(declared)
+        false
 
     fn declared_list_target_v1(target: HirExpr) -> LocalId?:
-        """The local of a variable that was declared `list` with a literal."""
+        """The local of a variable that was declared `list`."""
         var symbol_id = -1
         match target.kind:
             case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _): symbol_id = symbol.id
             case _: ()
+        if symbol_id < 0: return None
         if val local = self.find_local(symbol_id):
+            if self.symbol_is_declared_list_v1(symbol_id):
+                return Some(local)
             if self.inferred_array_elem_state.contains(local.id):
                 val state = self.inferred_array_elem_state[local.id]
                 if state >= 3 or (state == 2 and self.local_is_untyped_list_v1(local.id)):
@@ -225,13 +255,41 @@ impl MirLowering:
         None
 
     me declared_list_assigned_v1(target: HirExpr, value: HirExpr) -> HirExpr:
-        """`d = ["a", true]` for a declared list `d`: the literal fills a list again."""
+        """`d = ["a", true]` (or `(d, x) = (["a", true], 1)`) for a declared list `d`:
+        the literal fills a list again."""
         if val local = self.declared_list_target_v1(target):
             self.runtime_elem_value_type = mir_type_map_without(self.runtime_elem_value_type, local.id)
             match value.kind:
                 case HirExprKind.ArrayLit(elements, None):
                     return HirExpr(kind: HirExprKind.ArrayLit(elements, Some(HirType(kind: HirTypeKind.Any, span: value.span))), has_type_: value.has_type_, type_: value.type_, span: value.span)
                 case _: ()
+            return value
+        if not self.has_active_typed_declared_list_v1() and self.inferred_array_elem_state.len() == 0:
+            var has_any_decl_list = false
+            for slot in 0..self.local_symbol_ids.len():
+                if self.symbol_is_declared_list_v1(self.local_symbol_ids[slot]):
+                    has_any_decl_list = true
+                    break
+            if not has_any_decl_list:
+                return value
+        match (target.kind, value.kind):
+            case (HirExprKind.TupleLit(t_elems), HirExprKind.TupleLit(v_elems)):
+                if t_elems.len() == v_elems.len():
+                    var rewritten: [HirExpr] = []
+                    var i = 0
+                    while i < t_elems.len():
+                        rewritten.push(self.declared_list_assigned_v1(t_elems[i], v_elems[i]))
+                        i = i + 1
+                    return HirExpr(kind: HirExprKind.TupleLit(rewritten), has_type_: value.has_type_, type_: value.type_, span: value.span)
+            case (HirExprKind.ArrayLit(t_elems, _), HirExprKind.ArrayLit(v_elems, v_annot)):
+                if t_elems.len() == v_elems.len():
+                    var rewritten: [HirExpr] = []
+                    var i = 0
+                    while i < t_elems.len():
+                        rewritten.push(self.declared_list_assigned_v1(t_elems[i], v_elems[i]))
+                        i = i + 1
+                    return HirExpr(kind: HirExprKind.ArrayLit(rewritten, v_annot), has_type_: value.has_type_, type_: value.type_, span: value.span)
+            case _: ()
         value
 
     me store_in_declared_list_v1(container: LocalId, stored: HirType, known: bool):
@@ -262,7 +320,7 @@ impl MirLowering:
         var builder = self.builder
         builder.set_local_type(container, MirType(kind: MirTypeKind.Array(MirType.i64(), 0)))
         self.builder = builder
-        self.inferred_array_elem_state[container.id] = 2
+        self.set_inferred_array_elem_state_v1(container.id, 2)
 
     fn array_element_owner_is_enum_v1(owner: text) -> bool:
         # An enum call result carries its enum's qualified layout key in
@@ -288,7 +346,7 @@ impl MirLowering:
         # A `list` holds elements of any kind: one store says nothing about the others.
         # Bug: native_declared_list_local_takes_first_element_kind_2026-12-24
         self.infer_empty_array_elem_hir_type(container, value_local)
-        val holds_any = self.local_is_untyped_list_v1(container.id)
+        val holds_any = self.local_holds_any_values_v1(container.id)
         val vt = if holds_any: None else: self.local_mir_type_of(value_local)
         # Presence test does not unwrap; .kind and the concrete
         # runtime_elem_value_type slot need the payload (4710b22a991 class).
@@ -650,20 +708,16 @@ impl MirLowering:
         self.builder = b_go
 
     fn local_list_may_hold_other_kinds_v1(list: LocalId) -> bool:
-        """A `list`. A variable that was declared `list` counts by its declaration: the
-        kind recorded for it is the one stored last in the text of the program, which
-        may be in a branch that did not run."""
+        """A `list` or any array whose elements are not known to be unpacked `i64` words."""
         for slot in 0..self.local_symbol_values.len():
             if self.local_symbol_values[slot].id == list.id:
-                if val declared = self.symbols.get_symbol_type_raw(self.local_symbol_ids[slot]):
-                    if self.hir_is_untyped_list_v1(declared): return true
+                if self.symbol_is_declared_list_v1(self.local_symbol_ids[slot]): return true
         if val known = self.find_local_hir_type(list.id):
             match known.kind:
                 case HirTypeKind.Array(element, _):
-                    return match element.kind:
-                        case HirTypeKind.Any | HirTypeKind.Str | HirTypeKind.Float(_) | HirTypeKind.Bool: true
-                        case HirTypeKind.Int(width, signed): width == 8 and not signed
-                        case _: false
+                    return element.kind != HirTypeKind.Int(64, true)
+                case HirTypeKind.Any:
+                    return true
                 case _: ()
         false
 
@@ -964,6 +1018,15 @@ impl MirLowering:
             if self.local_is_list_element_word_v1(left) and self.local_is_list_element_word_v1(right):
                 return (self.decode_erased_word_v1(left, MirType.i64()), self.decode_erased_word_v1(right, MirType.i64()))
         if left_erased == right_erased:
+            if not left_erased:
+                val lm = self.local_mir_type_of(left) ?? MirType.unit()
+                val rm = self.local_mir_type_of(right) ?? MirType.unit()
+                val left_is_f = lm.kind == MirTypeKind.F64 or lm.kind == MirTypeKind.F32
+                val right_is_f = rm.kind == MirTypeKind.F64 or rm.kind == MirTypeKind.F32
+                if left_is_f and rm.kind == MirTypeKind.I64:
+                    return (left, self.decode_erased_word_v1(right, lm))
+                if right_is_f and lm.kind == MirTypeKind.I64:
+                    return (self.decode_erased_word_v1(left, rm), right)
             return (left, right)
         val other = if left_erased: right else: left
         if self.is_runtime_value_local(other.id) or self.local_is_str(other) or self.runtime_array_locals.contains(other.id) or self.runtime_dict_locals.contains(other.id):
@@ -1225,13 +1288,19 @@ impl MirLowering:
                     is_validated_text_slot = true
             case _: ()
         if is_validated_text_slot:
-            # Bug (stage2_mir_shard_flat_pool_text_len_minus1_2026_10_22):
+            # Bug (stage2_mir_shard_flat_pool_text_len_minus1_2026_10_22) and
+            # Bug (native_string_free_refuses_text_from_list_2026-12-31):
             # container `[text]` and `Dict<K, text>` storage holds registered
             # heap string handles (or unit-wrapped heap handles). Validate `raw`
-            # branchlessly against the string/unit registries before
-            # `rt_interp_cstr` so a freed heap string handle or absent sentinel
-            # (`RT_NIL = 3`, `0`) is masked to `0` (`NULL`, `rt_string_len == -1`)
-            # instead of falling through to `strlen` on freed memory.
+            # branchlessly against the string/unit registries so a freed heap
+            # string handle or absent sentinel (`RT_NIL = 3`, `0`) is masked to
+            # `0` (`NULL`, `rt_string_len == -1`) instead of falling through to
+            # `strlen` on freed memory. Preserve the validated tagged
+            # `RuntimeValue` handle via `Bitcast` to `Opaque("str")` instead of
+            # stripping it to a raw byte pointer via `rt_interp_cstr`, so
+            # identity-tagged consumers (`rt_string_free`, `rt_rc_*`) receive
+            # the tagged handle while `rt_string_free` continues to refuse raw
+            # byte pointers.
             var bvs = self.builder
             val str_eq_fn = MirOperand(kind: MirOperandKind.Const(
                 MirConstValue.Str("rt_string_eq"),
@@ -1250,15 +1319,9 @@ impl MirLowering:
             val valid_bit = bvs.emit_cast(mir_operand_copy(valid_bool), MirType.i64())
             val mask = bvs.emit_binop(MirBinOp.Sub, mir_operand_copy(zero_i64), mir_operand_copy(valid_bit), MirType.i64())
             val safe_raw = bvs.emit_binop(MirBinOp.BitAnd, mir_operand_copy(raw), mir_operand_copy(mask), MirType.i64())
-            val cstr_op = MirOperand(kind: MirOperandKind.Const(
-                MirConstValue.Str("rt_interp_cstr"),
-                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType(kind: MirTypeKind.Opaque("str")), is_variadic: false)))
-            ), call_origin: MirCallOrigin.Runtime)
-            val cstr_res = bvs.emit_call(cstr_op, [mir_operand_copy(safe_raw)], MirType(kind: MirTypeKind.Opaque("str")))
+            val str_local = bvs.emit_bitcast(mir_operand_copy(safe_raw), MirType(kind: MirTypeKind.Opaque("str")))
             self.builder = bvs
-            if val cstr_local = cstr_res:
-                return cstr_local
-            return safe_raw
+            return str_local
         if self.mir_type_is_str(result_type):
             # Check string types before Tuple([]): Str lowers to
             # Tuple([Ptr(U8), U64]) in MIR, which would otherwise fall into the
@@ -1592,7 +1655,10 @@ impl MirLowering:
                     case _: ()
                 val hir_v_concrete = not hir_v_skip and not self.hir_type_mentions_type_param(hir_v, self.symbols)
                 val hir_v_disc = _sffi_enum_discriminant<MirTypeKind>(hir_v_mir.kind)
-                if hir_v_concrete and (hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Bool) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Array(MirType.i64(), 0)) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Slice(MirType.i64())) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Dict(MirType.i64(), MirType.i64())) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.F64) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.F32) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Char) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.U64) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Struct(SymbolId(id: 0))) or self.mir_type_is_str(hir_v_mir)):
+                val hir_v_is_fnptr = match hir_v_mir.kind:
+                    case MirTypeKind.FuncPtr(_): true
+                    case _: false
+                if hir_v_concrete and (hir_v_is_fnptr or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Bool) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Array(MirType.i64(), 0)) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Slice(MirType.i64())) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Dict(MirType.i64(), MirType.i64())) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.F64) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.F32) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Char) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.U64) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Struct(SymbolId(id: 0))) or self.mir_type_is_str(hir_v_mir)):
                     dict_result_type = hir_v_mir
         if _sffi_enum_discriminant<MirTypeKind>(dict_result_type.kind) == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.I64):
             if val noted_value_type = self.noted_runtime_elem_type(base_local):

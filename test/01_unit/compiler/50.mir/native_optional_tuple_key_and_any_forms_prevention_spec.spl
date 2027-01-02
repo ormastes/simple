@@ -1,0 +1,165 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/tuple_dict_key_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_collection_literals_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_array_ops_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/array_accessor_plain_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/50.mir/_MirLoweringStmts/typed_slots_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_binary_ops_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+Prevention spec for `native_optional_tuple_key_and_any_forms_wrong_2026-12-31`:
+Covers generalized edge cases across all 6 forms:
+1. Computed expressions (+, -, *, unary -, if-expr, unannotated var, Some/None/nil, .set, d.keys() round-trip, nested tuples, text? tuple keys) in Dict with optional-member tuple keys
+2. Pushed, inserted, index-assigned, and literal tuples in [(i64?, text)] used as Dict keys in both directions, plus contains / index_of / == and payload-3 vs None fidelity
+3. Dict<any, V> absent-key stops (nil, None, i64? = nil/None across [], contains_key) per Decision 32 and present i64?/text? parity with plain keys
+4. Tuples with present/absent optional members inside [any] lists
+5. All 4 ordering operators (<, <=, >, >=) refused with E-MIR-TUPLE-ORDER on optional-member, plain, literal, bool-first, and optional tuples
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "Prevention: optional tuple keys, any forms, and tuple ordering refusal":
+    if host_os() != "linux":
+        skip("native optional tuple key prevention", "the link line uses Linux linker flags")
+    else:
+        it "normalizes computed expressions, unannotated tuples, Some/None/nil, .set, nested tuples, text?, and d.keys() in Dict<(T?, U), V>":
+            val src = r"""
+fn main() -> i64:
+    var d: Dict<(i64?, text), i64> = {}
+    val a = 5
+    val b = 2
+    val neg = -3
+    val flag = true
+    d[(3, "a")] = 10
+    val raw_sum = (b + 1, "a")
+    val c1 = d.contains_key((a - b, "a"))
+    val c2 = d.contains_key((b * 2 - 1, "a"))
+    val c3 = d.contains_key((-neg, "a"))
+    val c4 = d.contains_key((if flag: 3 else: 9, "a"))
+    val c5 = d.contains_key(raw_sum)
+    val c6 = d.contains_key((Some(3), "a"))
+    d.set((a - b, "a"), 42)
+    d[(None, "z")] = 99
+    val c7 = d.contains_key((nil, "z"))
+    val v_nil = d[(nil, "z")]
+    val empty_opt: i64? = None
+    val v_opt = d[(empty_opt, "z")]
+    var key_sum = 0
+    for k in d.keys():
+        key_sum = key_sum + (k.0 ?? -1)
+    print "expr={c1} {c2} {c3} {c4} {c5} {c6} {d[(3, "a")]} {d.len()}"
+    print "none={c7} {v_nil} {v_opt} keys={key_sum}"
+
+    var nested: Dict<((i64?, text), i64), i64> = {}
+    nested[((3, "x"), 1)] = 7
+    print "nested={nested[((b + 1, "x"), 1)]} {nested[((Some(3), "x"), 1)]}"
+
+    var td: Dict<(text?, i64), i64> = {}
+    td[("hi", 1)] = 11
+    td[(None, 1)] = 22
+    print "textopt={td[(Some("hi"), 1)]} {td[(nil, 1)]} {td.len()}"
+    0
+"""
+            val expected = "expr=true true true true true true 42 2\n" +
+                "none=true 99 99 keys=2\n" +
+                "nested=7 7\n" +
+                "textopt=11 22 2"
+            expect(native_program_output(src, "wg2_prev_expr_keys").trim()).to_equal(expected)
+
+        it "matches pushed, inserted, assigned, and literal [(i64?, text)] tuples as dict keys and in list queries":
+            val src = r"""
+fn main() -> i64:
+    var ys: [(i64?, text)] = []
+    ys.push((3, "p"))
+    ys.insert(1, (None, "q"))
+    val k3: (i64?, text) = (3, "p")
+    val kn: (i64?, text) = (None, "q")
+    var d: Dict<(i64?, text), i64> = {}
+    d[ys[0]] = 11
+    d[kn] = 22
+    print "dict={d[k3]} {d[ys[0]]} {d[ys[1]]} {d[kn]} {d.len()}"
+    print "list={ys.contains(k3)} {ys.index_of(k3)} {ys.contains(kn)} {ys.index_of(kn)} {ys == [k3, kn]}"
+    print "payload3={ys[0].0.is_some()} {ys[0].0 ?? -1} {ys[1].0.is_none()} {k3.0.is_some()} {k3.0 ?? -1}"
+    ys[0] = (4, "r")
+    val k4: (i64?, text) = (4, "r")
+    d[ys[0]] = 33
+    print "assigned={d[k4]} {d[ys[0]]} {ys.contains(k4)}"
+    val lit: [(i64?, text)] = [(3, "p"), (None, "q")]
+    print "lit={lit.contains(k3)} {lit.contains(kn)} {lit[0].0.is_some()} {lit[0].0 ?? -1}"
+    0
+"""
+            val expected = "dict=11 11 22 22 2\n" +
+                "list=true 0 true 1 true\n" +
+                "payload3=true 3 true true 3\n" +
+                "assigned=33 33 true\n" +
+                "lit=true true true 3"
+            expect(native_program_output(src, "wg2_prev_list_tuples").trim()).to_equal(expected)
+
+        it "enforces Decision 32 absent-key stops across Dict<any, text> ops and matches present optionals":
+            val absent_cases: [(text, text)] = [
+                ("nil_var_read", "val o: i64? = nil\n    val _ = d[o]"),
+                ("none_var_read", "val o2: i64? = None\n    val _ = d[o2]"),
+                ("nil_lit_read", "val _ = d[nil]"),
+                ("nil_var_contains", "val o: i64? = nil\n    val _ = d.contains_key(o)"),
+                ("nil_lit_contains", "val _ = d.contains_key(nil)")
+            ]
+            for (label, body) in absent_cases:
+                val src = "fn main() -> i64:\n    var d: Dict<any, text> = \{3: \"t\"\}\n    " + body + "\n    0\n"
+                val out = native_program_output(src, "wg2_prev_any_" + label).trim()
+                expect(out).to_start_with("exit ")
+                expect(out).to_contain("dictionary key is absent")
+
+            val present_src = r"""
+fn main() -> i64:
+    var d: Dict<any, text> = {}
+    val o3: i64? = 3
+    val o4: i64? = Some(3)
+    val s: text? = Some("k")
+    d[o3] = "three"
+    d[s] = "kay"
+    print "{d[3]} {d[o3]} {d[o4]} {d["k"]} {d[s]} {d.contains_key(o3)} {d.contains_key(s)} {d.len()}"
+    0
+"""
+            expect(native_program_output(present_src, "wg2_prev_any_present").trim()).to_equal("three three three kay kay true true 2")
+
+        it "prints tuples with present and absent optional members inside [any]":
+            val src = r"""
+fn main() -> i64:
+    val t1: (i64?, text) = (3, "a")
+    val t2: (i64?, text) = (Some(4), "b")
+    val t3: (i64?, text) = (None, "c")
+    val t4: (i64?, text) = (nil, "d")
+    val xs: [any] = [t1, t2, t3, t4, 5]
+    print "{xs}"
+    0
+"""
+            expect(native_program_output(src, "wg2_prev_any_list").trim()).to_equal("[(3, a), (4, b), (nil, c), (nil, d), 5]")
+
+        it "refuses all four ordering operators (<, <=, >, >=) on optional-member, plain, literal, and optional tuples":
+            val ops = ["<", "<=", ">", ">="]
+            for op in ops:
+                val opt_tup_src = "fn main() -> i64:\n    val a: (i64?, text) = (3, \"a\")\n    val b: (i64?, text) = (4, \"a\")\n    print \"\{a " + op + " b\}\"\n    0\n"
+                val out1 = native_program_output(opt_tup_src, "wg2_prev_ord_opt").trim()
+                expect(out1).to_contain("E-MIR-TUPLE-ORDER")
+                expect(out1).to_contain("`" + op + "`")
+
+                val plain_tup_src = "fn main() -> i64:\n    val a = (1, 2)\n    val b = (3, 4)\n    print \"\{a " + op + " b\}\"\n    0\n"
+                val out2 = native_program_output(plain_tup_src, "wg2_prev_ord_plain").trim()
+                expect(out2).to_contain("E-MIR-TUPLE-ORDER")
+
+                val bool_lit_src = "fn main() -> i64:\n    print \"\{(true, 1) " + op + " (false, 1)\}\"\n    0\n"
+                val out3 = native_program_output(bool_lit_src, "wg2_prev_ord_lit").trim()
+                expect(out3).to_contain("E-MIR-TUPLE-ORDER")
+
+            val maybe_tup_src = r"""
+fn main() -> i64:
+    val a: (i64, i64)? = Some((1, 2))
+    val b: (i64, i64)? = Some((3, 4))
+    print "{a < b}"
+    0
+"""
+            val out4 = native_program_output(maybe_tup_src, "wg2_prev_ord_maybe").trim()
+            expect(out4).to_contain("E-MIR-TUPLE-ORDER")

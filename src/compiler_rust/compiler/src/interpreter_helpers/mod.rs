@@ -21,13 +21,13 @@ pub(crate) use method_dispatch::{
     build_method_missing_args, call_method_on_value, find_and_exec_method, try_method_missing,
 };
 
-pub(crate) use collections::{range_fields_values, range_object_values};
+pub(crate) use collections::{open_range_values, range_fields_values, range_object_values};
 pub(crate) use objects::{
     create_range_object, create_range_object_opt, create_range_object_step, create_range_object_values,
     spawn_actor_with_expr,
 };
 
-pub(crate) use lambda_body::{bind_lambda_params, eval_lambda_body};
+pub(crate) use lambda_body::{bind_lambda_params, convert_lambda_return_value, eval_lambda_body};
 
 pub(crate) use args::{
     counted_from_end, counted_store_index, eval_arg, eval_arg_int, eval_arg_usize, index_out_of_bounds, write_index,

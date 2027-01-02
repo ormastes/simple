@@ -255,14 +255,13 @@ fn test_actor_join() {
     assert!(ACTOR_RAN.load(Ordering::SeqCst));
 }
 
+// join of a value that is no actor ends the process: covered by
+// test/01_unit/compiler/seed/seed_jit_spawn_caller_values_spec.spl
 #[test]
-fn test_actor_join_invalid_actor() {
-    // Try to join non-actor value
-    let not_an_actor = RuntimeValue::from_int(42);
-    let result = rt_actor_join(not_an_actor);
-
-    // Should return 0 for failure
-    assert_eq!(result, 0);
+fn test_actor_join_twice_succeeds() {
+    let actor = rt_actor_spawn(flag_setting_actor as *const () as u64, RuntimeValue::NIL);
+    assert_eq!(rt_actor_join(actor), 1);
+    assert_eq!(rt_actor_join(actor), 1);
 }
 
 #[test]
@@ -408,4 +407,182 @@ fn test_actor_rejects_heap_context() {
     assert_eq!(actor, RuntimeValue::NIL);
     assert_eq!(CONTEXT_VALUE.load(Ordering::SeqCst), 0);
     rt_array_free(ctx);
+}
+
+#[test]
+fn test_rt_actor_spawn_join_reclaims_scheduler_and_prevents_aba() {
+    use crate::concurrency::{
+        scheduler_has_active_or_mailbox, scheduler_has_finished_join, scheduler_stats,
+    };
+
+    extern "C" fn noop_actor(_ctx: *const u8) {}
+
+    let mut prev_id = 0i64;
+    for _ in 0..256 {
+        let actor = rt_actor_spawn(noop_actor as *const () as u64, RuntimeValue::NIL);
+        assert!(actor.is_heap());
+        let id = rt_actor_id(actor);
+        assert!(id > prev_id, "actor IDs must never be reused (no ABA): {id} <= {prev_id}");
+        prev_id = id;
+
+        assert_eq!(rt_actor_join(actor), 1);
+        // Double join and post-join queries must remain safe.
+        assert_eq!(rt_actor_join(actor), 1);
+        assert_eq!(rt_actor_is_alive(actor), 0);
+        assert_eq!(rt_actor_try_send(actor, RuntimeValue::from_int(7)), 0);
+        assert_eq!(rt_actor_stop(actor), 0);
+
+        assert!(!scheduler_has_active_or_mailbox(id as usize));
+        assert!(!scheduler_has_finished_join(id as usize));
+    }
+
+    let (_, _, finished_len) = scheduler_stats();
+    assert!(finished_len <= 16, "finished_joins exceeded bound: {finished_len}");
+}
+
+#[test]
+fn test_rt_actor_detached_reclaims_channels_and_bounds_finished_joins() {
+    use crate::concurrency::{scheduler_has_active_or_mailbox, scheduler_stats};
+    use std::sync::atomic::AtomicUsize;
+
+    static DETACHED_DONE: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn detached_actor(_ctx: *const u8) {
+        DETACHED_DONE.fetch_add(1, Ordering::SeqCst);
+    }
+
+    const COUNT: usize = 64;
+    DETACHED_DONE.store(0, Ordering::SeqCst);
+    let mut actors = Vec::with_capacity(COUNT);
+
+    for _ in 0..COUNT {
+        let actor = rt_actor_spawn(detached_actor as *const () as u64, RuntimeValue::NIL);
+        assert!(actor.is_heap());
+        actors.push((rt_actor_id(actor) as usize, actor));
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while DETACHED_DONE.load(Ordering::SeqCst) < COUNT
+        || actors.iter().any(|&(id, _)| scheduler_has_active_or_mailbox(id))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "detached rt_actor_spawn entries were not reclaimed"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    for &(_, actor) in &actors {
+        assert_eq!(rt_actor_is_alive(actor), 0);
+        assert_eq!(rt_actor_try_send(actor, RuntimeValue::from_int(1)), 0);
+    }
+
+    let (_, _, finished_len) = scheduler_stats();
+    assert!(finished_len <= 16, "finished_joins exceeded bound: {finished_len}");
+}
+
+#[test]
+fn test_actor_send_recv_text_and_isolation() {
+    use crate::value::{rt_string_data, rt_string_free, rt_string_len, rt_string_new};
+    use std::sync::Mutex;
+
+    static RECEIVED_TEXT: Mutex<Option<(u64, String)>> = Mutex::new(None);
+
+    extern "C" fn text_recv_actor(_ctx: *const u8) {
+        let msg = rt_actor_recv();
+        let len = rt_string_len(msg) as usize;
+        let ptr = rt_string_data(msg);
+        let text = if ptr.is_null() {
+            String::new()
+        } else {
+            let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+            String::from_utf8_lossy(bytes).into_owned()
+        };
+        *RECEIVED_TEXT.lock().unwrap() = Some((msg.to_raw(), text));
+    }
+
+    *RECEIVED_TEXT.lock().unwrap() = None;
+    let actor = rt_actor_spawn(text_recv_actor as *const () as u64, RuntimeValue::NIL);
+    let src = rt_string_new(b"hello-actor".as_ptr(), 11);
+    let src_raw = src.to_raw();
+    assert_eq!(rt_actor_try_send(actor, src), 1);
+    // Free the sender's string before joining to prove the actor owns an
+    // independent copy rather than sharing the sender's heap pointer.
+    assert_eq!(rt_string_free(src), 1);
+    assert_eq!(rt_actor_join(actor), 1);
+
+    let (recv_raw, text) = RECEIVED_TEXT.lock().unwrap().take().expect("actor received text");
+    assert_eq!(text, "hello-actor");
+    assert_ne!(recv_raw, src_raw, "actor must receive an isolated copy of text");
+}
+
+#[test]
+fn test_actor_send_recv_list_float_bool_and_isolation() {
+    use crate::value::{rt_array_free, rt_array_get, rt_array_len, rt_array_new, rt_array_push, rt_array_set};
+    use std::sync::Mutex;
+
+    static RECEIVED_BUNDLE: Mutex<Option<(Vec<i64>, f64, bool)>> = Mutex::new(None);
+
+    extern "C" fn multi_kind_actor(_ctx: *const u8) {
+        let list_msg = rt_actor_recv();
+        let len = rt_array_len(list_msg);
+        let mut items = Vec::new();
+        for i in 0..len {
+            items.push(rt_array_get(list_msg, i).as_int());
+        }
+        let float_msg = rt_actor_recv();
+        let bool_msg = rt_actor_recv();
+        *RECEIVED_BUNDLE.lock().unwrap() = Some((items, float_msg.as_float(), bool_msg.as_bool()));
+    }
+
+    *RECEIVED_BUNDLE.lock().unwrap() = None;
+    let actor = rt_actor_spawn(multi_kind_actor as *const () as u64, RuntimeValue::NIL);
+
+    let arr = rt_array_new(3);
+    assert!(rt_array_push(arr, RuntimeValue::from_int(10)));
+    assert!(rt_array_push(arr, RuntimeValue::from_int(20)));
+    assert!(rt_array_push(arr, RuntimeValue::from_int(30)));
+    assert_eq!(rt_actor_try_send(actor, arr), 1);
+    // Mutate and free sender's list after send; receiver must observe [10, 20, 30].
+    assert!(rt_array_set(arr, 0, RuntimeValue::from_int(999)));
+    assert!(rt_array_push(arr, RuntimeValue::from_int(40)));
+    rt_array_free(arr);
+
+    assert_eq!(rt_actor_try_send(actor, RuntimeValue::from_float(3.5)), 1);
+    assert_eq!(rt_actor_try_send(actor, RuntimeValue::from_bool(true)), 1);
+    assert_eq!(rt_actor_join(actor), 1);
+
+    let (items, f, b) = RECEIVED_BUNDLE.lock().unwrap().take().expect("actor received bundle");
+    assert_eq!(items, vec![10, 20, 30]);
+    assert_eq!(f, 3.5);
+    assert!(b);
+}
+
+#[test]
+fn test_actor_send_recv_between_actors() {
+    use std::sync::atomic::AtomicI64;
+
+    static FORWARDED: AtomicI64 = AtomicI64::new(0);
+    static TARGET_ACTOR_RAW: AtomicI64 = AtomicI64::new(0);
+
+    extern "C" fn sink_actor(_ctx: *const u8) {
+        let msg = rt_actor_recv();
+        if msg.is_int() {
+            FORWARDED.store(msg.as_int(), Ordering::SeqCst);
+        }
+    }
+
+    extern "C" fn relay_actor(_ctx: *const u8) {
+        let msg = rt_actor_recv();
+        let target = RuntimeValue::from_raw(TARGET_ACTOR_RAW.load(Ordering::SeqCst) as u64);
+        assert_eq!(rt_actor_try_send(target, msg), 1);
+    }
+
+    FORWARDED.store(0, Ordering::SeqCst);
+    let sink = rt_actor_spawn(sink_actor as *const () as u64, RuntimeValue::NIL);
+    TARGET_ACTOR_RAW.store(sink.to_raw() as i64, Ordering::SeqCst);
+    let relay = rt_actor_spawn(relay_actor as *const () as u64, RuntimeValue::NIL);
+    assert_eq!(rt_actor_try_send(relay, RuntimeValue::from_int(77)), 1);
+    assert_eq!(rt_actor_join(relay), 1);
+    assert_eq!(rt_actor_join(sink), 1);
+    assert_eq!(FORWARDED.load(Ordering::SeqCst), 77);
 }

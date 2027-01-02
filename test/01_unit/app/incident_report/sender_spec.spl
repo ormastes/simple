@@ -1,0 +1,364 @@
+"""
+# Incident Sender Specification
+
+**Requirements:** REPORT-03 (delivery to the incident server without loss, without a duplicate and without a token in an argument)
+"""
+
+# @feature incident_sender
+# tag: unit
+# @cover src/app/incident_report/sender.spl 80%
+# @cover src/app/incident_report/options.spl 90%
+
+use std.spec.*
+use std.common.incident.model_v1.*
+use std.common.incident.outbox_v1.{IdempotencyKeyV1, OutboxAttemptCountV1, OutboxEntryIdV1, OutboxEntryV1, OutboxMaxRetriesV1, OutboxTimestampUsV1, outbox_new_pending_v1}
+use std.common.types.{PortNumber}
+use std.io_runtime.{dir_create_all, dir_remove_all, env_set, file_delete, file_exists, file_read, file_write, time_now_unix_micros}
+use std.nogc_async_mut.concurrent.thread.{thread_sleep, thread_spawn_with_args}
+use std.nogc_sync_mut.incident.occurrence_store_v1.{OccurrenceStoreV1}
+use std.nogc_sync_mut.incident.outbox_store_v1.{OutboxStoreV1}
+use std.nogc_sync_mut.io.file_ops.{package_chmod}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use app.incident_report.options.*
+use app.incident_report.sender.*
+use app.incident_report.server.*
+
+val TOKEN: text = "ingest-abcdefghijklmnopqrstuvwxyz"
+val SECOND: i64 = 1000000
+
+fn _config(tag: text, url: text) -> IncidentSendConfigV1:
+    val dir = "build/tmp_incident_sender_{tag}_{time_now_unix_micros()}"
+    IncidentSendConfigV1(spool_dir: dir + "/spool", outbox_dir: dir + "/outbox", server_url: url, token: TOKEN)
+
+fn _clean(config: IncidentSendConfigV1):
+    dir_remove_all(config.spool_dir.replace("/spool", ""))
+
+fn _report(config: IncidentSendConfigV1, occ: text, provider: text, summary: text, tail: [text] = []):
+    var store = OccurrenceStoreV1.default_at(config.spool_dir)
+    store.write_occurrence(IncidentRecordV1(
+        schema_version: INCIDENT_SCHEMA_VERSION_V1,
+        incident_id: IncidentIdV1(value: "inc_1"), occurrence_id: OccurrenceIdV1(value: occ),
+        fingerprint: FingerprintV1(value: "fp-v1:01"), fingerprint_version: "v1",
+        build_id: "b1", source_revision: "abc", target_triple: "x86_64-linux", runtime_family: "native",
+        requested_engine: "llvm", actual_engine: "llvm", provider: provider,
+        component: IncidentComponentV1(value: "compiler"), rule: IncidentRuleV1(value: "r1"),
+        category: IncidentCategory.Crash, severity: IncidentSeverity.High, status: IncidentStatus.Observed,
+        evidence_quality: IncidentEvidenceQuality.Partial, observed_at: "",
+        monotonic_elapsed_us: IncidentMicrosV1(value: 1), exit_reason: "", last_stage: "",
+        summary: summary, normalized_frames: [], event_tail: tail, bug_id: "")).unwrap()
+
+# Answers with the given (status, body) pairs in turn and keeps the requests.
+class _Scripted:
+    answers: [(i64, text)]
+    bodies: [text]
+
+impl IncidentExchangeV1 for _Scripted:
+    me post(body: text) -> IncidentAnswerV1:
+        val answer = self.answers[self.bodies.len()]
+        self.bodies.push(body)
+        IncidentAnswerV1(status: answer.0, body: answer.1, failure: "did not answer")
+
+fn _scripted(answers: [(i64, text)]) -> _Scripted:
+    _Scripted(answers: answers, bodies: [])
+
+fn _results(code: text, count: i64) -> (i64, text):
+    (200, "\{\"results\":[\"" + code + "\"" + (",\"" + code + "\"").repeat(count - 1) + "]\}\n")
+
+fn _pass(config: IncidentSendConfigV1, exchange: IncidentExchangeV1, at_s: i64) -> IncidentSendReportV1:
+    incident_send_pass_v1(config, exchange, OutboxTimestampUsV1(value: at_s * SECOND))
+
+fn _line(report: IncidentSendReportV1) -> text:
+    "queued={report.queued.value} sent={report.sent.value} failed={report.failed.value} waiting={report.waiting.value} missing={report.missing.value} unlisted={report.unlisted.value} removed={report.removed.value} refused={report.refused} stopped={report.stopped}"
+
+fn _errors(config: IncidentSendConfigV1) -> [text]:
+    var found: [text] = []
+    for entry in OutboxStoreV1.default_at(config.outbox_dir).list_entries_readonly(OutboxAttemptCountV1(value: 0)).entries:
+        found.push("{entry.occurrence_id.value} {entry.attempts.value} {entry.last_error}")
+    found.sort()
+    found
+
+fn _serve_until(config: IncidentServerConfigV1, stop_file: text) -> text:
+    match incident_server_serve_v1(config, "spec on loopback", \: file_exists(stop_file)):
+        case Ok(_): ""
+        case Err(reason): reason
+
+# Accepts one request and answers with `reply`; one that ends in "drip" goes on
+# for 8 MiB.
+fn _answer_once(address: text, reply: text) -> text:
+    val listener = TcpListener.bind(address).unwrap()
+    val stream = listener.accept().unwrap()
+    val _request = stream.read(8192)
+    var outcome = if stream.write_text(reply).is_ok(): "sent" else: "cut off"
+    if reply.ends_with("drip"):
+        val block = " ".repeat(65536)
+        for _i in 0..128:
+            if stream.write_text(block).is_err():
+                outcome = "cut off"
+                break
+    stream.close()
+    listener.close()
+    outcome
+
+fn _wait_for(address: text):
+    var tries = 0
+    while tries < 100:
+        match TcpStream.connect(address):
+            case Ok(stream):
+                stream.close()
+                return
+            case Err(_): thread_sleep(50)
+        tries = tries + 1
+
+describe "incident sender":
+    it "sends every spool record once and removes an entry after its record":
+        # @req REPORT-03
+        val config = _config("once", "https://incidents.test")
+        _report(config, "occ_1", "local", "one")
+        _report(config, "occ_2", "local", "saw ghp_abcdefghijklmnop\u{200B}qrstuvwxyz0123456789")
+        var exchange = _scripted([_results("recorded", 2), _results("already_recorded", 1)])
+        expect(_line(_pass(config, exchange, 100))).to_equal("queued=2 sent=2 failed=0 waiting=0 missing=0 unlisted=0 removed=0 refused=[] stopped=")
+        expect(exchange.bodies[0]).to_start_with("\{\"records\":[\"")
+        # The mask of the server, before the record leaves the host.
+        expect(exchange.bodies[0]).to_contain("[REDACTED LINE]")
+        expect(exchange.bodies[0].contains("qrstuvwxyz")).to_equal(false)
+        expect(_line(_pass(config, exchange, 101))).to_equal("queued=0 sent=0 failed=0 waiting=0 missing=0 unlisted=0 removed=0 refused=[] stopped=")
+        expect(exchange.bodies.len()).to_equal(1)
+        file_delete(config.spool_dir + "/occ_1.sdn")
+        expect(_pass(config, exchange, 102).removed.value).to_equal(1)
+        expect(_errors(config)).to_equal(["occ_2 0 "])
+        # The outbox is lost: the record is sent again and counts as delivered.
+        dir_remove_all(config.outbox_dir)
+        expect(_line(_pass(config, exchange, 103))).to_equal("queued=1 sent=1 failed=0 waiting=0 missing=0 unlisted=0 removed=0 refused=[] stopped=")
+        _clean(config)
+
+    it "waits longer after each failure of the server and never gives the record up":
+        # @req REPORT-03
+        val config = _config("down", "https://incidents.test")
+        _report(config, "occ_1", "local", "one")
+        var exchange = _scripted([(-1, ""), (503, "SENTINEL"), (200, "<html>SENTINEL"), (200, "\{\"results\":[]\}"), (200, "\{\"results\":[\"SENTINEL\"]\}"),
+            (400, "400 Failed to read request body"), _results("store_full", 1), _results("recorded", 1)])
+        var at = 100
+        for reason in ["server did not answer", "server answered HTTP 503", "server gave an unknown answer", "server gave an unknown answer",
+            "server gave an unknown answer", "server answered HTTP 400"]:
+            expect(_line(_pass(config, exchange, at))).to_equal("queued={if at == 100: 1 else: 0} sent=0 failed=1 waiting=0 missing=0 unlisted=0 removed=0 refused=[] stopped=the " + reason)
+            expect(_errors(config)).to_equal(["occ_1 {exchange.bodies.len()} " + reason])
+            at = at + 400
+        # New records wait too while the server is held.
+        _report(config, "occ_2", "local", "two")
+        expect(_line(_pass(config, exchange, at - 399))).to_equal("queued=1 sent=0 failed=0 waiting=2 missing=0 unlisted=0 removed=0 refused=[] stopped=")
+        expect(exchange.bodies.len()).to_equal(6)
+        expect(_pass(config, exchange, at).stopped).to_equal("the server is full")
+        expect(_errors(config)).to_equal(["occ_1 6 server answered HTTP 400", "occ_2 1 server store_full"])
+        file_delete(config.spool_dir + "/occ_2.sdn")
+        expect(_line(_pass(config, exchange, at + 400))).to_equal("queued=0 sent=1 failed=0 waiting=0 missing=1 unlisted=0 removed=0 refused=[] stopped=")
+        _clean(config)
+
+    it "changes nothing when the address or the token is wrong":
+        # @req REPORT-03
+        val config = _config("config", "https://incidents.test")
+        _report(config, "occ_1", "local", "one")
+        for status in [301, 401, 403, 404]:
+            var exchange = _scripted([(status, "SENTINEL")])
+            expect(_pass(config, exchange, 100).stopped).to_equal("the server answered HTTP {status}; check --server and the token")
+            expect(_errors(config)).to_equal(["occ_1 0 "])
+        _clean(config)
+
+    it "keeps what the server refuses and delivers the rest":
+        # @req REPORT-03
+        val config = _config("refused", "https://incidents.test")
+        _report(config, "occ_1", "local", "one")
+        _report(config, "occ_2", "ghp_abcdefghijklmnopqrstuvwxyz0123456789", "two")
+        _report(config, "occ_3", "local", "three")
+        _report(config, "occ_4", "local", "four")
+        var exchange = _scripted([(200, "\{\"results\":[\"recorded\",\"occurrence_conflict\",\"store_unavailable\"]\}")])
+        # The sender itself refuses occ_2; its secret never leaves the host.
+        expect(_line(_pass(config, exchange, 100))).to_equal("queued=4 sent=1 failed=1 waiting=0 missing=0 unlisted=0 removed=0 refused=[occ_2: record_contains_secret, occ_3: occurrence_conflict] stopped=")
+        expect(exchange.bodies[0].contains("ghp_")).to_equal(false)
+        expect(_line(_pass(config, exchange, 100))).to_equal("queued=0 sent=0 failed=0 waiting=1 missing=0 unlisted=0 removed=0 refused=[occ_2: record_contains_secret, occ_3: occurrence_conflict] stopped=")
+        _clean(config)
+
+    it "halves a refused batch until the record that spoils it is alone":
+        # @req REPORT-03
+        val config = _config("halve", "https://incidents.test")
+        for i in 0..33:
+            _report(config, "occ_{100 + i}", "local", "x")
+        var exchange = _scripted([(413, ""), _results("recorded", 1), (400, "batch_malformed\n"), _results("recorded", 16)])
+        val first = _pass(config, exchange, 100)
+        expect("{first.failed.value} {first.sent.value} {first.stopped}").to_equal("32 1 ")
+        val second = _pass(config, exchange, 200)
+        expect("{second.failed.value} {second.sent.value} {second.stopped}").to_equal("16 16 ")
+        var last = _scripted([(413, "")])
+        val single = _config("single", "https://incidents.test")
+        _report(single, "occ_1", "local", "x")
+        expect(_pass(single, last, 100).refused).to_equal(["occ_1: batch_too_large"])
+        _clean(config)
+        _clean(single)
+
+    it "keeps a batch within 64 KiB and 32 records":
+        # @req REPORT-03
+        val config = _config("size", "https://incidents.test")
+        var quotes: [text] = []
+        for i in 0..14:
+            quotes.push("\"".repeat(500))
+        for i in 0..6:
+            _report(config, "occ_{i}", "local", "x", quotes)
+        var exchange = _scripted([_results("recorded", 2), _results("recorded", 2), _results("recorded", 2)])
+        expect(_pass(config, exchange, 100).sent.value).to_equal(6)
+        for body in exchange.bodies:
+            expect(body.byte_len() <= INCIDENT_MAX_BATCH_BYTES_V1).to_equal(true)
+        _clean(config)
+
+    it "accepts https, and http only to loopback":
+        # @req REPORT-03
+        for url in ["https://incidents.test", "https://incidents.test:8443", "https://10.0.0.1", "http://127.0.0.1:9971"]:
+            expect(incident_send_config_check_v1(_config("url", url)).is_ok()).to_equal(true)
+        for url in ["http://incidents.test", "http://localhost:9971", "http://10.0.0.1:9971", "http://127.0.0.2:9971", "http://127.0.0.1.evil.test"]:
+            expect(incident_send_config_check_v1(_config("url", url)).unwrap_err()).to_start_with("http:// is refused except to 127.0.0.1: ")
+        for url in ["", "ftp://a", "https://", "https://a@b", "https://a/b", "https://a/", "https://A", "https://a?b", "https://a:1:2", "https://a:0", "https://a:x", "https://a\r\nb", "http://127.0.0.1@evil.test"]:
+            expect(incident_send_config_check_v1(_config("url", url)).unwrap_err()).to_start_with("the server must be given as https://HOST[:PORT]")
+        var weak = _config("url", "https://incidents.test")
+        weak.token = "short"
+        expect(_pass(weak, _scripted([]), 100).stopped).to_equal("SIMPLE_INCIDENT_INGEST_TOKEN must hold 32..256 bytes")
+
+    it "takes a token from a private file or the environment, never from an argument":
+        # @req REPORT-03
+        val dir = "build/tmp_incident_token_{time_now_unix_micros()}"
+        dir_create_all(dir)
+        val path = dir + "/token"
+        file_write(path, TOKEN + "\n")
+        for shared in [420, 416, 388, 392]:
+            package_chmod(path, shared)
+            expect(incident_token_v1("SIMPLE_INCIDENT_INGEST_TOKEN", path).unwrap_err()).to_equal("the token file must be readable by its owner only (chmod 600)")
+        package_chmod(path, 384)
+        env_set("SIMPLE_INCIDENT_INGEST_TOKEN", "from-environment")
+        expect(incident_token_v1("SIMPLE_INCIDENT_INGEST_TOKEN", path).unwrap()).to_equal(TOKEN)
+        expect(incident_token_v1("SIMPLE_INCIDENT_INGEST_TOKEN", "").unwrap()).to_equal("from-environment")
+        env_set("SIMPLE_INCIDENT_INGEST_TOKEN", "")
+        file_write(path, "\n")
+        expect(incident_token_v1("X", path).unwrap_err()).to_equal("the token file is empty")
+        file_write(path, "x".repeat(1025))
+        expect(incident_token_v1("X", path).unwrap_err()).to_equal("the token file must be a regular file of at most 1024 bytes")
+        expect(incident_token_v1("X", dir + "/none").unwrap_err()).to_equal("cannot read the permissions of the token file")
+        dir_remove_all(dir)
+        env_set("GH_TOKEN", "x")
+        expect(incident_github_credential_check_v1().unwrap_err()).to_equal("refusing to run: GH_TOKEN is set; only the publishing worker may hold a GitHub credential")
+        env_set("GH_TOKEN", "")
+        expect(incident_github_credential_check_v1().is_ok()).to_equal(true)
+        for argv in [["send", "--token", TOKEN], ["send", "--token=" + TOKEN], ["work", "--token", TOKEN]]:
+            expect(incident_options_check_v1(argv).unwrap_err()).to_equal("--token is refused: other users can read the arguments of a process; use --token-file or the environment")
+        expect(incident_options_check_v1(["serve", "--read-token=x"]).unwrap_err()).to_start_with("--read-token is refused")
+        expect(incident_options_check_v1(["send", "--spool", "a", "--outbox", "b", "--server", "c", "--token-file", "d"]).is_ok()).to_equal(true)
+        expect(incident_options_check_v1(["serve", "--plaintext-behind-tls-proxy", "--port", "1024"]).is_ok()).to_equal(true)
+        expect(incident_options_check_v1(["send", "--port", "1"]).unwrap_err()).to_equal("unknown option --port")
+        expect(incident_options_check_v1(["send", "--spool", "a", "--spool", "b"]).unwrap_err()).to_equal("--spool is given twice")
+        expect(incident_options_check_v1(["send", "--token-file", "--spool"]).unwrap_err()).to_equal("--token-file needs a value")
+        for argv in [["send", "--token-file", ""], ["serve", "--token-file", " "]]:
+            expect(incident_options_check_v1(argv).unwrap_err()).to_equal("--token-file needs a value")
+        expect(incident_options_check_v1(["send", TOKEN]).unwrap_err()).to_equal("argument 1 is not an option")
+
+    it "stops reading an answer at 64 KiB and never parses a deep one":
+        # @req REPORT-03
+        val config = _config("evil", "http://127.0.0.1:1")
+        _report(config, "occ_1", "local", "one")
+        var deep = _scripted([(200, "[".repeat(60000)), (200, "\{\"results\":[[[\"recorded\"]]]\}"), (200, "\{\"results\":[" + "\"recorded\",".repeat(5000) + "\"recorded\"]\}")])
+        for at in [100, 500, 900]:
+            expect(_pass(config, deep, at).stopped).to_equal("the server gave an unknown answer")
+        _clean(config)
+        val ok = "\{\"results\":[\"recorded\"]\}"
+        for answer in [
+            ("Content-Length: 24", ok, "sent=1 ", ""),
+            # No length: the end of the connection ends the answer.
+            ("X: y", ok, "sent=1 ", ""),
+            ("Content-Length: 99", ok, "sent=0 ", "the server did not answer"),
+            ("Content-Length: 65537", "", "sent=0 ", "the server gave an answer over 64 KiB"),
+            ("X: y", "x".repeat(70000), "sent=0 ", "the server gave an answer over 64 KiB"),
+            ("X: y", "drip", "sent=0 ", "the server gave an answer over 64 KiB")
+        ]:
+            val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+            val address = listener.local_addr().unwrap()
+            listener.close()
+            val real = _config("evil", "http://" + address)
+            _report(real, "occ_1", "local", "one")
+            var server = thread_spawn_with_args(address, "HTTP/1.1 200 OK\r\n" + answer.0 + "\r\n\r\n" + answer.1, \a, b: _answer_once(a, b))
+            thread_sleep(300)
+            val report = _pass(real, HttpIncidentExchangeV1(config: real), 100)
+            expect(_line(report)).to_contain(answer.2)
+            expect(report.stopped).to_equal(answer.3)
+            # An endless answer was cut off: the peer could not send 8 MiB.
+            expect(server.join() ?? "none").to_equal(if answer.1 == "drip": "cut off" else: "sent")
+            _clean(real)
+
+    it "says so when the server is there but TLS fails":
+        # @req REPORT-03
+        val probe = TcpListener.bind("127.0.0.1:0").unwrap()
+        val address = probe.local_addr().unwrap()
+        probe.close()
+        val config = _config("tls", "https://" + address)
+        _report(config, "occ_1", "local", "one")
+        expect(_pass(config, HttpIncidentExchangeV1(config: config), 100).stopped).to_equal("the server did not answer")
+        # A port that takes the connection and never speaks TLS.
+        val silent = TcpListener.bind("127.0.0.1:0").unwrap()
+        val real = _config("tls", "https://" + silent.local_addr().unwrap())
+        _report(real, "occ_1", "local", "one")
+        expect(_pass(real, HttpIncidentExchangeV1(config: real), 100).stopped).to_equal("the server was reached, but TLS failed: its certificate is not trusted here, or this program was built without TLS")
+        silent.close()
+        _clean(config)
+        _clean(real)
+
+    it "moves to another server when the outbox is full of acknowledged entries":
+        # @req REPORT-03
+        val first = _config("move", "https://a.test")
+        for id in ["occ_1", "occ_2", "occ_3"]:
+            _report(first, id, "local", "x")
+        expect(_pass(first, _scripted([_results("recorded", 3)]), 100).sent.value).to_equal(3)
+        # Fill the outbox up to its last place with entries that must stay.
+        var store = OutboxStoreV1.default_at(first.outbox_dir)
+        var filler: [OutboxEntryV1] = []
+        for i in 0..1020:
+            filler.push(outbox_new_pending_v1(OutboxEntryIdV1(value: "gh_{i}"), IdempotencyKeyV1(value: "gh_{i}"), OccurrenceIdV1(value: "o"),
+                "github:org/repo", "", OutboxTimestampUsV1(value: 1), OutboxMaxRetriesV1(value: 5)).unwrap())
+        expect(store.enqueue_all(filler).len()).to_equal(1020)
+        expect(store.mark_acked(OutboxEntryIdV1(value: "gh_0"), "7", OutboxTimestampUsV1(value: 1)).is_ok()).to_equal(true)
+        var second = first
+        second.server_url = "https://b.test"
+        # 1023 entries and one free place: two of the three old ones give way.
+        expect(_line(_pass(second, _scripted([_results("recorded", 3)]), 101))).to_equal("queued=3 sent=3 failed=0 waiting=0 missing=0 unlisted=0 removed=2 refused=[] stopped=")
+        expect(file_exists(first.outbox_dir + "/gh_0.sdn")).to_equal(true)
+        expect(store.store_stats_readonly().entry_count.value).to_equal(1024)
+        _clean(first)
+
+    it "delivers over a real socket after the server was down, each record once":
+        # @req REPORT-03
+        val probe = TcpListener.bind("127.0.0.1:0").unwrap()
+        val address = probe.local_addr().unwrap()
+        probe.close()
+        val config = _config("socket", "http://" + address)
+        val exchange = HttpIncidentExchangeV1(config: config)
+        for i in 0..40:
+            _report(config, "occ_{100 + i}", "local", "n{i}")
+        expect(_line(_pass(config, exchange, 100))).to_equal("queued=40 sent=0 failed=32 waiting=0 missing=0 unlisted=0 removed=0 refused=[] stopped=the server did not answer")
+        val central = config.spool_dir.replace("/spool", "/central")
+        val stop_file = config.spool_dir.replace("/spool", "/stop")
+        val port = address.split(":")[1].parse_i64().unwrap()
+        val serving = IncidentServerConfigV1(spool_dir: central, ingest_token: TOKEN, read_token: "",
+            listen: IncidentListenV1(host: "127.0.0.1", port: PortNumber(value: port as i32), exposure: IncidentExposureV1.LoopbackOnly))
+        var server = thread_spawn_with_args(serving, stop_file, \c, f: _serve_until(c, f))
+        _wait_for(address)
+        # A wrong token changes nothing.
+        var wrong = config
+        wrong.token = TOKEN + "-other"
+        expect(_pass(wrong, HttpIncidentExchangeV1(config: wrong), 200).stopped).to_equal("the server answered HTTP 401; check --server and the token")
+        expect(_line(_pass(config, exchange, 300))).to_equal("queued=0 sent=40 failed=0 waiting=0 missing=0 unlisted=0 removed=0 refused=[] stopped=")
+        # A crash before the acknowledgements were stored: all are sent again.
+        dir_remove_all(config.outbox_dir)
+        expect(_line(_pass(config, exchange, 400))).to_equal("queued=40 sent=40 failed=0 waiting=0 missing=0 unlisted=0 removed=0 refused=[] stopped=")
+        file_write(stop_file, "stop")
+        expect(server.join() ?? "none").to_equal("")
+        val stored = OccurrenceStoreV1.default_at(central).list_occurrences_readonly(IncidentCountV1(value: 0))
+        expect(stored.total_valid.value).to_equal(40)
+        expect(stored.records[39].summary).to_equal("n39")
+        var codes: Dict<text, i64> = {}
+        for entry in OutboxStoreV1.default_at(config.outbox_dir).list_entries_readonly(OutboxAttemptCountV1(value: 0)).entries:
+            codes[entry.external_ref] = (codes[entry.external_ref] ?? 0) + 1
+        expect(codes["already_recorded"]).to_equal(40)
+        _clean(config)

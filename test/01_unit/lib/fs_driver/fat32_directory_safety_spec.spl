@@ -925,6 +925,13 @@ fn _ds_fat_value(disk: i64, cluster: i64) -> i64:
     val at = (cluster % 128) * 4
     fat[at].to_i64() | (fat[at + 1].to_i64() << 8) | (fat[at + 2].to_i64() << 16) | (fat[at + 3].to_i64() << 24)
 
+fn _ds_set_any_fat(disk: i64, cluster: i64, value: i64):
+    """As _ds_set_fat, also for the clusters of the second table sector."""
+    var state = _ds_disks[disk]
+    val sector = DS_FAT + cluster / 128
+    state.sectors[sector] = _ds_put_u32(state.sectors[sector], (cluster % 128) * 4, value)
+    _ds_disks[disk] = state
+
 fn _ds_clean(disk: i64) -> bool:
     (_ds_fat_value(disk, 1) & 0x08000000) != 0
 
@@ -1058,6 +1065,32 @@ describe "FAT32 clusters without a file":
             val before = _ds_disks[device.disk].sectors[DS_FAT]
             val after = _ds_core(device)
             expect(_ds_disks[device.disk].sectors[DS_FAT] == before).to_equal(true)
+            expect(_ds_first_byte(after, "/A.TXT")).to_equal(65)
+
+    it "are found on both sides of a table sector and at the end of the volume":
+        val device = _ds_two_files()
+        for pair in [[7, 8], [8, 221], [221, DS_EOC], [127, 128], [128, DS_EOC], [200, 130], [130, DS_EOC]]:
+            _ds_set_any_fat(device.disk, pair[0], pair[1])
+        _ds_set_fat(device.disk, 1, 0x07FFFFFF)
+        expect(_ds_lost(device.disk)).to_equal(7)
+        val after = _ds_core(device)
+        expect(_ds_lost(device.disk)).to_equal(0)
+        expect(_ds_first_byte(after, "/A.TXT")).to_equal(65)
+
+    it "stay when two chains far apart meet":
+        # The links to the shared cluster lie in different sectors, with others between them.
+        val near = [[50, 51], [51, DS_EOC], [60, 120], [120, DS_EOC], [61, 51]]
+        val far = [[50, 180], [51, 52], [52, DS_EOC], [180, DS_EOC], [190, 53], [53, DS_EOC], [200, 180]]
+        for wrong in [near, far]:
+            val device = _ds_two_files()
+            for pair in wrong:
+                _ds_set_any_fat(device.disk, pair[0], pair[1])
+            _ds_set_any_fat(device.disk, 70, DS_EOC)
+            _ds_set_fat(device.disk, 1, 0x07FFFFFF)
+            val before = [_ds_disks[device.disk].sectors[DS_FAT], _ds_disks[device.disk].sectors[DS_FAT + 1]]
+            val after = _ds_core(device)
+            expect(_ds_disks[device.disk].sectors[DS_FAT] == before[0]).to_equal(true)
+            expect(_ds_disks[device.disk].sectors[DS_FAT + 1] == before[1]).to_equal(true)
             expect(_ds_first_byte(after, "/A.TXT")).to_equal(65)
 
     it "stay when two files begin with the same cluster":

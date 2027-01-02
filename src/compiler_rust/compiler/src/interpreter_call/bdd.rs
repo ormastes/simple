@@ -943,7 +943,7 @@ fn exec_bdd_block_into(
             body,
             env: captured,
         } => {
-            if params.is_empty() {
+            if params.is_empty() && params.return_type().is_none() {
                 if let Expr::DoBlock(nodes) = body.as_ref() {
                     let _closure_origin = ClosureOriginGuard::enter_closure(&captured);
                     return localize_bdd_return(exec_block_closure_into(

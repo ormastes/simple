@@ -2,7 +2,7 @@
 
 - **Id:** scv_chunk_store_never_shrinks_2026-12-30
 - **Severity:** P2: every checkout that builds grows without limit
-- **Status:** VERIFICATION PENDING (P2) — fixed in source 2026-12-30 (`compile_snapshot_chunk_sweep_spec.spl` 11/11 PASS 2026-12-31), awaiting a released compiler sweep on real checkouts.
+- **Status:** closed (P2) — fixed in source 2026-12-30, closed 2026-12-31 on Stage 2 runs; on 2026-12-31 an admitted Stage 2 that contains the repair shrank a copy of a real store from 58018 to 21968 chunks (447 MB to 225 MB) in one build.
 
 ## Cause
 

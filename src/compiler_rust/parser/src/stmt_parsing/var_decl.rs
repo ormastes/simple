@@ -842,9 +842,7 @@ impl Parser<'_> {
         self.expect(&TokenKind::Type)?;
 
         let name = self.expect_identifier()?;
-        // Consume optional generic params (e.g. `<T, U>`) so `=` parses correctly.
-        // Params are not yet resolved by the alias system (consistent with self-hosted behaviour).
-        self.parse_generic_params_as_strings()?;
+        let generic_params = self.parse_generic_params()?;
         self.expect(&TokenKind::Assign)?;
         let ty = self.parse_type()?;
 
@@ -864,6 +862,7 @@ impl Parser<'_> {
                 start_span.column,
             ),
             name,
+            generic_params,
             ty,
             visibility: Visibility::Private,
             where_clause,

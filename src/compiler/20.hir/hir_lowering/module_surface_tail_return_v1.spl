@@ -1,0 +1,964 @@
+# The return type of a function without `-> T` that ends in a call, a record or
+# a branch (owner decision 2026-12-30: `fn a(): b()` returns what `b` returns).
+#
+# The declaration pass leaves a `ModuleSurfaceTailRef` on each such callable.
+# When the registry freezes every module is known, so the type is found once,
+# here, and published as the return type of the callable. The module itself and
+# every importer read that one answer and cannot disagree.
+
+use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface, ModuleSurfacesByName, ModuleSurfaceCallable, ModuleSurfaceImpl, ModuleSurfaceTailRef, module_surface_name_position, module_surface_parser_types_equal, module_surface_type_with_self_v1}
+use compiler.common.diagnostics.span.{Span}
+use std.io_runtime.{env_get_opt}
+use compiler.frontend.parser_types.{ParserFunction}
+use compiler.frontend.parser_types_expr.{Type, TypeKind, parser_type_named_dependencies, parser_type_kind_named_name, parser_type_kind_named_args, parser_type_kind_array_element_name}
+
+# `kind`: type, unit, nil, never, unknown, or cycle while a function that leads
+# back to itself is being settled. `owner` is the surface in which the
+# names of the type have their meaning.
+struct TailAnswer:
+    kind: text
+    types: [Type] = []
+    owner: i64 = -1
+
+# The declaration that a name means. `index` is its surface, TAIL_ABSENT when no
+# module gives the name, or TAIL_UNSETTLED when it is given and it is not certain
+# by which one: that is an unknown type, never another module's.
+struct TailOwner:
+    index: i64
+    name: text
+
+# A callable that leads back to itself, by its key in `TailResolver`.
+struct TailTrial:
+    key: text
+    index: i64
+    tail: ModuleSurfaceTailRef
+
+val TAIL_ABSENT: i64 = -1
+val TAIL_UNSETTLED: i64 = -2
+
+# How a module is asked for a name: from inside it, for a name written in
+# `use m.{name}` or `export use m.{name}`, or for all it gives with `use m.*`.
+val TAIL_VIEW_INSIDE: i64 = 0
+val TAIL_VIEW_NAMED: i64 = 1
+val TAIL_VIEW_WHOLE: i64 = 2
+
+fn _tail_unknown() -> TailAnswer:
+    TailAnswer(kind: "unknown")
+
+fn _tail_cycle() -> TailAnswer:
+    TailAnswer(kind: "cycle")
+
+fn _tail_builtin_type(name: text) -> bool:
+    match name:
+        case "text" | "str" | "bool" | "char" | "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64" | "int" | "float" | "isize" | "usize": true
+        case "Dict" | "Array" | "Result" | "Option" | "Set" | "any" | "Any" | "nil": true
+        case _: false
+
+fn _tail_declares(surface: ModuleSurface, name: text, wants_type: bool) -> bool:
+    """With `wants_type` a type; else anything that a call of `name` can mean."""
+    if module_surface_name_position(surface.composite_names, name) >= 0: return true
+    if module_surface_name_position(surface.enum_names, name) >= 0 or module_surface_name_position(surface.trait_names, name) >= 0 or module_surface_name_position(surface.type_alias_names, name) >= 0: return true
+    if wants_type: return false
+    module_surface_name_position(surface.callable_names, name) >= 0 or module_surface_name_position(surface.constant_names, name) >= 0
+
+fn _tail_is_private(surface: ModuleSurface, name: text) -> bool:
+    val position = module_surface_name_position(surface.callable_names, name)
+    position >= 0 and not surface.callable_values[position].is_public and not surface.callable_values[position].is_extern
+
+fn _tail_same_extern(left: ModuleSurface, right: ModuleSurface, name: text) -> bool:
+    """One runtime function may be declared by several modules."""
+    val a = module_surface_name_position(left.callable_names, name)
+    val b = module_surface_name_position(right.callable_names, name)
+    if a < 0 or b < 0: return false
+    val first: ModuleSurfaceCallable = left.callable_values[a]
+    val second: ModuleSurfaceCallable = right.callable_values[b]
+    if not first.is_extern or not second.is_extern or first.has_return_type != second.has_return_type: return false
+    not first.has_return_type or module_surface_parser_types_equal(first.return_type, second.return_type)
+
+fn _tail_is_plain_facade(surface: ModuleSurface) -> bool:
+    """Only such a module hands on what its own `use x.*` brings in
+    (`register_glob_imported_symbols_depth`)."""
+    surface.exports.len() == 0 and surface.composite_names.len() == 0 and surface.enum_names.len() == 0 and surface.trait_names.len() == 0 and surface.callable_names.len() == 0 and surface.constant_names.len() == 0
+
+fn _tail_find_owner(registry: ModuleSurfacesByName, start: i64, name: text, wants_type: bool, first_view: i64 = 0) -> TailOwner:
+    """The declaration that `name` means in module `start`, by the rules with which
+    an importer binds names: its own, then the names written in a `use`, each
+    followed to its end, then whole modules. Every route that is left must end
+    at one declaration."""
+    var at: [i64] = [start]
+    var names: [text] = [name]
+    var views: [i64] = [first_view]
+    var seen: Dict<text, bool> = {}
+    # The declarations found; private ones that only `use m.*` gives stand apart,
+    # because they never displace a public one.
+    var found: [TailOwner] = []
+    var hidden: [TailOwner] = []
+    var is_named = false
+    var head = 0
+    while head < at.len():
+        if head >= 4096: return TailOwner(index: TAIL_UNSETTLED, name: "")
+        val index = at[head]
+        val wanted = names[head]
+        val view = views[head]
+        head = head + 1
+        val key = "{index} {view} {wanted}"
+        if seen.contains_key(key): continue
+        seen[key] = true
+        val declares = _tail_declares(registry.surfaces[index], wanted, wants_type)
+        if declares:
+            val owner = TailOwner(index: index, name: wanted)
+            if view == TAIL_VIEW_WHOLE and _tail_is_private(registry.surfaces[index], wanted): hidden = hidden.push(owner)
+            else: found = found.push(owner)
+            # `export use x.*` may still displace a function, but not a type.
+            if view != TAIL_VIEW_WHOLE or wants_type: continue
+        var by_name = false
+        var row = 0
+        while not declares and row < registry.surfaces[index].imports.len() and row + 1 < registry.surfaces[index].import_item_offsets.len() and row < registry.surfaces[index].import_target_indices.len():
+            val target = registry.surfaces[index].import_target_indices[row]
+            for item in registry.surfaces[index].import_item_offsets[row]..registry.surfaces[index].import_item_offsets[row + 1]:
+                val local = if registry.surfaces[index].import_item_has_alias[item]: registry.surfaces[index].import_item_aliases[item] else: registry.surfaces[index].import_item_names[item]
+                if local == wanted:
+                    by_name = true
+                    if target >= 0 and target < registry.surfaces.len():
+                        at = at.push(target)
+                        names = names.push(registry.surfaces[index].import_item_names[item])
+                        views = views.push(TAIL_VIEW_NAMED)
+            row = row + 1
+        # What a module exports by name is no `use` for its own code.
+        if view != TAIL_VIEW_INSIDE and not declares:
+            row = 0
+            while row < registry.surfaces[index].export_route_locals.len() and row < registry.surfaces[index].export_route_target_indices.len():
+                val target = registry.surfaces[index].export_route_target_indices[row]
+                if not registry.surfaces[index].export_route_is_glob[row] and registry.surfaces[index].export_route_locals[row] == wanted and target >= 0 and target < registry.surfaces.len():
+                    by_name = true
+                    at = at.push(target)
+                    names = names.push(registry.surfaces[index].export_route_sources[row])
+                    views = views.push(TAIL_VIEW_NAMED)
+                row = row + 1
+        if by_name: is_named = true
+        # `use m.*` takes all that `m` hands on; else a written name decides.
+        if by_name and view != TAIL_VIEW_WHOLE: continue
+        val next_view = if view == TAIL_VIEW_NAMED: TAIL_VIEW_NAMED else: TAIL_VIEW_WHOLE
+        row = 0
+        while not declares and (view != TAIL_VIEW_WHOLE or _tail_is_plain_facade(registry.surfaces[index])) and row < registry.surfaces[index].imports.len() and row + 1 < registry.surfaces[index].import_item_offsets.len() and row < registry.surfaces[index].import_target_indices.len():
+            val target = registry.surfaces[index].import_target_indices[row]
+            if target >= 0 and target < registry.surfaces.len() and registry.surfaces[index].import_item_offsets[row] == registry.surfaces[index].import_item_offsets[row + 1]:
+                at = at.push(target)
+                names = names.push(wanted)
+                views = views.push(next_view)
+            row = row + 1
+        row = 0
+        while row < registry.surfaces[index].export_route_locals.len() and row < registry.surfaces[index].export_route_target_indices.len():
+            val target = registry.surfaces[index].export_route_target_indices[row]
+            val glob = registry.surfaces[index].export_route_is_glob[row]
+            if target >= 0 and target < registry.surfaces.len() and (glob or (view == TAIL_VIEW_INSIDE and registry.surfaces[index].export_route_locals[row] == wanted)):
+                at = at.push(target)
+                names = names.push(if glob: wanted else: registry.surfaces[index].export_route_sources[row])
+                views = views.push(if glob: next_view else: TAIL_VIEW_NAMED)
+            row = row + 1
+    if found.len() == 0: found = hidden
+    # A written name that leads nowhere is not taken from anywhere else.
+    if found.len() == 0: return TailOwner(index: if is_named: TAIL_UNSETTLED else: TAIL_ABSENT, name: "")
+    for other in found:
+        if (other.index != found[0].index or other.name != found[0].name) and (other.name != found[0].name or not _tail_same_extern(registry.surfaces[found[0].index], registry.surfaces[other.index], other.name)):
+            return TailOwner(index: TAIL_UNSETTLED, name: "")
+    found[0]
+
+fn _tail_type_answer(type_: Type, owner: i64) -> TailAnswer:
+    match type_.kind:
+        case TypeKind.Infer | TypeKind.Error: return _tail_unknown()
+        case TypeKind.Tuple(items): if items.len() == 0: return TailAnswer(kind: "unit")
+        case TypeKind.Named(name, _):
+            match name:
+                case "unit" | "Unit" | "void" | "Void": return TailAnswer(kind: "unit")
+                case "never" | "Never": return TailAnswer(kind: "never")
+                case _: ()
+        case _: ()
+    TailAnswer(kind: "type", types: [type_], owner: owner)
+
+fn _tail_named(name: text, like: Type) -> Type:
+    Type(kind: TypeKind.Named(name, []), span: like.span)
+
+fn _tail_payload(answer: TailAnswer) -> TailAnswer:
+    """`T` of an answer `T?`, which a file may also write as `Option<T>`."""
+    match answer.types[0].kind:
+        case TypeKind.Optional(inner): TailAnswer(kind: "type", types: [inner], owner: answer.owner)
+        case TypeKind.Named(name, args): if name == "Option" and args.len() == 1: TailAnswer(kind: "type", types: [args[0]], owner: answer.owner) else: answer
+        case _: answer
+
+fn _tail_is_optional(answer: TailAnswer) -> bool:
+    match answer.types[0].kind:
+        case TypeKind.Optional(_): true
+        case TypeKind.Named(name, args): name == "Option" and args.len() == 1
+        case _: false
+
+fn _tail_builtin_method(receiver: Type, name: text) -> TailAnswer:
+    val receiver_name = parser_type_kind_named_name(receiver.kind)
+    val is_list = match receiver.kind:
+        case TypeKind.Array(_, _): true
+        case _: false
+    if name == "to_text" or name == "to_string":
+        match receiver_name:
+            case "text" | "bool" | "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64": return TailAnswer(kind: "type", types: [_tail_named("text", receiver)], owner: 0)
+            case _: ()
+    if receiver_name != "text" and receiver_name != "Dict" and not is_list: return _tail_unknown()
+    match name:
+        case "len": return TailAnswer(kind: "type", types: [_tail_named("i64", receiver)], owner: 0)
+        case "is_empty" | "contains": return TailAnswer(kind: "type", types: [_tail_named("bool", receiver)], owner: 0)
+        case _: ()
+    if receiver_name == "text":
+        match name:
+            case "starts_with" | "ends_with": return TailAnswer(kind: "type", types: [_tail_named("bool", receiver)], owner: 0)
+            case "byte_len" | "index_of" | "last_index_of" | "find" | "rfind" | "char_code_at" | "byte_at": return TailAnswer(kind: "type", types: [_tail_named("i64", receiver)], owner: 0)
+            case "trim" | "trim_start" | "trim_end" | "replace" | "to_upper" | "to_lower" | "upper" | "lower" | "substring" | "slice" | "char_at": return TailAnswer(kind: "type", types: [_tail_named("text", receiver)], owner: 0)
+            case _: ()
+    _tail_unknown()
+
+class TailResolver:
+    registry: ModuleSurfacesByName
+    done: Dict<text, TailAnswer>
+    active: Dict<text, bool>
+    # What the callables on the way back to themselves are taken to give.
+    assumed: Dict<text, TailAnswer>
+    trials: [TailTrial]
+    # How often an answer rested on one of those.
+    leaned: i64
+    declarers: Dict<text, i64>
+    # The module that a `use` inside a function names, by "surface path".
+    local_uses: Dict<text, i64>
+    owner_index: Dict<text, i64>
+    owner_name: Dict<text, text>
+
+    me surface_for_module(mod_key: text) -> i64:
+        var pos = 0
+        while pos < self.registry.ordered_names.len() and pos < self.registry.ordered_indices.len():
+            if self.registry.ordered_names[pos] == mod_key:
+                val idx = self.registry.ordered_indices[pos]
+                return if idx >= 0 and idx < self.registry.surfaces.len(): idx else: -1
+            pos = pos + 1
+        -1
+
+    me module_alias_target(start: i64, alias_name: text) -> i64:
+        """Complete-module-alias import row (`use pkg.b as a`) in `start` matching
+        `alias_name`: target surface index, `TAIL_UNSETTLED` on a broken or
+        conflicting alias, or `TAIL_ABSENT` when `start` binds no such module alias."""
+        if start < 0 or start >= self.registry.surfaces.len():
+            return TAIL_ABSENT
+        val surface = self.registry.surfaces[start]
+        var matched: i64 = TAIL_ABSENT
+        var row = 0
+        while row < surface.imports.len() and
+              row + 1 < surface.import_item_offsets.len() and
+              row < surface.import_target_indices.len():
+            val item_start = surface.import_item_offsets[row]
+            val item_end = surface.import_item_offsets[row + 1]
+            if item_end == item_start + 1 and
+               item_start >= 0 and
+               item_start < surface.import_item_has_alias.len() and
+               item_start < surface.import_item_names.len() and
+               item_start < surface.import_item_aliases.len() and
+               surface.import_item_has_alias[item_start] and
+               surface.import_item_names[item_start] == surface.imports[row].module and
+               surface.import_item_aliases[item_start] == alias_name:
+                val target = surface.import_target_indices[row]
+                if target < 0 or target >= self.registry.surfaces.len():
+                    return TAIL_UNSETTLED
+                if matched >= 0 and matched != target:
+                    return TAIL_UNSETTLED
+                matched = target
+            row = row + 1
+        matched
+
+    me find_owner(start: i64, name: text, wants_type: bool) -> TailOwner:
+        val key = "{start} {wants_type} {name}"
+        if not self.owner_index.contains_key(key):
+            var owner = TailOwner(index: TAIL_ABSENT, name: "")
+            if name.contains("."):
+                var sep = name.byte_len() - 1
+                while sep >= 0 and name.substring(sep, sep + 1) != ".":
+                    sep = sep - 1
+                if sep > 0 and sep + 1 < name.byte_len():
+                    val mod_part = name.substring(0, sep)
+                    val item_part = name.substring(sep + 1)
+                    var target = self.module_alias_target(start, mod_part)
+                    if target == TAIL_ABSENT:
+                        target = self.surface_for_module(mod_part)
+                    if target >= 0:
+                        owner = _tail_find_owner(self.registry, target, item_part, wants_type, TAIL_VIEW_NAMED)
+                    elif target == TAIL_UNSETTLED:
+                        owner = TailOwner(index: TAIL_UNSETTLED, name: "")
+            else:
+                owner = _tail_find_owner(self.registry, start, name, wants_type)
+            self.owner_index[key] = owner.index
+            self.owner_name[key] = owner.name
+        TailOwner(index: self.owner_index[key], name: self.owner_name[key])
+
+    me tail_owner(index: i64, tail: ModuleSurfaceTailRef, wants_type: bool) -> TailOwner:
+        """What the name of `tail` means; a `use` inside the function decides first."""
+        if tail.parts.len() == 0: return self.find_owner(index, tail.name, wants_type)
+        val key = "{index} {tail.parts[0].name}"
+        if not self.local_uses.contains_key(key) or self.local_uses[key] < 0: return TailOwner(index: TAIL_UNSETTLED, name: "")
+        val owner = _tail_find_owner(self.registry, self.local_uses[key], tail.name, wants_type, TAIL_VIEW_NAMED)
+        if owner.index < 0: TailOwner(index: TAIL_UNSETTLED, name: "") else: owner
+
+    me callable_answer(index: i64, key: text, callable: ModuleSurfaceCallable, owner: Type? = None) -> TailAnswer:
+        """What a call of `callable` gives; `owner` is the type whose method it
+        is. One that leads back to itself gives what its other branches give, if
+        that is also what the branches with the call then give."""
+        if callable.type_params.len() > 0 or callable.is_async: return _tail_unknown()
+        # A type that this pass published may name a record of another module;
+        # `done` below knows whose it is, whatever the order.
+        if callable.has_return_type and not callable.return_from_tail_v1:
+            if val self_type = owner: return _tail_type_answer(module_surface_type_with_self_v1(callable.return_type, self_type), index)
+            if parser_type_named_dependencies(callable.return_type).contains("Self"): return _tail_unknown()
+            return _tail_type_answer(callable.return_type, index)
+        if callable.is_extern: return TailAnswer(kind: "unit")
+        if callable.inferred_tuple_elements_v1.len() > 0:
+            return TailAnswer(kind: "type", types: [Type(kind: TypeKind.Tuple(callable.inferred_tuple_elements_v1), span: callable.span)], owner: index)
+        if callable.inferred_dynamic_tuple_return_v1: return _tail_unknown()
+        if callable.tail_ref_v1.len() == 0: return TailAnswer(kind: "unit")
+        # A trait decides what a call at the end is worth, not whether `5` is a value.
+        if callable.trait_result_v1 != "" and callable.trait_result_v1 != "stated" and callable.tail_ref_v1[0].kind != "value" and callable.tail_ref_v1[0].kind != "dynamic":
+            return if callable.trait_result_v1 == "none": TailAnswer(kind: "unit") else: _tail_unknown()
+        val full_key = "{index} {key}"
+        if self.done.contains_key(full_key): return self.done[full_key]
+        if self.assumed.contains_key(full_key):
+            self.leaned = self.leaned + 1
+            return self.assumed[full_key]
+        if self.active.contains_key(full_key):
+            self.leaned = self.leaned + 1
+            return _tail_cycle()
+        if self.active.len() > 200: return _tail_unknown()
+        val before = self.leaned
+        self.active[full_key] = true
+        val answer = self.ref_answer(index, callable.tail_ref_v1[0])
+        self.active.remove(full_key)
+        if self.leaned == before:
+            self.done[full_key] = answer
+            return answer
+        self.assumed[full_key] = answer
+        self.trials = self.trials.push(TailTrial(key: full_key, index: index, tail: callable.tail_ref_v1[0]))
+        if self.active.len() > 0: return answer
+        self.settle_trials()
+        self.done[full_key]
+
+    me settle_trials():
+        """Asks each callable again, with what the others are taken to give, until
+        no answer changes. When that does not happen all are unknown."""
+        self.active["settling"] = true
+        var stable = false
+        var round = 0
+        while not stable and round < 20:
+            round = round + 1
+            stable = true
+            val count = self.trials.len()
+            for at in 0..count:
+                val trial = self.trials[at]
+                val old = self.assumed[trial.key]
+                val next = self.ref_answer(trial.index, trial.tail)
+                if next.kind != old.kind or (next.kind == "type" and not self.same_type(old, next)):
+                    self.assumed[trial.key] = next
+                    stable = false
+            # One that was asked for the first time in this round.
+            if self.trials.len() != count: stable = false
+        for trial in self.trials:
+            val answer = self.assumed[trial.key]
+            self.done[trial.key] = if stable and answer.kind != "cycle": answer else: _tail_unknown()
+        self.assumed = {}
+        self.trials = []
+        self.active.remove("settling")
+
+    me ref_answer(index: i64, tail: ModuleSurfaceTailRef) -> TailAnswer:
+        match tail.kind:
+            case "type": _tail_type_answer(tail.types[0], index)
+            case "nil" | "unit": TailAnswer(kind: tail.kind)
+            case "value": self.ref_answer(index, tail.parts[0])
+            case "call": self.call_answer(index, tail)
+            case "static":
+                val owner = self.tail_owner(index, tail, true)
+                if owner.index < 0: _tail_unknown() else: self.record_answer(owner)
+            case "method": self.method_answer(index, tail)
+            case "field": self.field_answer(index, tail)
+            case "join": self.join_answer(index, tail.parts)
+            case "cover": self.cover_answer(index, tail)
+            case "arith": self.arith_answer(index, tail)
+            case "index": self.index_answer(self.plain(self.ref_answer(index, tail.parts[0])))
+            case "unwrap":
+                val held = self.plain(self.ref_answer(index, tail.parts[0]))
+                if held.kind == "cycle": held
+                elif held.kind == "type" and _tail_is_optional(held): _tail_payload(held)
+                else: _tail_unknown()
+            case "coalesce": self.coalesce_answer(index, tail)
+            case "list" | "dict": self.literal_answer(index, tail)
+            case _: _tail_unknown()
+
+    me plain(answer: TailAnswer) -> TailAnswer:
+        """The type behind the aliases that `answer` is written with."""
+        var found = answer
+        var steps = 0
+        while found.kind == "type" and steps < 16:
+            steps = steps + 1
+            val name = parser_type_kind_named_name(found.types[0].kind)
+            if name == "" or parser_type_kind_named_args(found.types[0].kind).len() > 0: return found
+            val owner = self.find_owner(found.owner, name, true)
+            if owner.index < 0: return found
+            val position = module_surface_name_position(self.registry.surfaces[owner.index].type_alias_names, owner.name)
+            if position < 0 or self.registry.surfaces[owner.index].type_alias_values[position].type_params.len() > 0: return found
+            found = _tail_type_answer(self.registry.surfaces[owner.index].type_alias_values[position].type_, owner.index)
+        found
+
+    me without_aliases(type_: Type, owner: i64, depth: i64) -> Type:
+        """`type_` with each alias inside it that stands for builtin types written
+        out. Another name stays: it has its meaning in the module `owner` only."""
+        if depth > 8: return type_
+        match type_.kind:
+            case TypeKind.Optional(inner): Type(kind: TypeKind.Optional(self.without_aliases(inner, owner, depth + 1)), span: type_.span)
+            case TypeKind.Array(inner, size): Type(kind: TypeKind.Array(self.without_aliases(inner, owner, depth + 1), size), span: type_.span)
+            case TypeKind.Tuple(items): Type(kind: TypeKind.Tuple(self.all_without_aliases(items, owner, depth)), span: type_.span)
+            case TypeKind.Named(name, args):
+                if args.len() > 0: return Type(kind: TypeKind.Named(name, self.all_without_aliases(args, owner, depth)), span: type_.span)
+                if _tail_builtin_type(name): return type_
+                val meant = self.plain(TailAnswer(kind: "type", types: [type_], owner: owner))
+                if meant.kind != "type" or parser_type_kind_named_name(meant.types[0].kind) == name: return type_
+                val written = self.without_aliases(meant.types[0], meant.owner, depth + 1)
+                if parser_type_named_dependencies(written).all(\dep: _tail_builtin_type(dep)): written else: type_
+            case _: type_
+
+    me all_without_aliases(types: [Type], owner: i64, depth: i64) -> [Type]:
+        var found: [Type] = []
+        for item in types: found = found.push(self.without_aliases(item, owner, depth + 1))
+        found
+
+    me arith_answer(index: i64, tail: ModuleSurfaceTailRef) -> TailAnswer:
+        """Operands of one type give that type (`**` stays `i64`/`f64`); mixed
+        operands are left to the declaring module."""
+        var found: [TailAnswer] = []
+        var has_cycle = false
+        for part in tail.parts:
+            val answer = self.plain(self.ref_answer(index, part))
+            if answer.kind == "cycle":
+                has_cycle = true
+                continue
+            if answer.kind != "type": return _tail_unknown()
+            match parser_type_kind_named_name(answer.types[0].kind):
+                case "i64" | "f64": ()
+                case "i8" | "i16" | "i32" | "u8" | "u16" | "u32" | "u64" | "f32":
+                    if tail.name == "**": return _tail_unknown()
+                case "text": if tail.name != "+": return _tail_unknown()
+                case _: return _tail_unknown()
+            if found.len() == 0: found = [answer]
+            elif not self.same_type(found[0], answer): return _tail_unknown()
+        if has_cycle: _tail_cycle() else: found[0]
+
+    me index_answer(base: TailAnswer) -> TailAnswer:
+        if base.kind == "cycle": return base
+        if base.kind != "type": return _tail_unknown()
+        match base.types[0].kind:
+            case TypeKind.Array(element, _): _tail_type_answer(element, base.owner)
+            case TypeKind.Named(name, args): if name == "Dict" and args.len() == 2: _tail_type_answer(args[1], base.owner) else: _tail_unknown()
+            case _: _tail_unknown()
+
+    me coalesce_answer(index: i64, tail: ModuleSurfaceTailRef) -> TailAnswer:
+        """`a ?? b`: the payload of `a`, when `b` has the same type or does not return."""
+        val held = self.plain(self.ref_answer(index, tail.parts[0]))
+        if held.kind == "cycle": return held
+        if held.kind != "type" or not _tail_is_optional(held): return _tail_unknown()
+        val payload = _tail_payload(held)
+        val other = self.ref_answer(index, tail.parts[1])
+        if other.kind == "cycle": return payload
+        if other.kind == "never" or (other.kind == "type" and self.same_type(payload, other)): payload else: _tail_unknown()
+
+    me literal_answer(index: i64, tail: ModuleSurfaceTailRef) -> TailAnswer:
+        """A list or dict literal whose elements all have one type."""
+        val width = if tail.kind == "dict": 2 else: 1
+        if tail.parts.len() < width: return _tail_unknown()
+        var found: [TailAnswer] = []
+        for at in 0..tail.parts.len():
+            val answer = self.ref_answer(index, tail.parts[at])
+            if answer.kind == "cycle": return answer
+            if answer.kind != "type": return _tail_unknown()
+            if at < width: found = found.push(answer)
+            elif not self.same_type(found[at % width], answer): return _tail_unknown()
+        var owner = found[0].owner
+        if width == 2 and found[1].owner != owner:
+            # One module must know the names of both; builtin names mean the same everywhere.
+            if parser_type_named_dependencies(found[0].types[0]).all(\name: _tail_builtin_type(name)): owner = found[1].owner
+            elif not parser_type_named_dependencies(found[1].types[0]).all(\name: _tail_builtin_type(name)): return _tail_unknown()
+        val span = found[0].types[0].span
+        val type_ = if width == 2: Type(kind: TypeKind.Named("Dict", [found[0].types[0], found[1].types[0]]), span: span) else: Type(kind: TypeKind.Array(found[0].types[0], None), span: span)
+        TailAnswer(kind: "type", types: [type_], owner: owner)
+
+    me record_answer(owner: TailOwner) -> TailAnswer:
+        """The type `owner.name` itself, when it needs no type arguments."""
+        val record = module_surface_name_position(self.registry.surfaces[owner.index].composite_names, owner.name)
+        if record >= 0:
+            if self.registry.surfaces[owner.index].composite_values[record].type_params.len() > 0: return _tail_unknown()
+            return TailAnswer(kind: "type", types: [Type(kind: TypeKind.Named(owner.name, []), span: self.registry.surfaces[owner.index].composite_values[record].span)], owner: owner.index)
+        val choice = module_surface_name_position(self.registry.surfaces[owner.index].enum_names, owner.name)
+        if choice >= 0 and self.registry.surfaces[owner.index].enum_values[choice].type_params.len() == 0:
+            return TailAnswer(kind: "type", types: [Type(kind: TypeKind.Named(owner.name, []), span: self.registry.surfaces[owner.index].enum_values[choice].span)], owner: owner.index)
+        val alias = module_surface_name_position(self.registry.surfaces[owner.index].type_alias_names, owner.name)
+        if alias >= 0:
+            val meant = self.plain(TailAnswer(kind: "type", types: [_tail_named(owner.name, self.registry.surfaces[owner.index].type_alias_values[alias].type_)], owner: owner.index))
+            val target = self.nominal_owner(meant)
+            if target.index >= 0 and target.name != owner.name: return self.record_answer(target)
+        _tail_unknown()
+
+    me call_answer(index: i64, tail: ModuleSurfaceTailRef) -> TailAnswer:
+        val owner = self.tail_owner(index, tail, false)
+        if owner.index == TAIL_UNSETTLED: return _tail_unknown()
+        if owner.index < 0:
+            return match tail.name:
+                case "print" | "println" | "eprint" | "eprintln" | "print_raw" | "eprint_raw": TailAnswer(kind: "unit")
+                case "panic" | "exit" | "todo" | "unreachable": TailAnswer(kind: "never")
+                case _: _tail_unknown()
+        val position = module_surface_name_position(self.registry.surfaces[owner.index].callable_names, owner.name)
+        if position < 0: return self.record_answer(owner)
+        self.callable_answer(owner.index, owner.name, self.registry.surfaces[owner.index].callable_values[position])
+
+    me nominal_owner(base: TailAnswer) -> TailOwner:
+        val name = parser_type_kind_named_name(base.types[0].kind)
+        if name == "" or parser_type_kind_named_args(base.types[0].kind).len() > 0: return TailOwner(index: -1, name: "")
+        self.find_owner(base.owner, name, true)
+
+    me method_answer(index: i64, tail: ModuleSurfaceTailRef) -> TailAnswer:
+        val base = self.ref_answer(index, tail.parts[0])
+        if base.kind == "cycle": return base
+        if base.kind == "type": self.method_of(base, tail.name) else: _tail_unknown()
+
+    me method_of(base: TailAnswer, name: text) -> TailAnswer:
+        val owner = self.nominal_owner(base)
+        if owner.index == TAIL_UNSETTLED: return _tail_unknown()
+        if owner.index < 0: return _tail_builtin_method(base.types[0], name)
+        var row = 0
+        while row < self.registry.surfaces[owner.index].impls.len():
+            val block: ModuleSurfaceImpl = self.registry.surfaces[owner.index].impls[row]
+            if parser_type_kind_named_name(block.type_.kind) == owner.name and block.methods.contains_key(name):
+                return self.callable_answer(owner.index, "{row}.{name}", block.methods[name], Some(_tail_named(owner.name, base.types[0])))
+            row = row + 1
+        val contract = module_surface_name_position(self.registry.surfaces[owner.index].trait_names, owner.name)
+        if contract >= 0 and self.registry.surfaces[owner.index].trait_values[contract].type_params.len() == 0:
+            for method in self.registry.surfaces[owner.index].trait_values[contract].methods:
+                if method.name == name:
+                    if method.has_return_type: return self.callable_answer(owner.index, "", method)
+                    # The body of a default method is not read here.
+                    if not self.registry.surfaces[owner.index].trait_values[contract].default_methods.any(\d: d.name == name): return TailAnswer(kind: "unit")
+        # An alias has its own methods first, then those of the type it stands for.
+        if module_surface_name_position(self.registry.surfaces[owner.index].type_alias_names, owner.name) >= 0:
+            val meant = self.plain(base)
+            if meant.kind == "type" and self.nominal_owner(meant).name != owner.name: return self.method_of(meant, name)
+        _tail_unknown()
+
+    me field_answer(index: i64, tail: ModuleSurfaceTailRef) -> TailAnswer:
+        val base = self.plain(self.ref_answer(index, tail.parts[0]))
+        if base.kind == "cycle": return base
+        if base.kind != "type": return _tail_unknown()
+        val owner = self.nominal_owner(base)
+        if owner.index < 0: return _tail_unknown()
+        val record = module_surface_name_position(self.registry.surfaces[owner.index].composite_names, owner.name)
+        if record < 0 or self.registry.surfaces[owner.index].composite_values[record].type_params.len() > 0: return _tail_unknown()
+        for field in self.registry.surfaces[owner.index].composite_values[record].fields:
+            if field.name == tail.name: return _tail_type_answer(module_surface_type_with_self_v1(field.type_, base.types[0]), owner.index)
+        _tail_unknown()
+
+    me cover_answer(index: i64, tail: ModuleSurfaceTailRef) -> TailAnswer:
+        """A match that lists variants gives a value when it lists them all."""
+        val joined = self.ref_answer(index, tail.parts[0])
+        if joined.kind == "unit" or joined.kind == "cycle": return joined
+        val taken = tail.parts[2:].map(\part: part.name)
+        # The type of what is matched, then the name that the arms use. A file may
+        # declare its own `Some` or `Ok`, so those names alone say nothing.
+        val matched = self.plain(self.ref_answer(index, tail.parts[1]))
+        var owner = TailOwner(index: -1, name: "")
+        if matched.kind == "type": owner = self.find_owner(matched.owner, parser_type_kind_named_name(matched.types[0].kind), true)
+        elif tail.name != "": owner = self.find_owner(index, tail.name, true)
+        if owner.index >= 0:
+            val position = module_surface_name_position(self.registry.surfaces[owner.index].enum_names, owner.name)
+            if position >= 0:
+                for variant in self.registry.surfaces[owner.index].enum_values[position].variants:
+                    if not taken.contains(variant.name): return _tail_unknown()
+                return joined
+        if owner.index == TAIL_UNSETTLED: return _tail_unknown()
+        if (taken.contains("Some") and taken.contains("None")) or (taken.contains("Ok") and taken.contains("Err")): return joined
+        _tail_unknown()
+
+    me join_answer(index: i64, parts: [ModuleSurfaceTailRef]) -> TailAnswer:
+        """One type for all branches. A branch that ends in `nil` makes it an
+        optional; a branch without a value leaves the whole without one. A branch
+        that leads back here says nothing yet."""
+        var found: [TailAnswer] = []
+        var has_nil = false
+        var has_unknown = false
+        var has_cycle = false
+        for part in parts:
+            val answer = self.ref_answer(index, part)
+            match answer.kind:
+                case "unit": return answer
+                case "nil": has_nil = true
+                case "never": ()
+                case "cycle": has_cycle = true
+                case "type":
+                    if found.len() == 0: found = [answer]
+                    elif not self.same_type(found[0], answer):
+                        # `T` beside `T?` is `T?`.
+                        if self.same_type(_tail_payload(found[0]), _tail_payload(answer)):
+                            has_nil = true
+                        else:
+                            has_unknown = true
+                case _: has_unknown = true
+        if has_unknown: return _tail_unknown()
+        if has_cycle and found.len() == 0: return _tail_cycle()
+        if found.len() == 0: return TailAnswer(kind: "unit")
+        val joined = found[0]
+        if not has_nil: return joined
+        val payload = _tail_payload(joined).types[0]
+        TailAnswer(kind: "type", types: [Type(kind: TypeKind.Optional(payload), span: payload.span)], owner: joined.owner)
+
+    me same_type(left_written: TailAnswer, right_written: TailAnswer) -> bool:
+        val a = self.plain(left_written)
+        val b = self.plain(right_written)
+        if a.kind != "type" or b.kind != "type": return false
+        if not module_surface_parser_types_equal(a.types[0], b.types[0]): return false
+        if a.owner == b.owner: return true
+        for name in parser_type_named_dependencies(a.types[0]):
+            if not _tail_builtin_type(name):
+                val left = self.find_owner(a.owner, name, true)
+                val right = self.find_owner(b.owner, name, true)
+                if left.index < 0 or left.index != right.index or left.name != right.name: return false
+        true
+
+    me qualified_list_for_publish(index: i64, types: [Type], owner: i64, depth: i64) -> ([Type], bool):
+        var out: [Type] = []
+        for item in types:
+            val (q, ok) = self.qualified_for_publish(index, item, owner, depth + 1)
+            if not ok: return ([], false)
+            out = out.push(q)
+        (out, true)
+
+    me qualified_for_publish(index: i64, type_: Type, owner: i64, depth: i64) -> (Type, bool):
+        """Rewrites each non-builtin nominal type of `type_` (whose names have
+        their meaning in `owner`) so `index` and every importer of `index` read
+        the exact declaring surface. Keeps bare names when uniquely declared and
+        unconflicted in `index`; qualifies with `<preferred_registry_name>.<decl>`
+        whenever another surface declares the same bare name or `index` binds the
+        bare name differently (or not at all)."""
+        if depth > 8: return (type_, false)
+        match type_.kind:
+            case TypeKind.Infer | TypeKind.Error | TypeKind.Projection(_, _):
+                (type_, false)
+            case TypeKind.Optional(inner):
+                val (q, ok) = self.qualified_for_publish(index, inner, owner, depth + 1)
+                (Type(kind: TypeKind.Optional(q), span: type_.span), ok)
+            case TypeKind.Array(inner, size):
+                val (q, ok) = self.qualified_for_publish(index, inner, owner, depth + 1)
+                (Type(kind: TypeKind.Array(q, size), span: type_.span), ok)
+            case TypeKind.Tuple(items):
+                val (qs, ok) = self.qualified_list_for_publish(index, items, owner, depth)
+                (Type(kind: TypeKind.Tuple(qs), span: type_.span), ok)
+            case TypeKind.Union(items):
+                val (qs, ok) = self.qualified_list_for_publish(index, items, owner, depth)
+                (Type(kind: TypeKind.Union(qs), span: type_.span), ok)
+            case TypeKind.Function(params, ret):
+                val (qp, ok_p) = self.qualified_list_for_publish(index, params, owner, depth)
+                if not ok_p: return (type_, false)
+                val (qr, ok_r) = self.qualified_for_publish(index, ret, owner, depth + 1)
+                (Type(kind: TypeKind.Function(qp, qr), span: type_.span), ok_r)
+            case TypeKind.Reference(inner, is_mut):
+                val (q, ok) = self.qualified_for_publish(index, inner, owner, depth + 1)
+                (Type(kind: TypeKind.Reference(q, is_mut), span: type_.span), ok)
+            case TypeKind.Pointer(inner, is_mut):
+                val (q, ok) = self.qualified_for_publish(index, inner, owner, depth + 1)
+                (Type(kind: TypeKind.Pointer(q, is_mut), span: type_.span), ok)
+            case TypeKind.Unique(inner):
+                val (q, ok) = self.qualified_for_publish(index, inner, owner, depth + 1)
+                (Type(kind: TypeKind.Unique(q), span: type_.span), ok)
+            case TypeKind.Shared(inner):
+                val (q, ok) = self.qualified_for_publish(index, inner, owner, depth + 1)
+                (Type(kind: TypeKind.Shared(q), span: type_.span), ok)
+            case TypeKind.Weak(inner):
+                val (q, ok) = self.qualified_for_publish(index, inner, owner, depth + 1)
+                (Type(kind: TypeKind.Weak(q), span: type_.span), ok)
+            case TypeKind.Atomic(inner):
+                val (q, ok) = self.qualified_for_publish(index, inner, owner, depth + 1)
+                (Type(kind: TypeKind.Atomic(q), span: type_.span), ok)
+            case TypeKind.Isolated(inner):
+                val (q, ok) = self.qualified_for_publish(index, inner, owner, depth + 1)
+                (Type(kind: TypeKind.Isolated(q), span: type_.span), ok)
+            case TypeKind.Named(name, args):
+                val (q_args, ok_args) = self.qualified_list_for_publish(index, args, owner, depth)
+                if not ok_args: return (type_, false)
+                if _tail_builtin_type(name):
+                    return (Type(kind: TypeKind.Named(name, q_args), span: type_.span), true)
+                val meant = self.find_owner(owner, name, true)
+                if meant.index < 0: return (type_, false)
+                val is_alias = module_surface_name_position(self.registry.surfaces[meant.index].type_alias_names, meant.name) >= 0
+                if is_alias:
+                    if q_args.len() == 0:
+                        val expanded = self.plain(TailAnswer(kind: "type", types: [Type(kind: TypeKind.Named(name, []), span: type_.span)], owner: owner))
+                        if expanded.kind == "type" and (expanded.owner != owner or parser_type_kind_named_name(expanded.types[0].kind) != name):
+                            return self.qualified_for_publish(index, expanded.types[0], expanded.owner, depth + 1)
+                    return (type_, false)
+                val local = self.find_owner(index, name, true)
+                val unique_bare = not name.contains(".") and meant.name == name and self.declarer_count(name) == 1
+                if unique_bare and local.index == meant.index and local.name == meant.name:
+                    return (Type(kind: TypeKind.Named(name, q_args), span: type_.span), true)
+                if meant.index == index and meant.name == name and not name.contains("."):
+                    return (Type(kind: TypeKind.Named(name, q_args), span: type_.span), true)
+                val pref = self.registry.surfaces[meant.index].preferred_registry_name
+                if pref == "":
+                    if (local.index == meant.index and local.name == meant.name and meant.name == name) or
+                       (unique_bare and local.index == TAIL_ABSENT):
+                        return (Type(kind: TypeKind.Named(name, q_args), span: type_.span), true)
+                    return (type_, false)
+                (Type(kind: TypeKind.Named("{pref}.{meant.name}", q_args), span: type_.span), true)
+
+    me declarer_count(name: text) -> i64:
+        if self.declarers.contains_key(name): return self.declarers[name]
+        var count = 0
+        for surface in self.registry.surfaces:
+            if _tail_declares(surface, name, true): count = count + 1
+        self.declarers[name] = count
+        count
+
+    me published(index: i64, key: text, callable: ModuleSurfaceCallable, owner_is_generic: bool = false) -> ModuleSurfaceCallable:
+        var result = callable
+        # A registry is frozen again when summary surfaces join it.
+        result.return_unknown_v1 = false
+        if callable.trait_result_v1 == "stated":
+            result.inferred_unit_return_v1 = false
+        if callable.return_from_tail_v1:
+            result.has_return_type = false
+            result.return_type = Type(kind: TypeKind.Infer, span: callable.span)
+            result.return_type_name = ""
+            result.return_array_element_name = ""
+            result.return_from_tail_v1 = false
+        val answer = self.callable_answer(index, key, callable)
+        if answer.kind == "type":
+            val (pub_type, ok) = self.qualified_for_publish(index, answer.types[0], answer.owner, 0)
+            if ok:
+                result.has_return_type = true
+                result.return_type = pub_type
+                result.return_type_name = parser_type_kind_named_name(pub_type.kind)
+                result.return_array_element_name = parser_type_kind_array_element_name(pub_type.kind)
+                result.return_from_tail_v1 = true
+                return result
+        if answer.kind == "unit" and not owner_is_generic and not result.has_return_type and result.type_params.len() == 0 and callable.tail_ref_v1[0].kind != "value" and callable.tail_ref_v1[0].kind != "dynamic":
+            result.inferred_unit_return_v1 = true
+            return result
+        if answer.kind != "unit" and answer.kind != "never" and callable.tail_ref_v1[0].kind != "value" and (callable.tail_ref_v1[0].kind != "dynamic" or callable.tail_ref_v1[0].name == "generic"):
+            # What a trait states, the method need not repeat: no error for that.
+            result.return_unknown_v1 = callable.trait_result_v1 != "stated"
+        result
+
+    me trait_results(index: i64) -> Dict<text, text>:
+        """What traits say of the undeclared methods of module `index`, by
+        "Owner::method". A trait answers for an owner through `impl Trait for T`
+        and `class T with Trait`; the body may stand in any impl block of T."""
+        var results: Dict<text, text> = {}
+        for block in self.registry.surfaces[index].impls:
+            if block.has_trait_ or block.with_trait_candidate_v1:
+                val owner_name = parser_type_kind_named_name(block.type_.kind)
+                val contract = self.find_owner(index, parser_type_kind_named_name(block.trait_.kind), true)
+                var position: i64 = -1
+                if contract.index >= 0: position = module_surface_name_position(self.registry.surfaces[contract.index].trait_names, contract.name)
+                if position >= 0:
+                    for method in self.registry.surfaces[contract.index].trait_values[position].methods:
+                        val key = "{owner_name}::{method.name}"
+                        if not method.has_return_type: results[key] = "none"
+                        elif (results[key] ?? "") != "none": results[key] = "stated"
+                elif block.has_trait_:
+                    # A module that knows the trait may read this method otherwise.
+                    # After `with` such a name is a mixin, which no surface lists.
+                    for name in block.methods.keys():
+                        val key = "{owner_name}::{name}"
+                        if not results.contains_key(key): results[key] = "unknown"
+        results
+
+    fn has_trait_result(index: i64) -> bool:
+        """Whether an earlier freeze of this surface has set one."""
+        for block in self.registry.surfaces[index].impls:
+            for name in block.methods.keys():
+                if block.methods[name].trait_result_v1 != "": return true
+        false
+
+    me mark_trait_results():
+        """Before any answer: a caller in another module asks for these too."""
+        for index in 0..self.registry.surfaces.len():
+            val results = self.trait_results(index)
+            if results.len() == 0 and not self.has_trait_result(index): continue
+            var surface: ModuleSurface = self.registry.surfaces[index]
+            for row in 0..surface.impls.len():
+                var block: ModuleSurfaceImpl = surface.impls[row]
+                val owner_name = parser_type_kind_named_name(block.type_.kind)
+                var changed = false
+                for name in block.methods.keys():
+                    var method: ModuleSurfaceCallable = block.methods[name]
+                    val said = results["{owner_name}::{name}"] ?? ""
+                    if method.trait_result_v1 != said:
+                        method.trait_result_v1 = said
+                        block.methods[name] = method
+                        changed = true
+                if changed: surface.impls[row] = block
+            self.registry.surfaces[index] = surface
+
+fn _tail_uses_of(tail: ModuleSurfaceTailRef, paths: [text]) -> [text]:
+    var found = paths
+    if tail.kind == "use" and not found.contains(tail.name): found = found.push(tail.name)
+    for part in tail.parts: found = _tail_uses_of(part, found)
+    found
+
+pub(package) fn module_surface_tail_uses_v1(surface: ModuleSurface) -> [text]:
+    """The modules named by a `use` inside a function whose return type hangs on it."""
+    var paths: [text] = []
+    for callable in surface.callable_values:
+        for tail in callable.tail_ref_v1: paths = _tail_uses_of(tail, paths)
+    for block in surface.impls:
+        for name in block.methods.keys():
+            val method: ModuleSurfaceCallable = block.methods[name]
+            for tail in method.tail_ref_v1: paths = _tail_uses_of(tail, paths)
+    paths
+
+fn _tail_has_refs(surface: ModuleSurface) -> bool:
+    """Whether a callable of `surface` has a last expression to publish."""
+    for callable in surface.callable_values:
+        if callable.tail_ref_v1.len() > 0: return true
+    for block in surface.impls:
+        for name in block.methods.keys():
+            if block.methods[name].tail_ref_v1.len() > 0: return true
+    false
+
+pub(package) fn module_surface_publish_tail_returns_v1(registry: ModuleSurfacesByName, local_uses: Dict<text, i64>):
+    """Give every undeclared callable of the registry the return type of its
+    last expression. Answers come from the refs, so the order does not matter."""
+    # The bootstrap route lowers a body without inference; both sides keep Unit.
+    if (env_get_opt("SIMPLE_BOOTSTRAP") ?? "") == "1": return
+    val resolver = TailResolver(registry: registry, done: {}, active: {}, assumed: {}, trials: [], leaned: 0, declarers: {}, local_uses: local_uses, owner_index: {}, owner_name: {})
+    resolver.mark_trait_results()
+    var index = 0
+    while index < registry.surfaces.len():
+        if not _tail_has_refs(registry.surfaces[index]):
+            index = index + 1
+            continue
+        var surface: ModuleSurface = registry.surfaces[index]
+        var position = 0
+        while position < surface.callable_values.len():
+            if surface.callable_values[position].tail_ref_v1.len() > 0:
+                val callable = resolver.published(index, surface.callable_names[position], surface.callable_values[position])
+                surface.callable_values[position] = callable
+                if surface.callables.contains_key(callable.name): surface.callables[callable.name] = callable
+            position = position + 1
+        var row = 0
+        while row < surface.impls.len():
+            var block: ModuleSurfaceImpl = surface.impls[row]
+            val block_is_generic = parser_type_kind_named_args(block.type_.kind).len() > 0 or (block.has_trait_ and parser_type_kind_named_args(block.trait_.kind).len() > 0)
+            for name in block.methods.keys():
+                val method: ModuleSurfaceCallable = block.methods[name]
+                if method.tail_ref_v1.len() > 0: block.methods[name] = resolver.published(index, "{row}.{name}", method, block_is_generic)
+            surface.impls[row] = block
+            row = row + 1
+        registry.surfaces[index] = surface
+        index = index + 1
+
+pub(package) fn module_surface_tail_return_rows_v1(surface: ModuleSurface) -> [ModuleSurfaceCallable]:
+    """The callables of `surface` whose return type was published above, and those
+    whose type stayed unknown: a use of them is an error in an importer."""
+    var rows: [ModuleSurfaceCallable] = []
+    for callable in surface.callable_values:
+        if callable.return_from_tail_v1 or callable.return_unknown_v1: rows = rows.push(callable)
+    for block in surface.impls:
+        for name in block.methods.keys():
+            val method: ModuleSurfaceCallable = block.methods[name]
+            if method.return_from_tail_v1 or method.return_unknown_v1: rows = rows.push(method)
+    rows
+
+# @allow(primitive_api) reason: a yes-or-no question about one callable of a surface
+pub(package) fn module_surface_function_without_type_v1(surface: ModuleSurface, name: text) -> bool:
+    """Whether the return type of the function `name` of `surface` is neither
+    written nor found."""
+    val position = module_surface_name_position(surface.callable_names, name)
+    position >= 0 and surface.callable_values[position].return_unknown_v1
+
+fn _surface_matches_declared_span_v1(surface_span: Span, declared_span: Span) -> bool:
+    """Match a surface declaration back to its full-parse `ParserFunction`.
+
+    `module_surface_skeleton_v1` preserves line numbers and columns verbatim
+    while blanking earlier typed function bodies to `pass_do_nothing`, which
+    shifts byte offsets (`span.start`). Match on `(line, col)` whenever both
+    spans carry positive line numbers, falling back to `span.start` only for
+    synthetic spans with `line <= 0`."""
+    if surface_span.line > 0 and declared_span.line > 0:
+        return surface_span.line == declared_span.line and surface_span.col == declared_span.col
+    surface_span.start == declared_span.start
+
+# @allow(primitive_api) reason: a yes-or-no question about one callable of a surface
+pub(package) fn module_surface_own_return_is_unknown_v1(surface: ModuleSurface, declared: ParserFunction) -> bool:
+    """The same of the callable of `surface` that `declared` is."""
+    val position = module_surface_name_position(surface.callable_names, declared.name)
+    if position >= 0 and _surface_matches_declared_span_v1(surface.callable_values[position].span, declared.span): return surface.callable_values[position].return_unknown_v1
+    for block in surface.impls:
+        if block.methods.contains_key(declared.name):
+            val method: ModuleSurfaceCallable = block.methods[declared.name]
+            if _surface_matches_declared_span_v1(method.span, declared.span): return method.return_unknown_v1
+    false
+
+# @allow(primitive_api) reason: a yes-or-no question about one callable of a surface
+pub(package) fn module_surface_method_without_type_v1(surface: ModuleSurface, owner: text, name: text) -> bool:
+    """Whether the return type of method `name` of `owner`, a type of `surface`,
+    is neither written nor found."""
+    for block in surface.impls:
+        if parser_type_kind_named_name(block.type_.kind) == owner and block.methods.contains_key(name):
+            return block.methods[name].return_unknown_v1
+    false
+
+# @allow(primitive_api) reason: a yes-or-no question about one callable of a surface
+pub(package) fn module_surface_generic_without_type_v1(surface: ModuleSurface, owner: text, name: text) -> bool:
+    """Whether `name` (of type `owner`, if any) is generic and ends in a value.
+    No rule types it, so its own module gives it no value either."""
+    var row: [ModuleSurfaceCallable] = []
+    val position = module_surface_name_position(surface.callable_names, name)
+    if owner == "" and position >= 0: row = [surface.callable_values[position]]
+    for block in surface.impls:
+        if owner != "" and parser_type_kind_named_name(block.type_.kind) == owner and block.methods.contains_key(name): row = [block.methods[name]]
+    if row.len() == 0 or row[0].tail_ref_v1.len() == 0: return false
+    row[0].tail_ref_v1[0].kind == "dynamic" and row[0].tail_ref_v1[0].name == "generic"
+
+# @allow(primitive_api) reason: a yes-or-no question about one callable of a surface
+pub(package) fn module_surface_states_no_value_v1(surface: ModuleSurface, declared: ParserFunction) -> bool:
+    """Whether the body of `declared` was read to its end and gives nothing."""
+    var row: [ModuleSurfaceCallable] = []
+    val position = module_surface_name_position(surface.callable_names, declared.name)
+    if position >= 0 and _surface_matches_declared_span_v1(surface.callable_values[position].span, declared.span): row = [surface.callable_values[position]]
+    for block in surface.impls:
+        if block.methods.contains_key(declared.name):
+            val method: ModuleSurfaceCallable = block.methods[declared.name]
+            if _surface_matches_declared_span_v1(method.span, declared.span): row = [method]
+    if row.len() == 0: return false
+    val callable = row[0]
+    if callable.return_unknown_v1 or callable.trait_result_v1 == "stated" or callable.return_from_tail_v1 or callable.inferred_dynamic_tuple_return_v1 or callable.inferred_tuple_elements_v1.len() > 0: return false
+    callable.tail_ref_v1.len() == 0 or (callable.tail_ref_v1[0].kind != "value" and callable.tail_ref_v1[0].kind != "dynamic")
+
+# @allow(primitive_api) reason: a yes-or-no question about one callable of a surface
+pub(package) fn module_surface_trait_states_no_result_v1(surface: ModuleSurface, declared: ParserFunction) -> bool:
+    """Whether `declared` is a method that a trait names without a result, or
+    such a method of a trait of `surface` itself."""
+    for block in surface.impls:
+        if block.methods.contains_key(declared.name):
+            val method: ModuleSurfaceCallable = block.methods[declared.name]
+            if _surface_matches_declared_span_v1(method.span, declared.span): return method.trait_result_v1 != "" and method.trait_result_v1 != "stated"
+    for contract in surface.trait_values:
+        for method in contract.methods:
+            if method.name == declared.name and _surface_matches_declared_span_v1(method.span, declared.span): return not method.has_return_type
+    false
+
+pub(package) fn module_surface_own_tail_return_v1(surface: ModuleSurface, declared: ParserFunction) -> Type?:
+    """The published type of the callable of `surface` that `declared` is."""
+    val name = declared.name
+    val position = module_surface_name_position(surface.callable_names, name)
+    if position >= 0:
+        val callable: ModuleSurfaceCallable = surface.callable_values[position]
+        if _surface_matches_declared_span_v1(callable.span, declared.span): return if callable.return_from_tail_v1: Some(callable.return_type) else: None
+    for block in surface.impls:
+        if block.methods.contains_key(name):
+            val method: ModuleSurfaceCallable = block.methods[name]
+            if _surface_matches_declared_span_v1(method.span, declared.span): return if method.return_from_tail_v1: Some(method.return_type) else: None
+    None

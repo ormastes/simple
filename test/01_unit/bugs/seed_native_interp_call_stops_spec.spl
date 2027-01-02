@@ -1,0 +1,32 @@
+# @cover src/compiler_rust/compiler/src/pipeline/execution.rs
+# @cover src/compiler_rust/runtime/src/value/sffi/interpreter_bridge.rs
+# @cover src/runtime/runtime_native.c
+# @req REQ-SSPEC-UNIT
+"""
+# A native program never answers for a function that needs the interpreter
+
+`simple compile f.spl --native` refuses such a function. Bootstrap mode turned the
+refusal into a warning, and the program then went on with nil and exit 0.
+Bug: doc/08_tracking/bug/db/seed_native_interp_call_switch_returns_nil_2026-12-23.sdn
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run}
+
+# Compiles the fixture with one setting; prints the compile status, and what the
+# program prints and returns when there is one.
+fn build_and_run(setting: text) -> text:
+    val script = "d=$(mktemp -d); env {setting} \"$0\" compile \"$1\" --native -o \"$d/p\" >\"$d/log\" 2>&1; echo \"compile $?\"; grep -o \"cannot compile to standalone native binary\" \"$d/log\"; if [ -x \"$d/p\" ]; then \"$d/p\" 2>/dev/null; echo \"run $?\"; fi; rm -f \"$d/p\" \"$d/log\"; rmdir \"$d\" 2>/dev/null; true"
+    val (out, err, code) = process_run("sh", ["-c", script, simple_binary(),
+        "test/fixtures/repro/goal_p1_interp/needs_interpreter.spl"])
+    out.trim()
+
+describe "a native compile of a function that needs the interpreter":
+    it "is refused":
+        expect(build_and_run("SIMPLE_UNUSED=1")).to_equal("compile 1\ncannot compile to standalone native binary")
+
+    it "is refused in bootstrap mode, too":
+        expect(build_and_run("SIMPLE_BOOTSTRAP=1")).to_equal("compile 1\ncannot compile to standalone native binary")
+
+    it "stops at the call when the switch lets it build":
+        expect(build_and_run("SIMPLE_NATIVE_ALLOW_INTERP_CALLS=1")).to_equal("compile 0\nrun 70")

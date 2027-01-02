@@ -1,0 +1,702 @@
+# Simple CI CheckPlanV1, 600s budget, single-diff router, dedup key, and
+# SemVer release-tag selector (pure, no I/O).
+#
+# Extends `std.common.contracts.orchestration.ci_v1.{PipelineV1, JobV1,
+# expand_pipeline}` by digest — defines NO second Job or Pipeline type and NO
+# second scheduler.
+
+use std.common.contracts.orchestration.ci_v1.{PipelineV1, JobV1, OrderedJobV1, expand_pipeline}
+use std.common.crypto.sha256.{sha256_text}
+use app.ci.slot_ledger_v1.{EpochSec, PRIORITY_PR_REQUIRED, RUNNER_UBUNTU_X64, RUNNER_WINDOWS_2025, RUNNER_MACOS_15, REQUIRED_CHECK_IDIOM_GATE_V1, REQUIRED_CHECK_SPIPE_ADMISSION_V1}
+
+pub const CHECK_PLAN_SCHEMA_V1 = "simple.ci.plan.v1"
+pub const RELEASE_TAG_SCHEMA_V1 = "simple.ci.release_tag.v1"
+
+pub const FAST_PR_BUDGET_TOTAL_SEC = 600
+pub const FAST_PR_BUDGET_PLAN_SEC = 45
+pub const FAST_PR_BUDGET_LINT_SEC = 75
+pub const FAST_PR_BUDGET_GRAPH_SEC = 420
+pub const FAST_PR_BUDGET_FINALIZE_SEC = 60
+
+pub const HOST_LINUX_X64 = "x86_64-unknown-linux-gnu"
+pub const HOST_WINDOWS_MSVC = "x86_64-pc-windows-msvc"
+pub const HOST_MACOS_ARM64 = "aarch64-apple-darwin"
+
+pub struct DurationSec:
+    value: i64
+
+pub struct SemverPart:
+    value: i64
+
+pub struct PathCount:
+    value: i64
+
+pub enum ReleaseChannel:
+    Final
+    ReleaseCandidate
+
+pub enum TagCurrentStatus:
+    Current
+    Superseded
+
+pub struct CheckBudgetV1:
+    total_sec: DurationSec
+    plan_sec: DurationSec
+    lint_sec: DurationSec
+    graph_longest_path_sec: DurationSec
+    finalize_sec: DurationSec
+    now_epoch: EpochSec
+    now_utc: text
+    plan_end_utc: text
+    lint_end_utc: text
+    graph_end_utc: text
+    deadline_epoch: EpochSec
+    deadline_utc: text
+
+pub struct PlannedJobV1:
+    id: text
+    host: text
+    runner: text
+    variant: text
+    pool: text
+    dedup_key: text
+    reason: text
+    deadline_utc: text
+
+pub struct CheckPlanV1:
+    schema: text
+    base_sha: text
+    head_sha: text
+    pipeline_name: text
+    pipeline_digest: text
+    policy_digest: text
+    input_list_sha256: text
+    changed_paths: [text]
+    budget: CheckBudgetV1
+    required_checks: [text]
+    advisory_checks: [text]
+    jobs: [PlannedJobV1]
+    ordered_pipeline_jobs: [text]
+
+pub struct SemverTagV1:
+    tag: text
+    major: SemverPart
+    minor: SemverPart
+    patch: SemverPart
+    channel: ReleaseChannel
+    rc: SemverPart
+    commit: text
+
+pub struct ReleaseTagSelectionV1:
+    release_line: text
+    selected: SemverTagV1
+    status: TagCurrentStatus
+    checked_tag: text
+    eligible_count: PathCount
+
+# ---- internal helpers ----
+
+fn has_ctrl_byte(s: text) -> bool:
+    var i = 0
+    val n = s.byte_len()
+    while i < n:
+        val b = s.byte_at(i) as i64
+        if b < 32 or b == 127:
+            return true
+        # UTF-8 C1 control characters: 0xC2 0x80..0x9F
+        if b == 194 and i + 1 < n:
+            val b2 = s.byte_at(i + 1) as i64
+            if b2 >= 128 and b2 <= 159:
+                return true
+        i = i + 1
+    false
+
+fn is_ascii_digit(b: i64) -> bool:
+    b >= 48 and b <= 57
+
+fn is_ascii_alnum(b: i64) -> bool:
+    (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+
+fn is_line_char(b: i64) -> bool:
+    is_ascii_alnum(b) or b == 46 or b == 95 or b == 45
+
+fn is_path_sep_or_delim(b: i64) -> bool:
+    b == 47 or b == 95 or b == 46 or b == 45
+
+fn is_hex_lower(b: i64) -> bool:
+    (b >= 48 and b <= 57) or (b >= 97 and b <= 102)
+
+fn text_less(a: text, b: text) -> bool:
+    val na = a.byte_len()
+    val nb = b.byte_len()
+    val limit = if na < nb: na else: nb
+    var i = 0
+    while i < limit:
+        val ba = a.byte_at(i) as i64
+        val bb = b.byte_at(i) as i64
+        if ba != bb:
+            return ba < bb
+        i = i + 1
+    na < nb
+
+fn sort_and_dedup_texts(items: [text]) -> [text]:
+    var sorted: [text] = []
+    for raw in items:
+        val item = raw.trim()
+        if item == "":
+            continue
+        sorted.push(item)
+    var i = 1
+    while i < sorted.len():
+        val key = sorted[i]
+        var j = i - 1
+        while j >= 0 and text_less(key, sorted[j]):
+            sorted[j + 1] = sorted[j]
+            j = j - 1
+        sorted[j + 1] = key
+        i = i + 1
+    var out: [text] = []
+    for s in sorted:
+        if out.len() == 0 or out[out.len() - 1] != s:
+            out.push(s)
+    out
+
+fn join_lines(items: [text]) -> text:
+    var out = ""
+    var i = 0
+    while i < items.len():
+        if i > 0:
+            out = out + "\n"
+        out = out + items[i]
+        i = i + 1
+    out
+
+fn pad2(n: i64) -> text:
+    if n < 10: "0" + n.to_text() else: n.to_text()
+
+fn pad4(n: i64) -> text:
+    val s = n.to_text()
+    if s.byte_len() == 1: return "000" + s
+    if s.byte_len() == 2: return "00" + s
+    if s.byte_len() == 3: return "0" + s
+    s
+
+# Match token bounded by start/end or `/`, `_`, `.`, `-`.
+fn contains_bounded_token(hay: text, tok: text) -> bool:
+    val hn = hay.byte_len()
+    val tn = tok.byte_len()
+    if tn == 0 or tn > hn:
+        return false
+    var i = 0
+    while i + tn <= hn:
+        if hay.substring(i, i + tn) == tok:
+            val left_ok = i == 0 or is_path_sep_or_delim(hay.byte_at(i - 1) as i64)
+            val right_ok = i + tn == hn or is_path_sep_or_delim(hay.byte_at(i + tn) as i64)
+            if left_ok and right_ok:
+                return true
+        i = i + 1
+    false
+
+fn is_doc_path(lower_path: text) -> bool:
+    lower_path.ends_with(".md") or lower_path.ends_with(".txt") or lower_path.ends_with(".rst")
+
+fn is_windows_affected(p: text) -> bool:
+    if p.ends_with(".ps1") or p.ends_with(".bat") or p.ends_with(".cmd") or p.ends_with(".def"):
+        return true
+    val tokens = [
+        "windows", "win32", "win64", "msvc", "clang-cl", "clang_cl",
+        "pwsh", "winsock", "iocp", "schannel", "pe-coff", "pe_coff",
+        "ntdll", "kernel32"
+    ]
+    for t in tokens:
+        if contains_bounded_token(p, t):
+            return true
+    false
+
+fn is_macos_affected(p: text) -> bool:
+    if p.ends_with(".mm") or p.ends_with(".plist"):
+        return true
+    val tokens = [
+        "macos", "darwin", "apple", "cocoa", "metal", "mach",
+        "arm64-darwin", "arm64_darwin", "aarch64-apple", "aarch64_apple"
+    ]
+    for t in tokens:
+        if contains_bounded_token(p, t):
+            return true
+    false
+
+fn is_sosix_foreign_launch(p: text) -> bool:
+    if p.contains("foreign-launch") or p.contains("foreign_launch") or
+       p.contains("cross-host-launch") or p.contains("cross_host_launch"):
+        return true
+    if contains_bounded_token(p, "sosix"):
+        return contains_bounded_token(p, "foreign") or
+               contains_bounded_token(p, "launch") or
+               contains_bounded_token(p, "cross") or
+               contains_bounded_token(p, "windows") or
+               contains_bounded_token(p, "win32") or
+               contains_bounded_token(p, "win64") or
+               contains_bounded_token(p, "msvc") or
+               contains_bounded_token(p, "macos") or
+               contains_bounded_token(p, "darwin") or
+               contains_bounded_token(p, "apple")
+    false
+
+fn parse_strict_uint(s: text) -> Result<i64, text>:
+    val n = s.byte_len()
+    if n == 0:
+        return Err("empty numeric component")
+    if n > 1 and (s.byte_at(0) as i64) == 48:
+        return Err("leading zero in numeric component: " + s)
+    var acc = 0
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i) as i64
+        if not is_ascii_digit(b):
+            return Err("non-digit in numeric component: " + s)
+        val d = b - 48
+        if acc > 922337203685477580 or (acc == 922337203685477580 and d > 7):
+            return Err("numeric component overflow: " + s)
+        acc = acc * 10 + d
+        i = i + 1
+    Ok(acc)
+
+# ---- public UTC / budget helpers ----
+
+pub fn epoch_to_utc_iso_v1(epoch: EpochSec) -> text:
+    var ep = epoch.value
+    var s = ep % 86400
+    if s < 0:
+        s = s + 86400
+        ep = ep - 86400
+    val z = (ep / 86400) + 719468
+    val hh = s / 3600
+    val rem = s % 3600
+    val mm = rem / 60
+    val ss = rem % 60
+    val era = if z >= 0: z / 146097 else: (z - 146096) / 146097
+    val doe = z - era * 146097
+    val yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    var y = yoe + era * 400
+    val doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    val mp = (5 * doy + 2) / 153
+    val d = doy - (153 * mp + 2) / 5 + 1
+    val m = if mp < 10: mp + 3 else: mp - 9
+    if m <= 2:
+        y = y + 1
+    pad4(y) + "-" + pad2(m) + "-" + pad2(d) + "T" + pad2(hh) + ":" + pad2(mm) + ":" + pad2(ss) + "Z"
+
+pub fn default_fast_pr_budget_v1(now_epoch: EpochSec) -> Result<CheckBudgetV1, text>:
+    if now_epoch.value < 0:
+        return Err("now_epoch must be non-negative")
+    val plan_end = now_epoch.value + FAST_PR_BUDGET_PLAN_SEC
+    val lint_end = plan_end + FAST_PR_BUDGET_LINT_SEC
+    val graph_end = lint_end + FAST_PR_BUDGET_GRAPH_SEC
+    val deadline = now_epoch.value + FAST_PR_BUDGET_TOTAL_SEC
+    Ok(CheckBudgetV1(
+        total_sec: DurationSec(value: FAST_PR_BUDGET_TOTAL_SEC),
+        plan_sec: DurationSec(value: FAST_PR_BUDGET_PLAN_SEC),
+        lint_sec: DurationSec(value: FAST_PR_BUDGET_LINT_SEC),
+        graph_longest_path_sec: DurationSec(value: FAST_PR_BUDGET_GRAPH_SEC),
+        finalize_sec: DurationSec(value: FAST_PR_BUDGET_FINALIZE_SEC),
+        now_epoch: now_epoch,
+        now_utc: epoch_to_utc_iso_v1(now_epoch),
+        plan_end_utc: epoch_to_utc_iso_v1(EpochSec(value: plan_end)),
+        lint_end_utc: epoch_to_utc_iso_v1(EpochSec(value: lint_end)),
+        graph_end_utc: epoch_to_utc_iso_v1(EpochSec(value: graph_end)),
+        deadline_epoch: EpochSec(value: deadline),
+        deadline_utc: epoch_to_utc_iso_v1(EpochSec(value: deadline))
+    ))
+
+# ---- canonical PipelineV1 digest & dedup key ----
+
+fn field_token(label: text, value: text) -> text:
+    label + ":" + value.byte_len().to_text() + "=" + value + "\n"
+
+fn sanitize_sdn_line(s: text) -> text:
+    s.replace("\r", " ").replace("\n", " ")
+
+fn encode_labels_canonical(prefix: text, labels: Dict<text, text>) -> text:
+    var keys: [text] = []
+    for k, _ in labels:
+        keys.push(k)
+    val sorted = sort_and_dedup_texts(keys)
+    var out = field_token(prefix + "_count", sorted.len().to_text())
+    for k in sorted:
+        out = out + field_token(prefix + "_k", k) + field_token(prefix + "_v", labels.get(k) ?? "")
+    out
+
+fn encode_ordered_job_canonical(entry: OrderedJobV1) -> text:
+    var out = field_token("node", entry.node.name)
+    out = out + field_token("ref", entry.node.job_template_ref)
+    out = out + field_token("policy", entry.node.run_policy)
+    val sorted_after = sort_and_dedup_texts(entry.node.run_after)
+    out = out + field_token("after_count", sorted_after.len().to_text())
+    for dep in sorted_after:
+        out = out + field_token("after", dep)
+    out = out + field_token("job_meta_name", entry.job.meta.name)
+    out = out + field_token("job_meta_ns", entry.job.meta.ns)
+    out = out + encode_labels_canonical("job_label", entry.job.meta.labels)
+    out = out + field_token("backoff", entry.job.backoff_limit.to_text())
+    out = out + field_token("os", entry.job.template.os_name)
+    out = out + field_token("runtime_class", entry.job.template.runtime_class)
+    out = out + field_token("network", entry.job.template.network_profile)
+    out = out + field_token("container_count", entry.job.template.containers.len().to_text())
+    for c in entry.job.template.containers:
+        out = out + field_token("cname", c.name)
+        out = out + field_token("image", c.image)
+        out = out + field_token("artifact_set_ref", c.artifact_set_ref)
+        for cmd in c.command:
+            out = out + field_token("cmd", cmd)
+        for arg in c.args:
+            out = out + field_token("arg", arg)
+        out = out + field_token("port_count", c.ports.len().to_text())
+        for pt in c.ports:
+            out = out + field_token("port_name", pt.name)
+            out = out + field_token("port_num", pt.container_port.to_text())
+        out = out + field_token("cpu_req", c.resources.cpu_request_millis.to_text())
+        out = out + field_token("cpu_lim", c.resources.cpu_limit_millis.to_text())
+        out = out + field_token("mem_req", c.resources.memory_request_bytes.to_text())
+        out = out + field_token("mem_lim", c.resources.memory_limit_bytes.to_text())
+    out
+
+fn canonical_ordered_pipeline_digest_v1(p: PipelineV1, ordered: [OrderedJobV1]) -> text:
+    var body = field_token("schema", CHECK_PLAN_SCHEMA_V1)
+    body = body + field_token("pipeline_name", p.meta.name)
+    body = body + field_token("pipeline_ns", p.meta.ns)
+    body = body + encode_labels_canonical("pipeline_label", p.meta.labels)
+    body = body + field_token("job_count", ordered.len().to_text())
+    for entry in ordered:
+        body = body + encode_ordered_job_canonical(entry)
+    sha256_text(body)
+
+pub fn canonical_pipeline_digest_v1(p: PipelineV1, templates: Dict<text, JobV1>) -> Result<text, text>:
+    var ordered: [OrderedJobV1] = []
+    match expand_pipeline(p, templates):
+        case Err(r): return Err("pipeline rejected (" + r.kind + " at " + r.path + "): " + r.message)
+        case Ok(o): ordered = o
+    Ok(canonical_ordered_pipeline_digest_v1(p, ordered))
+
+pub fn job_dedup_key_v1(candidate_sha: text, base_sha: text, plan_digest: text,
+                        inputs: [text], host: text, variant: text) -> text:
+    val sorted_inputs = sort_and_dedup_texts(inputs)
+    val input_list = join_lines(sorted_inputs)
+    val raw = candidate_sha + "|" + base_sha + "|" + plan_digest + "|" + input_list + "|" + host + "|" + variant
+    sha256_text(raw)
+
+# ---- single-diff affected-work PR planner ----
+
+pub fn plan_pr_checks_v1(p: PipelineV1, templates: Dict<text, JobV1>,
+                         base_sha: text, head_sha: text,
+                         changed_paths: [text], policy_digest: text,
+                         advisory_checks: [text],
+                         now_epoch: EpochSec) -> Result<CheckPlanV1, text>:
+    if base_sha.trim() == "" or has_ctrl_byte(base_sha):
+        return Err("base_sha is empty or contains control characters")
+    if head_sha.trim() == "" or has_ctrl_byte(head_sha):
+        return Err("head_sha is empty or contains control characters")
+    if policy_digest.trim() == "" or has_ctrl_byte(policy_digest):
+        return Err("policy_digest is empty or contains control characters")
+
+    var ordered: [OrderedJobV1] = []
+    match expand_pipeline(p, templates):
+        case Err(r): return Err("pipeline rejected (" + r.kind + " at " + r.path + "): " + r.message)
+        case Ok(o): ordered = o
+    var ordered_names: [text] = []
+    for entry in ordered:
+        ordered_names.push(entry.node.name)
+
+    val pipeline_digest = canonical_ordered_pipeline_digest_v1(p, ordered)
+    val budget = default_fast_pr_budget_v1(now_epoch)?
+    val sorted_paths = sort_and_dedup_texts(changed_paths)
+    val input_hash = sha256_text(join_lines(sorted_paths))
+    val combined_digest = sha256_text(policy_digest + "|" + pipeline_digest)
+
+    var has_nondoc = false
+    var win_native = false
+    var mac_native = false
+    var sosix_win = false
+    var sosix_mac = false
+    var sosix_any = false
+
+    for path in sorted_paths:
+        val lp = path.lower()
+        if is_doc_path(lp):
+            continue
+        has_nondoc = true
+        if is_sosix_foreign_launch(lp):
+            var matched_os = false
+            if lp.contains("windows") or lp.contains("win32") or lp.contains("win64") or lp.contains("msvc"):
+                sosix_win = true
+                matched_os = true
+            if lp.contains("macos") or lp.contains("darwin") or lp.contains("apple"):
+                sosix_mac = true
+                matched_os = true
+            if not matched_os:
+                sosix_any = true
+        if is_windows_affected(lp):
+            win_native = true
+        if is_macos_affected(lp):
+            mac_native = true
+
+    if sosix_any:
+        sosix_win = true
+        sosix_mac = true
+
+    var jobs: [PlannedJobV1] = []
+    var seen_keys: Dict<text, i64> = {}
+
+    if sorted_paths.len() > 0:
+        val lint_key = job_dedup_key_v1(head_sha, base_sha, combined_digest, sorted_paths, HOST_LINUX_X64, "lint")
+        if not seen_keys.contains_key(lint_key):
+            seen_keys[lint_key] = 1
+            jobs.push(PlannedJobV1(
+                id: "linux-lint", host: HOST_LINUX_X64, runner: RUNNER_UBUNTU_X64,
+                variant: "lint", pool: PRIORITY_PR_REQUIRED, dedup_key: lint_key,
+                reason: "common-owner", deadline_utc: budget.deadline_utc
+            ))
+        if has_nondoc:
+            val common_key = job_dedup_key_v1(head_sha, base_sha, combined_digest, sorted_paths, HOST_LINUX_X64, "common")
+            if not seen_keys.contains_key(common_key):
+                seen_keys[common_key] = 1
+                jobs.push(PlannedJobV1(
+                    id: "linux-common", host: HOST_LINUX_X64, runner: RUNNER_UBUNTU_X64,
+                    variant: "common", pool: PRIORITY_PR_REQUIRED, dedup_key: common_key,
+                    reason: "common-owner", deadline_utc: budget.deadline_utc
+                ))
+    if win_native:
+        val wk = job_dedup_key_v1(head_sha, base_sha, combined_digest, sorted_paths, HOST_WINDOWS_MSVC, "native")
+        if not seen_keys.contains_key(wk):
+            seen_keys[wk] = 1
+            jobs.push(PlannedJobV1(
+                id: "windows-msvc-native", host: HOST_WINDOWS_MSVC, runner: RUNNER_WINDOWS_2025,
+                variant: "native", pool: PRIORITY_PR_REQUIRED, dedup_key: wk,
+                reason: "affected-windows", deadline_utc: budget.deadline_utc
+            ))
+    if mac_native:
+        val mk = job_dedup_key_v1(head_sha, base_sha, combined_digest, sorted_paths, HOST_MACOS_ARM64, "native")
+        if not seen_keys.contains_key(mk):
+            seen_keys[mk] = 1
+            jobs.push(PlannedJobV1(
+                id: "macos-arm64-native", host: HOST_MACOS_ARM64, runner: RUNNER_MACOS_15,
+                variant: "native", pool: PRIORITY_PR_REQUIRED, dedup_key: mk,
+                reason: "affected-macos", deadline_utc: budget.deadline_utc
+            ))
+    if sosix_win:
+        val swk = job_dedup_key_v1(head_sha, base_sha, combined_digest, sorted_paths, HOST_WINDOWS_MSVC, "sosix-foreign-launch")
+        if not seen_keys.contains_key(swk):
+            seen_keys[swk] = 1
+            jobs.push(PlannedJobV1(
+                id: "sosix-foreign-windows", host: HOST_WINDOWS_MSVC, runner: RUNNER_WINDOWS_2025,
+                variant: "sosix-foreign-launch", pool: PRIORITY_PR_REQUIRED, dedup_key: swk,
+                reason: "sosix-foreign-launch", deadline_utc: budget.deadline_utc
+            ))
+    if sosix_mac:
+        val smk = job_dedup_key_v1(head_sha, base_sha, combined_digest, sorted_paths, HOST_MACOS_ARM64, "sosix-foreign-launch")
+        if not seen_keys.contains_key(smk):
+            seen_keys[smk] = 1
+            jobs.push(PlannedJobV1(
+                id: "sosix-foreign-macos", host: HOST_MACOS_ARM64, runner: RUNNER_MACOS_15,
+                variant: "sosix-foreign-launch", pool: PRIORITY_PR_REQUIRED, dedup_key: smk,
+                reason: "sosix-foreign-launch", deadline_utc: budget.deadline_utc
+            ))
+
+    Ok(CheckPlanV1(
+        schema: CHECK_PLAN_SCHEMA_V1,
+        base_sha: base_sha,
+        head_sha: head_sha,
+        pipeline_name: p.meta.name,
+        pipeline_digest: pipeline_digest,
+        policy_digest: policy_digest,
+        input_list_sha256: input_hash,
+        changed_paths: sorted_paths,
+        budget: budget,
+        required_checks: [REQUIRED_CHECK_IDIOM_GATE_V1, REQUIRED_CHECK_SPIPE_ADMISSION_V1],
+        advisory_checks: sort_and_dedup_texts(advisory_checks),
+        jobs: jobs,
+        ordered_pipeline_jobs: ordered_names
+    ))
+
+pub fn encode_check_plan_sdn_v1(plan: CheckPlanV1) -> text:
+    var out = "schema: " + plan.schema + "\n"
+    out = out + "base: " + sanitize_sdn_line(plan.base_sha) + "\n"
+    out = out + "head: " + sanitize_sdn_line(plan.head_sha) + "\n"
+    out = out + "pipeline: " + sanitize_sdn_line(plan.pipeline_name) + "\n"
+    out = out + "pipeline_digest: " + plan.pipeline_digest + "\n"
+    out = out + "policy_digest: " + plan.policy_digest + "\n"
+    out = out + "input_list_sha256: " + plan.input_list_sha256 + "\n"
+    out = out + "changed_paths: " + plan.changed_paths.len().to_text() + "\n"
+    out = out + "now_epoch: " + plan.budget.now_epoch.value.to_text() + "\n"
+    out = out + "now_utc: " + plan.budget.now_utc + "\n"
+    out = out + "deadline_epoch: " + plan.budget.deadline_epoch.value.to_text() + "\n"
+    out = out + "deadline_utc: " + plan.budget.deadline_utc + "\n"
+    out = out + "budget:\n"
+    out = out + "    total_sec: " + plan.budget.total_sec.value.to_text() + "\n"
+    out = out + "    plan_end_utc: " + plan.budget.plan_end_utc + "\n"
+    out = out + "    lint_end_utc: " + plan.budget.lint_end_utc + "\n"
+    out = out + "    graph_end_utc: " + plan.budget.graph_end_utc + "\n"
+    out = out + "    finalize_end_utc: " + plan.budget.deadline_utc + "\n"
+    out = out + "required_checks:\n"
+    for rc in plan.required_checks:
+        out = out + "    - " + rc + "\n"
+    out = out + "advisory_checks:\n"
+    for ac in plan.advisory_checks:
+        out = out + "    - " + sanitize_sdn_line(ac) + "\n"
+    out = out + "summary:\n"
+    out = out + "    job_count: " + plan.jobs.len().to_text() + "\n"
+    for j in plan.jobs:
+        out = out + "job " + j.id + ":\n"
+        out = out + "    host: " + j.host + "\n"
+        out = out + "    runner: " + j.runner + "\n"
+        out = out + "    variant: " + j.variant + "\n"
+        out = out + "    pool: " + j.pool + "\n"
+        out = out + "    key: " + j.dedup_key + "\n"
+        out = out + "    reason: " + j.reason + "\n"
+        out = out + "    deadline_utc: " + j.deadline_utc + "\n"
+    out
+
+# ---- SemVer release-line & tag selection ----
+
+pub fn normalize_release_line_v1(line: text) -> Result<text, text>:
+    if line == "" or has_ctrl_byte(line):
+        return Err("release line is empty or contains control characters")
+    if line.contains("\\") or line.contains("|") or line.contains(",") or line.contains(" ") or line.contains("\t"):
+        return Err("release line contains forbidden characters: " + line)
+    var norm = line
+    if norm.starts_with("refs/heads/"):
+        norm = norm.substring(11)
+    elif norm.starts_with("origin/"):
+        norm = norm.substring(7)
+    if not norm.starts_with("release/"):
+        return Err("release line '" + line + "' is not admitted (must match release/*)")
+    val suffix = norm.substring(8)
+    if suffix == "" or suffix.starts_with(".") or suffix.ends_with(".") or suffix.contains("..") or suffix.contains("//"):
+        return Err("invalid release line name: " + norm)
+    var i = 0
+    while i < suffix.byte_len():
+        if not is_line_char(suffix.byte_at(i) as i64):
+            return Err("invalid character in release line: " + norm)
+        i = i + 1
+    Ok(norm)
+
+pub fn is_valid_commit_sha40_v1(sha: text) -> Result<text, text>:
+    if sha.byte_len() != 40:
+        return Err("commit must be 40 lowercase hex characters: " + sha)
+    var i = 0
+    while i < 40:
+        if not is_hex_lower(sha.byte_at(i) as i64):
+            return Err("commit must be 40 lowercase hex characters: " + sha)
+        i = i + 1
+    Ok(sha)
+
+pub fn parse_semver_tag_v1(tag: text, commit: text) -> Result<SemverTagV1, text>:
+    if tag == "" or has_ctrl_byte(tag):
+        return Err("tag is empty or contains control characters")
+    if tag.contains("\\") or tag.contains("|") or tag.contains(",") or tag.contains(" ") or tag.contains("\t"):
+        return Err("tag contains forbidden characters: " + tag)
+    if tag.starts_with("rc-") or tag.starts_with("tools-") or tag.starts_with("sdk-") or tag.starts_with("compiler-"):
+        return Err("tag '" + tag + "' has excluded prefix (rc-/tools-/sdk-/compiler-)")
+    if not tag.starts_with("v"):
+        return Err("tag '" + tag + "' must start with 'v'")
+
+    var rest = tag.substring(1)
+    var channel = ReleaseChannel.Final
+    var rc_val = 0
+
+    val rc_idx = rest.index_of("-rc.")
+    if rc_idx >= 0:
+        channel = ReleaseChannel.ReleaseCandidate
+        val rc_raw = rest.substring(rc_idx + 4)
+        rc_val = parse_strict_uint(rc_raw)?
+        rest = rest.substring(0, rc_idx)
+    elif rest.contains("-"):
+        return Err("tag '" + tag + "' has unsupported prerelease suffix")
+
+    val parts = rest.split(".")
+    if parts.len() != 3:
+        return Err("tag '" + tag + "' is not strict SemVer vX.Y.Z[-rc.N]")
+    val maj = parse_strict_uint(parts[0])?
+    val min = parse_strict_uint(parts[1])?
+    val pat = parse_strict_uint(parts[2])?
+
+    Ok(SemverTagV1(
+        tag: tag,
+        major: SemverPart(value: maj),
+        minor: SemverPart(value: min),
+        patch: SemverPart(value: pat),
+        channel: channel,
+        rc: SemverPart(value: rc_val),
+        commit: commit
+    ))
+
+fn channel_rank(ch: ReleaseChannel) -> i64:
+    match ch:
+        case ReleaseChannel.Final: 1
+        case ReleaseChannel.ReleaseCandidate: 0
+
+pub fn compare_semver_tag_v1(a: SemverTagV1, b: SemverTagV1) -> SemverPart:
+    if a.major.value != b.major.value:
+        return SemverPart(value: if a.major.value > b.major.value: 1 else: -1)
+    if a.minor.value != b.minor.value:
+        return SemverPart(value: if a.minor.value > b.minor.value: 1 else: -1)
+    if a.patch.value != b.patch.value:
+        return SemverPart(value: if a.patch.value > b.patch.value: 1 else: -1)
+    val ca = channel_rank(a.channel)
+    val cb = channel_rank(b.channel)
+    if ca != cb:
+        return SemverPart(value: if ca > cb: 1 else: -1)
+    if a.rc.value != b.rc.value:
+        return SemverPart(value: if a.rc.value > b.rc.value: 1 else: -1)
+    SemverPart(value: 0)
+
+pub fn select_newest_release_tag_v1(release_line: text, candidates: [SemverTagV1],
+                                    check_current: text) -> Result<ReleaseTagSelectionV1, text>:
+    val norm_line = normalize_release_line_v1(release_line)?
+    if candidates.len() == 0:
+        return Err("no eligible SemVer release tag reachable from '" + norm_line + "'")
+
+    for c in candidates:
+        val _vc = is_valid_commit_sha40_v1(c.commit)?
+
+    var best = candidates[0]
+    var i = 1
+    while i < candidates.len():
+        val cand = candidates[i]
+        if compare_semver_tag_v1(cand, best).value > 0:
+            best = cand
+        i = i + 1
+
+    val status = if check_current != "" and check_current != best.tag: TagCurrentStatus.Superseded else: TagCurrentStatus.Current
+    Ok(ReleaseTagSelectionV1(
+        release_line: norm_line,
+        selected: best,
+        status: status,
+        checked_tag: check_current,
+        eligible_count: PathCount(value: candidates.len())
+    ))
+
+pub fn select_release_tag_from_pairs_v1(release_line: text, pairs: [(text, text)],
+                                        check_current: text) -> Result<ReleaseTagSelectionV1, text>:
+    val norm_line = normalize_release_line_v1(release_line)?
+    var eligible: [SemverTagV1] = []
+    for pair in pairs:
+        match parse_semver_tag_v1(pair.0, pair.1):
+            case Ok(t):
+                val _vc = is_valid_commit_sha40_v1(pair.1)?
+                eligible.push(t)
+            case Err(_): pass
+    select_newest_release_tag_v1(norm_line, eligible, check_current)
+
+pub fn encode_release_tag_selection_sdn_v1(sel: ReleaseTagSelectionV1) -> text:
+    val status_txt = match sel.status:
+        case TagCurrentStatus.Current: "current"
+        case TagCurrentStatus.Superseded: "superseded"
+    var out = "schema: " + RELEASE_TAG_SCHEMA_V1 + "\n"
+    out = out + "release_line: " + sel.release_line + "\n"
+    out = out + "tag: " + sel.selected.tag + "\n"
+    out = out + "commit: " + sel.selected.commit + "\n"
+    out = out + "status: " + status_txt + "\n"
+    if sel.checked_tag != "":
+        out = out + "checked_tag: " + sel.checked_tag + "\n"
+    out = out + "eligible_count: " + sel.eligible_count.value.to_text() + "\n"
+    out

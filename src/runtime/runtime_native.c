@@ -6317,10 +6317,20 @@ int64_t rt_value_not_callable(int64_t callee) {
     exit(70);
 }
 
+/* Twin of the seed runtime's default_interp_call (sffi/interpreter_bridge.rs):
+ * a standalone native binary has no embedded interpreter, so an interpreter
+ * fallback call (e.g. forced via SIMPLE_NATIVE_ALLOW_INTERP_CALLS=1) must fail
+ * loudly with exit 70 instead of returning nil and letting the program exit 0. */
 int64_t rt_interp_call(const uint8_t* name, uint64_t len, int64_t argc, const uint64_t* argv) {
     (void)argc;
     (void)argv;
-    return rt_function_not_found(name, len);
+    fputs("Runtime error: interpreter call '", stderr);
+    if (name && len > 0) fwrite(name, 1, (size_t)len, stderr);
+    else fputs("<unknown>", stderr);
+    fputs("' is unavailable in a standalone native binary (no embedded interpreter)\n", stderr);
+    fflush(stderr);
+    fflush(stdout);
+    exit(70);
 }
 
 static int64_t rt_string_new_uncached_impl(
@@ -12172,15 +12182,9 @@ static void rt_core_transient_raw_reclaim_batch(void** raws, size_t count) {
      * unregisters each entry safely while the table is scanned. */
     spl_free_batch_v1((uint8_t**)raws, count);
 #else
-    rt_struct_alloc_lock_acquire();
-    for (size_t i = 0; i < count; i++) rt_struct_alloc_unregister_locked(raws[i]);
-    rt_struct_alloc_lock_release();
+    rt_struct_alloc_unregister_batch((uint8_t**)raws, count);
     rt_struct_type_unregister_batch((uint8_t**)raws, count);
-    rt_persistent_raw_lock_acquire();
-    if (rt_persistent_raw_cap != 0 && rt_persistent_raw_len != 0) {
-        for (size_t i = 0; i < count; i++) rt_persistent_raw_unregister_locked(raws[i]);
-    }
-    rt_persistent_raw_lock_release();
+    rt_persistent_raw_unregister_batch((uint8_t**)raws, count);
     for (size_t i = 0; i < count; i++) {
         /* Now that sampled guard slots are registered here too, reclaim
          * must not hand one to free(): a slot is a page-aligned mmap
@@ -14583,6 +14587,25 @@ int64_t rt_rc_share_fresh_value(int64_t value) {
  * with slab/immortal registry membership before reading ->kind.
  * ========================================================================== */
 
+/* Retain and release of a tuple, text or list held in an `any` need no lock:
+ * a pointer outside the float slab that never set a bit here is no counted
+ * number. One bit per hashed address, for the boxes outside the slab (wide
+ * integers), never cleared; a stale bit only costs the locked lookup. */
+#define CORE_NUM_RC_SEEN_BITS 65536u
+SPL_BSS_SECTION("spl_core_rc") static uint64_t core_num_rc_seen[CORE_NUM_RC_SEEN_BITS / 64];
+
+static inline int core_num_rc_maybe_counted(const void* ptr) {
+    if (core_float_slab_owns(ptr)) return 1;
+    size_t bit = (size_t)rt_core_immortal_hash_ptr((uintptr_t)ptr) & (CORE_NUM_RC_SEEN_BITS - 1);
+    return (int)((__atomic_load_n(&core_num_rc_seen[bit / 64], __ATOMIC_ACQUIRE) >> (bit % 64)) & 1u);
+}
+
+static inline void core_num_rc_note_counted(const void* ptr) {
+    if (core_float_slab_owns(ptr)) return;
+    size_t bit = (size_t)rt_core_immortal_hash_ptr((uintptr_t)ptr) & (CORE_NUM_RC_SEEN_BITS - 1);
+    __atomic_fetch_or(&core_num_rc_seen[bit / 64], UINT64_C(1) << (bit % 64), __ATOMIC_RELEASE);
+}
+
 static int core_num_rc_resolve(int64_t value, void** ptr_out, uint32_t* kind_out) {
     if ((((uint64_t)value) & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_HEAP) return 0;
     void* ptr = (void*)(uintptr_t)(((uint64_t)value) & ~RT_VALUE_TAG_MASK);
@@ -14621,6 +14644,7 @@ int64_t rt_num_box_rc_share_fresh(int64_t value) {
         rt_core_heap_lifecycle_release();
         return 0;
     }
+    core_num_rc_note_counted(ptr);
     if (!core_rc_set_insert(&rt_core_num_rc_table, (uintptr_t)ptr, 1)) {
         rt_core_heap_lifecycle_release();
         return 0;
@@ -14636,7 +14660,7 @@ int64_t rt_num_box_rc_retain(int64_t value) {
     if ((((uint64_t)value) & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_HEAP) return 0;
     if (__atomic_load_n(&rt_core_num_rc_table.len, __ATOMIC_ACQUIRE) == 0) return 0;
     void* ptr = (void*)(uintptr_t)(((uint64_t)value) & ~RT_VALUE_TAG_MASK);
-    if (!ptr) return 0;
+    if (!ptr || !core_num_rc_maybe_counted(ptr)) return 0;
     int64_t ok = 0;
     rt_core_heap_lifecycle_acquire();
     uint32_t* rc = core_rc_set_find(&rt_core_num_rc_table, (uintptr_t)ptr);
@@ -14698,6 +14722,7 @@ static int64_t core_num_rc_release_locked(int64_t value) {
 int64_t rt_num_box_rc_release(int64_t value) {
     if ((((uint64_t)value) & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_HEAP) return 0;
     if (__atomic_load_n(&rt_core_num_rc_table.len, __ATOMIC_ACQUIRE) == 0) return 0;
+    if (!core_num_rc_maybe_counted((const void*)(uintptr_t)(((uint64_t)value) & ~RT_VALUE_TAG_MASK))) return 0;
     rt_core_heap_lifecycle_acquire();
     int64_t ok = core_num_rc_release_locked(value);
     rt_core_heap_lifecycle_release();

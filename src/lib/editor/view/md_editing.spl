@@ -310,17 +310,18 @@ fn md_callout_toggle_fold(content: text, cursor_line: i64) -> MdTableEdit:
     if header < 0:
         return md_table_edit_none("no callout")
     val line = lines[header]
-    val marker_end = line.index_of("]")
+    val open = _md_find_from(line, "[!", 0)
+    val marker_end = if open >= 0 then _md_find_from(line, "]", open + 2) else: -1
     if marker_end < 0:
         return md_table_edit_none("no callout")
     val next_idx = marker_end + 1
     var rest_start = next_idx
     var folded = false
-    if next_idx < line.byte_len() and (line.slice(next_idx, next_idx + 1) == "-" or line.slice(next_idx, next_idx + 1) == "+"):
-        folded = line.slice(next_idx, next_idx + 1) == "-"
+    if next_idx < line.len() and (line[next_idx:next_idx + 1] == "-" or line[next_idx:next_idx + 1] == "+"):
+        folded = line[next_idx:next_idx + 1] == "-"
         rest_start = next_idx + 1
     val next_marker = if folded then "+" else: "-"
-    lines[header] = line.slice(0, marker_end + 1) + next_marker + line.slice(rest_start, line.byte_len())
+    lines[header] = line[0:marker_end + 1] + next_marker + line[rest_start:line.len()]
     MdTableEdit(changed: true, content: lines.join("\n"), line: header, col: 0, message: if folded then "callout unfolded" else: "callout folded")
 
 # Insert text for a new callout of `kind` ("note", "warning", "tip", ...).
@@ -337,12 +338,12 @@ fn md_callout_change_type(content: text, cursor_line: i64, new_kind: text) -> Md
     if header < 0:
         return md_table_edit_none("no callout")
     val line = lines[header]
-    val open = line.index_of("[!")
-    val close = line.index_of("]")
+    val open = _md_find_from(line, "[!", 0)
+    val close = if open >= 0 then _md_find_from(line, "]", open + 2) else: -1
     if open < 0 or close < open:
         return md_table_edit_none("no callout")
     val name = if new_kind.trim() == "" then "note" else: new_kind.trim()
-    lines[header] = line.slice(0, open) + "[!" + name + "]" + line.slice(close + 1, line.byte_len())
+    lines[header] = line[0:open] + "[!" + name + "]" + line[close + 1:line.len()]
     MdTableEdit(changed: true, content: lines.join("\n"), line: header, col: open + 2, message: "callout type changed")
 
 pub fn md_vim_toggle_fold_heading(content: text, cursor_line: i64) -> (i64, i64):
@@ -393,7 +394,7 @@ fn md_assist_on_enter(current_line: text, cursor_col: i64) -> text:
     ""
 
 pub fn md_assist_on_tab(current_line: text, cursor_col: i64) -> i64:
-    val task = current_line.index_of("[")
+    val task = _md_find_from(current_line, "[", 0)
     if task >= 0 and cursor_col <= task:
         return task + 4
     val starts = md_table_cell_start_columns(current_line)
@@ -890,37 +891,59 @@ fn md_vim_parent_heading(content: text, cursor_line: i64) -> MdMotionResult:
 fn _md_line_has_link(line: text) -> bool:
     line.contains("](") or line.contains("[[")
 
+fn _md_link_cols(line: text) -> [i64]:
+    var cols: [i64] = []
+    var pos = 0
+    val n = line.len()
+    while pos < n:
+        val wiki = _md_find_from(line, "[[", pos)
+        val md = _md_find_from(line, "](", pos)
+        if wiki >= 0 and (md < 0 or wiki < md):
+            cols.push(wiki)
+            val wiki_end = _md_find_from(line, "]]", wiki + 2)
+            pos = if wiki_end >= 0 then wiki_end + 2 else: wiki + 2
+        elif md >= 0:
+            var open_col = md
+            while open_col >= pos and line[open_col:open_col + 1] != "[":
+                open_col = open_col - 1
+            cols.push(if open_col >= pos then open_col else: md)
+            val close_target = _md_find_from(line, ")", md + 2)
+            pos = if close_target >= 0 then close_target + 1 else: md + 2
+        else:
+            pos = n
+    cols
+
 fn _md_first_link_col(line: text) -> i64:
-    val wiki = line.index_of("[[")
-    val md = line.index_of("](")
-    if wiki >= 0 and (md < 0 or wiki < md):
-        return wiki
-    if md >= 0:
-        var i = md
-        while i >= 0:
-            if line[i:i + 1] == "[":
-                return i
-            i = i - 1
-        return md
+    val cols = _md_link_cols(line)
+    if cols.len() > 0:
+        return cols[0]
     -1
 
 fn md_vim_next_link(content: text, cursor_line: i64, cursor_col: i64) -> MdMotionResult:
     val lines = content.split("\n")
-    var i = cursor_line
+    var i = if cursor_line < 0 then 0 else: cursor_line
     while i < lines.len():
-        val col = _md_first_link_col(lines[i])
-        if col >= 0 and (i > cursor_line or col > cursor_col):
-            return MdMotionResult(found: true, line: i, col: col, message: "next link")
+        val cols = _md_link_cols(lines[i])
+        var k = 0
+        while k < cols.len():
+            val col = cols[k]
+            if i > cursor_line or col > cursor_col:
+                return MdMotionResult(found: true, line: i, col: col, message: "next link")
+            k = k + 1
         i = i + 1
     MdMotionResult(found: false, line: cursor_line, col: cursor_col, message: "no next link")
 
 fn md_vim_prev_link(content: text, cursor_line: i64, cursor_col: i64) -> MdMotionResult:
     val lines = content.split("\n")
-    var i = cursor_line
+    var i = if cursor_line >= lines.len() then lines.len() - 1 else: cursor_line
     while i >= 0:
-        val col = _md_first_link_col(lines[i])
-        if col >= 0 and (i < cursor_line or col < cursor_col):
-            return MdMotionResult(found: true, line: i, col: col, message: "previous link")
+        val cols = _md_link_cols(lines[i])
+        var k = cols.len() - 1
+        while k >= 0:
+            val col = cols[k]
+            if i < cursor_line or col < cursor_col:
+                return MdMotionResult(found: true, line: i, col: col, message: "previous link")
+            k = k - 1
         i = i - 1
     MdMotionResult(found: false, line: cursor_line, col: cursor_col, message: "no previous link")
 
@@ -949,26 +972,27 @@ pub fn md_vim_open_link_under_cursor(content: text, cursor_line: i64, cursor_col
     _md_link_target_at(lines[cursor_line], cursor_col)
 
 fn _md_find_from(line: text, needle: text, start: i64) -> i64:
-    """index_of restricted to the suffix beginning at start; -1 when absent."""
+    """Character column of `needle` at or after column `start`; -1 when absent."""
     if start < 0 or start > line.len():
         return -1
-    val found = line.slice(start, line.byte_len()).index_of(needle)
+    val rest = line[start:line.len()]
+    val found = rest.index_of(needle)
     if found < 0:
         return -1
-    start + found
+    start + rest.slice(0, found).len()  # index_of counts bytes
 
 fn _md_link_target_at(line: text, cursor_col: i64) -> text:
     # A line can carry several links; scan every one of them, not just the
     # first, and return the link the cursor actually sits inside.
-    var wiki_start = line.index_of("[[")
+    var wiki_start = _md_find_from(line, "[[", 0)
     while wiki_start >= 0:
         val wiki_end = _md_find_from(line, "]]", wiki_start + 2)
         if wiki_end < 0:
             break
         if cursor_col >= wiki_start and cursor_col <= wiki_end + 1:
-            return line.slice(wiki_start + 2, wiki_end)
+            return line[wiki_start + 2:wiki_end]
         wiki_start = _md_find_from(line, "[[", wiki_end + 2)
-    var close_label = line.index_of("](")
+    var close_label = _md_find_from(line, "](", 0)
     while close_label >= 0:
         var open_label = close_label
         while open_label >= 0 and line[open_label:open_label + 1] != "[":
@@ -977,7 +1001,7 @@ fn _md_link_target_at(line: text, cursor_col: i64) -> text:
         while close_target < line.len() and line[close_target:close_target + 1] != ")":
             close_target = close_target + 1
         if open_label >= 0 and close_target < line.len() and cursor_col >= open_label and cursor_col <= close_target:
-            return line.slice(close_label + 2, close_target)
+            return line[close_label + 2:close_target]
         close_label = _md_find_from(line, "](", close_label + 2)
     ""
 

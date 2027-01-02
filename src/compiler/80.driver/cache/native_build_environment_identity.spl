@@ -1,7 +1,8 @@
 use std.common.crypto.sha256.{sha256_text}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.env.variables.{env_list_checked}
-use std.io_runtime.{file_exists, host_os}
+use std.io_runtime.{file_exists, host_os, dir_exists, dir_list_or_empty, env_get_opt, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.platform.host.{path_sep}
 use compiler.backend.io_compat.{backend_tool_on_path_in_env}
 use compiler.driver.driver_build.incremental.{native_build_tool_content_sha256_v1}
 use compiler.driver.driver_build.native_entry_closure_receipt.{NativePostMirReuseAuthorityV2}
@@ -461,6 +462,8 @@ val NATIVE_BUILD_LINK_NEUTRAL_FIELDS_V1: [text] = [
     "SIMPLE_SCV_INVENTORY_COLD_INIT",
     "SIMPLE_SCV_INVENTORY_GENERATION",
     "SIMPLE_SCV_SOURCE_INVENTORY_DIGEST",
+    "SIMPLE_SHARD_LEDGER_KEEP",
+    "SIMPLE_SHARD_LEDGER_MIN_AGE_S",
     "SIMPLE_SHARD_MEM_CLAMP",
     "SIMPLE_SHARD_TREE_GRANT_KIB",
     "SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB",
@@ -663,6 +666,131 @@ fn native_build_path_list_v1(value: text, separator: text) -> [text]:
         if part.trim() != "":
             paths.push(part.trim())
     paths
+
+# Files a link reads whose path comes from a setting: a file, or a directory
+# with files directly in it.
+val NATIVE_BUILD_LINK_PATH_FIELDS_V1: [text] = ["SIMPLE_BAREMETAL_CRT0_OBJ", "SIMPLE_BAREMETAL_RUNTIME_DIR",
+    "SIMPLE_BAREMETAL_RUNTIME_OBJ", "SIMPLE_CORE_RUNTIME_PATH", "SIMPLE_CRT0_PATH", "SIMPLE_LIBC_PATH",
+    "SIMPLE_LINKER_SCRIPT", "SIMPLE_MANAGED_RUNTIME_AUTHORITY_PATH", "SIMPLE_NATIVE_BUILD_LINKER_SCRIPT",
+    "SIMPLE_RT_ARCHIVE", "SIMPLE_RUNTIME_FAMILY_ARCHIVE_DIR", "SIMPLE_SIMPLE_CORE_PATH",
+    "SIMPLE_STAGE3_STATIC_PRIMITIVE_ARCHIVE", "SIMPLE_STAGE4_SYMBOL_CLOSURE_PATH"]
+val NATIVE_BUILD_LINK_FILE_SUFFIXES_V1: [text] = [".a", ".o", ".so", ".dylib", ".dll", ".lib", ".obj", ".ld", ".lds",
+    ".lib.sdn"]
+
+fn native_build_link_file_v1(path: text) -> bool:
+    for suffix in NATIVE_BUILD_LINK_FILE_SUFFIXES_V1:
+        if path.ends_with(suffix):
+            return file_exists(path) and not dir_exists(path)
+    false
+
+# The files directly in `dir` that a link can read, sorted.
+fn native_build_link_dir_files_v1(dir: text) -> [text]:
+    var paths: [text] = []
+    for entry in dir_list_or_empty(dir):
+        if native_build_link_file_v1(dir + "/" + entry):
+            paths.push(dir + "/" + entry)
+    paths.sorted()
+
+# Every file that a link reads because a setting names it, its library
+# directory, or the prebuilt packs with their `.lib.sdn` files. A provider
+# object is listed also when it does not exist.
+fn native_build_link_setting_files_v1() -> [text]:
+    var paths: [text] = []
+    for field in NATIVE_BUILD_LINK_PATH_FIELDS_V1:
+        val value = env_get_opt(field) ?? ""
+        if value == "":
+            continue
+        if dir_exists(value):
+            for path in native_build_link_dir_files_v1(value):
+                paths.push(path)
+        elif file_exists(value):
+            paths.push(value)
+    val packs = (env_get_opt("SIMPLE_CARBON_LIBS_DIR") ?? "").trim()
+    var dirs = native_build_path_list_v1(env_get_opt("SIMPLE_LINK_LIBRARY_PATHS") ?? "", path_sep())
+    dirs.push(if packs != "": packs else: "build/carbon_libs")
+    for dir in dirs:
+        if dir_exists(dir):
+            for path in native_build_link_dir_files_v1(dir):
+                paths.push(path)
+    for provider in native_build_path_list_v1(env_get_opt("SIMPLE_LINK_OBJECTS") ?? "", path_sep()):
+        paths.push(provider)
+    paths
+
+# The environment part of the zero-work admission key: the settings by value
+# and the files they give to the link by content. A name alone let a replaced
+# library keep the finished binary of the old one. Without such a file it is the
+# digest of the settings; "" when the environment cannot be read.
+fn native_build_admission_environment_digest_v1() -> text:
+    val environment = native_build_environment_fingerprint_v1()
+    if not environment.valid:
+        return ""
+    val paths = native_build_link_setting_files_v1()
+    if paths.len() == 0:
+        return environment.digest
+    var rows: [text] = [environment.digest]
+    for row in _native_build_link_content_rows_v1(paths):
+        rows.push(row)
+    sha256_text("simple-native-admission-environment-v1\n" + native_build_environment_frame_v1(rows))
+
+# Path and content of every link file. A file that cannot be read never equals
+# a recorded one.
+fn _native_build_link_content_rows_v1(paths: [text]) -> [text]:
+    var rows: [text] = []
+    for path in paths:
+        val digest = if file_exists(path): native_build_tool_content_sha256_v1(path) else: "missing"
+        rows.push("{path.len()}:{path}|" + (if digest != "": digest else: "unreadable-{getpid()}-{time_now_unix_micros()}"))
+    rows
+
+# Names that one part of a linker flag can hold: `-T`, `-L`, `-l` and `@` with
+# the value attached, `--option=value` and `/OPTION:value`.
+fn _native_build_link_flag_names_v1(part: text) -> [text]:
+    var names: [text] = [part]
+    for prefix in ["-L", "-T", "-l", "@"]:
+        if part.starts_with(prefix) and part.byte_len() > prefix.byte_len():
+            names.push(part.substring(prefix.byte_len()))
+    if part.starts_with("-") and part.contains("="):
+        names.push(part.substring(part.index_of("=") + 1))
+    if part.starts_with("/") and part.contains(":"):
+        names.push(part.substring(part.index_of(":") + 1))
+    names
+
+# The files that explicit link options give to the link, in search order: a
+# named file, the link files of a named directory, and a library looked up in
+# those directories under its full name (`:libx.so.1`). A flag is read without
+# knowing its option, so a file may be bound that the link ignores; that costs
+# a rebuild and never keeps an old binary. A library that only the default
+# directories of the linker hold counts by name.
+fn native_build_link_option_files_v1(libraries: [text], library_paths: [text], linker_flags: [text]) -> [text]:
+    var names: [text] = []
+    for library in libraries:
+        names.push(library)
+    for flag in linker_flags:
+        for part in flag.split(","):
+            for name in _native_build_link_flag_names_v1(part):
+                names.push(name)
+    var dirs: [text] = []
+    for dir in library_paths + names:
+        if dir != "" and dir_exists(dir) and not dirs.contains(dir):
+            dirs.push(dir)
+    var paths: [text] = []
+    for name in names:
+        if name != "" and file_exists(name) and not dir_exists(name) and not paths.contains(name):
+            paths.push(name)
+    for dir in dirs:
+        for path in native_build_link_dir_files_v1(dir):
+            if not paths.contains(path):
+                paths.push(path)
+        for name in names:
+            val path = dir + "/" + (if name.starts_with(":"): name.substring(1) else: name)
+            if name != "" and name != ":" and file_exists(path) and not dir_exists(path) and not paths.contains(path):
+                paths.push(path)
+    paths
+
+# Digest of those files by content.
+fn native_build_link_option_content_digest_v1(libraries: [text], library_paths: [text], linker_flags: [text]) -> text:
+    val paths = native_build_link_option_files_v1(libraries, library_paths, linker_flags)
+    sha256_text("simple-native-link-option-files-v1\n" +
+        native_build_environment_frame_v1(_native_build_link_content_rows_v1(paths)))
 
 # True when a change of `name` refuses the reuse of a record although neither
 # the module environment nor the link settings know the name.
@@ -917,3 +1045,6 @@ export native_build_ordinary_scv_environment_pair_v1
 export native_build_object_key_without_snapshot_v1
 export native_build_object_environment_digest_from_snapshot_v1, native_build_object_environment_digest_v1
 export native_build_path_list_v1
+export native_build_link_file_v1, native_build_link_setting_files_v1
+export native_build_admission_environment_digest_v1
+export native_build_link_option_files_v1, native_build_link_option_content_digest_v1

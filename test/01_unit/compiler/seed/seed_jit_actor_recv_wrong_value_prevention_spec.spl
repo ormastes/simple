@@ -1,0 +1,98 @@
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/calls.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_builtin.rs
+# @cover src/compiler_rust/runtime/src/value/actors.rs
+# @cover src/compiler_rust/runtime/src/value/channels.rs
+# @req REQ-SSPEC-COMPILER
+"""Prevention spec for `seed_jit_actor_recv_wrong_value_2026-12-31`.
+
+Verifies actor `send()`/`recv()` across scalar, text, list, float, bool,
+multiple FIFO messages, post-send list isolation, actor-to-actor forwarding,
+and user-defined `send`/`recv` shadowing in the seed JIT.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_exists, file_write, file_delete, env_set, getpid}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+var PREV_RUNS: i64 = 0
+
+fn prev_seed_bin() -> text:
+    var b = env_get("SIMPLE_SEED_BIN") ?? ""
+    if b == "":
+        b = env_get("SIMPLE_BINARY") ?? ""
+    if b == "" or not file_exists(b):
+        return ""
+    val prev = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+    env_set("SIMPLE_RUST_SEED_WARNING", "1")
+    val (out, err, _code) = process_run_bounded(b, ["--version"], 30000, 4096)
+    env_set("SIMPLE_RUST_SEED_WARNING", prev)
+    if (out + err).contains("bootstrap seed"): b else: ""
+
+fn run_jit(bin: text, source: text) -> text:
+    PREV_RUNS = PREV_RUNS + 1
+    val path = "/tmp/seed_jit_actor_recv_prev_{getpid()}_{PREV_RUNS}.spl"
+    file_write(path, source)
+    val (out, err, code) = process_run_bounded("/usr/bin/env", [
+        "SIMPLE_RUST_SEED_WARNING=0",
+        "SIMPLE_EXECUTION_MODE=jit",
+        "SIMPLE_JIT_STRICT=1",
+        bin,
+        "run",
+        path
+    ], 60000, 65536)
+    file_delete(path)
+    if code != 0:
+        return "rc={code} {err.trim()}"
+    out.trim()
+
+describe "seed JIT actor send/recv prevention":
+    it "delivers multiple messages in FIFO order across int, float, bool, and text":
+        val bin = prev_seed_bin()
+        if bin == "":
+            print("no seed binary: set SIMPLE_SEED_BIN to run this case")
+        else:
+            val prog = "fn w():\n" +
+                "    val a = recv()\n" +
+                "    val b = recv()\n" +
+                "    val c = recv()\n" +
+                "    val d = recv()\n" +
+                "    print \"{{a}}|{{b}}|{{c}}|{{d}}\"\n" +
+                "fn main():\n" +
+                "    val h = spawn w()\n" +
+                "    val _1 = send(h, 42)\n" +
+                "    val _2 = send(h, 2.5)\n" +
+                "    val _3 = send(h, true)\n" +
+                "    val _4 = send(h, \"done\")\n" +
+                "    val _j = join(h)\n"
+            expect(run_jit(bin, prog)).to_equal("42|2.5|true|done")
+
+    it "isolates list messages from later mutations in the sender":
+        val bin = prev_seed_bin()
+        if bin == "":
+            print("no seed binary: set SIMPLE_SEED_BIN to run this case")
+        else:
+            val prog = "fn w():\n" +
+                "    val xs: [i64] = recv()\n" +
+                "    print xs\n" +
+                "fn main():\n" +
+                "    val h = spawn w()\n" +
+                "    var xs = [10, 20, 30]\n" +
+                "    val _s = send(h, xs)\n" +
+                "    xs[0] = 999\n" +
+                "    xs.push(40)\n" +
+                "    val _j = join(h)\n"
+            expect(run_jit(bin, prog)).to_equal("[10, 20, 30]")
+
+    it "keeps user-defined send and recv functions unhijacked":
+        val bin = prev_seed_bin()
+        if bin == "":
+            print("no seed binary: set SIMPLE_SEED_BIN to run this case")
+        else:
+            val prog = "fn send(a: i64, b: i64) -> i64:\n" +
+                "    a * 10 + b\n" +
+                "fn recv() -> i64:\n" +
+                "    9\n" +
+                "fn main():\n" +
+                "    print send(3, 4) + recv()\n"
+            expect(run_jit(bin, prog)).to_equal("43")

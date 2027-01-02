@@ -1,0 +1,54 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/20.hir/hir_lowering/phase_memo_ownership.spl
+"""
+Native repro for hir_phase_memo_promotes_array_copies_2027-01-02: the compiler's
+module caches promoted a copy of each staged array, so the array still in use was
+released with its scope. Interpreted runs cannot show this, so the program is
+built natively with the default pure-Simple native-build path. SIMPLE_BIN names
+the binary that builds it.
+"""
+use std.spec.*
+use std.io_runtime.{
+    cwd, dir_create_all, dir_remove_all, env_get_opt, env_remove_process,
+    env_set, getpid, platform_name, process_run_timeout, time_now_unix_micros
+}
+
+fn _restore_env_var(key: text, previous: text?):
+    if val value = previous:
+        val _set = env_set(key, value)
+    else:
+        val _rm = env_remove_process(key)
+
+describe "phase memo staged cache, native":
+    it "keeps the staged arrays after their scope ends":
+        val is_win = platform_name() == "windows"
+        val default_bin = if is_win: "bin/simple.exe" else: "bin/simple"
+        val simple_bin = env_get_opt("SIMPLE_BIN") ?? default_bin
+        val fixture = "test/fixtures/compiler/phase_memo_staged_cache"
+        val repo_root = cwd().replace("\\", "/")
+        val directory = repo_root + "/build/test/phase_memo_staged_cache_{getpid()}_{time_now_unix_micros()}"
+        val output = directory + "/probe" + (if is_win: ".exe" else: "")
+        expect(dir_create_all(directory)).to_equal(true)
+
+        val prev_stubs = env_get_opt("SIMPLE_ALLOW_INTERNAL_STUBS")
+        val prev_boot = env_get_opt("SIMPLE_BOOTSTRAP")
+        val _s1 = env_set("SIMPLE_ALLOW_INTERNAL_STUBS", "1")
+        val _s2 = env_set("SIMPLE_BOOTSTRAP", "1")
+        val (build_out, build_err, build_code) = process_run_timeout(simple_bin, [
+            "native-build",
+            "--source", "src/compiler", "--source", "src/lib", "--source", fixture,
+            "--entry-closure", "--entry", fixture + "/main.spl", "--threads", "4", "--output", output], 600000)
+        _restore_env_var("SIMPLE_ALLOW_INTERNAL_STUBS", prev_stubs)
+        _restore_env_var("SIMPLE_BOOTSTRAP", prev_boot)
+
+        if build_code != 0:
+            print(build_out + build_err)
+            val _rm_build = dir_remove_all(directory)
+        expect(build_code).to_equal(0)
+
+        val (out, err, code) = process_run_timeout(output, [], 60000)
+        val _rm_done = dir_remove_all(directory)
+        if code != 0 or not out.contains("staged cache survived its scope"):
+            print(out + err)
+        expect(out).to_contain("staged cache survived its scope")
+        expect(code).to_equal(0)

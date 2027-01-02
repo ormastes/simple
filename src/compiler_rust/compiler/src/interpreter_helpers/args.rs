@@ -202,6 +202,7 @@ pub(crate) fn apply_lambda_to_vec(
                 )?;
                 let result = super::lambda_body::eval_lambda_body(
                     body,
+                    params.return_type(),
                     &mut local_env,
                     functions,
                     classes,

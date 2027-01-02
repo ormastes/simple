@@ -660,13 +660,47 @@ impl HmInferContext:
                                                         if slot >= 0:
                                                             self.note_option_into_plain_v1("method argument", args[i].value, argument_types[i], method_params[slot])
                                     val resolved_ret = self.resolve(ret)
-                                    val is_opt_ret = match resolved_ret.kind:
+                                    val is_opt_or_res = match resolved_ret.kind:
                                         case Optional(_): true
+                                        case Result(_, _): true
                                         case Named(ret_sym, ret_args):
-                                            ret_args.len() == 1 and self.symbol_names.contains_key(ret_sym.id) and self.symbol_names[ret_sym.id] == "Option"
+                                            val rname = if self.symbol_names.contains_key(ret_sym.id): self.symbol_names[ret_sym.id] else: ""
+                                            (ret_args.len() == 1 and rname == "Option") or (ret_args.len() == 2 and rname == "Result")
                                         case _: false
-                                    if is_opt_ret:
+                                    if is_opt_or_res:
                                         return Ok(resolved_ret)
                                 case _: pass
+                # Cross-module or unloaded-env method return lookup (e.g. `s.get_table("a")?`
+                # and `self.s.get_table("a")?` on an imported class/struct whose method is not
+                # in `self.env`). Rebases foreign Option/Result return types into the active
+                # module so `[E-RETURN-TYPE] (?)` fires consistently across imported classes.
+                match recv_resolved.kind:
+                    case Named(sym, type_args):
+                        if type_args.len() == 0:
+                            val owner = if self.symbol_owners.contains_key(sym.id): self.symbol_owners[sym.id] else: ""
+                            val sym_name = if self.symbol_names.contains_key(sym.id): self.symbol_names[sym.id] else: ""
+                            var found_ret: HirType? = None
+                            if owner != "" and sym_name != "":
+                                val owner_key = "{owner}::{sym_name}::{method_name}"
+                                if self._type_method_return_known_v1(owner_key):
+                                    found_ret = Some(self._type_method_return_at_v1(owner_key))
+                            if found_ret == None:
+                                val is_ext = self.external_type_symbols.contains_key(sym.id) and self.external_type_symbols[sym.id]
+                                if not is_ext:
+                                    val sym_key = "{sym.id}::{method_name}"
+                                    if self.declared_type_method_returns.contains_key(sym_key):
+                                        found_ret = Some(self.declared_type_method_returns[sym_key])
+                            if val raw_ret = found_ret:
+                                val resolved_ret = self.resolve(raw_ret)
+                                val is_opt_or_res = match resolved_ret.kind:
+                                    case Optional(_): true
+                                    case Result(_, _): true
+                                    case Named(ret_sym, ret_args):
+                                        val rname = if self.symbol_names.contains_key(ret_sym.id): self.symbol_names[ret_sym.id] else: ""
+                                        (ret_args.len() == 1 and rname == "Option") or (ret_args.len() == 2 and rname == "Result")
+                                    case _: false
+                                if is_opt_or_res:
+                                    return Ok(resolved_ret)
+                    case _: pass
                 Ok(self.fresh_var(span))
             case Err(e): Err(e)

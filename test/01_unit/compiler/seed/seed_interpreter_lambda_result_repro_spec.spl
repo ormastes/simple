@@ -1,0 +1,69 @@
+# Reproducer spec for seed_interpreter_lambda_result_not_converted_2026-12-31.
+#
+# Exact 3 bug-report cases in the seed interpreter:
+# 1. `fn(x: i64) -> f64: 7` must produce `7.0` (matching named fn and JIT).
+# 2. `fn(x: i64) -> u8: x` with `259` must wrap to `3` (matching named fn).
+# 3. `fn(x: i64) -> i64?: x` with `5` must produce `Option::Some(5)` (matching named fn and JIT).
+
+use std.spec.{describe, it, expect}
+use std.io.{process_run, env_get}
+use std.io_runtime.{file_write}
+
+fn simple_binary() -> text:
+    for name in ["SIMPLE_SEED_BIN", "SIMPLE_BIN", "SIMPLE_BINARY", "SIMPLE_RUNTIME", "SIMPLE_TEST_BINARY"]:
+        val path = env_get(name) ?? ""
+        if path != "":
+            return path
+    "bin/simple"
+
+fn run_child(mode: text, path: text) -> (text, text, i64):
+    process_run("/bin/sh", ["-c", "{mode} SIMPLE_RUST_SEED_WARNING=0 SIMPLE_JIT_SCRIPT_ENTRY=1 '{simple_binary()}' run '{path}'"])
+
+fn named_f64(x: i64) -> f64: 7
+fn named_u8(x: i64) -> u8: x
+fn named_opt(x: i64) -> i64?: x
+
+describe "Seed interpreter lambda declared result reproducer":
+    it "converts integer literal to declared f64 matching named function":
+        val f = fn(x: i64) -> f64: 7
+        expect("{f(1)}").to_equal("7.0")
+        expect("{f(1)}").to_equal("{named_f64(1)}")
+
+    it "wraps integer to declared u8 matching named function":
+        val f = fn(x: i64) -> u8: x
+        expect("{f(259)}").to_equal("3")
+        expect("{f(259)}").to_equal("{named_u8(259)}")
+
+    it "wraps value into Option::Some for declared i64? matching named function":
+        val f = fn(x: i64) -> i64?: x
+        val n = fn(x: i64) -> i64?: nil
+        expect("{f(5):?}").to_equal("Option::Some(5)")
+        expect("{f(5):?}").to_equal("{named_opt(5):?}")
+        expect(f(5).is_some()).to_equal(true)
+        expect("{n(5):?}").to_equal("Option::None")
+        expect(n(5).is_none()).to_equal(true)
+
+    it "matches strict JIT output for f64 and i64? lambda results":
+        val path = "build/seed_interp_lambda_result_repro_parity.spl"
+        val src = [
+            "fn named_f64(x: i64) -> f64: 7",
+            "fn named_opt(x: i64) -> i64?: x",
+            "fn main():",
+            "    val f_f64 = fn(x: i64) -> f64: 7",
+            "    val f_opt = fn(x: i64) -> i64?: x",
+            "    val fv = f_opt(5)",
+            "    val nv = named_opt(5)",
+            '    print "f64:{f_f64(1)}|{named_f64(1)}"',
+            '    print "bare:{f_opt(5)}|{named_opt(5)}|{fv}|{nv}"',
+            '    print "dbg:{f_opt(5):?}|{named_opt(5):?}|{fv:?}|{nv:?}"',
+            "",
+            "main()"
+        ].join("\n") + "\n"
+        expect(file_write(path, src)).to_equal(true)
+        val expected = "f64:7.0|7.0\nbare:5|5|5|5\ndbg:Option::Some(5)|Option::Some(5)|Option::Some(5)|Option::Some(5)"
+        val (i_out, _, i_code) = run_child("SIMPLE_EXECUTION_MODE=interpret", path)
+        expect(i_code).to_equal(0)
+        expect(i_out).to_contain(expected)
+        val (j_out, _, j_code) = run_child("SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1 SIMPLE_JIT_STRICT_ALL=1", path)
+        expect(j_code).to_equal(0)
+        expect(j_out).to_contain(expected)

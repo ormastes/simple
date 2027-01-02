@@ -167,12 +167,20 @@ class Channel:
     _id: i64  # Rust channel ID (opaque handle)
 
     # Sends a message to the channel (non-blocking).
-    # If channel is closed, send is silently ignored.
+    # If the channel is closed, send is silently ignored.
+    # Panics if the runtime rejects a non-transferable value on an open channel
+    # so unsupported payloads are never silently dropped.
     # Thread-safe - multiple threads can send concurrently.
     # @tag:api
     fn send<T>(value: T):
-        unsafe(capabilities: [ffi]):
-            rt_channel_send(self._id, value)
+        if is_interpreter_runtime():
+            unsafe(capabilities: [ffi]):
+                rt_channel_send(self._id, value)
+            return
+        val status = unsafe(capabilities: [ffi]):
+            rt_channel_send_checked(self._id, value)
+        if status == 3:
+            panic("Channel.send: unsupported non-transferable value on open channel")
 
     # Attempts to send a message; returns false if the runtime rejects it.
     # Unlike send(), reports closed, full, disconnected, or untransferable data.
@@ -278,9 +286,17 @@ fn channel_from_id(id: i64) -> Channel:
 # Sends through an opaque scalar ID without constructing a Channel receiver.
 # Native worker loops use this when a blocking runtime call immediately
 # precedes send: it avoids keeping a class receiver live across that call.
+# Panics on status 3 (UnsupportedTransfer) so unsupported payloads are never
+# silently dropped on an open channel.
 fn channel_send_by_id<T>(id: i64, value: T):
-    unsafe(capabilities: [ffi]):
-        rt_channel_send(id, value)
+    if is_interpreter_runtime():
+        unsafe(capabilities: [ffi]):
+            rt_channel_send(id, value)
+        return
+    val status = unsafe(capabilities: [ffi]):
+        rt_channel_send_checked(id, value)
+    if status == 3:
+        panic("channel_send_by_id: unsupported non-transferable value on open channel")
 
 fn channel_send_i64_by_id(id: i64, value: i64):
     unsafe(capabilities: [ffi]):

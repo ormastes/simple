@@ -212,7 +212,11 @@ pub(super) fn eval_builtin(
                 }
                 None => None,
             };
-            Err(super::super::interpreter_control::assert_failure(message.as_deref(), &value))
+            Err(super::super::interpreter_control::assert_failure(
+                message.as_deref(),
+                &value,
+                condition.span,
+            ))
         }
         "len" => {
             let val = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
@@ -220,6 +224,7 @@ pub(super) fn eval_builtin(
                 Value::Array(a) => Ok(Some(Value::Int(a.len() as i64))),
                 Value::ByteArray(a) | Value::FrozenByteArray(a) => Ok(Some(Value::Int(a.len() as i64))),
                 Value::Tuple(t) => Ok(Some(Value::Int(t.len() as i64))),
+                Value::LabeledTuple { values, .. } => Ok(Some(Value::Int(values.len() as i64))),
                 Value::Dict(d) => Ok(Some(Value::Int(crate::interpreter::module_dict_len(&d) as i64))),
                 Value::Str(s) => Ok(Some(Value::Int(crate::interpreter::text_cp_len(&s) as i64))),
                 _ => {
@@ -615,6 +620,7 @@ pub(super) fn eval_builtin(
                 GENERATOR_YIELDS.with(|cell| *cell.borrow_mut() = Some(Vec::new()));
                 let _ = crate::interpreter::interpreter_helpers::eval_lambda_body(
                     &body,
+                    params.return_type(),
                     &mut captured_clone,
                     functions,
                     classes,
@@ -695,7 +701,10 @@ pub(super) fn eval_builtin(
             let val = eval_arg(args, 0, Value::Int(0), env, functions, classes, enums, impl_methods)?;
             match val {
                 Value::Int(n) => Ok(Some(Value::Int(n))),
+                // Same bits as `x as i64`, which compiled code uses here.
+                Value::UInt { value, .. } => Ok(Some(Value::Int(value as i64))),
                 Value::Float(f) => Ok(Some(Value::Int(f as i64))),
+                Value::Float32(f) => Ok(Some(Value::Int(f as i64))),
                 // Task #118: int(text) is a TOTAL function everywhere — it never
                 // errors. Parse the longest leading run of decimal digits (after
                 // optional whitespace + sign) and stop at the first non-digit, so
@@ -723,7 +732,9 @@ pub(super) fn eval_builtin(
             let val = eval_arg(args, 0, Value::Float(0.0), env, functions, classes, enums, impl_methods)?;
             match val {
                 Value::Float(f) => Ok(Some(Value::Float(f))),
+                Value::Float32(f) => Ok(Some(Value::Float(f64::from(f)))),
                 Value::Int(n) => Ok(Some(Value::Float(n as f64))),
+                Value::UInt { value, .. } => Ok(Some(Value::Float(value as f64))),
                 // Total, like native `T(text)` (`rt_string_to_float` +
                 // `rt_value_as_float`) and `text.to_float()`: an unparsable
                 // text is 0.0, not an error

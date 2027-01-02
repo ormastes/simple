@@ -21,10 +21,11 @@ use std.spec.step
 use std.io_runtime.{file_read}
 use compiler.common.config.Logger
 use compiler.frontend.frontend.parse_full_frontend
-use compiler.frontend.parser_types.{ParserFunction}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.parser_types.{ParserFunction, ParserModule}
 use compiler.hir.hir_types.*
 use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
-use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName}
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName, module_surfaces_from_modules}
 use compiler.hir.hir_lowering.items.*
 use compiler.hir.hir_lowering._Items.module_callable_types.*
 
@@ -50,6 +51,8 @@ fn tag(t: HirType) -> text:
         case _: "other"
 
 var CASES: Dict<text, ParserFunction> = {}
+# The surfaces of the file, as the driver has them before it lowers it.
+var SURFACES: [ModuleSurfacesByName] = []
 
 fn pf(name: text) -> ParserFunction:
     # One parse for the whole file, as in module_callable_types_scan_mcdc_spec.
@@ -57,13 +60,17 @@ fn pf(name: text) -> ParserFunction:
         val m = parse_full_frontend(file_read("test/fixtures/compiler/undeclared_tuple_return/hir_cases.spl"),
             "testdata/undeclared_tuple_return_cases.spl", "undeclared_tuple_return_cases", Logger(level: 0))
         CASES = m.functions
+        var modules: Dict<text, ParserModule> = {}
+        modules["undeclared_tuple_return_cases"] = m
+        SURFACES = [module_surfaces_from_modules(modules, [SourceFile(path: "testdata/undeclared_tuple_return_cases.spl", content: "", module_name: "undeclared_tuple_return_cases")]).unwrap()]
     CASES[name]
 
 # Inferred result of `name`; "!" marks the error for an untyped value return,
 # "~" the warning W-RET-INFER-001.
 fn infer(name: text) -> text:
-    var l = hirlowering_for_module("cases.spl", ModuleSurfacesByName.empty())
-    var out = tag(l.infer_untyped_return_type(pf(name)))
+    val wanted = pf(name)
+    var l = hirlowering_for_module("testdata/undeclared_tuple_return_cases.spl", SURFACES[0])
+    var out = tag(l.infer_untyped_return_type(wanted))
     for e in l.errors:
         if e.message.contains("untyped function returns a value"):
             out = out + "!"
@@ -113,7 +120,8 @@ describe "Result type of an untyped function that returns a tuple":
         expect(infer("u_rebound")).to_equal("any~")
         expect(infer("u_rebound_operand")).to_equal("any~")
         expect(infer("u_destructured")).to_equal("any~")
-        expect(infer("u_any")).to_equal("any~")
+        # Written `any` is a known tagged RuntimeValue slot (native_imported_undeclared_tuple_return_any_2026-12-31).
+        expect(infer("u_any")).to_equal("(any,i64)")
 
     it "leaves a function with a `return` as it was: the error asks for a written type":
         step("Infer the functions with `return (a, b)`")

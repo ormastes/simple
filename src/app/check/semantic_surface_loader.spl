@@ -17,10 +17,15 @@ use compiler.common.driver_core_types.{SourceFile}
 use compiler.common.module_path_naming.{module_logical_name_from_path}
 use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
 use compiler.frontend.parser_types.{ParserModule}
-use compiler.hir.hir_types.{HirModule, HirSymbol, SymbolKind}
+use compiler.frontend.parser_types_expr.{Type, TypeKind}
+use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
+use compiler.hir.hir_types.{HirModule, HirSymbol, HirType, HirTypeKind, SymbolId, SymbolKind}
 use compiler.hir.hir_lowering.module_surface.{
     ModuleSurfaceBuilder, ModuleSurfacesByName, module_surface_canonical_path,
-    module_surface_placeholder_from_source_v1
+    module_surface_placeholder_from_source_v1, module_surface_name_position
+}
+use compiler.hir.hir_lowering.module_surface_types.{
+    ModuleSurface, ModuleSurfaceComposite, ModuleSurfaceField, ModuleSurfaceImpl, ModuleSurfaceCallable
 }
 use compiler.hir.hir_lowering.types.{HirLowering}
 use compiler.hir.hir_lowering.items.*
@@ -30,7 +35,7 @@ use compiler.semantics.resolve.{resolve_methods}
 use compiler.semantics.lint.hir_frontend_diagnostics.{run_hir_check_diagnostics, hir_frontend_finding_render, frontend_diag_enabled}
 use compiler.tools.lint.any_rules.{any_rules_mask_from_env, any_rules_for_hir, any_rules_report_lines}
 use compiler.tools.lint.check_diagnostic.{CheckDiagnostic, check_inference_diagnostic, check_diagnostic_text, check_lowering_diagnostic}
-use compiler.tools.lint.semantic_check.{SimpleCheckCoverage, SimpleSemanticCheckResult, simple_semantic_check_source}
+use compiler.tools.lint.semantic_check.{SimpleCheckCoverage, SimpleSemanticCheckResult, check_frontend_errors, simple_semantic_check_source}
 use compiler.blocks.ui_simple_validator.{ui_validate_module_if_active}
 use compiler.blocks.stile_semantic_checker.{stile_source_may_have_markers, stile_validate_module_if_active}
 use std.io_runtime.{read_file_text_result}
@@ -137,6 +142,148 @@ fn _strip_package_entry_suffix(logical_name: text) -> text:
         return logical_name.substring(0, logical_name.byte_len() - 4)
     ""
 
+fn _surface_canon_owner_v1(raw: text) -> text:
+    if raw == "":
+        return ""
+    hir_symbol_owner_module(raw)
+
+fn _surface_resolve_named_owner_v1(surface: ModuleSurface, owner: text, type_name: text) -> text:
+    if module_surface_name_position(surface.composite_names, type_name) >= 0 or
+       module_surface_name_position(surface.enum_names, type_name) >= 0 or
+       module_surface_name_position(surface.trait_names, type_name) >= 0:
+        return owner
+    var imp_i = 0
+    while imp_i < surface.import_target_names.len() and imp_i + 1 < surface.import_item_offsets.len():
+        val start_idx = surface.import_item_offsets[imp_i]
+        val end_idx = surface.import_item_offsets[imp_i + 1]
+        var j = start_idx
+        while j < end_idx and j < surface.import_item_names.len():
+            val visible_name = if j < surface.import_item_has_alias.len() and surface.import_item_has_alias[j] and j < surface.import_item_aliases.len():
+                surface.import_item_aliases[j]
+            else:
+                surface.import_item_names[j]
+            if visible_name == type_name:
+                return _surface_canon_owner_v1(surface.import_target_names[imp_i])
+            j = j + 1
+        imp_i = imp_i + 1
+    if surface.export_origins.contains_key(type_name):
+        return _surface_canon_owner_v1(surface.export_origins[type_name].owner_module)
+    ""
+
+fn _surface_type_to_hir_v1(
+    mut inference: HmInferContext,
+    surface: ModuleSurface,
+    owner: text,
+    owner_aliases: [text],
+    ty: Type,
+    next_fid: [i64]
+) -> HirType:
+    val span = ty.span
+    match ty.kind:
+        case TypeKind.Optional(inner):
+            val inner_h = _surface_type_to_hir_v1(inference, surface, owner, owner_aliases, inner, next_fid)
+            HirType(kind: HirTypeKind.Optional(inner_h), span: span)
+        case TypeKind.Array(elem, _):
+            val elem_h = _surface_type_to_hir_v1(inference, surface, owner, owner_aliases, elem, next_fid)
+            HirType(kind: HirTypeKind.Array(elem_h, None), span: span)
+        case TypeKind.Tuple(elems):
+            var out: [HirType] = []
+            for e in elems:
+                out.push(_surface_type_to_hir_v1(inference, surface, owner, owner_aliases, e, next_fid))
+            HirType(kind: HirTypeKind.Tuple(out), span: span)
+        case TypeKind.Named(name, args):
+            if name == "Option" and args.len() == 1:
+                val inner_h = _surface_type_to_hir_v1(inference, surface, owner, owner_aliases, args[0], next_fid)
+                return HirType(kind: HirTypeKind.Optional(inner_h), span: span)
+            if name == "Result" and args.len() == 2:
+                val ok_h = _surface_type_to_hir_v1(inference, surface, owner, owner_aliases, args[0], next_fid)
+                val err_h = _surface_type_to_hir_v1(inference, surface, owner, owner_aliases, args[1], next_fid)
+                return HirType(kind: HirTypeKind.Result(ok_h, err_h), span: span)
+            if name == "Dict" and args.len() == 2:
+                val k_h = _surface_type_to_hir_v1(inference, surface, owner, owner_aliases, args[0], next_fid)
+                val v_h = _surface_type_to_hir_v1(inference, surface, owner, owner_aliases, args[1], next_fid)
+                return HirType(kind: HirTypeKind.Dict(k_h, v_h), span: span)
+            if args.len() == 0:
+                match name:
+                    case "i64": return HirType(kind: HirTypeKind.Int(64, true), span: span)
+                    case "i32": return HirType(kind: HirTypeKind.Int(32, true), span: span)
+                    case "i16": return HirType(kind: HirTypeKind.Int(16, true), span: span)
+                    case "i8": return HirType(kind: HirTypeKind.Int(8, true), span: span)
+                    case "u64": return HirType(kind: HirTypeKind.Int(64, false), span: span)
+                    case "u32": return HirType(kind: HirTypeKind.Int(32, false), span: span)
+                    case "u16": return HirType(kind: HirTypeKind.Int(16, false), span: span)
+                    case "u8": return HirType(kind: HirTypeKind.Int(8, false), span: span)
+                    case "f64": return HirType(kind: HirTypeKind.Float(64), span: span)
+                    case "f32": return HirType(kind: HirTypeKind.Float(32), span: span)
+                    case "bool": return HirType(kind: HirTypeKind.Bool, span: span)
+                    case "char": return HirType(kind: HirTypeKind.Char, span: span)
+                    case "text" | "str": return HirType(kind: HirTypeKind.Str, span: span)
+                    case "Unit" | "void": return HirType(kind: HirTypeKind.Unit, span: span)
+                    case _: pass
+            var arg_hirs: [HirType] = []
+            for a in args:
+                arg_hirs.push(_surface_type_to_hir_v1(inference, surface, owner, owner_aliases, a, next_fid))
+            val fid = next_fid[0]
+            next_fid[0] = fid - 1
+            val sym_owner = _surface_resolve_named_owner_v1(surface, owner, name)
+            for oa in owner_aliases:
+                inference.declared_type_field_sym_names["{oa}::{fid}"] = name
+                inference.declared_type_field_sym_owners["{oa}::{fid}"] = sym_owner
+            HirType(kind: HirTypeKind.Named(SymbolId(id: fid), arg_hirs), span: span)
+        case _:
+            HirType(kind: HirTypeKind.Error, span: span)
+
+fn _register_surface_type_members_for_check(mut inference: HmInferContext, registry: ModuleSurfacesByName):
+    var next_fid: [i64] = [-1000]
+    var si = 0
+    while si < registry.surfaces.len():
+        val surface: ModuleSurface = registry.surfaces[si]
+        val owner = _surface_canon_owner_v1(surface.module_name)
+        val by_path = _surface_canon_owner_v1(surface.canonical_path)
+        var owner_aliases: [text] = []
+        if owner != "":
+            owner_aliases.push(owner)
+        if by_path != "" and not owner_aliases.contains(by_path):
+            owner_aliases.push(by_path)
+        for alias_key in registry.index_by_name.keys():
+            if registry.index_by_name[alias_key] == si:
+                val canon_alias = _surface_canon_owner_v1(alias_key)
+                if canon_alias != "" and not owner_aliases.contains(canon_alias):
+                    owner_aliases.push(canon_alias)
+        if owner_aliases.len() > 0:
+            val primary_owner = owner_aliases[0]
+            for raw_comp in surface.composite_values:
+                val comp: ModuleSurfaceComposite = raw_comp
+                if comp.type_params.len() == 0:
+                    for raw_fld in comp.fields:
+                        val fld: ModuleSurfaceField = raw_fld
+                        val f_hir = _surface_type_to_hir_v1(inference, surface, primary_owner, owner_aliases, fld.type_, next_fid)
+                        match f_hir.kind:
+                            case HirTypeKind.Error | HirTypeKind.Infer(_, _): ()
+                            case _:
+                                for oa in owner_aliases:
+                                    val fk = "{oa}::{comp.name}::{fld.name}"
+                                    inference.declared_type_fields[fk] = f_hir
+                                    inference.declared_type_field_foreign[fk] = true
+            for raw_impl in surface.impls:
+                val impl_row: ModuleSurfaceImpl = raw_impl
+                match impl_row.type_.kind:
+                    case TypeKind.Named(type_name, impl_args):
+                        if impl_args.len() == 0 and type_name != "":
+                            for mname in impl_row.methods.keys():
+                                val mcallable: ModuleSurfaceCallable = impl_row.methods[mname]
+                                if mcallable.type_params.len() == 0 and mcallable.has_return_type:
+                                    val r_hir = _surface_type_to_hir_v1(inference, surface, primary_owner, owner_aliases, mcallable.return_type, next_fid)
+                                    match r_hir.kind:
+                                        case HirTypeKind.Error | HirTypeKind.Infer(_, _): ()
+                                        case _:
+                                            for oa in owner_aliases:
+                                                val mk = "{oa}::{type_name}::{mname}"
+                                                inference.declared_type_method_returns[mk] = r_hir
+                                                inference.declared_type_method_return_foreign[mk] = true
+                    case _: ()
+        si = si + 1
+
 fn _bind_imported_symbols_for_check(mut inference: HmInferContext, hir: HirModule):
     val dummy_span = Span(start: 0, end: 0, line: 0, col: 0, file: "", length: 0)
     for builtin_name in ["Ok", "Err", "eprint"]:
@@ -208,12 +355,16 @@ fn _run_semantic_pipeline_with_registry(
     parsed: ParserModule,
     registry: ModuleSurfacesByName
 ) -> SimpleSemanticCheckResult:
+    val frontend_errors: [CheckDiagnostic] = check_frontend_errors(path)
     var lowering = HirLowering.with_filename(path)
     lowering.module_surfaces = registry
     val hir = lowering.lower_module(parsed)
     var diagnostics: [text] = []
     var warnings: [text] = []
     var diagnostic_records: [CheckDiagnostic] = []
+    for record in frontend_errors:
+        diagnostics.push(check_diagnostic_text(record))
+        diagnostic_records.push(record)
     for message in lowering.diagnostic_messages:
         if message.starts_with("HIR lowering warning "):
             warnings.push("HIR lowering: {message}")
@@ -229,6 +380,7 @@ fn _run_semantic_pipeline_with_registry(
 
     if diagnostics.len() == 0:
         var inference = HmInferContext.with_builtins()
+        _register_surface_type_members_for_check(inference, registry)
         _bind_imported_symbols_for_check(inference, hir)
         inference.infer_module(hir)
         for error in inference.errors:

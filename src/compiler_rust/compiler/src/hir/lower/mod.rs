@@ -19,9 +19,9 @@ mod type_resolver;
 
 pub use deprecation_warning::{DeprecationWarning, DeprecationWarningCollector};
 pub use error::{
-    explicit_type_args_on_value_message, is_nil_method_error_message, type_arg_names_value_message,
-    value_named_type_arg, LowerError, LowerResult, IS_NIL_BUILTIN_DIAGNOSTIC, LOWERING_TYPE_ERROR_TAG,
-    OPTION_VS_BARE_EQ_MARKER, SCALAR_FOR_STRUCT_SLOT_MARKER,
+    explicit_type_args_on_value_message, is_nil_method_error_message, named_arg_function_value_message,
+    type_arg_names_value_message, value_named_type_arg, LowerError, LowerResult, IS_NIL_BUILTIN_DIAGNOSTIC,
+    LOWERING_TYPE_ERROR_TAG, NAMED_ARG_FUNCTION_VALUE_MARKER, OPTION_VS_BARE_EQ_MARKER, SCALAR_FOR_STRUCT_SLOT_MARKER,
 };
 pub use memory_warning::{MemoryWarning, MemoryWarningCode, MemoryWarningCollector, WarningSummary};
 pub(crate) use lowerer::{BorrowedParam, BorrowedParams};
@@ -224,6 +224,7 @@ pub fn lower_with_context_lenient_project_hint_and_duplicate_structs(
     let mut lowerer = Lowerer::with_module_resolver(module_resolver, current_file.to_path_buf());
     lowerer.set_strict_mode(false);
     lowerer.set_lenient_types(true);
+    lowerer.set_jit_single_unit(true);
     lowerer.set_duplicate_global_struct_defs(std::sync::Arc::new(duplicate_struct_defs));
     // This is the JIT run lane: product code must fail closed on a private fn
     // of another directory here too. The caller drains the findings with

@@ -40,7 +40,7 @@ pub(super) fn eval_control_expr(
             params,
             body,
             move_mode,
-            ..
+            return_type,
         } => {
             let names: Vec<String> = params.iter().map(|LambdaParam { name, .. }| name.clone()).collect();
             if std::env::var("SIMPLE_DEBUG_LAMBDA_SYNC").is_ok() {
@@ -101,7 +101,11 @@ pub(super) fn eval_control_expr(
                 Vec::new()
             };
             Ok(Some(Value::Lambda {
-                params: Arc::new(crate::value::LambdaParams::new(names, defaults)),
+                params: Arc::new(crate::value::LambdaParams::with_return_type(
+                    names,
+                    defaults,
+                    return_type.as_deref().cloned(),
+                )),
                 body: body.clone(),
                 env: captured_env,
             }))
@@ -152,15 +156,14 @@ pub(super) fn eval_control_expr(
             let mut pattern_decision: Option<bool> = None;
             // Pattern bindings shadow same-named modules/globals only while the
             // chosen branch runs; restored right after (not frame-permanent).
-            let mut scope_saved: Vec<(String, Option<Value>)> = Vec::new();
+            let mut scope_saved: Vec<crate::interpreter::ScopedUserShadow> = Vec::new();
             if let Some(pattern) = let_pattern {
                 match crate::interpreter::interpreter_control::optional_let_binding_condition(pattern, &cond_val, condition)? {
                     crate::interpreter::interpreter_control::LetBind::Bind(name, inner) => {
                         // Block-local (not `mark_local`): without a local mark the
                         // read prefers a same-named MODULE GLOBAL, but a
                         // frame-permanent mark would hide the module afterwards.
-                        scope_saved.push((name.clone(), env.get(&name).cloned()));
-                        env.enter_block_local(name.clone());
+                        scope_saved.push(crate::interpreter::capture_scoped_user_shadow(name.clone(), env));
                         env.insert(name, inner);
                         pattern_decision = Some(true);
                     }
@@ -204,8 +207,8 @@ pub(super) fn eval_control_expr(
             } else {
                 Ok(Value::Nil)
             };
-            let scope_saved_names: Vec<String> = scope_saved.iter().map(|(n, _)| n.clone()).collect();
-            crate::interpreter::restore_block_scope_shadows(scope_saved, env);
+            let scope_saved_names: Vec<String> = scope_saved.iter().map(|s| s.name.clone()).collect();
+            crate::interpreter::restore_scoped_user_shadows(scope_saved, env);
             let branch_result = branch_result?;
             // If branch returned a BlockClosure (from DoBlock), execute it immediately
             // This handles the case where if branches are parsed as DoBlock expressions
@@ -320,6 +323,7 @@ pub(super) fn eval_control_expr(
                     if let Some(guard) = &arm.guard {
                         let mut guard_env = env.clone();
                         for (name, value) in &arm_bindings {
+                            guard_env.discard_local_use_override(name);
                             guard_env.enter_block_local(name.clone());
                             guard_env.insert(name.clone(), value.clone());
                         }
@@ -368,6 +372,7 @@ pub(super) fn eval_control_expr(
                         // entry, so `val s = match v: case String(value): value`
                         // returned the imported `sdn.value` module namespace.
                         // doc/08_tracking/bug/match_binding_shadowed_by_module_namespace_2026-08-18.md
+                        arm_env.discard_local_use_override(&name);
                         arm_env.enter_block_local(name.clone());
                         arm_env.insert(name, value);
                     }

@@ -2,7 +2,7 @@
 
 - **Id:** struct_read_from_list_shares_with_its_place_2026-12-31
 - **Severity:** P1: values change silently
-- **Status:** open
+- **Status:** CLOSED (2027-01-01, verified natively on post-#22867 Stage-2 LLVM)
 - **Found:** 2026-12-31, while repairing `struct_param_deep_copied_per_call_when_entry_stored_2026-12-31`
 
 A struct is a value, so changing a copy must not change the original. In native code five forms break that. None is a
@@ -116,3 +116,12 @@ linux_aarch64, native, lowering run by the seed, default mode.
   `test/01_unit/compiler/mir/struct_param_advice_copy_native_spec.spl`.
 - No memory fault was found in these programs, with `SIMPLE_MEM_HARDEN` 0 and 1 and with AddressSanitizer.
 - (b), (c) and (e) were not run here.
+
+## Stage-2 LLVM Verification & Closure (2027-01-01, Wave 9 Lane 2)
+
+Replayed natively on `linux_aarch64` with the rebuilt post-`#22867` pure-Simple Stage-2 LLVM binary (`source_sha=a65b0c0e065cd80bf5b56f8f3ea0b79565dbc710`, `sha256=65cf3dbf21090b830fe25a9fad2ce4e83f2792ea200e482070945cb0e3025a1e`) under `SIMPLE_MEM_HARDEN=1 MALLOC_PERTURB_=165`:
+- **Forms (a)–(d) & `list_part` (`struct_read_from_list_shares_repro_spec.spl`):** `a=0,1,2,3,4,`, `a_ret=0,1,2,3,4,`, `a_p=1,2,3`, `b=0,1,2,3,4,`, `c=21,1,2,|src=0,1,2,3,4,`, `d=1` (`BUILD_RC=0`, `RUN_RC=0`, `1,260 kB`, `0:00.00`).
+- **Form (e) & recursive trees (`struct_recursive_copy_shares_inner_nodes_spec.spl`):** `e=1,2|res=50,51`, `tree3=1,2,3,4|copy=90,91,92,93`, `mutual=10,11,12|res=80,81,82` (`BUILD_RC=0`, `RUN_RC=0`, `1,280 kB`, `0:00.00`).
+- **Prevention suites (`struct_read_from_list_shares_prevention_spec.spl`):** all 5 executables (`t1_prev_main`, `t1_prev_pass2`, 2-module `t1_prev_xmod` `xmod=2|55|local=10,40` vs pre-`#22867` `xmod=55|55|local=10,40`, `t1_prev_pass3`, `t1_prev_pass4`) `BUILD_RC=0`, `RUN_RC=0` (`1,064–1,276 kB`, `0:00.00`).
+- **`#22756` recursive build-cost bounds (`struct_recursive_build_cost_spec.spl`):** `CHAIN` `2,364 kB < 20,000 kB` (`0:00.00`), `LINKS` `5,496 kB < 40,000 kB` (`0:00.02`), `SEARCH_TREE` `12,468 kB < 60,000 kB` (`0:00.04`), `OPTION_PAIR` `3,772 kB < 200,000 kB` (`0:00.01`), `LIST_PAIR` `4,740 kB < 100,000 kB` (`0:00.01`).
+- **Evidence:** `doc/08_tracking/evidence/rel100_w9_stage2_p1_closures_2027-01-01.md`.

@@ -11,8 +11,8 @@
 # native lifetime boundary.
 
 use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName}
-use compiler.hir.hir_lowering.module_surface_types.{ModuleSurfaceImpl, ModuleSurfaceCallable}
-use compiler.frontend.parser_types_expr.{parser_type_kind_named_name}
+use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface, ModuleSurfaceImpl, ModuleSurfaceCallable, ModuleSurfaceParam, MODULE_SURFACE_CALLEE_ENTRY_COPY_SHAPE_V1, MODULE_SURFACE_CALLEE_FREE_ME_P0_V1, MODULE_SURFACE_CALLEE_RSF_HARMLESS_V1, module_surface_name_position}
+use compiler.frontend.parser_types_expr.{parser_type_kind_named_name, parser_type_kind_named_args}
 
 struct SurfaceCallOriginRowsV1:
     owners: [text]
@@ -131,3 +131,197 @@ fn surface_param_rows_capture_v1(surfaces: ModuleSurfacesByName) -> SurfaceParam
         param_names_flat: param_names_flat, param_defaults_flat: param_defaults_flat)
 
 export SurfaceParamRowsV1, surface_param_rows_empty_v1, surface_param_rows_capture_v1
+
+# Cross-module entry-copy callee summary rows for surface-only providers.
+# Captured as flat parallel scalar arrays before HIR releases the surfaces,
+# keeping the native Stage-3 / PM3 lifetime boundary aggregate-free.
+struct SurfaceCalleeSummaryRowsV1:
+    owners: [text]
+    names: [text]
+    is_methods: [bool]
+    summary_flags: [i64]
+    param_counts: [i64]
+    param_type_owners_flat: [text]
+    param_type_names_flat: [text]
+    param_mutable_flat: [bool]
+    rsf_harmless_owners: [text] = []
+    rsf_harmless_names: [text] = []
+    rsf_harmless_is_methods: [bool] = []
+    rsf_harmless_flags: [i64] = []
+
+fn surface_callee_summary_rows_empty_v1() -> SurfaceCalleeSummaryRowsV1:
+    SurfaceCalleeSummaryRowsV1(
+        owners: [], names: [], is_methods: [], summary_flags: [],
+        param_counts: [], param_type_owners_flat: [],
+        param_type_names_flat: [], param_mutable_flat: [],
+        rsf_harmless_owners: [], rsf_harmless_names: [],
+        rsf_harmless_is_methods: [], rsf_harmless_flags: [])
+
+fn _surface_type_is_builtin_scalar_v1(tname: text) -> bool:
+    tname == "i8" or tname == "i16" or tname == "i32" or tname == "i64" or
+    tname == "u8" or tname == "u16" or tname == "u32" or tname == "u64" or
+    tname == "f32" or tname == "f64" or tname == "bool" or tname == "char" or
+    tname == "text" or tname == "str" or tname == "any" or tname == "Any" or
+    tname == "void" or tname == "Unit"
+
+fn _surface_resolve_param_struct_candidate_v1(surface: ModuleSurface, owner: text, param: ModuleSurfaceParam) -> (text, text, bool):
+    if not param.has_type_ or param.is_mutable or param.is_mut_ref or param.name == "self" or param.name == "me":
+        return ("", "", true)
+    val tname = param.type_name
+    if tname == "" or _surface_type_is_builtin_scalar_v1(tname):
+        return ("", "", param.is_mutable or param.is_mut_ref)
+    if parser_type_kind_named_args(param.type_.kind).len() > 0:
+        return ("", "", false)
+    val local_pos = module_surface_name_position(surface.composite_names, tname)
+    if local_pos >= 0:
+        if local_pos < surface.composite_index.kinds.len() and surface.composite_index.kinds[local_pos] == "struct":
+            return (owner, tname, false)
+        return ("", "", false)
+    if module_surface_name_position(surface.enum_names, tname) >= 0 or
+       module_surface_name_position(surface.trait_names, tname) >= 0 or
+       module_surface_name_position(surface.type_alias_names, tname) >= 0:
+        return ("", "", false)
+    var imp_i = 0
+    while imp_i < surface.import_target_names.len() and imp_i + 1 < surface.import_item_offsets.len():
+        val start_idx = surface.import_item_offsets[imp_i]
+        val end_idx = surface.import_item_offsets[imp_i + 1]
+        var j = start_idx
+        while j < end_idx and j < surface.import_item_names.len():
+            val visible_name = if j < surface.import_item_has_alias.len() and surface.import_item_has_alias[j] and j < surface.import_item_aliases.len():
+                surface.import_item_aliases[j]
+            else:
+                surface.import_item_names[j]
+            if visible_name == tname:
+                return (surface.import_target_names[imp_i], surface.import_item_names[j], false)
+            j = j + 1
+        imp_i = imp_i + 1
+    if surface.export_origins.contains_key(tname):
+        val origin = surface.export_origins[tname]
+        return (origin.owner_module, origin.source_name, false)
+    ("", tname, false)
+
+fn surface_callee_summary_rows_capture_v1(surfaces: ModuleSurfacesByName) -> SurfaceCalleeSummaryRowsV1:
+    var owners: [text] = []
+    var names: [text] = []
+    var is_methods: [bool] = []
+    var summary_flags: [i64] = []
+    var param_counts: [i64] = []
+    var param_type_owners_flat: [text] = []
+    var param_type_names_flat: [text] = []
+    var param_mutable_flat: [bool] = []
+    var rsf_harmless_owners: [text] = []
+    var rsf_harmless_names: [text] = []
+    var rsf_harmless_is_methods: [bool] = []
+    var rsf_harmless_flags: [i64] = []
+    var si = 0
+    while si < surfaces.surfaces.len():
+        val surface: ModuleSurface = surfaces.surfaces[si]
+        val owner: text = surface.module_name
+        if owner != "" and not surface.nogc_strict and not surface.has_mock_decls_v1 and not surface.worker_placeholder_v1:
+            val callables = surface.callable_values
+            var ci = 0
+            while ci < callables.len():
+                val callable: ModuleSurfaceCallable = callables[ci]
+                if (callable.callee_summary_flags_v1 & MODULE_SURFACE_CALLEE_RSF_HARMLESS_V1) != 0 and callable.name != "":
+                    rsf_harmless_owners.push(owner)
+                    rsf_harmless_names.push(callable.name)
+                    rsf_harmless_is_methods.push(false)
+                    rsf_harmless_flags.push(callable.callee_summary_flags_v1)
+                val poison_free_me_p0 = (callable.is_mutable and not callable.is_method and not callable.is_static) or
+                    (callable.is_method and not callable.is_static) or
+                    (callable.callee_summary_flags_v1 & MODULE_SURFACE_CALLEE_FREE_ME_P0_V1) != 0
+                if (callable.callee_summary_flags_v1 & MODULE_SURFACE_CALLEE_ENTRY_COPY_SHAPE_V1) != 0 and callable.params.len() > 0:
+                    var p_owners: [text] = []
+                    var p_names: [text] = []
+                    var p_muts: [bool] = []
+                    var any_cand = false
+                    var pi = 0
+                    while pi < callable.params.len():
+                        if pi == 0 and poison_free_me_p0:
+                            p_owners.push("")
+                            p_names.push("")
+                            p_muts.push(true)
+                        else:
+                            val (towner, tname, is_mut) = _surface_resolve_param_struct_candidate_v1(surface, owner, callable.params[pi])
+                            p_owners.push(towner)
+                            p_names.push(tname)
+                            p_muts.push(is_mut)
+                            if not is_mut and tname != "":
+                                any_cand = true
+                        pi = pi + 1
+                    if any_cand:
+                        owners.push(owner)
+                        names.push(callable.name)
+                        is_methods.push(false)
+                        summary_flags.push(callable.callee_summary_flags_v1)
+                        param_counts.push(callable.params.len())
+                        var k = 0
+                        while k < p_names.len():
+                            param_type_owners_flat.push(p_owners[k])
+                            param_type_names_flat.push(p_names[k])
+                            param_mutable_flat.push(p_muts[k])
+                            k = k + 1
+                ci = ci + 1
+            val impls = surface.impls
+            var ii = 0
+            while ii < impls.len():
+                val impl_row: ModuleSurfaceImpl = impls[ii]
+                val impl_owner = parser_type_kind_named_name(impl_row.type_.kind)
+                if not impl_row.has_trait_ and impl_owner != "" and parser_type_kind_named_args(impl_row.type_.kind).len() == 0:
+                    val method_names = impl_row.methods.keys()
+                    var mi = 0
+                    while mi < method_names.len():
+                        val mname: text = method_names[mi]
+                        if mname != "" and impl_row.methods.contains_key(mname):
+                            val method_val: ModuleSurfaceCallable = impl_row.methods[mname]
+                            if (method_val.callee_summary_flags_v1 & MODULE_SURFACE_CALLEE_RSF_HARMLESS_V1) != 0:
+                                rsf_harmless_owners.push(owner)
+                                rsf_harmless_names.push(impl_owner + "." + mname)
+                                rsf_harmless_is_methods.push(true)
+                                rsf_harmless_flags.push(method_val.callee_summary_flags_v1)
+                            if (method_val.callee_summary_flags_v1 & MODULE_SURFACE_CALLEE_ENTRY_COPY_SHAPE_V1) != 0 and method_val.params.len() > 1:
+                                var p_owners: [text] = []
+                                var p_names: [text] = []
+                                var p_muts: [bool] = []
+                                var any_cand = false
+                                var pi = 0
+                                while pi < method_val.params.len():
+                                    if pi == 0:
+                                        p_owners.push("")
+                                        p_names.push("")
+                                        p_muts.push(true)
+                                    else:
+                                        val (towner, tname, is_mut) = _surface_resolve_param_struct_candidate_v1(surface, owner, method_val.params[pi])
+                                        p_owners.push(towner)
+                                        p_names.push(tname)
+                                        p_muts.push(is_mut)
+                                        if not is_mut and tname != "":
+                                            any_cand = true
+                                    pi = pi + 1
+                                if any_cand:
+                                    owners.push(owner)
+                                    names.push(impl_owner + "." + mname)
+                                    is_methods.push(true)
+                                    summary_flags.push(method_val.callee_summary_flags_v1)
+                                    param_counts.push(method_val.params.len())
+                                    var k = 0
+                                    while k < p_names.len():
+                                        param_type_owners_flat.push(p_owners[k])
+                                        param_type_names_flat.push(p_names[k])
+                                        param_mutable_flat.push(p_muts[k])
+                                        k = k + 1
+                        mi = mi + 1
+                ii = ii + 1
+        si = si + 1
+    SurfaceCalleeSummaryRowsV1(
+        owners: owners, names: names, is_methods: is_methods,
+        summary_flags: summary_flags, param_counts: param_counts,
+        param_type_owners_flat: param_type_owners_flat,
+        param_type_names_flat: param_type_names_flat,
+        param_mutable_flat: param_mutable_flat,
+        rsf_harmless_owners: rsf_harmless_owners,
+        rsf_harmless_names: rsf_harmless_names,
+        rsf_harmless_is_methods: rsf_harmless_is_methods,
+        rsf_harmless_flags: rsf_harmless_flags)
+
+export SurfaceCalleeSummaryRowsV1, surface_callee_summary_rows_empty_v1, surface_callee_summary_rows_capture_v1

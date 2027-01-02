@@ -50,7 +50,9 @@ fn enum_variant_value(enum_def: &simple_parser::ast::EnumDef, name: &str, varian
 pub(crate) fn receiver_root_identifier(receiver: &Expr) -> Option<&str> {
     match receiver {
         Expr::Identifier(name) => Some(name.as_str()),
-        Expr::FieldAccess { receiver, .. } | Expr::Index { receiver, .. } => receiver_root_identifier(receiver),
+        Expr::FieldAccess { receiver, .. } | Expr::Index { receiver, .. } | Expr::TupleIndex { receiver, .. } => {
+            receiver_root_identifier(receiver)
+        }
         _ => None,
     }
 }
@@ -331,7 +333,27 @@ pub(super) fn eval_call_expr(
             // Check if receiver is an identifier - if so, we may need to update it
             // after calling a mutating (me) method
             if let Some(root_name) = receiver_root_identifier(receiver) {
+                crate::interpreter::interpreter_module::force_all_lazy_imports_for_private_global(
+                    root_name, env, functions, classes,
+                )?;
+                crate::interpreter::check_ambiguous_private_global(root_name, env)?;
                 refresh_stale_module_global_receiver(env, root_name);
+            }
+            if let Some((call, temps)) =
+                super::super::place::rewrite_unwrap_receiver(expr, env, functions, classes, enums, impl_methods)?
+            {
+                // A hop that stays a call (nil, a class with its own `unwrap`)
+                // has no place behind it.
+                let still_a_call = matches!(&call, Expr::MethodCall { receiver, .. }
+                    if super::super::place::has_unwrap_hop(receiver));
+                let result = if still_a_call {
+                    let Expr::MethodCall { receiver, method, args, .. } = &call else { unreachable!() };
+                    evaluate_method_call(receiver, method, args, env, functions, classes, enums, impl_methods).map(Some)
+                } else {
+                    eval_call_expr(&call, env, functions, classes, enums, impl_methods)
+                };
+                super::super::place::drop_unwrap_temps(env, &temps);
+                return result;
             }
             // Note: globals publication for builtin higher-order methods
             // (`xs.map(f)`, `xs.filter(h.f)`, `xs.map(fs[0])`, etc.) happens

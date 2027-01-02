@@ -65,3 +65,7 @@ extra work when nothing fails.
 - Formal models: `src/verification/aop_weaver/`, `src/verification/gc_boundary/`
   (+ kernel_capabilities / actor_channel / db_storage as they land);
   `scripts/check/check-lean-proofs.shs` builds all Lean projects, zero-sorry gate.
+
+## Reporting an incident
+
+See the [incident report server guide](../app/incident_report/server.md) for endpoints, authentication, and request limits.

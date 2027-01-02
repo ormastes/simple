@@ -10,7 +10,7 @@ Stores bounded IncidentRecordV1 files in a local spool directory with:
 Zero HTTP or GitHub dependencies.
 """
 
-use std.common.redaction.secret_mask_v1.{RedactRawText, secret_mask_v1}
+use std.common.redaction.secret_mask_v1.{RedactRawText, secret_mask_key_blocks_v1, secret_mask_v1}
 use std.common.incident.model_v1.{
     IncidentBytesV1, IncidentCountV1, IncidentRecordV1, OccurrenceIdV1
 }
@@ -61,6 +61,16 @@ pub struct OccurrenceReadListV1:
     corrupt_count: IncidentCountV1
     stats: SpoolStatsV1
 
+pub struct OccurrenceReadPageV1:
+    presence: SpoolPresenceV1
+    records: [IncidentRecordV1]
+    # Names examined on this page that hold no readable record.
+    corrupt_count: IncidentCountV1
+    # Files of the whole spool whose name has the shape of a secret.
+    unlisted_count: IncidentCountV1
+    # The `after` of the next page; empty on the last one.
+    next: text
+
 pub enum OccurrenceReadOneStatusV1:
     Found(record: IncidentRecordV1)
     MissingStore
@@ -87,7 +97,7 @@ fn _basename(entry: text) -> text:
 fn _is_safe_id_stem(id: text) -> bool:
     if id == "" or id.byte_len() > 128:
         return false
-    if id == "." or id == ".." or id == _SPOOL_META_FILE:
+    if id == "." or id == ".." or (id + ".sdn").lower() == _SPOOL_META_FILE:
         return false
     val allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-"
     for ch in id.chars():
@@ -97,10 +107,10 @@ fn _is_safe_id_stem(id: text) -> bool:
 
 fn _redact_record(record: IncidentRecordV1) -> IncidentRecordV1:
     var clean_frames: [text] = []
-    for f in record.normalized_frames:
+    for f in secret_mask_key_blocks_v1(record.normalized_frames):
         clean_frames.push(secret_mask_v1(RedactRawText(body: f)).body)
     var clean_events: [text] = []
-    for e in record.event_tail:
+    for e in secret_mask_key_blocks_v1(record.event_tail):
         clean_events.push(secret_mask_v1(RedactRawText(body: e)).body)
     IncidentRecordV1(
         schema_version: record.schema_version,
@@ -217,13 +227,21 @@ pub class OccurrenceStoreV1:
     config: OccurrenceStoreConfigV1
     dropped_count: IncidentCountV1
     write_errors: IncidentCountV1
+    # Size of every spool file seen so far. A published file never changes.
+    sizes: Dict<text, i64>
+    # The files and bytes this store expects to find; -1 before the first look.
+    known_count: IncidentCountV1
+    known_bytes: IncidentBytesV1
 
     static fn open(config: OccurrenceStoreConfigV1) -> OccurrenceStoreV1:
         val persisted = _read_meta_counters(config.spool_dir)
         OccurrenceStoreV1(
             config: config,
             dropped_count: IncidentCountV1(value: persisted.dropped_count),
-            write_errors: IncidentCountV1(value: persisted.write_errors)
+            write_errors: IncidentCountV1(value: persisted.write_errors),
+            sizes: {},
+            known_count: IncidentCountV1(value: -1),
+            known_bytes: IncidentBytesV1(value: 0)
         )
 
     static fn default_at(spool_dir: text) -> OccurrenceStoreV1:
@@ -234,6 +252,28 @@ pub class OccurrenceStoreV1:
         if is_write_error:
             self.write_errors = IncidentCountV1(value: self.write_errors.value + 1)
         _write_meta_counters(self.config.spool_dir, self.dropped_count.value, self.write_errors.value)
+
+    # Count and bytes of the spool as it is now, files of other writers included.
+    # The files are counted every time; only when there are others than expected
+    # are the names walked, and only new names are measured.
+    me _usage() -> (i64, i64):
+        if not is_dir(self.config.spool_dir):
+            return (0, 0)
+        val entries = dir_list_or_empty(self.config.spool_dir)
+        val listed = "\n" + entries.join("\n") + "\n"
+        val meta_files = if listed.contains("\n" + _SPOOL_META_FILE + "\n"): 1 else: 0
+        val count = listed.split(".sdn\n").len() - 1 - meta_files
+        if count != self.known_count.value:
+            var bytes = 0
+            for entry in entries:
+                if entry.ends_with(".sdn") and entry != _SPOOL_META_FILE:
+                    if not self.sizes.contains_key(entry):
+                        val size = file_size(self.config.spool_dir + "/" + entry)
+                        self.sizes[entry] = if size > 0: size else: 0
+                    bytes = bytes + self.sizes[entry]
+            self.known_count = IncidentCountV1(value: count)
+            self.known_bytes = IncidentBytesV1(value: bytes)
+        (count, self.known_bytes.value)
 
     me write_occurrence(record: IncidentRecordV1) -> Result<OccurrenceWriteOutcomeV1, text>:
         val occ_id = record.occurrence_id.value
@@ -268,13 +308,13 @@ pub class OccurrenceStoreV1:
                             self._record_drop(true)
                             return Err("existing occurrence corrupt: {reason}")
 
-        val current_stats = self.spool_stats_readonly()
-        if self.config.max_spool_files.value > 0 and current_stats.file_count.value >= self.config.max_spool_files.value:
+        val usage = self._usage()
+        if self.config.max_spool_files.value > 0 and usage.0 >= self.config.max_spool_files.value:
             self._record_drop(false)
             return Err("spool file quota reached ({self.config.max_spool_files.value})")
         if self.config.max_spool_bytes.value > 0:
             val max_bytes_cap = self.config.max_spool_bytes.value
-            val cur_bytes = current_stats.total_bytes.value
+            val cur_bytes = usage.1
             val enc_bytes = encoded.byte_len()
             if cur_bytes >= max_bytes_cap or enc_bytes > max_bytes_cap - cur_bytes:
                 self._record_drop(false)
@@ -286,12 +326,16 @@ pub class OccurrenceStoreV1:
 
         val staged = self.config.spool_dir + "/.tmp_" + occ_id + "_{getpid()}_{time_now_unix_micros()}"
         if not file_create_exclusive(staged, encoded):
+            val _cleanup = file_delete(staged)
             self._record_drop(true)
             return Err("failed to create staged occurrence file")
 
         match file_publish_noreplace(staged, dest):
             case Ok(published):
                 if published:
+                    self.sizes[occ_id + ".sdn"] = encoded.byte_len()
+                    self.known_count = IncidentCountV1(value: self.known_count.value + 1)
+                    self.known_bytes = IncidentBytesV1(value: self.known_bytes.value + encoded.byte_len())
                     return Ok(OccurrenceWriteOutcomeV1.Written)
                 val _cleanup = file_delete(staged)
                 # Destination appeared concurrently; check idempotency.
@@ -410,6 +454,61 @@ pub class OccurrenceStoreV1:
             total_valid: IncidentCountV1(value: total_valid),
             corrupt_count: IncidentCountV1(value: corrupt),
             stats: stats
+        )
+
+    fn occurrence_ids_readonly() -> [OccurrenceIdV1]:
+        """The ids of the spool files in name order; no file is opened."""
+        var ids: [OccurrenceIdV1] = []
+        for base in _spool_sdn_names(self.config.spool_dir):
+            val stem = base.substring(0, base.byte_len() - 4)
+            if _is_safe_id_stem(stem):
+                ids.push(OccurrenceIdV1(value: stem))
+        ids
+
+    fn list_page_readonly(after: text, limit: IncidentCountV1, max_bytes: IncidentBytesV1) -> OccurrenceReadPageV1:
+        """Read at most `limit` occurrences and about `max_bytes`, in the order of
+        their file names, starting behind the occurrence id `after`."""
+        val names = _spool_sdn_names(self.config.spool_dir)
+        var ids: [text] = []
+        for base in names:
+            ids.push(base.substring(0, base.byte_len() - 4))
+        val shown = secret_mask_v1(RedactRawText(body: ids.join("\n"))).body.split("\n")
+        val rec_cap = _effective_record_cap(self.config)
+        var records: [IncidentRecordV1] = []
+        var corrupt = 0
+        var unlisted = 0
+        var examined = 0
+        var bytes = 0
+        var last = ""
+        var next = ""
+        var i = 0
+        while i < names.len():
+            val base = names[i]
+            if not _is_safe_id_stem(ids[i]) or shown.len() != ids.len() or shown[i] != ids[i]:
+                unlisted = unlisted + 1
+            elif (after == "" or base > after + ".sdn") and next == "":
+                val path = self.config.spool_dir + "/" + base
+                val size = file_size(path)
+                if examined >= limit.value or (examined > 0 and size > 0 and bytes + size > max_bytes.value):
+                    next = last
+                else:
+                    examined = examined + 1
+                    last = ids[i]
+                    val raw = if size <= 0 or size > rec_cap: Err("size") else: file_read_regular_no_follow_bounded(path, rec_cap)
+                    match raw:
+                        case Err(_): corrupt = corrupt + 1
+                        case Ok(content):
+                            bytes = bytes + size
+                            match incident_decode_sdn_v1(content):
+                                case Err(_): corrupt = corrupt + 1
+                                case Ok(record): records.push(record)
+            i = i + 1
+        OccurrenceReadPageV1(
+            presence: if is_dir(self.config.spool_dir): SpoolPresenceV1.Present else: SpoolPresenceV1.Missing,
+            records: records,
+            corrupt_count: IncidentCountV1(value: corrupt),
+            unlisted_count: IncidentCountV1(value: unlisted),
+            next: next
         )
 
     fn get_occurrence_readonly(id: OccurrenceIdV1) -> OccurrenceReadOneStatusV1:

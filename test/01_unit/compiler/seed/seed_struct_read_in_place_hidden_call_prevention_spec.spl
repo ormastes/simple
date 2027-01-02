@@ -1,0 +1,216 @@
+# Prevention spec for seed_struct_read_in_place_across_hidden_call_2026-12-31
+#
+# Guards sibling hidden-call statements and plain scalar/struct guardrails across
+# interpreter and strict Cranelift JIT:
+# - array HOFs `filter`, `any`, `fold`, plus indirect callable containers (local, list, tuple)
+# - `Option.map`, `!=`, and wrapped `Some(k) == Some(k)` with custom `__eq__`
+# - custom property-style getter `k.dbl`, custom `k.len()`, and custom `k.to_text()`
+# - plain non-hidden operations (arithmetic, text interpolation/len, tuple `==`, default struct `==`/`contains`, enum `==`)
+
+use std.spec.{describe, it, expect}
+
+struct HidPrevS:
+    n: i64
+    name: text
+
+enum HidPrevKind:
+    A
+    B
+
+class HidPrevHold:
+    kind: HidPrevKind
+    o: HidPrevS?
+    s: HidPrevS
+    xs: [HidPrevS]
+
+var hid_prev_gh: HidPrevHold = HidPrevHold(
+    kind: HidPrevKind.A,
+    o: Some(HidPrevS(n: 3, name: "s3")),
+    s: HidPrevS(n: 3, name: "s3"),
+    xs: [HidPrevS(n: 3, name: "s3")]
+)
+var hid_prev_hits: i64 = 0
+
+fn hid_prev_reset():
+    hid_prev_hits = 0
+    hid_prev_gh = HidPrevHold(
+        kind: HidPrevKind.A,
+        o: Some(HidPrevS(n: 3, name: "s3")),
+        s: HidPrevS(n: 3, name: "s3"),
+        xs: [HidPrevS(n: 3, name: "s3")]
+    )
+
+fn hid_prev_hit():
+    hid_prev_hits = hid_prev_hits + 1
+    hid_prev_gh.o!.n = 100
+    hid_prev_gh.s.n = 100
+    hid_prev_gh.xs[0].n = 100
+
+struct HidPrevK:
+    k: i64
+
+impl HidPrevK:
+    fn to_text() -> text:
+        hid_prev_hit()
+        "K"
+
+    fn __eq__(o: HidPrevK) -> bool:
+        hid_prev_hit()
+        true
+
+    fn len() -> i64:
+        hid_prev_hit()
+        1
+
+    fn dbl() -> i64:
+        hid_prev_hit()
+        2
+
+fn hid_prev_bump(x: i64) -> i64:
+    hid_prev_hit()
+    x
+
+fn hid_prev_bumpb(x: i64) -> bool:
+    hid_prev_hit()
+    true
+
+fn hid_prev_add2(a: i64, b: i64) -> i64:
+    hid_prev_hit()
+    a + b
+
+fn hid_prev_field_filter(h: HidPrevHold, xs: [i64]) -> i64:
+    val m = h.s
+    val y = xs.filter(hid_prev_bumpb)
+    m.n + y.len() * 0
+
+fn hid_prev_elem_any(h: HidPrevHold, xs: [i64]) -> i64:
+    val m = h.xs[0]
+    val y = xs.any(hid_prev_bumpb)
+    m.n + (if y: 0 else: 100)
+
+fn hid_prev_for_fold(h: HidPrevHold, xs: [i64]) -> i64:
+    var t = 0
+    for m in h.xs:
+        val y = xs.fold(0, hid_prev_add2)
+        t = t + m.n + y * 0
+    t
+
+fn hid_prev_if_val_map_from_list(o: HidPrevS?, xs: [i64]) -> i64:
+    var t = 0
+    if val m = o:
+        val g = [hid_prev_bump]
+        val y = xs.map(g[0])
+        t = m.n + y.len() * 0
+    t
+
+fn hid_prev_is_some_map_from_tuple(o: HidPrevS?, xs: [i64]) -> i64:
+    var t = 0
+    if o.is_some():
+        val g = (hid_prev_bump, 1)
+        val y = xs.map(g.0)
+        t = o.n + y.len() * 0
+    t
+
+fn hid_prev_field_option_map(h: HidPrevHold, x: i64?) -> i64:
+    val m = h.s
+    val y = x.map(hid_prev_bump)
+    m.n + (if y.is_some(): 0 else: 100)
+
+fn hid_prev_elem_ne(h: HidPrevHold, k: HidPrevK) -> i64:
+    val m = h.xs[0]
+    val y = k != HidPrevK(k: 1)
+    m.n + (if y: 100 else: 0)
+
+fn hid_prev_for_option_eq(h: HidPrevHold, k: HidPrevK) -> i64:
+    var t = 0
+    for m in h.xs:
+        val y = Some(k) == Some(HidPrevK(k: 1))
+        t = t + m.n + (if y: 0 else: 100)
+    t
+
+fn hid_prev_if_val_getter(o: HidPrevS?, k: HidPrevK) -> i64:
+    var t = 0
+    if val m = o:
+        val y = k.dbl
+        t = m.n + y * 0
+    t
+
+fn hid_prev_field_own_len(h: HidPrevHold, k: HidPrevK) -> i64:
+    val m = h.s
+    val y = k.len()
+    m.n + y * 0
+
+fn hid_prev_for_to_text(h: HidPrevHold, k: HidPrevK) -> i64:
+    var t = 0
+    for m in h.xs:
+        val y = k.to_text()
+        t = t + m.n + y.len() * 0
+    t
+
+fn hid_prev_plain_guardrails(h: HidPrevHold, xs: [i64]) -> i64:
+    val m1 = h.s
+    val a = xs[0] + xs.len()
+    val b = "{xs[0]} a".len()
+    val c = (1, "a") == (1, "b")
+    val d = h.s == h.s
+    val e = h.xs.contains(h.s)
+    val f = HidPrevKind.A == h.kind
+    var loop_sum = 0
+    for m in h.xs:
+        val ok = (a == 3) and (b == 3) and (not c) and d and e and f
+        loop_sum = loop_sum + m.n + (if ok: 0 else: 100)
+    m1.n * 10 + loop_sum
+
+describe "Seed struct read in place across hidden call prevention":
+    it "protects struct reads across filter, any, fold, and indirect callable containers":
+        hid_prev_reset()
+        expect(hid_prev_field_filter(hid_prev_gh, [1, 2])).to_equal(3)
+        expect(hid_prev_hits).to_be_greater_than(0)
+        expect(hid_prev_gh.s.n).to_equal(100)
+
+        hid_prev_reset()
+        expect(hid_prev_elem_any(hid_prev_gh, [1, 2])).to_equal(3)
+        expect(hid_prev_hits).to_be_greater_than(0)
+
+        hid_prev_reset()
+        expect(hid_prev_for_fold(hid_prev_gh, [1, 2])).to_equal(3)
+        expect(hid_prev_hits).to_be_greater_than(0)
+
+        hid_prev_reset()
+        expect(hid_prev_if_val_map_from_list(hid_prev_gh.o, [1, 2])).to_equal(3)
+        expect(hid_prev_hits).to_be_greater_than(0)
+
+        hid_prev_reset()
+        expect(hid_prev_is_some_map_from_tuple(hid_prev_gh.o, [1, 2])).to_equal(3)
+        expect(hid_prev_hits).to_be_greater_than(0)
+
+    it "protects struct reads across Option.map and custom != / Some(k) == Some(k)":
+        hid_prev_reset()
+        expect(hid_prev_field_option_map(hid_prev_gh, Some(1))).to_equal(3)
+        expect(hid_prev_hits).to_equal(1)
+
+        hid_prev_reset()
+        expect(hid_prev_elem_ne(hid_prev_gh, HidPrevK(k: 1))).to_equal(3)
+        expect(hid_prev_hits).to_equal(1)
+
+        hid_prev_reset()
+        expect(hid_prev_for_option_eq(hid_prev_gh, HidPrevK(k: 1))).to_equal(3)
+        expect(hid_prev_hits).to_equal(1)
+
+    it "protects struct reads across custom property getter, len(), and to_text()":
+        hid_prev_reset()
+        expect(hid_prev_if_val_getter(hid_prev_gh.o, HidPrevK(k: 1))).to_equal(3)
+        expect(hid_prev_hits).to_equal(1)
+
+        hid_prev_reset()
+        expect(hid_prev_field_own_len(hid_prev_gh, HidPrevK(k: 1))).to_equal(3)
+        expect(hid_prev_hits).to_equal(1)
+
+        hid_prev_reset()
+        expect(hid_prev_for_to_text(hid_prev_gh, HidPrevK(k: 1))).to_equal(3)
+        expect(hid_prev_hits).to_equal(1)
+
+    it "preserves exact values on plain non-hidden scalar, text, tuple, struct, and enum operations":
+        hid_prev_reset()
+        expect(hid_prev_plain_guardrails(hid_prev_gh, [1, 2])).to_equal(33)
+        expect(hid_prev_hits).to_equal(0)

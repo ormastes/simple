@@ -1,0 +1,218 @@
+"""`f(&G)` and `f(&mut G)` with a module variable `G`, in native code.
+
+The callee must get what it gets for a local variable. It got the address of the
+variable's slot; the slot of a record, list, text or dictionary holds only the
+handle, so the callee read and wrote the handle and the memory after the slot.
+Bug: native_lent_module_variable_slot_address_2027-01-02"""
+use std.spec.*
+use test.helpers.native_program_run.{native_program_output}
+
+val RECORDS = r"""
+struct Rec:
+    n: i64
+    xs: [i64]
+class Box:
+    k: i64
+impl Box:
+    fn lift(r: &mut Rec):
+        r.n = r.n + self.k
+        r.xs.push(self.k)
+    fn add(n: &mut i64):
+        n = n + self.k
+    fn twice(n: &i64) -> i64: n * 2
+var state = Rec(n: 1, xs: [1])
+var other = Rec(n: 100, xs: [])
+var count = 3
+var ratio = 1.5
+var words = ["a"]
+var ages = {"a": 1}
+var name = "n"
+val LIMIT = 40
+val LABEL = "label"
+var held = Box(k: 2)
+fn bump(r: &mut Rec):
+    r.n = r.n + 5
+    r.xs.push(9)
+fn both(a: &mut Rec, b: &mut Rec):
+    a.n = b.n + 1
+    b.n = a.n + 1
+fn direct(r: &mut Rec) -> i64:
+    r.n = r.n + 1
+    state.n + r.n
+fn inc(n: &mut i64):
+    n = n + 1
+fn halve(x: &mut f64):
+    x = x / 2.0
+fn twice(n: &i64) -> i64: n * 2
+fn size(t: &text) -> i64: t.len()
+fn more(ws: &mut [text]):
+    ws.push("b")
+fn age(d: &mut Dict<text, i64>):
+    d["b"] = 2
+fn sum(r: &Rec) -> i64:
+    var s = r.n
+    for x in r.xs:
+        s = s + x
+    s
+fn kk(b: &Box) -> i64: b.k
+fn main():
+    bump(&mut state)
+    print "record {state.n} {state.xs}"
+    val r = &mut state
+    bump(r)
+    print "named reference {state.n} {state.xs}"
+    both(&mut state, &mut other)
+    print "two {state.n} {other.n}"
+    print "direct {direct(&mut state)}"
+    bump(r: &mut other)
+    print "named argument {other.n} {other.xs}"
+    held.lift(&mut state)
+    print "method {state.n} {state.xs}"
+    held.add(&mut count)
+    print "method number {count} {held.twice(&count)}"
+    inc(&mut count)
+    inc(n: &mut count)
+    print "number {count} {twice(&count)} {twice(n: &count)}"
+    halve(&mut ratio)
+    print "float {ratio}"
+    more(&mut words)
+    age(&mut ages)
+    print "list {words} dict {ages.len()} {ages["b"]}"
+    print "constants {twice(&LIMIT)} {size(&LABEL)} {size(&name)}"
+    print "shared {sum(&state)} {kk(&held)}"
+    val lbl1 = &LABEL
+    val lbl2 = &LABEL
+    inc(&mut state.n)
+    inc(&mut state.xs[0])
+    inc(&mut ages["b"])
+    (&mut count).inc()
+    (&mut state.n).inc()
+    print "places {size(lbl1)} {size(lbl2)} {state.n} {state.xs[0]} {ages["b"]} {count} {(&count).twice()}"
+"""
+
+val KINDS = r"""
+struct Rec:
+    n: i64
+class Node:
+    n: i64
+enum Shape:
+    Dot
+    Circle(i64)
+struct Ten:
+    k: i64
+trait Adds:
+    fn add(r: &mut Rec)
+    fn plus(n: &mut i64)
+    fn read(n: &i64) -> i64
+impl Adds for Ten:
+    fn add(r: &mut Rec):
+        r.n = r.n + self.k
+    fn plus(n: &mut i64):
+        n = n + self.k
+    fn read(n: &i64) -> i64: n + self.k
+var rec: Rec = Rec(n: 1)
+var node: Node = Node(n: 1)
+var shape: Shape = Shape.Circle(4)
+var maybe: i64? = Some(6)
+var maybe_rec: Rec? = Some(Rec(n: 7))
+var flag: bool = false
+var number: i64 = 1
+fn edit(r: &mut Rec):
+    r.n = r.n + 5
+fn nest(r: &mut Rec):
+    edit(&mut r)
+    edit(r)
+fn put(r: &mut Rec):
+    r = Rec(n: 50)
+fn grow(c: &mut Node):
+    c.n = c.n + 1
+fn flip(b: &mut bool):
+    b = not b
+fn set(n: &mut i64):
+    n = 50
+fn radius(s: &Shape) -> i64:
+    match s:
+        case Shape.Dot: 0
+        case Shape.Circle(r): r
+fn number_of(m: &i64?) -> i64: m ?? -7
+fn count(m: Rec?) -> i64:
+    if val r = m: r.n else: -7
+fn rec_of(m: &Rec?) -> i64: count(m)
+fn main():
+    edit(&mut rec)
+    edit(rec)
+    print "field {rec.n}"
+    nest(&mut rec)
+    print "nested {rec.n}"
+    put(&mut rec)
+    print "replaced {rec.n}"
+    put(rec)
+    edit(&mut rec)
+    print "after that {rec.n}"
+    grow(&mut node)
+    print "class {node.n}"
+    print "enum {radius(&shape)} optional {number_of(&maybe)} {rec_of(&maybe_rec)}"
+    flip(&mut flag)
+    set(&mut number)
+    print "bool {flag} number {number}"
+    val t: Adds = Ten(k: 10)
+    t.add(&mut rec)
+    t.plus(&mut number)
+    print "trait {rec.n} {number} {t.read(&number)}"
+"""
+
+val UFCS_REF_EDGE_CASES = r"""
+var count = 10
+var idx_calls = 0
+var xs = [10, 20, 30]
+fn next_idx() -> i64:
+    val cur = idx_calls
+    idx_calls = idx_calls + 1
+    cur
+fn inc(n: &mut i64):
+    n = n + 1
+fn inc_by(n: &mut i64, delta: i64):
+    n = n + delta
+fn bump_scalar(n: &mut i64):
+    n = n + 100
+fn twice(n: &i64) -> i64:
+    n * 2
+fn main():
+    count.inc_by(3)
+    print "wb5_by {count}"
+    val p: &i64 = &count
+    val q: &mut i64 = &mut count
+    q.inc()
+    q.inc_by(4)
+    print "ref_locals {p.twice()} {count}"
+    val d0 = (&xs[next_idx()]).twice()
+    print "once_ref {d0} {idx_calls} {xs}"
+    xs[next_idx()].bump_scalar()
+    print "once_mut_place {idx_calls} {xs}"
+    (&mut xs[next_idx()]).inc()
+    print "once_mut_ref {idx_calls} {xs}"
+"""
+
+val UFCS_WB5_ALLOWLIST = r"""
+var count = 5
+fn inc(n: &mut i64, delta: i64):
+    n = n + delta
+fn main():
+    count.inc(3)
+    print "wb5_inc {count}"
+"""
+
+describe "a lent module variable in native code":
+    it "changes and reads records, lists, dictionaries and numbers of the module":
+        expect(native_program_output(RECORDS, "lent_module_records")).to_equal(
+            "record 6 [1, 9]\nnamed reference 11 [1, 9, 9]\ntwo 101 102\ndirect 204\n" +
+            "named argument 107 [9]\nmethod 104 [1, 9, 9, 2]\nmethod number 5 10\nnumber 7 14 14\nfloat 0.75\n" +
+            "list [a, b] dict 2 2\nconstants 80 5 1\nshared 125 2\nplaces 5 5 106 2 3 8 16\n")
+    it "replaces a record, and lends classes, enums and optionals":
+        expect(native_program_output(KINDS, "lent_module_kinds")).to_equal(
+            "field 11\nnested 21\nreplaced 50\nafter that 55\nclass 2\nenum 4 optional 6 7\nbool true number 50\ntrait 65 60 70\n")
+    it "handles wb_kind 5 multi-arg UFCS, non-Unary Ref locals, and single-eval place receivers":
+        expect(native_program_output(UFCS_REF_EDGE_CASES, "lent_module_ufcs_ref_edges")).to_equal(
+            "wb5_by 13\nref_locals 36 18\nonce_ref 20 1 [10, 20, 30]\nonce_mut_place 2 [10, 120, 30]\nonce_mut_ref 3 [10, 120, 31]\n")
+        expect(native_program_output(UFCS_WB5_ALLOWLIST, "lent_module_ufcs_wb5_inc")).to_equal(
+            "wb5_inc 8\n")

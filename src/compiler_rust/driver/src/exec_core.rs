@@ -2078,6 +2078,7 @@ fn reject_static_type_errors_in_interpreted_code(items: &[simple_parser::ast::No
             let message = e.to_string();
             if matches!(e, simple_compiler::hir::LowerError::CallableResultMismatch(_))
                 || message.contains(simple_compiler::hir::OPTION_VS_BARE_EQ_MARKER)
+                || message.contains(simple_compiler::hir::NAMED_ARG_FUNCTION_VALUE_MARKER)
                 || (message.contains(simple_compiler::hir::LOWERING_TYPE_ERROR_TAG)
                     && ((message.contains("literal") && message.contains("out of range for"))
                         || message.contains("E-OPTION-UNGUARDED-ASSIGN")
@@ -2524,7 +2525,9 @@ fn jit_failure_must_propagate(jit_err: &str, strict_all: bool) -> bool {
         || jit_err.contains("error[SPL-PAT-001]")
         || jit_err.contains("E-MATCH-LITERAL-KIND")
         || jit_err.contains(simple_compiler::hir::LOWERING_TYPE_ERROR_TAG)
+        || jit_err.contains(simple_compiler::hir::NAMED_ARG_FUNCTION_VALUE_MARKER)
         || jit_err.contains(simple_compiler::interpreter::UNLISTED_SELECTIVE_IMPORT_TAG)
+        || jit_err.contains(simple_compiler::interpreter::AMBIGUOUS_PRIVATE_GLOBAL_MARKER)
         || is_private_fn_visibility_error(jit_err)
 }
 
@@ -2619,7 +2622,9 @@ fn jit_strict_fallback_error_for(kind: &str, err: &impl std::fmt::Display, path:
     };
     let msg = format!("{err}");
 
-    if msg.contains(simple_compiler::interpreter::UNLISTED_SELECTIVE_IMPORT_TAG) {
+    if msg.contains(simple_compiler::interpreter::UNLISTED_SELECTIVE_IMPORT_TAG)
+        || msg.contains(simple_compiler::interpreter::AMBIGUOUS_PRIVATE_GLOBAL_MARKER)
+    {
         return format!("{kind}: {msg}{where_}");
     }
 

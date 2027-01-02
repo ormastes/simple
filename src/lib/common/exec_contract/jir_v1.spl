@@ -350,102 +350,107 @@ fn _jir_is_reserved(op: i64) -> bool:
 
 # --- encoder ----------------------------------------------------------------
 
-fn _jir_put(bytes: [u8], value: i64, width: i64) -> [u8]:
-    var output = bytes
+# Everything below appends to one buffer in place. Returning a grown copy
+# instead leaves one dead buffer per field, which a compiled host never frees.
+fn _jir_put(mut bytes: [u8], value: i64, width: i64):
     var index = 0
     while index < width:
-        output.push(((value >> (index * 8)) & 255) as u8)
+        bytes.push(((value >> (index * 8)) & 255) as u8)
         index = index + 1
-    output
 
-fn _jir_append(bytes: [u8], more: [u8]) -> [u8]:
-    var output = bytes
+fn _jir_append(mut bytes: [u8], more: [u8]):
     for byte in more:
-        output.push(byte)
-    output
+        bytes.push(byte)
 
-fn _jir_encode_inst(bytes: [u8], inst: JirInst) -> [u8]:
-    var output = _jir_put(bytes, inst.op, 1)
+fn _jir_encode_inst(mut output: [u8], inst: JirInst):
+    _jir_put(output, inst.op, 1)
     if inst.op == JIR_OP_CALL or inst.op == JIR_OP_HOST_CALL:
         if inst.dst >= 0:
-            output = _jir_put(output, 1, 1)
-            output = _jir_put(output, inst.dst, 4)
+            _jir_put(output, 1, 1)
+            _jir_put(output, inst.dst, 4)
         else:
-            output = _jir_put(output, 0, 1)
-        output = _jir_put(output, inst.a, 4)
-        output = _jir_put(output, inst.args.len(), 4)
+            _jir_put(output, 0, 1)
+        _jir_put(output, inst.a, 4)
+        _jir_put(output, inst.args.len(), 4)
         for arg in inst.args:
-            output = _jir_put(output, arg, 4)
-        return output
+            _jir_put(output, arg, 4)
+        return
     if _jir_is_store(inst.op):
-        output = _jir_put(output, inst.a, 4)
-        output = _jir_put(output, inst.b, 4)
-        return _jir_put(output, inst.imm, 4)
-    output = _jir_put(output, inst.dst, 4)
+        _jir_put(output, inst.a, 4)
+        _jir_put(output, inst.b, 4)
+        _jir_put(output, inst.imm, 4)
+        return
+    _jir_put(output, inst.dst, 4)
     if inst.op == JIR_OP_MEMORY_SIZE:
-        return output
+        return
     if inst.op == JIR_OP_CONST_I32:
-        return _jir_put(output, inst.imm, 4)
+        _jir_put(output, inst.imm, 4)
+        return
     if inst.op == JIR_OP_CONST_I64 or inst.op == JIR_OP_CONST_F64:
-        return _jir_put(output, inst.imm, 8)
+        _jir_put(output, inst.imm, 8)
+        return
     if inst.op == JIR_OP_CONST_BOOL:
-        return _jir_put(output, inst.imm, 1)
-    output = _jir_put(output, inst.a, 4)
+        _jir_put(output, inst.imm, 1)
+        return
+    _jir_put(output, inst.a, 4)
     if inst.op == JIR_OP_COPY or _jir_is_unary_conversion(inst.op):
-        return output
+        return
     if _jir_is_load(inst.op):
-        return _jir_put(output, inst.imm, 4)
-    output = _jir_put(output, inst.b, 4)
+        _jir_put(output, inst.imm, 4)
+        return
+    _jir_put(output, inst.b, 4)
     if inst.op == JIR_OP_SELECT:
-        return _jir_put(output, inst.imm, 4)
-    output
+        _jir_put(output, inst.imm, 4)
 
-fn _jir_encode_term(bytes: [u8], term: JirTerminator) -> [u8]:
-    var output = _jir_put(bytes, term.tag, 1)
+fn _jir_encode_term(mut output: [u8], term: JirTerminator):
+    _jir_put(output, term.tag, 1)
     if term.tag == JIR_TERM_RET:
-        output = _jir_put(output, term.code, 1)
+        _jir_put(output, term.code, 1)
         if term.code == 1:
-            output = _jir_put(output, term.reg, 4)
-        return output
+            _jir_put(output, term.reg, 4)
+        return
     if term.tag == JIR_TERM_JUMP:
-        return _jir_put(output, term.target, 4)
+        _jir_put(output, term.target, 4)
+        return
     if term.tag == JIR_TERM_BRANCH:
-        output = _jir_put(output, term.reg, 4)
-        output = _jir_put(output, term.target, 4)
-        return _jir_put(output, term.other, 4)
+        _jir_put(output, term.reg, 4)
+        _jir_put(output, term.target, 4)
+        _jir_put(output, term.other, 4)
+        return
     if term.tag == JIR_TERM_SWITCH:
-        output = _jir_put(output, term.reg, 4)
-        output = _jir_put(output, term.case_values.len(), 4)
+        _jir_put(output, term.reg, 4)
+        _jir_put(output, term.case_values.len(), 4)
         for index in 0..term.case_values.len():
-            output = _jir_put(output, term.case_values[index], 8)
-            output = _jir_put(output, term.case_blocks[index], 4)
-        return _jir_put(output, term.target, 4)
+            _jir_put(output, term.case_values[index], 8)
+            _jir_put(output, term.case_blocks[index], 4)
+        _jir_put(output, term.target, 4)
+        return
     _jir_put(output, term.code, 4)
 
 fn _jir_types_payload(module: JirModule) -> [u8]:
     var payload: [u8] = []
-    payload = _jir_put(payload, module.signatures.len(), 4)
+    _jir_put(payload, module.signatures.len(), 4)
     for signature in module.signatures:
-        payload = _jir_put(payload, signature.params.len(), 4)
+        _jir_put(payload, signature.params.len(), 4)
         for code in signature.params:
-            payload = _jir_put(payload, code, 1)
-        payload = _jir_put(payload, signature.result, 1)
+            _jir_put(payload, code, 1)
+        _jir_put(payload, signature.result, 1)
     payload
 
 fn _jir_functions_payload(module: JirModule) -> [u8]:
     var payload: [u8] = []
-    payload = _jir_put(payload, module.functions.len(), 4)
+    _jir_put(payload, module.functions.len(), 4)
     for function in module.functions:
-        payload = _jir_put(payload, function.signature, 4)
-        payload = _jir_put(payload, function.locals.len(), 4)
+        _jir_put(payload, function.signature, 4)
+        _jir_put(payload, function.locals.len(), 4)
         for code in function.locals:
-            payload = _jir_put(payload, code, 1)
-        payload = _jir_put(payload, function.blocks.len(), 4)
+            _jir_put(payload, code, 1)
+        _jir_put(payload, function.blocks.len(), 4)
         for block in function.blocks:
-            payload = _jir_put(payload, block.insts.len(), 4)
+            _jir_put(payload, block.insts.len(), 4)
             for inst in block.insts:
-                payload = _jir_encode_inst(payload, inst)
-            payload = _jir_encode_term(payload, block.term)
+                _jir_encode_inst(payload, inst)
+            _jir_encode_term(payload, block.term)
     payload
 
 fn _jir_wants_evidence(module: JirModule) -> bool:
@@ -455,34 +460,34 @@ fn _jir_wants_evidence(module: JirModule) -> bool:
 
 fn _jir_evidence_payload(module: JirModule) -> [u8]:
     var payload: [u8] = []
-    payload = _jir_put(payload, module.functions.len(), 4)
+    _jir_put(payload, module.functions.len(), 4)
     for function in module.functions:
         if function.entry_counter:
-            payload = _jir_put(payload, JIR_EVIDENCE_ENTRY_COUNTER, 1)
+            _jir_put(payload, JIR_EVIDENCE_ENTRY_COUNTER, 1)
         else:
-            payload = _jir_put(payload, 0, 1)
+            _jir_put(payload, 0, 1)
     payload
 
-fn _jir_section(body: [u8], id: i64, payload: [u8]) -> [u8]:
-    var output = _jir_put(body, id, 4)
-    output = _jir_put(output, payload.len(), 4)
-    _jir_append(output, payload)
+fn _jir_section(mut body: [u8], id: i64, payload: [u8]):
+    _jir_put(body, id, 4)
+    _jir_put(body, payload.len(), 4)
+    _jir_append(body, payload)
 
 fn _jir_imports_payload(imports: [JirImport]) -> [u8]:
     var payload: [u8] = []
-    payload = _jir_put(payload, imports.len(), 4)
+    _jir_put(payload, imports.len(), 4)
     for imp in imports:
-        payload = _jir_put(payload, imp.op_id, 4)
-        payload = _jir_put(payload, imp.signature, 4)
-        payload = _jir_put(payload, imp.effects, 4)
+        _jir_put(payload, imp.op_id, 4)
+        _jir_put(payload, imp.signature, 4)
+        _jir_put(payload, imp.effects, 4)
     payload
 
 fn _jir_memories_payload(memories: [JirMemory]) -> [u8]:
     var payload: [u8] = []
-    payload = _jir_put(payload, memories.len(), 4)
+    _jir_put(payload, memories.len(), 4)
     for memory in memories:
-        payload = _jir_put(payload, memory.min_pages, 4)
-        payload = _jir_put(payload, memory.max_pages, 4)
+        _jir_put(payload, memory.min_pages, 4)
+        _jir_put(payload, memory.max_pages, 4)
     payload
 
 # Encode a module with an optional imports section.
@@ -493,26 +498,27 @@ pub fn jir_encode_with_imports(module: JirModule, imports: [JirImport]) -> [u8]:
 pub fn jir_encode_with_memory(module: JirModule, imports: [JirImport], memories: [JirMemory]) -> [u8]:
     var body: [u8] = []
     var section_count = 2
-    body = _jir_section(body, JIR_SECTION_TYPES, _jir_types_payload(module))
+    _jir_section(body, JIR_SECTION_TYPES, _jir_types_payload(module))
     if imports.len() > 0:
-        body = _jir_section(body, JIR_SECTION_IMPORTS, _jir_imports_payload(imports))
+        _jir_section(body, JIR_SECTION_IMPORTS, _jir_imports_payload(imports))
         section_count = section_count + 1
     if memories.len() > 0:
-        body = _jir_section(body, JIR_SECTION_MEMORIES, _jir_memories_payload(memories))
+        _jir_section(body, JIR_SECTION_MEMORIES, _jir_memories_payload(memories))
         section_count = section_count + 1
-    body = _jir_section(body, JIR_SECTION_FUNCTIONS, _jir_functions_payload(module))
+    _jir_section(body, JIR_SECTION_FUNCTIONS, _jir_functions_payload(module))
     if _jir_wants_evidence(module):
-        body = _jir_section(body, JIR_SECTION_EVIDENCE, _jir_evidence_payload(module))
+        _jir_section(body, JIR_SECTION_EVIDENCE, _jir_evidence_payload(module))
         section_count = section_count + 1
     var output: [u8] = [0x53u8, 0x4Au8, 0x49u8, 0x52u8]
-    output = _jir_put(output, JIR_VERSION, 4)
-    output = _jir_put(output, module.language, 4)
-    output = _jir_put(output, module.semantic_version, 4)
-    output = _jir_put(output, module.target_id, 8)
-    output = _jir_put(output, module.host_abi_id, 8)
-    output = _jir_put(output, section_count, 4)
-    output = _jir_put(output, JIR_HEADER_LEN + body.len(), 4)
+    _jir_put(output, JIR_VERSION, 4)
+    _jir_put(output, module.language, 4)
+    _jir_put(output, module.semantic_version, 4)
+    _jir_put(output, module.target_id, 8)
+    _jir_put(output, module.host_abi_id, 8)
+    _jir_put(output, section_count, 4)
+    _jir_put(output, JIR_HEADER_LEN + body.len(), 4)
     _jir_append(output, body)
+    output
 
 # Encode a module. The evidence section is written only when some function
 # asks for an entry counter. Encoding does not validate: call `jir_validate`.
@@ -522,17 +528,19 @@ pub fn jir_encode(module: JirModule) -> [u8]:
 # Limits blob of the seed entry: four little-endian u32.
 pub fn jir_encode_limits(limits: JirLimits) -> [u8]:
     var output: [u8] = []
-    output = _jir_put(output, limits.max_functions, 4)
-    output = _jir_put(output, limits.max_blocks, 4)
-    output = _jir_put(output, limits.max_instructions, 4)
+    _jir_put(output, limits.max_functions, 4)
+    _jir_put(output, limits.max_blocks, 4)
+    _jir_put(output, limits.max_instructions, 4)
     _jir_put(output, limits.max_registers, 4)
+    output
 
 # Typed call descriptor of a signature: parameter kinds, then the result kind.
 pub fn jir_call_descriptor(signature: JirSignature) -> [u8]:
     var output: [u8] = []
     for code in signature.params:
-        output = _jir_put(output, code, 1)
+        _jir_put(output, code, 1)
     _jir_put(output, signature.result, 1)
+    output
 
 # --- validator --------------------------------------------------------------
 

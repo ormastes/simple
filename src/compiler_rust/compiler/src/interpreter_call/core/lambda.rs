@@ -60,7 +60,7 @@ fn exec_lambda_impl(
     enums: &Enums,
     impl_methods: &ImplMethods,
 ) -> Result<Value, CompileError> {
-    use super::super::block_execution::exec_block_closure_into;
+    use super::super::block_execution::exec_block_closure_into_with_return_type;
     use super::function_exec::{
         mark_nodes_locals, publish_and_repoint, refresh_live_bound_globals, sync_live_bound_globals,
     };
@@ -121,6 +121,7 @@ fn exec_lambda_impl(
             let val = match params.default_of(i) {
                 Some(default) => crate::interpreter::interpreter_helpers::eval_lambda_body(
                     default,
+                    None,
                     &mut local_env,
                     functions,
                     classes,
@@ -132,14 +133,23 @@ fn exec_lambda_impl(
             local_env.insert(param.clone(), val);
         }
     }
-    let _lambda_return_guard = crate::interpreter::push_current_fn_return_type(None);
-    let _lambda_expected_guard = crate::interpreter::push_expected_target_type(None);
+    let return_type = params.return_type();
+    let _lambda_return_guard = crate::interpreter::push_current_fn_return_type(return_type.cloned());
+    let _lambda_expected_guard = crate::interpreter::push_expected_target_type(return_type.cloned());
     let result = if let Expr::DoBlock(nodes) = body {
         mark_nodes_locals(nodes, &mut local_env);
         // Run the block against local_env in place (same statement semantics as the
         // clone-isolated wrapper) so a `me`-method's mutation to an object argument
         // is observable for write-back below.
-        match exec_block_closure_into(nodes, &mut local_env, functions, classes, enums, impl_methods) {
+        match exec_block_closure_into_with_return_type(
+            nodes,
+            &mut local_env,
+            functions,
+            classes,
+            enums,
+            impl_methods,
+            return_type.cloned(),
+        ) {
             // A `return` inside this lambda's block body (bug #188b) exits THIS
             // lambda call, yielding the returned value as the call's result — it
             // must not escape further as an error. See `CompileError::BlockReturn`.
@@ -153,6 +163,9 @@ fn exec_lambda_impl(
             other => other,
         }
     };
+    let result = result.map(|val| {
+        crate::interpreter::interpreter_helpers::convert_lambda_return_value(val, return_type)
+    });
     drop(_lambda_expected_guard);
     drop(_lambda_return_guard);
     drop(closure_origin);

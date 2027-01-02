@@ -26,11 +26,13 @@ fn run_jit_no_fallback(source: &str) -> i64 {
         Ok(m) => m,
         Err(e) => panic!("MIR lowering failed (JIT would fall back to the interpreter): {e}"),
     };
+    // `main` returns a C `int` (todo 1135), so a wider result comes from `result`.
+    let entry = if source.contains("fn result() -> i64:") { "result" } else { "main" };
     let mut jit = JitCompiler::new_static().expect("static Cranelift JIT");
     if let Err(e) = jit.compile_module(&mir_module) {
         panic!("JIT compile failed (would fall back to the interpreter): {e}");
     }
-    unsafe { jit.call_i64_void("main").expect("main must execute under the JIT") }
+    unsafe { jit.call_i64_void(entry).expect("main must execute under the JIT") }
 }
 
 /// The original incident shape: a nested fn inside a method of an `impl` block.
@@ -86,7 +88,7 @@ impl EngineColor:
             i
         Rgba8(r: clamp_f(self.r), g: clamp_f(self.g), b: clamp_f(self.b), a: clamp_f(self.a))
 
-fn main() -> i64:
+fn result() -> i64:
     val c = EngineColor(r: 1.0, g: 0.5, b: -1.0, a: 2.0)
     val p = c.to_rgba8()
     p.r * 1000000000 + p.g * 1000000 + p.b * 1000 + p.a

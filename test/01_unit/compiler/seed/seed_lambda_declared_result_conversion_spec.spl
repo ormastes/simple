@@ -1,0 +1,106 @@
+# Reproducer and prevention spec for seed_lambda_declared_result_refused_2026-12-31.
+#
+# A lambda that declares its result (`fn(x: i64) -> u8: 7`) takes the value a
+# named function with that result takes. Since #22711 the seed refused every
+# such value whose own type was not exactly the declared one (E1003), and the
+# default JIT stops at E1003 without the interpreter.
+#
+# A spec file is interpreted, and the interpreter was always right here, so
+# each program runs in a child process: `simple run` in the interpreter and in
+# the strict JIT, which cannot fall back.
+
+use std.spec.{describe, it, expect}
+use std.io.{process_run, env_get}
+use std.io_runtime.{file_write}
+
+fn simple_binary() -> text:
+    for name in ["SIMPLE_BIN", "SIMPLE_BINARY", "SIMPLE_RUNTIME", "SIMPLE_TEST_BINARY"]:
+        val path = env_get(name) ?? ""
+        if path != "":
+            return path
+    "bin/simple"
+
+fn run_child(mode: text, path: text) -> (text, text, i64):
+    process_run("/bin/sh", ["-c", "{mode} SIMPLE_JIT_SCRIPT_ENTRY=1 '{simple_binary()}' run '{path}'"])
+
+val STRICT_JIT = "SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1 SIMPLE_JIT_STRICT_ALL=1"
+
+fn refusal(name: text, lambda: text) -> text:
+    val path = "build/lambda_declared_result_{name}.spl"
+    expect(file_write(path, "struct P:\n    x: i64\n\nstruct Q:\n    s: text\n\nstruct G<T>:\n    v: T\n\nfn ok<T>(x: T) -> Result<T, text>: Ok(x)\n\nfn er<T>(x: T) -> Result<i64, T>: Err(x)\n\nfn main():\n    val f = {lambda}\n    print \"ran\"\n\nmain()\n")).to_equal(true)
+    val (out, err, code) = run_child(STRICT_JIT, path)
+    expect(code != 0).to_equal(true)
+    expect(out.contains("ran")).to_equal(false)
+    out + err
+
+describe "Seed lambda with a declared result":
+    it "gives the same converted values in the interpreter and the strict JIT":
+        val path = "test/fixtures/repro/lambda_declared_result/accepted.spl"
+        val expected = [
+            "u64 7",
+            "f64 true",
+            "f64 variable true",
+            "i64? 3 0",
+            "f64? true",
+            "P? 4",
+            "C? true",
+            "text? a",
+            "bool? true false",
+            "return true true",
+            "return i64? 2 -1",
+            "field 0 6",
+            "passed 7 5 2 2",
+            "panic at the end true 1"
+        ].join("\n")
+        val (interpreted, _, _) = run_child("SIMPLE_EXECUTION_MODE=interpret", path)
+        expect(interpreted).to_contain(expected)
+        val (compiled, _, code) = run_child(STRICT_JIT, path)
+        expect(compiled).to_contain(expected)
+        expect(code).to_equal(0)
+
+    it "runs a narrow result in the default mode, which stops at E1003":
+        for mode in ["interpret", "jit"]:
+            val (out, _, code) = run_child("SIMPLE_EXECUTION_MODE={mode}", "test/fixtures/repro/lambda_declared_result/narrow.spl")
+            expect(out).to_contain("narrow 7 7 true 9 8 0 7")
+            expect(code).to_equal(0)
+
+    it "takes a value whose type arguments are open":
+        val path = "test/fixtures/repro/lambda_declared_result/generic.spl"
+        val expected = ["result 6", "struct 6", "list 6", "dict 6", "pair 6", "literal 0.5", "floats 1.5 1.5 1.5 1.5"].join("\n")
+        val (interpreted, _, _) = run_child("SIMPLE_EXECUTION_MODE=interpret", path)
+        expect(interpreted).to_contain(expected)
+        val (compiled, _, code) = run_child(STRICT_JIT, path)
+        expect(compiled).to_contain(expected)
+        expect(code).to_equal(0)
+
+    it "still refuses other type arguments":
+        expect(refusal("result_arg", "fn(x: Result<i64, text>) -> Result<text, text>: x")).to_contain("E1003")
+        expect(refusal("result_error", "fn(x: Result<i64, i64>) -> Result<i64, text>: x")).to_contain("E1003")
+        expect(refusal("struct_arg", "fn(x: G<i64>) -> G<text>: x")).to_contain("E1003")
+        expect(refusal("list_arg", "fn(x: [i64]) -> [f64]: x")).to_contain("E1003")
+        expect(refusal("dict_arg", "fn(x: Dict<text, i64>) -> Dict<text, f64>: x")).to_contain("E1003")
+        expect(refusal("tuple_arg", "fn(x: (i64, i64)) -> (i64, f64): x")).to_contain("E1003")
+        expect(refusal("function_arg", "fn(x: fn(i64) -> i64) -> fn(i64) -> f64: x")).to_contain("E1003")
+        expect(refusal("result_struct", "fn(x: Result<Q, text>) -> Result<P, text>: x")).to_contain("E1003")
+        expect(refusal("struct_struct", "fn(x: G<Q>) -> G<P>: x")).to_contain("E1003")
+        expect(refusal("list_optional", "fn(x: [i64]) -> [i64?]: x")).to_contain("E1003")
+        expect(refusal("tuple_length", "fn(x: Result<(i64, i64, i64), text>) -> Result<(i64, i64), text>: x")).to_contain("E1003")
+        expect(refusal("open_float_payload", "fn(x: f64) -> Result<f64, text>: ok(x)")).to_contain("E1003")
+        expect(refusal("open_float_error", "fn(x: f64) -> Result<i64, f64>: er(x)")).to_contain("E1003")
+        expect(refusal("open_float_nested", "fn(x: f64) -> G<Result<f64, text>>: G(v: ok(x))")).to_contain("E1003")
+        expect(refusal("struct_literal", "fn(x: i64) -> G<text>: G(v: x)")).to_contain("E1003")
+        expect(refusal("function_length", "fn(x: G<fn(i64, i64) -> i64>) -> G<fn(i64) -> i64>: x")).to_contain("E1003")
+
+    it "still refuses a value of another type":
+        expect(refusal("text", "fn(x: i64) -> i64: \"a\"")).to_contain("E1003")
+        expect(refusal("number", "fn(x: i64) -> text: 1")).to_contain("E1003")
+        expect(refusal("payload", "fn(x: i64) -> i64?: \"bad\"")).to_contain("E1003")
+        expect(refusal("struct", "fn(x: i64) -> i64: P(x: 1)")).to_contain("E1003")
+        expect(refusal("return", "fn(x: i64) -> i64:\n        if x > 1:\n            return \"a\"\n        1")).to_contain("E1003")
+
+    it "still refuses a float for an integer, a number out of range and nil":
+        expect(refusal("float", "fn(x: i64) -> i64: 1.5")).to_contain("E1003")
+        expect(refusal("float_optional", "fn(x: f64) -> i64?: x")).to_contain("E1003")
+        expect(refusal("range", "fn(x: i64) -> u8: 300")).to_contain("E1003")
+        expect(refusal("negative", "fn(x: i64) -> u8?: -1")).to_contain("E1003")
+        expect(refusal("nil", "fn(x: i64) -> i64: nil")).to_contain("E1003")

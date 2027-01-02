@@ -113,7 +113,7 @@ pub(crate) fn eval_array_filter(
             for item in arr {
                 crate::interpreter::check_execution_limit()?;
                 let mut local_env = bind_lambda_param(captured, params, item, functions, classes, enums, impl_methods)?;
-                let pred_val = eval_lambda_body(body, &mut local_env, functions, classes, enums, impl_methods)?;
+                let pred_val = eval_lambda_body(body, params.return_type(), &mut local_env, functions, classes, enums, impl_methods)?;
                 if is_condition_present(body, &pred_val) {
                     results.push(item.clone());
                 }
@@ -185,7 +185,7 @@ pub(crate) fn eval_array_reduce(
                         impl_methods,
                     )?
                 };
-                acc = eval_lambda_body(&body, &mut local_env, functions, classes, enums, impl_methods)?;
+                acc = eval_lambda_body(&body, params.return_type(), &mut local_env, functions, classes, enums, impl_methods)?;
             }
             Ok(acc)
         }
@@ -238,7 +238,7 @@ pub(crate) fn eval_array_find(
             for item in arr {
                 crate::interpreter::check_execution_limit()?;
                 let mut local_env = bind_lambda_param(captured, params, item, functions, classes, enums, impl_methods)?;
-                let pred_val = eval_lambda_body(body, &mut local_env, functions, classes, enums, impl_methods)?;
+                let pred_val = eval_lambda_body(body, params.return_type(), &mut local_env, functions, classes, enums, impl_methods)?;
                 if is_condition_present(body, &pred_val) {
                     return Ok(item.clone());
                 }
@@ -285,7 +285,7 @@ pub(crate) fn eval_array_any(
             for item in arr {
                 crate::interpreter::check_execution_limit()?;
                 let mut local_env = bind_lambda_param(captured, params, item, functions, classes, enums, impl_methods)?;
-                let pred_val = eval_lambda_body(body, &mut local_env, functions, classes, enums, impl_methods)?;
+                let pred_val = eval_lambda_body(body, params.return_type(), &mut local_env, functions, classes, enums, impl_methods)?;
                 if is_condition_present(body, &pred_val) {
                     return Ok(Value::Bool(true));
                 }
@@ -332,7 +332,7 @@ pub(crate) fn eval_array_all(
             for item in arr {
                 crate::interpreter::check_execution_limit()?;
                 let mut local_env = bind_lambda_param(captured, params, item, functions, classes, enums, impl_methods)?;
-                let pred_val = eval_lambda_body(body, &mut local_env, functions, classes, enums, impl_methods)?;
+                let pred_val = eval_lambda_body(body, params.return_type(), &mut local_env, functions, classes, enums, impl_methods)?;
                 if !is_condition_present(body, &pred_val) {
                     return Ok(Value::Bool(false));
                 }
@@ -382,7 +382,7 @@ pub(crate) fn eval_dict_map_values(
                 enums,
                 impl_methods,
             )?;
-            let new_val = eval_lambda_body(body, &mut local_env, functions, classes, enums, impl_methods)?;
+            let new_val = eval_lambda_body(body, params.return_type(), &mut local_env, functions, classes, enums, impl_methods)?;
             new_map.insert(k.clone(), Value::rewrap_dict_entry(v, new_val));
         }
         Ok(Value::Dict(Arc::new(new_map)))
@@ -423,7 +423,7 @@ pub(crate) fn eval_dict_filter(
                     impl_methods,
                 )?
             };
-            let pred_val = eval_lambda_body(body, &mut local_env, functions, classes, enums, impl_methods)?;
+            let pred_val = eval_lambda_body(body, params.return_type(), &mut local_env, functions, classes, enums, impl_methods)?;
             if is_condition_present(body, &pred_val) {
                 new_map.insert(k.clone(), v.clone());
             }
@@ -481,14 +481,13 @@ pub(crate) fn eval_dict_for_each(
     }
 
     let bound: Vec<String> = params.to_vec();
-    // Remember what the parameter names meant before the call so the binding
-    // cannot outlive the traversal.
-    let saved: Vec<(String, Option<Value>)> = bound.iter().map(|n| (n.clone(), env.get(n).cloned())).collect();
-    // Mark parameters block-local for the duration of the traversal so a
-    // same-named imported/module function cannot shadow a parameter.
-    for name in &bound {
-        env.enter_block_local(name.clone());
-    }
+    // Remember what the parameter names meant before the call (including
+    // outer local-`use` metadata) so the binding cannot outlive the traversal
+    // and satisfies `is_active_user_local` inside it.
+    let saved: Vec<crate::interpreter::ScopedUserShadow> = bound
+        .iter()
+        .map(|n| crate::interpreter::capture_scoped_user_shadow(n.clone(), env))
+        .collect();
 
     let result = (|| -> Result<(), CompileError> {
         for (k, stored) in crate::value::dict_entries_ordered(map) {
@@ -500,7 +499,7 @@ pub(crate) fn eval_dict_for_each(
                 env.insert(params[1].clone(), Value::dict_entry_value_for_iteration(stored));
                 for (i, extra) in params.iter().enumerate().skip(2) {
                     let val = match params.default_of(i) {
-                        Some(default) => eval_lambda_body(default, env, functions, classes, enums, impl_methods)?,
+                        Some(default) => eval_lambda_body(default, None, env, functions, classes, enums, impl_methods)?,
                         None => Value::Nil,
                     };
                     env.insert(extra.clone(), val);
@@ -531,17 +530,7 @@ pub(crate) fn eval_dict_for_each(
 
     // Restore on BOTH the success and the error path — an error mid-traversal
     // must not leave the caller's scope carrying the loop variables.
-    for (name, prev) in saved {
-        env.exit_block_local(&name);
-        match prev {
-            Some(v) => {
-                env.insert(name, v);
-            }
-            None => {
-                env.remove(&name);
-            }
-        }
-    }
+    crate::interpreter::restore_scoped_user_shadows(saved, env);
     for name in injected {
         env.remove(&name);
     }
@@ -613,6 +602,15 @@ pub(crate) fn iter_to_vec(val: &Value) -> Result<Vec<Value>, CompileError> {
             .collect()),
         Value::Object { class, fields } if class == BUILTIN_RANGE => {
             // Range object (handles both signed i64 and unsigned u64 bounds)
+            if !fields.contains_key("end") {
+                let ctx = ErrorContext::new()
+                    .with_code(codes::INVALID_OPERATION)
+                    .with_help("give the range an end, or use it in a `for` loop that breaks");
+                return Err(CompileError::semantic_with_context(
+                    "cannot collect the values of a range without an end".to_string(),
+                    ctx,
+                ));
+            }
             Ok(range_fields_values(fields))
         }
         other => {
@@ -625,6 +623,34 @@ pub(crate) fn iter_to_vec(val: &Value) -> Result<Vec<Value>, CompileError> {
             ))
         }
     }
+}
+
+/// The values a `for` loop over `1..` visits, one at a time: such a range has
+/// no end to collect up to. `None` for everything else, also for a range with
+/// an end, which the callers collect as before.
+/// Bug: seed_empty_accessor_reads_zero_and_index_pop_refused_2026-12-24.
+pub(crate) fn open_range_values(iterable: &Value) -> Option<Box<dyn Iterator<Item = Value>>> {
+    let Value::Object { class, fields } = iterable else {
+        return None;
+    };
+    if class != BUILTIN_RANGE || fields.contains_key("end") {
+        return None;
+    }
+    let step = match fields.get("step").and_then(|v| v.as_int().ok()) {
+        None | Some(0) => 1,
+        Some(step) => step,
+    };
+    Some(match fields.get("start") {
+        Some(Value::UInt { value, width }) => {
+            let (width, max) = (*width, if *width >= 64 { u64::MAX } else { (1u64 << *width) - 1 });
+            let next = move |n: &u64| n.checked_add_signed(step).filter(|n| *n <= max);
+            Box::new(std::iter::successors(Some(*value), next).map(move |value| Value::UInt { value, width }))
+        }
+        start => {
+            let start = start.and_then(|v| v.as_int().ok()).unwrap_or(0);
+            Box::new(std::iter::successors(Some(start), move |n| n.checked_add(step)).map(Value::Int))
+        }
+    })
 }
 
 /// Materialise a range object from its `fields` map, preserving unsigned

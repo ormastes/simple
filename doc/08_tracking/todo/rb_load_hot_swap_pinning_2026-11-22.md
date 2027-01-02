@@ -67,3 +67,7 @@ with its spec, or one of the two concrete remaining items; nothing here is a bar
   `debug_stub_atomic_*`; since they had zero callers, they and their re-exports are now deleted
   from all io debug_stubs twins. Guard: `test/01_unit/lib/atomic_import_shadow_spec.spl`.
   `hot_swap_pin` keeps `atomic_i64_try_new` on purpose: it is the non-panicking API for the Err path.
+- DONE 2026-12-31: `hot_swap_try_migrate` migrates the slot's state across one named ABI change
+  (`hot_swap_migration_spec` 7/7, Rust seed). Nothing in the loader calls it yet: the loader does not own
+  module state, so its slots carry an empty snapshot.
+- DONE 2026-12-31: OS-thread stress spec `hot_swap_stress_spec` 3/3 (Linux Rust seed); 0/3 with the pin check removed.

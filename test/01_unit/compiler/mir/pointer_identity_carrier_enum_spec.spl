@@ -1,0 +1,165 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLoweringExpr/enum_constructor_payload.spl
+# @cover src/compiler/50.mir/array_move/mir_m6_ownership_v1.spl
+# @cover src/compiler/20.hir/hir_lowering/phase_memo_ownership.spl
+"""
+# Pointer-identity carrier enums and HIR/surface promotion callees in pure-Simple MIR
+
+`HirPhaseMemoRoot` and `ModuleSurfaceRoot` carry the caller's live transient
+heap pointers into `rt_transient_heap_promote` without materializing private
+`rt_array_copy` clones, while ordinary payload enums keep M6 stored-array
+isolation.
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.driver.session.build_session.{build_session_end_reset_globals_v1}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.hir.hir_lowering.phase_memo_ownership.{
+    HirPhaseMemoRoot,
+    hir_phase_memo_stage_surface_cache,
+    hir_phase_memo_surface_scope_promoted,
+    hir_phase_memo_stage_msri_cache,
+    hir_phase_memo_msri_scope_promoted,
+    hir_phase_memo_stage_priv_base_cache,
+    hir_phase_memo_priv_base_scope_promoted,
+    hir_phase_memo_stage_priv_dir_cache,
+    hir_phase_memo_priv_dir_scope_promoted,
+    hir_phase_memo_promote_global_caches
+}
+use compiler.mir._MirLoweringExpr.enum_constructor_payload.{
+    is_pointer_identity_carrier_enum_key_v1
+}
+use compiler.mir.array_move.mir_m6_ownership_v1.{
+    m6_is_pointer_identity_callee_name_v1,
+    m6_fn_is_pointer_identity_helper_v1
+}
+
+val CARRIER_PROGRAM = "enum HirPhaseMemoRoot:\n    Ints([i64])\n    Texts([text])\n\nenum ModuleSurfaceRoot:\n    Texts([text])\n\nenum OrdinaryRoot:\n    Ints([i64])\n\nfn hir_phase_memo_promote_roots(roots: [HirPhaseMemoRoot]) -> bool:\n    roots.len() > 0\n\nfn module_surface_promote_roots(roots: [ModuleSurfaceRoot]) -> bool:\n    roots.len() > 0\n\npub fn stage_memo(xs: [i64], ys: [text]) -> bool:\n    val r0 = HirPhaseMemoRoot.Ints(xs)\n    val r1 = HirPhaseMemoRoot.Texts(ys)\n    val roots: [HirPhaseMemoRoot] = [r0, r1]\n    hir_phase_memo_promote_roots(roots)\n\npub fn stage_surface(ys: [text]) -> bool:\n    val r0 = ModuleSurfaceRoot.Texts(ys)\n    var fields: [ModuleSurfaceRoot] = []\n    fields.push(r0)\n    module_surface_promote_roots(fields)\n\npub fn wrap_ordinary(xs: [i64]) -> OrdinaryRoot:\n    OrdinaryRoot.Ints(xs)\n"
+
+fn _lower_carrier_module() -> (MirModule, [text]):
+    build_session_end_reset_globals_v1()
+    val logger = Logger(level: 0)
+    var modules: Dict<text, ParserModule> = {}
+    var sources: [SourceFile] = []
+    val mod_name = "app.carrier_probe"
+    val path = "app/carrier_probe.spl"
+    modules[mod_name] = parse_full_frontend(CARRIER_PROGRAM, path, mod_name, logger)
+    sources.push(SourceFile(path: path, content: CARRIER_PROGRAM, module_name: mod_name))
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var errors: [text] = []
+    var hir_low = hirlowering_for_module(path, surfaces)
+    val hir_mod = hir_low.lower_module(modules[mod_name])
+    for e in hir_low.errors:
+        if not e.message.starts_with("[W-"):
+            errors.push("hir: " + e.message)
+    var hirs: Dict<text, HirModule> = {}
+    hirs[mod_name] = hir_mod
+    var mir_low = MirLowering.new_for_target(hir_mod.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    mir_low.m6_release_drops_enabled = true
+    mir_low.heap_struct_aggregates = true
+    mir_low.prescan_module_struct_names(hirs, mod_name)
+    val mir_mod = mir_low.lower_module(hir_mod, [], true)
+    for e in mir_low.errors:
+        errors.push("mir: " + e.message)
+    (mir_mod, errors)
+
+fn _callee_name(inst: MirInst) -> text:
+    match inst.kind:
+        case MirInstKind.Call(_, callee, _):
+            match callee.kind:
+                case MirOperandKind.Const(value, _):
+                    match value:
+                        case MirConstValue.Str(name): name
+                        case _: ""
+                case _: ""
+        case _: ""
+
+fn _count_fn_calls_containing(mir_mod: MirModule, fn_suffix: text, needle: text) -> i64:
+    var count = 0
+    for func in mir_mod.functions.values():
+        if func.name == fn_suffix or func.name.ends_with("." + fn_suffix) or func.name.ends_with("__" + fn_suffix):
+            for block in func.blocks:
+                for inst in block.instructions:
+                    val c = _callee_name(inst)
+                    if c.contains(needle):
+                        count = count + 1
+    count
+
+describe "pointer-identity carrier enums and promotion callees in pure-Simple MIR":
+    it "recognizes HIR phase-memo and module-surface promotion callees":
+        for name in [
+            "hir_phase_memo_promote_raw",
+            "hir_phase_memo_promote_roots",
+            "hir_phase_memo_promote_global_caches",
+            "promote_phase_memo_transient_owners",
+            "module_surface_promote_roots",
+            "module_surface_promote",
+            "module_surface_promote_fields",
+            "module_surface_manifest_roots_v1",
+            "compiler.hir.hir_lowering.phase_memo_ownership.hir_phase_memo_promote_roots"
+        ]:
+            expect(m6_is_pointer_identity_callee_name_v1(name)).to_equal(true)
+            expect(m6_fn_is_pointer_identity_helper_v1(name)).to_equal(true)
+        expect(m6_is_pointer_identity_callee_name_v1("hir_phase_memo_stage_surface_cache")).to_equal(false)
+
+    it "matches HirPhaseMemoRoot and ModuleSurfaceRoot keys without false positives on variant names":
+        for key in [
+            "HirPhaseMemoRoot",
+            "ModuleSurfaceRoot",
+            "HirPhaseMemoRoot::Ints",
+            "ModuleSurfaceRoot::Texts",
+            "compiler.hir.hir_lowering.phase_memo_ownership.HirPhaseMemoRoot",
+            "compiler.hir.hir_lowering.phase_memo_ownership.HirPhaseMemoRoot::Ints",
+            "compiler.hir.hir_lowering.module_surface_registry.ModuleSurfaceRoot::SelectedExports",
+            "compiler::hir::HirPhaseMemoRoot",
+            "compiler__hir__ModuleSurfaceRoot"
+        ]:
+            expect(is_pointer_identity_carrier_enum_key_v1(key)).to_equal(true)
+        for non_carrier in [
+            "",
+            "Option",
+            "Option::Some",
+            "OrdinaryRoot::Ints",
+            "OrdinaryRoot::Texts",
+            "app.carrier_probe.OrdinaryRoot::Ints"
+        ]:
+            expect(is_pointer_identity_carrier_enum_key_v1(non_carrier)).to_equal(false)
+
+    it "skips rt_array_copy for HirPhaseMemoRoot and ModuleSurfaceRoot while keeping it for ordinary enums":
+        val (mir_mod, errors) = _lower_carrier_module()
+        expect(errors.len()).to_equal(0)
+        expect(_count_fn_calls_containing(mir_mod, "stage_memo", "rt_array_copy")).to_equal(0)
+        expect(_count_fn_calls_containing(mir_mod, "stage_surface", "rt_array_copy")).to_equal(0)
+        expect(_count_fn_calls_containing(mir_mod, "wrap_ordinary", "rt_array_copy")).to_be_greater_than(0)
+
+    it "clears pending roots and scope ids before failed promotion across all four caches":
+        hir_phase_memo_stage_surface_cache(4101, [HirPhaseMemoRoot.Ints([1, 2])])
+        expect(hir_phase_memo_promote_global_caches()).to_equal(false)
+        expect(hir_phase_memo_surface_scope_promoted(4101)).to_equal(false)
+        expect(hir_phase_memo_promote_global_caches()).to_equal(true)
+
+        hir_phase_memo_stage_msri_cache(4102, [HirPhaseMemoRoot.Ints([3, 4])])
+        expect(hir_phase_memo_promote_global_caches()).to_equal(false)
+        expect(hir_phase_memo_msri_scope_promoted(4102)).to_equal(false)
+        expect(hir_phase_memo_promote_global_caches()).to_equal(true)
+
+        hir_phase_memo_stage_priv_base_cache(4103, [HirPhaseMemoRoot.Texts(["k"])])
+        expect(hir_phase_memo_promote_global_caches()).to_equal(false)
+        expect(hir_phase_memo_priv_base_scope_promoted(4103)).to_equal(false)
+        expect(hir_phase_memo_promote_global_caches()).to_equal(true)
+
+        hir_phase_memo_stage_priv_dir_cache(4104, [HirPhaseMemoRoot.Texts(["d"])])
+        expect(hir_phase_memo_promote_global_caches()).to_equal(false)
+        expect(hir_phase_memo_priv_dir_scope_promoted(4104)).to_equal(false)
+        expect(hir_phase_memo_promote_global_caches()).to_equal(true)
