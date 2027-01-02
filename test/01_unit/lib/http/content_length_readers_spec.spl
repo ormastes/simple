@@ -25,12 +25,15 @@ fn proxied(fields: [text]) -> bool:
 
 fn passed_on(fields: [text]) -> text:
     """What the client receives of it: all of its lines or nothing."""
-    val client = connected()
-    val upstream = connected()
     var wire = "HTTP/1.1 200 OK\r\n"
     for field in fields:
         wire = wire + field + "\r\n"
-    val sent = upstream[0].write_text(wire + "\r\n")
+    client_receives(wire + "\r\n")
+
+fn client_receives(wire: text) -> text:
+    val client = connected()
+    val upstream = connected()
+    val sent = upstream[0].write_text(wire)
     val ended = upstream[0].shutdown(Shutdown.Write)
     val status = reverse_proxy_write_response_headers(client[1], upstream[1], reverse_proxy_route("/", "127.0.0.1:1"))
     val answered = client[1].shutdown(Shutdown.Write)
@@ -65,6 +68,18 @@ describe "the synchronous proxy":
         expect(passed_on(["X-One: 1", "Content-Length: 5"])).to_equal("HTTP/1.1 200 OK|X-One: 1|Content-Length: 5|Connection: close||")
         for last in ["Content-Length: x", "no colon"]:
             expect("{last}: {passed_on(["X-One: 1", last])}").to_equal("{last}: ")
+
+    it "refuses a line of blanks inside the header, which does not end it, and a folded line":
+        for line in ["\u{a0}", "\u{3000}", "\u{85}", " ", "\t", " X-Two: 2", "\u{a0}X-Two: 2", "X-Two : 2", "X-Two\u{a0}: 2"]:
+            expect("{line}: {passed_on(["X-One: 1", line, "Content-Length: 5"])}").to_equal("{line}: ")
+
+    it "takes only a space and a tab from around a value":
+        expect(passed_on(["X-One: \t\u{a0}1 "])).to_equal("HTTP/1.1 200 OK|X-One: \u{a0}1|Connection: close||")
+        expect(proxied(["Content-Length: \u{a0}5"])).to_equal(false)
+
+    it "refuses a header that the upstream server breaks off":
+        for wire in ["HTTP/1.1 200 OK\r\n\r", "HTTP/1.1 200 OK\r\nX-One: 1\r\n", "\u{a0}HTTP/1.1 200 OK\r\n\r\n", "HTTP/1.1 200\u{a0}\r\n\r\n"]:
+            expect("{wire}: {client_receives(wire)}").to_equal("{wire}: ")
 
     it "refuses an upstream answer when the length is above its limit":
         expect(proxied(["Content-Length: 67108865"])).to_equal(false)
